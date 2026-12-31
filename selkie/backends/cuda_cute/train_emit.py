@@ -116,6 +116,7 @@ def emit_cuda_training_plan(graph: TrainingGraph, remat: RematPlan | None = None
     """
     _check_target(arch, codec, pdl)
     verify_training_graph(graph)
+    require(not remat or not remat.revolve_actions, "CUDA training does not support Revolve schedules")
     shards = sharding or ShardingPlan()
     # Match the simulator's implicit stage 3 for an FSDP mesh.
     mesh = replace(shards, zero_stage=3) if (type(shards.fsdp) is int and shards.fsdp > 1

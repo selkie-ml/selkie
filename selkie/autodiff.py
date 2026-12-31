@@ -95,6 +95,25 @@ class OptimizerSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class RevolveAction:
+    """Half-open visit range, or a point boundary for a slot operation."""
+    kind: str
+    visit_start: int
+    visit_stop: int
+    slot_idx: int = -1
+    turn_recompute_ops: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        require(type(self.kind) is str and self.kind in ("advance", "turn", "save_slot", "restore_slot", "drop_slot"),
+                "invalid Revolve action")
+        require(type(self.visit_start) is type(self.visit_stop) is int
+                and 0 <= self.visit_start <= self.visit_stop, "invalid visit range")
+        require(type(self.slot_idx) is int and self.slot_idx >= (0 if self.kind.endswith("_slot") else -1),
+                "invalid restart slot")
+        require(_unique_names(self.turn_recompute_ops), "invalid turn recompute operations")
+
+
+@dataclass(frozen=True, slots=True)
 class RematPlan:
     policy: str
     checkpoint_tensors: tuple[str, ...]
@@ -109,6 +128,7 @@ class RematPlan:
     seq_len: int = 0
     sharding: "ShardingPlan | None" = None
     act_budget_bytes: int | None = None
+    revolve_actions: tuple[RevolveAction, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +181,7 @@ class BackwardOp:
     remat_internal: bool = False
     detach_inputs: tuple[str, ...] = ()
     attrs: tuple = ()
+    saved_residuals: tuple[TensorSpec, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,6 +290,28 @@ def _forward_tape(spec, batch, length, loss):
     return tuple(tape), loss
 
 
+def _fused_residuals(op, tensors):
+    attrs = dict(op.attrs)
+    out = op.outputs[0]
+    # The loss is scalar. Its hidden input carries the concrete token axes.
+    source = tensors.get(op.inputs[0]) if op.op is TrainingOp.FusedLinearCrossEntropy else out
+    if source is None or len(source.shape) < 2:
+        return ()
+    axes = source.shape[:2]
+    if op.op is OpKind.GQAAttention and "H" in attrs:
+        suffix, dtype, shape = "lse", "f32", (*axes, attrs["H"])
+    elif op.op is TrainingOp.FusedLinearCrossEntropy:
+        suffix, dtype, shape = "ce_lse", "f32", axes
+    elif op.op is OpKind.GroupedMoE and {"K", "f"} <= attrs.keys():
+        suffix, dtype, shape = "moe_gu", "bf16", (*axes, attrs["K"], 2 * attrs["f"])
+    else:
+        return ()
+    name = f"internal.{out.name}.{suffix}"
+    while name in tensors:
+        name = "_" + name
+    return (TensorSpec(name, dtype, shape),)
+
+
 def _reverse_tape(tape, roots):
     tensors = {t.name: t for op in tape for t in op.outputs}
     writes, backward, saved = {}, [], set()
@@ -280,7 +323,8 @@ def _reverse_tape(tape, roots):
             require(not op.weights, "trainable operation disconnected from loss")
             continue
         inputs = tuple(x for x in op.inputs if x in tensors)
-        fjepa = op.op is TrainingOp.FusedLinearCrossEntropy and dict(op.attrs)["fjepa"]
+        attrs = dict(op.attrs)
+        fjepa = op.op is TrainingOp.FusedLinearCrossEntropy and attrs.get("fjepa", False)
         floating = tuple(x for i, x in enumerate(op.inputs)
                          if x in tensors and tensors[x].dtype.startswith(("f", "bf"))
                          and not (fjepa and i == 4))
@@ -293,7 +337,8 @@ def _reverse_tape(tape, roots):
             targets.append(GradTarget(name, root, "dw." + root, bool(hits)))
             hits.append(op_id)
         keep = inputs
-        if op.op == OpKind.KVQuantCommit or (op.op == OpKind.ElementwiseAct and dict(op.attrs)["op"] == "add"):
+        if (op.op is OpKind.KVQuantCommit or (op.op is OpKind.ElementwiseAct and attrs.get("op") == "add")
+                or (op.op is OpKind.PositionalEncode and attrs.get("mode") != "rel_proj")):
             keep = ()
         if op.op in (OpKind.GQAAttention, OpKind.TopKRouter):
             keep += tuple(t.name for t in op.outputs)
@@ -303,7 +348,7 @@ def _reverse_tape(tape, roots):
                                    remat_internal=op.op in (TrainingOp.FusedLinearCrossEntropy,
                                                              OpKind.GatedDeltaNet, OpKind.GroupedMoE),
                                    detach_inputs=tuple(x for x in op.inputs if x not in floating),
-                                   attrs=op.attrs))
+                                   attrs=op.attrs, saved_residuals=_fused_residuals(op, tensors)))
     return (tuple(backward), tuple(x for x in tensors if x in saved),
             tuple((w, tuple(ids)) for w, ids in writes.items()))
 
@@ -480,25 +525,25 @@ def _verify_protected_remat_descriptor(plan: ProtectedRematPlan) -> None:
             "invalid recompute or checkpoint names")
     require(set(plan.protected_op_ids).isdisjoint(remat.recompute_op_ids), "protected operation replay")
 
+
 def _internal_residual_map(graph: TrainingGraph) -> dict[str, str]:
     """Derive private fused-kernel residuals matching checkpoint liveness."""
     labels = {t.name for op in graph.forward_ops for t in op.outputs}
-    live_fwd = {op.fwd_op_id for op in graph.backward_ops}
+    live_fwd = {op.fwd_op_id: op for op in graph.backward_ops}
     residuals = {}
     for op in graph.forward_ops:
         if op.op_id not in live_fwd:
             continue
-        attrs = dict(op.attrs)
-        has_internal = (
-            op.op in (OpKind.GroupedMoE, OpKind.GatedDeltaNet)
-            or (op.op is OpKind.ElementwiseAct and attrs.get("op") == "swiglu")
-        )
-        if has_internal:
+        if op.op in (OpKind.GroupedMoE, OpKind.GatedDeltaNet):
             label = "internal." + op.outputs[0].name
-            while label in labels:
-                label = "_" + label
-            labels.add(label)
-            residuals[op.op_id] = label
+        elif live_fwd[op.op_id].saved_residuals:
+            label = live_fwd[op.op_id].saved_residuals[0].name
+        else:
+            continue
+        while label in labels:
+            label = "_" + label
+        labels.add(label)
+        residuals[op.op_id] = label
     return residuals
 
 
@@ -506,6 +551,154 @@ def required_internal_residuals(graph: TrainingGraph, *, registry=None) -> tuple
     """Return private fused-kernel residual names required when not replayed."""
     verify_training_graph(graph, registry=registry)
     return tuple(_internal_residual_map(graph).values())
+
+
+@dataclass(frozen=True, slots=True)
+class KVIdentityProof:
+    """Concrete operands for checking a training-time K/V alias, never a state write."""
+    op_id: str
+    op: OpNode
+    inputs: tuple[TensorSpec, ...]
+
+
+def _kv_identity(op, inputs):
+    # The training kernel returns xs[:2]. Prove that this neither converts
+    # elements nor observes or mutates persistent storage.
+    if (type(op) is not OpNode or op.op is not OpKind.KVQuantCommit or op.weights
+            or op.state_reads or op.state_writes or type(inputs) is not tuple
+            or len(inputs) != 2 or len(op.outputs) != 2
+            or not all(type(t) is TensorSpec for t in (*inputs, *op.outputs))):
+        return False
+    attrs = dict(op.attrs)
+    codec = attrs.get("codec", "identity" if inputs == op.outputs else None)
+    return (attrs.keys() <= {"codec", "ring_cap", "tree_path"} and attrs.get("ring_cap", 0) == 0
+            and codec in ("bf16", "fp16", "f32", "identity", "none")
+            and tuple(x.name for x in inputs) == op.inputs[:2]
+            and all(x.shape == y.shape and x.dtype == y.dtype
+                    and codec in (x.dtype, "identity", "none") for x, y in zip(inputs, op.outputs)))
+
+
+def _verify_kv_proofs(commits, proofs):
+    """Validate witnesses even when only commit IDs are available to a trace reader."""
+    by_id = {}
+    for proof in proofs:
+        require(type(proof) is KVIdentityProof and type(proof.op_id) is str and proof.op_id not in by_id
+                and _kv_identity(proof.op, proof.inputs) and proof.op_id == proof.op.op_id,
+                "invalid K/V identity proof")
+        by_id[proof.op_id] = proof
+    for op in commits:
+        name = op if type(op) is str else op.op_id
+        require(name in by_id and (type(op) is str or by_id[name].op == op),
+                f"missing or mismatched K/V identity proof for {name}")
+    return by_id
+
+
+def _simulate_revolve(actions, n, c, protected):
+    """Shared trace induction. Return extra advances and inclusive slot lifetimes."""
+    require(type(n) is type(c) is int and n > 0 and c > 0, "invalid Revolve dimensions")
+    require(type(actions) is tuple and actions and actions[0] == RevolveAction("save_slot", 0, 0, 0),
+            "missing initial restart slot")
+    live, intervals = {}, []
+    position = advances = 0
+    remaining = n
+    for step, action in enumerate(actions):
+        require(type(action) is RevolveAction, "invalid Revolve descriptor")
+        action.__post_init__()
+        kind, i, j, slot = action.kind, action.visit_start, action.visit_stop, action.slot_idx
+        require(j <= n and (kind == "turn" or not action.turn_recompute_ops),
+                "invalid Revolve range or recompute list")
+        if kind == "advance":
+            require(position == i < j < remaining, "invalid advance")
+            position = j
+            advances += j - i
+        elif kind == "turn":
+            require(position == i == remaining - 1 and j == remaining, "invalid reverse turn order")
+            require(protected.isdisjoint(action.turn_recompute_ops), "protected operation in turn")
+            remaining -= 1
+            position = None  # The consumed turn tape cannot seed another advance.
+        else:
+            require(i == j < n and slot < c, "invalid slot boundary")
+            if kind == "save_slot":
+                require(i == position and (slot != 0 or step == 0), "invalid slot save")
+                if slot in live:
+                    intervals.append((live[slot][1], step - 1, slot))
+                live[slot] = i, step
+            else:
+                require(slot in live and live[slot][0] == i, "missing or stale restart slot")
+                if kind == "restore_slot":
+                    position = i
+                else:
+                    intervals.append((live.pop(slot)[1], step, slot))
+    require(remaining == 0, "missing reverse turn")
+    require(not live and actions[-1] == RevolveAction("drop_slot", 0, 0, 0), "leaked restart slot")
+    return advances, intervals
+
+
+def _verify_commit_inputs(graph, commits, metadata):
+    proofs = _verify_kv_proofs(commits, metadata.get("kv_identity_proofs", ()))
+    tensors = {t.name: t for op in graph.forward_ops for t in op.outputs}
+    for op in commits:
+        require(proofs[op.op_id].inputs == tuple(tensors.get(x) for x in op.inputs[:2]),
+                "K/V identity proof disagrees with training inputs")
+
+
+def _revolve_visits(graph, protected):
+    """Ordered replay work per visit. K/V aliases require separate witnesses."""
+    return tuple(tuple(op.op_id for op in v.ops if op.op_id not in protected
+                       and op.op not in (OpKind.KVQuantCommit, OpKind.TopKRouter))
+                 for v in graph.spec.visits if v.ops)
+
+
+def _advance_ids(visits, actions):
+    for action in actions:
+        if action.kind == "advance":
+            for i in range(action.visit_start, action.visit_stop):
+                yield from visits[i]
+
+
+def _replay_op_ids(graph, remat):
+    """Extra forward work only. Each turn already contributes one ordinary forward."""
+    if not remat.revolve_actions:
+        aliases = {p.op_id for p in dict(remat.segments).get("kv_identity_proofs", ())}
+        yield from (key for key in remat.recompute_op_ids if key not in aliases)
+        return
+    visits = _revolve_visits(graph, set(default_protected_remat_ops(graph)))
+    yield from _advance_ids(visits, remat.revolve_actions)
+
+
+def _verify_revolve_plan(graph, remat, protected, available, internal_by_op):
+    visits = [v for v in graph.spec.visits if v.ops]
+    metadata = dict(remat.segments)
+    advances, _ = _simulate_revolve(remat.revolve_actions, len(visits),
+                                    metadata.get("revolve_slots", len(visits)), protected)
+    require(advances == metadata.get("revolve_advances", advances), "incorrect advance count")
+    trunk = {op.op_id for v in visits for op in v.ops}
+    commits = [op for op in graph.forward_ops if op.op_id in trunk and op.op is OpKind.KVQuantCommit]
+    _verify_commit_inputs(graph, commits, metadata)
+
+    # Advances and turns execute a whole visit with pinned values substituted
+    # for protected producers. Validate the substitution in forward SSA order.
+    expected = _revolve_visits(graph, protected)
+    turn_ids = set()
+    for action in remat.revolve_actions:
+        if action.kind != "turn":
+            continue
+        names = action.turn_recompute_ops
+        require(names == expected[action.visit_start], "incomplete or unordered Revolve turn")
+        turn_ids.update(names)
+    require(turn_ids.issuperset(remat.recompute_op_ids), "recompute outside Revolve turns")
+    for op in graph.forward_ops:
+        if op.op_id not in trunk:
+            continue
+        if op.op_id in protected or op.op is OpKind.TopKRouter:
+            require(op.op_id not in turn_ids and all(t.name in available for t in op.outputs),
+                    "missing pinned protected output or forbidden replay")
+            continue
+        require(op.op is not OpKind.TreeVerifyCommit and available.issuperset(op.inputs),
+                f"invalid visit replay for {op.op_id}")
+        available.update(t.name for t in op.outputs)
+        if op.op_id in internal_by_op:
+            available.add(internal_by_op[op.op_id])
 
 
 def verify_protected_remat_plan(graph: TrainingGraph, plan: ProtectedRematPlan, *, registry=None) -> None:
@@ -532,11 +725,18 @@ def verify_protected_remat_plan(graph: TrainingGraph, plan: ProtectedRematPlan, 
     require(tuple(op.op_id for op in graph.forward_ops if op.op_id in replay) == remat.recompute_op_ids,
             "recompute operations must follow strict forward order")
     available = set(remat.checkpoint_tensors) | external
+    if remat.revolve_actions:
+        _verify_revolve_plan(graph, remat, protected, available, internal_by_op)
+        replay = set()  # The visit induction already covered the replayed operations.
+    else:
+        commits = [op for op in graph.forward_ops if op.op_id in replay and op.op is OpKind.KVQuantCommit]
+        if commits:
+            _verify_commit_inputs(graph, commits, dict(remat.segments))
     for op in graph.forward_ops:
         if op.op_id not in replay:
             continue
         require(not op.state_writes and op.op not in (OpKind.TopKRouter,
-                OpKind.KVQuantCommit, OpKind.TreeVerifyCommit, TrainingOp.FusedLinearCrossEntropy),
+                OpKind.TreeVerifyCommit, TrainingOp.FusedLinearCrossEntropy),
                 "effectful, routing or CE replay forbidden")
         require(available.issuperset(op.inputs), f"missing replay input for {op.op_id}")
         available.update(t.name for t in op.outputs)
@@ -624,7 +824,7 @@ def analytical_training_flops(graph: TrainingGraph, remat=None) -> dict:
     fwd = sum(costs.values())
     bwd = sum(_matmul_flops(op, shapes, graph.batch_size, graph.seq_len, backward=True)
               for op in graph.forward_ops)
-    extra = sum(costs[key] for key in remat.recompute_op_ids) if remat else 0
+    extra = sum(costs[key] for key in _replay_op_ids(graph, remat)) if remat else 0
     vector = sum(math.prod(t.shape) for op in graph.forward_ops if not costs[op.op_id] for t in op.outputs)
     pe6 = 0
     for group in graph.optimizer_groups:

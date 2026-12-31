@@ -3,13 +3,14 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
+from enum import Enum
 from functools import lru_cache
 from hashlib import sha256
 from math import ceil, fsum, isfinite, prod, sqrt, tanh
 from types import MappingProxyType
 
 from .autodiff import (InterconnectSpec, LossSpec, OptimizerSpec, RematPlan, ShardingPlan,
-                       TrainingGraph, TrainingOp, _matmul_flops, build_training_graph)
+                       TrainingGraph, TrainingOp, _matmul_flops, _replay_op_ids, build_training_graph)
 from .dsl import _tensor_bytes
 from .hw_knowledge import harmonic_cache_hit_rate
 from .model_sim import _geometry_hw, dtype_pair_tops, resolve_profile
@@ -114,7 +115,16 @@ class TrainingSimReport:
         return self.mem_budget_bytes / (1 << 30)
 
     def to_dict(self):
-        data = asdict(self)
+        def encode(value):
+            if isinstance(value, Enum):
+                return value.value
+            if isinstance(value, dict):
+                return {k: encode(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return type(value)(map(encode, value))
+            return value
+
+        data = encode(asdict(self))
         data.update({name.removesuffix("_bytes") + "_gib": value / (1 << 30)
                      for name, value in data.items() if name.endswith("_bytes")})
         return data
@@ -948,7 +958,7 @@ def _simulate_graph(graph: TrainingGraph, profile, cfg, *, remat=None, sharding=
 
     ff, fwd = phase(f for f, _ in tape.values())
     bf, bwd = phase(b for _, b in tape.values())
-    rf, replay = phase(tape[name][0] for name in remat.recompute_op_ids)
+    rf, replay = phase(tape[name][0] for name in _replay_op_ids(graph, remat))
     opt_work, opt_sync = times(opt)
     opt_ms = opt_work + opt_sync
     breakdown[opt.family] += opt_work

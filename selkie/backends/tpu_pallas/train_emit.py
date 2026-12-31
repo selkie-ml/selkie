@@ -6,9 +6,10 @@ import sys
 
 from selkie.autodiff import (
     RematPlan, ShardingPlan, TrainingGraph, _CONTROLS, _PE6_COEFFS, _weight_roots,
-    verify_training_graph,
+    _verify_commit_inputs, default_protected_remat_ops, verify_training_graph,
 )
 from selkie.lower.sharding import valid as valid_sharding
+from selkie.ops import OpKind
 from selkie.train_sim import _graph_fingerprint, _layout, _Ref
 
 
@@ -60,6 +61,8 @@ def _inventory(graph):
 def _replay_ranges(graph, remat, sharding):
     if not remat:
         return (), ()
+    if remat.revolve_actions:
+        raise ValueError("JAX training does not support Revolve schedules")
     if remat.graph_fingerprint and (
         remat.graph_fingerprint != _graph_fingerprint(_Ref(graph))
         or (remat.batch_size, remat.seq_len) != (graph.batch_size, graph.seq_len)
@@ -67,20 +70,34 @@ def _replay_ranges(graph, remat, sharding):
     ):
         raise ValueError("checkpoint plan does not match the training graph, dimensions or sharding")
     selected = set(remat.recompute_op_ids)
+    protected = set(default_protected_remat_ops(graph))
+    commits = [op for op in graph.forward_ops if op.op is OpKind.KVQuantCommit]
+    _verify_commit_inputs(graph, [op for op in commits if op.op_id in selected], dict(remat.segments))
+    protected.update(op.op_id for op in commits if op.op_id not in selected)
+    if selected & protected:
+        raise ValueError("cannot replay protected training operations")
     indices = {i for i, op in enumerate(graph.forward_ops) if op.op_id in selected}
     if len(indices) != len(selected):
         raise ValueError("remat plan references an unknown operation")
     # Explicit op-only plans predate the planner's half-open replay ranges.
     ranges = dict(remat.segments).get("ranges", tuple((i, i + 1) for i in sorted(indices)))
     end = 0
+    safe = []
     for start, stop in ranges:
         if not end <= start < stop <= len(graph.forward_ops) or indices.isdisjoint(range(start, stop)):
             raise ValueError("invalid remat region")
+        # JAX rematerializes whole regions, including unnamed private residuals.
+        left = start
+        for i in range(start, stop + 1):
+            if i == stop or graph.forward_ops[i].op_id in protected:
+                if not indices.isdisjoint(range(left, i)):
+                    safe.append((left, i))
+                left = i + 1
         indices.difference_update(range(start, stop))
         end = stop
     if indices:
         raise ValueError("recomputed operation outside remat regions")
-    return ranges, remat.checkpoint_tensors
+    return tuple(safe), remat.checkpoint_tensors
 
 
 def _validate_placement(plan):
