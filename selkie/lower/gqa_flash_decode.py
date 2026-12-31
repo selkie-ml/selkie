@@ -337,6 +337,11 @@ def select_split_kv(ir: GQAFlashDecodeIR, resources: DecodeResources, *, ctx: in
     if candidate_splits is None:
         candidate_splits = resources.calibrated_splits or range(1, s_max + 1)
     candidates = [s for s in candidate_splits if _positive(s) and s <= s_max] or [1]
+    prefix = ir.prefix_plan
+    mode = getattr(prefix, "mode", "")
+    if mode in ("single_cta_tree", "two_stage_cascade") and hasattr(prefix, "splits"):
+        # The tree has already fixed the prefix grid and the suffix merge loop.
+        candidates = [prefix.splits]
 
     def transfer_us(nbytes):
         hit = math.exp(-nbytes / (resources.l2_scale * resources.effective_l2_bytes))
@@ -345,7 +350,8 @@ def select_split_kv(ir: GQAFlashDecodeIR, resources: DecodeResources, *, ctx: in
 
     token_bytes = ir.kv_source.kv_bytes_per_token(ir.d_k, ir.d_v, ir.kv_codec)
     read_us = transfer_us(ir.batch * ir.h_kv * length * token_bytes)
-    record = resources.partial_record_bytes or 4 * (ir.d_v + 2)
+    # gfx942 stores peak and mass in a full float4 before the value vectors.
+    record = resources.partial_record_bytes or 4 * (ir.d_v + (4 if resources.arch == "gfx942" else 2))
     partial_bytes = ir.batch * ir.m_tokens * ir.h_q * record
 
     def evaluate(s):
@@ -360,12 +366,15 @@ def select_split_kv(ir: GQAFlashDecodeIR, resources: DecodeResources, *, ctx: in
         return cost, s, waves, waves * c_wave / n_cta
 
     cost, best, waves, phi = min(map(evaluate, candidates))
-    prefix = ir.prefix_plan
-    cascade = (cascade_prefix_bytes > 0 or getattr(prefix, "mode", "") == "two_stage_cascade"
+    prefix_bytes = max(cascade_prefix_bytes, int(getattr(prefix, "prefix_partial_bytes", 0)))
+    if mode == "two_stage_cascade" and hasattr(prefix, "bucket_m"):
+        rows = prefix.batch_size * prefix.bucket_m * prefix.n_heads
+        prefix_bytes = max(prefix_bytes, rows * prefix.splits * (prefix.head_dim + 2) * 4)
+    cascade = (prefix_bytes > 0 or mode == "two_stage_cascade"
                or getattr(prefix, "uses_two_stage", False) or getattr(prefix, "route", "") == "two_stage")
     if cascade:
         route = "cascade"
-        workspace = cascade_prefix_bytes or int(getattr(prefix, "prefix_partial_bytes", 0)) or best * partial_bytes
+        workspace = prefix_bytes or best * partial_bytes
     elif best == 1:
         route, workspace = "direct", 0
     else:

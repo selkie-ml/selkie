@@ -837,7 +837,9 @@ def _flash(codec="fp8", gated=False, dims=(), *, direct=False, scales=None):
 """
     params = "" if dims else ", int H, int KV, int D, int S"
     scales = scales or _flash_scales(codec, None, None)
-    gqa_fast = _grouped_flash(codec, gated, dims, scales=scales) if not dims or dims[2] == 128 else ""
+    gqa_fast = ""
+    if not dims or dims[2] == 128:
+        gqa_fast = _grouped_flash(codec, gated, dims, scales=scales, route="direct" if direct else None)
     target = "float* scratch"
     store = """
     if (!lane) { partial[0] = peak; partial[1] = mass; }
@@ -870,11 +872,11 @@ def _flash(codec="fp8", gated=False, dims=(), *, direct=False, scales=None):
         }}
     }}
 """
-    return f"""
+    decode = f"""
 __device__ inline float4 kv_load4(const {kv_type}* x, int d, int D, float scale) {{
     {load}
 }}
-// Grid (B*H,S) x 32. Q [B,H,D], K/V [B,L,KV,D], scratch [B,H,S,2+D].
+// Grid (B*H,S) x 32. Q [B,H,D], K/V [B,L,KV,D], {"out [B,H,D]" if direct else "scratch [B,H,S,2+D]"}.
 extern "C" __global__ void selkie_flash_decode(const float* q, const {kv_type}* k,
         const {kv_type}* v, {target}, int L{params}) {{
     {_dims(("H", "KV", "D", "S"), dims)}
@@ -935,6 +937,10 @@ extern "C" __global__ void selkie_flash_decode(const float* q, const {kv_type}* 
     }}
 {store}@trigger
 }}
+"""
+    if direct:
+        return decode + gqa_fast
+    return decode + f"""
 // Grid (B*H) x 32. Empty splits are the identity even when L=0.
 extern "C" __global__ void selkie_flash_merge(const float* scratch, const float* gate, float* out{params}) {{
     {_dims("DS", dims[2:])}
@@ -1008,6 +1014,8 @@ def emit_grouped_flash_decode(ir: GQAFlashDecodeIR, schedule: SplitKVSchedule, *
         raise ValueError("expected dense single-token BSHD grouped decode with D=128 and FP32 Q/O")
     if schedule.route not in ("direct", "split") or schedule.g_cta not in (4, min(4, ir.group_size)):
         raise ValueError("expected direct or split grouped decode with a four-head tile")
+    if schedule.route == "split" and schedule.workspace_bytes < ir.batch * ir.h_q * schedule.split_k * 130 * 4:
+        raise ValueError("insufficient grouped decode workspace")
     dims = ir.h_q, ir.h_kv, ir.d_k, schedule.split_k
     gated = ir.gate is not None and ir.gate is not False
     scales = _flash_scales(codec.dtype, codec.k_scale, codec.v_scale)

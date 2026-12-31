@@ -56,7 +56,7 @@ def build(target: str) -> Path:
     flags = ["-shared", "-fPIC"] if target.endswith(".so") else ["-DPROF_BENCH"]
     if source == "gfx942_kernels.hip":
         # Fixed compile-time switches for separate profiling processes.
-        for option in ("GFX942_Q4_M4_MFMA", "GFX942_Q4_CACHED_LOAD"):
+        for option in ("GFX942_Q4_M4_MFMA", "GFX942_Q4_CACHED_LOAD", "GFX942_GQA_B4_T4"):
             if os.getenv(option) == "0":
                 flags.append(f"-D{option}=0")
     subprocess.run(

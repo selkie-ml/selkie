@@ -231,7 +231,8 @@ def test_single_and_legacy_descriptors():
     assert single["route"] == tree.SINGLE_CTA_TREE and single["partial_bytes"] == 0
     assert len(single["kernels"]) == 1 and "single_pass" in single["kernels"][0]["name"]
     assert "control_io" not in single and "WINDOW=64" in single["source"]
-    assert "lower[r]>=0" in single["source"] and "positions[]={0,1,1}" in single["source"]
+    assert "lower[r]>=0" in single["source"] and "positions[]=" not in single["source"]
+    assert "const unsigned* tree, const int* positions, float* partial" in single["source"]
     with pytest.raises(ValueError):
         attn.lower_prefix_tree_plan(plan, arch="sm75")
 
