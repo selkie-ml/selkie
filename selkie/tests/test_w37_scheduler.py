@@ -37,7 +37,8 @@ def _times(call):
 @pytest.mark.parametrize("builder", [models.llama3_8b, models.qwen3_30b_a3b, models.qwen4_35b_a3b])
 def test_composed_replay(builder):
     dag.clear_scheduler_cache()
-    bundle = compile_model_metal4(builder(), buckets=(1,))
+    # Replay the original WAR hazards before glue removes the rotary scratch.
+    bundle = compile_model_metal4(builder(), buckets=(1,), enable_glue=False)
     plan = bundle.named_plans["target_ar"][0]
     kwargs = dict(layout_map=bundle.logical_slot_map, annotate_spans=True,
                   eliminate_war=True, cost_guided=False)

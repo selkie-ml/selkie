@@ -295,6 +295,19 @@ def test_only_scheduled_jobs_can_report_tokens_without_scheduler():
     assert server.metrics.total_accepted_tokens == 2
 
 
+def test_manual_receipt_is_bound_at_admission():
+    server = UnifiedWholeChipServer(default_m5u_whole_chip_fabric())
+    for invalid in (("a", "a"), ("",), "ab"):
+        with pytest.raises(ValueError, match="manual job IDs"):
+            server.plan_tick(0., primary_demand=M1, manual_job_ids=invalid)
+    ids = ["a", "b"]
+    plan = server.plan_tick(0., primary_demand=M1, manual_job_ids=ids, bg_candidates=(CPU,))
+    ids.append("c")
+    _reject_tick(server, plan, _receipt(plan, {"c": 1}))
+    server.record_tick(plan, _receipt(plan, {"b": 1}, {"a": 4}), 10.)
+    assert server.metrics.total_accepted_tokens == 1 and server.metrics.total_prefilled_tokens == 4
+
+
 def test_mixed_receipt_limits_checked_before_scheduler_commit(monkeypatch):
     surface = CostSurface.from_models("m5_ultra_80c", {"model": llama3_8b(codec="q4_g64")},
                                       runtime="m4_direct")

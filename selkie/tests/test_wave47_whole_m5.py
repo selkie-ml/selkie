@@ -31,7 +31,7 @@ CLEAN = dict(verified_zero=True, allocation_count=2, verify_zero_status=0,
 
 
 def plan(runtime, *chunks):
-    return runtime.server.plan_tick(0., primary_demand=GPU, bg_candidates=chunks)
+    return runtime.server.plan_tick(0., primary_demand=GPU, manual_job_ids=("a", "b"), bg_candidates=chunks)
 
 
 def test_cpu_admission_workers_and_lifecycle():

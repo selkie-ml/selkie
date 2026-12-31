@@ -243,6 +243,14 @@ def test_direct_append_and_mask():
     assert not ref["v_out"][5].any()
     for k, x in _pallas(p, a).items():
         np.testing.assert_array_equal(x, ref[k])
+    for slots, error in (([4, -2, 1], "bounds"), ([4, 4, 1], "collision")):
+        with pytest.raises(ValueError, match=error):
+            _pallas(p, dict(a, slots=np.array(slots, np.int32)))
+    kernel = emit_program(p, "cuda")
+    check, body = kernel.stages
+    assert check.kind == "scatter_validate" and check.grid_dims == (1, 1, 1)
+    assert body.grid_dims == site.grid
+    assert "== -1) continue;" in kernel.source and "[0] != 0) return;" in kernel.source
 
 
 @pytest.mark.parametrize("d", [2048, 4096, 8192, 16384])
@@ -360,7 +368,7 @@ def test_tpu_union():
 def test_emitted_arithmetic_on_cpu(tmp_path):
     """Execute the generated C++ with the repository's CPU shuffle/barrier simulator."""
     sim = HOST_SIM.replace('#include "mock.h"', '').replace("waves[4]", "waves[8]").replace(
-        "lanes[128]", "lanes[256]")
+        "lanes[2][128]", "lanes[2][256]")
     source = [MOCK_HEADER.replace("#pragma once", "#define __constant__ const"), sim]
     main = ["int main() {"]
     payload, expected = bytearray(), []

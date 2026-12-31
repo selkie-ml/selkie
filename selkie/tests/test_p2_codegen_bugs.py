@@ -354,8 +354,11 @@ def test_gather_oob_guard_and_storage_types(tmp_path):
                        else np.array([[np.nan, -4], [1, 2], [7, 8]], np.float32))
     p = g.program()
     src = emit_program(p, "cuda").source
+    # The row is uniform and validated once. Only the column load is conditional.
+    row = re.search(r"int (v\d+) = b_rows\[.*?\];", src)[1]
+    assert f"if ({row} < 0 || {row} >= 3) return;" in src
     for dtype in ("f32", "i32", "bf16"):
-        assert re.search(r"if \((v\d+) >= 0 && \1 < 2\) \{[^{}]*b_rows\[[^{}]*b_" + dtype + r"\[", src)
+        assert re.search(r"if \((v\d+) >= 0 && \1 < 2\) \{[^{}]*b_" + dtype + r"\[\(" + row + r"\)", src)
     for got in (eval_subgraph_fp64(p, data), _pallas(p, data), _cuda(tmp_path, p)(data)):
         for dtype in ("f32", "i32", "bf16"):
             actual = got["out_" + dtype]

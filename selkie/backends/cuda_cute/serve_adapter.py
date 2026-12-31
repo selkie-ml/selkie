@@ -209,8 +209,9 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
     if kernel_profile is not None:
         pure_decode.profile_config(kernel_profile)
     checks = BackendChecks("cuda_cute", "CUDA")
-    if quant not in ("auto", "bf16", "fp16", "q4", "q4_g64", "awq", "compressed_tensors", "gptq"):
-        raise checks.error(f"does not support --quant {quant}", "a supported CUDA checkpoint format",
+    formats = ("auto", "bf16", "fp16", "q4", "q4_g64", "awq", "compressed_tensors", "gptq")
+    if quant not in formats:
+        raise checks.error(f"does not support --quant {quant}", "--quant " + ", ".join(formats),
                            "Use --quant auto to select the checkpoint format.")
     path = Path(model_path)
     with ExitStack() as resources:
@@ -225,7 +226,8 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
         with checks.require(
             f"cannot use config.json with model_type={config.get('model_type')!r}, "
             f"architectures={config.get('architectures')!r}",
-            "dense floating-point or AWQ Llama/Qwen, or symmetric INT4 Qwen3MoE with full attention and RoPE",
+            "dense floating-point or AWQ llama, qwen2 or qwen3, or symmetric INT4 qwen3_moe "
+            "with SiLU, full attention and full RoPE",
             "Select a supported causal LM and a compatible --quant option.",
         ):
             decoder = _layout(config)

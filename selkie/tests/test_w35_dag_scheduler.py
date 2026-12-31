@@ -86,7 +86,7 @@ def _scratch_sources(plan, scratch):
 
 @pytest.fixture(scope="module")
 def qwen3():
-    bundle = compile_model_metal4(models.qwen3_30b_a3b(), buckets=(1,))
+    bundle = compile_model_metal4(models.qwen3_30b_a3b(), buckets=(1,), enable_glue=False)
     plan, = bundle.named_plans["target_ar"]
     annotated = bytespan_annotator.annotate_plan_bytespans(plan, layout_map=bundle.logical_slot_map)
     return plan, annotated
@@ -132,7 +132,7 @@ def test_qwen3_schedule_and_warm_median(qwen3):
 
 
 def test_llama3_rotary_relocation():
-    bundle = compile_model_metal4(models.llama3_8b(), buckets=(1,))
+    bundle = compile_model_metal4(models.llama3_8b(), buckets=(1,), enable_glue=False)
     plan, = bundle.named_plans["target_ar"]
     _counts(plan, epochs=393, raw=360, war=32)
     annotated = bytespan_annotator.annotate_plan_bytespans(plan, layout_map=bundle.logical_slot_map)

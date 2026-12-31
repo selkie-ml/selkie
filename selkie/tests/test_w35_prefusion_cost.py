@@ -387,9 +387,8 @@ def test_late_sibling_choice_and_real_fences():
     assert len(guided.ops) == 16
     assert {"fanout_linear", "dense_swiglu"} <= {f.pattern for f in early.ops}
     for model, expected, graph in ((spec, 23, legacy), (plain, 19, guided)):
-        # The unchanged backend can compile both structural partitions
-        # directly by retaining or removing the optional scheduling hints.
-        compiled = sk.compile_model_metal4(model, ar_inplace=False)
+        # Measure sibling partitioning before optional glue contracts launches.
+        compiled = sk.compile_model_metal4(model, ar_inplace=False, enable_glue=False)
         assert compiled.graph.ops == graph.ops
         assert sum(isinstance(op, LaunchNode) for e in compiled.execution_plan.epochs
                    for op in e.ops) == expected

@@ -378,7 +378,7 @@ def schedule_program(program, target):
         if pallas or vmem:
             target.check_vmem(vmem)
         grid_y = spec.split_factor if kind == "split_partials" else 1
-        if heads and not pallas:
+        if heads and not pallas and not dispatch.validation:
             grid_y = ceil((d["h"] + 2 * d["k"]) / 4)
         grid_x = 1 if dispatch.histogram or dispatch.validation else d["m"]
         if has_scatter and not pallas and dispatch.partial is not None and _has_indexed_load(ops, ids):
@@ -1202,6 +1202,8 @@ class _CEmitter:
             for flag in invalid_rows:
                 self.put(f"if (work_{flag}[i]) {{ {word} = 1; break; }}")
             slot = self.expr(key, {"m": "i"})
+            if self.s.program.row_schedule == "head_local":
+                self.put(f"if ({slot} == -1) continue;")
             self.begin(f"if ({slot} < 0 || {slot} >= {capacity})")
             self.put(f"{word} = 1;")
             self.put("break;")
@@ -1286,6 +1288,8 @@ class _CEmitter:
                 self.cache[key, ("row", "head")] = total
             row = "row"
             if store.index:
+                status = self.s.scatter_status[store.tensor.name]
+                self.put(f"if (work_{status}[0] != 0) return;")
                 row = self.expr(store.index, ctx)
                 self.put(f"if ({row} < 0 || {row} >= {self.d['c']}) return;")
             self.begin(f"for (int j = l; j < {width}; j += 32)")
@@ -1430,6 +1434,7 @@ class _CEmitter:
             self.put(f"if (work_{flag}[row]) return;")
         for j in ids:
             used.update(self.s.program.dependencies(self.ops[j]))
+        checked_rows = set()
         for i in ids:
             n = self.ops[i]
             if i == dispatch.partial:
@@ -1446,7 +1451,10 @@ class _CEmitter:
                 continue
             if kind == "Load" and n.index:
                 idx = self.expr(n.index, {"m": "row"})
-                self.put(f"if ({idx} < 0 || {idx} >= {self.d[n.tensor.axes[0]]}) return;")
+                limit = self.d[n.tensor.axes[0]]
+                if (idx, limit) not in checked_rows:
+                    self.put(f"if ({idx} < 0 || {idx} >= {limit}) return;")
+                    checked_rows.add((idx, limit))
             slots = _slots(n, self.v)
             if not slots:
                 continue

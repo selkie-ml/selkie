@@ -152,10 +152,12 @@ def pack(x):
 """
 
 _SCATTER = """
-def scatter(rows, slots, capacity, active_m):
+def scatter(rows, slots, capacity, active_m, masked_slots):
     # A zero row supplies unoccupied slots. Only active, in-range slots match.
     pos = jnp.arange(rows.shape[0], dtype=jnp.int32)
     active = pos < active_m
+    if masked_slots:
+        active = active & (slots != -1)
     bad = jnp.any(active & ((slots < 0) | (slots >= capacity)))
     match = active & (slots == jnp.arange(capacity, dtype=jnp.int32)[:, None])
     collision = jnp.any(jnp.sum(match, axis=1) > 1)
@@ -598,7 +600,8 @@ class _Emitter:
         if n.index:
             idx = f"jnp.where(valid, {_ref(n.index)}, -1)[:, None]"
             slots = self.output(idx, (self.rows, self.tile_k), 1, "jnp.int32")
-            rows = f"scatter({rows}, {slots}[:, 0], {self.d[t.axes[0]]}, active_m)"
+            masked = self.s.program.row_schedule == "head_local"
+            rows = f"scatter({rows}, {slots}[:, 0], {self.d[t.axes[0]]}, active_m, {masked})"
         self.finish[t.name] = f"{t.name!r}: {rows}"
 
     def emit(self, name):

@@ -373,6 +373,7 @@ class UnifiedWholeChipServer:
 
     def plan_tick(
         self, now_ms: float, *, primary_demand: WorkloadDemand | None = None,
+        manual_job_ids: Sequence[str] = (),
         sibling_demand: WorkloadDemand | None = None, sibling_jobs: Sequence[Job] = (),
         sibling_mergeable: bool = False, merged_solo_ms: float | None = None,
         bg_candidates: Sequence[BackgroundChunkPlan] = (), use_ragged_kkt: bool = False,
@@ -382,8 +383,18 @@ class UnifiedWholeChipServer:
             raise RuntimeError("server is quarantined")
         if active_ram_bytes < 0 or primary_ram_bytes < 0:
             raise ValueError("negative resident memory")
+        # Coarse prefill/decode and verify/draft callbacks own their request IDs.
+        # Bind them at admission so receipt validation never trusts returned IDs.
+        if manual_job_ids:
+            if (self.scheduler is not None or use_ragged_kkt or primary_demand is None
+                    or sibling_demand is not None or isinstance(manual_job_ids, str)
+                    or any(not isinstance(j, str) or not j for j in manual_job_ids)
+                    or len(set(manual_job_ids)) != len(manual_job_ids)):
+                raise ValueError("expected distinct manual job IDs for a single explicit demand")
         primary = self._primary(now_ms, primary_demand, sibling_demand, sibling_jobs, sibling_mergeable,
                                 merged_solo_ms, use_ragged_kkt, primary_ram_bytes, allow_branching)
+        if manual_job_ids:
+            primary = replace(primary, job_ids=tuple(manual_job_ids))
         base = primary.overlap_window()
         schedule = primary.schedule_decision
         ht = self.fabric.handoff_timeslice_us / 1000
