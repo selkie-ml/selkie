@@ -31,9 +31,12 @@ def verify_cuda_dims(*dims):
             "expected positive int32 dimensions")
 
 
-def verify_cuda_flash(h, kv, hd, kv_codec):
+def verify_cuda_flash(h, kv, hd, kv_codec, *, d_v=None):
     verify_cuda_dims(h, kv, hd)
-    require(kv_codec in ("fp8", "fp8_e4m3fn", "bf16") and h % kv == 0 and hd <= 512,
+    if d_v is not None:
+        verify_cuda_dims(d_v)
+    require(kv_codec in ("fp8", "fp8_e4m3fn", "bf16") and h % kv == 0
+            and (hd if d_v is None else d_v) <= 512,
             "expected FP8 or BF16 grouped heads with HD <= 512")
 
 
@@ -135,6 +138,8 @@ class CudaLaunch:
     arch: str = ""
     policy: LaunchPolicy = LaunchPolicy()
     weight_layouts: tuple[tuple[str, str], ...] = ()
+    route: str = ""
+    workspace_bytes: int = 0
 
 
 def cuda_tile_geometry(shape, tile, width):
@@ -148,7 +153,7 @@ def cuda_tile_geometry(shape, tile, width):
 
 
 def _physical_kernels(op, schedule, batch, steps, widths, weights, arch, flash_splits, *,
-                      input_dtypes=None):
+                      input_dtypes=None, decode_route: str = "split"):
     """Expand one logical operation into its ordered CUDA dispatches."""
     def kernel(name, shape, suffix="", split=1):
         name = "selkie_" + name
@@ -217,9 +222,16 @@ def _physical_kernels(op, schedule, batch, steps, widths, weights, arch, flash_s
         require(tuple(widths.get(x) for x in op.inputs[:3]) == (q, kv, kv)
                 and len(op.outputs) == 1 and op.outputs[0].shape[-1] == q,
                 "invalid CUDA grouped attention widths")
+        require(decode_route in ("direct", "split"), "invalid decode route")
         shape = rows, attrs["H"], flash_splits
-        yield kernel("flash_decode", shape)
-        yield kernel("flash_merge", shape, ".merge")
+        decode = kernel("flash_decode", shape)
+        if decode_route == "direct":
+            require(flash_splits == 1, "direct decode requires one split")
+            yield replace(decode, route="direct")
+        else:
+            workspace = rows * attrs["H"] * flash_splits * (attrs["HD"] + 2) * 4
+            yield replace(decode, route="split", workspace_bytes=workspace)
+            yield replace(kernel("flash_merge", shape, ".merge"), route="split", workspace_bytes=workspace)
     elif op.op is OpKind.CausalConv:
         require(len(op.outputs) == 1 and attrs["taps"] == 4 and attrs.get("dilation", 1) in (1, 3),
                 "unsupported CUDA convolution dimensions")
@@ -277,7 +289,8 @@ def cuda_row_positions(active, bucket, ctx, max_ctx):
     return positions
 
 
-def cuda_launches(plan, arch, bucket_m, flash_splits, profile=None, *, policies=None):
+def cuda_launches(plan, arch, bucket_m, flash_splits, profile=None, *, policies=None,
+                  decode_route: str = "split"):
     """Expand and check every stage before admitting or recording a CUDA graph."""
     verify_cuda_launch(arch, bucket_m, flash_splits)
     model = plan.model
@@ -293,7 +306,8 @@ def cuda_launches(plan, arch, bucket_m, flash_splits, profile=None, *, policies=
         tile = policy.attention
         splits = tile.kv_splits if tile else flash_splits
         stages = tuple(_physical_kernels(op, schedule, model.max_batch, bucket_m,
-                                         widths, weights, arch, splits, input_dtypes=dtypes))
+                                         widths, weights, arch, splits, input_dtypes=dtypes,
+                                         decode_route=decode_route))
         layouts = tuple((weights[n].codec, weights[n].scale_dtype) for n in op.weights)
         if op.op is OpKind.Linear and layouts[0][0] in CUDA_BLOCK_GROUPS:
             codec, scale = layouts[0]

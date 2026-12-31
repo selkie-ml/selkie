@@ -19,6 +19,7 @@ from ..sim import (GuardrailReport, HeteroBoundary, HeteroOp, HeteroProgram, Het
                    _tile_quanta, chain_cout_shards, pool_supports_op, predict_chain_region,
                    predict_column_shard, predict_pool_op, simulate_heterogeneous)
 from ..target import TargetProfile
+from .gqa_flash_decode import DecodeResources, select_split_kv
 
 __all__ = (
     "AttentionTilingPlan", "CommandBufferModePlan", "HardwareLoweringPlan", "MoeDispatchPlan",
@@ -26,6 +27,7 @@ __all__ = (
     "SyncEdgeQuery", "SyncStrategy", "SyncStrategyDecision",
     "enumerate_sync_strategies", "select_sync_strategy",
     "check_hardware_guardrails", "select_attention_splits", "select_attention_tiling",
+    "live_decode_resources", "select_split_kv",
     "select_command_buffer_mode", "select_moe_dispatch", "select_spatial_overlap",
     "select_superpage_arena", "select_unpack_mode", "solve_hardware_plan",
     "HeterogeneousPlan", "extract_hetero_ops", "partition_heterogeneous",
@@ -264,6 +266,34 @@ def select_moe_dispatch(profile_or_hw: TargetProfile | HardwareKnowledge, *,
             if integer > wider:
                 precision = "w4a8"
     return MoeDispatchPlan("pipelined_fused", precision)
+
+
+def live_decode_resources(profile_or_hw: TargetProfile | HardwareKnowledge, *,
+                          driver_l2_bytes=None, driver_n_cu=None, occ_actual=None,
+                          threads_per_cta=128) -> DecodeResources:
+    """Use the outer cache and main memory read rates, with per-launch driver facts."""
+    hw = profile_or_hw.knowledge if isinstance(profile_or_hw, TargetProfile) else profile_or_hw
+    cache, main = hw.memory.outer_cache(), hw.memory.main_level()
+    if type(threads_per_cta) is not int or threads_per_cta <= 0:
+        raise ValueError("expected positive threads_per_cta")
+
+    def live(field, override):
+        if override is not None:
+            return override
+        for source in (profile_or_hw, hw, hw.execution, cache):
+            value = getattr(source, field, None)
+            if value is not None:
+                return value
+        return None
+
+    # Without a cache both sides of the bandwidth interpolation use the main rate.
+    return DecodeResources(
+        n_cu=hw.execution.cores, occ_target=max(1, min(4, hw.execution.max_threads_per_core // threads_per_cta)),
+        l2_bytes=cache.full_hit_bytes if cache else 1, dram_gbps=main.read_gbs,
+        l2_gbps=cache.read_gbs if cache else main.read_gbs, threads_per_cta=threads_per_cta,
+        arch=hw.schedule_arch or getattr(profile_or_hw, "resolved_schedule_arch", ""),
+        driver_l2_bytes=live("driver_l2_bytes", driver_l2_bytes),
+        driver_n_cu=live("driver_n_cu", driver_n_cu), occ_actual=live("occ_actual", occ_actual))
 
 
 def select_attention_splits(profile_or_hw: TargetProfile | HardwareKnowledge, *,
