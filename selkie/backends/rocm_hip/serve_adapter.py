@@ -8,7 +8,47 @@ from pathlib import Path
 
 import numpy as np
 
+from selkie.rope import RoPESpec
 from selkie.serve.engine import BackendChecks, LogitsEngine
+
+
+def _validate_hip_rope(config, shape):
+    """Every declaration must agree with the fixed, unscaled native kernel."""
+    spec = RoPESpec("neox", shape.hd, shape.hd, shape.theta)
+    expected = {
+        "head_dim": spec.head_dim, "rotary_dim": spec.rotary_dim,
+        "rope_theta": spec.theta, "rms_norm_eps": shape.eps,
+        "partial_rotary_factor": 1., "factor": 1., "attention_factor": 1.,
+    }
+    nested = {}
+    for name in ("config", "rope_parameters", "rope_scaling"):
+        values = config if name == "config" else config.get(name)
+        if values is None:
+            continue
+        if not isinstance(values, dict):
+            raise ValueError(f"{name} must be an object or null")
+        for key in ("rope_type", "type"):
+            if values.get(key, "default") not in ("default", "base"):
+                raise ValueError(f"HIP requires unscaled RoPE, got {name}.{key}={values[key]!r}")
+        if values.get("rope_traditional", False) is not False:
+            raise ValueError(f"{name}.rope_traditional must be boolean false for NeoX pairing")
+        for key in ("rope_layout", "rope_pairing"):
+            if values.get(key, spec.layout) != spec.layout:
+                raise ValueError(f"{name}.{key} must be {spec.layout!r} for HIP")
+        for key, target in expected.items():
+            value = values.get(key, target)
+            types = (int,) if key in ("head_dim", "rotary_dim") else (int, float)
+            if type(value) not in types or value != target:
+                raise ValueError(f"{name}.{key} must match {target} for this HIP checkpoint")
+        for key in ("low_freq_factor", "high_freq_factor", "beta_fast", "beta_slow",
+                    "original_max_position_embeddings", "mrope_section", "truncate"):
+            if key in values:
+                raise ValueError(f"{name}.{key} is unsupported for unscaled HIP RoPE")
+        if name != "config":
+            for key in values.keys() - {"rope_type", "type"}:
+                if nested.setdefault(key, values[key]) != values[key]:
+                    raise ValueError(f"conflicting rope_parameters and rope_scaling for {key}")
+    return spec
 
 
 def _checkpoint_shape(directory, max_model_len, checks=None):
@@ -28,24 +68,25 @@ def _checkpoint_shape(directory, max_model_len, checks=None):
             "hidden_size": shape.d,
             "num_attention_heads": shape.heads,
             "num_key_value_heads": shape.kv,
-            "head_dim": shape.hd,
             "vocab_size": shape.vocab,
             "moe_intermediate_size" if shape.experts else "intermediate_size": shape.f,
             "num_experts": shape.experts,
             "num_experts_per_tok": shape.top,
-            "rms_norm_eps": shape.eps,
-            "rope_theta": shape.theta,
         }
-        if any(config.get(key, value) != value for key, value in fields.items()):
+        if any(type(config.get(key, value)) is not type(value) or config.get(key, value) != value
+               for key, value in fields.items()):
             continue
         if directory.name in (name, shape.folder) or config.get("architectures") or fields.keys() & config.keys():
             matches.append(shape)
-    if len(matches) != 1 or config.get("rope_scaling") or config.get("use_sliding_window"):
+    if len(matches) != 1 or config.get("use_sliding_window"):
         raise ValueError(f"Unsupported checkpoint in config.json with model_type={config.get('model_type')!r}, "
                          f"architectures={config.get('architectures')!r}, hidden_size={config.get('hidden_size')!r}")
+    _validate_hip_rope(config, matches[0])
     # The prefill grid uses one y block per prompt token.
-    limit = min(65535, config.get("max_position_embeddings", 40960 if matches[0].qk_norm else 8192))
-    checks.model_len(max_model_len, limit)
+    limit = config.get("max_position_embeddings", 40960 if matches[0].qk_norm else 8192)
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("max_position_embeddings must be a positive integer")
+    checks.model_len(max_model_len, min(65535, limit))
     return matches[0]
 
 
