@@ -5,7 +5,7 @@
 **Selkie compiles model graphs to native accelerator kernels so they run fast across platforms.**
 
 <p align="center">
-  <img src="site/assets/charts/bench_inferencex_pareto.png" alt="4-bit Qwen3-8B Pareto Frontier across MI300X, B300 MIG, M5 Ultra, and L4" width="840">
+  <img src="site/assets/charts/bench_inferencex_pareto.png" alt="AMD MI300X · 4-bit Qwen3-8B Pareto Frontier (Selkie vs SGLang vs vLLM)" width="840">
 </p>
 
 1. **Fast local LLM inference.** Run open-weight models at hardware limits on Apple Silicon, AMD MI300X, and NVIDIA GPUs via a drop-in OpenAI-compatible server (`selkie serve`) with zero extra HTTP/tokenizer dependencies and zero PyTorch runtime requirement on native Metal 4 or pure-HIP `gfx942`. Speedups come from cross-op subgraph fusion, `ByteSpan` sync/dispatch elimination, targeted quantization (NVFP4, FP8, INT8, Q4), SoC multi-engine unison, and `0.0 mBPB` KL speculative decoding.
