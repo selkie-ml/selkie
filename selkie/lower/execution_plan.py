@@ -318,20 +318,6 @@ def _check_cache_lines(plan, epoch, line_bytes, proofs=None, *, pairs=()):
                              line_bytes, pairs=pairs, epoch_id=epoch.epoch_id)
 
 
-def _launch_effects(plan, epoch, kernels, effects, proofs, *, profile=None):
-    launches, ranges = [], []
-    for op in epoch.ops:
-        expanded = [] if epoch.concurrent else None
-        current = _launch_bindings(plan, op, kernels, expanded=expanded, profile=profile)
-        if epoch.concurrent:
-            ranges.append((op.op_id, expanded))
-        effects.extend(current)
-        launches.append((op.pdl_overlap, current))
-    if epoch.concurrent:
-        _check_concurrent_ranges(plan, ranges, proofs)
-    return launches
-
-
 def _check_epoch(plan, epoch, op_ids):
     require(type(epoch) is EpochStep and type(epoch.epoch_id) is int
             and type(epoch.concurrent) is bool and type(epoch.pre_barrier) is BarrierKind

@@ -16,7 +16,7 @@ from .hw_knowledge import (CalibrationPoint, ChainLaw, EngineBinding, EngineLink
                            _cache_level, _legacy_matrix_atoms, _mma_rate_key, _vmem_levels,
                            hw_from_legacy_profile, hw_from_nvidia_table, reference_hw_knowledge)
 from .schedule import (NVIDIA_ARCHES, SM103_SKU_ALIASES, _nvidia_table, _sm103_sku,
-                       is_schedule_arch, load_nvidia_table, schedule_arch)
+                       is_schedule_arch, load_nvidia_table, load_v4, schedule_arch)
 
 
 def _positive_int(*values):
@@ -701,8 +701,11 @@ def _projection(sku, cores, dies, arch, ram_gib, mib, read, write, rw, cache, al
     sweep = tuple((int(size * 2**20), cache if size <= mib else read)
                   for size in sorted({2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, mib}))
     sm80 = arch == "sm80"
+    max_vgprs = 255 if sm80 else 128
+    if arch == "apple9":
+        max_vgprs = load_v4(sku).max_vgprs
     profile = TargetProfile(
-        key, 32, 1024, 163840 if sm80 else 32768, 255 if sm80 else 128,
+        key, 32, 1024, 163840 if sm80 else 32768, max_vgprs,
         64 if sm80 else 31, int(ram_gib * 2**30), False, read, write, rw, int(mib * 2**20), cache,
         sweep, alu, tuple(zip(("s8_16x64x256", "s8_32x64x128", "bf16_32x64x128"), matrix)),
         coherent, issue, drain, 0. if sm80 else .05, switch, 1. if sm80 else 0.,
