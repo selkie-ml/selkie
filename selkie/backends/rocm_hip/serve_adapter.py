@@ -58,24 +58,25 @@ def _checkpoint_shape(directory, max_model_len, checks=None):
     checks = checks or BackendChecks("rocm_hip", "ROCm HIP")
     config = checks.config(directory).copy()
     # Normalize all explicit theta values before matching the fixed kernel shapes.
-    thetas = [config.pop("rope_theta", None)]
+    # A checkpoint can leave all three optional RoPE declarations unset.
+    if all(key in config and config[key] is None for key in ("rope_theta", "rope_parameters", "rope_scaling")):
+        del config["rope_theta"]
+    thetas = [config["rope_theta"]] if "rope_theta" in config else []
     for key in ("rope_parameters", "rope_scaling"):
         rope = config.get(key)
         if rope is not None:
             if not isinstance(rope, dict):
                 raise ValueError(f"Expected an object for {key}")
-            if key == "rope_parameters" and any(
-                rope.get(field, "default") not in ("default", "base") for field in ("rope_type", "type")
-            ):
-                raise ValueError("Unsupported rope_parameters scaling")
-            thetas.append(rope.get("rope_theta"))
+            if "rope_theta" in rope:
+                thetas.append(rope["rope_theta"])
     for value in thetas:
-        if value is not None:
-            if type(value) not in (int, float) or not 0 < value < float("inf"):
-                raise ValueError("Invalid rope_theta")
-            if "rope_theta" in config and value != config["rope_theta"]:
-                raise ValueError("Conflicting rope_theta values")
-            config["rope_theta"] = value
+        if type(value) not in (int, float) or not 0 < value < float("inf"):
+            raise ValueError("Invalid rope_theta")
+        if value != thetas[0]:
+            raise ValueError("Conflicting rope_theta values")
+    scaling = config.get("rope_scaling")
+    if scaling and not ("type" in scaling or "rope_type" in scaling):
+        raise ValueError("rope_scaling requires an explicit unscaled RoPE type")
 
     matches = []
     for name, shape in MODELS.items():
