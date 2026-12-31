@@ -123,15 +123,16 @@ class _CudaEngine(LogitsEngine):
                 yield from events
 
     @contextmanager
-    def episode(self, prompt_len: int, capacity: int):
+    def episode(self, prompt_len: int, capacity: int, *, batch_size=None, **options):
         with self._driver.lock:
             if self._closed:
                 raise RuntimeError("CUDA engine is closed")
             if capacity > self.info.max_model_len:
                 raise ValueError("invalid KV cache range")
             self._driver.bind()
-            session = native.Episode(self._driver, self._decoder, self._weights, capacity,
-                                     prompt_len, self.info.vocab_size)
+            args = (self._driver, self._decoder, self._weights, capacity, prompt_len, self.info.vocab_size)
+            session = (native.Episode(*args, **options) if batch_size is None else
+                       native.BatchEpisode(*args, batch_size, **options))
             self._episodes.add(session)
         try:
             yield session
@@ -215,7 +216,7 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
                             "one .safetensors file or model.safetensors.index.json and all listed shards",
                             "Check the shard names, tensor shapes and dtypes against config.json."):
             weights = native.load_weights(driver, path, decoder, bf16, quant == "q4_g64")
-        with checks.require("cannot initialize kernels", "CUDA toolkit with NVRTC or nvcc",
+        with checks.require("cannot initialize kernels", "CUDA toolkit with NVRTC",
                             "Check CUDA_HOME, toolkit headers and GPU architecture support."):
             driver.prepare(decoder, bf16)
         return _CudaEngine(tokenizer, model_path, driver, decoder, weights, resources, quant=quant,

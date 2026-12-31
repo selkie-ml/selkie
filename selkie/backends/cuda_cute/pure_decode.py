@@ -1,0 +1,570 @@
+"""NVRTC decode specializations. All pointers, including scratch, are graph arguments."""
+
+AWQ_MODES = ("baseline", "fp32_hoist", "h2_w", "h2", "h2_row")
+EPILOGUES = ("qkv", "gate_up_swiglu", "residual")
+
+
+def linear_name(mode, epilogue, tile):
+    prefix = ("awq_panel_gemv" if tile == 1 else "awq_panel_gemm") if mode else "gemv"
+    return f"{prefix}_{epilogue}" + (f"_{mode}" if mode else "") + (f"_b{tile}" if tile > 1 else "")
+
+
+def _variants():
+    for tile in (1, 4, 16):
+        for mode in (None, *AWQ_MODES):
+            if not mode and tile == 16:
+                continue
+            for epilogue in EPILOGUES:
+                if mode and tile > 1 and epilogue == "gate_up_swiglu":
+                    epilogue = "gate_up"
+                yield linear_name(mode, epilogue, tile), tile, mode, epilogue
+
+
+KERNELS = ("embed_lookup_batch", "angles_batch", "rmsnorm_fast", "qknorm_rope_kv_append", "attention_decode_fast",
+           "merge_fast", "argmax_fast", "argmax_finish", "gemv_batch_b4", "gemv_batch_b16",
+           *(name for name, *_ in _variants()))
+
+
+def source(bf16, pair_packed=False):
+    # Instantiate named entry points so profiles identify both math and fusion.
+    kernels = []
+    for name, tile, mode, epilogue in _variants():
+        math = mode.upper() if mode else "DENSE"
+        bounds = ""
+        if mode == "h2_w" and tile > 1 and pair_packed and (tile == 4 or epilogue != "qkv"):
+            bounds = f"__launch_bounds__(128,{5 if tile == 4 else 4}) "
+        kernels.append(f'extern "C" __global__ void {bounds}{name}(PROJECTION_ARGS) {{\n'
+                       f'    project<{tile},{math},{epilogue.upper()}>(PROJECTION_INPUTS);\n}}')
+    return (f"#define IS_BF16 {int(bf16)}\n" + _LOAD + _DOT + _PROJECTION +
+            "\n".join(kernels) + _POINTWISE + _ATTENTION)
+
+
+_LOAD = r"""
+__device__ __forceinline__ uint4 stream_weight(const uint4* p) {
+    uint4 v;
+    asm("ld.global.cs.nc.v4.u32 {%0,%1,%2,%3},[%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ __half2 half_bits(unsigned bits) {
+    return *reinterpret_cast<__half2*>(&bits);
+}
+__device__ __forceinline__ __half2 biased_digits(unsigned word) {
+    unsigned bits;
+    asm("lop3.b32 %0,%1,0x000f000f,0x64006400,0xea;" : "=r"(bits) : "r"(word));
+    return half_bits(bits);
+}
+__device__ __forceinline__ float2 pair_float(const uint4& a, int i) {
+#if IS_BF16
+    return __bfloat1622float2(((const __nv_bfloat162*)&a)[i]);
+#else
+    return __half22float2(((const __half2*)&a)[i]);
+#endif
+}
+"""
+
+_DOT = r"""
+enum Math { DENSE, BASELINE, FP32_HOIST, H2_W, H2, H2_ROW };
+struct Matrix {
+    const uint4* w;
+    const unsigned* zeros;
+    const uint2* scales;
+    const B* bias;
+};
+
+__device__ __forceinline__ float horizontal(__half2 v) {
+    float2 a=__half22float2(v);
+    return a.x+a.y;
+}
+
+template<int BM>
+__device__ __forceinline__ void dense_dot(const uint4 (&a)[BM], uint4 words, float (&s)[BM][1]) {
+    #pragma unroll
+    for(int i=0;i<4;++i) {
+        float2 w=pair_float(words,i);
+        #pragma unroll
+        for(int m=0;m<BM;++m) {
+            float2 x=pair_float(a[m],i);
+            s[m][0]=fmaf(x.y,w.y,fmaf(x.x,w.x,s[m][0]));
+        }
+    }
+}
+
+template<int BM, int MODE>
+__device__ __forceinline__ void panel_word(const uint4 (&a)[BM], uint4 words, unsigned zero,
+        uint2 scales, float (&sum)[BM][4], __half2 (&acc)[BM][4],
+        float (&dot)[BM][4], float (&sx)[BM]) {
+    if constexpr(MODE==BASELINE || MODE==FP32_HOIST) {
+        #pragma unroll
+        for(int c=0;c<8;++c) {
+            float v[BM];
+            #pragma unroll
+            for(int m=0;m<BM;++m) {
+                v[m]=float(((B*)&a[m])[c]);
+                sx[m]+=v[m];
+            }
+            #pragma unroll
+            for(int r=0;r<4;++r) {
+                unsigned word=((unsigned*)&words)[r]>>(4*awq_nibble(c));
+                float q=MODE==BASELINE ?
+                    q4_digit(word,(zero>>(8*r))&15)*float(((B*)&scales)[r]) : q4_digit(word);
+                #pragma unroll
+                for(int m=0;m<BM;++m) {
+                    if constexpr(MODE==BASELINE) sum[m][r]=fmaf(v[m],q,sum[m][r]);
+                    else dot[m][r]=fmaf(v[m],q,dot[m][r]);
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for(int c=0;c<4;++c) {
+            __half2 v[BM];
+            #pragma unroll
+            for(int m=0;m<BM;++m) {
+#if AWQ_PAIR
+                v[m]=((const __half2*)&a[m])[c];
+#else
+                const __half* h=(const __half*)&a[m];
+                v[m]=__halves2half2(h[c],h[c+4]);
+#endif
+            }
+            #pragma unroll
+            for(int r=0;r<4;++r) {
+                unsigned z=(zero>>(8*r))&15;
+                __half2 d=__hsub2(biased_digits(((unsigned*)&words)[r]>>(4*c)),
+                                 half_bits(0x64006400u+z*0x10001u));
+                #pragma unroll
+                for(int m=0;m<BM;++m) acc[m][r]=__hfma2(v[m],d,acc[m][r]);
+            }
+        }
+    }
+}
+
+// With G128, XOR reductions replicate each group's dot across its half warp.
+// Only one cross-half addition is needed at the end of the K loop.
+template<int BM, int MODE>
+__device__ __forceinline__ void flush_group(unsigned zero, uint2 scales, float (&sum)[BM][4],
+        __half2 (&acc)[BM][4], float (&dot)[BM][4], float (&sx)[BM]) {
+    constexpr unsigned mask=0xffffffffu;
+    #pragma unroll
+    for(int m=0;m<BM;++m) {
+        if constexpr(MODE==FP32_HOIST && AWQ_GROUP==128) {
+            #pragma unroll
+            for(int i=8;i;i>>=1) sx[m]+=__shfl_xor_sync(mask,sx[m],i);
+        }
+        #pragma unroll
+        for(int r=0;r<4;++r) {
+            float v;
+            if constexpr(MODE==FP32_HOIST) {
+                v=dot[m][r];
+                if constexpr(AWQ_GROUP==128) {
+                    #pragma unroll
+                    for(int i=8;i;i>>=1) v+=__shfl_xor_sync(mask,v,i);
+                }
+                v=fmaf(-float((zero>>(8*r))&15),sx[m],v);
+            } else {
+                __half2 h=acc[m][r];
+                if constexpr(MODE==H2) {
+                    #pragma unroll
+                    for(int i=8;i;i>>=1) {
+                        unsigned bits=*(unsigned*)&h;
+                        h=__hadd2(h,half_bits(__shfl_xor_sync(mask,bits,i)));
+                    }
+                }
+                v=horizontal(h);
+            }
+            sum[m][r]=fmaf(float(((B*)&scales)[r]),v,sum[m][r]);
+        }
+    }
+}
+
+template<int BM, int MODE, int P=1>
+__device__ __forceinline__ void multiply(const uint4* x, const Matrix (&mat)[P], int p, int K,
+        int split, int splits, float (&sum)[P][BM][MODE==DENSE ? 1 : 4]) {
+    constexpr bool c4=MODE==H2_W;
+    constexpr int chunks=c4 ? 4 : (MODE==H2_ROW ? 16 : 1);
+    constexpr bool group_reduce=MODE==H2 || (MODE==FP32_HOIST && AWQ_GROUP==128);
+    int lane=threadIdx.x&31, cols=K>>3;
+    // A lane owns 64 FP32 running sums at B=16. Keep them in a bank-parallel
+    // layout, leaving registers for unpacked weights and the half2 dots.
+    constexpr bool shared=BM==16 && MODE!=BASELINE && MODE!=DENSE;
+    __shared__ volatile float running[shared ? BM*4 : 1][128];
+    if constexpr(shared) {
+        #pragma unroll
+        for(int i=0;i<BM*4;++i) running[i][threadIdx.x]=0.f;
+    }
+    // Pad a final half warp with zero activations so the shuffle mask stays
+    // constant even for an odd number of groups. Other modes need no padding.
+    constexpr int outer_unroll=MODE==DENSE && BM==1 ? 2 : 1;
+    #pragma unroll outer_unroll
+    for(int base=split*32*chunks;base<cols;base+=32*splits*chunks) {
+        // Eight G128 groups per warp, four lanes per group. Each load spans
+        // two full sectors, then advances by four words within the same group.
+        int j=base+(c4 ? (lane>>2)*16+(lane&3) : lane*chunks);
+        bool valid=j<cols;
+        if constexpr(group_reduce) j=valid ? j : 0;
+        else if(!valid) break;
+        int g=p*(K/AWQ_GROUP)+j/((AWQ_GROUP+7)/8);
+        unsigned zero[P];
+        uint2 scales[P];
+        __half2 acc[P][BM][4];
+        float dot[P][BM][4]={}, sx[P][BM]={};
+        if constexpr(MODE!=DENSE) {
+            #pragma unroll
+            for(int i=0;i<P;++i) {
+                zero[i]=mat[i].zeros[g];
+                scales[i]=mat[i].scales[g];
+                #pragma unroll
+                for(int m=0;m<BM;++m)
+                    for(int r=0;r<4;++r) acc[i][m][r]=half_bits(0u);
+            }
+        }
+        constexpr int unroll=BM>1 ? 1 : (c4 ? 4 : 2);
+        #pragma unroll unroll
+        for(int chunk=0;chunk<chunks;++chunk) {
+            int u=chunk*(c4 ? 4 : 1);
+            uint4 a[BM];
+            #pragma unroll
+            for(int m=0;m<BM;++m)
+                a[m]=valid ? x[m*cols+j+u] : uint4{};
+            // Gate and up share the same loaded activation tile.
+            #pragma unroll
+            for(int i=0;i<P;++i) {
+                uint4 words=stream_weight(mat[i].w+size_t(p)*cols+j+u);
+                if constexpr(MODE==DENSE) dense_dot(a,words,sum[i]);
+                else panel_word<BM,MODE>(a,words,zero[i],scales[i],sum[i],acc[i],dot[i],sx[i]);
+            }
+        }
+        if constexpr(MODE!=DENSE && MODE!=BASELINE) {
+            #pragma unroll
+            for(int i=0;i<P;++i) {
+                if constexpr(shared) {
+                    #pragma unroll
+                    for(int m=0;m<BM;++m)
+                        for(int r=0;r<4;++r) sum[i][m][r]=running[4*m+r][threadIdx.x];
+                }
+                flush_group<BM,MODE>(zero[i],scales[i],sum[i],acc[i],dot[i],sx[i]);
+                if constexpr(shared) {
+                    #pragma unroll
+                    for(int m=0;m<BM;++m)
+                        for(int r=0;r<4;++r) running[4*m+r][threadIdx.x]=sum[i][m][r];
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for(int i=0;i<P;++i) {
+        #pragma unroll
+        for(int m=0;m<BM;++m) {
+            #pragma unroll
+            for(int r=0;r<(MODE==DENSE ? 1 : 4);++r) {
+                float& v=sum[i][m][r];
+                if constexpr(shared) v=running[4*m+r][threadIdx.x];
+                if constexpr(group_reduce) v+=__shfl_xor_sync(0xffffffff,v,16);
+                else v=warp_sum(v);
+            }
+        }
+    }
+}
+"""
+
+_PROJECTION = r"""
+enum Epilogue { QKV, GATE_UP_SWIGLU, GATE_UP, RESIDUAL };
+#define MATRIX_ARGS(i) const uint4* w##i, const unsigned* z##i, const uint2* s##i, const B* b##i
+#define PROJECTION_ARGS const uint4* x, MATRIX_ARGS(0), MATRIX_ARGS(1), MATRIX_ARGS(2), \
+    B* y0, B* y1, B* y2, int N, int K, int KV, int tiles, int splits
+#define PROJECTION_INPUTS x,{w0,z0,s0,b0},{w1,z1,s1,b1},{w2,z2,s2,b2},y0,y1,y2,N,K,KV,tiles,splits
+
+__device__ __forceinline__ float biased(float v, const B* bias, int i) {
+    return bias ? float(B(float(B(v))+float(bias[i]))) : float(B(v));
+}
+
+template<int BM, int MODE, int OP>
+__device__ __forceinline__ void project(const uint4* x, Matrix a, Matrix b, Matrix c,
+        B* out, B* k, B* v, int N, int K, int KV, int tiles, int splits) {
+    constexpr int R=MODE==DENSE ? 1 : 4;
+    int tile=blockIdx.x%tiles, warp=threadIdx.x/32, lane=threadIdx.x&31;
+    int p=(blockIdx.x/tiles)*(blockDim.x/32)+warp;
+    int split=0;
+    if constexpr(OP==QKV) {
+        if(p>=N/R) {
+            p-=N/R;
+            bool value=p>=(KV/R)*splits;
+            if(value) p-=(KV/R)*splits;
+            a=value ? c : b;
+            out=value ? v : k;
+            split=p%splits;
+            p/=splits;
+            N=KV;
+        } else splits=1;
+    } else splits=1;
+    if constexpr(OP==GATE_UP) {
+        if(p>=N/R) {
+            p-=N/R;
+            a=b;
+            out=k;
+        }
+    }
+    if(p>=N/R) return;
+    x+=tile*BM*(K/8);
+    constexpr int P=OP==GATE_UP_SWIGLU ? 2 : 1;
+    Matrix mat[P];
+    mat[0]=a;
+    if constexpr(P==2) mat[1]=b;
+    float sums[P][BM][R]={};
+    multiply<BM,MODE,P>(x,mat,p,K,split,splits,sums);
+    auto& sum=sums[0];
+    if constexpr(OP==QKV && MODE!=DENSE) {
+        // Split only complete CTAs of KV panels. All their warps reach the barrier.
+        if(splits>1) {
+            __shared__ float partial[4][BM][R];
+            if(!lane) {
+                #pragma unroll
+                for(int m=0;m<BM;++m)
+                    for(int r=0;r<R;++r) partial[warp][m][r]=sum[m][r];
+            }
+            __syncthreads();
+            if(split) return;
+            #pragma unroll
+            for(int m=0;m<BM;++m)
+                for(int r=0;r<R;++r)
+                    for(int i=1;i<splits;++i) sum[m][r]+=partial[warp+i][m][r];
+        }
+    }
+    if(lane) return;
+    #pragma unroll
+    for(int m=0;m<BM;++m) {
+        #pragma unroll
+        for(int r=0;r<R;++r) {
+            int i=p*R+r, dst=(tile*BM+m)*N+i;
+            float y=sum[m][r];
+            if constexpr(OP==RESIDUAL)
+                out[dst]=B(float(out[dst])+(float(B(y))+(a.bias ? float(a.bias[i]) : 0.f)));
+            else if constexpr(OP==GATE_UP_SWIGLU) {
+                float g=biased(y,a.bias,i);
+                out[dst]=B((g/(1.f+expf(-g)))*biased(sums[P-1][m][r],b.bias,i));
+            } else out[dst]=B(biased(y,a.bias,i));
+        }
+    }
+}
+
+template<int BM>
+__device__ __forceinline__ void head_batch(const uint4* x, const uint4* w, float* logits,
+                                           int N, int K, int tiles) {
+    int tile=blockIdx.x%tiles, p=(blockIdx.x/tiles)*4+threadIdx.x/32;
+    if(p>=N) return;
+    float s[1][BM][1]={};
+    Matrix mat[1]={{w,nullptr,nullptr,nullptr}};
+    multiply<BM,DENSE>(x+tile*BM*(K/8),mat,p,K,0,1,s);
+    if(!(threadIdx.x&31)) {
+        #pragma unroll
+        for(int m=0;m<BM;++m) logits[(tile*BM+m)*N+p]=s[0][m][0];
+    }
+}
+#define HEAD_KERNEL(bm) extern "C" __global__ void gemv_batch_b##bm( \
+    const uint4* x, const uint4* w, float* logits, int N, int K, int tiles) { \
+    head_batch<bm>(x,w,logits,N,K,tiles); }
+HEAD_KERNEL(4)
+HEAD_KERNEL(16)
+"""
+
+_POINTWISE = r"""
+extern "C" __global__ void embed_lookup_batch(const uint4* w, const int* slot, uint4* x,
+                                               int count, int cols) {
+    int i=tid();
+    if(i<count) x[i]=w[size_t(slot[2*(i/cols)])*cols+i%cols];
+}
+extern "C" __global__ void angles_batch(const float* freq, const int* slot, float2* table, int count) {
+    int i=tid();
+    if(i<count) {
+        float phase=float(slot[2*(i/(D/2))+1])*freq[i%(D/2)];
+        sincosf(phase,&table[i].y,&table[i].x);
+    }
+}
+extern "C" __global__ void rmsnorm_fast(const uint4* x, const uint4* w, uint4* y, int d, float eps) {
+    __shared__ float partial[8];
+    int t=threadIdx.x, base=blockIdx.x*(d/8);
+    float sum=0;
+    for(int j=t;j<d/8;j+=256) {
+        uint4 v=x[base+j];
+        #pragma unroll
+        for(int i=0;i<8;++i) {
+            float a=float(((B*)&v)[i]);
+            sum=fmaf(a,a,sum);
+        }
+    }
+    sum=warp_sum(sum);
+    if(!(t&31)) partial[t/32]=sum;
+    __syncthreads();
+    if(t<32) {
+        float var=warp_sum(t<8 ? partial[t] : 0.f);
+        if(!t) partial[0]=rsqrtf(var/d+eps);
+    }
+    __syncthreads();
+    for(int j=t;j<d/8;j+=256) {
+        uint4 v=x[base+j], g=w[j];
+        #pragma unroll
+        for(int i=0;i<8;++i)
+            ((B*)&v)[i]=B(float(((B*)&v)[i])*partial[0]*float(((B*)&g)[i]));
+        y[base+j]=v;
+    }
+}
+
+// Each half warp handles one D=128 head. The two halves exchange values
+// after rounding the normalized vector to storage precision, as in prefill.
+__device__ __forceinline__ float sum16(float v) {
+    const unsigned mask=0xffffu<<(threadIdx.x&16);
+    #pragma unroll
+    for(int i=8;i;i>>=1) v+=__shfl_xor_sync(mask,v,i,16);
+    return v;
+}
+extern "C" __global__ void qknorm_rope_kv_append(uint4* q, const uint4* k, const uint4* v,
+        uint4* keys, uint4* values, const float2* table, const int* slot,
+        const uint4* qw, const uint4* kw, int H, int KV, int cap, float eps) {
+    int b=blockIdx.x/(H+KV), h=blockIdx.x%(H+KV), lane=threadIdx.x;
+    bool key=h>=H;
+    int src=(key ? b*KV+h-H : b*H+h)*16+lane;
+    size_t dst=key ? ((size_t(b)*KV+h-H)*cap+slot[2*b+1])*16+lane : src;
+    uint4 a=key ? k[src] : q[src];
+    if(key) values[dst]=v[src];
+    const uint4* weight=key ? kw : qw;
+    if(weight) {
+        uint4 g=weight[lane];
+        float ss=0.f;
+        #pragma unroll
+        for(int j=0;j<8;++j) {
+            float f=float(((B*)&a)[j]);
+            ss=fmaf(f,f,ss);
+        }
+        float scale=rsqrtf(sum16(ss)/128.f+eps);
+        #pragma unroll
+        for(int j=0;j<8;++j)
+            ((B*)&a)[j]=B(float(((B*)&a)[j])*scale*float(((B*)&g)[j]));
+    }
+    #pragma unroll
+    for(int j=0;j<8;++j) {
+        float2 cs=table[b*64+(lane&7)*8+j];
+        float a0=float(((B*)&a)[j]), a1=__shfl_xor_sync(0xffff,a0,8,16);
+        float x=__fmul_rn(a0,cs.x), y=__fmul_rn(a1,cs.y);
+        ((B*)&a)[j]=B(lane<8 ? __fsub_rn(x,y) : __fadd_rn(y,x));
+    }
+    (key ? keys : q)[dst]=a;
+}
+
+struct Candidate { float value; int index; };
+__device__ __forceinline__ void take(Candidate& a, float v, int i) {
+    if(v>a.value || (v==a.value && i<a.index)) a={v,i};
+}
+__device__ __forceinline__ Candidate best_warp(Candidate a) {
+    #pragma unroll
+    for(int i=16;i;i>>=1) take(a,__shfl_xor_sync(~0u,a.value,i),__shfl_xor_sync(~0u,a.index,i));
+    return a;
+}
+__device__ __forceinline__ Candidate best_block(Candidate a) {
+    __shared__ Candidate best[8];
+    int t=threadIdx.x;
+    a=best_warp(a);
+    if(!(t&31)) best[t/32]=a;
+    __syncthreads();
+    if(t<32) a=best_warp(best[t&7]);
+    return a;
+}
+extern "C" __global__ void argmax_fast(const float* logits, Candidate* partial, int n) {
+    int b=blockIdx.x/64, t=threadIdx.x, i=(blockIdx.x%64)*256+t;
+    const float* x=logits+size_t(b)*n;
+    // Tokenizer vocabularies need not be multiples of four.
+    int lead=min(n,int((0-size_t(x)/sizeof(float))&3));
+    Candidate best={x[0],0};
+    if(i<lead) take(best,x[i],i);
+    for(int j=lead+i*4;j<n;j+=64*256*4) {
+        if(j+3<n) {
+            float4 v=*(const float4*)(x+j);
+            take(best,v.x,j);
+            take(best,v.y,j+1);
+            take(best,v.z,j+2);
+            take(best,v.w,j+3);
+        } else for(int k=j;k<n;++k) take(best,x[k],k);
+    }
+    best=best_block(best);
+    if(!t) partial[blockIdx.x]=best;
+}
+extern "C" __global__ void argmax_finish(const Candidate* partial, int* token) {
+    Candidate best=best_block(partial[blockIdx.x*64+(threadIdx.x&63)]);
+    if(!threadIdx.x) token[blockIdx.x]=best.index;
+}
+"""
+
+_ATTENTION = r"""
+// 16 lanes per token, 16 independent streams per CTA. The reduction across
+// streams stays in shared memory unless the context needs more than one CTA.
+struct SoftmaxPart { float num[128], peak, mass, pad[2]; };
+
+__device__ __forceinline__ void combine(const SoftmaxPart* in, int count, int lane,
+                                         SoftmaxPart* part, uint4* out) {
+    float peak=-3.402823466e38f, mass=0.f, num[8]={};
+    for(int s=lane;s<count;s+=16) peak=fmaxf(peak,in[s].peak);
+    #pragma unroll
+    for(int i=8;i;i>>=1) peak=fmaxf(peak,__shfl_xor_sync(0xffff,peak,i,16));
+    for(int base=0;base<count;base+=16) {
+        int idx=base+lane;
+        float weight=0.f;
+        if(idx<count) {
+            weight=expf(in[idx].peak-peak);
+            mass=fmaf(weight,in[idx].mass,mass);
+        }
+        for(int s=0;s<min(16,count-base);++s) {
+            float w=__shfl_sync(0xffff,weight,s,16);
+            #pragma unroll
+            for(int j=0;j<8;++j) num[j]=fmaf(in[base+s].num[lane*8+j],w,num[j]);
+        }
+    }
+    mass=sum16(mass);
+    if(part) {
+        if(!lane) { part->peak=peak; part->mass=mass; }
+        #pragma unroll
+        for(int j=0;j<8;++j) part->num[lane*8+j]=num[j];
+    } else {
+        uint4 y;
+        #pragma unroll
+        for(int j=0;j<8;++j) ((B*)&y)[j]=B(num[j]/mass);
+        out[lane]=y;
+    }
+}
+extern "C" __global__ void attention_decode_fast(const uint4* q, const uint4* keys,
+        const uint4* values, const int* slot, uint4* out, SoftmaxPart* parts,
+        int H, int KV, int cap, int splits) {
+    __shared__ SoftmaxPart tmp[16];
+    int head=blockIdx.x/splits, b=head/H, h=head%H, s=blockIdx.x%splits;
+    int len=slot[2*b+1]+1, active=min(len,splits);
+    if(s>=active) return;
+    int start=int((long long)s*len/active), end=int((long long)(s+1)*len/active);
+    int row=threadIdx.x/16, lane=threadIdx.x%16;
+    size_t base=(size_t(b)*KV+h/(H/KV))*cap;
+    uint4 query=q[head*16+lane];
+    float peak=-3.402823466e38f, mass=0.f, num[8]={};
+    for(int t=start+row;t<end;t+=16) {
+        size_t i=(base+t)*16+lane;
+        uint4 k=keys[i], v=values[i];
+        float dot=0.f;
+        #pragma unroll
+        for(int j=0;j<8;++j) dot=fmaf(float(((B*)&query)[j]),float(((B*)&k)[j]),dot);
+        float score=sum16(dot)*rsqrtf(128.f);
+        float next=fmaxf(peak,score);
+        float a=expf(peak-next), w=expf(score-next);
+        mass=fmaf(mass,a,w);
+        #pragma unroll
+        for(int j=0;j<8;++j) num[j]=fmaf(num[j],a,float(((B*)&v)[j])*w);
+        peak=next;
+    }
+    if(!lane) { tmp[row].peak=peak; tmp[row].mass=mass; }
+    #pragma unroll
+    for(int j=0;j<8;++j) tmp[row].num[lane*8+j]=num[j];
+    __syncthreads();
+    if(!row) combine(tmp,min(16,end-start),lane,splits>1 ? parts+blockIdx.x : nullptr,out+head*16);
+}
+extern "C" __global__ void merge_fast(const SoftmaxPart* parts, const int* slot, uint4* out,
+                                      int H, int splits) {
+    int h=blockIdx.x;
+    combine(parts+h*splits,min(slot[2*(h/H)+1]+1,splits),threadIdx.x,nullptr,out+h*16);
+}
+"""
