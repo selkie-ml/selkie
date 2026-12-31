@@ -78,7 +78,15 @@ print(resp.choices[0].message.content)</code></pre>
     </section>
     <section id="start">
       <h2>CLI quickstart</h2>
-      <p>Run these commands in an environment with Selkie installed. From a source checkout, use <code>python3 -B -m selkie</code> in place of <code>selkie</code>.</p>
+      <p>Requires <strong>Python &gt;= 3.11</strong>; core depends only on <code>numpy&gt;=1.26</code>. Optional extras: <code>selkie-ml[metal]</code>, <code>selkie-ml[cuda]</code>, <code>selkie-ml[rocm]</code>, <code>selkie-ml[tpu]</code>, <code>selkie-ml[dev]</code>. From a source checkout, use <code>python3 -B -m selkie</code> in place of <code>selkie</code>.</p>
+      <div class="snippet">
+  <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>Install</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
+  <pre tabindex="0"><code><span class="cmd">uv pip install selkie-ml</span>
+# or with pip:
+<span class="cmd">pip install selkie-ml</span>
+# or from a source checkout:
+<span class="cmd">uv sync &amp;&amp; uv pip install -e .</span></code></pre>
+</div>
       <div class="snippet">
   <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>Quickstart</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
   <pre tabindex="0"><code><span class="cmd">selkie hw-detect --probe</span>

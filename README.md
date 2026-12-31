@@ -24,12 +24,14 @@ Selkie compiles model graphs to native accelerator kernels so they run fast acro
 Requires **Python >= 3.11**; core depends **only** on `numpy>=1.26`:
 
 ```sh
-uv sync && uv pip install -e .
+uv pip install selkie-ml
 # or with pip:
-python3 -m pip install -e .
+pip install selkie-ml
+# or from a source checkout:
+uv sync && uv pip install -e .
 ```
 
-Optional extras: `.[metal]`, `.[cuda]`, `.[rocm]`, `.[tpu]`, `.[dev]`, `.[dev-torch]`.
+Optional extras: `selkie-ml[metal]`, `selkie-ml[cuda]`, `selkie-ml[rocm]`, `selkie-ml[tpu]`, `selkie-ml[dev]` (and `.[dev-torch]` from source).
 
 ## Quickstart: OpenAI-Compatible Inference (`selkie serve`)
 
