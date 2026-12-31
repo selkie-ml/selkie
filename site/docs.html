@@ -164,7 +164,7 @@ print(resp.choices[0].message.content)</code></pre>
     </section>
     <section id="plugins">
       <h2>Register a custom operator</h2>
-      <p>This example negates an FP32 column, with one scalar per row. The cost accounts for a read, a negation and a write per row. The vector–Jacobian product negates the incoming cotangent.</p>
+      <p>This example negates an FP32 column, with one scalar per row. The cost accounts for a read, a negation and a write per row. The vector–Jacobian product negates the cotangent it receives.</p>
       <div class="snippet">
   <div class="snippet-head"><span><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 6-6 6 6 6m10-12 6 6-6 6M14 3l-4 18"/></svg>Python · demo.py</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
   <pre tabindex="0"><code>import numpy as np

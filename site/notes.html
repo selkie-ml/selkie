@@ -86,7 +86,7 @@
 <p>The 4096³ <code>pingpong_gemm</code> measurement recorded <strong>0% LDS bank conflicts</strong>. INT8 reached 881.7 TOPS, &gt;2.2× rocBLAS. FP8 reached 870.1 TF. Alternating staging buffers lets one tile feed arithmetic while another is prepared.</p>
 <h3 id="mi300x-clock">Read the clock alongside the counters</h3>
 <p>At a 750 W power envelope, keeping more execution units busy changes the demand on the power budget. Sustained clock frequency can move as the device heats up. Record clock and power over the timed interval before attributing every change in elapsed time to the swizzle.</p>
-<p>Model throughput includes routing, memory traffic and dispatch. On real Qwen3-30B-A3B weights at B=4, <code>rocm_hip</code> delivered <strong>385.1 tok/s</strong> against 240.8 tok/s for vLLM 0.32.1, a 1.60× ratio. Use that pair for the model comparison and the GEMM figures for the kernel comparison.</p>
+<p>Model throughput includes routing, memory traffic and dispatch. With real Qwen3-30B-A3B weights, a 512-token prompt and B=4, Selkie delivered <strong>699.92 tok/s</strong> against 240.82 tok/s for vLLM, a 2.91× ratio. The benchmark chart also shows separate vLLM runs with 1k input and 1k output tokens.</p>
       <a class="text-link" href="benchmarks.html#amd">View the measurements <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
     </article>
     <article id="numcheck">
