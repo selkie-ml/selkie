@@ -226,7 +226,8 @@ def benchmark(engine, args):
 
     def episode(batch, fast, mode):
         return engine.episode(max(map(len, prompts)), capacity, batch_size=batch,
-                              fast_path=fast, awq_mode=mode, kv_splits=args.kv_splits)
+                              fast_path=fast, awq_mode=mode, kv_splits=args.kv_splits,
+                              kernel_profile=getattr(args, "kernel_profile", None))
 
     def single(prompt, fast, mode):
         with episode(1, fast, mode) as ep:
@@ -246,7 +247,8 @@ def benchmark(engine, args):
                 trajectory = _generate(ep, inputs, args.max_new)
                 checks = [_compare(refs[tuple(p)], t) for p, t in zip(inputs, trajectory)]
                 effective = ep.awq_mode if ep.fast_path or not ep.cfg.group_size else "baseline"
-                row = dict(batch=batch, awq_mode=effective, fast=ep.fast_path, vocab_pad=ep.vocab_pad,
+                row = dict(batch=batch, kernel_profile=ep.kernel_profile, awq_mode=effective,
+                           fast=ep.fast_path, vocab_pad=ep.vocab_pad,
                            kv_splits=ep.kv_splits, prompt_ids=inputs[0],
                            **_compare(base, trajectory[0]), **_time(ep, inputs, trajectory, args),
                            sequences=checks, torch_in_sys_modules="torch" in sys.modules)
@@ -272,6 +274,8 @@ def main(argv=None):
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--quant", default="auto", choices=("auto", "bf16", "fp16", "awq"))
     parser.add_argument("--batches", default="1,4,16", type=lambda s: list(map(int, s.split(","))))
+    parser.add_argument("--kernel-profile", choices=pure_decode.PROFILES,
+                        help=f"compile and benchmark one decode profile (default: {pure_decode.DEFAULT_PROFILE})")
     parser.add_argument("--awq-mode", choices=pure_decode.AWQ_MODES,
                         help="FP16 G128 defaults to batched mma on SM80+, otherwise h2_w. Other AWQ uses fp32_hoist")
     parser.add_argument("--sweep-awq", action="store_true")
@@ -293,7 +297,8 @@ def main(argv=None):
         parser.error("expected a positive finite --roof-gbs")
     if args.sweep_awq and not args.fast:
         parser.error("--sweep-awq needs the fast projection kernels")
-    with closing(serve_adapter.create_serve_engine(args.model, quant=args.quant)) as engine:
+    profile = args.kernel_profile or pure_decode.DEFAULT_PROFILE
+    with closing(serve_adapter.create_serve_engine(args.model, quant=args.quant, kernel_profile=profile)) as engine:
         report = benchmark(engine, args)
     assert "torch" not in sys.modules
     if args.out_json:

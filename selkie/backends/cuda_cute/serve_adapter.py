@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 
 from selkie.serve.engine import BackendChecks, LogitsEngine
-from . import pure_serve_engine as native
+from . import pure_decode, pure_serve_engine as native
 from .pure_serve_engine import _Decoder, _unique
 
 
@@ -175,7 +175,8 @@ class _CudaEngine(LogitsEngine):
 
 
 def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
-                        served_model_name=None, tokenizer=None):
+                        served_model_name=None, tokenizer=None, kernel_profile=pure_decode.DEFAULT_PROFILE):
+    pure_decode.profile_config(kernel_profile)
     checks = BackendChecks("cuda_cute", "CUDA")
     if quant not in ("auto", "bf16", "fp16", "q4", "q4_g64", "awq"):
         raise checks.error(f"does not support --quant {quant}", "--quant auto, bf16, fp16, q4, q4_g64 or awq",
@@ -185,6 +186,8 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
         with checks.require("device unavailable", "libcuda.so.1 and an NVIDIA GPU with a working CUDA driver",
                             "Run `nvidia-smi` and check the NVIDIA driver and GPU access in Linux or WSL2."):
             driver = native.Driver(resources)
+            # AWQ repacking compiles the module before driver.prepare().
+            driver.kernel_profile = kernel_profile
         checks.detected += f", sm_{driver.compute_major}{driver.compute_minor}"
         config = checks.config(path, object_pairs_hook=_unique)
         with checks.require(

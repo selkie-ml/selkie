@@ -1,8 +1,45 @@
 """NVRTC decode specializations. All pointers, including scratch, are graph arguments."""
 
+from dataclasses import dataclass
+
 BATCHES = (1, 4, 16, 64)
 AWQ_MODES = ("baseline", "fp32_hoist", "h2_w", "h2", "h2_row", "mma")
 EPILOGUES = ("qkv", "gate_up_swiglu", "residual")
+DEFAULT_PROFILE = "p4"
+GROUPED_THREADS = 128
+
+
+@dataclass(frozen=True)
+class Profile:
+    vec_w: bool = False
+    grouped_attn: bool = False
+    fused_gate_up: bool = False
+    wide_b64: int = 0
+    b4_h2w_opt: bool = False
+
+    def separate_gate_up(self, mode, tile):
+        return mode is not None and tile > 1 and not (mode == "mma" and self.fused_gate_up)
+
+
+PROFILES = {
+    "p3": Profile(),
+    "vec": Profile(True),
+    "vec_grp": Profile(True, True),
+    "vec_fused": Profile(True, True, True),
+    "b64_n128": Profile(True, True, False, 128),
+    "b64_n128_wm1": Profile(True, True, False, 1281),
+    "p4": Profile(True, True, True, 128, True),
+    "p4_wm1": Profile(True, True, True, 1281, True),
+    "p4_wm4": Profile(True, True, True, 644, True),
+    "p4_wm4_n128": Profile(True, True, True, 1284, True),
+    "p4_no_fuse": Profile(True, True, False, 128, True),
+}
+
+
+def profile_config(profile):
+    if profile not in PROFILES:
+        raise ValueError(f"unknown kernel profile {profile!r}")
+    return PROFILES[profile]
 
 
 def linear_name(mode, epilogue, tile):
@@ -10,21 +47,27 @@ def linear_name(mode, epilogue, tile):
     return f"{prefix}_{epilogue}" + (f"_{mode}" if mode else "") + (f"_b{tile}" if tile > 1 else "")
 
 
-def _variants():
+def _variants(profile):
+    config = profile_config(profile)
     for tile in BATCHES:
         for mode in (None, *AWQ_MODES):
             # Larger batches reuse the existing dense and SIMT tiles.
             if (not mode and tile > 4) or (tile == 64 and mode != "mma") or (tile == 1 and mode == "mma"):
                 continue
             for epilogue in EPILOGUES:
-                if mode and tile > 1 and epilogue == "gate_up_swiglu":
+                if epilogue == "gate_up_swiglu" and config.separate_gate_up(mode, tile):
                     epilogue = "gate_up"
                 yield linear_name(mode, epilogue, tile), tile, mode, epilogue
 
 
-KERNELS = ("embed_lookup_batch", "angles_batch", "rmsnorm_fast", "qknorm_rope_kv_append", "attention_decode_fast",
-           "merge_fast", "argmax_fast", "argmax_finish", "gemv_batch_b4", "gemv_batch_b16",
-           *(name for name, *_ in _variants()))
+def kernel_names(profile):
+    grouped = ("attention_decode_grouped",) if profile_config(profile).grouped_attn else ()
+    return ("embed_lookup_batch", "angles_batch", "rmsnorm_fast", "qknorm_rope_kv_append", "attention_decode_fast",
+            "merge_fast", "argmax_fast", "argmax_finish", "gemv_batch_b4", "gemv_batch_b16",
+            *grouped, *(name for name, *_ in _variants(profile)))
+
+
+KERNELS = kernel_names("p3")
 
 
 def mma_geometry(batch, epilogue):
@@ -36,27 +79,46 @@ def mma_geometry(batch, epilogue):
     return 4, 2, (2 if epilogue == "gate_up" else 1)
 
 
-def _projection_sources(pair_packed):
+def mma_geometry_2d(batch, epilogue, profile=DEFAULT_PROFILE):
+    """Return WARPS, NT, KG, WARP_M. Each CTA covers WARPS / WARP_M column tiles."""
+    wide = profile_config(profile).wide_b64
+    if batch == 64 and wide:
+        wm, nt = {128: (2, 4), 1281: (1, 2), 644: (4, 4), 1284: (4, 8)}[wide]
+        return 8, nt, 1, wm
+    op = "gate_up" if epilogue == "gate_up_swiglu" else epilogue
+    return (*mma_geometry(batch, op), 1)
+
+
+def _projection_sources(pair_packed, profile="p3"):
     # Instantiate named entry points so profiles identify both math and fusion.
-    for name, tile, mode, epilogue in _variants():
+    config = profile_config(profile)
+    for name, tile, mode, epilogue in _variants(profile):
         if mode == "mma":
-            warps, nt, kg = mma_geometry(tile, epilogue)
-            bounds = f"__launch_bounds__({warps*32}) "
-            project = f"project_mma<{tile},{epilogue.upper()},{warps},{nt},{kg}>"
+            warps, nt, kg, wm = mma_geometry_2d(tile, epilogue, profile)
+            blocks = ",2" if tile == 64 and (config.wide_b64 or epilogue == "gate_up_swiglu") else ""
+            bounds = f"__launch_bounds__({warps*32}{blocks}) "
+            extra = f",{wm},{str(config.vec_w).lower()}" if config.vec_w or wm != 1 else ""
+            project = f"project_mma<{tile},{epilogue.upper()},{warps},{nt},{kg}{extra}>"
         else:
             math = mode.upper() if mode else "DENSE"
             bounds = ""
             if mode == "h2_w" and tile > 1 and pair_packed and (tile == 4 or epilogue != "qkv"):
-                bounds = f"__launch_bounds__(128,{5 if tile == 4 else 4}) "
+                if tile == 4 and config.b4_h2w_opt:
+                    bounds = "__launch_bounds__(128) "
+                else:
+                    bounds = f"__launch_bounds__(128,{5 if tile == 4 else 4}) "
             project = f"project<{tile},{math},{epilogue.upper()}>"
         yield name, (f'extern "C" __global__ void {bounds}{name}(PROJECTION_ARGS) {{\n'
                      f'    {project}(PROJECTION_INPUTS);\n}}')
 
 
-def source(bf16, pair_packed=False):
-    kernels = (code for _, code in _projection_sources(pair_packed))
-    return (f"#define IS_BF16 {int(bf16)}\n" + _LOAD + _DOT + _PROJECTION + _MMA_PTX + _MMA +
-            "\n".join(kernels) + _POINTWISE + _ATTENTION)
+def source(bf16, pair_packed=False, profile=DEFAULT_PROFILE):
+    config = profile_config(profile)
+    kernels = (code for _, code in _projection_sources(pair_packed, profile))
+    flags = (f"#define IS_BF16 {int(bf16)}\n#define B4_H2W_OPT {int(config.b4_h2w_opt)}\n"
+             f"#define GROUPED_THREADS {GROUPED_THREADS}\n")
+    return (flags + _LOAD + _DOT + _PROJECTION + _MMA_PTX + _MMA +
+            "\n".join(kernels) + _POINTWISE + _ATTENTION + (_GROUPED if config.grouped_attn else ""))
 
 
 _LOAD = r"""
@@ -239,7 +301,11 @@ __device__ __forceinline__ void multiply(const uint4* x, const Matrix (&mat)[P],
                     for(int r=0;r<4;++r) acc[i][m][r]=half_bits(0u);
             }
         }
+#if B4_H2W_OPT
+        constexpr int unroll=c4 && BM==4 && P==1 ? 4 : BM>1 ? 1 : (c4 ? 4 : 2);
+#else
         constexpr int unroll=BM>1 ? 1 : (c4 ? 4 : 2);
+#endif
         #pragma unroll unroll
         for(int chunk=0;chunk<chunks;++chunk) {
             int u=chunk*(c4 ? 4 : 1);
@@ -434,16 +500,34 @@ struct MmaWeight {
     unsigned words[4], zero, scale;
 };
 
+// Exchange the component whose index bit differs from the lane's row bit.
+__device__ __forceinline__ void transpose_pair(unsigned& lo, unsigned& hi, bool high, int delta) {
+    unsigned other=__shfl_xor_sync(0xffffffffu,high ? lo : hi,delta);
+    if(high) lo=other;
+    else hi=other;
+}
+
+template<bool VEC_W>
 __device__ __forceinline__ MmaWeight load_mma_weight(Matrix a, int col, int N, int g, int groups) {
     MmaWeight w={};
+    // Both predicates are warp-uniform, including the final N and KG tiles.
     if(col<N && g<groups) {
         int lane=threadIdx.x%32, row=lane/4, pair=lane%4;
         int panel=col/4, idx=(panel+row/4)*groups+g;
-        // Each half warp reads 16 consecutive words per instruction. The
-        // four lanes of a given output row own four different K chunks.
-        const unsigned* p=(const unsigned*)(a.w+size_t(idx)*16+pair)+row%4;
-        #pragma unroll
-        for(int c=0;c<4;++c) w.words[c]=stream_word(p+16*c);
+        if constexpr(VEC_W) {
+            // Transpose [K chunk][output row] independently for each pair
+            // in each half warp. The low two lane bits never change.
+            uint4 v=stream_weight(a.w+size_t(idx)*16+(lane&15));
+            transpose_pair(v.x,v.y,row&1,4);
+            transpose_pair(v.z,v.w,row&1,4);
+            transpose_pair(v.x,v.z,row&2,8);
+            transpose_pair(v.y,v.w,row&2,8);
+            w.words[0]=v.x; w.words[1]=v.y; w.words[2]=v.z; w.words[3]=v.w;
+        } else {
+            const unsigned* p=(const unsigned*)(a.w+size_t(idx)*16+pair)+row%4;
+            #pragma unroll
+            for(int c=0;c<4;++c) w.words[c]=stream_word(p+16*c);
+        }
         w.zero=(a.zeros[idx]>>(8*(row%4)))&15;
         // D's two columns follow the lane pair, not the B fragment's row.
         w.scale=((const unsigned*)a.scales)[2*((panel+pair/2)*groups+g)+pair%2];
@@ -451,9 +535,9 @@ __device__ __forceinline__ MmaWeight load_mma_weight(Matrix a, int col, int N, i
     return w;
 }
 
-template<int BM, int NT, int MT>
-__device__ __forceinline__ void mma_group(const uint4* x, const MmaWeight (&w)[NT],
-                                          float (&sum)[NT][MT][4]) {
+template<int BM, int NT, int MT, class Word=unsigned>
+__device__ __forceinline__ void mma_group(const uint4* x, const MmaWeight* w,
+                                          float (*sum)[MT][4]) {
     int lane=threadIdx.x%32, row=lane/4, pair=lane%4;
     __half2 zero[NT];
     float2 scale[NT];
@@ -481,7 +565,7 @@ __device__ __forceinline__ void mma_group(const uint4* x, const MmaWeight (&w)[N
         #pragma unroll
         for(int m=0;m<MT;++m) {
             int r=m*16+row, u=r*68+step*8+pair;
-            const unsigned* ax=(const unsigned*)x;
+            const Word* ax=(const Word*)x;
             unsigned a0=r<BM ? ax[u] : 0, a2=r<BM ? ax[u+4] : 0;
             unsigned a1=0, a3=0;
             if constexpr(BM>=16) {
@@ -504,13 +588,19 @@ __device__ __forceinline__ void mma_group(const uint4* x, const MmaWeight (&w)[N
     }
 }
 
-template<int BM, int OP, int WARPS, int NT, int KG>
+template<int BM, int OP, int WARPS, int NT, int KG, int WARP_M=1, bool VEC_W=false>
 __device__ __forceinline__ void project_mma(const uint4* x, Matrix a, Matrix b, Matrix c,
         B* out, B* k, B* v, int N, int K, int KV, int tiles, int splits) {
-    constexpr int MT=(BM+15)/16, W=NT*8;
+    constexpr int WARP_N=WARPS/WARP_M, MT=(BM+15)/16/WARP_M, W=NT*8;
+    static_assert(WARP_N*WARP_M==WARPS && MT*WARP_M==(BM+15)/16);
+    constexpr bool fused=OP==GATE_UP_SWIGLU;
+    // Wide warps consume one tile at a time so only MT*4 temporary
+    // accumulators and one weight fragment are needed per group.
+    constexpr bool wide=(NT>1 || fused) && NT*MT>2;
     __shared__ uint4 xs[2][KG*BM*17];
     int lane=threadIdx.x%32, row=lane/4, pair=lane%4;
-    int p=blockIdx.x*WARPS+threadIdx.x/32, count=(N+W-1)/W;
+    int warp=threadIdx.x/32, warp_m=warp/WARP_N, warp_n=warp%WARP_N;
+    int p=blockIdx.x*WARP_N+warp_n, count=(N+W-1)/W;
     if constexpr(OP==QKV) {
         if(p>=count) {
             p-=count;
@@ -530,15 +620,17 @@ __device__ __forceinline__ void project_mma(const uint4* x, Matrix a, Matrix b, 
     }
     // Even tail warps must stage X and reach every CTA barrier.
     int col=p*W, groups=K/128;
-    float sum[NT][MT][4]={};
+    float sum[NT][MT][4]={}, up[fused ? NT : 1][MT][4]={};
     // Keep one stage of weights in registers. Refill each slot before
     // issuing the eight MMAs that consume its previous group.
-    MmaWeight pipe[KG][NT];
+    MmaWeight pipe[KG][wide ? 1 : NT];
     stage_x<BM,WARPS,KG>(xs[0],x,groups,0);
-    #pragma unroll
-    for(int s=0;s<KG;++s) {
+    if constexpr(!wide) {
         #pragma unroll
-        for(int t=0;t<NT;++t) pipe[s][t]=load_mma_weight(a,col+8*t,N,s,groups);
+        for(int s=0;s<KG;++s) {
+            #pragma unroll
+            for(int t=0;t<NT;++t) pipe[s][t]=load_mma_weight<VEC_W>(a,col+8*t,N,s,groups);
+        }
     }
     #pragma unroll 1
     for(int base=0;base<groups;base+=KG) {
@@ -551,13 +643,34 @@ __device__ __forceinline__ void project_mma(const uint4* x, Matrix a, Matrix b, 
         #pragma unroll
         for(int s=0;s<KG;++s) {
             if(KG>1 && base+s>=groups) continue;
-            MmaWeight current[NT];
-            #pragma unroll
-            for(int t=0;t<NT;++t) {
-                current[t]=pipe[s][t];
-                pipe[s][t]=load_mma_weight(a,col+8*t,N,base+s+KG,groups);
+            const uint4* tile=xs[buf]+(s*BM+warp_m*MT*16)*17;
+            if constexpr(wide) {
+                // Keep staged X reads local to each tile. Hoisting all of
+                // them across the unrolled loop spills on SM103a.
+                #pragma unroll
+                for(int t=0;t<NT;++t) {
+                    MmaWeight w=load_mma_weight<VEC_W>(a,col+8*t,N,base+s,groups);
+                    mma_group<BM,1,MT,volatile unsigned>(tile,&w,sum+t);
+                    if constexpr(fused) {
+                        w=load_mma_weight<VEC_W>(b,col+8*t,N,base+s,groups);
+                        mma_group<BM,1,MT,volatile unsigned>(tile,&w,up+t);
+                    }
+                }
+            } else {
+                MmaWeight current[NT];
+                #pragma unroll
+                for(int t=0;t<NT;++t) {
+                    current[t]=pipe[s][t];
+                    pipe[s][t]=load_mma_weight<VEC_W>(a,col+8*t,N,base+s+KG,groups);
+                }
+                mma_group<BM,NT,MT>(tile,current,sum);
+                if constexpr(fused) {
+                    #pragma unroll
+                    for(int t=0;t<NT;++t)
+                        current[t]=load_mma_weight<VEC_W>(b,col+8*t,N,base+s,groups);
+                    mma_group<BM,NT,MT>(tile,current,up);
+                }
             }
-            mma_group<BM,NT,MT>(xs[buf]+s*BM*17,current,sum);
         }
     }
     #pragma unroll
@@ -567,13 +680,16 @@ __device__ __forceinline__ void project_mma(const uint4* x, Matrix a, Matrix b, 
         for(int m=0;m<MT;++m) {
             #pragma unroll
             for(int i=0;i<4;++i) {
-                int r=m*16+row+8*(i/2), n=col+8*t+2*pair+i%2;
+                int r=(warp_m*MT+m)*16+row+8*(i/2), n=col+8*t+2*pair+i%2;
                 if(r>=BM) continue;
                 int dst=r*N+n;
                 float y=sum[t][m][i];
                 if constexpr(OP==RESIDUAL)
                     out[dst]=B(float(out[dst])+(float(B(y))+(a.bias ? float(a.bias[n]) : 0.f)));
-                else out[dst]=B(biased(y,a.bias,n));
+                else if constexpr(fused) {
+                    float g=biased(y,a.bias,n);
+                    out[dst]=B((g/(1.f+expf(-g)))*biased(up[t][m][i],b.bias,n));
+                } else out[dst]=B(biased(y,a.bias,n));
             }
         }
     }
@@ -778,5 +894,61 @@ extern "C" __global__ void merge_fast(const SoftmaxPart* parts, const int* slot,
                                       int H, int splits) {
     int h=blockIdx.x;
     combine(parts+h*splits,min(slot[2*(h/H)+1]+1,splits),threadIdx.x,nullptr,out+h*16);
+}
+"""
+
+_GROUPED = r"""
+extern "C" __global__ void attention_decode_grouped(const uint4* q, const uint4* keys,
+        const uint4* values, const int* slot, uint4* out, SoftmaxPart* parts,
+        int H, int KV, int cap, int splits) {
+    constexpr int SUBWARPS=GROUPED_THREADS/16;
+    __shared__ SoftmaxPart tmp[SUBWARPS];
+    int G=H/KV, tiles=(G+3)/4, tile=blockIdx.x/splits, s=blockIdx.x%splits;
+    int kv=tile/tiles, b=kv/KV, g0=4*(tile%tiles), count=min(4,G-g0);
+    int head=kv*G+g0, len=slot[2*b+1]+1, active=min(len,splits);
+    if(s>=active) return;
+    int start=int((long long)s*len/active), end=int((long long)(s+1)*len/active);
+    int row=threadIdx.x/16, lane=threadIdx.x%16;
+    uint4 query[4];
+    float peak[4], mass[4]={}, num[4][8]={};
+    #pragma unroll
+    for(int gi=0;gi<4;++gi) {
+        if(gi<count) query[gi]=q[(head+gi)*16+lane];
+        peak[gi]=-3.402823466e38f;
+    }
+    for(int t=start+row;t<end;t+=SUBWARPS) {
+        size_t i=(size_t(kv)*cap+t)*16+lane;
+        uint4 k=keys[i], v=values[i];
+        #pragma unroll
+        for(int gi=0;gi<4;++gi) {
+            if(gi>=count) continue;
+            float dot=0.f;
+            #pragma unroll
+            for(int j=0;j<4;++j) {
+                float2 a=pair_float(query[gi],j), x=pair_float(k,j);
+                dot=fmaf(a.y,x.y,fmaf(a.x,x.x,dot));
+            }
+            float score=sum16(dot)*rsqrtf(128.f);
+            float next=fmaxf(peak[gi],score);
+            float a=expf(peak[gi]-next), w=expf(score-next);
+            mass[gi]=fmaf(mass[gi],a,w);
+            #pragma unroll
+            for(int j=0;j<8;++j) num[gi][j]=fmaf(num[gi][j],a,float(((B*)&v)[j])*w);
+            peak[gi]=next;
+        }
+    }
+    // Reuse one reduction buffer. All lanes finish reading it before reuse.
+    #pragma unroll
+    for(int gi=0;gi<4;++gi) {
+        if(gi>=count) continue;
+        if(gi) __syncthreads();
+        if(!lane) { tmp[row].peak=peak[gi]; tmp[row].mass=mass[gi]; }
+        #pragma unroll
+        for(int j=0;j<8;++j) tmp[row].num[lane*8+j]=num[gi][j];
+        __syncthreads();
+        int h=head+gi;
+        if(!row) combine(tmp,min(SUBWARPS,end-start),lane,
+                         splits>1 ? parts+h*splits+s : nullptr,out+h*16);
+    }
 }
 """

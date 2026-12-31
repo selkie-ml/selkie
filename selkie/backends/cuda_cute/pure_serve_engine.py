@@ -351,6 +351,7 @@ class Driver:
         self.compute_major, self.compute_minor, self.sm_count = map(attr, (75, 76, 16))
         self.free_mem, self.total_mem = self.memory()
         self.functions = {}
+        self.kernel_profile = pure_decode.DEFAULT_PROFILE
 
     def memory(self) -> tuple[int, int]:
         free, total = _Z(), _Z()
@@ -391,18 +392,24 @@ class Driver:
     def bind(self):
         _check(self.lib.cuCtxSetCurrent, self.ctx)
 
-    def load_kernels(self, cfg: _Decoder, bf16: bool):
+    def load_kernels(self, cfg: _Decoder, bf16: bool, kernel_profile=None):
+        if kernel_profile is None:
+            kernel_profile = getattr(self, "kernel_profile", "p3")
         self.bf16 = bf16
         self.pair_packed = cfg.group_size == 128 and not bf16
-        src = _source(cfg.head_dim, bf16, cfg.group_size or 128, pair_packed=self.pair_packed)
+        src = _source(cfg.head_dim, bf16, cfg.group_size or 128, pair_packed=self.pair_packed,
+                      kernel_profile=kernel_profile)
         binary = _compile(src, self.compute_major, self.compute_minor)
         module = _P()
         _check(self.lib.cuModuleLoadData, _ref(module), binary)
         self.stack.callback(_check, self.lib.cuModuleUnload, module)
-        for name in _KERNELS:
+        functions = {}
+        for name in _BASE_KERNELS + pure_decode.kernel_names(kernel_profile):
             fn = _P()
             _check(self.lib.cuModuleGetFunction, _ref(fn), module, name.encode())
-            self.functions[name] = fn
+            functions[name] = fn
+        self.functions = functions
+        self.kernel_profile = kernel_profile
 
     def prepare(self, cfg: _Decoder, bf16: bool):
         # Pageable uploads can return as soon as the driver has staged the bytes.
@@ -489,9 +496,11 @@ class Driver:
         return ms.value
 
 
-_KERNELS = ("embed_lookup", "rmsnorm", "angles", "rope_kv_append", "attention", "merge",
-            "swiglu", "add_residual", "bias_add", "gemv", "gemm", "awq_gemv", "panel_gemv",
-            "expand_awq", "expand_panel", "argmax", "repack_awq", "repack_awq_pair", "awq_panel_gemv", "expand_awq_panel") + pure_decode.KERNELS
+_BASE_KERNELS = ("embed_lookup", "rmsnorm", "angles", "rope_kv_append", "attention", "merge",
+                 "swiglu", "add_residual", "bias_add", "gemv", "gemm", "awq_gemv", "panel_gemv",
+                 "expand_awq", "expand_panel", "argmax", "repack_awq", "repack_awq_pair",
+                 "awq_panel_gemv", "expand_awq_panel")
+_KERNELS = _BASE_KERNELS + pure_decode.KERNELS
 
 _POINTWISE = r"""
 #include <cuda_fp16.h>
@@ -925,9 +934,11 @@ extern "C" __global__ void expand_panel(const unsigned* w, const unsigned* pairs
 """
 
 
-def _source(dim: int, bf16: bool, group_size: int = 128, *, pair_packed=False) -> str:
+def _source(dim: int, bf16: bool, group_size: int = 128, *, pair_packed=False,
+            kernel_profile=pure_decode.DEFAULT_PROFILE) -> str:
     src = (f"#define AWQ_PAIR {int(pair_packed)}\nconstexpr int D={dim}, AWQ_GROUP={group_size};\n"
-           + _POINTWISE + _ATTENTION + _Q4_UNPACK + _AWQ_PANEL + _LINEAR + pure_decode.source(bf16, pair_packed))
+           + _POINTWISE + _ATTENTION + _Q4_UNPACK + _AWQ_PANEL + _LINEAR
+           + pure_decode.source(bf16, pair_packed, profile=kernel_profile))
     return src.replace("STORAGE", "__nv_bfloat16" if bf16 else "__half").replace(
         "AWQ_SHIFTS", ",".join(map(str, _AWQ_SHIFTS)))
 
@@ -951,11 +962,18 @@ class Episode:
     """One aligned arena, including KV, all graph arguments and the prefill workspace."""
     def __init__(self, driver: Driver, cfg: _Decoder, weights: dict[str, int], capacity: int,
                  prompt_len: int, vocab: int, *, fast_path=None, awq_mode=None, kv_splits=1,
-                 batch_size=1):
+                 batch_size=1, kernel_profile=None):
         if not 0 < prompt_len <= capacity or batch_size not in pure_decode.BATCHES:
             raise ValueError("invalid KV cache range or batch size")
         if kv_splits not in (1, 2, 4):
             raise ValueError("expected 1, 2 or 4 KV splits")
+        # Legacy drivers expose only the Pass 3 entry points. A loaded module
+        # must use the same geometry at capture time as at compilation.
+        loaded = getattr(driver, "kernel_profile", None)
+        self.kernel_profile = kernel_profile if kernel_profile is not None else loaded or "p3"
+        self.profile = pure_decode.profile_config(self.kernel_profile)
+        if loaded is not None and loaded != self.kernel_profile:
+            raise ValueError("kernel profile differs from the loaded CUDA module")
         self.driver, self.cfg, self.weights = driver, cfg, weights
         self.capacity, self.prompt_len, self.vocab = capacity, prompt_len, vocab
         self.graph = None
@@ -1188,7 +1206,7 @@ class Episode:
                 args.append(w.get(key+"bias"))
             args.extend([None] * (4*(3-len(names))))
             qkv = kind == "qkv"
-            separate = batch > 1 and c.group_size and kind == "gate_up_swiglu"
+            separate = kind == "gate_up_swiglu" and self.profile.separate_gate_up(mode, tile)
             splits = self.kv_splits if qkv else 1
             second, third, outputs = None, None, n
             if qkv:
@@ -1200,9 +1218,14 @@ class Episode:
                 outputs += n
             args.extend((dst, second, third))
             if mode == "mma":
-                warps, nt, _ = pure_decode.mma_geometry(tile, kind)
+                warps, nt, _, wm = pure_decode.mma_geometry_2d(tile, kind, self.kernel_profile)
                 # Round each matrix independently so a warp never straddles two.
-                count = sum(_ceil(kdim if name in ("k", "v") else n, 8*nt) for name in names)
+                count = _ceil(n, 8*nt)
+                if qkv:
+                    count += 2*_ceil(kdim, 8*nt)
+                elif separate:
+                    count *= 2
+                count *= wm
             else:
                 warps, count = 4, outputs // rows
             op(pure_decode.linear_name(mode, kind, tile), _ceil(count, warps)*tiles,
@@ -1226,7 +1249,10 @@ class Episode:
                (b["q"], b["k"], b["v"], keys, values, b["angles"], slot,
                 w.get(attn+"q_norm.weight"), w.get(attn+"k_norm.weight")), (h, kv, self.capacity, c.eps))
             splits = self.fast_splits
-            op("attention_decode_fast", batch*h*splits, 256,
+            grouped = batch > 1 and self.profile.grouped_attn and h % kv == 0 and h > kv
+            heads = kv*_ceil(h//kv, 4) if grouped else h
+            op("attention_decode_grouped" if grouped else "attention_decode_fast", batch*heads*splits,
+               pure_decode.GROUPED_THREADS if grouped else 256,
                (b["q"], keys, values, slot, b["context"], b["parts"]), (h, kv, self.capacity, splits))
             if splits > 1:
                 op("merge_fast", batch*h, 16, (b["parts"], slot, b["context"]), (h, splits))
