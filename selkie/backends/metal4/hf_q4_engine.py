@@ -13,9 +13,8 @@ from time import perf_counter
 import numpy as np
 
 from .hf_q4_kernels import (
-    FLAG_CAPTURE_LOGITS, FLAG_SKIP_HEAD, MAX_PREFILL_CHUNK, HFQ4Config, HFQ4Ctrl,
-    build_hf_q4_program_spec, weight_layout,
-    supports_nax,
+    FLAG_CAPTURE_LOGITS, FLAG_SKIP_HEAD, MAX_BATCH, MAX_PREFILL_CHUNK, HFQ4Config, HFQ4Ctrl,
+    build_hf_q4_program_spec, decode_buckets, supports_nax, weight_layout,
 )
 
 
@@ -234,7 +233,7 @@ class HFQ4Metal4Engine:
         self.ext = ext
         self.use_nax = use_nax is not False and supports_nax(ext.device_info())
         self.config = weights.config
-        self.max_batch = _integer(max_batch, 1, 16, "max_batch")
+        self.max_batch = _integer(max_batch, 1, MAX_BATCH, "max_batch")
         self.max_seq_len = _integer(max_seq_len, 1, self.config.max_position_embeddings, "max_seq_len")
         if prefill_chunk is None:
             prefill_chunk = min(MAX_PREFILL_CHUNK, max_seq_len) if max_seq_len >= 256 else 64
@@ -268,15 +267,25 @@ class HFQ4Metal4Engine:
         program = self.ext.compile_program(kernels, buckets, mode="direct_m4")
         return program, bindings, slots, wipe_slots, wipe_bytes
 
-    def open_episode(self, *, max_batch=None, max_len=None) -> HFQ4Episode:
+    def _program(self, max_batch, max_len):
         batch = self.max_batch if max_batch is None else _integer(max_batch, 1, self.max_batch, "max_batch")
         length = self.max_seq_len if max_len is None else _integer(max_len, 1, self.max_seq_len, "max_len")
         with self._lock:
             key = (batch, length)
             if key not in self._programs:
                 self._programs[key] = self._compile(batch, length)
-            spec = self._programs[key]
-        return HFQ4Episode(self, batch, length, spec)
+            return batch, length, self._programs[key]
+
+    def pipeline_info(self, *, max_batch=None, max_len=None):
+        """Inspect the cached pipelines, compiling on first use without opening an episode."""
+        inspect = getattr(self.ext, "program_pipeline_info", None)
+        if inspect is None:
+            return {}
+        _, _, spec = self._program(max_batch, max_len)
+        return inspect(spec[0])
+
+    def open_episode(self, *, max_batch=None, max_len=None) -> HFQ4Episode:
+        return HFQ4Episode(self, *self._program(max_batch, max_len))
 
 
 class HFQ4Episode:
@@ -287,6 +296,7 @@ class HFQ4Episode:
         self._vocab = engine.config.vocab_size
         self._chunk = engine.prefill_chunk
         self.max_batch, self.max_len = batch, length
+        self._widths = tuple(width for width, _ in decode_buckets(batch))
         self._positions = [0] * batch
         self.wipe_receipt = None
         program, bindings, self._slots, self._wipe_slots, self._wipe_bytes = spec
@@ -380,11 +390,10 @@ class HFQ4Episode:
         values = self._tokens(tokens)
         rows = _integer(len(values), 1, self.max_batch, "batch size")
         if bucket is None:
-            width = 1 if rows == 1 else 4 if rows <= 4 else 16
+            width = next(w for w in self._widths if w >= rows)
         else:
-            widths = (1,) if self.max_batch == 1 else (1, 4) if self.max_batch <= 4 else (1, 4, 16)
-            width = _integer(bucket, rows, 16, "bucket")
-            if width not in widths:
+            width = _integer(bucket, rows, self._widths[-1], "bucket")
+            if width not in self._widths:
                 raise ValueError("unsupported decode bucket")
         if positions is None:
             pos = tuple(self._positions[:rows])

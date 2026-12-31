@@ -1536,6 +1536,42 @@ PyObject *device_info(PyObject *args, PyObject *kw) {
         "supports_apple10", [device supportsFamily:(MTLGPUFamily)1010] ? Py_True : Py_False,
         "max_buffer_length", U64(device.maxBufferLength), "quarantined", g_quarantined.load() ? Py_True : Py_False);
 }
+using OwnedPy = std::unique_ptr<PyObject, decltype(&Py_DecRef)>;
+PyObject *device_counter_sets(PyObject *args, PyObject *kw) {
+    if (!parse(args, kw, "", {})) return nullptr;
+    auto device = MTLCreateSystemDefaultDevice();
+    OwnedPy result(PyList_New(0), Py_DecRef);
+    if (!result) return nullptr;
+    for (id<MTLCounterSet> set in device.counterSets) {
+        OwnedPy names(PyList_New(0), Py_DecRef);
+        if (!names) return nullptr;
+        for (id<MTLCounter> counter in set.counters) {
+            OwnedPy name(PyUnicode_FromString(counter.name.UTF8String), Py_DecRef);
+            if (!name || PyList_Append(names.get(), name.get()) < 0) return nullptr;
+        }
+        OwnedPy item(Py_BuildValue("{s:s,s:O}", "name", set.name.UTF8String,
+                                   "counters", names.get()), Py_DecRef);
+        if (!item || PyList_Append(result.get(), item.get()) < 0) return nullptr;
+    }
+    return result.release();
+}
+PyObject *program_pipeline_info(PyObject *args, PyObject *kw) {
+    PyObject *cap;
+    if (!parse(args, kw, "O", {"program_capsule"}, &cap)) return nullptr;
+    const auto &program = unwrap<Compiled>(cap, program_name);
+    OwnedPy result(PyDict_New(), Py_DecRef);
+    if (!result) return nullptr;
+    for (const auto &[key, kernel] : program->kernels) {
+        auto threads = kernel.threads;
+        OwnedPy info(Py_BuildValue("{s:K,s:K,s:K,s:[KKK]}",
+            "static_tg_bytes", U64(kernel.pso.staticThreadgroupMemoryLength),
+            "thread_execution_width", U64(kernel.pso.threadExecutionWidth),
+            "max_total_threads_per_tg", U64(kernel.pso.maxTotalThreadsPerThreadgroup),
+            "threads", U64(threads.width), U64(threads.height), U64(threads.depth)), Py_DecRef);
+        if (!info || PyDict_SetItemString(result.get(), key.c_str(), info.get()) < 0) return nullptr;
+    }
+    return result.release();
+}
 PyObject *is_quarantined(PyObject *args, PyObject *kw) {
     if (!parse(args, kw, "", {})) return nullptr;
     return PyBool_FromLong(g_quarantined.load());
@@ -1782,6 +1818,7 @@ PyObject *close_episode(PyObject *args, PyObject *kw) {
 #define METHOD(fn) {#fn, (PyCFunction)(void(*)(void))entry<fn>, METH_VARARGS | METH_KEYWORDS, nullptr}
 PyMethodDef methods[] = {
     METHOD(device_info), METHOD(is_quarantined), METHOD(_reset_quarantine_for_test),
+    METHOD(device_counter_sets), METHOD(program_pipeline_info),
     METHOD(compile_program), METHOD(open_episode), METHOD(submit), METHOD(capture_window),
     METHOD(prepare_round), METHOD(commit_prepared),
     {"wait", (PyCFunction)(void(*)(void))entry<wait_ticket>, METH_VARARGS | METH_KEYWORDS, nullptr},
