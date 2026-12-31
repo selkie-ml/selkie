@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import cache
 from itertools import product
-from math import prod
+from math import gcd, prod
 
 
 def _positive(*values):
@@ -95,8 +95,25 @@ class Layout:
     def bit_offsets(self):
         return tuple(map(self.bit_offset, range(self.size)))
 
+    @property
+    def max_index(self):
+        return self.offset + sum((n - 1) * s for n, s in zip(self.shape.dims, self.stride.steps))
+
     def is_injective(self):
-        return len(set(self.bit_offsets())) == self.size
+        modes = sorted((s, n) for n, s in zip(self.shape.dims, self.stride.steps) if n > 1)
+        if modes and modes[0][0] == 0:
+            return False
+        span = count = 1
+        overlap = 0
+        for i, (s, n) in enumerate(modes):
+            if s < span:
+                overlap = i + 1
+            span += (n - 1) * s
+            count *= n
+            if count > span:
+                return False
+        # Disjoint higher modes cannot participate in a collision.
+        return not overlap or not _collision(modes[:overlap])
 
     def coalesce(self):
         modes = []
@@ -130,15 +147,33 @@ class Layout:
 
     def composition(self, inner):
         """Compose in element indices. Reject maps not affine in the inner modes."""
-        def at(i):
-            return self._index(inner._index(i))
-
-        origin = at(0)
-        dims = inner.shape.dims
-        steps = tuple(at(prod(dims[i+1:])) - origin if n > 1 else 0 for i, n in enumerate(dims))
-        result = Layout(inner.shape, Stride(steps), origin, self.unit_bits)
-        if any(result._index(i) != at(i) for i in range(inner.size)):
+        outer = self.coalesce()
+        if inner.max_index >= outer.size:
+            raise ValueError("layout index out of bounds")
+        start = inner.offset
+        origin = outer._index(start)
+        modes = tuple(zip(inner.shape.dims, inner.stride.steps))
+        steps = tuple(outer._index(start + s) - origin if n > 1 else 0 for n, s in modes)
+        if min(steps) < 0:
             raise ValueError("non-affine composition")
+        result = Layout(inner.shape, Stride(steps), origin, self.unit_bits)
+        # Each suffix remainder must stay affine. Signed increments also
+        # admit a carry on every step, including a carry on a binary mode.
+        radix = 1
+        for dim in reversed(outer.shape.dims[1:]):
+            radix *= dim
+            lo = hi = rem = start % radix
+            for n, s in modes:
+                delta = (n - 1) * ((start + s) % radix - rem)
+                lo += min(0, delta)
+                hi += max(0, delta)
+            if lo < 0 or hi >= radix:
+                # Carries at different boundaries can cancel in a sparse
+                # outer map. Resolve small ambiguous domains exactly.
+                if inner.size > 4096 or any(result._index(i) != outer._index(inner._index(i))
+                                            for i in range(inner.size)):
+                    raise ValueError("non-affine composition")
+                break
         return result
 
     def logical_divide(self, tile):
@@ -167,6 +202,51 @@ class Layout:
                 raise ValueError("no dense right inverse")
             extent *= n
         return _layout([(n, step) for _, n, step in reversed(modes)], self.unit_bits)
+
+
+def _collision(modes):
+    """Find a nonzero bounded coordinate difference with zero displacement.
+
+    Interleaved strides need a bounded integer search in general. Eliminate
+    the two largest dimensions analytically, independent of their extents.
+    """
+    (a, m), (b, n), *rest = sorted(modes, key=lambda pair: -pair[1])
+    g = gcd(a, b)
+    a, b = a // g, b // g
+    if b < m and a < n:
+        return True
+    if not rest:
+        return False
+    inverse = pow(a, -1, b)
+    # Bound each remaining difference by the span and common divisor
+    # of all smaller terms, visiting the largest strides first.
+    span, divisor = g * (a * (m - 1) + b * (n - 1)), g
+    bounds = []
+    for s, dim in sorted(rest):
+        common = gcd(s, divisor)
+        step = divisor // common
+        bounds.append((s, dim, span, common, step, pow(s // common, -1, step)))
+        span += s * (dim - 1)
+        divisor = common
+
+    def solve(i, target, nonzero):
+        if i >= 0:
+            s, dim, reach, common, step, inv = bounds[i]
+            lo = max(1 - dim, -((reach - target) // s))
+            hi = min(dim - 1, (reach + target) // s)
+            first = lo + (target // common * inv - lo) % step
+            return any(solve(i - 1, target - s * x, nonzero or x != 0)
+                       for x in range(first, hi + 1, step))
+        if not nonzero:
+            return False
+        # a*x + b*y = t, |x| < m, |y| < n. Intersect the feasible
+        # interval for x with its residue class modulo b.
+        t = target // g
+        lo = max(1 - m, -((b * (n - 1) - t) // a))
+        hi = min(m - 1, (t + b * (n - 1)) // a)
+        return lo + (inverse * t - lo) % b <= hi
+
+    return solve(len(bounds) - 1, 0, False)
 
 
 def _layout(modes, bits, offset=0):
@@ -217,21 +297,134 @@ class ComposedLayout:
 
     def __post_init__(self):
         layout = self.layout
+        if not isinstance(layout, Layout) or not isinstance(self.swizzle, Swizzle):
+            raise ValueError("expected a layout and swizzle")
         atom = layout.unit_bits if self.atom_bits is None else self.atom_bits
         self.swizzle.validate_atom_bits(atom)
-        lo, end = layout.bit_offset(0), layout.bit_offset(layout.size - 1) + layout.unit_bits
-        if lo % atom or end % atom or atom % layout.unit_bits:
+        lo = layout.offset * layout.unit_bits
+        hi = (layout.max_index + 1) * layout.unit_bits
+        if lo % atom or hi % atom or atom % layout.unit_bits:
             raise ValueError("unaligned atom bounds")
-        for i in range(0, layout.size, atom // layout.unit_bits):
-            base = self.bit_offset(i)
-            if base % atom or not lo <= base <= end - atom:
+        k = atom // layout.unit_bits
+        if k > 1:
+            c = layout.coalesce()
+            if (c.stride.steps[-1] != 1 or c.shape.dims[-1] % k
+                    or any(s % k for s in c.stride.steps[:-1])):
+                raise ValueError("noncontiguous atom")
+
+        # XOR is constant within each destination field block. A cut at
+        # an aligned boundary is preserved if only lower bits are toggled.
+        def closed(edge):
+            return not edge or (self.swizzle(edge) ^ edge) < (edge & -edge)
+
+        if self.swizzle.b and not (closed(lo) and closed(hi)):
+            if layout.size // k > 4096 or any(
+                    not lo <= self.bit_offset(i) <= hi - atom for i in range(0, layout.size, k)):
                 raise ValueError("swizzled atom out of bounds")
-            for j in range(1, atom // layout.unit_bits):
-                if self.bit_offset(i + j) != base + j * layout.unit_bits:
-                    raise ValueError("noncontiguous atom")
 
     def bit_offset(self, idx):
         return self.swizzle(self.layout.bit_offset(idx))
+
+
+@dataclass(frozen=True, slots=True)
+class LayoutView:
+    """Logical coordinates into a bounded allocation with known pointer alignment."""
+    logical: Shape
+    mapping: Layout | ComposedLayout
+    storage_bits: int
+    base_align_bytes: int = 1
+
+    def __post_init__(self):
+        if (not isinstance(self.logical, Shape) or not isinstance(self.mapping, (Layout, ComposedLayout))
+                or not _positive(self.storage_bits, self.base_align_bytes)
+                or self.logical != self.base_layout.shape):
+            raise ValueError("invalid layout view")
+        # ComposedLayout already proves XOR stays inside the base interval.
+        base = self.base_layout
+        if (base.max_index + 1) * base.unit_bits > self.storage_bits:
+            raise ValueError("layout view exceeds storage")
+
+    @property
+    def base_layout(self) -> Layout:
+        return self.mapping.layout if isinstance(self.mapping, ComposedLayout) else self.mapping
+
+    @property
+    def swizzle(self) -> Swizzle | None:
+        return self.mapping.swizzle if isinstance(self.mapping, ComposedLayout) else None
+
+    def bit_offset(self, idx: int) -> int:
+        return self.mapping.bit_offset(idx)
+
+    def is_injective(self) -> bool:
+        # XOR leaves the source field unchanged and is its own inverse.
+        return self.base_layout.is_injective()
+
+    def is_row_isolated(self, leading_axis: int = 0) -> bool:
+        base = self.base_layout
+        pitch = base.stride.steps[leading_axis]
+        if self.logical.dims[leading_axis] == 1:
+            return True
+        last = base.max_index - (self.logical.dims[leading_axis] - 1) * pitch
+        if last >= pitch:
+            return False
+        sw = self.swizzle
+        if not sw or not sw.b:
+            return True
+        # Only reachable source bits can toggle destinations. In a short
+        # allocation the highest swizzle bits may never be used.
+        source = (base.max_index * base.unit_bits) >> sw.s_bits
+        mask = (1 << min(sw.b, source.bit_length())) - 1
+        if isinstance(sw, _MatrixSwizzle):
+            mask = sum(1 << i for i, row in enumerate(sw.rows) if row & mask)
+        row_bits = pitch * base.unit_bits
+        return (mask << sw.m_bits) < (row_bits & -row_bits)
+
+    def to_dict(self) -> dict:
+        base = self.base_layout
+        data = dict(logical=self.logical.dims, offset=base.offset, stride=base.stride.steps,
+                    unit_bits=base.unit_bits, storage_bits=self.storage_bits,
+                    base_align_bytes=self.base_align_bytes)
+        if isinstance(self.mapping, ComposedLayout):
+            sw = self.mapping.swizzle
+            data["swizzle"] = dict(b=sw.b, m_bits=sw.m_bits, s_bits=sw.s_bits)
+            if isinstance(sw, _MatrixSwizzle):
+                data["swizzle"]["rows"] = sw.rows
+            data["atom_bits"] = self.mapping.atom_bits
+        return data
+
+
+@dataclass(frozen=True, slots=True)
+class VectorAlignProof:
+    legal: bool
+    atom_bits: int
+    reason: str
+
+
+def prove_vector(view: LayoutView, *, axis: int, lanes: int, start_multiple: int) -> VectorAlignProof:
+    """Prove that every complete group starts aligned and stays contiguous."""
+    if not isinstance(view, LayoutView) or any(type(x) is not int for x in (axis, lanes, start_multiple)):
+        raise ValueError("expected a layout view and integer vector arguments")
+    base = view.base_layout
+    atom = lanes * base.unit_bits
+    dims, steps = view.logical.dims, base.stride.steps
+    sw = view.swizzle
+    if not _pow2(atom):
+        reason = "expected a positive power-of-two atom"
+    elif not 0 <= axis < len(dims) or steps[axis] != 1:
+        reason = "expected a unit-stride vector axis"
+    elif dims[axis] % lanes or start_multiple <= 0 or start_multiple % lanes:
+        reason = "incomplete lanes or unaligned starts"
+    elif sw and sw.b and atom > 1 << sw.m_bits:
+        reason = "swizzle fractures vector atom"
+    elif base.offset % lanes:
+        reason = "misaligned origin"
+    elif any(s % lanes for i, (n, s) in enumerate(zip(dims, steps)) if i != axis and n > 1):
+        reason = "misaligned outer stride"
+    elif view.base_align_bytes * 8 % atom:
+        reason = "insufficient base pointer alignment"
+    else:
+        return VectorAlignProof(True, atom, "ok")
+    return VectorAlignProof(False, atom, reason)
 
 
 @dataclass(frozen=True, slots=True)
@@ -458,6 +651,12 @@ def bank_conflict_degree(addresses_bytes, *, banks=32, width=4, phase_threads=No
 @dataclass(frozen=True, slots=True)
 class _MatrixSwizzle(Swizzle):
     rows: tuple[int, ...]
+
+    def __post_init__(self):
+        Swizzle.__post_init__(self)
+        if (type(self.rows) is not tuple or len(self.rows) != self.b
+                or any(type(r) is not int or r < 0 or r.bit_length() > self.b for r in self.rows)):
+            raise ValueError("invalid swizzle matrix")
 
     def __call__(self, a):
         r = a >> self.s_bits

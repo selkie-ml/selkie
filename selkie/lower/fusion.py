@@ -73,6 +73,7 @@ class FusedOp:
     attrs: tuple[tuple[str, Param], ...] = ()
     visit_id: int | None = None
     order: OrderPolicy = OrderPolicy.ORDERED
+    weight_cost: tuple[int, float] = (0, 0.)  # decode-row bytes and FLOPs
 
 
 @dataclass(frozen=True, slots=True)
@@ -546,7 +547,7 @@ def _region(g, pattern, match):
                    packs, g.bindings if commit else (), tuple(sorted(match.attrs.items())),
                    g.visits.get(nodes[0].op_id),
                    OrderPolicy.ORDERED if any(o.order is OrderPolicy.ORDERED for o in nodes)
-                   else OrderPolicy.EXACT)
+                   else OrderPolicy.EXACT, _weight_cost(g, nodes))
 
 
 _CLUSTERS = frozenset(("read_norm_quant", "post_qkv", "router_topk", "merge_quant",
@@ -748,6 +749,22 @@ def _weight_nbytes(w) -> int:
     return prod(w.shape) * _SCALAR_BYTES.get(w.codec, 2)
 
 
+def _weight_cost(g, ops):
+    """Use the actual pack, including scales and only the routed expert matrices."""
+    reads, flops = 0, 0.
+    for op in ops:
+        attrs = g.attrs[op.op_id]
+        for name in op.weights:
+            w = g.weights[name]
+            if op.op is OpKind.EmbeddingLookup:
+                reads += ceil(_weight_nbytes(w) / w.shape[0])
+                continue
+            share = attrs["K"] / attrs["E"] if op.op is OpKind.GroupedMoE and len(w.shape) == 3 else 1
+            reads += ceil(_weight_nbytes(w) * share)
+            flops += 2 * prod(w.shape) * share
+    return reads, flops
+
+
 def estimate_model_cache_pressure(spec, profile_or_hw, *, external_cache_pressure_bytes=None,
                                   include_cold_weight_pressure=True) -> CachePressureReport:
     """Measure full-model multi-layer outer-cache pressure from hardware tables only."""
@@ -913,10 +930,12 @@ def _select_split(report, profile_or_hw, candidates, partial_bytes_per_split_per
 
 
 class _Pricing:
-    """Decode estimates for structural proposals, before backend tile selection."""
+    """Price structural proposals before backend tile selection."""
 
-    def __init__(self, g: _Graph, profile: cost.FusionCostProfile, hw, pressure: CachePressureReport | None):
+    def __init__(self, g: _Graph, profile: cost.FusionCostProfile, hw, pressure: CachePressureReport | None,
+                 prefill_rows=None):
         self.g, self.profile, self.hw, self.pressure = g, profile, hw, pressure
+        self.prefill_rows = prefill_rows
         self.decisions = []
         self.attention_costs = {}
         self.tensors = {t.name: t for o in g.ops for t in o.outputs}
@@ -935,31 +954,72 @@ class _Pricing:
         reads = sum(self.row_bytes(self.tensors[x]) for x in inputs if x in self.tensors)
         writes = sum(self.row_bytes(t) for t in outputs)
         flops = sum(4 * prod(t.shape[2:]) for o in ops for t in o.outputs)
+        weight_bytes, weight_flops = _weight_cost(self.g, ops)
+        reads += weight_bytes
+        flops += weight_flops
+        threads = min(4 * p.wave_size, p.max_threads_per_group)
         scratch = replicated = 0
         for i, o in enumerate(ops):
-            attrs = self.g.attrs[o.op_id]
-            for name in o.weights:
-                w = self.g.weights[name]
-                if o.op is OpKind.EmbeddingLookup:
-                    reads += ceil(_weight_nbytes(w) / w.shape[0])
-                    continue
-                # An expert bank streams only the selected matrices.
-                share = attrs["K"] / attrs["E"] if o.op is OpKind.GroupedMoE and len(w.shape) == 3 else 1
-                reads += ceil(_weight_nbytes(w) * share)
-                flops += 2 * prod(w.shape) * share
             if o.op is OpKind.RMSNorm:
-                # Retain merged rows across the FP32 reduction. A norm
-                # feeding a tiled projection is recomputed by each tile.
-                scratch = 4 * (4 + (o.outputs[0].shape[-1] if i else 0))
+                # One FP32 partial per wave. Conservatively retain a merged
+                # row until a backend proves a register-only implementation.
+                live = ceil(threads / p.wave_size) + (o.outputs[0].shape[-1] if i else 0)
+                scratch = max(scratch, 4 * live)
                 if linear:
                     replicated = self.row_bytes(o.outputs[0])
         # Scalar host/array-engine projections have no GPU register file.
-        threads = min(4 * p.wave_size, p.max_threads_per_group)
         registers = (32 if linear else 16) if p.wave_size > 1 else 0
         return cost.KernelFootprint(grid, threads, scratch, registers,
                                     reads, writes, 0, flops, bool(linear),
                                     tmem_cols=min(columns, 128) if p.tmem_cols else 0,
-                                    replicated_input_bytes=replicated, name=ops[0].op_id)
+                                    replicated_input_bytes=replicated, name=ops[0].op_id,
+                                    math_dtype=linear[0].outputs[0].dtype if linear else "bf16")
+
+    def _qkv(self, region, cliff):
+        """Identify roles from attention ports without changing pack or output order."""
+        g = self.g
+        ports = {}
+        for node in region.ops:
+            if len(node.outputs) != 1:
+                return None
+            t = node.outputs[0]
+            w = g.weights[node.weights[0]]
+            if t.shape[-1] != w.shape[0] or t.layout != "row_major" or t.strides[-1] != 1:
+                return None
+            name = t.name
+            for kind in (OpKind.RMSNorm, OpKind.PositionalEncode):
+                users = g.users[name]
+                if len(users) == 1 and users[0].op is kind:
+                    step = users[0]
+                    if step.inputs[0] != name or len(step.outputs) != 1:
+                        return None
+                    if kind is OpKind.PositionalEncode and g.attrs[step.op_id]["mode"] != "rope":
+                        return None
+                    name = step.outputs[0].name
+            ports[name] = w
+        for name in ports:
+            for attn in g.users[name]:
+                if attn.op is not OpKind.GQAAttention or attn.inputs[0] != name:
+                    continue
+                k, v = attn.inputs[1:3]
+                commit = g.sources.get(k)
+                if commit and commit.op is OpKind.KVQuantCommit:
+                    if tuple(t.name for t in commit.outputs) != (k, v):
+                        continue
+                    k, v = commit.inputs[:2]
+                if set(ports) != {name, k, v} or len(ports) != 3:
+                    continue
+                q, key, value = ports[name], ports[k], ports[v]
+                sizes = tuple(map(_weight_nbytes, (q, key, value)))
+                x = self.tensors.get(region.ops[0].inputs[0])
+                if (key.shape != value.shape or not all(sizes) or x is None
+                        or x.shape[-1] != q.shape[1] or x.strides[-1] != 1
+                        or x.layout != "row_major" or x.dtype not in ("bf16", "fp16")
+                        or x.dtype != region.ops[0].outputs[0].dtype):
+                    return None
+                return cost.select_qkv(self.profile, self.prefill_rows, q.shape[1], q.shape[0],
+                                       key.shape[0], sizes, math_dtype=x.dtype, residency=cliff)
+        return None
 
     def price(self, region: FusedOp) -> tuple[bool, float, str]:
         p = self.profile
@@ -973,6 +1033,10 @@ class _Pricing:
         bodies = [cost.estimate_kernel_body_us(fp, p) for fp in parts]
         if not all(map(isfinite, bodies)):
             return False, 0., "infeasible standalone launch"
+        if self.prefill_rows and region.pattern == "fanout_linear" and len(region.ops) == 3:
+            decision = self._qkv(region, cliff)
+            if decision is not None:
+                return decision.choice == "fused", -decision.saving_us, decision.reason
         exports = {t.name for t in region.outputs}
         middle = sum(self.row_bytes(t) for o in region.ops for t in o.outputs if t.name not in exports)
         fused_us = cost.estimate_kernel_body_us(fused, p)
@@ -1094,7 +1158,7 @@ def fuse_model(spec, overlay=None, *, enabled_rules=None, disabled_rules=(),
                           proof_carrying_verify=proof_carrying_verify)
 
 
-def _fuse_verified(spec, overlay=None, *, bindings, full_model=None, trace=None,
+def _fuse_verified(spec, overlay=None, *, bindings, full_model=None, trace=None, contract=None,
                    enabled_rules=None, disabled_rules=(), ar_inplace=False, pack_state_slabs=True,
                    profile_or_hw=None, external_cache_pressure_bytes=None, registry=None,
                    allow_sibling_fusion=None, cost_guided=False, prefusion=None,
@@ -1122,7 +1186,11 @@ def _fuse_verified(spec, overlay=None, *, bindings, full_model=None, trace=None,
         if hw and pressure is None:
             pressure = estimate_model_cache_pressure(source, hw,
                                                       external_cache_pressure_bytes=external_cache_pressure_bytes)
-        pricing = _Pricing(g, profile, hw, pressure)
+        contract = (getattr(prefusion, "contract", None) or contract
+                    or getattr(overlay, "observable_contract", None))
+        rows = (contract.n * contract.streams if isinstance(contract, ObservableContract)
+                and contract.mode in ("prefill_chunk", "prefill_for_decode") else None)
+        pricing = _Pricing(g, profile, hw, pressure, rows)
         if prefusion:
             variants = tuple(pricing.attention(r, prefusion) for r in prefusion.variant_choices
                              if r.rule == "unified_kv_range" and r.op_ids[0] in g.index)
@@ -1335,6 +1403,7 @@ def _fuse_quotient(quotient, bindings, *, materialize=False, **options):
 
 
 def _scoped_verified(q, bindings, *, materialize, overlay=None, **options):
+    options["contract"] = q.contract
     if overlay is None and not q.used_fallback:
         try:
             return _fuse_quotient(q, bindings, materialize=materialize, **options)

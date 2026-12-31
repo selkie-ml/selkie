@@ -12,6 +12,7 @@ from ..hw_knowledge import HardwareKnowledge
 from ..ir import DTYPE_BYTES, ModelSpec
 from ..model_sim import resolve_profile
 from ..ops import OpKind as K
+from ..schedule import schedule_backend
 from ..target import SYNTHETIC_M5U_PROFILE, TargetProfile
 from . import algebraic_exposure, fusion_cost as cost, hw_solver
 from .hw_solver import (SyncEdgeQuery, SyncStrategy, SyncStrategyDecision,
@@ -189,13 +190,14 @@ def _stage(region, p, pressure, row_bytes):
         inputs += per_row * min(rows, extent)
         flops += 4 * dim * grid * min(rows, extent)
         partial = 4 * (dim + 2) * grid
-    if columns and region.inputs:
-        width = row_bytes.get(region.inputs[0], 0) // 2
-        inputs += 2 * width * columns
-        flops += 2 * width * columns
+    weight_bytes, weight_flops = region.weight_cost
+    inputs += weight_bytes
+    flops += weight_flops
     threads = min(4 * p.wave_size, p.max_threads_per_group)
+    dtype = next((o.outputs[0].dtype for o in ops if o.op is K.Linear), "bf16")
     fp = cost.KernelFootprint(grid, threads, 0, (32 if columns else 16) if p.regs_per_core else 0,
-                              inputs, size, 0, flops, bool(columns), name=region.fused_id)
+                              inputs, size, 0, flops, bool(columns), name=region.fused_id,
+                              math_dtype=dtype)
     fp = attrs.get("footprint", fp)
     base = attrs.get("base_footprint", fp)
     overrides = {k: attrs[k] for k in ("tg_mem_bytes", "regs_per_thread", "tmem_cols",
@@ -293,7 +295,8 @@ def _edge(stages, index, split, p):
                          can_fuse_sram_chain=local)
 
 
-def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pressure) -> Choice | None:
+def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pressure, *,
+                 cost_profile: cost.FusionCostProfile | None = None) -> Choice | None:
     """Choose a shared split factor for eligible regions and a sync for their reduction.
 
     Unsplit templates consider the first dependent edge. Other ordered boundaries
@@ -304,7 +307,7 @@ def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pre
     require(len(regions) <= MAX_NODES, "too many regions in template")
     if isinstance(profile, HardwareKnowledge):
         profile = resolve_profile(profile)
-    p = cost.load_fusion_cost_profile(profile)
+    p = cost_profile or cost.load_fusion_cost_profile(profile)
     hw = profile.knowledge
     rows, members, names = {}, set(), set()
     readers, writers = {}, {}
@@ -333,6 +336,10 @@ def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pre
     stages = tuple(_stage(r, p, pressure, rows) for r in regions)
     sequential = tuple((i,) for i in range(len(stages)))
     eligible = [i for i, s in enumerate(stages) if s.limit > 1 and s.extent > 1]
+    # CUDA Flash partitions [s*L/S, (s+1)*L/S). Other launch ABIs
+    # and linear split-K still require equal partitions.
+    uneven = {i for i in eligible if regions[i].ops[0].op is K.GQAAttention
+              and schedule_backend(profile) == "cuda_cute"}
     layers = max(1, pressure.attention_layers)
     hot = max(0, p.l2_bytes - pressure.headroom_bytes)
     # A split reduction is priced as an explicit launch and drain. Pass zero
@@ -342,8 +349,9 @@ def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pre
     baseline = fsum(s.body + p.issue_us for s in stages) + drains
     best = None
     for split in _SPLITS:
-        if split > 1 and (not eligible or any(split > stages[i].limit or stages[i].extent % split
-                                               for i in eligible)):
+        if split > 1 and (not eligible or any(
+                split > min(stages[i].limit, stages[i].extent)
+                or (i not in uneven and stages[i].extent % split) for i in eligible)):
             continue
         trial, total, partials = list(stages), baseline, 0
         traffic_us = 0.
@@ -356,6 +364,8 @@ def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pre
                 ideal = s.body * cost.compute_occupancy(s.fp, p).occupancy_fraction
                 body = cost.split_cost_us(ideal, fp.grid_tgs, 0, 0., p, waves_per_tg=occ.waves_per_tg)
                 body = max(body, cost.estimate_kernel_body_us(fp, p))
+                if s.extent % split:
+                    body *= (ceil(s.extent / split) * split) / s.extent
                 trial[i] = replace(s, fp=fp, body=body, partial_traffic=2 * split * s.partial)
                 partials += split * s.partial
                 reduction = split * s.partial / (4e6 * max(p.vector_tflops, 1e-9))

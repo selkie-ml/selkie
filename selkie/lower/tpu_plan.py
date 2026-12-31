@@ -11,6 +11,7 @@ from ..model_sim import weight_nbytes
 from ..ops import OpKind
 from ..sim import SelkieSim, TpuStage
 from ..verifier import verify_static_isolation
+from ..verifier_core import _verification_scope
 from .hw_solver import _visit_dependencies
 from .physical_ir import LaunchPolicy, PhysicalPlan, encoder_windows, verify_launch_policies
 from .tpu_ir import TpuExecutionPlan, TpuKernelLaunch
@@ -28,6 +29,7 @@ def auto_fuse_tpu_model(spec, *, profile=None, overlay=None, prefusion=None, cos
         programs=programs, target=target, **kwargs)
 
 
+@_verification_scope
 def lower_tpu_model(model, profile, choices=(), *, registry=None) -> PhysicalPlan:
     """Preserve the portable Schedule ABI and bypass GPU counter allocation."""
     table = load_tpu_v1(profile)
@@ -286,6 +288,7 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy):
     return stage, schedule, grid, semantics, host, scratch
 
 
+@_verification_scope
 def lower_tpu_execution_plan(model, profile, choices=(), *, policies=None, registry=None) -> TpuExecutionPlan:
     portable = lower_tpu_model(model, profile, choices, registry=registry)
     weights = {w.name: w for pack in model.weight_packs for w in pack.weights}
@@ -350,6 +353,7 @@ def lower_tpu_execution_plan(model, profile, choices=(), *, policies=None, regis
     return plan
 
 
+@_verification_scope
 def verify_tpu_execution_plan(plan, profile, *, registry=None):
     require(type(plan) is TpuExecutionPlan, "expected TPU execution plan")
     policies = {name: launch.policy for launch in plan.launches for name in launch.op_ids}
