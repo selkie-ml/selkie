@@ -1,4 +1,6 @@
 """Offline gfx942 MFMA Q4 record emitter and bounded NumPy transfer."""
+from itertools import combinations
+
 import numpy as np
 
 
@@ -73,7 +75,9 @@ def repack_gfx942_mfma16(codes, scale=None, bias=None, *, inverse=False, chunk_r
             or any(x.dtype != np.float16 or x.shape != (n, g) for x in (scale, bias))
             or packed.dtype != np.uint8 or packed.size != n*g*36
             or not all(x.flags.c_contiguous for x in (codes, scale, bias, packed))
-            or any(np.shares_memory(packed, x) for x in (codes, scale, bias))):
+            or any(np.shares_memory(packed, x) for x in (codes, scale, bias))
+            or inverse and any(np.shares_memory(a, b) for a, b in combinations(out, 2))
+            or not all(x.flags.writeable for x in (out if inverse else (packed,)))):
         raise ValueError("invalid MFMA16 Q4 buffers")
     records = packed.reshape(-1, 576)
     groups = codes.reshape(n, g, 8)

@@ -1,12 +1,14 @@
 """CPU reference for lossless Q4 atom transfers.
 
 Logical inputs are low-first uint32 words [E,N,K/8] and typed [E,N,K/64]
-metadata. Omit E for a matrix. BF16 uses raw uint16. Storage sizes are bytes.
+metadata. Omit E for a matrix. Raw uint16 is BF16 unless declared f16.
+Storage sizes are bytes.
 Record maps cover one expert, with explicit offsets for shared fields. Plane
 maps repeat those maps across the expert grid.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from itertools import combinations
@@ -537,7 +539,7 @@ def _transfer(spec, arrays, storage, reverse):
 
 def _inputs(spec, inputs):
     names = ("codes", "scale", "bias") if spec.codec.zero_mode == "offset" else ("codes", "scale")
-    if isinstance(inputs, dict) and set(inputs) == set(names):
+    if isinstance(inputs, Mapping) and set(inputs) == set(names):
         inputs = tuple(inputs[key] for key in names)
     if not isinstance(inputs, (tuple, list)) or len(inputs) != len(names):
         raise ValueError(f"expected {names}")
@@ -556,11 +558,14 @@ def _inputs(spec, inputs):
             width = k // 64
         if data.shape != (*prefix, width) and data.shape != (e, n, width):
             raise ValueError("incorrect logical shape")
+    if spec.codec.scale_dtype == "f16":
+        # Match decode_weights for raw half bits, including unpack_into views.
+        return inputs[0], *(x.view(np.float16) if x.dtype == np.uint16 else x for x in inputs[1:])
     return tuple(inputs)
 
 
 def _packed(spec, packed):
-    if not isinstance(packed, dict) or set(packed) != set(dict(spec.storage_sizes)):
+    if not isinstance(packed, Mapping) or set(packed) != set(dict(spec.storage_sizes)):
         raise ValueError("incorrect buffer names")
     result = {}
     e = spec.logical_enk[0]

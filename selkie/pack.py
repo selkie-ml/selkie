@@ -437,29 +437,35 @@ def repack_weights(spec, source, profile, arena: StaticArena, *, repack_spec_fn=
         if w.tied_to is not None:
             ties.setdefault(w.tied_to, []).append(w)
 
-    def materialize(w, shard, copy):
+    def store(w, arrays):
         put = getattr(arena, "put_host", arena.put) if w.placement == "host_ram" else arena.put
-        put(w.name, _pack(w, shard, arch=arch, copy_packed=copy))
+        put(w.name, arrays)
 
     for w in weights.values():
         if w.tied_to is not None:
             continue
-        shard = load(w.name)
-        materialize(w, shard, copy_packed)
+        owner = _pack(w, load(w.name), arch=arch, copy_packed=copy_packed)
+        store(w, owner)
         for tied in ties.get(w.name, ()):
             if spec_fn(tied) == spec_fn(w):
                 arena.alias(tied.name, w.name)
-            elif ordered:
-                # Iterators carry exactly one shard per untied owner.
-                materialize(tied, shard, True)
-            else:
+                continue
+            data = None
+            if not ordered:
                 try:
                     data = load(tied.name)
                 except (KeyError, FileNotFoundError):
-                    data = None
-                materialize(tied, load(w.name) if data is None else data, True)
-                del data
-        del shard
+                    pass
+            # A loader can reuse its input buffer on every call. The owner
+            # retains stable logical Q4 planes, even after another tie loads.
+            if data is None and w.codec == "q4_g64":
+                data = owner
+            if data is None:
+                store(tied, tuple(a.copy() for a in owner))
+            else:
+                store(tied, _pack(tied, data, arch=arch))
+            del data
+        del owner
     arena.seal()
     layout = "apple_packed" if arch in (None, "apple9", "apple10") else f"{arch}_packed"
     return tuple(replace(pack, layout_tag=layout) for pack in spec.weight_packs)

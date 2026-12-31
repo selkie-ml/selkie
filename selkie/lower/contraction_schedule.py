@@ -211,6 +211,8 @@ def native_rejection(spec: ContractionSpec, schedule: ContractionSchedule, arch:
         return "native_epilogue_requires_REG_VEC"
     if codec == CodecKind.Q4_G64 and spec.k % 64:
         return "native_q4_requires_whole_groups"
+    if codec == CodecKind.Q4_G64 and (layout.zero_mode == "scale_only" or layout.scale_dtype == "bf16"):
+        return "native_q4_requires_affine_fp16_or_fp32"
     mx = layout.scale_dtype == "e8m0"
     if schedule.split_k > 1 and (not cuda or mx or codec in (CodecKind.Q4_G64, CodecKind.NVFP4)
                                  or schedule.split_k > spec.split_partition(schedule)[0]):
@@ -260,7 +262,7 @@ def check_compiler_report(report: CompilerResourceReport,
                           target: TargetResourceDescriptor) -> tuple[bool, str]:
     if report.spill_bytes:
         return False, "spill_bytes_nonzero"
-    if report.lds_bytes > target.sram_cap_bytes:
+    if report.lds_bytes > target.sram_cap_bytes - int(target.is_tpu):
         return False, "lds_exceeds_sram_cap"
     if report.regs > target.max_regs:
         return False, "register_overflow"
@@ -431,23 +433,26 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
         numerics_id = numerics_id or spec.digest()
         try:
             validate_pipeline(plan)
-            if plan.spec_digest and plan.spec_digest != numerics_id:
+            if plan.spec_digest != numerics_id:
                 raise ValueError("pipeline contraction mismatch")
             if (plan.target != target.arch or plan.partition not in ("na", target.full_vs_mig)
-                    or plan.cta_mnk != (s.bm, s.bn, s.bk)):
+                    or plan.cta_mnk != (s.bm, s.bn, s.bk) or plan.dequant_site != s.dequant_site):
                 raise ValueError("pipeline target or tile mismatch")
-            if plan.atom_digest and candidate.atom_digest and plan.atom_digest != candidate.atom_digest:
+            if candidate.atom_digest and plan.atom_digest != candidate.atom_digest:
                 raise ValueError("pipeline atom mismatch")
-            if target.is_tpu or target.arch == "sm89":
-                target = replace(target, sram_cap_bytes=plan.configured_bytes)
+            cap = plan.configured_bytes
+            if not target.is_tpu and target.arch != "sm89":
+                cap = min(cap, target.sram_cap_bytes)
+            target = replace(target, sram_cap_bytes=cap)
+            if report:
+                # The compiler reports kernel storage, excluding the device reservation.
+                lds = _align(report.lds_bytes + plan.reservation_bytes, plan.allocation_quantum)
         except ValueError as exc:
             reason = str(exc)
         # Compiler feedback can raise the allocation, never erase staged storage.
-        lds = max(plan.total_sram_bytes, report.lds_bytes if report else 0)
+        lds = max(plan.total_sram_bytes, lds if report else 0)
         if report:
             report = replace(report, lds_bytes=lds)
-        if target.is_tpu and lds >= target.sram_cap_bytes and not reason:
-            reason = "lds_exceeds_sram_cap"
     if report and not reason:
         reason = check_compiler_report(report, target)[1]
     if not reason:
@@ -457,7 +462,7 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
             reason = "ineligible_family"
         elif overflow:
             reason = "register_overflow"
-        elif lds > target.sram_cap_bytes:
+        elif lds > target.sram_cap_bytes - int(target.is_tpu):
             reason = "lds_exceeds_sram_cap"
         elif family != _VEC:
             reason = native_rejection(spec, s, target.arch)

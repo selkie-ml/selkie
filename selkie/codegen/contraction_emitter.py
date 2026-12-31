@@ -88,9 +88,10 @@ def _weights(layout: CodecPackLayout, suffix):
         weight = "uint32_t"
     yield "w" + suffix, weight
     if layout.scale_dtype:
-        yield "scales" + suffix, "float" if layout.scale_dtype == "f32" else "uint8_t"
-    if layout.zero_mode:
-        yield "zeros" + suffix, "float" if layout.zero_mode == "offset" else "uint8_t"
+        dtype = layout.scale_dtype
+        yield "scales" + suffix, _storage(dtype) if dtype in ("f32", "f16", "bf16") else "uint8_t"
+    if layout.zero_mode in ("offset", "zero_point"):
+        yield "zeros" + suffix, _storage(layout.scale_dtype) if layout.zero_mode == "offset" else "uint8_t"
     if layout.tensor_scale_dtype:
         yield "tensor_scale" + suffix, "float"
 
@@ -277,8 +278,12 @@ def _metadata(layout, suffix, metal):
         if mx:
             yield f"unsigned exponent = {gain};"
             gain = "fp32(exponent == 0 ? 0x00400000u : exponent << 23)"
+    else:
+        gain = _widen(layout.scale_dtype, gain)
     yield f"scale = {gain};"
-    if layout.zero_mode:
+    if layout.zero_mode == "offset":
+        yield "zero = " + _widen(layout.scale_dtype, f"zeros{suffix}[g]") + ";"
+    elif layout.zero_mode == "zero_point":
         yield f"zero = zeros{suffix}[g];"
 
 
@@ -293,7 +298,7 @@ def _decode(layout, suffix, metal, tail):
         group = layout.group_size
         loads = list(_metadata(layout, suffix, metal))
         lines += [f"size_t g = row_g{suffix} + k0 / {group};", "float scale;"]
-        if layout.zero_mode:
+        if layout.zero_mode in ("offset", "zero_point"):
             lines.append("float zero;" if codec == CodecKind.Q4_G64 else "int zero;")
         lines.extend(loads)
         # Non-aligned groups can end inside the lane, even when larger than four.
@@ -315,7 +320,9 @@ def _decode(layout, suffix, metal, tail):
                      else "4*(k & 7)")
         body.append(f"unsigned q = nibble(word, {shift});")
         if codec == CodecKind.Q4_G64:
-            expr = "add32(mul32(float(q), scale), zero)"
+            expr = "mul32(float(q), scale)"
+            if layout.zero_mode == "offset":
+                expr = f"add32({expr}, zero)"
         elif codec == CodecKind.AWQ_U4:
             expr = "mul32(float(int(q) - zero), scale)"
         else:
@@ -592,7 +599,7 @@ def _fp8(q, bias):
 
 
 def _decode(layout, w, scales=None, zeros=None, tensor_scale=None):
-    codec, group, width, interleaved, bias, mx = layout
+    codec, group, width, interleaved, bias, scale_dtype = layout
     if codec in ("bf16", "fp16"):
         return _widen(w, codec)
     def groups(a):
@@ -601,7 +608,7 @@ def _decode(layout, w, scales=None, zeros=None, tensor_scale=None):
         f = _fp8(w, bias)
         if scales is None:
             return f
-        if mx:
+        if scale_dtype == "e8m0":
             s = scales.astype(jnp.uint32)
             scales = jnp.where(s == 0, jnp.uint32(0x00400000), s << 23).view(jnp.float32)
         return f * groups(scales)
@@ -613,9 +620,11 @@ def _decode(layout, w, scales=None, zeros=None, tensor_scale=None):
         mag = table[q & 7]
         return jnp.where((q & 8) != 0, -mag, mag) * groups(_fp8(scales, bias) * tensor_scale)
     q = q.astype(jnp.float32)
+    scales = _widen(scales, scale_dtype)
     if codec == "awq_u4":
         return (q - groups(zeros).astype(jnp.float32)) * groups(scales)
-    return q * groups(scales) + groups(zeros)
+    values = q * groups(scales)
+    return values if zeros is None else values + groups(_widen(zeros, scale_dtype))
 
 
 def _ctz(values):
@@ -725,7 +734,7 @@ def _finish(y, up=None, bias=None, residual=None):
 def _pallas_weight(layout, suffix):
     settings = (layout.codec.value, layout.group_size, layout.pack_bits,
                 layout.order == "awq_interleaved",
-                8 if layout.fp8_format == FP8Format.E4M3FNUZ else 7, layout.scale_dtype == "e8m0")
+                8 if layout.fp8_format == FP8Format.E4M3FNUZ else 7, layout.scale_dtype)
     names = [name for name, _ in _weights(layout, suffix)]
     if layout.tensor_scale_dtype:
         names.insert(-1, "None")

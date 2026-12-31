@@ -10,6 +10,7 @@ from ..algebra.layout import (
 )
 from .atom_repack import AtomRepackSpec, atom_digest
 from .contraction_ir import CodecKind, ContractionSpec, EpilogueKind
+from .tpu_schedule import resolve_vmem_limit
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +113,7 @@ def _ceil(n, d):
     return (n + d - 1) // d
 
 
-def _rhs_bytes(layout, bn, bk, meta_dtype, dequant_site):
+def _rhs_bytes(layout, bn, bk, meta_dtype, dequant_site, atom=None):
     codec = layout.codec
     if dequant_site == "sram" or codec in (CodecKind.BF16, CodecKind.FP16):
         return 2 * bn * bk
@@ -124,6 +125,16 @@ def _rhs_bytes(layout, bn, bk, meta_dtype, dequant_site):
         meta = scale + 1
     elif codec == CodecKind.Q4_G64:
         meta = scale * (1 if layout.zero_mode == "scale_only" else 2)
+        if atom is not None and atom.atom != "apple_simdgroup_u4":
+            # Half2 records retain the high half even for scale-only weights.
+            meta = 4
+            if atom.atom == "tpu_8x128_panel":
+                record = atom.records[0]
+                panel_n = record.padded_nk[0] * record.halves // record.grid[1]
+                panel_k = record.padded_nk[1] // record.grid[2]
+                panels, tail = divmod(bk, panel_k)
+                return bn * (panels * (record.record_stride_bytes // panel_n)
+                             + _ceil(tail, 2) + _ceil(tail, 64) * meta)
     else:
         meta = scale
     codes = bk if codec == CodecKind.FP8 else _ceil(bk, 2)
@@ -195,7 +206,9 @@ def plan_pipeline(spec: ContractionSpec, cta_mnk: tuple[int, int, int], target=N
     arch, partition = _target(target if target is not None else arch, partition)
     bm, bn, bk = cta_mnk
     hardware = _CAP[arch]
-    default = 49152 if arch == "sm89" else 16 << 20 if arch.startswith("tpu_") else hardware
+    default = 49152 if arch == "sm89" else hardware
+    if arch.startswith("tpu_"):
+        default = resolve_vmem_limit(arch)
     cap = getattr(target, "sram_cap_bytes", default)
     if arch == "sm89" and opt_in:
         cap = hardware
@@ -225,9 +238,10 @@ def plan_pipeline(spec: ContractionSpec, cta_mnk: tuple[int, int, int], target=N
     if stage_a:
         stage += bm * bk * (4 if spec.lhs_dtype == "f32" else 2)
     if stage_b:
-        rhs = _rhs_bytes(spec.rhs_layout, bn, bk, meta_dtype, dequant_site)
+        rhs = _rhs_bytes(spec.rhs_layout, bn, bk, meta_dtype, dequant_site, atom)
         if spec.rhs_up_layout is not None:
-            up = _rhs_bytes(spec.rhs_up_layout, bn, bk, meta_dtype, dequant_site)
+            up = (rhs if spec.rhs_up_layout == spec.rhs_layout else
+                  _rhs_bytes(spec.rhs_up_layout, bn, bk, meta_dtype, dequant_site))
             rhs = rhs + up if dual else max(rhs, up)
         stage += rhs
     if stages is None:
@@ -257,6 +271,15 @@ def plan_pipeline(spec: ContractionSpec, cta_mnk: tuple[int, int, int], target=N
         allow_experimental_stages=allow_experimental_stages)
     plan = replace(plan, total_sram_bytes=_allocation(plan))
     try:
+        if atom is not None:
+            halves = atom.records[0].halves
+            layout = spec.rhs_layout
+            if (atom.logical_enk[1:] != (spec.n * halves, spec.k)
+                    or halves == 2 and spec.rhs_up_layout != layout
+                    or (layout.codec, layout.scale_dtype, layout.zero_mode) !=
+                       (atom.codec.codec, atom.codec.scale_dtype, atom.codec.zero_mode)
+                    or meta_dtype is not None and meta_dtype != atom.records[0].dst_meta.scale.dtype):
+                raise ValueError("pipeline atom incompatible with contraction")
         validate_pipeline(plan, copy_view=copy_view, base_align_bytes=base_align_bytes)
         if min_occ > getattr(target, "max_tgs_core", min_occ):
             raise ValueError("min_occ exceeds resident threadgroup limit")

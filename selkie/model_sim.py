@@ -429,7 +429,8 @@ def weight_nbytes(w: WeightSpec, codec_override: str | None = None, *, aligned_n
              and w.repack_role in ("moe_nvfp4_gu", "moe_nvfp4_down"))
     return codec_weight_nbytes(w.shape, "fp8_e4m3fn" if codec == "fp8" else codec,
                                _scale_dtype(w, codec), aligned_nvfp4=aligned_nvfp4,
-                               nvfp4_global_scales=gains)
+                               nvfp4_global_scales=gains,
+                               scale_only=codec == "q4_g64" and w.repack_role == "scale_only")
 
 
 @lru_cache(maxsize=384)

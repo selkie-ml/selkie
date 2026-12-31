@@ -38,8 +38,8 @@ def test_profiles():
     expected = {
         "gfx942": ("gfx942", 304, 32, 64, 4, 256),
         "l4_sm89": ("sm89", 58, 48, 32, 8, 255),
-        "b300_mig_sm103": ("sm103", 40, 100, 32, 8, 255),
-        "b300_full_sm103": ("sm103", 160, 227, 32, 8, 255),
+        "b300_mig_sm103": ("sm103", 18, 227, 32, 8, 255),
+        "b300_full_sm103": ("sm103", 148, 227, 32, 8, 255),
         "m5_ultra_apple10": ("apple10", 80, 16, 32, 8, 128),
         "m4_max_apple9": ("apple9", 40, 16, 32, 8, 128),
         "tpu_v6e_1": ("tpu_v6e", 1, 16384, 32, 1, 256),
@@ -56,6 +56,8 @@ def test_profiles():
         assert all(0 < t.wave_bw_table[i] <= 1 for i in range(1, t.max_waves_simd + 1))
         assert t.default_toolchain_id
     assert (MIG.full_vs_mig, FULL.full_vs_mig) == ("mig", "full")
+    for t in (MIG, FULL):
+        assert (t.sram_cap_bytes, t.sram_pool_bytes, t.reserved_sram_bytes) == (232448, 233472, 1024)
     assert MIG.dram_gbs < FULL.dram_gbs and MIG.l2_gbs < FULL.l2_gbs
     assert (MI.min_regs, MI.max_waves_simd, MI.max_waves_core, MI.max_tgs_core) == (4, 8, 32, 16)
     assert all(t.rf_words_simd == 16384 and t.simds_core == 4 for t in (MI, L4, FULL, MIG))
@@ -275,14 +277,16 @@ def test_compiler_residency_feedback():
 def test_cache_key_canonical_and_isolated():
     spec = replace(SPEC, rhs_layout=CodecPackLayout(CodecKind.FP8), approx_firewall=False)
     key, payload = cs.build_cache_key(spec, FULL)
-    assert payload == dict(numerics_id=spec.digest(), arch="sm103", active_cores=160, full_vs_mig="full", codec="fp8",
+    assert payload == dict(numerics_id=spec.digest(), arch="sm103", active_cores=148, full_vs_mig="full", codec="fp8",
+                           lhs_dtype="bf16", out_dtype="bf16", rhs_up_codec=None,
+                           atom_digest="", pipeline_digest="",
                            fp8_format="e4m3fn", m_bucket=4, n=4096, k=4096, epilogue="none",
                            strict_ulp=True, split_policy="default_1248",
                            toolchain_id=FULL.default_toolchain_id)
     assert key == digest(payload) == cs.build_cache_key(spec, FULL)[0]
     changed = [
         cs.build_cache_key(spec, replace(FULL, arch="sm89")),
-        cs.build_cache_key(spec, replace(FULL, active_cores=40)),
+        cs.build_cache_key(spec, replace(FULL, active_cores=18)),
         cs.build_cache_key(spec, replace(FULL, full_vs_mig="mig")),
         cs.build_cache_key(replace(spec, rhs_layout=CodecPackLayout(CodecKind.NVFP4)), FULL),
         cs.build_cache_key(replace(spec, rhs_layout=replace(spec.rhs_layout, fp8_format=FP8Format.E4M3FNUZ)), FULL),
@@ -290,14 +294,24 @@ def test_cache_key_canonical_and_isolated():
         cs.build_cache_key(replace(spec, n=4097), FULL),
         cs.build_cache_key(replace(spec, k=4097), FULL),
         cs.build_cache_key(replace(spec, epilogue=EpilogueSpec(EpilogueKind.BIAS)), FULL),
+        cs.build_cache_key(replace(spec, lhs_dtype="f32"), FULL),
+        cs.build_cache_key(replace(spec, epilogue=EpilogueSpec(out_dtype="f32")), FULL),
+        cs.build_cache_key(spec, FULL, atom_digest="a" * 64),
+        cs.build_cache_key(spec, FULL, pipeline_digest="b" * 64),
         cs.build_cache_key(spec, FULL, strict_ulp=False),
         cs.build_cache_key(spec, FULL, split_policy="single"),
         cs.build_cache_key(spec, FULL, toolchain_id="v2"),
     ]
-    assert len({key, cs.build_cache_key(spec, MIG)[0], *(other for other, _ in changed)}) == 14
+    assert len({key, cs.build_cache_key(spec, MIG)[0], *(other for other, _ in changed)}) == len(changed) + 2
     for other, data in changed:
         assert other == digest(data)
         assert len((data.items() - payload.items()) - {("numerics_id", data["numerics_id"])}) == 1
+    dual = replace(spec, epilogue=EpilogueSpec("dual_swiglu"), rhs_up_layout=LAYOUT)
+    gate, a = cs.build_cache_key(dual, FULL)
+    up, b = cs.build_cache_key(replace(dual, rhs_up_layout=spec.rhs_layout), FULL)
+    assert gate == digest(a) != digest(b) == up
+    assert a["rhs_up_codec"] == "q4_g64"
+    assert b == dict(a, rhs_up_codec="fp8", numerics_id=b["numerics_id"])
     assert cs.build_cache_key(SPEC, L4)[1]["fp8_format"] is None
     assert [cs.m_bucket(i) for i in range(1, 66)] == list(range(1, 66))
     for invalid in (True, 0, -1, 1.5, "1"):
