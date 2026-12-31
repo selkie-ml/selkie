@@ -9,11 +9,13 @@ import sys
 import traceback
 from dataclasses import asdict
 from functools import partial
-from math import prod
+from math import isfinite, prod
 from pathlib import Path
 from statistics import median
 
 import numpy as np
+
+from selkie.ops import rope_spec_from_node
 
 from . import graph_runner as hip
 from .kernels import DEFAULT_MODES as _MODES
@@ -63,6 +65,7 @@ class Decode:
         self.calls: list[partial] = []
         self.weight_bytes = self.compulsory = 0
         self.routes = []
+        self.rope_specs: list[dict] = []
         self.delta_commits = []
         self.free_bytes = self.cursor = 0
         self.widths = {out.name: out.shape[-1] for op in spec.ops for out in op.outputs}
@@ -311,18 +314,44 @@ class Decode:
             if len(args) == 2:
                 self.aux("gate", count, [y, args[1], y], [width, 1])
         elif mode == "PositionalEncode":
-            dim = a["head_dim"]
-            if isinstance(a["scaling"], tuple):
-                factor, low, high, context = a["scaling"]
-                self.aux(
-                    "rotary",
-                    count,
-                    [x, 0, y],
-                    [dim, width // dim, self.prefix, context],
-                    [a["theta"], factor, low, high],
-                )
+            spec = rope_spec_from_node(op, default_layout="neox")
+            q_scale = a.get("q_scale", 1.0)
+            if type(q_scale) not in (int, float) or not isfinite(q_scale) or q_scale <= 0:
+                raise ValueError("q_scale must be a finite positive number")
+            if spec.layout != "neox":
+                raise ValueError(f"HIP requires neox RoPE layout, got {spec.layout}")
+            dim, kind = spec.head_dim, spec.schedule_kind
+            for key in ("schedule_kind", "rope_type"):
+                if key in a and a[key] != kind:
+                    raise ValueError(f"unsupported or inconsistent HIP RoPE {key}={a[key]!r}")
+            if kind == "base":
+                route = "rope"
+                self.native(route, [x, y], [m, width // dim, dim, spec.rotary_dim, self.prefix], [spec.theta])
+            elif kind in ("llama3", "linear"):
+                if spec.rotary_dim != dim:
+                    raise ValueError(f"HIP {kind} requires full rotary_dim == head_dim")
+                if kind == "llama3":
+                    factor, low, high, context = spec.schedule_params
+                    if not context.is_integer() or context > 2**31 - 1:
+                        raise ValueError("HIP llama3 context must fit a positive int32")
+                else:
+                    if spec.theta < 1.0:
+                        raise ValueError("HIP linear RoPE requires theta >= 1")
+                    # freq <= 1 makes context * freq / (2*pi) < low, hence smooth == 0.
+                    factor, low, high, context = spec.schedule_params[0], 1., 2., 1
+                route = "rotary"
+                self.aux(route, count, [x, 0, y], [dim, width // dim, self.prefix, int(context)],
+                         [spec.theta, factor, low, high])
             else:
-                self.native("rope", [x, y], [m, width // dim, dim, dim, self.prefix], [a["theta"]])
+                raise ValueError(f"unsupported HIP RoPE schedule {kind!r}")
+            if q_scale != 1.0:
+                self.aux("scale", count, [y, 0, y], [dim], [float(q_scale)])
+            self.rope_specs.append(dict(
+                name=op.outputs[0].name, op_id=op.op_id, spec=spec, digest=spec.digest(),
+                layout=spec.layout, head_dim=dim, rotary_dim=spec.rotary_dim, theta=spec.theta,
+                schedule_kind=kind, schedule_params=spec.schedule_params, q_scale=float(q_scale),
+                position=self.prefix, route=route,
+            ))
         elif mode == "KVQuantCommit":
             for src, dst in zip(args[:2], outputs, strict=True):
                 self.aux("copy", count, [src, 0, dst], [width])
@@ -543,49 +572,48 @@ def _serve_resident(name, spec, prefix, variants, ceiling):
 
 
 def _ceilings():
-    """Cold reference process operations only. Time warm vendor GEMMs separately."""
-    import torch
+    """Time warm 4096-square vendor GEMMs in isolated hipBLASLt clients."""
+    from shutil import which
 
-    def run(dtype):
-        size = 4096
-        ty = getattr(torch, dtype)
-        a = torch.randn(size, size, device="cuda", dtype=torch.float16)
-        b = torch.randn_like(a)
-        if dtype == "int8":
-            a, b = (a * 16).to(ty), (b * 16).to(ty)
-            op = partial(torch._int_mm, a, b)
-        elif dtype.startswith("float8"):
-            a, b = a.to(ty), b.to(ty).T
-            scale = torch.ones((), device="cuda", dtype=torch.float32)
-            op = partial(torch._scaled_mm, a, b, scale_a=scale, scale_b=scale, out_dtype=torch.float16)
-        else:
-            op = partial(torch.mm, a.to(ty), b.to(ty))
-        for _ in range(4):
-            op()
-        start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-        times = []
-        for _ in range(7):
-            start.record()
-            for _ in range(10):
-                op()
-            end.record()
-            end.synchronize()
-            times.append(start.elapsed_time(end) / 10)
-        ms = median(times)
-        return {"status": "ok", "ms": ms, "tops": 2 * size**3 / (1e9 * ms)}
+    bench = which("hipblaslt-bench") or "/opt/rocm/bin/hipblaslt-bench"
+    size = 4096
+
+    def sample(inputs, output, compute):
+        cmd = [
+            bench, "-m", str(size), "-n", str(size), "-k", str(size),
+            "--transA", "T", "--transB", "N", "--a_type", inputs, "--b_type", inputs,
+            "--c_type", output, "--d_type", output, "--compute_type", compute,
+            "--cold_iters", "4", "--iters", "10",
+        ]
+        rows = subprocess.check_output(cmd, text=True).splitlines()
+        # The positions of throughput and timing columns vary by client version.
+        for header, row in zip(rows, rows[1:]):
+            fields = [s.strip() for s in header.split(",")]
+            if "us" in fields and "hipblaslt-Gflops" in fields:
+                us = float(row.split(",")[fields.index("us")])
+                if isfinite(us) and us > 0:
+                    return us / 1000
+        raise ValueError("hipblaslt-bench returned no positive GEMM time")
 
     rates = {}
-    for name in ("bfloat16", "float16", "float8_e4m3fnuz", "float8_e5m2fnuz", "int8", "float32"):
+    for name, inputs, output, compute in (
+        ("bfloat16", "bf16_r", "bf16_r", "f32_r"),
+        ("float16", "f16_r", "f16_r", "f32_r"),
+        ("float8_e4m3fnuz", "f8_fnuz_r", "f16_r", "f32_r"),
+        ("float8_e5m2fnuz", "bf8_fnuz_r", "f16_r", "f32_r"),
+        ("int8", "i8_r", "i32_r", "i32_r"),
+        ("float32", "f32_r", "f32_r", "f32_r"),
+    ):
         try:
-            rates[name] = run(name)
-        except (AttributeError, TypeError, ValueError, RuntimeError, OSError) as error:
+            ms = median(sample(inputs, output, compute) for _ in range(7))
+            rates[name] = {"status": "ok", "ms": ms, "tops": 2 * size**3 / (1e9 * ms)}
+        except (OSError, subprocess.CalledProcessError, ValueError, IndexError) as error:
             rates[name] = {"status": "error", "error": f"{type(error).__name__}: {error}"}
     return rates
 
 
 def _cold_reference():
-    # The installed tensor library can bundle a different HIP runtime. Keep
-    # that loader and its allocator completely outside the native process.
+    # Keep vendor calibration and its subprocesses outside the native graph process.
     child = subprocess.run(
         [
             sys.executable,

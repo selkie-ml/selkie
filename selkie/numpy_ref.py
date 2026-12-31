@@ -8,6 +8,7 @@ from collections.abc import Mapping
 
 import numpy as np
 
+from .rope import apply_rope_reference, rope_spec_from_op, rope_spec_from_scaling
 from .carriers import fold_peaks
 from .numeric import (
     bf16_fence_np as _bf,
@@ -443,27 +444,18 @@ def _position(inputs, weights, p):
         row[b, i] = pos[b] + len(path) - 1
     hd = p.get("head_dim") or (x.shape[-1] if x.ndim == 4 else min(128, x.shape[-1]))
     d = p.get("rotary_dim") or hd
-    y = _rope(x.reshape(batch, m, -1, hd), row, d, p["theta"], p.get("scaling", 1.))
-    return y.reshape(x.shape) * p.get("q_scale", 1.)
+    spec = rope_spec_from_op(dict(p, head_dim=hd, rotary_dim=d), default_layout="neox")
+    if x.ndim == 4:
+        row = row[..., None]
+    return apply_rope_reference(x, row, spec, q_scale=p.get("q_scale", 1.))
 
 
 def _rope(x, position, d, theta, scale=1.):
-    """NeoX half-rotation of only the first d features in each head."""
+    """Sparse indexer uses the decoder pairing and an explicit head axis."""
     if not d:
         return x
-    if d % 2 or d > x.shape[-1]:
-        raise ValueError("Invalid rotary width")
-    a, b = np.split(x[..., :d], 2, axis=-1)
-    freq = theta ** (-np.arange(0, d, 2, dtype=np.float32) / d)
-    if isinstance(scale, tuple):
-        factor, low, high, context = scale
-        smooth = np.clip((context * freq / (2 * np.pi) - low) / (high - low), 0., 1.)
-        freq = freq * (smooth + (1 - smooth) / factor)
-    else:
-        freq = freq / scale
-    phase = np.asarray(position, np.float32)[..., None, None] * freq
-    co, si = np.cos(phase), np.sin(phase)
-    return np.concatenate((a * co - b * si, a * si + b * co, x[..., d:]), axis=-1)
+    spec = rope_spec_from_scaling(scale, head_dim=x.shape[-1], rotary_dim=d, theta=theta, layout="neox")
+    return apply_rope_reference(x, np.asarray(position)[..., None], spec)
 
 
 def _conv(inputs, weights, history, p):
@@ -1128,7 +1120,13 @@ def eval_op(node, inputs, weights=None, state=None, *, slots=None, schema_versio
     if schema_version is None:
         legacy = V1_OP_ATTR_SCHEMAS.get(node.op)
         schema_version = 1 if legacy is not None and dict(node.attrs).keys() <= legacy else 2
-    attrs = normalize_op_attrs(node.op, node.attrs, schema_version)
+    raw = dict(node.attrs)
+    # Standalone numerical fixtures may carry a pairing alongside the logical ABI.
+    pairing = {}
+    if spec is None and node.op is OpKind.PositionalEncode:
+        pairing = {k: raw.pop(k) for k in ("rope_layout", "rope_pairing") if k in raw}
+    attrs = normalize_op_attrs(node.op, raw, schema_version)
+    attrs.update(pairing)
     weights = {} if weights is None else weights
     state = {} if state is None else state
     args = [np.asarray(inputs[k]) for k in node.inputs]

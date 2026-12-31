@@ -7,6 +7,7 @@ published from disjoint row tiles once the grid has completed.
 from math import prod
 from textwrap import indent
 
+from ..rope import compute_inv_freq_f32, compute_rope_mscale_f32
 from .common import (
     PALLAS_TPU_V6E, _ROUTE_TILE, _view_coords, _xor_address, make_kernel, schedule_program, shape_of, strides,
 )
@@ -440,18 +441,39 @@ class _Emitter:
         if op == "gather":
             return f"jnp.take_along_axis({_ref(n.args[0])}, {_ref(n.args[1])}, axis=-1)"
         if op == "rope":
-            x, cos, sin = n.args
-            x = self.compute(x)
-            w = n.width
+            x = self.compute(n.args[0])
+            spec, w = n.rope_spec, n.width
+            h = w // 2
 
             def angle(key):
                 return self.align(key, axes[:-1] + self.v[key].axes[-1]) if isinstance(key, str) else _ref(key)
 
-            self.body.extend([f"even = {x}[..., :{w}:2]", f"odd = {x}[..., 1:{w}:2]",
-                              f"pair = jnp.stack((even * {angle(cos)} - odd * {angle(sin)}, "
-                              f"odd * {angle(cos)} + even * {angle(sin)}), axis=-1)"])
-            return (f"jnp.concatenate((pair.reshape({self.shape(axes[:-1]) + (w,)}), "
+            if len(n.args) == 2:
+                pos = self.compute(n.args[1])
+                if spec.mrope_sections:
+                    sections = [i for i, length in enumerate(spec.mrope_sections) for _ in range(length)]
+                    pos += f"[:, jnp.asarray({sections})]"
+                shape = (self.rows,) + (1,) * (len(axes) - 2) + (-1,)
+                freq = compute_inv_freq_f32(spec).tolist()
+                scale = compute_rope_mscale_f32(spec)
+                self.body.extend([f"phase = {pos}.reshape({shape}) * jnp.asarray({freq}, jnp.float32)",
+                                  f"cosine = jnp.float32({scale}) * jnp.cos(phase)",
+                                  f"sine = jnp.float32({scale}) * jnp.sin(phase)"])
+                c, s = "cosine", "sine"
+            else:
+                c, s = map(angle, n.args[1:])
+            neox = spec and spec.layout == "neox"
+            a, b = (f":{h}", f"{h}:{w}") if neox else (f":{w}:2", f"1:{w}:2")
+            self.body.extend([f"left = {x}[..., {a}]", f"right = {x}[..., {b}]",
+                              f"ra = left * {c} - right * {s}", f"rb = right * {c} + left * {s}"])
+            if neox:
+                return f"jnp.concatenate((ra, rb, {x}[..., {w}:]), axis=-1)"
+            shape = self.shape(axes[:-1]) + (w,)
+            return (f"jnp.concatenate((jnp.stack((ra, rb), axis=-1).reshape({shape}), "
                     f"{x}[..., {w}:]), axis=-1)")
+        if op == "pack_e4m3":
+            x = self.compute(n.args[0])
+            return f"nearest(jnp.abs({x}), 3, 7, 126) | (jnp.signbit({x}).astype(jnp.uint8) << 7)"
         args = [self.align(k, axes) for k in n.args]
         x = args[0]
         if op == "cast":
@@ -593,7 +615,7 @@ class _Emitter:
             helpers.append(_RANK)
         if set(_PACKED) & dtypes:
             helpers.append(_NIBBLES)
-        if any(type(n).__name__ == "QuantDequant" for n in self.ops):
+        if "pack_e4m3" in self.kinds or any(type(n).__name__ == "QuantDequant" for n in self.ops):
             helpers.append(_CODEC)
         if any(n.index for n in self.stores):
             helpers.append(_SCATTER)

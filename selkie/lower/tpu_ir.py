@@ -20,6 +20,7 @@ class TpuKernelLaunch:
     policy: LaunchPolicy = LaunchPolicy()
     weight_layouts: tuple[tuple[str, str], ...] = ()
     budget: int | None = None
+    live_outputs: tuple[tuple[str, int], ...] = ()  # External SSA name and logical bytes.
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,3 +31,4 @@ class TpuExecutionPlan:
     peak_vmem_bytes: int
     host_ple_bytes: int
     scratch_bytes: int = 0
+    glue: bool = False
