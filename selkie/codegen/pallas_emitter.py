@@ -151,11 +151,24 @@ def pack(x):
 """
 
 _SCATTER = """
-def scatter(rows, slots, capacity):
+def scatter(rows, slots, capacity, active_m):
     # A zero row supplies unoccupied slots. Only active, in-range slots match.
-    pos = jnp.arange(rows.shape[0], dtype=jnp.int32) + 1
-    match = slots == jnp.arange(capacity, dtype=jnp.int32)[:, None]
-    src = jnp.max(jnp.where(match, pos, 0), axis=1)
+    pos = jnp.arange(rows.shape[0], dtype=jnp.int32)
+    active = pos < active_m
+    bad = jnp.any(active & ((slots < 0) | (slots >= capacity)))
+    match = active & (slots == jnp.arange(capacity, dtype=jnp.int32)[:, None])
+    collision = jnp.any(jnp.sum(match, axis=1) > 1)
+    traced = False
+    if hasattr(bad, 'aval'):
+        from jax.core import Tracer
+        traced = isinstance(bad, Tracer) or isinstance(collision, Tracer)
+    if not traced:
+        if bad:
+            raise ValueError("row or gather index out of bounds")
+        if collision:
+            raise ValueError("scatter collision")
+    src = jnp.max(jnp.where(match, pos + 1, 0), axis=1)
+    src = jnp.where(bad | collision, 0, src)
     return jnp.concatenate((jnp.zeros_like(rows[:1]), rows), axis=0)[src]
 """
 
@@ -167,9 +180,11 @@ def mag(q, bits, bias):
     return jnp.where(f < m, f * (2.0 ** (1 - bias - bits)), normal)
 
 def nearest(x, bits, bias, limit):
+    nan = jnp.isnan(x)
+    x = jnp.where(nan, 0, jnp.minimum(x, 448.0))
     exponent = jnp.maximum(jnp.floor(jnp.log2(jnp.maximum(x, 1e-30))), 1 - bias)
     q = jnp.rint(x * jnp.exp2(bits - exponent)) + (exponent + bias - 1) * (1 << bits)
-    return jnp.clip(q, 0, limit).astype(jnp.uint8)
+    return jnp.where(nan, 127 if limit == 126 else 0, jnp.clip(q, 0, limit)).astype(jnp.uint8)
 
 def codec(x, fmt, factor, offset, scales=None, splits=1):
     encoding = scales is None
@@ -209,17 +224,21 @@ def codec(x, fmt, factor, offset, scales=None, splits=1):
                 tiny = (peak > (0.25 / 512) * factor).astype(jnp.uint8)
                 scales = jnp.where(peak <= (10 / 512) * factor, tiny, scales)
             else:
-                power = jnp.floor(jnp.log2(jnp.maximum(peak, 2.0 ** -126)))
-                scales = jnp.clip(power + 119, 0, 254).astype(jnp.uint8)
+                u = jnp.asarray(peak, jnp.float32).view(jnp.uint32) & jnp.uint32(0x7fffffff)
+                er = (u >> jnp.uint32(23)).astype(jnp.int32)
+                scales = jnp.where(er == 255, 255, jnp.maximum(0, er - 8)).astype(jnp.uint8)
         if fmt == 'nvfp4':
-            scale = mag(scales, 3, 7) * factor
+            s_ab = jnp.where((scales & 127) == 127, jnp.nan, mag(scales & 127, 3, 7))
+            scale = jnp.where((scales & 128) != 0, -s_ab, s_ab) * factor
             bits, bias, limit, sign = 1, 1, 7, 8
         else:
-            scale = jnp.exp2(scales.astype(jnp.float32) - 127)
+            scale = jnp.exp2(jnp.where(scales == 255, jnp.nan, scales.astype(jnp.float32) - 127))
             bits, bias, limit, sign = 3, 7, 126, 128
         if encoding:
             ab = jnp.abs(v) / jnp.where(scale == 0, 1, scale)[..., None]
             result = nearest(ab, bits, bias, limit) | (jnp.signbit(v).astype(jnp.uint8) * sign)
+            if fmt == 'mxfp8':
+                result = jnp.where(jnp.isnan(ab), jnp.uint8(127), result)
         else:
             ab = mag(v & (sign - 1), bits, bias)
             if fmt == 'mxfp8':
@@ -438,7 +457,11 @@ class _Emitter:
     def element(self, n, axes):
         op = n.op
         if op == "gather":
-            return f"jnp.take_along_axis({_ref(n.args[0])}, {_ref(n.args[1])}, axis=-1)"
+            src, idx = map(_ref, n.args)
+            width = self.d[self.v[n.args[0]].axes[-1]]
+            self.body.append(f"in_range = ({idx} >= 0) & ({idx} < {width})")
+            self.body.append(f"safe_idx = jnp.where(in_range, {idx}, 0)")
+            return f"jnp.where(in_range, jnp.take_along_axis({src}, safe_idx, axis=-1), 0)"
         if op == "rope":
             x, cos, sin = n.args
             x = self.compute(x)
@@ -515,8 +538,10 @@ class _Emitter:
 
         if op in ("lse", "softmax"):
             self.body.append(f"peak = {reduce(x, 'max')}")
-            self.body.append(f"numer = jnp.exp({x} - peak[..., None])")
+            self.body.append("empty_row = peak == -jnp.inf")
+            self.body.append(f"numer = jnp.exp({x} - jnp.where(empty_row, 0.0, peak)[..., None])")
             self.body.append(f"denom = {reduce('numer', 'sum')}")
+            self.body.append("denom = jnp.where(empty_row, 1.0, denom)")
             if op == "lse":
                 return "peak + jnp.log(denom)"
             return f"jnp.moveaxis(numer / denom[..., None], -1, {index})"
@@ -545,7 +570,7 @@ class _Emitter:
         if n.index:
             idx = f"jnp.where(valid, {_ref(n.index)}, -1)[:, None]"
             slots = self.output(idx, (self.rows, self.tile_k), 1, "jnp.int32")
-            rows = f"scatter({rows}, {slots}[:, 0], {self.d[t.axes[0]]})"
+            rows = f"scatter({rows}, {slots}[:, 0], {self.d[t.axes[0]]}, active_m)"
         self.finish[t.name] = f"{t.name!r}: {rows}"
 
     def emit(self, name):

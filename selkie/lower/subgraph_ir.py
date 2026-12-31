@@ -90,6 +90,8 @@ class CodecPackLayout:
     def __post_init__(self):
         if self.codec not in BLOCK:
             raise ValueError("unknown codec")
+        if self.codec == "nvfp4" and self.scale_dtype == "fp8_e4m3fn":
+            object.__setattr__(self, "scale_dtype", "e4m3fn")
         packed = self.codec in _PACKED
         expected = dict(group_size=BLOCK[self.codec], packed_bits=4 if packed else 8,
                         elements_per_byte=2 if packed else 1,
@@ -394,7 +396,9 @@ def _load_axes(n, d):
 
 
 def _expression_axes(n, values, d):
-    if (_ARITY.get(n.op) != len(n.args) or n.acc_dtype != "f32" or n.dtype not in _FLOAT
+    integer_gather = n.op == "gather" and n.dtype == "i32"
+    if (_ARITY.get(n.op) != len(n.args) or n.acc_dtype != "f32"
+            or (n.dtype not in _FLOAT and not integer_gather)
             or (n.op != "rope" and n.width)
             or any(not isinstance(x, str) and (type(x) not in (int, float) or not isfinite(x))
                    for x in n.args)):
@@ -402,6 +406,7 @@ def _expression_axes(n, values, d):
     args = [values[x] for x in inputs(n)]
     if n.op == "gather":
         if (len(args) != 2 or args[1].dtype != "i32" or len(args[0].axes) < 2
+                or (integer_gather and args[0].dtype != "i32")
                 or args[0].axes[:-1] != args[1].axes[:-1]):
             raise ValueError("gather requires matching prefixes and integer indices")
         return args[1].axes
@@ -546,7 +551,7 @@ class SubgraphProgram:
             if not isinstance(s, StageSpec) or s.barrier_guarded is not True:
                 raise ValueError("dynamic rows require a uniform barrier guard")
             if (s.stage_id in seen or s.kind not in ("fused", "split_partials", "split_merge", "histogram",
-                                                     "topk_select", "scatter_runs")
+                                                     "topk_select", "scatter_runs", "scatter_validate")
                     or not _ints(s.stage_id, s.shared_bytes, s.vmem_bytes, s.register_estimate,
                                                 minimum=0)
                     or not 1 <= len(s.block_dims) <= 3 or not 1 <= len(s.grid_dims) <= 3
@@ -707,7 +712,7 @@ def encode_codec(x, codec, *, tensor_scale=1., bias=None):
     x = np.asarray(x)
     if x.dtype != np.float32:
         x = x.astype(np.float64)
-    if not x.ndim or not x.shape[-1] or not np.isfinite(x).all():
+    if not x.ndim or not x.shape[-1] or (codec != "mxfp8" and not np.isfinite(x).all()):
         raise ValueError("expected finite, nonempty rows")
     if codec == "i8":
         if x.ndim == 1:
@@ -729,8 +734,10 @@ def encode_codec(x, codec, *, tensor_scale=1., bias=None):
     else:
         peak = np.maximum.reduceat(abs(x), starts, axis=-1)
         if codec == "mxfp8":
-            # The exponent of a power-of-two scale is floor(log2(peak)) - 8.
-            scale = (np.floor(np.log2(np.maximum(peak, 2.**-126))) + 119).clip(0, 254).astype(np.uint8)
+            # Subtract the FP64 bias and 8, then add the E8M0 bias.
+            u = np.asarray(peak, np.float64).view(np.uint64) & np.uint64(0x7fffffffffffffff)
+            er = (u >> np.uint64(52)).astype(np.int32)
+            scale = np.where(er == 0x7ff, 255, np.clip(er - 904, 0, 254)).astype(np.uint8)
         else:
             scale = _e4m3(peak / (6 * tensor_scale))
             # For the first two subnormal scales, a rounded E2M1 peak
@@ -742,7 +749,7 @@ def encode_codec(x, codec, *, tensor_scale=1., bias=None):
     factor = _factor(scale, codec, tensor_scale, x.dtype)
     y = x / np.where(factor == 0, 1, factor).repeat(group, -1)[..., :width]
     if codec == "mxfp8":
-        return _e4m3(y), scale
+        return np.where(np.isnan(y), np.uint8(127), _e4m3(y)), scale
     if codec == "nvfp4":
         code = _nearest(abs(y), _E2M1) | (np.signbit(y).astype(np.uint8) << 3)
     else:
@@ -752,12 +759,10 @@ def encode_codec(x, codec, *, tensor_scale=1., bias=None):
 
 def _factor(scale, codec, tensor_scale, dtype):
     if codec == "mxfp8":
-        if np.any(scale == 255):
-            raise ValueError("invalid E8M0 scale")
-        return np.exp2(scale.astype(dtype) - 127)
+        return np.exp2(np.where(scale == 255, np.nan, scale.astype(dtype) - 127))
     if codec == "nvfp4":
-        if np.any(scale > 126):
-            raise ValueError("invalid E4M3FN magnitude")
+        if np.any((scale & 127) == 127):
+            raise ValueError("invalid E4M3FN scale")
         return swar_e4m3fn_unpack(scale).astype(dtype) * tensor_scale
     return scale.astype(dtype)
 
@@ -928,8 +933,9 @@ def _expression(n, env, values, dtype):
 
     if n.op == "gather":
         x, idx = (env[key] for key in n.args)
-        _check_index(idx, x.shape[-1])
-        return np.take_along_axis(x, idx, axis=-1)
+        valid = (idx >= 0) & (idx < x.shape[-1])
+        safe = np.where(valid, idx, 0)
+        return np.where(valid, np.take_along_axis(x, safe, axis=-1), 0)
     if n.op == "rope":
         key, cos, sin = n.args
 
@@ -977,8 +983,10 @@ def _reduce(n, env, values, d, dtype):
         return np.einsum(eq, v, weight)
     if n.op in ("softmax", "lse"):
         peak = v.max(axis=axis, keepdims=True)
-        e = np.exp(v - peak)
+        empty = peak == -np.inf
+        e = np.exp(v - np.where(empty, dtype(0), peak))
         total = e.sum(axis=axis, keepdims=True)
+        total = np.where(empty, dtype(1), total)
         if n.op == "softmax":
             return e / total
         return (peak + np.log(total)).squeeze(axis)
@@ -1075,8 +1083,10 @@ def _candidate_reduce(n, env, values, d):
         return np.take_along_axis(x, ids, axis=-1)
     if n.op in ("softmax", "lse"):
         peak = np.maximum.reduce(x, axis=axis, keepdims=True)
-        e = np.exp(x - peak)
+        empty = peak == -np.inf
+        e = np.exp(x - np.where(empty, np.float32(0), peak))
         mass = np.add.reduce(e, axis=axis, keepdims=True)
+        mass = np.where(empty, np.float32(1), mass)
         return e / mass if n.op == "softmax" else np.squeeze(np.log(mass) + peak, axis)
     if n.op == "prefix_scan":
         return np.add.accumulate(x, axis=axis)
