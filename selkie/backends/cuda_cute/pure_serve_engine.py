@@ -1,4 +1,4 @@
-"""Single-sequence CUDA inference. All mutable device state belongs to an episode."""
+"""Single and batched CUDA inference. All mutable device state belongs to an episode."""
 from __future__ import annotations
 
 from contextlib import ExitStack
@@ -9,15 +9,13 @@ import math
 import mmap
 import os
 from pathlib import Path
-import shutil
 import struct
-import subprocess
-import tempfile
 from threading import RLock
 
 import numpy as np
 
 from selkie.pack import pack_q4_g64
+from . import pure_decode, pure_moe
 
 
 @dataclass(frozen=True)
@@ -33,6 +31,11 @@ class _Decoder:
     width: int
     ffn: int
     group_size: int = 0
+    moe_experts: int = 0
+    moe_top_k: int = 0
+    moe_ffn: int = 0
+    norm_topk_prob: bool = False
+    quant_format: str = ""
 
 
 def _unique(pairs):
@@ -101,7 +104,7 @@ def _shards(path: Path, shapes: dict):
         names = [p.name for p in path.glob("*.safetensors")]
         if len(names) != 1:
             raise ValueError("provide a single .safetensors file or model.safetensors.index.json")
-    types = {"BF16": np.uint16, "F16": np.float16, "F32": np.float32, "I32": np.int32}
+    types = {"BF16": np.uint16, "F16": np.float16, "F32": np.float32, "I32": np.int32, "I64": np.int64}
     seen, shards = set(), {}
     for name in names:
         shard = path / name
@@ -131,8 +134,9 @@ def _shards(path: Path, shapes: dict):
             start, end = info["data_offsets"]
             dtype = types.get(info["dtype"])
             if (key not in shapes or key in seen or (files is not None and files[key] != name)
-                    or dtype is None or (dtype == np.int32) != key.endswith((".qweight", ".qzeros"))
-                    or (key.endswith(".scales") and dtype == np.float32)
+                    or dtype is None or (dtype == np.int64) != key.endswith(".weight_shape")
+                    or (dtype == np.int32) != key.endswith((".qweight", ".qzeros", ".weight_packed", ".g_idx"))
+                    or (key.endswith((".scales", ".weight_scale")) and dtype == np.float32)
                     or not all(type(i) is int for i in info["shape"]) or tuple(info["shape"]) != shapes[key]
                     or start != offset
                     or end - start != np.dtype(dtype).itemsize * math.prod(shapes[key])
@@ -152,6 +156,15 @@ def _awq_panel(n: int, k: int) -> bool:
     return n % 4 == 0 and k % 8 == 0
 
 
+def _fast_layout(cfg, q4):
+    return (cfg.head_dim == 128 and cfg.width % 8 == cfg.ffn % 8 == 0
+            and not q4 and cfg.group_size % 8 == 0)
+
+
+def _vocab_stride(vocab):
+    return (vocab + 127) // 128 * 128
+
+
 def _upload_awq(driver, cfg: _Decoder, key: str, a: np.ndarray) -> int:
     """Repack each component independently, including when split across shards."""
     prefix, kind = key.rsplit(".", 1)
@@ -165,7 +178,8 @@ def _upload_awq(driver, cfg: _Decoder, key: str, a: np.ndarray) -> int:
     dst = driver.alloc(count * (16, 4, 8)[mode], driver.stack)
     with ExitStack() as staging:
         src = driver.upload(a, staging)
-        driver.launch("repack_awq", _ceil(count, 256), 256, (src, dst), (n, cols, mode))
+        kernel = "repack_awq_pair" if mode == 0 and getattr(driver, "pair_packed", False) else "repack_awq"
+        driver.launch(kernel, _ceil(count, 256), 256, (src, dst), (n, cols, mode))
         driver.sync()
     return dst
 
@@ -173,13 +187,26 @@ def _upload_awq(driver, cfg: _Decoder, key: str, a: np.ndarray) -> int:
 def load_weights(driver, path: Path, cfg: _Decoder, bf16: bool, q4: bool) -> dict[str, int]:
     weights = {}
     shards = _shards(path, cfg.shapes)
+    embed, head = "model.embed_tokens.weight", "lm_head.weight"
+    vocab = cfg.shapes[embed][0]
+    # Serial-only layouts always use GEMV and can retain tied storage.
+    pad = _vocab_stride(vocab) - vocab if _fast_layout(cfg, q4) else 0
+    head_source = head if head in cfg.shapes else embed
     if cfg.group_size:
         driver.load_kernels(cfg, bf16)
+    if cfg.moe_experts:
+        weights = pure_moe.load_weights(driver, cfg, shards, pad)
+        shards = {}
     for shard, entries in shards.items():
         with shard.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
             for key, dtype, offset in entries:
                 a = np.ndarray(cfg.shapes[key], dtype=dtype, buffer=data, offset=offset)
-                if cfg.group_size and key.endswith((".qweight", ".qzeros", ".scales")):
+                if pad and key == head_source:
+                    a = _cast(a, bf16)
+                    if key == embed:
+                        weights[embed] = driver.upload(a)
+                    weights[head] = driver.upload(np.pad(a, ((0, pad), (0, 0))))
+                elif cfg.group_size and key.endswith((".qweight", ".qzeros", ".scales")):
                     weights[key] = _upload_awq(driver, cfg, key, a if dtype == np.int32 else _cast(a, bf16))
                 elif q4 and key.endswith("_proj.weight"):
                     codes, pairs = _pack_panel(a)
@@ -189,7 +216,7 @@ def load_weights(driver, path: Path, cfg: _Decoder, bf16: bool, q4: bool) -> dic
                 else:
                     weights[key] = driver.upload(a if dtype == np.int32 else _cast(a, bf16))
                 del a
-    weights.setdefault("lm_head.weight", weights["model.embed_tokens.weight"])
+    weights.setdefault(head, weights[embed])
     freq = cfg.theta ** (-np.arange(0, cfg.head_dim, 2, dtype=np.float32) / cfg.head_dim)
     if isinstance(cfg.scaling, tuple):
         factor, low, high, context = cfg.scaling
@@ -217,53 +244,57 @@ def _check(fn, *args):
         raise RuntimeError(f"{fn.__name__} returned {status}")
 
 
+def _optional_query(lib, name, *args):
+    fn = getattr(lib, name, None)
+    if fn is None:
+        return False
+    try:
+        return fn(*args) == 0
+    except (AttributeError, OSError, RuntimeError, TypeError, ct.ArgumentError):
+        return False
+
+
+def _attributes(lib, query, handle, fields):
+    result = {}
+    for name, index in fields.items():
+        value = ct.c_int()
+        if _optional_query(lib, query, _ref(value), index, handle):
+            result[name] = value.value
+    return result
+
+
 def _compile(source: str, major: int, minor: int) -> bytes:
-    """Compile in memory when possible. No host executable or shared object is built."""
+    """Compile in memory with NVRTC. No host executable or shared object is built."""
     cc = major * 10 + minor
     targets = [f"sm_{cc}a" if cc in (100, 103) else f"sm_{cc}"]
     if major == 10:
         targets.append("sm_100")
     targets.append(f"compute_{min(cc, 89)}")
     root = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda"))
-    try:
-        rtc = _library("libnvrtc.so.13", str(root / "lib64/libnvrtc.so.13"), "libnvrtc.so.12")
-    except OSError:
-        rtc = None
+    rtc = _library("libnvrtc.so.13", str(root / "lib64/libnvrtc.so.13"), "libnvrtc.so.12")
     errors = []
     for target in targets:
         ptx = target.startswith("compute")
-        if rtc:
-            prog = _P()
-            _check(rtc.nvrtcCreateProgram, _ref(prog), source.encode(), b"serve.cu", 0, None, None)
-            try:
-                opts = (ct.c_char_p * 3)(b"--std=c++17", f"-I{root}/include".encode(),
-                                         f"--gpu-architecture={target}".encode())
-                if not rtc.nvrtcCompileProgram(prog, len(opts), opts):
-                    kind = "PTX" if ptx else "CUBIN"
-                    size = _Z()
-                    _check(getattr(rtc, f"nvrtcGet{kind}Size"), prog, _ref(size))
-                    buf = ct.create_string_buffer(size.value)
-                    _check(getattr(rtc, f"nvrtcGet{kind}"), prog, buf)
-                    return buf.raw
+        prog = _P()
+        _check(rtc.nvrtcCreateProgram, _ref(prog), source.encode(), b"serve.cu", 0, None, None)
+        try:
+            opts = (ct.c_char_p * 3)(b"--std=c++17", f"-I{root}/include".encode(),
+                                     f"--gpu-architecture={target}".encode())
+            if not rtc.nvrtcCompileProgram(prog, len(opts), opts):
+                kind = "PTX" if ptx else "CUBIN"
                 size = _Z()
-                _check(rtc.nvrtcGetProgramLogSize, prog, _ref(size))
-                log = ct.create_string_buffer(size.value)
-                _check(rtc.nvrtcGetProgramLog, prog, log)
-                errors.append(log.value.decode(errors="replace"))
-            finally:
-                _check(rtc.nvrtcDestroyProgram, _ref(prog))
-        nvcc = shutil.which("nvcc") or root / "bin/nvcc"
-        if Path(nvcc).is_file():
-            with tempfile.TemporaryDirectory() as tmp:
-                src, out = Path(tmp, "serve.cu"), Path(tmp, "serve.ptx" if ptx else "serve.cubin")
-                src.write_text(source)
-                result = subprocess.run([nvcc, "-ptx" if ptx else "-cubin", "-O3", "-std=c++17",
-                                         f"-arch={target}", src, "-o", out], capture_output=True, text=True,
-                                        env=dict(os.environ, TMPDIR=tmp))
-                if not result.returncode:
-                    return out.read_bytes()
-                errors.append(result.stderr)
-    raise RuntimeError("CUDA compilation failed: " + ("\n".join(errors) or "install nvcc or NVRTC"))
+                _check(getattr(rtc, f"nvrtcGet{kind}Size"), prog, _ref(size))
+                buf = ct.create_string_buffer(size.value)
+                _check(getattr(rtc, f"nvrtcGet{kind}"), prog, buf)
+                return buf.raw
+            size = _Z()
+            _check(rtc.nvrtcGetProgramLogSize, prog, _ref(size))
+            log = ct.create_string_buffer(size.value)
+            _check(rtc.nvrtcGetProgramLog, prog, log)
+            errors.append(log.value.decode(errors="replace"))
+        finally:
+            _check(rtc.nvrtcDestroyProgram, _ref(prog))
+    raise RuntimeError("CUDA compilation failed: " + "\n".join(errors))
 
 
 class _Blas:
@@ -280,16 +311,18 @@ class _Blas:
         _check(lib.cublasLtMatmulDescSetAttribute, self.desc, 3, _ref(ct.c_int(1)), _Z(4))
         self.layouts = {}
 
-    def layout(self, rows, cols):
-        if (rows, cols) not in self.layouts:
+    def layout(self, rows, cols, fp32=False):
+        dtype = 0 if fp32 else self.dtype  # CUDA_R_32F for logits
+        key = (rows, cols, dtype)
+        if key not in self.layouts:
             layout = _P()
-            _check(self.lib.cublasLtMatrixLayoutCreate, _ref(layout), self.dtype, _Z(rows), _Z(cols), _Z(rows))
+            _check(self.lib.cublasLtMatrixLayoutCreate, _ref(layout), dtype, _Z(rows), _Z(cols), _Z(rows))
             self.stack.callback(_check, self.lib.cublasLtMatrixLayoutDestroy, layout)
-            self.layouts[rows, cols] = layout
-        return self.layouts[rows, cols]
+            self.layouts[key] = layout
+        return self.layouts[key]
 
-    def gemm(self, stream, w, x, y, t, n, k) -> bool:
-        a, b, c = self.layout(k, n), self.layout(k, t), self.layout(n, t)
+    def gemm(self, stream, w, x, y, t, n, k, fp32=False) -> bool:
+        a, b, c = self.layout(k, n), self.layout(k, t), self.layout(n, t, fp32)
         status = self.lib.cublasLtMatmul(self.handle, self.desc, _ref(ct.c_float(1)), _P(w), a, _P(x), b,
                                         _ref(ct.c_float(0)), _P(y), c, _P(y), c, None, None, _Z(0), stream)
         if status in (7, 8, 15):  # unsupported layout, architecture or algorithm
@@ -311,6 +344,7 @@ class Driver:
         _check(lib.cuInit, 0)
         device = ct.c_int()
         _check(lib.cuDeviceGet, _ref(device), 0)
+        self.device = device
         self.ctx, self.stream = _P(), _P()
         _check(lib.cuDevicePrimaryCtxRetain, _ref(self.ctx), device)
         stack.callback(_check, lib.cuDevicePrimaryCtxRelease_v2, device)
@@ -326,25 +360,72 @@ class Driver:
         self.compute_major, self.compute_minor, self.sm_count = map(attr, (75, 76, 16))
         self.free_mem, self.total_mem = self.memory()
         self.functions = {}
+        self.kernel_profile = pure_decode.device_profile(self.compute_major, self.compute_minor)
 
     def memory(self) -> tuple[int, int]:
         free, total = _Z(), _Z()
         _check(self.lib.cuMemGetInfo_v2, _ref(free), _ref(total))
         return free.value, total.value
 
+    def device_telemetry(self):
+        lib, device = getattr(self, "lib", None), getattr(self, "device", 0)
+        info = _attributes(lib, "cuDeviceGetAttribute", device, dict(
+            compute_major=75, compute_minor=76, sm_count=16, l2_cache_bytes=38,
+            clock_khz=13, mem_clock_khz=36, bus_width_bits=37, max_threads_per_sm=39,
+            max_shared_bytes_per_sm=81, async_engine_count=40, warp_size=10, max_registers_per_sm=82))
+        name = ct.create_string_buffer(256)
+        if _optional_query(lib, "cuDeviceGetName", name, len(name), device):
+            info["device_name"] = name.value.decode(errors="replace")
+        free, total = _Z(), _Z()
+        if _optional_query(lib, "cuMemGetInfo_v2", _ref(free), _ref(total)):
+            info.update(free_mem_bytes=free.value, total_mem_bytes=total.value)
+        if info.get("mem_clock_khz") and info.get("bus_width_bits"):
+            info["theoretical_dram_gbs"] = 2.0 * info["mem_clock_khz"] * 1000 * (info["bus_width_bits"]/8) / 1e9
+        return info
+
+    def kernel_attributes(self, name, block_threads, dynamic_smem=0):
+        info = dict(block_threads=block_threads, dynamic_smem_bytes=dynamic_smem)
+        fn = getattr(self, "functions", {}).get(name)
+        if fn is None:
+            return info
+        lib = getattr(self, "lib", None)
+        info.update(_attributes(lib, "cuFuncGetAttribute", fn, dict(
+            max_threads_per_block=0, shared_bytes=1, const_bytes=2, local_bytes=3,
+            num_regs=4, ptx_version=5, binary_version=6, max_dynamic_shared_bytes=8)))
+        blocks = ct.c_int()
+        if _optional_query(lib, "cuOccupancyMaxActiveBlocksPerMultiprocessor",
+                           _ref(blocks), fn, block_threads, _Z(dynamic_smem)):
+            info["active_blocks_per_sm"] = blocks.value
+        return info
+
     def bind(self):
         _check(self.lib.cuCtxSetCurrent, self.ctx)
 
-    def load_kernels(self, cfg: _Decoder, bf16: bool):
-        src = _source(cfg.head_dim, bf16, cfg.group_size or 128)
+    def load_kernels(self, cfg: _Decoder, bf16: bool, kernel_profile=None):
+        if kernel_profile is None:
+            kernel_profile = getattr(self, "kernel_profile", None) or pure_decode.device_profile(
+                self.compute_major, self.compute_minor)
+        self.bf16 = bf16
+        self.pair_packed = cfg.group_size == 128 and not bf16
+        src = _source(cfg.head_dim, bf16, cfg.group_size or 128, pair_packed=self.pair_packed,
+                      kernel_profile=kernel_profile)
+        self.functions = self._module(src, _BASE_KERNELS + pure_decode.kernel_names(kernel_profile))
+        if cfg.moe_experts:
+            self.moe_functions = self._module(pure_moe.source(), pure_moe.KERNELS)
+            self.functions.update(self.moe_functions)
+        self.kernel_profile = kernel_profile
+
+    def _module(self, src, names):
         binary = _compile(src, self.compute_major, self.compute_minor)
         module = _P()
         _check(self.lib.cuModuleLoadData, _ref(module), binary)
         self.stack.callback(_check, self.lib.cuModuleUnload, module)
-        for name in _KERNELS:
+        functions = {}
+        for name in names:
             fn = _P()
             _check(self.lib.cuModuleGetFunction, _ref(fn), module, name.encode())
-            self.functions[name] = fn
+            functions[name] = fn
+        return functions
 
     def prepare(self, cfg: _Decoder, bf16: bool):
         # Pageable uploads can return as soon as the driver has staged the bytes.
@@ -431,9 +512,11 @@ class Driver:
         return ms.value
 
 
-_KERNELS = ("embed_lookup", "rmsnorm", "angles", "rope_kv_append", "attention", "merge",
-            "swiglu", "add_residual", "bias_add", "gemv", "gemm", "awq_gemv", "panel_gemv",
-            "expand_awq", "expand_panel", "argmax", "repack_awq", "awq_panel_gemv", "expand_awq_panel")
+_BASE_KERNELS = ("embed_lookup", "rmsnorm", "angles", "rope_kv_append", "attention", "merge",
+                 "swiglu", "add_residual", "bias_add", "gemv", "gemm", "awq_gemv", "panel_gemv",
+                 "expand_awq", "expand_panel", "argmax", "repack_awq", "repack_awq_pair",
+                 "awq_panel_gemv", "expand_awq_panel")
+_KERNELS = _BASE_KERNELS + pure_decode.KERNELS
 
 _POINTWISE = r"""
 #include <cuda_fp16.h>
@@ -652,6 +735,30 @@ extern "C" __global__ void repack_awq(const unsigned* src, void* dst, int N, int
     ((uint4*)dst)[i]=make_uint4(words[0],words[1],words[2],words[3]);
 }
 
+// Match each low/high nibble pair with two adjacent half activations.
+__device__ __forceinline__ int pair_nibble(int c) { return (c>>1)+4*(c&1); }
+__device__ __forceinline__ int awq_nibble(int c) {
+#if AWQ_PAIR
+    return pair_nibble(c);
+#else
+    return c;
+#endif
+}
+extern "C" __global__ void repack_awq_pair(const unsigned* src, void* dst, int N, int cols, int mode) {
+    int i=tid(), p=i/cols, j=i%cols;
+    if(p>=N/4) return;
+    constexpr int shifts[8]={AWQ_SHIFTS};
+    unsigned words[4]={};
+    #pragma unroll
+    for(int c=0;c<8;++c) {
+        unsigned q=src[(8*j+c)*(N/8)+p/2];
+        #pragma unroll
+        for(int r=0;r<4;++r)
+            words[r]|=((q>>(4*shifts[(p%2)*4+r]))&15u)<<(4*pair_nibble(c));
+    }
+    ((uint4*)dst)[i]=make_uint4(words[0],words[1],words[2],words[3]);
+}
+
 struct AwqMeta { unsigned zero; uint2 scale; };
 __device__ __forceinline__ AwqMeta awq_meta(const unsigned* zeros, const uint2* scales, int pos) {
     int g=pos/AWQ_GROUP;
@@ -661,7 +768,7 @@ __device__ __forceinline__ AwqMeta awq_meta(const unsigned* zeros, const uint2* 
 __device__ __forceinline__ float awq_value(unsigned word, int c, int r, AwqMeta meta) {
     unsigned z=(meta.zero>>(8*r))&15u;
     float s=float(((const B*)&meta.scale)[r]);
-    return q4_digit(word>>(4*c),z)*s;
+    return q4_digit(word>>(4*awq_nibble(c)),z)*s;
 }
 
 extern "C" __global__ void awq_panel_gemv(const uint4* x, const uint4* w,
@@ -843,9 +950,11 @@ extern "C" __global__ void expand_panel(const unsigned* w, const unsigned* pairs
 """
 
 
-def _source(dim: int, bf16: bool, group_size: int = 128) -> str:
-    src = (f"constexpr int D={dim}, AWQ_GROUP={group_size};\n"
-           + _POINTWISE + _ATTENTION + _Q4_UNPACK + _AWQ_PANEL + _LINEAR)
+def _source(dim: int, bf16: bool, group_size: int = 128, *, pair_packed=False,
+            kernel_profile=pure_decode.DEFAULT_PROFILE) -> str:
+    src = (f"#define AWQ_PAIR {int(pair_packed)}\nconstexpr int D={dim}, AWQ_GROUP={group_size};\n"
+           + _POINTWISE + _ATTENTION + _Q4_UNPACK + _AWQ_PANEL + _LINEAR
+           + pure_decode.source(bf16, pair_packed, profile=kernel_profile))
     return src.replace("STORAGE", "__nv_bfloat16" if bf16 else "__half").replace(
         "AWQ_SHIFTS", ",".join(map(str, _AWQ_SHIFTS)))
 
@@ -868,9 +977,19 @@ def _attention(driver, q, keys, values, slot, out, parts, length, heads, kv_head
 class Episode:
     """One aligned arena, including KV, all graph arguments and the prefill workspace."""
     def __init__(self, driver: Driver, cfg: _Decoder, weights: dict[str, int], capacity: int,
-                 prompt_len: int, vocab: int):
-        if not 0 < prompt_len <= capacity:
-            raise ValueError("invalid KV cache range")
+                 prompt_len: int, vocab: int, *, fast_path=None, awq_mode=None, kv_splits=1,
+                 batch_size=1, kernel_profile=None, moe_b4_mode="mma"):
+        if not 0 < prompt_len <= capacity or batch_size not in pure_decode.BATCHES:
+            raise ValueError("invalid KV cache range or batch size")
+        if kv_splits not in (1, 2, 4):
+            raise ValueError("expected 1, 2 or 4 KV splits")
+        # Legacy drivers expose only the Pass 3 entry points. A loaded module
+        # must use the same geometry at capture time as at compilation.
+        loaded = getattr(driver, "kernel_profile", None)
+        self.kernel_profile = kernel_profile if kernel_profile is not None else loaded or "p3"
+        self.profile = pure_decode.profile_config(self.kernel_profile)
+        if loaded is not None and loaded != self.kernel_profile:
+            raise ValueError("kernel profile differs from the loaded CUDA module")
         self.driver, self.cfg, self.weights = driver, cfg, weights
         self.capacity, self.prompt_len, self.vocab = capacity, prompt_len, vocab
         self.graph = None
@@ -880,18 +999,48 @@ class Episode:
         self._device_quarantined = False
         self._host_wiped = False
         self._host_busy = False
+        self.batch_size = batch_size
+        self.blas_shapes = {}
         self.splits = min(capacity, max(16, min(128, _ceil(capacity, 64))))
-        t, d, f = prompt_len, cfg.width, cfg.ffn
+        self.fast_splits = 1 if capacity <= 512 else min(128, _ceil(capacity, 128))
+        t, d, f = max(prompt_len, batch_size), cfg.width, cfg.moe_ffn or cfg.ffn
         q, kv = cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim
         self.stride = 2 * capacity * kv
         self.q4 = "model.layers.0.self_attn.q_proj.weight.pairs" in weights
-        expanded = 2 * d * max(q, f) if t > 1 and (cfg.group_size or self.q4) else 0
-        sizes = dict(slot=8, ids=t*4, angles=t*cfg.head_dim*4, cache=cfg.layers*2*self.stride,
+        group = cfg.group_size
+        supported = _fast_layout(cfg, self.q4)
+        self.vocab_pad = _vocab_stride(vocab) if supported else vocab
+        if awq_mode is not None and awq_mode not in pure_decode.AWQ_MODES:
+            raise ValueError("unknown AWQ math mode")
+        half_ok = group == 128 and not getattr(driver, "bf16", False)
+        mma_ok = (half_ok and supported and d % 128 == f % 128 == q % 128 == 0
+                  and getattr(driver, "compute_major", 0) >= 8 and getattr(driver, "pair_packed", True))
+        self.fast_path = supported and ((d >= 512 or (batch_size > 1 and mma_ok))
+                                        if fast_path is None else fast_path)
+        if awq_mode == "mma" and not mma_ok:
+            raise ValueError("mma requires FP16 pair-packed G128 AWQ on SM80+ with compatible dimensions")
+        if awq_mode is None:
+            awq_mode = "mma" if mma_ok else ("h2_w" if half_ok else "fp32_hoist")
+        if awq_mode == "mma" and batch_size == 1:
+            awq_mode = "h2_w"
+        if awq_mode.startswith("h2") and not half_ok:
+            raise ValueError("half2 AWQ requires FP16 and group size 128")
+        self.awq_mode = awq_mode if group else None
+        self.kv_splits = kv_splits if group and kv <= 1024 and awq_mode != "mma" else 1
+        expanded = 2 * d * max(q, f) if prompt_len > 1 and (group or self.q4) else 0
+        parts = max(self.splits*(cfg.head_dim+2), self.fast_splits*132 if self.fast_path else 0)
+        sizes = dict(slot=8*batch_size, ids=prompt_len*4, angles=t*cfg.head_dim*4,
+                     cache=cfg.layers*2*self.stride*batch_size,
                      x=t*d*2, norm=t*d*2, q=t*q*2, k=t*kv*2, v=t*kv*2, context=t*q*2,
-                     gate=t*f*2, up=t*f*2, parts=4*self.splits*cfg.heads*(cfg.head_dim+2),
-                     logits=vocab*4, token=4, expanded=expanded)
+                     gate=t*f*2, up=t*f*2, parts=4*parts*cfg.heads*batch_size,
+                     logits=self.vocab_pad*4*batch_size, token=4*batch_size, candidates=64*8*batch_size,
+                     expanded=expanded)
+        if cfg.moe_experts:
+            pure_moe.workspace(self, sizes, moe_b4_mode)
+        elif self.awq_mode == "mma" and self.profile.direct_mma and batch_size > 1:
+            self._ensure_direct_mma()
         self.size = sum(_ceil(size, 256)*256 for size in sizes.values())
-        self.host_size = max(8 + t*4, vocab*4)
+        self.host_size = max(8 + prompt_len*4, 8*batch_size, sizes["logits"])
         with ExitStack() as stack:
             self._device_stack = stack.enter_context(ExitStack())
             self._host_stack = stack.enter_context(ExitStack())
@@ -903,11 +1052,41 @@ class Episode:
                 self.buf[name] = p
                 p += _ceil(size, 256)*256
             stack.pop_all()
+        if cfg.moe_experts:
+            try:
+                pure_moe.prepare_attention(self)
+            except BaseException:
+                try:
+                    self.close()
+                except BaseException:
+                    # Setup failed before the engine could register this episode.
+                    driver.stack.callback(self.close)
+                    raise
+                raise
 
     def _zero_host_if_quiescent(self):
         if not self._host_busy and self.host:
             ct.memset(self.host, 0, self.host_size)
             self._host_wiped = True
+
+    def _ensure_direct_mma(self):
+        c, w, d = self.cfg, self.weights, self.driver
+        for i in range(c.layers):
+            layer = f"model.layers.{i}."
+            for proj in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+                         "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"):
+                key = layer + proj + "."
+                mkey = key + "w_mma"
+                if mkey in w:
+                    continue
+                k, words = c.shapes[key + "qweight"]
+                n, groups = words * 8, k // c.group_size
+                total = (n // 8) * groups * 32
+                dst = d.alloc(total * 16, d.stack)
+                d.launch("repack_pair_to_mma", _ceil(total, 256), 256,
+                         (w[key + "qweight"], dst), (n, groups))
+                w[mkey] = dst
+        d.sync()
 
     def close(self):
         with self.driver.lock:
@@ -944,6 +1123,16 @@ class Episode:
                 finally:
                     self.closed = True
 
+    def _gemm(self, matrix, x, y, t, n, k, fp32=False):
+        d = self.driver
+        shape = (t, n, k, fp32)
+        if not d.blas or self.blas_shapes.get(shape) is False:
+            return False
+        args = (d.stream, matrix, x, y, t, n, k)
+        ok = d.blas.gemm(*args, fp32=True) if fp32 else d.blas.gemm(*args)
+        self.blas_shapes[shape] = ok
+        return ok
+
     def _linear(self, name: str, x: int, y: int, t: int, n: int, k: int, *, residual=False):
         w, d, b = self.weights, self.driver, self.buf
         key = name + ".weight"
@@ -974,15 +1163,20 @@ class Episode:
             matrix = w[key]
             if t == 1:
                 d.launch("gemv", _ceil(n, 4), 128, (x, matrix, y, None), (n, k))
-        if t > 1 and not (d.blas and min(n, k) >= 32 and d.blas.gemm(d.stream, matrix, x, y, t, n, k)):
+        if t > 1 and not (min(n, k) >= 32 and self._gemm(matrix, x, y, t, n, k)):
             d.launch("gemm", _ceil(t, 16)*_ceil(n, 16), 256, (x, matrix, y), (t, n, k))
         if residual:
             d.launch("add_residual", _ceil(t*n, 256), 256, (b["x"], y, bias), (t*n, n))
         elif bias:
             d.launch("bias_add", _ceil(t*n, 256), 256, (y, bias), (t*n, n))
 
-    def _run(self, t: int, cancel=None) -> bool:
+    def _run(self, t: int, cancel=None, seq=0) -> bool:
+        if t == 1 and self.fast_path:
+            return self._decode(1, cancel, seq)
         c, w, b = self.cfg, self.weights, self.buf
+        if seq:
+            b = dict(b, slot=b["slot"]+8*seq, token=b["token"]+4*seq,
+                     logits=b["logits"]+4*self.vocab_pad*seq)
         op = self.driver.launch
         h, kv, dim, d, f = c.heads, c.kv_heads, c.head_dim, c.width, c.ffn
         x, y = b["x"], b["norm"]
@@ -1003,8 +1197,8 @@ class Episode:
                 self._linear(attn+p+"_proj", y, b[p], t, heads*dim, d)
                 if attn+p+"_norm.weight" in w:
                     norm(b[p], b[p], attn+p+"_norm", t*heads, dim)
-            keys = b["cache"] + 2*i*self.stride
-            values = keys + self.stride
+            keys = b["cache"] + (2*i*self.batch_size + seq)*self.stride
+            values = keys + self.batch_size*self.stride
             op("rope_kv_append", _ceil(t*(h+kv)*dim//2, 256), 256,
                (b["q"], b["k"], b["v"], keys, values, b["angles"], b["slot"]),
                (t, h, kv, self.capacity))
@@ -1012,6 +1206,9 @@ class Episode:
                        t, h, kv, self.capacity, self.splits if t == 1 else 0)
             self._linear(attn+"o_proj", b["context"], y, t, d, h*dim, residual=True)
             norm(x, y, layer+"post_attention_layernorm")
+            if c.moe_experts:
+                pure_moe.moe_reference_layer(self, mlp, t)
+                continue
             for p in ("gate", "up"):
                 self._linear(mlp+p+"_proj", y, b[p], t, f, d)
             op("swiglu", _ceil(t*f, 256), 256, (b["gate"], b["up"]), (t*f,))
@@ -1022,6 +1219,9 @@ class Episode:
         return True
 
     def forward(self, ids, start: int, cancel=None, *, eager=False, greedy=False) -> np.ndarray | int | None:
+        return self._forward(ids, start, cancel, eager, greedy, 0)
+
+    def _forward(self, ids, start, cancel, eager, greedy, seq):
         t = len(ids)
         if not 0 <= start < start + t <= self.capacity:
             raise ValueError("invalid KV cache range")
@@ -1043,19 +1243,203 @@ class Episode:
             slot = (ct.c_int32 * 2).from_address(self.host)
             slot[0], slot[1] = int(ids[0]), start
             self._host_busy = True
-            d.write(b["slot"], self.host, 8)
+            d.write(b["slot"]+8*seq, self.host, 8)
             if t > 1:
                 dst = self.host + 8
                 np.ctypeslib.as_array((ct.c_int32*t).from_address(dst))[:] = ids
                 d.write(b["ids"], dst, t*4)
             if t == 1 and not eager:
                 d.replay(self.graph)
-            elif not self._run(t, cancel):
+            elif not self._run(t, cancel, seq):
                 return None
             if greedy:
-                d.read(self.host, b["token"], 4)
+                d.read(self.host, b["token"]+4*seq, 4)
                 self._host_busy = False
                 return ct.c_int32.from_address(self.host).value
-            d.read(self.host, b["logits"], self.vocab*4)
+            d.read(self.host, b["logits"]+4*seq*self.vocab_pad, self.vocab*4)
             self._host_busy = False
             return np.ctypeslib.as_array((ct.c_float*self.vocab).from_address(self.host)).copy()
+
+    def _decode(self, batch, cancel=None, seq=0):
+        """Record one full decode. KV is [layer, K/V, batch, head, time, D]."""
+        c, w, b = self.cfg, self.weights, self.buf
+        op = self.driver.launch
+        h, kv, d, f = c.heads, c.kv_heads, c.width, c.ffn
+        qdim, kdim = h*c.head_dim, kv*c.head_dim
+        x, y = b["x"], b["norm"]
+        slot = b["slot"] + seq*8
+        logits = b["logits"] + seq*self.vocab_pad*4
+        # Single-token prompts in a batch also use the GEMV specialization.
+        mode = "h2_w" if batch == 1 and self.awq_mode == "mma" else self.awq_mode
+        tile = batch if mode == "mma" else min(batch, 16 if c.group_size else 4)
+        tiles = batch // tile
+        rows = 4 if c.group_size else 1
+
+        def norm(name):
+            op("rmsnorm_fast", batch, 256, (x, w[name+".weight"], y), (d, c.eps))
+
+        def project(kind, prefix, names, src, dst, n, k):
+            if batch > 1 and not c.group_size and self.driver.blas:
+                for name in names:
+                    residual = kind == "residual"
+                    self._linear(prefix+name+"_proj", src, y if residual else b[name],
+                                 batch, kdim if name in ("k", "v") else n, k, residual=residual)
+                if kind == "gate_up_swiglu":
+                    op("swiglu", _ceil(batch*n, 256), 256, (b["gate"], b["up"]), (batch*n,))
+                return
+            args = [src]
+            for name in names:
+                key = prefix + name + "_proj."
+                if c.group_size:
+                    wptr = w[key+"w_mma"] if (mode == "mma" and self.profile.direct_mma) else w[key+"qweight"]
+                    args.extend((wptr, w[key+"qzeros"], w[key+"scales"]))
+                else:
+                    args.extend((w[key+"weight"], None, None))
+                args.append(w.get(key+"bias"))
+            args.extend([None] * (4*(3-len(names))))
+            qkv = kind == "qkv"
+            separate = kind == "gate_up_swiglu" and self.profile.separate_gate_up(mode, tile)
+            splits = self.kv_splits if qkv else 1
+            second, third, outputs = None, None, n
+            if qkv:
+                second, third = b["k"], b["v"]
+                outputs += 2*kdim*splits
+            if separate:
+                kind = "gate_up"
+                second = b["up"]
+                outputs += n
+            args.extend((dst, second, third))
+            if mode == "mma":
+                warps, nt, _, wm = pure_decode.mma_geometry_2d(tile, kind, self.kernel_profile)
+                # Round each matrix independently so a warp never straddles two.
+                count = _ceil(n, 8*nt)
+                if qkv:
+                    count += 2*_ceil(kdim, 8*nt)
+                elif separate:
+                    count *= 2
+                count *= wm
+            else:
+                warps, count = 4, outputs // rows
+            op(pure_decode.linear_name(mode, kind, tile), _ceil(count, warps)*tiles,
+               32*warps, tuple(args), (n, k, kdim, tiles, splits))
+            if separate:
+                op("swiglu", _ceil(batch*n, 256), 256, (b["gate"], b["up"]), (batch*n,))
+
+        op("embed_lookup_batch", _ceil(batch*d//8, 128), 128,
+           (w["model.embed_tokens.weight"], slot, x), (batch*d//8, d//8))
+        op("angles_batch", _ceil(batch*64, 128), 128, (w["freq"], slot, b["angles"]), (batch*64,))
+        for i in range(c.layers):
+            if cancel is not None and cancel.is_set():
+                return False
+            layer = f"model.layers.{i}."
+            attn, mlp = layer+"self_attn.", layer+"mlp."
+            if c.moe_experts and mode == "mma" and self.profile.direct_mma:
+                pure_moe.stage_attention(self, i)
+            norm(layer+"input_layernorm")
+            project("qkv", attn, ("q", "k", "v"), y, b["q"], qdim, d)
+            keys = b["cache"] + (2*i*self.batch_size+seq)*self.stride
+            values = keys + self.batch_size*self.stride
+            op("qknorm_rope_kv_append", batch*(h+kv), 16,
+               (b["q"], b["k"], b["v"], keys, values, b["angles"], slot,
+                w.get(attn+"q_norm.weight"), w.get(attn+"k_norm.weight")), (h, kv, self.capacity, c.eps))
+            if c.moe_experts:
+                pure_moe.attention(self, batch, keys, values, slot)
+            else:
+                splits = self.fast_splits
+                grouped = batch > 1 and self.profile.grouped_attn and h % kv == 0 and h > kv
+                heads = kv*_ceil(h//kv, 4) if grouped else h
+                op("attention_decode_grouped" if grouped else "attention_decode_fast", batch*heads*splits,
+                   pure_decode.GROUPED_THREADS if grouped else 256,
+                   (b["q"], keys, values, slot, b["context"], b["parts"]), (h, kv, self.capacity, splits))
+                if splits > 1:
+                    op("merge_fast", batch*h, 16, (b["parts"], slot, b["context"]), (h, splits))
+            project("residual", attn, ("o",), b["context"], x, d, qdim)
+            norm(layer+"post_attention_layernorm")
+            if c.moe_experts:
+                pure_moe.decode(self, mlp, batch)
+                continue
+            project("gate_up_swiglu", mlp, ("gate", "up"), y, b["gate"], f, d)
+            project("residual", mlp, ("down",), b["gate"], x, d, f)
+        norm("model.norm")
+        if batch == 1:
+            op("gemv", _ceil(self.vocab, 4), 128, (y, w["lm_head.weight"], None, logits), (self.vocab, d))
+        elif not self._gemm(w["lm_head.weight"], y, logits, batch, self.vocab_pad, d, True):
+            head_tile = min(batch, 16)
+            head_tiles = batch // head_tile
+            op(f"gemv_batch_b{head_tile}", _ceil(self.vocab_pad, 4)*head_tiles, 128,
+               (y, w["lm_head.weight"], logits), (self.vocab_pad, d, head_tiles))
+        op("argmax_fast", 64*batch, 256, (logits, b["candidates"]), (self.vocab, self.vocab_pad))
+        op("argmax_finish", batch, 256, (b["candidates"], b["token"]+4*seq))
+        return True
+
+
+class BatchEpisode(Episode):
+    """Lockstep generation with independent sequence positions and a shared prefill workspace."""
+    def __init__(self, driver, cfg, weights, capacity, prompt_len, vocab, batch_size, **options):
+        super().__init__(driver, cfg, weights, capacity, prompt_len, vocab,
+                         batch_size=batch_size, **options)
+        self.lengths = [0]*batch_size
+
+    def forward(self, *args, **kwargs):
+        raise TypeError("use BatchEpisode.prefill or BatchEpisode.step")
+
+    def prefill(self, prompts, *, greedy=False):
+        if len(prompts) != self.batch_size:
+            raise ValueError("one prompt required per sequence")
+        with self.driver.lock:
+            self.lengths = [0]*self.batch_size
+            result = [self._forward(ids, 0, None, True, greedy, seq)
+                      for seq, ids in enumerate(prompts)]
+            self.lengths = list(map(len, prompts))
+            return np.asarray(result)
+
+    def _record(self):
+        if self.fast_path:
+            self._decode(self.batch_size)
+        else:
+            # Deliberately serial reference for --no-fast and unsupported layouts.
+            for seq in range(self.batch_size):
+                self._run(1, seq=seq)
+
+    def step(self, tokens, positions, eager=False, greedy=True):
+        d, b, batch = self.driver, self.buf, self.batch_size
+        if len(tokens) != batch or len(positions) != batch:
+            raise ValueError("one token and position required per sequence")
+        with d.lock:
+            if self.closed or self._closing:
+                raise RuntimeError("episode is closed")
+            if any(not isinstance(t, (int, np.integer)) or not 0 <= t < self.vocab for t in tokens):
+                raise ValueError("token outside the checkpoint vocabulary")
+            if any(not isinstance(p, (int, np.integer)) or not 0 <= p < self.capacity or p > length
+                   for p, length in zip(positions, self.lengths)):
+                raise ValueError("invalid KV cache range")
+            d.bind()
+            slots = (ct.c_int32*(2*batch)).from_address(self.host)
+            slots[::2], slots[1::2] = tokens, positions
+            self._host_busy = True
+            d.write(b["slot"], self.host, 8*batch)
+            if not eager and self.graph is None:
+                if self.fast_path and batch > 1 and d.blas:
+                    # Initialize Lt and cache layouts/unsupported shapes outside
+                    # capture. The graph overwrites these same valid KV slots.
+                    self._record()
+                    d.sync()
+                self.graph = d.capture(self._record, self.owner)
+            if eager:
+                self._record()
+            else:
+                d.replay(self.graph)
+            if greedy:
+                d.read(self.host, b["token"], 4*batch)
+                result = np.ctypeslib.as_array((ct.c_int32*batch).from_address(self.host)).copy()
+            else:
+                result = self._read_logits()
+            self._host_busy = False
+            self.lengths = [int(p)+1 for p in positions]
+            return result
+
+    def _read_logits(self):
+        count = self.batch_size*self.vocab_pad
+        self.driver.read(self.host, self.buf["logits"], 4*count)
+        data = np.ctypeslib.as_array((ct.c_float*count).from_address(self.host))
+        return data.reshape(self.batch_size, self.vocab_pad)[:, :self.vocab].copy()
