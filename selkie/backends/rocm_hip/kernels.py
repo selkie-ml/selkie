@@ -152,12 +152,28 @@ def delta_reference(state, q, k, v, beta, gamma, accepted_m):
 
 GEMMS = ("bf16_gemm", "fp8_gemm", "i8_gemm")
 GEMM_SIZES = (512, 2048, 4096)
+PASS4_TARGETS = ("q4_bf16_m16", "q4_bf16_m64") + tuple(
+    target
+    for size in (4096, 8192)
+    for op in GEMMS
+    for target in (f"p3_{op}_{size}", f"{op}_{size}", f"{op}_{size}_streamk")
+)
 Q4, MOE = "q4_g64_gemm", "moe_q4_g64_decode"
 ATTN, DELTA = "cascade_attn", "deltanet_verify_commit"
 OPS = (*GEMMS, Q4, MOE, ATTN, DELTA, "rmsnorm", "swiglu", "rope", "residual")
 _PAD = 3
 _POS = 257
 _ACCEPT_LIMIT = 4
+
+
+def streamk_workspace_bytes(m, n):
+    """Fourth pointer size for Variant 2 *_gemm_streamk, safe for any K."""
+    if min(m, n) < 1 or m % 128 or n % 128:
+        raise ValueError("Stream-K requires complete 128 by 128 output tiles")
+    tiles = (m // 128) * (n // 128)
+    # Whole CU rounds and small grids need no split. Otherwise only the
+    # tail can use scratch, one tile per boundary between the 304 CTAs.
+    return 0 if tiles <= 304 or tiles % 304 == 0 else 303 * 128 * 128 * 4
 
 
 def cascade_splits(prefix, variant):
@@ -188,7 +204,7 @@ def benchmark_variants(variant, abba=False, abba_pair=None):
 
 
 DEFAULT_MODES = ("stage1", "numcheck", "kernels", "graph-soak", "serve", "counters")
-MODES = (*DEFAULT_MODES, "real-models", "all")
+MODES = (*DEFAULT_MODES, "real-models", "pass4-cert", "all")
 MODELS = ("Llama-3-8B", "Qwen3-8B", "Qwen3-30B-A3B")
 CODECS = ("bf16", "q4_g64")
 
@@ -212,6 +228,10 @@ def add_options(parser):
     parser.add_argument("--abba-pair", type=lambda s: benchmark_variants(0, abba_pair=s))
     parser.add_argument("--models", type=lambda s: selections(s, MODELS), default=MODELS)
     parser.add_argument("--codecs", type=lambda s: selections(s, CODECS), default=CODECS)
+    parser.add_argument(
+        "--lm-head-bf16", action="store_true", help="Keep the Q4 output head in BF16 for pass4-cert"
+    )
+    parser.add_argument("--include-8k1k", action="store_true", help="Add 8,192-token prompts to pass4-cert")
 
 
 def fixture(name, seed, *, large=False, rows=None):

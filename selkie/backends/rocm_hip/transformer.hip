@@ -13,9 +13,11 @@ __device__ inline void store(void *p, size_t i, float value, bool fp32) {
 }
 
 // A null metadata pointer selects BF16. Q4 accepts separate or interleaved halves.
+template<bool RowsX>
 __global__ void embed(const int *ids, const bf *table, void *y, int vocab, int dim, bool fp32,
                       const __half *meta, const __half *bias) {
-    int col = blockIdx.x * blockDim.x + threadIdx.x, token = ids[blockIdx.y];
+    int row = RowsX ? blockIdx.x : blockIdx.y;
+    int col = (RowsX ? blockIdx.y : blockIdx.x) * blockDim.x + threadIdx.x, token = ids[row];
     if (col >= dim) return;
     float value = NAN;
     if (unsigned(token) < unsigned(vocab)) {
@@ -30,7 +32,7 @@ __global__ void embed(const int *ids, const bf *table, void *y, int vocab, int d
             value = mat_f32(table[idx]);
         }
     }
-    store(y, size_t(blockIdx.y) * dim + col, value, fp32);
+    store(y, size_t(row) * dim + col, value, fp32);
 }
 
 // Four wavefronts per row. All threads receive the sum.
@@ -84,11 +86,13 @@ struct Context {
 };
 
 // Each wave rotates a whole head. Pair the two halves, matching rotate_half.
+template<bool RowsX>
 __global__ void rotate(bf *q, const bf *k, const bf *v, const bf *qw, const bf *kw,
                        bf *kc, bf *vc, Context ctx, float theta, float eps) {
-    int row = blockIdx.y, lane = threadIdx.x, pos = ctx.position(row);
-    bool query = int(blockIdx.x) < ctx.heads;
-    int h = query ? blockIdx.x : blockIdx.x - ctx.heads;
+    int row = RowsX ? blockIdx.x : blockIdx.y, lane = threadIdx.x, pos = ctx.position(row);
+    int head = RowsX ? blockIdx.y : blockIdx.x;
+    bool query = head < ctx.heads;
+    int h = query ? head : head - ctx.heads;
     size_t i = (size_t(row) * (query ? ctx.heads : ctx.kv) + h) * 128 + lane;
     if (pos < 0) {
         if (query) q[i] = q[i + 64] = mat_bf16(NAN);
@@ -474,6 +478,8 @@ int launch_attention(hipStream_t stream, void **p, Context ctx, int m, int split
 }
 } // namespace transformer
 
+// Large prefill exceeds the Y grid limit.
+template<bool RowsX>
 int launch_transformer(const char *op, hipStream_t stream, void **p, const int *d, const float *f) {
     using namespace transformer;
     auto is = [op](const char *name) { return std::strcmp(op, name) == 0; };
@@ -483,7 +489,8 @@ int launch_transformer(const char *op, hipStream_t stream, void **p, const int *
     auto basic = [&]() { return d[0] > 0 && d[1] > 0 && p[0] && p[1] && p[2]; };
     if (is("embed_bf16")) {
         if (!basic() || d[2] < 1 || (p[3] && d[2] % 64)) return hipErrorInvalidValue;
-        RUN(embed, dim3(blocks(d[2]), d[0]), 256, i32(0), b(1), p[2], d[1], d[2], d[3],
+        dim3 grid = RowsX ? dim3(d[0], blocks(d[2])) : dim3(blocks(d[2]), d[0]);
+        RUN(embed<RowsX>, grid, 256, i32(0), b(1), p[2], d[1], d[2], d[3],
             static_cast<__half *>(p[3]), static_cast<__half *>(p[4]));
     } else if (is("rmsnorm_bf16")) {
         if (d[0] < 1 || d[1] < 1 || !p[0] || !p[2] || !f || !(f[0] > 0))
@@ -503,7 +510,8 @@ int launch_transformer(const char *op, hipStream_t stream, void **p, const int *
         if (!rope) return launch_attention(stream, p, ctx, m, d[7]);
         if (!p[5] || !p[6] || !f || !(f[0] > 0) || ((p[3] || p[4]) && !(f[1] > 0)))
             return hipErrorInvalidValue;
-        RUN(rotate, dim3(ctx.heads + ctx.kv, m), 64, b(0), b(1), b(2), b(3), b(4),
+        dim3 grid = RowsX ? dim3(m, ctx.heads + ctx.kv) : dim3(ctx.heads + ctx.kv, m);
+        RUN(rotate<RowsX>, grid, 64, b(0), b(1), b(2), b(3), b(4),
             b(5), b(6), ctx, f[0], f[1]);
     } else if (is("moe_router_topk") || is("moe_bf16_decode")) {
         if (!basic() || d[1] > 128 || d[2] < 1 || d[2] > 8 || d[2] > d[1] ||

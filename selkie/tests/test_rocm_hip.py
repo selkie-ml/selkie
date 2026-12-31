@@ -277,6 +277,12 @@ def test_json_dispatch_formats():
     assert rec.grid == (16, 1, 1) and rec.threads == (64, 1, 1)
     assert rec.smem_bank_conflict_pct == 5 and rec.tensor_unit_pct == 25
     assert dict(rec.extra_vendor_metrics) == raw
+    (resources,) = capture.parse_rocprof_json(
+        dict(row, arch_vgpr_count=96, accum_vgpr_count=64, private_segment_size=0)
+    )
+    assert resources.registers_per_thread == 96
+    assert dict(resources.extra_vendor_metrics)["ACCUM_VGPR_COUNT"] == 64
+    assert dict(resources.extra_vendor_metrics)["PRIVATE_SEGMENT_SIZE"] == 0
     info = {
         "dispatch_id": 3,
         "kernel_id": 7,
@@ -947,8 +953,8 @@ def test_reference_metrics():
 
 
 @pytest.mark.parametrize("experts", [0, 4])
-@pytest.mark.parametrize("codec", real.CODECS)
-def test_real_graph_lifetime_and_traffic(experts, codec):
+@pytest.mark.parametrize("codec,head_bf16", [("bf16", False), ("q4_g64", False), ("q4_g64", True)])
+def test_real_graph_lifetime_and_traffic(experts, codec, head_bf16):
     """Exercise the real loader, lowering, replay and cleanup with virtual device spans."""
     c = real.Shape("small", 1, 128, 64, 1, 256, experts=experts, top=2 if experts else 0, heads=4)
     calls, replays = [], []
@@ -1053,14 +1059,24 @@ def test_real_graph_lifetime_and_traffic(experts, codec):
 
     driver, receipt = Driver(), {}
     with real._storage(driver, receipt) as (alloc, _):
-        weights = real.Weights(driver, alloc, Reader(), c, codec, 2, receipt)
+        weights = real.Weights(driver, alloc, Reader(), c, codec, 2, receipt, lm_head_bf16=head_bf16)
+        packed_head = codec == "q4_g64" and not head_bf16
+        assert (weights.head.meta is not None) == packed_head
+        assert driver.spans[weights.head.data] == c.d * c.vocab * (0.5 if packed_head else 2)
+        for projection in ("q", "k", "v", "o", "gate", "up", "down"):
+            assert (weights.layers[0][projection].meta is not None) == (codec == "q4_g64")
         resident = driver.leaked_bytes
         data, _ = real._episode(driver, weights, np.zeros((4, 32), np.int32), resident, 1000)
         assert data["tpot_ms"] == 2 and data["decode_tok_s"] == 2000 and data["speedup_vs_vllm"] == 2
         assert replays == [20, 64] and data["recaptures"] == data["leaked_bytes"] == 0
         assert data["nonfinite_count"] == data["verify_zero_u64"] == 0
         ops = [op for op, _ in calls]
-        assert "bf16_matmul_bf16w" in ops
+        head_op = "q4_g64_gemv_bf16" if packed_head else "bf16_gemv_vec"
+        head_dims = [4, c.vocab, c.d, 1, 0, 0]
+        assert [op for op, dims in calls if dims == head_dims] == [head_op, head_op]
+        assert ("bf16_matmul_bf16w" in ops) == (codec == "bf16")
+        assert ("q4_g64_mfma_gemm" in ops) == (codec == "q4_g64")
+        assert "dequantize_q4_g64_to_bf16" not in ops
         assert ("quantize_bf16_to_q4_g64" in ops) == (codec == "q4_g64")
         assert ("moe_bf16_decode" in ops) == bool(experts)
         assert ("q4_g64_gemv_dual" in ops) == (not experts and codec == "q4_g64")
@@ -1135,3 +1151,434 @@ def test_parity_prefill_is_token_zero():
     assert record["generated_ids"] == list(range(16))
     assert tuple(snapshots) == tuple(logits) == real.CHECKS and step == 15
     assert all(logits[i].shape == (weights.shape.vocab,) for i in real.CHECKS)
+
+
+@pytest.mark.parametrize("batch", [4, 16, 64])
+def test_pass4_session_storage_and_dispatch(batch):
+    from types import SimpleNamespace
+
+    c = real.MODELS["Qwen3-8B"]
+    spans, calls = {}, []
+
+    def alloc(size):
+        ptr = (len(spans) + 1) << 36
+        spans[ptr] = size
+        return ptr
+
+    def matrix(n, k):
+        return real.Matrix(128, 256, n, k)
+
+    kv = c.kv * c.hd
+    layer = dict(
+        pre=16, post=16, qw=16, kw=16,
+        q=matrix(c.d, c.d), k=matrix(kv, c.d), v=matrix(kv, c.d), o=matrix(c.d, c.d),
+        gate=matrix(c.f, c.d), up=matrix(c.f, c.d), down=matrix(c.d, c.f),
+    )
+    weights = SimpleNamespace(
+        shape=c, variant=2, q4=True, embed=16, norm=16, layers=[layer], head=matrix(c.vocab, c.d)
+    )
+    driver = SimpleNamespace(launch=lambda *args: calls.append(args))
+    session = real.Session(driver, alloc, weights, batch, 1024, capacity=2048)
+    assert session.capacity == 2048
+    assert spans[session.expanded] == 2 * c.d * c.vocab
+    assert spans[session.cache] == 4 * c.layers * batch * 2048 * kv
+    for prefill in (True, False):
+        calls.clear()
+        session.forward(prefill)
+        names = [name for name, *_ in calls]
+        attn = next(d for op, _, d, *_ in calls if op == "gqa_decode_attn_bf16")
+        assert attn == [batch, 1024 if prefill else 1, 32, 8, 128, 2048, 0, 1 if prefill else 64]
+        assert not {"bf16_matmul_bf16w", "dequantize_q4_g64_to_bf16"}.intersection(names)
+        fused = [(p, d) for op, p, d, *_ in calls if op == "q4_g64_mfma_gemm"]
+        large = batch >= 16
+        assert ("q4_g64_gemv_qkv" in names) == (not prefill and not large)
+        assert len(fused) == (7 if prefill or large else 0) + int(large)
+        for p, d in fused:
+            assert p[3] is None and d[3:] == [2, int(p[4] != session.logits), int(p[5] is not None), 0]
+        if large:
+            assert fused[-1][1] == [batch, c.vocab, c.d, 2, 0, 0, 0]
+    weights.variant = 1
+    calls.clear()
+    session.linear(session.norm, weights.head, session.logits, 64, logits=True)
+    assert [op for op, *_ in calls] == ["dequantize_q4_g64_to_bf16", "bf16_matmul_bf16w"]
+    assert calls[0][1][-1] == session.expanded
+    assert real.Session(driver, alloc, weights, 1, 14).capacity == 14 + real.WARMUP + real.STEPS
+
+
+@pytest.mark.parametrize("head_bf16", [False, True])
+@pytest.mark.parametrize("long_context", [False, True])
+def test_pass4_cert_schema_and_gates(monkeypatch, tmp_path, head_bf16, long_context):
+    from contextlib import nullcontext
+
+    from selkie.backends.rocm_hip import live_cert
+
+    monkeypatch.setattr(real, "SafetensorsShardReader", lambda path: nullcontext(None))
+    llama_inputs = []
+
+    def load(reader, shape, codec, variant, receipt, *, lm_head_bf16):
+        assert lm_head_bf16 == head_bf16
+        return nullcontext((shape, (codec, variant), 1))
+
+    def episode(driver, weights, tokens, resident, target=None, *, capacity=None, benchmark=False):
+        llama = driver == real.MODELS["Llama-3-8B"]
+        ref = real.REFERENCES["Llama-3-8B" if llama else "Qwen3-8B"]
+        if target is not None:
+            if llama:
+                assert weights[0] == "q4_g64" and tokens.shape == (1, 512)
+                assert target == ref["vllm_targets"]["B1_P512"]
+                llama_inputs.append(tokens.copy())
+                return {"decode_tok_s": 400 if weights[1] == 1 else llama_speed}, None
+            assert weights == ("q4_g64", 2) and tokens.shape == (4, 512)
+            return {"decode_tok_s": speed}, None
+        if benchmark:
+            assert weights == ("q4_g64", 2) and capacity == tokens.shape[1] + 1024
+            assert tokens.shape[1] == 1024 or (long_context and tokens.shape[1] == 8192)
+            return dict(ttft_ms=7, tpot_ms=2, effective_gbs=100, hbm_ceiling_pct=3), None
+        assert list(tokens[0]) == ref["prompt_ids"]
+        ids = list(ref["generated_ids"])
+        if weights == ("q4_g64", 1) and mismatch and not llama:
+            ids[-1] += 1
+        values = np.arange(120000, dtype=np.float32) / 10000
+        return dict(generated_ids=ids, top5=ref["top5"]), {i: values for i in real.CHECKS}
+
+    monkeypatch.setattr(real, "_loaded_weights", load)
+    monkeypatch.setattr(real, "_episode", episode)
+    assert "pass4-cert" not in kernels.DEFAULT_MODES
+    script = stage.script("dry", "pass4-cert", lm_head_bf16=head_bf16, include_8k1k=long_context)
+    assert "--mode pass4-cert" in script
+    assert ("--lm-head-bf16" in script) == head_bf16 and ("--include-8k1k" in script) == long_context
+    speed, mismatch, llama_speed = 385.1, False, 400
+    flags = (["--lm-head-bf16"] if head_bf16 else []) + (["--include-8k1k"] if long_context else [])
+    assert live_cert.main(["--mode", "pass4-cert", "--out-dir", str(tmp_path), *flags]) == 0
+    data = json.loads((tmp_path / "pass4-cert.json").read_text())
+    assert data["ok"] and data["parity"]["q4_v2"]["matches_vs_v1"] == 16
+    assert data["lm_head_bf16"] == head_bf16 and data["include_8k1k"] == long_context
+    assert ("benchmarks_8k1k" in data) == long_context
+    if long_context:
+        assert list(data["benchmarks_8k1k"]) == ["1", "4", "16"]
+    llama = data["llama_q4_b1"]
+    assert llama["ok"] and llama["parity"]["matches_vs_v1"] == 16
+    assert llama["B1_P512"]["decode_tok_s"] == llama["q4_v1"]["B1_P512"]["decode_tok_s"] == 400
+    assert len(llama_inputs) == 2 and np.array_equal(*llama_inputs)
+    for batch in ("4", "16", "64"):
+        row = data["parity"]["batched"][batch]
+        for key in ("vs_q4_b1", "vs_bf16_b1"):
+            assert row[key]["top1_match"] and row[key]["cosine_corr"] == pytest.approx(1)
+            assert row[key]["max_abs"] == row[key]["kl"] == 0
+    chart = data["pareto_1k1k"]
+    identity = dict(engine="selkie", model="Qwen3-8B-Q4", label="4bit")
+    rows = chart.pop("results")
+    assert chart == dict(**identity, schema_version=1, host_tag="mi300x", engine_version="pass4-cdna3")
+    for b, row in zip((1, 4, 16, 64), rows, strict=True):
+        assert row == dict(
+            **identity, host="mi300x", profile="1k1k", isl=1024, osl=1024, concurrency=b,
+            failed_requests=0, interactivity_tok_s_per_user=500, output_throughput_tok_s=b * 500,
+            ttft_ms=7, tpot_ms=2, effective_gbs=100, hbm_ceiling_pct=3,
+        )
+    if head_bf16:
+        llama_speed = 399
+    else:
+        speed, mismatch = 385.09, True
+    failed = real.run_pass4_cert(lm_head_bf16=head_bf16, include_8k1k=long_context)
+    assert not failed["ok"]
+    assert failed["parity"]["ok"] == failed["moe"]["ok"] == head_bf16
+    assert failed["llama_q4_b1"]["ok"] == (llama_speed >= 400)
+
+
+def test_optional_stalls_are_independent(monkeypatch, tmp_path):
+    def attempt(bench, kernel, out, variant, iters, counters):
+        if len(counters) != 1:
+            return ("main",)
+        if counters[0] == "SQ_WAIT_INST_LDS":
+            raise subprocess.CalledProcessError(1, "rocprofv3")
+        return counters
+
+    monkeypatch.setattr(capture, "_pass", attempt)
+    rows = capture.capture_with_stalls("bench", "q4_bf16_m64", tmp_path)
+    assert rows == ("main", "SQ_INSTS_VALU", "SQ_WAIT_INST_VMEM")
+
+
+def test_q4_gfx942_private_segment(tmp_path):
+    """Check all four tiles and three layouts in compiler output without launching a GPU."""
+    import re
+    import shutil
+    from tempfile import TemporaryDirectory
+
+    compiler = shutil.which("hipcc")
+    if not compiler:
+        pytest.skip("hipcc unavailable for offline gfx942 scratch verification")
+    source = stage.ROOT / stage.BACKEND / "gfx942_kernels.hip"
+    with TemporaryDirectory(dir=tmp_path) as folder:
+        output = Path(folder) / "kernels.s"
+        subprocess.run(
+            [
+                compiler, "--offload-arch=gfx942", "--offload-device-only", "-O3",
+                "-std=c++17", "-x", "hip", "-S", source, "-o", output,
+            ],
+            cwd=folder, check=True,
+        )
+        descriptors = re.findall(
+            r"\.amdhsa_kernel\s+(\S*q4_g64_mfma_gemm\S*)\s+(.*?)\.end_amdhsa_kernel",
+            output.read_text(), re.DOTALL,
+        )
+    assert len(descriptors) == 4 * 3
+    for name, descriptor in descriptors:
+        size = re.search(r"\.amdhsa_private_segment_fixed_size\s+(\d+)", descriptor)
+        assert size and int(size.group(1)) == 0, (name, descriptor)
+
+
+def test_streamk_partitions_lds_phases_and_q4_launches(tmp_path):
+    """Use the actual HIP dispatch and address functions without linking to a driver."""
+    import shutil
+    from tempfile import TemporaryDirectory
+
+    compiler = shutil.which("g++")
+    if not compiler or not sys.platform.startswith("linux"):
+        pytest.skip("Linux host compiler unavailable")
+    assert kernels.streamk_workspace_bytes(4096, 4096) == 303 * 128 * 128 * 4
+    assert kernels.streamk_workspace_bytes(8192, 8192) == 303 * 128 * 128 * 4
+    assert kernels.streamk_workspace_bytes(128, 128) == 0
+    assert kernels.streamk_workspace_bytes(7 * 128, 13 * 128) == 0
+    assert kernels.streamk_workspace_bytes(19 * 128, 32 * 128) == 0
+    with pytest.raises(ValueError):
+        kernels.streamk_workspace_bytes(128, 129)
+    backend = stage.ROOT / stage.BACKEND
+    with TemporaryDirectory(dir=tmp_path) as folder:
+        stub = Path(folder) / "hip"
+        stub.mkdir()
+        (stub / "hip_fp16.h").touch()
+        (stub / "hip_runtime.h").write_text(_HOST_HIP)
+        check = Path(folder) / "check"
+        subprocess.run(
+            [compiler, "-std=c++17", "-I", folder, "-I", backend, "-x", "c++", "-", "-o", check],
+            input=_HOST_CHECK, text=True, check=True,
+        )
+        subprocess.run([check], check=True)
+
+
+# Record kernel selections, but type-check the entire launch expression.
+_HOST_HIP = r"""
+#pragma once
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+using std::isnan; using std::isfinite;
+#define __device__
+#define __global__
+#define __host__
+#define __shared__ static
+#define __launch_bounds__(...)
+#define ext_vector_type(n) vector_size(16)
+using __half=_Float16;
+using hipError_t=int;
+using hipStream_t=void*;
+constexpr int hipSuccess=0, hipErrorInvalidValue=1;
+struct dim3 {unsigned x,y,z; constexpr dim3(unsigned a=1,unsigned b=1,unsigned c=1):x(a),y(b),z(c){}};
+inline dim3 blockIdx,blockDim,gridDim,threadIdx;
+struct alignas(16) uint4 {unsigned x,y,z,w;};
+struct alignas(8) uint2 {unsigned x,y;};
+struct alignas(16) float4 {float x,y,z,w;};
+struct alignas(8) float2 {float x,y;};
+inline float4 make_float4(float a,float b,float c,float d){return {a,b,c,d};}
+inline uint4 make_uint4(unsigned a,unsigned b,unsigned c,unsigned d){return {a,b,c,d};}
+inline float rsqrtf(float x){return 1/std::sqrt(x);}
+inline unsigned __float_as_uint(float x){return __builtin_bit_cast(unsigned,x);}
+inline float __uint_as_float(unsigned x){return __builtin_bit_cast(float,x);}
+inline void __syncthreads(){}
+inline long long __ballot(bool b){return b;}
+template<class T> T __shfl(T v,int,int){return v;}
+template<class T> T __shfl_xor(T v,int,int){return v;}
+template<class T> T __shfl_down(T v,int,int){return v;}
+template<class T> void atomicAdd(T*,T){}
+template<class T> void atomicOr(T*,T){}
+inline const char *hipGetErrorString(int){return "stub";}
+inline std::vector<std::string> calls;
+#define hipLaunchKernelGGL(kernel,grid,block,sz,stream,...) do { \
+    if(false) kernel(__VA_ARGS__); gridDim=dim3(grid); blockDim=dim3(block); \
+    calls.emplace_back(#kernel); } while(0)
+inline int hipGetLastError(){return 0;}
+"""
+
+_HOST_CHECK = r"""
+#include "gfx942_kernels.hip"
+#include <cassert>
+#include <algorithm>
+
+void partition(int ny, int nx, int steps, unsigned expected_prefix) {
+    unsigned tiles = ny * nx;
+    auto plan = streamk_plan(tiles, steps);
+    unsigned groups = plan.groups, total = plan.tail_iters;
+    assert(plan.prefix == expected_prefix && total == (tiles - expected_prefix) * steps);
+    assert(groups == (total ? 304u : 0u));
+    assert(plan.scratch_tiles() == (total ? 303u : 0u));
+    std::vector<unsigned char> seen(tiles * steps);
+    std::vector<int> boundaries(tiles - plan.prefix);
+    auto mark = [&](unsigned index, unsigned step) {
+        int y, x;
+        tile_origin(index, ny, nx, y, x);
+        assert(y % 128 == 0 && x % 128 == 0 && y / 128 < ny && x / 128 < nx);
+        unsigned tile = y / 128 * nx + x / 128;
+        assert(++seen.at(tile * steps + step) == 1);
+    };
+    for (unsigned id = 0; id < plan.prefix; ++id) {
+        unsigned tile = dp_tile(id, plan.prefix, ny);
+        assert(tile < plan.prefix);
+        if (ny % 8 == 0 && id >= 8)
+            assert(tile == dp_tile(id - 8, plan.prefix, ny) + 1);
+        for (int step = 0; step < steps; ++step) mark(tile, step);
+    }
+    for (unsigned g = 0; g < groups; ++g) {
+        unsigned lo = stream_boundary(g, total, groups);
+        unsigned hi = stream_boundary(g+1, total, groups);
+        assert(hi - lo >= unsigned(steps) && hi - lo <= (total + groups - 1) / groups);
+        if (lo % steps) {
+            assert(g - 1 < plan.scratch_tiles());
+            assert(++boundaries.at(lo / steps) == 1);
+        }
+        for (unsigned pos = lo; pos < hi; ++pos)
+            mark(plan.prefix + pos / steps, pos % steps);
+    }
+    assert(std::all_of(seen.begin(), seen.end(), [](int x){return x == 1;}));
+    printf("Stream-K %dx%dx%d: %u whole tiles, %u tail iterations, no gaps or duplicates\n",
+           ny, nx, steps, plan.prefix, total);
+}
+
+template<int V>
+void weight_banks(int rows) {
+    std::vector<int> writes(rows * V * 8);
+    for (int first = 0; first < rows * V; first += 16) {
+        for (int part = 0; part < 8; ++part) {
+            unsigned mask = 0;
+            for (int lane = first; lane < first + 16; ++lane) {
+                int slot = q4_b_slot<V>(lane / V, (lane % V) * 8 + part);
+                assert(++writes.at(slot) == 1);
+                mask |= 3u << (2 * (slot % 16));
+            }
+            assert(mask == ~0u);
+        }
+    }
+    for (int first = 0; first < rows; first += 16) {
+        for (int frag = 0; frag < 8 * V; ++frag) {
+            unsigned mask = 0;
+            for (int row = first; row < first + 16; ++row)
+                mask |= 3u << (2 * (q4_b_slot<V>(row, frag) % 16));
+            assert(mask == ~0u);
+        }
+    }
+}
+
+void banks() {
+    weight_banks<8>(16);
+    weight_banks<8>(32);
+    weight_banks<4>(128);
+    // One bit per bank, four per RowPair or two per u64. Each phase must be a permutation.
+    for (int wave = 0; wave < 4; ++wave) {
+        for (int half = 0; half < 2; ++half) {
+            for (int first = 0; first < 64; first += 8) {
+                unsigned mask = 0;
+                for (int lane = first; lane < first + 8; ++lane) {
+                    threadIdx.x = wave * 64 + lane;
+                    int pair = GemmPanel<128,256,4>{}.pair_id(0);
+                    int addr = ping_slot(pair, 2 * (lane % 4) + half);
+                    mask |= 15u << (4 * (addr % 8));
+                    int row, word;
+                    direct_source(addr, 0, row, word);
+                    assert(row == pair / 16 * 32 + pair % 16 && word == 4 * (lane % 4) + 2 * half);
+                    direct_source(addr, 3, row, word);
+                    assert(row == pair / 16 * 32 + pair % 16 + 16 && word == 4 * (lane % 4) + 2 * half + 1);
+                }
+                assert(mask == ~0u);
+            }
+        }
+    }
+    for (int base : {0,32}) for (int k : {0,4}) for (int a : {0,4,8,12}) {
+        unsigned mask = 0;
+        for (int start : {a, a ^ 20}) for (int j = 0; j < 4; ++j) {
+            int lane = base + start + j;
+            int addr = ping_slot(lane % 16, k + lane / 16);
+            mask |= 15u << (4 * (addr % 8));
+        }
+        assert(mask == ~0u);
+    }
+    for (int i = 0; i < 128; ++i) {
+        unsigned reads = 0, writes = 0;
+        for (int l = 0; l < 16; ++l) {
+            reads |= 3u << (2 * (q4_x_slot(i / 16 * 16 + l, i % 16) % 16));
+            writes |= 3u << (2 * (q4_x_slot(i, l) % 16));
+        }
+        assert(reads == ~0u && writes == ~0u);
+    }
+    puts("LDS: 32/32 banks per modeled phase, 0 conflicts");
+}
+
+int main() {
+    partition(32,32,128,608);
+    partition(64,64,256,3648);
+    partition(32,32,64,608);
+    partition(64,64,128,3648);
+    partition(17,23,37,0);
+    partition(7,13,5,91);
+    partition(19,32,7,608);
+    partition(32,32,1,1024);
+    partition(8,114,17,912);
+    partition(8,115,17,608);
+    partition(31,32,7,608);
+    banks();
+    alignas(16) int span[64]{};
+    void *p[] = {span,span+4,span+8,nullptr,span+16,span+20};
+    int d[] = {1,4096,4096,2,1,0,0};
+    auto check = [&](const char *op, const char *kernel) {
+        calls.clear();
+        assert(launch(op, nullptr, p, d, nullptr, 2) == hipSuccess);
+        assert(!calls.empty() && calls.front().find(kernel) != std::string::npos);
+    };
+    for (int mode : {0,1,2}) {
+        d[3] = mode;
+        p[3] = mode == 2 ? nullptr : span+12;
+        for (int m : {1,4}) {
+            d[0] = m;
+            check("q4_g64_gemm", m == 1 ? "q4_stream<1, 64, true" : "q4_stream<4, 64, true");
+        }
+        for (int tile : {16,32,64,128}) {
+            d[6] = tile;
+            check("q4_g64_mfma_gemm", "q4_g64_mfma_gemm");
+            assert(gridDim.x == (tile == 128 ? 32u : tile == 32 ? 128u : 256u));
+            assert(blockDim.x == 256);
+        }
+    }
+    assert(q4_tile_hint(16,4096,0) == 16 && q4_tile_hint(16,12288,0) == 32);
+    assert(q4_tile_hint(64,4096,0) == 64 && q4_tile_hint(128,4096,0) == 128);
+    d[3] = 1;
+    for (int m : {1,4,8,15,16,64,65536}) for (int out : {0,1}) {
+        d[0] = m;
+        d[4] = out;
+        check("q4_g64_gemv_bf16", m < 16 ? "q4_vec_v2" : "q4_g64_mfma_gemm");
+    }
+    d[0] = 4096;
+    d[3] = 0;
+    p[3] = span+12;
+    check("p3_bf16_gemm", "p3_pingpong_gemm");
+    check("bf16_gemm", "pingpong_gemm<F>");
+    for (int side : {4096,8192}) {
+        d[0] = d[1] = d[2] = side;
+        for (auto op : {"bf16_gemm_streamk", "fp8_gemm_streamk", "i8_gemm_streamk"}) {
+            check(op, "pingpong_gemm_dp");
+            assert(calls.size() == 3 && calls[1].find("pingpong_gemm_streamk") != std::string::npos);
+            assert(calls.back().find("streamk_reduce") != std::string::npos && gridDim.x == 303);
+        }
+    }
+    d[0] = 17*128;
+    d[1] = 23*128;
+    check("bf16_gemm_streamk", "pingpong_gemm_streamk");
+    assert(calls.size() == 2);
+    d[0] = 19*128;
+    d[1] = 32*128;
+    p[3] = nullptr;
+    check("bf16_gemm_streamk", "pingpong_gemm_dp");
+    assert(calls.size() == 1 && gridDim.x == 608);
+    puts("Dispatch: FP32 Q4 staging, BF16 Q4 routing and dense A/B passed");
+}
+"""

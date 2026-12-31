@@ -662,6 +662,10 @@ def _run(mode, args, report):
         from .real_model import run_real_models
 
         return run_real_models(args.models, args.codecs, args.variant)
+    if mode == "pass4-cert":
+        from .real_model import run_pass4_cert
+
+        return run_pass4_cert(lm_head_bf16=args.lm_head_bf16, include_8k1k=args.include_8k1k)
     if mode == "numcheck":
         return run_numcheck(variant=args.variant)
     if mode == "graph-soak":
@@ -695,7 +699,9 @@ def _run(mode, args, report):
     captures = {}
     targets = ("bf16_gemm", "fp8_gemm", "i8_gemm", "q4_m1", "q4_m4", "cascade", "deltanet", "moe")
     if args.variant == 2:
-        targets += ("bf16_gemv_m1", "bf16_gemv_m4", "cascade_prefetch")
+        from .kernels import PASS4_TARGETS
+
+        targets += ("bf16_gemv_m1", "bf16_gemv_m4", "cascade_prefetch", *PASS4_TARGETS)
     for name in targets:
         try:
             records = run_rocprof_capture(bench, name, out / name, variant=args.variant)
