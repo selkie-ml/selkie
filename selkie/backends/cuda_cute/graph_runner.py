@@ -1657,6 +1657,8 @@ class CudaGraphSession:
     def enqueue(self, rcb_bytes, *, staging_offset=0) -> None:
         """Queue up to four pinned RCB snapshots. Reusing a device row is stream ordered."""
         self._controls(rcb_bytes, staging_offset)
+        if self._pending and staging_offset != self._offset:
+            raise RuntimeError("wait for queued rounds before changing staging_offset")
         if self._pending >= 4:
             raise RuntimeError("wait before reusing pinned staging rows")
         self._stage(staging_offset)

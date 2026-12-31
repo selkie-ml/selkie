@@ -261,6 +261,41 @@ def test_native_deferred_abi():
     assert call.call_args.args[-1] is None
 
 
+def test_native_pending_update_and_host_ring_cleanup():
+    src = gr.graph_cuda_source()
+    update = src.split('extern "C" int selkie_graph_exec_update(')[1].split("\n}")[0]
+    close = src.split("int Session::selkie_graph_close_episode(")[1].split("\n}")[0]
+    assert update.index("if (s->pending) return cudaErrorInvalidValue;") < update.index(
+        "if (staging_offset == s->staging_offset)")
+    assert close.index("cudaFreeHost(host_ring)") < close.index("host_ring = nullptr;")
+
+
+def test_enqueue_rejects_offset_change_while_pending():
+    graph = moe.build_compact_moe_plan(tiles.plan_tiles(8, 16, 2), **SHAPE).graph
+    driver = gr.MockCudaGraphDriver()
+    with gr.CudaGraphSession(graph, driver=driver) as session:
+        session.enqueue(RCB.pack(), staging_offset=256)
+        before = session._pending, session._offset, session.exec_updates
+        with patch.object(driver, "exec_update") as update, patch.object(driver, "enqueue") as enqueue:
+            with pytest.raises(RuntimeError, match="wait for queued rounds before changing staging_offset"):
+                session.enqueue(RCB.pack(), staging_offset=512)
+            update.assert_not_called()
+            enqueue.assert_not_called()
+        assert (session._pending, session._offset, session.exec_updates) == before
+
+
+def test_enqueue_reuses_offset_while_pending():
+    graph = moe.build_compact_moe_plan(tiles.plan_tiles(8, 16, 2), **SHAPE).graph
+    driver = gr.MockCudaGraphDriver()
+    with gr.CudaGraphSession(graph, driver=driver) as session:
+        session.enqueue(RCB.pack(), staging_offset=256)
+        session.enqueue(RCB.pack(), staging_offset=256)
+        assert session._pending == len(driver._pending) == 2
+        assert session.exec_updates == driver.exec_updates == 1
+        session.wait()
+        assert session.round_index == 2
+
+
 def test_enqueue_does_not_wait_or_recapture():
     graph = moe.build_compact_moe_plan(tiles.plan_tiles(8, 16, 2), **SHAPE).graph
     driver = gr.MockCudaGraphDriver()

@@ -182,6 +182,7 @@ int Session::selkie_graph_close_episode(unsigned &result, size_t &leaked) noexce
         volatile unsigned char *p = host_ring;
         for (size_t i = 0; i < kRingBytes; ++i) p[i] = 0;
         cudaError_t error = cudaFreeHost(host_ring);
+        host_ring = nullptr;
         if (error != cudaSuccess) leaked += kRingBytes;
         record(error);
     }
@@ -549,6 +550,7 @@ extern "C" int selkie_graph_instantiate(Session *s) {
 extern "C" int selkie_graph_exec_update(Session *s, size_t staging_offset) {
     if (!s || !s->exec || staging_offset % kRcbBytes ||
         !s->ring().contains(staging_offset, kRcbBytes)) return cudaErrorInvalidValue;
+    if (s->pending) return cudaErrorInvalidValue;
     if (staging_offset == s->staging_offset) return cudaSuccess;
     auto p = copy_params(s->live_rcb, s->ring().ptr + staging_offset, kRcbBytes);
 #ifdef SELKIE_HAS_CONDITIONS
