@@ -100,7 +100,7 @@ def test_pdl_preserves_distinct_slot_witnesses_for_multi_slot_conflict():
         ep.BufferBinding(1, 2, 0, READ, 64),
     ))
     cut1 = replace(_epoch(1, _op("f1", 128), barrier=RAW), barrier_slots=(1,))
-    cut2 = replace(_epoch(2, _op("f2", 256), barrier=RAW), barrier_slots=(2,))
+    cut2 = replace(_epoch(2, _op("f2", 256, pdl=True), barrier=RAW), barrier_slots=(2,))
     epochs = (_epoch(0, writer), cut1, cut2, _epoch(3, consumer, barrier=PDL))
     result = dag.schedule_dag(epochs, SLOTS, preserve_pdl=True, cost_guided=False)
     assert [e.pre_barrier for e in result.epochs] == [NONE, RAW, RAW, PDL]

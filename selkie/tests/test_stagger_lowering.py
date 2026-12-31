@@ -441,8 +441,11 @@ def test_odd_split_wipes_and_tape(target, mode):
         assert sum(epoch.concurrent for epoch in tape.epochs) == 2 * visits - 1
         assert any(c.kind == "concurrent_region" for c in plan.sync_contracts)
     elif target in (HOPPER, BLACKWELL):
-        assert tape.epochs[0].pre_barrier is BarrierKind.DEVICE_RAW
-        assert all(epoch.pre_barrier is BarrierKind.PDL_OVERLAP for epoch in tape.epochs[1:])
+        raw, pdl = BarrierKind.DEVICE_RAW, BarrierKind.PDL_OVERLAP
+        assert [e.pre_barrier for e in tape.epochs] == [
+            b for stage in plan.stages for b in ([raw, pdl] if stage.right else [raw])]
+        assert all(s.contract.kind == ("pdl_overlap" if s.right else "barrier_device")
+                   for s in plan.stages)
         assert all(not epoch.concurrent and epoch.ops[0].pdl_overlap for epoch in tape.epochs)
     else:
         assert plan.mechanism.tag == "async_mxu_vpu_dma_pipeline"
@@ -705,6 +708,7 @@ def test_zero_length_binding_aliases_the_other_microbatch():
 @pytest.mark.parametrize("target", [HOPPER, BLACKWELL])
 def test_pdl_requires_an_explicit_entry_fence(target):
     report = _report(target)
+    assert report.plan.mechanism.inter_epoch_barrier is BarrierKind.DEVICE_RAW
     tape = _edit_epoch(report.tape, report.tape.epochs[0], pre_barrier=BarrierKind.NONE)
     # No prior hazards are visible to the generic verifier at entry.
     verify_execution_plan(tape)

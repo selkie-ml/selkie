@@ -452,11 +452,15 @@ def test_read_only_bridges_execution_fused_stagger_and_cohorts():
         EpochStep(0, False, BarrierKind.NONE, (), (FillNode("f0", 2, 0, 512, 0),)),
         EpochStep(1, True, BarrierKind.BLIT_TO_DISPATCH, (2,), (
             LaunchNode("l0", "k", (1, 1, 1), (1, 1, 1), 0,
-                       (BufferBinding(0, 2, 0, AccessMode.WRITE, 128),), pdl_overlap=True),
+                       (BufferBinding(0, 2, 0, AccessMode.WRITE, 128),)),
             LaunchNode("l1", "k", (2, 1, 1), (1, 1, 1), 0,
-                       (BufferBinding(0, 2, 256, AccessMode.WRITE, 128),), pdl_overlap=True),
+                       (BufferBinding(0, 2, 256, AccessMode.WRITE, 128),)),
         )),
-        EpochStep(2, False, BarrierKind.PDL_OVERLAP, (2,), (
+        EpochStep(2, False, BarrierKind.DEVICE_RAW, (2,), (
+            LaunchNode("publish", "k", (1, 1, 1), (1, 1, 1), 0,
+                       (BufferBinding(0, 2, 0, AccessMode.WRITE, 128),), pdl_overlap=True),
+        )),
+        EpochStep(3, False, BarrierKind.PDL_OVERLAP, (2,), (
             LaunchNode("l2", "k", (1, 1, 1), (1, 1, 1), 0,
                        (BufferBinding(0, 2, 0, AccessMode.READ, 128),
                         BufferBinding(1, 1, 0, AccessMode.WRITE, 128)), pdl_overlap=True),

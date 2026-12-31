@@ -45,16 +45,15 @@ def test_pdl_visibility_retirement_and_rejections():
     writer = EpochStep(0, False, none, (), (_op("writer", AccessMode.WRITE, pdl_overlap=True),))
     reader = _op("reader", pdl_overlap=True)
     overlap = EpochStep(1, False, pdl, (1,), (reader,))
-    # PDL visibility is local to the opted-in consumer: a later ordinary reader
-    # still requires DEVICE_RAW, while another opted-in consumer may also use PDL.
+    # Only the immediately adjacent reader can use PDL to see this writer.
     tape = _tape(writer, overlap)
     verify_execution_plan(tape)
     with pytest.raises(VerificationError, match="RAW"):
         _tape(writer, overlap, EpochStep(2, False, none, (), (_op("second"),)))
     verify_execution_plan(_tape(writer, overlap,
                                 EpochStep(2, False, BarrierKind.DEVICE_RAW, (1,), (_op("second"),))))
-    verify_execution_plan(_tape(writer, overlap,
-                                EpochStep(2, False, pdl, (1,), (_op("second", pdl_overlap=True),))))
+    with pytest.raises(VerificationError, match="PDL"):
+        _tape(writer, overlap, EpochStep(2, False, pdl, (1,), (_op("second", pdl_overlap=True),)))
     with pytest.raises(VerificationError, match="unsupported Metal barrier"):
         plan_to_ext_specs((tape,))
     fill = FillNode("fill", 1, 0, 256)

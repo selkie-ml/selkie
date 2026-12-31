@@ -27,6 +27,7 @@ def block_scale_dtype(codec: str, scale_dtype: str) -> str:
     require(type(codec) is str and codec in ("nvfp4", "mxfp8"), "expected a block float codec")
     canonical = "fp8_e4m3fn" if codec == "nvfp4" else "ue8m0"
     require(type(scale_dtype) is str and (scale_dtype in (canonical, "float32", "f32", "float16", "fp16")
+            or codec == "nvfp4" and scale_dtype == "e4m3fn"
             or codec == "mxfp8" and scale_dtype == "e8m0"), f"invalid {codec} scale dtype")
     return canonical
 
@@ -351,6 +352,10 @@ class WeightSpec:
     read_only: bool = True
     alias_group: str = ""
     placement: str = "device"
+
+    def __post_init__(self):
+        if self.codec == "nvfp4" and self.scale_dtype == "e4m3fn":
+            object.__setattr__(self, "scale_dtype", "fp8_e4m3fn")
 
 
 @dataclass(frozen=True, slots=True)

@@ -111,7 +111,9 @@ def _encode(w, value):
             specs.append((".global_scale", (shape[0],), "float32"))
             if arrays:
                 require(len(arrays) in (2, 3), "expected codes, scales and optional expert gains")
-                source = np.asarray(arrays[2] if len(arrays) == 3 else 1., np.float32)
+                # Cancel the projection's /2688 for raw dense block scales.
+                default_gain = 2688. if len(shape) == 2 else 1.
+                source = np.asarray(arrays[2] if len(arrays) == 3 else default_gain, np.float32)
                 arrays = (*arrays[:2], np.broadcast_to(source, (shape[0],)))
         return codec, "signed_int4" if codec == "w4a8" else "row_major", parts(*specs)
     if codec in ("w8a8", "nvfp4", "mxfp8", "w4a8"):

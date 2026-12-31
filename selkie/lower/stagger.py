@@ -77,7 +77,7 @@ def select_stagger_sync_mechanism(profile_or_hw, *, shares_cold_weights: bool = 
         return StaggerSyncMechanism("concurrent_epoch_none_barrier", "concurrent_region",
                                     BarrierKind.NONE, raw, .72, max(0., drain-sync.scope_us), False, False)
     if sync.has_pdl:
-        return StaggerSyncMechanism("pdl_dual_wave_overlap", "pdl_overlap", pdl, pdl,
+        return StaggerSyncMechanism("pdl_dual_wave_overlap", "pdl_overlap", pdl, raw,
                                     .65, sync.pdl_saved_us, False, sync.supports_device_forward_progress)
     if staged:
         scratch = hw.memory.scratchpad()
@@ -624,8 +624,7 @@ def _stages(mode, mechanism, slices, visits, bw):
             prior = (left, right)
         else:
             # Solo phases consume previous results and need visibility.
-            pdl = i and mode is not StaggerMode.LOCKSTEP and mechanism.sync_kind == "pdl_overlap"
-            kind = "pdl_overlap" if pdl else "barrier_device"
+            kind = "barrier_device"
             sources, targets = prior, (left,)
             prior = targets
         edge = SyncContract(f"phase.{i}", kind, sources, targets,
@@ -684,9 +683,8 @@ def _tape_recipe(plan):
                           pdl_overlap=pdl, grid_policy=GridPolicy.FIXED)
 
     for stage in plan.stages:
-        # A PDL consumer retires only the participating byte intervals.
-        # The opted-in producer still needs an explicit entry fence.
-        entry = BarrierKind.PDL_OVERLAP if pdl and epochs else BarrierKind.DEVICE_RAW
+        # A stage can depend on both prior arms. Only siblings may overlap.
+        entry = BarrierKind.DEVICE_RAW
         left = launch(stage.left)
         if stage.contract.kind == "concurrent_region":
             pair = order_concurrent_ops((left, launch(stage.right)))
