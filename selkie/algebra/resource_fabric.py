@@ -377,7 +377,7 @@ class ArbitrationProfile:
                 and _positive(self.beta_arb) and self.beta_arb >= 1, "invalid arbitration profile")
 
 
-# M5 Ultra, salted 4096x2048 twins at S=256 with vectorized Surface::scrub().
+# Measured on salted 4096x2048 twins at S=256 with vectorized Surface::scrub().
 M5U_DUAL_ANE_SPEEDUP = 1.847
 
 
