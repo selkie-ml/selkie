@@ -4,7 +4,7 @@ Regions retain the original nodes in program order for expansion. Weight packs
 are proposals for consumers of the region, never mutations of the model.
 """
 from collections import defaultdict
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from heapq import heapify, heappop, heappush
 from math import ceil, isfinite, prod
 from typing import Literal
@@ -121,6 +121,7 @@ class FusedGraph:
     prefusion_digest: str = ""
     cost_decisions: tuple[tuple[str, bool, float, str], ...] = ()
     variant_selections: tuple[tuple[str, str, float], ...] = ()
+    observations: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +135,8 @@ class TemplateFusionResult:
     stitch_links: tuple[int, ...]
     used_fallback: bool
     graph: FusedGraph | None
+    compact_graph: FusedGraph | None = field(default=None, compare=False)
+    _trace: tuple = field(default=(), repr=False, compare=False)
 
 
 DEFAULT_FUSION_RULES = (
@@ -201,9 +204,10 @@ def _need(condition):
 class _Graph:
     """Per-pass indices. No state escapes except immutable descriptors."""
 
-    def __init__(self, model, overlay, enabled, ar_inplace, packed, allow_sibling_fusion=False, registry=None):
+    def __init__(self, model, overlay, enabled, ar_inplace, packed, allow_sibling_fusion=False,
+                 registry=None, *, bindings=None, observations=()):
         # derive_commit_bindings runs the full verify_model_spec check as well.
-        self.bindings = derive_commit_bindings(model, registry=registry)
+        self.bindings = derive_commit_bindings(model, registry=registry) if bindings is None else bindings
         if overlay is not None:
             verify_overlay_structure(model, overlay)
         require(type(ar_inplace) is bool and type(packed) is bool, "invalid fusion options")
@@ -225,6 +229,10 @@ class _Graph:
         self.fanouts = None
         self.groups = _state_groups(model, self.bindings, packed)
         self.exports = {x for b in self.bindings for x in b.values}
+        require(type(observations) is tuple and all(type(x) is str and x in self.sources
+                                                   for x in observations), "invalid observations")
+        self.observations = observations
+        self.exports.update(observations)
         if overlay is not None and overlay.observable_contract is not None:
             self.exports.update(x for x, mask in overlay.observable_contract.roots if mask)
 
@@ -630,16 +638,20 @@ def _topological(g, regions):
     return tuple(ordered)
 
 
-def _plan(g, candidates=None, *, pricing=None, discover_clusters=False):
+def _plan(g, candidates=None, *, pricing=None, discover_clusters=False, trace=None):
     regions = []
 
     def take(region):
-        if pricing and len(region.ops) > 1 and not pricing.accept(region):
+        priced = pricing and len(region.ops) > 1
+        accepted = not priced or pricing.accept(region)
+        if trace is not None:
+            trace.append((stage, region, pricing.decisions[-1] if priced else None))
+        if not accepted:
             return
         regions.append(region)
         g.claimed.update(region.member_indices)
 
-    for rule in DEFAULT_FUSION_RULES:
+    for stage, rule in enumerate(DEFAULT_FUSION_RULES):
         if rule.name not in g.enabled:
             continue
         for kind in rule.roots:
@@ -656,8 +668,13 @@ def _plan(g, candidates=None, *, pricing=None, discover_clusters=False):
                     take(_region(g, rule.name, match))
     if discover_clusters:
         proposals = discover_fusion_clusters(g)
+        stage = len(DEFAULT_FUSION_RULES)
         if pricing:
+            start = len(pricing.decisions)
             proposals = pricing.coordinate(proposals)
+            if trace is not None:
+                trace.extend((stage, None, row) for row in pricing.decisions[start:])
+        stage += 1
         for region in proposals:
             if g.available(region.ops):
                 take(region)
@@ -667,6 +684,8 @@ def _plan(g, candidates=None, *, pricing=None, discover_clusters=False):
             regions.append(_region(g, "op:" + node.op.value, _Match(g, node)))
     ordered = _topological(g, regions)
     if len(ordered) != len(regions):
+        if trace is not None:
+            raise _Miss
         # Individually convex contractions can jointly create a cycle. Keep
         # the schedulable prefix and expand the stalled suffix to singletons.
         emitted = {i for f in ordered for i in f.member_indices}
@@ -677,7 +696,7 @@ def _plan(g, candidates=None, *, pricing=None, discover_clusters=False):
     used = {p for f in ordered for p in f.weight_transforms}
     return FusedGraph(g.model, g.overlay, ordered, tuple(p for p in g.transforms.values() if p in used),
                       g.groups, g.bindings, g.enabled, g.ar, g.packed,
-                      allow_sibling_fusion=g.allow_sibling_fusion)
+                      allow_sibling_fusion=g.allow_sibling_fusion, observations=g.observations)
 
 
 def _verify_edges(graph, g):
@@ -864,6 +883,12 @@ def select_model_split_factor(spec, profile_or_hw, *, candidates=(1, 2, 4, 8, 16
         external_cache_pressure_bytes=external_cache_pressure_bytes,
         include_cold_weight_pressure=include_cold_weight_pressure,
     )
+    return _select_split(report, profile_or_hw, candidates, partial_bytes_per_split_per_layer,
+                         isolated_layer_us, layers, extra_scratch_bytes)
+
+
+def _select_split(report, profile_or_hw, candidates, partial_bytes_per_split_per_layer,
+                  isolated_layer_us, layers=None, extra_scratch_bytes=0):
     n_layers = (report.attention_layers or 1) if layers is None else layers
     for i, s in enumerate(candidates):
         iso = float(isolated_layer_us(s)) * n_layers
@@ -1035,10 +1060,7 @@ class _Pricing:
 
         factors = (2, 4, 8, 16, 32)
         if self.pressure:
-            split, traffic = select_model_split_factor(
-                self.g.model, self.hw, candidates=factors, isolated_layer_us=isolated,
-                partial_bytes_per_split_per_layer=partial,
-                external_cache_pressure_bytes=self.pressure.external_cache_pressure_bytes)
+            split, traffic = _select_split(self.pressure, self.hw, factors, partial, isolated)
             cascade = isolated(split) + (traffic.partial_traffic_us + traffic.slc_eviction_penalty_us) / traffic.layers
         else:
             cascade = min(cost.split_cost_us(work, grid * s, partial // grid, 0., p) for s in factors)
@@ -1062,55 +1084,331 @@ def fuse_model(spec, overlay=None, *, enabled_rules=None, disabled_rules=(),
     """
     if prefusion is not None:
         verify_prefusion(spec, prefusion)
+    return _fuse_verified(spec, overlay, bindings=None, enabled_rules=enabled_rules,
+                          disabled_rules=disabled_rules, ar_inplace=ar_inplace,
+                          pack_state_slabs=pack_state_slabs, profile_or_hw=profile_or_hw,
+                          external_cache_pressure_bytes=external_cache_pressure_bytes,
+                          registry=registry, allow_sibling_fusion=allow_sibling_fusion,
+                          cost_guided=cost_guided, prefusion=prefusion,
+                          discover_clusters=discover_clusters, cost_profile=cost_profile,
+                          proof_carrying_verify=proof_carrying_verify)
+
+
+def _fuse_verified(spec, overlay=None, *, bindings, full_model=None, trace=None,
+                   enabled_rules=None, disabled_rules=(), ar_inplace=False, pack_state_slabs=True,
+                   profile_or_hw=None, external_cache_pressure_bytes=None, registry=None,
+                   allow_sibling_fusion=None, cost_guided=False, prefusion=None,
+                   discover_clusters=None, cost_profile=None, proof_carrying_verify=False):
     if allow_sibling_fusion is None:
         allow_sibling_fusion = cost_guided
     if discover_clusters is None:
         discover_clusters = cost_guided
     require(all(type(b) is bool for b in (cost_guided, discover_clusters, proof_carrying_verify)),
             "invalid planner policy")
+    observed = {x for x, mask in getattr(getattr(prefusion, "contract", None), "roots", ()) if mask}
+    exports = tuple(t.name for o in spec.ops for t in o.outputs if t.name in observed) if observed else ()
     g = _Graph(spec, overlay, _rules(enabled_rules, disabled_rules), ar_inplace, pack_state_slabs,
-               allow_sibling_fusion, registry)
+               allow_sibling_fusion, registry, bindings=bindings, observations=exports)
+    source = full_model or spec
     pressure = pricing = None
     variants = ()
     if profile_or_hw is not None:
         pressure = estimate_model_cache_pressure(
-            spec, profile_or_hw, external_cache_pressure_bytes=external_cache_pressure_bytes)
+            source, profile_or_hw, external_cache_pressure_bytes=external_cache_pressure_bytes)
     if cost_guided:
         target = cost_profile or profile_or_hw or SYNTHETIC_M5U_PROFILE
         profile = cost.load_fusion_cost_profile(target)
         hw = profile_or_hw or (None if isinstance(target, cost.FusionCostProfile) else target)
         if hw and pressure is None:
-            pressure = estimate_model_cache_pressure(spec, hw,
+            pressure = estimate_model_cache_pressure(source, hw,
                                                       external_cache_pressure_bytes=external_cache_pressure_bytes)
         pricing = _Pricing(g, profile, hw, pressure)
         if prefusion:
             variants = tuple(pricing.attention(r, prefusion) for r in prefusion.variant_choices
-                             if r.rule == "unified_kv_range")
-    result = _plan(g, pricing=pricing, discover_clusters=discover_clusters)
+                             if r.rule == "unified_kv_range" and r.op_ids[0] in g.index)
+    fences = g.claimed.copy()
+    result = _plan(g, pricing=pricing, discover_clusters=discover_clusters, trace=trace)
     result = replace(result, cache_pressure=pressure, cost_guided=cost_guided,
                      prefusion_digest=prefusion.digest if prefusion else "",
                      cost_decisions=tuple(pricing.decisions) if pricing else (),
                      variant_selections=variants)
     _verify_edges(result, g)
-    if proof_carrying_verify:
+    if proof_carrying_verify and bindings is None:
         verify_fused_graph(result, proof_carrying=True, registry=registry)
+    elif proof_carrying_verify:
+        g.claimed = fences
+        _prove_partition(result, g)
     return result
 
 
-def _pure(value):
+def _region_labels(graph):
+    labels = [0] * sum(len(region.ops) for region in graph.ops)
+    for label, region in enumerate(graph.ops):
+        for i in region.member_indices:
+            labels[i] = label
+    return tuple(labels)
+
+
+def _lift_partition(quotient, graph, materialize):
+    """Relocate compact ordinals. Only a witnessed stream norm may cross a cut."""
+    spec, table = quotient.spec, quotient.table
+    n = len(spec.visits)
+    require(graph.model is quotient.compact and len(graph.model.visits) == table.key_count
+            and table.visit_count == len(table.key_ids) == len(table.template_ids) == n
+            and all(type(i) is int and 0 <= i < n and table.key_ids[i] == k
+                    for k, i in enumerate(table.representatives))
+            and all(type(k) is int and 0 <= k < table.key_count
+                    and 0 <= table.template_ids[i] < table.template_count
+                    and table.template_ids[i] == table.template_ids[table.representatives[k]]
+                    and len(spec.visits[i].ops) == len(spec.visits[table.representatives[k]].ops)
+                    for i, k in enumerate(table.key_ids)), "invalid template partition indices")
+    compact = _region_labels(graph)
+    outgoing = set()
+    recipes = {}
+
+    def recipe(start, stop):
+        # Preserve Kahn order. Non-contiguous clusters need not appear in
+        # first-member order, even within a single representative.
+        local = {label: i for i, label in enumerate(sorted(set(compact[start:stop])))}
+        offsets = tuple(map(local.__getitem__, compact[start:stop]))
+        return offsets, tuple(local)
+
+    def record(key, ops, previous, start):
+        stop = start + len(ops)
+        _need(ops)
+        normal = recipe(start, stop)
+        for label in normal[1]:
+            indices = graph.ops[label].member_indices
+            if indices[0] < start:
+                _need(indices[-2:] == (start - 1, start))
+                _need(ops[0].op is OpKind.RMSNorm and ops[0].inputs == (previous.outputs[0].name,))
+            if indices[-1] >= stop:
+                _need(indices[-2:] == (stop - 1, stop))
+                outgoing.add(key)
+        crossed = graph.ops[compact[start]].member_indices[0] < start
+        trimmed = None
+        if crossed or (ops[0].op is OpKind.RMSNorm and len(ops) > 1
+                       and graph.ops[compact[start]].pattern == "hc_read"
+                       and compact[start] == compact[start + 1]
+                       and not any(o.op is OpKind.RMSNorm and ops[0].inputs[0] in o.inputs
+                                   for o in ops[1:])):
+            trimmed = recipe(start + 1, stop)
+        recipes[key] = (None if crossed else normal), trimmed
+        return ops[-1], stop
+
+    previous, cursor = record(-1, spec.pre_ops, None, 0)
+    for index, visit in zip(sorted(table.representatives), graph.model.visits, strict=True):
+        previous, cursor = record(table.key_ids[index], visit.ops, previous, cursor)
+    record(-2, graph.model.post_ops, previous, cursor)
+
+    labels, stitches, origins = [], [], []
+    count = 0
+
+    def append(key, ops, previous, prior_key):
+        nonlocal count
+        crossed = prior_key in outgoing
+        if crossed:
+            _need(ops[0].op is OpKind.RMSNorm and ops[0].inputs == (previous.outputs[0].name,))
+            stitches.append(len(labels))
+            labels.append(labels[-1])
+        pattern = recipes[key][crossed]
+        _need(pattern is not None)
+        offsets, source = pattern
+        labels.extend(count + i for i in offsets)
+        if materialize:
+            origins.extend(source)
+        count += len(source)
+        return ops[-1]
+
+    previous = append(-1, spec.pre_ops, None, None)
+    prior_key = -1
+    for key, visit in zip(table.key_ids, spec.visits, strict=True):
+        previous = append(key, visit.ops, previous, prior_key)
+        prior_key = key
+    append(-2, spec.post_ops, previous, prior_key)
+    require(len(labels) == len(spec.ops) and all(0 <= label < count for label in labels)
+            and (not materialize or len(origins) == count), "invalid template partition coverage")
+    return tuple(labels), tuple(stitches), origins
+
+
+def _relocations(q, graph, trace, prefusion):
+    """Order proposal effects by rule pass, then by original program position.
+
+    Even rejected proposals can reserve a pack number. Preserve those events
+    separately from the accepted partition and the coordinated cost rows.
+    """
+    t = q.table
+    spans = {o.op_id: (i, 0) for i, o in enumerate(graph.model.pre_ops)}
+    starts = {}
+    cursor = len(graph.model.pre_ops)
+    for i in sorted(t.representatives):
+        key = t.key_ids[i]
+        starts[key] = cursor
+        for o in q.spec.visits[i].ops:
+            spans[o.op_id] = cursor, key + 1
+            cursor += 1
+    for i, o in enumerate(graph.model.post_ops):
+        spans[o.op_id] = cursor + i, -1
+    scopes = [(0, 0), *((k + 1, start - starts[k]) for k, start in zip(t.key_ids, t.op_starts)),
+              (-1, t.op_stops[-1] - cursor)]
+    events = defaultdict(list)
+    for stage, f, row in trace:
+        pos, scope = spans[f.fused_id if f else row[0]]
+        packs = []
+        if f and f.weight_transforms:
+            weights = {w: (i, j) for i, o in zip(f.member_indices, f.ops)
+                       for j, w in enumerate(o.weights)}
+            packs = [(p.kind, tuple(map(weights.__getitem__, p.sources))) for p in f.weight_transforms]
+        if packs or row:
+            events[stage, scope].append((pos, tuple(packs), row))
+    stages = sorted({stage for stage, _ in events})
+    replay = tuple((offset, pos, packs, row) for stage in stages for scope, offset in scopes
+                   for pos, packs, row in events.get((stage, scope), ()))
+    variants = ()
+    if graph.variant_selections:
+        choices = (r for r in prefusion.variant_choices if r.rule == "unified_kv_range"
+                   and r.op_ids[0] in spans)
+        by_scope = defaultdict(list)
+        for r, choice in zip(choices, graph.variant_selections, strict=True):
+            by_scope[spans[r.op_ids[0]][1]].append(choice)
+        variants = tuple(choice for scope, _ in scopes for choice in by_scope[scope])
+    return replay, variants
+
+
+def _expand_partition(spec, bindings, result, prefusion):
+    """Instantiate winning regions, without rediscovering or pricing proposals."""
+    graph = result.compact_graph
+    origins, replay, variants = result._trace
+    observed = {x for x, mask in getattr(getattr(prefusion, "contract", None), "roots", ()) if mask}
+    exports = tuple(t.name for o in spec.ops for t in o.outputs if t.name in observed) if observed else ()
+    g = _Graph(spec, None, graph.enabled_rules, graph.ar_inplace, graph.pack_state_slabs,
+               graph.allow_sibling_fusion, bindings=bindings, observations=exports)
+    decisions = []
+    for offset, pos, packs, row in replay:
+        for kind, addresses in packs:
+            g.transform(kind, tuple(g.ops[offset+i].weights[j] for i, j in addresses))
+        if row:
+            decisions.append((g.ops[offset+pos].op_id, *row[1:]))
+    members = [[] for _ in origins]
+    for i, label in enumerate(result.region_labels):
+        members[label].append(i)
+    regions = []
+    for origin, indices in zip(origins, members, strict=True):
+        f = graph.ops[origin]
+        nodes = tuple(g.ops[i] for i in indices)
+        match = _Match(g, nodes[0])
+        match.nodes.update(nodes)
+        if f.pattern == "batched_state_commit":
+            match.batched_state_commit(nodes[0])
+        elif f.attrs or f.weight_transforms:
+            _need(len(f.ops) == len(nodes))
+            weights = {x: y for a, b in zip(f.ops, nodes) for x, y in zip(a.weights, b.weights)}
+            names = {x.name: y.name for a, b in zip(f.ops, nodes) for x, y in zip(a.outputs, b.outputs)}
+            match.attrs = {k: (weights if k.endswith("_weight") else names)[x] for k, x in f.attrs}
+            match.packs = [(p.kind, tuple(map(weights.__getitem__, p.sources))) for p in f.weight_transforms]
+        regions.append(_region(g, f.pattern, match))
+    ordered = _topological(g, regions)
+    _need(len(ordered) == len(regions))
+    used = {p for f in ordered for p in f.weight_transforms}
+    expanded = replace(graph, model=spec, ops=ordered, observations=exports,
+                       weight_transforms=tuple(p for p in g.transforms.values() if p in used),
+                       state_groups=g.groups, commit_bindings=bindings, cost_decisions=tuple(decisions),
+                       variant_selections=variants)
+    _verify_edges(expanded, g)
+    _prove_partition(expanded, g)
+    return expanded
+
+
+def _fuse_quotient(quotient, bindings, *, materialize=False, **options):
+    trace = []
+    compact = quotient.compact
+    graph = _fuse_verified(compact, bindings=compact.commit_bindings, full_model=quotient.spec,
+                           trace=trace, **options)
+    labels, links, origins = _lift_partition(quotient, graph, True)
+    prefusion = options.get("prefusion")
+    replay, variants = _relocations(quotient, graph, trace, prefusion)
+    result = TemplateFusionResult(labels, links, False, None, graph, (tuple(origins), replay, variants))
+    if materialize:
+        expanded = _expand_partition(quotient.spec, bindings, result, prefusion)
+        result = replace(result, graph=expanded, region_labels=_region_labels(expanded))
+    return result
+
+
+def _scoped_verified(q, bindings, *, materialize, overlay=None, **options):
+    if overlay is None and not q.used_fallback:
+        try:
+            return _fuse_quotient(q, bindings, materialize=materialize, **options)
+        except _Miss:
+            pass
+    graph = _fuse_verified(q.spec, overlay, bindings=bindings, **options)
+    return TemplateFusionResult(_region_labels(graph), (), True, graph, graph)
+
+
+def fuse_model_template_scoped(spec, overlay=None, *, enabled_rules=None, disabled_rules=(),
+                               ar_inplace=False, pack_state_slabs=True, profile_or_hw=None,
+                               external_cache_pressure_bytes=None, quotient=None, contract=None,
+                               materialize=False, cost_guided=False, discover_clusters=None,
+                               allow_sibling_fusion=None, cost_profile=None, prefusion=None,
+                               proof_carrying_verify=False, allow_pack_closure=False) -> TemplateFusionResult:
+    """Validate public inputs before entering the shared template planner."""
+    from .causal_slice import TemplateQuotient, _verified_quotient
+
+    require(type(materialize) is bool, "invalid materialization option")
+    if quotient is not None:
+        require(type(quotient) is TemplateQuotient, "invalid template quotient")
+        quotient.checked(spec, contract)
+        contract = quotient.contract
+    if prefusion is not None:
+        verify_prefusion(spec, prefusion)
+        if prefusion.contract is not None:
+            require(contract is None or contract == prefusion.contract, "detached observation scope")
+            contract = prefusion.contract
+    # Preserve the original structural API's explicit fallback for optioned
+    # calls. Prepared and priced calls admit those policies on the quotient.
+    legacy = not (allow_pack_closure or cost_guided or prefusion or discover_clusters
+                  or allow_sibling_fusion is not None or cost_profile or profile_or_hw)
+    reason = "legacy options" if legacy and (ar_inplace or not pack_state_slabs
+             or enabled_rules is not None or disabled_rules != ()) else ""
+    if quotient is not None and quotient.used_fallback and not allow_pack_closure:
+        reason = quotient.table.fallback_reason
+    # checked() replays the process-local seal over every source and compact
+    # column. Its constructor already verified even the dropped visits.
+    if quotient is not None and not quotient.used_fallback and not reason:
+        bindings = spec.commit_bindings or derive_commit_bindings(spec)
+        if quotient.visit_args or (legacy and not any(
+                v.ops[-1].op is OpKind.HyperConnection for v in quotient.compact.visits)):
+            q = quotient
+        else:
+            q = _verified_quotient(spec, bindings, contract, allow_pack_closure=True,
+                                   table=quotient.table)
+    else:
+        bindings = derive_commit_bindings(spec)
+        q = _verified_quotient(spec, bindings, contract, allow_pack_closure=True,
+                               fallback_reason=reason)
+    return _scoped_verified(q, bindings, materialize=materialize, overlay=overlay,
+                            enabled_rules=enabled_rules, disabled_rules=disabled_rules,
+                            ar_inplace=ar_inplace, pack_state_slabs=pack_state_slabs,
+                            profile_or_hw=profile_or_hw, cost_guided=cost_guided,
+                            external_cache_pressure_bytes=external_cache_pressure_bytes,
+                            allow_sibling_fusion=allow_sibling_fusion, cost_profile=cost_profile,
+                            discover_clusters=discover_clusters, prefusion=prefusion,
+                            proof_carrying_verify=proof_carrying_verify)
+
+
+def _pure(value, seen=None):
     # The logical verifier deliberately has no dependency on this layer.
+    # The graph holds every descriptor alive for this one traversal.
+    if seen is None:
+        seen = set()
     if type(value) in (FusedGraph, FusedOp, StateLayoutGroup, WeightTransformSpec,
                        CachePressureReport, CachePressureCost):
         for field in fields(value):
-            _pure(getattr(value, field.name))
+            _pure(getattr(value, field.name), seen)
     elif type(value) is tuple:
         for item in value:
-            _pure(item)
+            _pure(item, seen)
     else:
-        _check_pure_descriptor(value)
-
-
-        _check_pure_descriptor(value)
+        _check_pure_descriptor(value, seen)
 
 
 def _prove_region(g, f):
@@ -1211,7 +1509,8 @@ def verify_fused_graph(graph, *, proof_carrying: bool = False, registry=None) ->
             and type(graph.cost_decisions) is tuple and type(graph.variant_selections) is tuple
             and type(proof_carrying) is bool, "invalid fusion metadata")
     g = _Graph(graph.model, graph.overlay, _rules(graph.enabled_rules, ()),
-               graph.ar_inplace, graph.pack_state_slabs, graph.allow_sibling_fusion, registry)
+               graph.ar_inplace, graph.pack_state_slabs, graph.allow_sibling_fusion, registry,
+               observations=graph.observations)
     if graph.cache_pressure is not None:
         cp = graph.cache_pressure
         require(type(cp) is CachePressureReport

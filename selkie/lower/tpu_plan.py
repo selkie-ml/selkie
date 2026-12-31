@@ -3,6 +3,7 @@ from collections import Counter
 from math import ceil, prod
 
 from .._schedule import Schedule
+from ..algebra.layout import check_memory_bounds, tpu_dense_vmem_bytes
 from ..contracts import require
 from ..dsl import _tensor_bytes as _bytes
 from ..ir import LastTileWins
@@ -132,12 +133,17 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy):
         grid = (ceil(rows/tm), ceil(n/tn), ceil(k/tk))
         reduction_axes = 1
         blocks = ((tm, tk), (tk, tn), (tm, tn))
-        width = 1 if signed else 2
-        live = buffers * (width*(tm*tk + tk*tn) + 4*tm*tn + 4*(8*tn + tm*128)) + 4*tm*tn
+        if signed:
+            # The emitted signed kernel always double buffers its block specs.
+            live = tpu_dense_vmem_bytes(tm, tn, tk, k, choice.split_k,
+                                        scaled=True, fused=len(group) > 1)
+        else:
+            live = buffers * (2*(tm*tk + tk*tn) + 4*tm*tn + 4*(8*tn + tm*128)) + 4*tm*tn
+        check_memory_bounds(live, configured=caps.mosaic_limit_bytes,
+                            architecture=load_tpu_v1(profile).max_vmem_limit_bytes)
         if len(group) > 1:
             reduction = "vmem_fuse"
             phases += ("max_abs_bits", "quantize_int8", "mxu")
-            live += tm * (9 * ceil(k/tk)*tk + 128*4)
             vpu += 4 * rows * k
         if choice.split_k > 1:
             partials = rows*n*4*choice.split_k

@@ -5,7 +5,7 @@ from dataclasses import InitVar, asdict, dataclass, field, fields, replace
 import json
 from math import fsum, isclose, isfinite
 from statistics import fmean
-from typing import Literal
+from typing import Any, Literal
 
 from .hw_knowledge import HardwareKnowledge
 from .sim import MultiStreamSpec, SelkieSim
@@ -236,14 +236,18 @@ def resolve_counter_metric(record: KernelCounterRecord, name: str,
     """Prefer normalized fields, including explicit zero, then vendor names in order."""
     if name in _COUNTER_FIELDS and (value := getattr(record, name)) is not None:
         return value
-    for candidate in (name, *aliases):
-        for key, value in record.extra_vendor_metrics:
-            if key.casefold() == candidate.casefold():
+    if record.extra_vendor_metrics:
+        raw = {key.casefold(): value for key, value in record.extra_vendor_metrics}
+        candidates = (*aliases, *_ALIASES.get(name, ()), name)
+        for key in dict.fromkeys(candidate.casefold() for candidate in candidates):
+            if (value := raw.get(key)) is not None:
                 return value
     return None
 
 
 _ALIASES = {
+    "hw_exec_us": ("ane.hw_exec_us",),
+    "host_enqueue_us": ("ane.host_enqueue_us",),
     "occupancy_pct": ("sm__warps_active.avg.pct_of_peak_sustained_active",),
     "registers_per_thread": ("launch__registers_per_thread",),
     "copy_overhead_pct": ("hlo_copy_overhead_pct", "copy_pct"),
@@ -263,6 +267,132 @@ _VENDOR_NAMES = {
     **{alias.casefold(): name for name, aliases in _ALIASES.items() for alias in aliases},
     **{key.casefold(): "smem_bank_conflicts" for keys in _BANK_COUNTERS.values() for key in keys},
 }
+
+
+_BACKEND_VENDORS = {
+    "metal4": "apple", "cuda_cute": "nvidia", "rocm_hip": "amd",
+    "tpu_pallas": "google", "cpu_sme": "apple", "apple_ane": "apple",
+}
+_BACKEND_ALIASES = {
+    "metal": "metal4", "cuda": "cuda_cute", "rocm": "rocm_hip",
+    "tpu": "tpu_pallas", "cpu": "cpu_sme", "ane": "apple_ane",
+}
+_NS_COUNTERS = {
+    "ane.hw_exec_ns": "hw_exec_us", "ane.host_enqueue_ns": "host_enqueue_us",
+    "hw_exec_ns": "hw_exec_us", "host_enqueue_ns": "host_enqueue_us",
+}
+
+
+def _canonical_backend(backend):
+    _name(backend)
+    key = backend.strip().casefold()
+    key = _BACKEND_ALIASES.get(key, key)
+    if key not in _BACKEND_VENDORS:
+        raise ValueError(f"unknown counter backend {backend!r}")
+    return key
+
+
+def normalize_record(backend: str, **fields) -> KernelCounterRecord:
+    """Validate a capture at ingestion. Raw provenance never fills missing measurements."""
+    backend = _canonical_backend(backend)
+    fields.setdefault("vendor", _BACKEND_VENDORS[backend])
+    record = KernelCounterRecord(**fields)
+    seen = {}
+    for key, value in record.extra_vendor_metrics:
+        folded = key.casefold()
+        name = _VENDOR_NAMES.get(folded)
+        if folded in _NS_COUNTERS:
+            _number(key, value)
+            name = _NS_COUNTERS[folded]
+            value /= 1000.
+        if name not in _COUNTER_FIELDS:
+            continue
+        typed = getattr(record, name)
+        if (typed is not None and typed != value) or seen.setdefault(name, value) != value:
+            raise ValueError(f"conflicting counter values for {name} and {key}")
+    return record
+
+
+_MEMORY_METRICS = frozenset((
+    "dram_read_gbs", "dram_write_gbs", "cache_hit_pct", "tensor_unit_pct",
+))
+_PIPE_METRICS = _MEMORY_METRICS | {
+    "occupancy_pct", "target_occupancy_pct", "cache_limiter_pct", "alu_f32_pct",
+    "mem_stall_pct", "scratchpad_bw_gbs", "l1_hit_pct",
+}
+_SUPPORTED_METRICS = {
+    "metal4": _PIPE_METRICS | {
+        "dram_bw_gbs", "cache_bw_gbs", "launch_limiter_pct", "stack_spill_gbs",
+        "reg_spill_gbs", "alu_f16_pct", "mmu_limiter_pct",
+    },
+    "cuda_cute": _PIPE_METRICS | {
+        "cache_bw_gbs", "combined_spill_gbs", "alu_f16_pct", "registers_per_thread",
+        "smem_bank_conflict_pct", "stall_mio_throttle_pct", "stall_wait_pct",
+        "stall_barrier_pct", "stall_short_scoreboard_pct",
+    },
+    "rocm_hip": _MEMORY_METRICS | {
+        "cycles", "registers_per_thread", "bytes_accessed", "smem_bank_conflict_pct",
+    },
+    "tpu_pallas": _PIPE_METRICS | {
+        "dram_bw_gbs", "vmem_spill_gbs", "copy_overhead_pct", "bytes_accessed",
+        "raw_bytes_accessed", "model_flops", "bound_by", "launch_limiter_pct", "mmu_limiter_pct",
+    },
+    "cpu_sme": frozenset((
+        "ipc", "cycles", "instructions", "sme_streaming_pct", "l1d_miss_rate_pct",
+        "delivery_bottleneck_pct", "processing_bottleneck_pct", "discarded_pct", "perf_core_spill_pct",
+    )),
+    "apple_ane": frozenset(("hw_exec_us", "host_enqueue_us", "ane_sram_spill")),
+}
+_METRIC_NAMES = frozenset().union(*_SUPPORTED_METRICS.values())
+
+
+def counter_availability(record: KernelCounterRecord, backend: str | None = None, *,
+                         peak_bw_gbs: float | None = None) -> dict[str, Any]:
+    """Report optional typed counters separately from backend capabilities.
+
+    Supply the backend for ambiguous Apple captures. Without distinctive typed
+    measurements Apple defaults to Metal. The required duration is metadata.
+    """
+    observed = frozenset(name for name in _METRIC_NAMES if getattr(record, name) is not None)
+    if backend is not None:
+        backend = _canonical_backend(backend)
+    elif observed & _SUPPORTED_METRICS["apple_ane"]:
+        backend = "apple_ane"
+    elif record.vendor.casefold() == "apple" and observed & _SUPPORTED_METRICS["cpu_sme"]:
+        backend = "cpu_sme"
+    else:
+        backend = next((key for key, vendor in _BACKEND_VENDORS.items()
+                        if vendor == record.vendor.casefold()), None)
+    supported = _SUPPORTED_METRICS.get(backend, _METRIC_NAMES)
+    if peak_bw_gbs is not None:
+        _number("peak_bw_gbs", peak_bw_gbs)
+        if peak_bw_gbs == 0:
+            raise ValueError("peak_bw_gbs must be positive")
+
+    host, device = record.host_enqueue_us, record.hw_exec_us
+    pipes = (record.alu_f32_pct, record.alu_f16_pct, record.tensor_unit_pct)
+    dram, spill = record.dram_rw_gbs, record.total_spill_gbs
+    spill_pressure = None
+    if spill is not None and peak_bw_gbs is not None:
+        spill_pressure = min(1., spill / peak_bw_gbs)
+    elif record.ane_sram_spill is not None:
+        spill_pressure = float(record.ane_sram_spill)
+    miss = record.l1d_miss_rate_pct
+    if miss is None:
+        hit = record.l1_hit_pct if record.l1_hit_pct is not None else record.cache_hit_pct
+        if hit is not None:
+            miss = 100. - hit
+    occ, goal = record.occupancy_pct, record.target_occupancy_pct or 100.
+    pressures = {
+        "launch_tax_ratio": host / device if host is not None and device else None,
+        "compute_pipe_util": max((v / 100. for v in pipes if v is not None), default=None),
+        "bw_util": min(1., dram / peak_bw_gbs) if dram is not None and peak_bw_gbs else None,
+        "spill_pressure": spill_pressure,
+        "locality_miss_pressure": miss / 100. if miss is not None else None,
+        "occupancy_deficit": max(0., (goal - occ) / goal) if occ is not None else None,
+    }
+    return dict(backend=backend, supported=supported, observed=observed,
+                missing=supported - observed, normalized_pressures=pressures)
 
 
 def _bank_counts(r):
@@ -292,7 +422,7 @@ def _platform_metric(r, name):
     if name == "sme_streaming_deficit_pct":
         streaming = resolve_counter_metric(r, "sme_streaming_pct")
         return 100 - streaming if streaming is not None and 0 < streaming <= 100 else None
-    return resolve_counter_metric(r, name, *_ALIASES.get(name, ()))
+    return resolve_counter_metric(r, name)
 
 
 def _platform_thresholds(hw):
@@ -311,7 +441,7 @@ def _platform_thresholds(hw):
                               ("delivery_bottleneck_pct", 25., 5.), ("discarded_pct", 15., 5.)),
         "cpu_l1d_miss": (("l1d_miss_rate_pct", 10., 5.),),
         "cpu_perf_core_spill": (("perf_core_spill_pct", 10., 5.),),
-        "ane_dispatch_bound": (("ane_enqueue_ratio", 40., 5.),),
+        "ane_dispatch_bound": (("ane_enqueue_ratio", 25., 5.),),
         "ane_sram_spill": (("ane_sram_spill", 1., 1.),),
     }
 

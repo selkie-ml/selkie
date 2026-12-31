@@ -16,7 +16,7 @@ import tempfile
 from typing import Any, Protocol, TypeVar
 import xml.etree.ElementTree as ET
 
-from ...counters import CaptureMode, CounterGranularity, KernelCounterRecord
+from ...counters import CaptureMode, CounterGranularity, KernelCounterRecord, normalize_record
 from .runner import rusage_delta
 
 
@@ -250,9 +250,9 @@ def normalize_cpu_sme_record(
         metrics["cpu_sme.remark_count"] = len(xctrace.get("remarks", ()))
     pairs = tuple(sorted((k, float(v)) for k, v in metrics.items()
                          if isinstance(v, Real) and isfinite(v)))
-    return KernelCounterRecord(
-        op_name=op_name, kernel_family=kernel_family or op_name, capture_mode=capture_mode,
-        granularity=granularity, vendor="apple", gpu_us=max(float(wall_us), 1e-6),
+    return normalize_record(
+        "cpu_sme", op_name=op_name, kernel_family=kernel_family or op_name, capture_mode=capture_mode,
+        granularity=granularity, gpu_us=max(float(wall_us), 1e-6),
         expected_ops=expected_ops, working_set_bytes=working_set_bytes, dispatch_count=dispatch_count,
         extra_vendor_metrics=pairs,
     )

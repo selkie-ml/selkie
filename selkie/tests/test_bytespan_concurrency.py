@@ -244,14 +244,19 @@ def _classified():
     # The separate classification result establishes a real DAG dependency.
     source = _op("classify", ByteSpan(49152, 49216, WRITE))
     result = ByteSpan(49152, 49216, READ)
-    a = _op("a", result, ByteSpan(0, ROUTE_BYTES, WRITE, SMALL))
-    b = _op("b", result, ByteSpan(0, ROUTE_BYTES, WRITE, LARGE))
+    boundary = 9 * ROUTES.grain_bytes
+    a = _op("a", result, ByteSpan(boundary, ROUTE_BYTES, WRITE, SMALL))
+    b = _op("b", result, ByteSpan(0, boundary, WRITE, LARGE))
     return _build(_epoch(0, source), _epoch(1, a, b, proofs=(ROUTES,)),
                   _epoch(2, _op("consume", ByteSpan(0, ROUTE_BYTES, READ))))
 
 
 def test_classification_and_unpartitioned_consumer():
     plan = _classified()
+    broad = tuple(_op(name, ByteSpan(49152, 49216, READ), ByteSpan(0, ROUTE_BYTES, WRITE, part))
+                  for name, part in (("a", SMALL), ("b", LARGE)))
+    with pytest.raises(VerificationError, match="uncertified span"):
+        _build(plan.epochs[0], replace(plan.epochs[1], ops=broad))
     assert [epoch.pre_barrier for epoch in plan.epochs] == [NONE, RAW, RAW]
     graph = _verified_graph(plan)
     nodes = graph.node_map()
@@ -270,9 +275,12 @@ def test_classification_and_unpartitioned_consumer():
 
 
 def test_generic_proof_aligned_subranges_and_conservative_retirement():
-    a = _op("a", ByteSpan(0, 256, WRITE, SMALL))
-    b = _op("b", ByteSpan(128, 512, WRITE, LARGE))
-    consumer = _op("consume", ByteSpan(384, 512, READ))
+    a = _op("a", ByteSpan(0, 128, WRITE, SMALL))
+    b = _op("b", ByteSpan(128, 384, WRITE, LARGE))
+    consumer = _op("consume", ByteSpan(256, 384, READ))
+    with pytest.raises(VerificationError, match="uncertified span"):
+        _build(_epoch(0, _op("a", ByteSpan(0, 256, WRITE, SMALL)),
+                      _op("b", ByteSpan(128, 512, WRITE, LARGE)), proofs=(GENERIC,)))
     plan = _build(_epoch(0, a, b, proofs=(GENERIC,)),
                   _epoch(1, _op("unrelated", ByteSpan(512, 640, READ))), _epoch(2, consumer))
     assert [e.pre_barrier for e in plan.epochs] == [NONE, NONE, RAW]
@@ -282,28 +290,33 @@ def test_generic_proof_aligned_subranges_and_conservative_retirement():
         staged.add_binding(ARENA, op.bindings[0])
     first.add_binding(ARENA, _op("read", ByteSpan(0, 128, READ)).bindings[0])
     staged.retire_overlapping(first)
-    assert staged.writes == {2: [(128, 512)]}
+    assert staged.writes == {2: [(128, 384)]}
     # Different partition IDs do not waive a hazard across epochs.
-    separated = _build(_epoch(0, a, proofs=(GENERIC,)), _epoch(1, b, proofs=(GENERIC,)))
+    later = _op("b", ByteSpan(0, 128, WRITE, LARGE))
+    changed = replace(GENERIC, element_owners=(1, 0, 0, 1))
+    separated = _build(_epoch(0, a, proofs=(GENERIC,)), _epoch(1, later, proofs=(changed,)))
     assert separated.epochs[1].pre_barrier is RAW
-    short = _build(_epoch(0, a, _op("b", ByteSpan(0, 256, READ, LARGE)), proofs=(GENERIC,)))
+    short = _build(_epoch(0, a, _op("b", ByteSpan(128, 256, READ, LARGE)), proofs=(GENERIC,)))
     _verified_graph(short)
 
 
 def test_read_partition_survives_identical_write_slice_subtraction():
-    a = _op("a", ByteSpan(0, 512, READ, LARGE), ByteSpan(0, 512, WRITE, SMALL))
-    b = _op("b", ByteSpan(0, 512, READ, LARGE))
+    with pytest.raises(VerificationError, match="uncertified span"):
+        _build(_epoch(0, _op("a", ByteSpan(0, 512, READ, LARGE), ByteSpan(0, 512, WRITE, SMALL)),
+                      _op("b", ByteSpan(0, 512, READ, LARGE)), proofs=(GENERIC,)))
+    a = _op("a", ByteSpan(128, 384, READ, LARGE), ByteSpan(0, 128, WRITE, SMALL))
+    b = _op("b", ByteSpan(128, 384, READ, LARGE))
     plan = _build(_epoch(0, a, b, proofs=(GENERIC,)))
     graph = _verified_graph(plan)
     left, right = graph.nodes
     assert left.slot_partitions == (LARGE, SMALL)
     # Reverse the slot order so positional subtraction would drop the read.
-    left = replace(left, slot_partitions=(SMALL, LARGE))
+    left = replace(left, slot_slices=left.slot_slices[::-1], slot_partitions=(SMALL, LARGE))
     right = replace(right, write_slices=right.slot_slices, write_partitions=(LARGE,))
     assert "concurrent_read_write_race" in verify_formal_ir(
         None, FABRIC, replace(graph, nodes=(left, right))).codes
     with pytest.raises(VerificationError, match="conflicting concurrent"):
-        _build(_epoch(0, a, _op("b", ByteSpan(0, 512, WRITE, LARGE)), proofs=(GENERIC,)))
+        _build(_epoch(0, a, _op("b", ByteSpan(128, 384, WRITE, LARGE)), proofs=(GENERIC,)))
 
 
 @pytest.mark.parametrize("changes", [
@@ -352,7 +365,11 @@ def test_custom_line_and_classification_with_one_class():
     proof = PartitionProof("routes", 2, 64, 192, 64, (0, 1), (1, 1, 1), cutoff=2,
                            route_experts=(1, 1, 2), inverse_perm=(1, 0, 2),
                            run_starts=(0, 2), run_lengths=(2, 1), run_experts=(1, 2))
-    a, b = (_op(name, ByteSpan(64, 256, WRITE, part)) for name, part in (("a", SMALL), ("b", LARGE)))
+    a = _op("a", ByteSpan(64, 256, WRITE, SMALL))
+    b = _op("b", ByteSpan(64, 256, WRITE, LARGE))
+    with pytest.raises(VerificationError, match="uncertified span"):
+        _build(_epoch(0, a, b, proofs=(proof,)), line=64)
+    a = _op("a", ByteSpan(0, 64, WRITE))
     plan = _build(_epoch(0, a, b, proofs=(proof,)), line=64)
     assert not check_execution_plan_line_aliasing(plan, cache_line_bytes=64)
     assert check_execution_plan_line_aliasing(plan, cache_line_bytes=128)
@@ -374,8 +391,8 @@ def test_custom_line_and_classification_with_one_class():
     (LARGE, 128, 255, (GENERIC,), True),
 ])
 def test_forged_partition_claims(part, start, end, proofs, invalid_proof):
-    a = _op("a", ByteSpan(0, 256, WRITE, SMALL))
-    plan = _build(_epoch(0, a, _op("b", ByteSpan(0, 256, WRITE, LARGE)), proofs=(GENERIC,)))
+    a = _op("a", ByteSpan(0, 128, WRITE, SMALL))
+    plan = _build(_epoch(0, a, _op("b", ByteSpan(128, 256, WRITE, LARGE)), proofs=(GENERIC,)))
     graph = lift_execution_plan(plan)
     bad = _replace_epoch(plan, 0, ops=(a, _op("b", ByteSpan(start, end, WRITE, part))),
                          partition_proofs=proofs)
@@ -390,20 +407,23 @@ def test_forged_partition_claims(part, start, end, proofs, invalid_proof):
 def test_both_siblings_must_have_the_same_proof():
     plan = _classified()
     graph = lift_execution_plan(plan)
+    overlapping = graph.node_map()["a"].write_slices
     alternate = replace(ROUTES, element_owners=tuple(1 - i for i in ROUTES.element_owners))
     for proofs in ((), (alternate,), (ROUTES, ROUTES), (None,)):
-        nodes = tuple(replace(n, partition_proofs=proofs) if n.op_id == "b" else n
+        nodes = tuple(replace(n, partition_proofs=proofs, write_slices=overlapping,
+                              slot_slices=n.slot_slices[:1] + overlapping) if n.op_id == "b" else n
                       for n in graph.nodes)
         report = verify_formal_ir(None, FABRIC, replace(graph, nodes=nodes))
         assert {"invalid_partition_proof", "concurrent_write_race"} <= set(report.codes)
 
 
 def test_sibling_cannot_become_a_producer_via_an_extra_edge():
-    a = _op("a", ByteSpan(0, 512, WRITE, SMALL))
-    b = _op("b", ByteSpan(0, 512, READ, LARGE))
+    a = _op("a", ByteSpan(0, 128, WRITE, SMALL))
+    b = _op("b", ByteSpan(128, 256, READ, LARGE))
     graph = _verified_graph(_build(_epoch(0, a, b, proofs=(GENERIC,))))
     left, right = graph.nodes
-    forged = replace(right, partition_proofs=(replace(GENERIC, source_op_id="a"),))
+    forged = replace(right, slot_slices=left.slot_slices,
+                     partition_proofs=(replace(GENERIC, source_op_id="a"),))
     graph = replace(graph, nodes=(replace(left, partition_proofs=(), slot_partitions=(),
                                           write_partitions=()), forged),
                     edges=(SyncEdge("a", "b", Scope.DEVICE),))
@@ -426,8 +446,8 @@ def test_review_fixes_vacuous_ownership_and_causal_producer():
         vacuous = replace(GENERIC, element_owners=owners)
         with pytest.raises(VerificationError):
             verify_partition_proof(vacuous, ARENA)
-        a = _op("a", ByteSpan(0, 256, WRITE, SMALL))
-        b = _op("b", ByteSpan(0, 256, WRITE, LARGE))
+        a = _op("a", ByteSpan(0, 128, WRITE, SMALL))
+        b = _op("b", ByteSpan(128, 256, WRITE, LARGE))
         bad_plan = _replace_epoch(_build(_epoch(0, a, b, proofs=(GENERIC,))), 0,
                                   partition_proofs=(vacuous,))
         with pytest.raises(VerificationError):
@@ -440,8 +460,8 @@ def test_review_fixes_vacuous_ownership_and_causal_producer():
                       _op("b", ByteSpan(0, 256, WRITE, LARGE)), proofs=(half,)))
     # P1: unrelated earlier producer with BarrierKind.NONE or EXEC_WAR must fail all 3 checks.
     source = _op("classify", ByteSpan(49152, 49216, WRITE))
-    a = _op("a", ByteSpan(0, ROUTE_BYTES, WRITE, SMALL))
-    b = _op("b", ByteSpan(0, ROUTE_BYTES, WRITE, LARGE))
+    a = _op("a", ByteSpan(9 * ROUTES.grain_bytes, ROUTE_BYTES, WRITE, SMALL))
+    b = _op("b", ByteSpan(0, 9 * ROUTES.grain_bytes, WRITE, LARGE))
     for barrier in (NONE, WAR):
         with pytest.raises(VerificationError):
             _build(_epoch(0, source), EpochStep(1, True, barrier, (), (a, b), (ROUTES,)))
@@ -483,10 +503,10 @@ def test_review_fixes_ltw_bound_atomic_overlap_maximal_runs_and_alg_proof():
     assert "concurrent_write_race" in verify_formal_ir(None, FABRIC, atomic_graph).codes
     # P1: algebraic equivalence detects changed PartitionProof with identical tagged spans.
     old = {sl.name: sl for sl in SLOTS}
-    p_a = _op("a", ByteSpan(0, 512, WRITE, SMALL))
-    p_b = _op("b", ByteSpan(0, 512, WRITE, LARGE))
+    p_a = _op("a", ByteSpan(0, 128, WRITE, SMALL))
+    p_b = _op("b", ByteSpan(128, 256, WRITE, LARGE))
     dense = _build(_epoch(0, p_a, p_b, proofs=(GENERIC,)))
-    swapped = _build(_epoch(0, p_a, p_b, proofs=(replace(GENERIC, element_owners=(1, 0, 0, 1)),)))
+    swapped = _build(_epoch(0, p_a, p_b, proofs=(replace(GENERIC, element_owners=(0, 1, 0, 1)),)))
     with pytest.raises(VerificationError, match="partition proof"):
         ep._check_algebraic_accesses(dense, swapped, old, {}, {})
     # P1: classification rejects splitting one expert into multiple runs to dodge cutoff.
@@ -499,20 +519,21 @@ def test_review_fixes_ltw_bound_atomic_overlap_maximal_runs_and_alg_proof():
 def test_review_fixes_custom_line_lift_and_standalone_slot_capacities():
     # P2: 64-B grain plan lifts cleanly when cache_line_bytes=64 is propagated.
     proof64 = PartitionProof("routes", 2, 64, 128, 64, (0, 1), (0, 1))
-    a = _op("a", ByteSpan(64, 192, WRITE, SMALL))
-    b = _op("b", ByteSpan(64, 192, WRITE, LARGE))
+    a = _op("a", ByteSpan(64, 128, WRITE, SMALL))
+    b = _op("b", ByteSpan(128, 192, WRITE, LARGE))
     plan64 = _build(_epoch(0, a, b, proofs=(proof64,)), line=64)
     graph64 = lift_execution_plan(plan64, cache_line_bytes=64)
     assert graph64.slot_capacities == ((0, 256), (1, 128), (2, 65536))
     # P2: standalone certified graph can pass explicit slot_capacities for untouched tail bytes.
-    sl = SlotSlice(2, "scratch_temp", 0, 512)
+    sl = SlotSlice(2, "scratch_temp", 0, 128)
+    sr = replace(sl, offset=128)
     standalone = TimelineGraph((
-        TimelineNode("a", 0, "gpu", "lane_0", "queue_0", "cb_0", 0, dram_bytes=512,
+        TimelineNode("a", 0, "gpu", "lane_0", "queue_0", "cb_0", 0, dram_bytes=128,
                      slot_slices=(sl,), write_slices=(sl,), cross_tg_write=True,
                      is_concurrent_epoch=True, slot_partitions=(SMALL,),
                      write_partitions=(SMALL,), partition_proofs=(replace(GENERIC, nbytes=1024, element_owners=(0, 1, 0, 1, 0, 1, 0, 1)),)),
-        TimelineNode("b", 0, "gpu", "lane_1", "queue_0", "cb_0", 0, dram_bytes=512,
-                     slot_slices=(sl,), write_slices=(sl,), cross_tg_write=True,
+        TimelineNode("b", 0, "gpu", "lane_1", "queue_0", "cb_0", 0, dram_bytes=128,
+                     slot_slices=(sr,), write_slices=(sr,), cross_tg_write=True,
                      is_concurrent_epoch=True, slot_partitions=(LARGE,),
                      write_partitions=(LARGE,), partition_proofs=(replace(GENERIC, nbytes=1024, element_owners=(0, 1, 0, 1, 0, 1, 0, 1)),)),
     ), slot_capacities=((2, 2048),))

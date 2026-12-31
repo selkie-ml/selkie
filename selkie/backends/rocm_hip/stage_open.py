@@ -10,7 +10,12 @@ import subprocess
 import tarfile
 from pathlib import Path
 
-from .kernels import (
+if not __package__:
+    # Direct script invocation also needs the shared algebra package.
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from selkie.backends.rocm_hip.kernels import (
     CODECS,
     MODELS,
     MODES,
@@ -36,9 +41,13 @@ RUNTIME = (
 )
 CORE = (
     "_schedule.py",
+    "algebra/__init__.py",
+    "algebra/layout.py",
+    "algebra/ring.py",
     "contracts.py",
     "ops.py",
     "ir.py",
+    "numeric.py",
     "models/llama.py",
     "models/qwen3.py",
     "models/qwen4.py",
@@ -100,7 +109,7 @@ def _cut(body, start, stop, replacement=""):
 
 def _bindings_module(body):
     # Keep only the open decoders' commit provenance checks.
-    aliases = body[body.index("_ALIASES =") : body.index("def verify_row_shapes")]
+    aliases = body[body.index("_ALIASES =") : body.index("def numeric_storage(")]
     fn = body[body.index("def _bindings(") : body.index("_default_registry = None")]
     return (
         """from math import prod

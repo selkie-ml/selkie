@@ -426,12 +426,15 @@ class ConsumerOption:
 
 def select_coordinated_producers(
     producer_costs: dict[str, float], consumers: Sequence[ConsumerOption],
+    *, max_passes: int | None = None,
 ) -> tuple[frozenset[str], dict[str, str], float]:
     """Greedy seed followed by strict all-consumer activation and retirement moves.
 
     Recompute costs from actual dependencies after each proposal. This is exact
     for one homogeneous family and a local search for general menus.
     """
+    if max_passes is not None and (type(max_passes) is not int or max_passes <= 0):
+        raise ValueError("expected a positive pass limit")
     if any(cost < 0 or not isfinite(cost) for cost in producer_costs.values()):
         raise ValueError("expected finite nonnegative producer costs")
     menus = defaultdict(dict)
@@ -467,7 +470,9 @@ def select_coordinated_producers(
             for c in order}
     current = min(propose(frozenset()), evaluate(tree), key=lambda x: x[2])
     producers = sorted(producer_costs)
-    while True:
+    passes = 0
+    while max_passes is None or passes < max_passes:
+        passes += 1
         active = current[0]
         # Revisit early choices after the greedy pass paid for later dependencies.
         refreshed = propose(active)
@@ -493,3 +498,4 @@ def select_coordinated_producers(
         if best is current:
             return current
         current = best
+    return current

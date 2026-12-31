@@ -267,13 +267,14 @@ def test_timeline_requires_certified_exclusive_writes():
     assert timeline.commit_owner_groups(node, requested_owners=3, **kwargs) == 3
     assert timeline.commit_owner_groups(node, requested_owners=3, slot_capacities=((1, 384),)) == 3
     assert timeline.commit_owner_groups(node, requested_owners=3, slot_capacities=((1, 128), (1, 384))) == 1
-    # Full-slot effects can overlap when different tags select exclusive grains.
+    # Each full-slot claim includes grains assigned to other owners.
     wide = replace(node, write_slices=(replace(writes[0], nbytes=384),) * 3)
-    assert timeline.commit_owner_groups(wide, requested_owners=3, **kwargs) == 3
+    assert timeline.commit_owner_groups(wide, requested_owners=3, **kwargs) == 1
     for count in (False, 0, 1.5):
         with pytest.raises(ValueError):
             timeline.commit_owner_groups(node, requested_owners=count, **kwargs)
     for bad in (
+        wide,
         replace(node, partition_proofs=()), replace(node, partition_proofs=(proof, proof)),
         replace(node, write_slices=(), write_partitions=()), replace(node, write_partitions=()),
         replace(node, write_partitions=tags[::-1]),

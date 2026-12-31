@@ -13,6 +13,7 @@ from .contracts import (StaticIsolationProof, StaticIsolationPolicy, CanonicalTa
 from .ir import (DTYPE_BYTES, SCALE_ONLY_DTYPES, AccessMode, Allocation, CommitBinding, EpisodeStoragePlan, LayerVisit,
                  ModelSpec, OpNode, SpeculativePair, StateSlot, TensorSpec, WeightPack,
                  WeightSpec, WipeSpan, block_scale_dtype)
+from .numeric import IEEE_F32, project_env, rsqrt_env, validate_env
 from .ops import (OP_ATTR_SCHEMAS, V1_OP_ATTR_SCHEMAS, REDUCTION_RULES, OpKind,
                   normalize_op_attrs)
 from .regions import Effect, View, verify_siblings
@@ -136,6 +137,7 @@ def _check_pure_descriptor(obj, _seen=None):
 
 def _weights(packs):
     scopes, weights, owners, reserved = {}, {}, {}, set()
+    formats = {}
     for pack in packs:
         require(type(pack) is WeightPack and type(pack.pack_id) is int and pack.pack_id >= 0
                 and pack.pack_id not in scopes and pack.scope in ("shared_block", "visit_local", "head_embed")
@@ -147,10 +149,14 @@ def _weights(packs):
                     and w.codec in _CODECS and w.repack_role in _ROLES and w.placement in ("device", "host_ram")
                     and (w.alias_group == "" or _name(w.alias_group)), "invalid or duplicate weight")
             if w.codec in ("nvfp4", "mxfp8"):
-                block_scale_dtype(w.codec, w.scale_dtype)
+                scale = block_scale_dtype(w.codec, w.scale_dtype)
             else:
                 require(w.scale_dtype in ("float32", "float16", "bf16", "bfloat16", "fp8_e4m3fn", "f32"),
                         "invalid scale dtype")
+                scale = _ALIASES.get(w.scale_dtype, w.scale_dtype)
+            for allocation in (w.name, w.alias_group or w.name):
+                require(formats.setdefault(allocation, (w.codec, scale)) == (w.codec, scale),
+                        "weight alias changes codec or scale format")
             group = {"q4_g64": 64, "nvfp4": 16, "mxfp8": 32}.get(w.codec, 0)
             require(type(w.group_size) is int and w.group_size == group
                     and (not group or w.shape[-1] % group == 0), "invalid weight group size")
@@ -173,7 +179,7 @@ def _weights(packs):
 
 
 def _slots(items, reserved):
-    slots, lifetimes = {}, {}
+    slots, lifetimes, formats = {}, {}, {}
     for s in items:
         require(type(s) is StateSlot and _name(s.name) and s.name not in slots and _shape(s.shape)
                 and s.dtype in _DTYPES and (s.kind in _RULES or s.kind == "slab_temp")
@@ -190,6 +196,8 @@ def _slots(items, reserved):
         for allocation in (s.name, s.alias_group or s.name):
             require(lifetimes.setdefault(allocation, s.lifetime) == s.lifetime,
                     "alias crosses lifetime boundary")
+            require(formats.setdefault(allocation, _dtype(s)) == _dtype(s),
+                    "state alias changes storage format")
         slots[s.name] = s
     return slots, set(lifetimes)
 
@@ -373,6 +381,77 @@ _ALIASES = {"bfloat16": "bf16", "float32": "f32", "int32": "i32", "int64": "i64"
 
 def _dtype(t):
     return _ALIASES.get(t.dtype, t.dtype)
+
+
+def numeric_storage(codec):
+    """Resolve storage spellings. Legacy FP8 denotes only the signed-zero FN format."""
+    require(type(codec) is str, "invalid numeric codec")
+    name = codec.lower()
+    return {"float32": "f32", "fp32": "f32", "fp16": "f16", "float16": "f16",
+            "bfloat16": "bf16", "fp8": "e4m3fn", "fp8_e4m3fn": "e4m3fn",
+            "float8_e4m3fn": "e4m3fn", "fp8_e4m3fnuz": "e4m3fnuz",
+            "float8_e4m3fnuz": "e4m3fnuz"}.get(name, name)
+
+
+def _numeric_operands(values, env):
+    import numpy as np
+
+    try:
+        validate_env(env)
+        require(not env.fused, "unsupported arithmetic contraction")
+        require(env.rsqrt_mode != "ftz" or (env.compute == "f32" and env.input_ftz),
+                "unsupported rsqrt flush contract")
+        x = np.asarray(values)
+        allowed = {"f32": (np.float32, np.float64), "f16": (np.float16, np.float32)}
+        require(x.dtype in allowed.get(env.storage, (np.float32,)) and x.size
+                and np.isfinite(x).all(), "expected finite typed numeric operands")
+        with np.errstate(over="raise", invalid="raise"):
+            projected = project_env(x, env)
+        require(np.isfinite(projected).all(), "nonfinite projected operands")
+        if env.storage in ("bf16", "e4m3fn", "e4m3fnuz"):
+            # NumPy carries these stored values as decoded float32. Rounding
+            # arbitrary input here would silently certify a different operand.
+            require(projected.tobytes() == x.tobytes(), "unverified storage representation")
+        return projected
+    except VerificationError:
+        raise
+    except (AttributeError, TypeError, ValueError, ArithmeticError) as exc:
+        raise VerificationError(f"invalid numeric environment or operands: {exc}") from exc
+
+
+def _check_rsqrt_domain(x, env):
+    import numpy as np
+
+    require((x > 0).all(), "rsqrt requires a positive denominator after projection")
+    with np.errstate(all="ignore"):
+        result = rsqrt_env(x, env)
+    require(np.isfinite(result).all() and (result > 0).all(), "invalid rsqrt after input flush")
+    return x
+
+
+def verify_rsqrt_domain(values, env=IEEE_F32):
+    """Check the finite-error hypothesis on every projected denominator."""
+    return _check_rsqrt_domain(_numeric_operands(values, env), env)
+
+
+def verify_numeric_env(site, env, values):
+    """Validate site declarations and return operands in the target arithmetic domain."""
+    x = _numeric_operands(values, env)
+    codec = getattr(site, "codec", getattr(site, "storage", None))
+    require(numeric_storage(codec) == env.storage, "site codec and numeric storage mismatch")
+    for field in ("storage", "compute", "rounding", "input_ftz", "output_ftz",
+                  "subnormal_quantum", "rsqrt_mode", "fused"):
+        expected = getattr(env, field)
+        declared = getattr(site, field, expected)
+        require(type(declared) is type(expected) and declared == expected,
+                f"site numeric {field} mismatch")
+    require(getattr(site, "contract", False) is False, "unsupported site contraction")
+    width = getattr(site, "width", None)
+    require(width is None or (_positive(width) and x.ndim and x.shape[-1] == width),
+            "numeric operand width mismatch")
+    if getattr(site, "op", None) == "rsqrt":
+        return _check_rsqrt_domain(x, env)
+    return x
 
 
 def verify_row_shapes(kind, attrs, input_shapes, output_shape):

@@ -600,11 +600,18 @@ class FabricSpec(_Record):
     retention: tuple[float, ...]
     cast_gbs: float
     iosurf_lock_us: float
+    handoff_us: float = field(default=0., metadata={"legacy_default": True})
+    roundtrip_us: float = field(default=0., metadata={"legacy_default": True})
+    handoff_source: str | None = field(default=None, metadata={"legacy_default": True})
+    use_handoff_proxy: bool = field(default=False, metadata={"legacy_default": True})
 
     def __post_init__(self):
         _ints(self.ram_bytes)
         _rates(self.cap_gbs, self.cast_gbs)
-        _numbers(self.iosurf_lock_us)
+        _numbers(self.iosurf_lock_us, self.handoff_us, self.roundtrip_us)
+        _flags(self.use_handoff_proxy)
+        if self.handoff_source is not None:
+            _names(self.handoff_source)
         if type(self.retention) is not tuple or not self.retention:
             raise ValueError("expected per-engine retention")
         _rates(self.joint_eff, *self.retention)

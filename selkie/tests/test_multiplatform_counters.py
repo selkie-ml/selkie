@@ -101,7 +101,7 @@ def test_categorical_bounds_and_precedence():
     ("cpu_l1d_miss", Rule.CPU_L1D_PREFETCH_TILE, dict(l1d_miss_rate_pct=10), dict(l1d_miss_rate_pct=9)),
     ("cpu_perf_core_spill", Rule.CPU_SUPER_CORE_PIN, dict(perf_core_spill_pct=10), dict(perf_core_spill_pct=9)),
     ("ane_dispatch_bound", Rule.ANE_BATCH_DISPATCH_AMORTIZE,
-     dict(hw_exec_us=6, host_enqueue_us=4), dict(hw_exec_us=6, host_enqueue_us=3)),
+     dict(hw_exec_us=6, host_enqueue_us=2), dict(hw_exec_us=6, host_enqueue_us=1.99)),
     ("ane_sram_spill", Rule.ANE_SRAM_TILE_SPLIT, dict(ane_sram_spill=True), dict(ane_sram_spill=False)),
 ])
 def test_rules_and_vendor_fallback(flag, rule, bad, good):

@@ -14,7 +14,7 @@ from ..ir import ModelSpec, WeightSpec
 from ..model_sim import (_FAMILY, _tensor_bytes, _weight_codec, codec_bytes_per_elem,
                          state_slot_bytes, weight_nbytes, weight_pack_bytes)
 from ..sim import (GuardrailReport, HeteroBoundary, HeteroOp, HeteroProgram, HeteroRegion,
-                   _SyncCosts, _chain_layers, _concat_spills,
+                   _SyncCosts, _chain_layers, _concat_spills, _handoff_us, _platform_timeline,
                    _reuse_bytes, _scratchpad_capacity, _swizzle_fits, _tile_aligned,
                    _tile_quanta, chain_cout_shards, pool_supports_op, predict_chain_region,
                    predict_column_shard, predict_pool_op, simulate_heterogeneous)
@@ -23,7 +23,8 @@ from ..target import TargetProfile
 __all__ = (
     "AttentionTilingPlan", "CommandBufferModePlan", "HardwareLoweringPlan", "MoeDispatchPlan",
     "SpatialOverlapPlan", "SuperpageArenaDecision", "UnpackDecision", "WorkloadQuery",
-    "SyncEdgeQuery", "SyncStrategy", "SyncStrategyDecision", "select_sync_strategy",
+    "SyncEdgeQuery", "SyncStrategy", "SyncStrategyDecision",
+    "enumerate_sync_strategies", "select_sync_strategy",
     "check_hardware_guardrails", "select_attention_splits", "select_attention_tiling",
     "select_command_buffer_mode", "select_moe_dispatch", "select_spatial_overlap",
     "select_superpage_arena", "select_unpack_mode", "solve_hardware_plan",
@@ -78,25 +79,27 @@ class SyncStrategyDecision:
     rejected: tuple[str, ...] = ()
 
 
-def select_sync_strategy(profile_or_hw: TargetProfile | HardwareKnowledge,
-                         query: SyncEdgeQuery) -> SyncStrategyDecision:
-    """Choose the lowest-cost legal implementation relative to a device barrier."""
+def enumerate_sync_strategies(profile_or_hw: TargetProfile | HardwareKnowledge,
+                              query: SyncEdgeQuery) -> tuple[SyncStrategyDecision, ...]:
+    """Return the device barrier followed by legal, strictly cheaper moves in tie order."""
     hw = profile_or_hw.knowledge if isinstance(profile_or_hw, TargetProfile) else profile_or_hw
     q, sync = query, hw.sync
     costs = _SyncCosts(hw)
     threshold = int(costs.core_gbs * costs.saved_us * 1000.)
     if not q.has_raw_or_waw and not q.has_war:
         delta = -q.barriers_saved * sync.effective_exec_war_drain_us
-        if sync.has_concurrent_epochs and q.combined_bw_gbs <= sync.bw_concurrency_cap * hw.memory.main_level().rw_gbs and delta < 0.:
-            return SyncStrategyDecision(SyncStrategy.NONE_CONCURRENT,
-                                        delta,
-                                        threshold, "Independent work fits the bandwidth budget")
+        if (sync.has_concurrent_epochs
+                and q.combined_bw_gbs <= sync.bw_concurrency_cap * hw.memory.main_level().rw_gbs
+                and delta < 0.):
+            return (SyncStrategyDecision(SyncStrategy.DEVICE_BARRIER, 0., threshold, "Device barrier"),
+                    SyncStrategyDecision(SyncStrategy.NONE_CONCURRENT, delta, threshold,
+                                         "Independent work fits the bandwidth budget"))
         reason = ("No barrier savings available" if sync.has_concurrent_epochs and delta >= 0.
                   else "Bandwidth budget exceeded" if sync.has_concurrent_epochs
                   else "No concurrent epochs")
-        return SyncStrategyDecision(SyncStrategy.DEVICE_BARRIER, 0., threshold, reason)
+        return (SyncStrategyDecision(SyncStrategy.DEVICE_BARRIER, 0., threshold, reason),)
 
-    candidates = [(0., SyncStrategy.DEVICE_BARRIER, "No legal overlap saves time")]
+    candidates = []
     rejected = []
     if q.has_raw_or_waw and q.can_fuse_sram_chain:
         if q.all_to_all_broadcast or hw.execution.requires_explicit_staging:
@@ -135,8 +138,16 @@ def select_sync_strategy(profile_or_hw: TargetProfile | HardwareKnowledge,
     if sync.has_pdl and q.is_kernel_to_kernel and sync.pdl_saved_us > 0:
         candidates.append((-sync.pdl_saved_us, SyncStrategy.PDL_OVERLAP,
                            "Dependent kernel launches can overlap"))
-    delta, strategy, reason = min(candidates, key=lambda item: item[0])
-    return SyncStrategyDecision(strategy, delta, threshold, reason, tuple(rejected))
+    reason = "Device barrier" if candidates else "No legal overlap saves time"
+    candidates.insert(0, (0., SyncStrategy.DEVICE_BARRIER, reason))
+    return tuple(SyncStrategyDecision(strategy, delta, threshold, reason, tuple(rejected))
+                 for delta, strategy, reason in candidates)
+
+
+def select_sync_strategy(profile_or_hw: TargetProfile | HardwareKnowledge,
+                         query: SyncEdgeQuery) -> SyncStrategyDecision:
+    """Choose the lowest-cost legal implementation relative to a device barrier."""
+    return min(enumerate_sync_strategies(profile_or_hw, query), key=lambda d: d.estimated_delta_us)
 
 
 @dataclass(frozen=True, slots=True)
@@ -817,6 +828,16 @@ def _padding(sp, law, a, k):
     span = sp.num_banks * sp.bank_width_bytes
     slots = span // gcd(vec, span)
     stride = ceil(k * a.b_bits / (8 * vec))
+    row_bytes = stride * vec
+    if (row_bytes * 8 == k * a.b_bits and row_bytes > 0 and not row_bytes & (row_bytes - 1)
+            and not span & (span - 1) and vec >= sp.bank_width_bytes):
+        from ..algebra.layout import solve_swizzle
+
+        # One issue group accesses a fixed vector column across rows.
+        phase = tuple(row * row_bytes for row in range(slots))
+        if solve_swizzle((phase,), banks=sp.num_banks, width=sp.bank_width_bytes,
+                         vector=vec, unit_bits=a.b_bits) is not None:
+            return 0
     return next(i * vec for i in range(1, slots + 1) if gcd(stride + i, slots) == 1)
 
 
@@ -1135,7 +1156,9 @@ def _candidates(ops, engines, fabric, promote, column, pipeline, last_use=None, 
 
     for i, op in enumerate(ops):
         choices = [HeteroRegion(0, idx, (i,), "host", estimated_us=times[i])
-                   for idx, times in pool_times.items() if times[i] is not None]
+                   for idx, times in pool_times.items() if times[i] is not None
+                   and (not fabric.use_handoff_proxy or idx == primary_pool_idx
+                        or host_times[i] is None or host_times[i] > times[i] + fabric.roundtrip_us)]
         for idx, accel in chain_engines:
             law = accel.chain[0]
             eligible = chain_eligible[idx]
@@ -1149,7 +1172,13 @@ def _candidates(ops, engines, fabric, promote, column, pipeline, last_use=None, 
                 indices = tuple(range(i, j + 1))
                 sequential = _linear_chain(ops, indices, last_use)
                 if sequential:
-                    choices.extend(_static_segments(idx, accel, block, indices, pipeline))
+                    segments = _static_segments(idx, accel, block, indices, pipeline)
+                    if fabric.use_handoff_proxy and all(host_times[k] is not None for k in indices):
+                        # Even a root or sink with only one visible edge must
+                        # justify a full host round trip for an optional offload.
+                        host_us = sum(host_times[k] for k in indices)
+                        segments = [r for r in segments if host_us > r.estimated_us + fabric.roundtrip_us]
+                    choices.extend(segments)
                 sharding = sharding and host_times[j] is not None and _parallel_projection(op, tail)
                 if not sequential and not sharding:
                     break
@@ -1245,10 +1274,8 @@ def _incoming_for_src(ops, region, pred_idx, src_engine, fabric, links, size):
     nbytes = min(ops[pred_idx].act_out_bytes, size)
     dst = region.engine_idx
     link = links.get((src_engine, dst))
-    latency = (link.async_us if region.async_depth > 1 else link.sync_us) if link else fabric.iosurf_lock_us
     cast = ops[pred_idx].weight_codec != "fp16"
-    copy = cast or (link is not None and not link.zero_copy)
-    us = latency + (2*nbytes / (1000*fabric.cast_gbs) if copy else 0.)
+    us = _handoff_us(fabric, link, ((nbytes, cast),), asynchronous=region.async_depth > 1)
     return nbytes, cast, us
 
 
@@ -1292,7 +1319,15 @@ def _fixed_owners(candidates, last_use):
             release[last_use[i]] *= len(owners)
     if not excess:
         return fixed
+    for region in _compute_path(candidates):
+        for k in region.op_indices:
+            if k in excess:
+                fixed[k] = region.engine_idx
+    return fixed
 
+
+def _compute_path(candidates):
+    """Cover the source operations by legal regions of minimum isolated cost."""
     cost = [float("inf")] * len(candidates) + [0.]
     path = [None] * len(candidates)
     for i in reversed(range(len(candidates))):
@@ -1305,11 +1340,8 @@ def _fixed_owners(candidates, last_use):
     i = 0
     while i < len(path):
         region = path[i]
-        for k in region.op_indices:
-            if k in excess:
-                fixed[k] = region.engine_idx
+        yield region
         i = region.op_indices[-1] + 1
-    return fixed
 
 
 def _partition(ops, candidates, engines, last_use, fabric, links):
@@ -1375,6 +1407,10 @@ def _partition(ops, candidates, engines, last_use, fabric, links):
         at = region.op_indices[0]
 
     regions = tuple(replace(r, region_id=i) for i, r in enumerate(reversed(path)))
+    return regions, _boundaries(ops, regions, fabric, links), estimate
+
+
+def _boundaries(ops, regions, fabric, links):
     owner = {i: r for r in regions for i in r.op_indices}
     cuts = []
     for r in regions:
@@ -1384,7 +1420,51 @@ def _partition(ops, candidates, engines, last_use, fabric, links):
                 nbytes, cast, us = _incoming_for_src(ops, r, p, src_r.engine_idx, fabric, links, size)
                 cuts.append(HeteroBoundary(src_r.region_id, r.region_id, src_r.engine_idx,
                                            r.engine_idx, nbytes, cast, us))
-    return regions, tuple(cuts), estimate
+    return tuple(cuts)
+
+
+def _heft_choices(program, candidates, knowledge, links):
+    """Reserve engines by upward rank, then return the assignments in source order."""
+    ops, fabric = program.ops, knowledge.fabric
+    # Fix the fusion boundaries before ranking so every vertex represents
+    # the same work on all eligible engines, including paired projections.
+    groups = {}
+    owner = {}
+    for block in _compute_path(candidates):
+        start = block.op_indices[0]
+        groups[start] = [replace(r, region_id=start) for r in candidates[start]
+                         if r.op_indices == block.op_indices]
+        owner.update((p, start) for p in block.op_indices)
+
+    # Upward rank = mean service + longest successor path including the
+    # mean directed communication cost over distinct eligible engines.
+    rank = dict.fromkeys(groups, 0.)
+    for i in reversed(groups):
+        choices = groups[i]
+        rank[i] += sum(r.estimated_us for r in choices) / len(choices)
+        for p, size in _region_ext_preds(ops, choices[0]):
+            pred = owner[p]
+            sources = {r.engine_idx for r in groups[pred]}
+            costs = [_incoming_for_src(ops, r, p, src, fabric, links, size)[2]
+                     for src in sources for r in choices if src != r.engine_idx]
+            rank[pred] = max(rank[pred], rank[i] + sum(costs) / max(1, len(costs)))
+
+    assigned = {}
+
+    def earliest_finish(region):
+        # Keep already reserved higher-priority work ahead of this trial.
+        # The clock includes chunk overlap, cold wake, fabric contention and
+        # both queues of a column shard. Final replay uses real FIFO order.
+        regions = (*assigned.values(), region)
+        cuts = _boundaries(ops, regions, fabric, links)
+        finish = {}
+        _platform_timeline(replace(program, regions=regions, boundaries=cuts), knowledge, finish=finish)
+        return finish[region.region_id]
+
+    for i in sorted(groups, key=lambda i: -rank[i]):
+        options = groups[i]
+        assigned[i] = options[0] if len(options) == 1 else min(options, key=earliest_finish)
+    return tuple((assigned[i],) if i in assigned else () for i in range(len(ops)))
 
 
 def _hetero_checks(program, engines, fabric, promote, links=None):
@@ -1452,7 +1532,12 @@ def _plan_digest(program, engines, fabric, links):
         del op["op_id"]
     for region in geometry["regions"]:
         del region["reason"]
-    data = (geometry, tuple(map(asdict, engines)), asdict(fabric), tuple(map(asdict, links)))
+    measurements = asdict(fabric)
+    if not fabric.use_handoff_proxy:
+        # An inactive proxy must leave legacy plan identities unchanged.
+        for key in ("handoff_us", "roundtrip_us", "handoff_source", "use_handoff_proxy"):
+            del measurements[key]
+    data = (geometry, tuple(map(asdict, engines)), measurements, tuple(map(asdict, links)))
     return sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
@@ -1460,13 +1545,14 @@ def partition_heterogeneous(
     spec_or_ops, *, engines: tuple[EngineSpec, ...], fabric: FabricSpec,
     links: tuple[EngineLink, ...] = (), m: int = 1, ctx: int = 2048,
     codec_override: str | None = None, allow_fp16_promotion: bool = False,
-    allow_column_sharding: bool = True, allow_chunk_pipeline: bool = True,
+    allow_column_sharding: bool = True, allow_chunk_pipeline: bool = True, heft: bool = False,
 ) -> HeterogeneousPlan:
     """Partition a model or a synthetic DAG across arbitrary N engines sharing a memory fabric.
 
     A tuple omitting all dependencies denotes a simple serial chain. Placement
     is exact for chains and up to 256 combinations of live owners. Wider DAGs
     fix excess owners to a minimum-compute path before pricing transfers.
+    Optional HEFT placement must pass all checks and beat this plan in replay.
     """
     n_engines = len(engines)
     if (not engines or len(fabric.retention) != n_engines
@@ -1475,7 +1561,7 @@ def partition_heterogeneous(
     if any(type(x) is not int or x <= 0 for x in (m, ctx)):
         raise ValueError("expected positive row and context lengths")
     if any(type(x) is not bool for x in (
-            allow_fp16_promotion, allow_column_sharding, allow_chunk_pipeline)):
+            allow_fp16_promotion, allow_column_sharding, allow_chunk_pipeline, heft)):
         raise ValueError("expected boolean partition options")
     directed = {(link.src, link.dst): link for link in links}
     if (len(directed) != len(links)
@@ -1525,6 +1611,8 @@ def partition_heterogeneous(
 
     program, estimate = solve(candidates)
     streams = {r.op_indices for row in candidates for r in row if r.mode == "pipeline"}
+    if streams or heft:
+        knowledge = PlatformKnowledge(1, fabric, engines, links, ())
     if streams:
         # A slower isolated projection may release its host consumer sooner.
         # Compare this placement and the unrestricted DP against synchronous
@@ -1537,8 +1625,13 @@ def partition_heterogeneous(
         if early:
             alternatives.append(solve(([r for r in row if r.mode != "chain" or r.op_indices not in early]
                                        for row in candidates)))
-        knowledge = PlatformKnowledge(1, fabric, engines, links, ())
         program, estimate = min(alternatives, key=lambda pair: simulate_heterogeneous(
             pair[0], knowledge).wall_ms)
     checks = _hetero_checks(program, engines, fabric, allow_fp16_promotion, directed)
+    if heft:
+        proposal, serial = solve(_heft_choices(program, candidates, knowledge, directed))
+        guards = _hetero_checks(proposal, engines, fabric, allow_fp16_promotion, directed)
+        if (guards.passed and simulate_heterogeneous(proposal, knowledge).wall_ms
+                < simulate_heterogeneous(program, knowledge).wall_ms):
+            program, estimate, checks = proposal, serial, guards
     return HeterogeneousPlan(program, checks, estimate, _plan_digest(program, engines, fabric, links))

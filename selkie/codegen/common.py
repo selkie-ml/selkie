@@ -12,6 +12,8 @@ from math import ceil, prod
 import re
 from types import MappingProxyType
 
+from ..algebra.layout import check_memory_bounds
+
 
 @dataclass(frozen=True)
 class TargetSpec:
@@ -52,6 +54,10 @@ class TargetSpec:
     @property
     def warp_size(self):
         return self.wave_size
+
+    def check_vmem(self, actual):
+        ceiling = {t.name: t.vmem_limit_bytes for t in (PALLAS_TPU_V5E, PALLAS_TPU_V6E)}
+        check_memory_bounds(actual, configured=self.vmem_limit_bytes, architecture=ceiling.get(self.name))
 
 
 MSL_4_1 = TargetSpec("metal4.1", "msl", max_tg_mem_bytes=16384, hard_tg_mem_bytes=32768,
@@ -303,8 +309,8 @@ def schedule_program(program, target):
             regs = max(request.register_estimate, regs)
         if shared > target.max_tg_mem_bytes:
             raise ValueError(f"shared threadgroup memory {shared} exceeds budget {target.max_tg_mem_bytes}")
-        if vmem > target.vmem_limit_bytes:
-            raise ValueError(f"VMEM {vmem} exceeds budget {target.vmem_limit_bytes}")
+        if pallas or vmem:
+            target.check_vmem(vmem)
         grid_y = spec.split_factor if kind == "split_partials" else 1
         stage = program.stage_type(stage_id=sid, name=f"stage_{sid}", kind=kind,
             op_ids=tuple(sorted(ids)), grid_dims=(d["m"], grid_y, 1), block_dims=(threads, 1, 1),

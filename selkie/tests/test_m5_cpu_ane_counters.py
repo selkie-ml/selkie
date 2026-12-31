@@ -363,14 +363,14 @@ def test_ane_normalization_and_summary():
     missing = {"host_total_us": 17}
     fallback = normalize_ane_record("linear", missing)
     assert fallback.gpu_us == 17 and _metrics(fallback)["ane.perf_stats_available"] == 0
-    assert _metrics(normalize_ane_record("linear", None))["ane.hw_exec_frac"] == 0
+    assert "ane.hw_exec_frac" not in _metrics(normalize_ane_record("linear", None))
     second = dict(sample, hw_exec_us=12, host_enqueue_us=1, perf_counters={"events": 15, "other": 9})
     summary = summarize_ane_stats(iter([sample, second, missing]))
     assert summary["count"] == 3
-    assert summary["hw_exec_us"] == {"median": 8, "min": 0, "max": 12}
-    assert summary["host_total_us"]["max"] == 17 and summary["host_enqueue_us"]["median"] == 1
+    assert summary["hw_exec_us"] == {"median": 10, "min": 8, "max": 12}
+    assert summary["host_total_us"]["max"] == 17 and summary["host_enqueue_us"]["median"] == 2
     assert summary["dispatch_overhead_frac"]["min"] == 0
-    assert summary["hw_exec_frac"]["median"] == pytest.approx(.8)
+    assert summary["hw_exec_frac"]["median"] == pytest.approx(1.)
     assert summary["perf_counters"] == {"events": 13, "other": 9}
     assert summarize_ane_stats([]) == {"count": 0, "perf_counters": {}, "delta_medians": {}}
 

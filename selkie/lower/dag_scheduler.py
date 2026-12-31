@@ -1,11 +1,17 @@
 """Byte-accurate list scheduling and independent execution-tape audits."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from bisect import bisect_left, insort
+from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
+from enum import Enum
 from functools import lru_cache
+from hashlib import blake2b
+from heapq import merge
+import marshal
 from math import prod
+from threading import local
 from time import perf_counter
 
 from ..hw_knowledge import HardwareKnowledge
@@ -15,7 +21,7 @@ from ..target import TargetProfile
 from .bytespan_annotator import Arena, annotate_epochs_bytespans
 from .execution_ir import (
     BarrierKind, BufferSlot, CopyNode, EpochStep,
-    FillNode, KernelArtifactRef, LaunchNode, PartitionProof, StorageClass,
+    FillNode, KernelArtifactRef, LaunchNode, PartitionProof, RuntimeOwners, RuntimePair, StorageClass,
     _disjoint_by_proof, _span_partition_certified, expand_binding_effects, verify_partition_proof,
 )
 from .hw_solver import SyncEdgeQuery, SyncStrategy, select_sync_strategy
@@ -25,6 +31,7 @@ Slots = Sequence[BufferSlot]
 Tag = tuple[str, int] | None
 Effect = tuple[int, int, int, AccessMode, Tag]
 Proofs = dict[tuple[str, int], PartitionProof]
+Pairs = frozenset[RuntimePair] | tuple[RuntimePair, ...]
 Target = TargetProfile | HardwareKnowledge
 Specs = Sequence[OpSpec] | Mapping[str | int, OpSpec]
 _READ = AccessMode.READ
@@ -83,20 +90,50 @@ def _effects(op: Op, slots: Slots, rcb_slot: int = -1) -> Iterable[Effect]:
         yield op.dst_slot, op.dst_off, op.dst_off + op.nbytes, _WRITE, None
 
 
-def _proofs(epoch: EpochStep, slots: Slots, line: int, prior: set[str] | None) -> Proofs:
+def _proofs(epoch: EpochStep, slots: Slots, line: int, prior: set[str] | None,
+            pairs: Pairs = ()) -> Proofs:
     proofs: Proofs = {}
     for proof in epoch.partition_proofs:
         key = proof.domain, proof.slot_id
         if key in proofs or not epoch.concurrent:
             raise ValueError("duplicate or nonconcurrent partition proof")
+        if proof.run_length_owners and not pairs:
+            raise ValueError("missing runtime classifier and writer authorization")
         # Standalone splitting lacks the producer context. Full tapes check it.
         visible = prior if prior is not None else {proof.source_op_id}
         verify_partition_proof(proof, slots[proof.slot_id], line_bytes=line, prior_op_ids=visible)
         proofs[key] = proof
+    for pair in pairs:
+        pair.check_scope(epoch.epoch_id, proofs)
     return proofs
 
 
-def _conflict(left: Sequence[Effect], right: Sequence[Effect], line: int, proofs: Proofs) -> bool:
+def _runtime_owners(slots, kernels, line, rcb):
+    if kernels is None:
+        return None
+    artifacts = {}
+    for kernel in kernels.values() if isinstance(kernels, Mapping) else kernels:
+        if type(kernel) is not KernelArtifactRef or kernel.kernel_id in artifacts:
+            raise ValueError("invalid or duplicate kernel artifact")
+        artifacts[kernel.kernel_id] = kernel
+    if isinstance(kernels, Mapping) and artifacts != kernels:
+        raise ValueError("inconsistent kernel artifact mapping")
+    return RuntimeOwners(slots, artifacts, line, rcb_slot=rcb if rcb >= 0 else None)
+
+
+def _certify_span(op_id, s, lo, hi, mode, tag, proofs, pairs):
+    for pair in pairs:
+        if pair.matches(op_id, s, lo, hi, mode, tag):
+            return pair
+    if not _span_partition_certified(s, lo, hi, tag, proofs):
+        raise ValueError("uncertified partition")
+    return None
+
+
+def _conflict(left: Sequence[Effect], right: Sequence[Effect], line: int, proofs: Proofs,
+              pairs: Pairs = (), *, epoch_id=None, left_id=None, right_id=None) -> bool:
+    for pair in pairs:
+        pair.check_scope(epoch_id, proofs)
     for s, lo, hi, m, t in left:
         for v, a, b, n, u in right:
             if s != v or m is n is _READ:
@@ -104,29 +141,34 @@ def _conflict(left: Sequence[Effect], right: Sequence[Effect], line: int, proofs
             if (lo < b and a < hi or
                     m is not _READ and n is not _READ and lo // line < (b + line - 1) // line
                     and a // line < (hi + line - 1) // line):
+                if left_id != right_id and any(
+                        p.matches(left_id, s, lo, hi, m, t) and p.matches(right_id, v, a, b, n, u)
+                        for p in pairs):
+                    continue
                 if not _disjoint_by_proof(s, lo, hi, t, a, b, u, proofs):
                     return True
     return False
 
 
 def split_aliased_quotient_epoch(
-    epoch: EpochStep, slots: Slots, *, cache_line_bytes: int = 128,
+    epoch: EpochStep, slots: Slots, *, cache_line_bytes: int = 128, pairs: Pairs = (),
 ) -> tuple[tuple[EpochStep, ...], int]:
     """Split conflicts, contracting certified co-writers into indivisible groups."""
     if cache_line_bytes < 1:
         raise ValueError("invalid cache line size")
     if not epoch.concurrent:
+        if epoch.partition_proofs or pairs:
+            raise ValueError("nonconcurrent partition proof")
         return (epoch,), 0
     if not epoch.ops:
         raise ValueError("empty epoch")
-    proofs = _proofs(epoch, slots, cache_line_bytes, None)
+    proofs = _proofs(epoch, slots, cache_line_bytes, None, pairs)
     rows = [tuple(_effects(op, slots)) for op in epoch.ops]
     owners: dict[tuple[str, int], set[int]] = defaultdict(set)
     for i, row in enumerate(rows):
-        for s, lo, hi, _, tag in row:
+        for s, lo, hi, mode, tag in row:
             if tag is not None:
-                if not _span_partition_certified(s, lo, hi, tag, proofs):
-                    raise ValueError("uncertified partition")
+                _certify_span(epoch.ops[i].op_id, s, lo, hi, mode, tag, proofs, pairs)
                 owners[tag[0], s].add(i)
     if owners.keys() != proofs.keys():
         raise ValueError("missing partition owner")
@@ -139,7 +181,8 @@ def split_aliased_quotient_epoch(
     edges: dict[int, set[int]] = {k: set() for k in roots}
     for i, row in enumerate(rows):
         for j in range(i):
-            if _conflict(row, rows[j], cache_line_bytes, proofs):
+            if _conflict(row, rows[j], cache_line_bytes, proofs, pairs,
+                         epoch_id=epoch.epoch_id, left_id=epoch.ops[i].op_id, right_id=epoch.ops[j].op_id):
                 edges[roots[i]].add(roots[j])
     if not any(edges.values()) and len(rows) > 1:
         return (epoch,), 0
@@ -158,21 +201,24 @@ def split_aliased_quotient_epoch(
 
 
 def guard_concurrent_quotient_splits(
-    epochs: Iterable[EpochStep], slots: Slots, *, cache_line_bytes: int = 128,
+    epochs: Iterable[EpochStep], slots: Slots, *, cache_line_bytes: int = 128, pairs: Pairs = (),
 ) -> tuple[tuple[EpochStep, ...], int]:
     """Recheck physical aliases after allocation, before rebuilding barriers."""
     if cache_line_bytes < 1:
         raise ValueError("invalid cache line size")
     out: list[EpochStep] = []
     count = 0
+    by_epoch = defaultdict(list)
+    for pair in pairs:
+        by_epoch[pair.epoch_id].append(pair)
     for epoch in epochs:
-        if epoch.concurrent:
-            pieces, extra = split_aliased_quotient_epoch(epoch, slots, cache_line_bytes=cache_line_bytes)
-            count += extra
-        else:
-            pieces = (epoch,)
+        pieces, extra = split_aliased_quotient_epoch(
+            epoch, slots, cache_line_bytes=cache_line_bytes, pairs=tuple(by_epoch.pop(epoch.epoch_id, ())))
+        count += extra
         for piece in pieces:
             out.append(piece if piece.epoch_id == len(out) else replace(piece, epoch_id=len(out)))
+    if by_epoch:
+        raise ValueError("stale runtime authorization")
     return tuple(out), count
 
 
@@ -242,27 +288,122 @@ def _coordinates(ops: tuple[Op, ...], slots: tuple[BufferSlot, ...], rcb: int,
     return _Coordinates(rows, tuple(cells), tuple(slot_at), masks, dict(slot_masks), tuple(line_masks))
 
 
-@dataclass(frozen=True, slots=True, eq=False)
-class _Tape:
-    """Identity key for immutable descriptors, avoiding deep hashes of large witnesses."""
-    epochs: tuple[EpochStep, ...]
-    slots: tuple[BufferSlot, ...]
-
-    def __hash__(self) -> int:
-        return hash((id(self.epochs), id(self.slots)))
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, _Tape) and self.epochs is other.epochs and self.slots is other.slots
+class _Uncacheable(Exception):
+    pass
 
 
-@lru_cache(maxsize=4)
-def _prepare(tape: _Tape, rcb: int, line: int) -> tuple[
+@lru_cache(maxsize=128)
+def _record_fields(cls):
+    params = getattr(cls, "__dataclass_params__", None)
+    if not (params and params.frozen and cls.__module__.startswith("selkie.")):
+        raise _Uncacheable
+    return tuple(f.name for f in fields(cls))
+
+
+def _immutable(value):
+    """Encode every field, including witnesses excluded from executable digests."""
+    cls = type(value)
+    if value is None or cls in (str, int, bool, float, bytes):
+        return value
+    if cls is tuple:
+        return ("tuple", tuple(map(_immutable, value)))
+    if isinstance(value, Enum):
+        return ("enum", cls.__module__, cls.__qualname__, value.name)
+    return ("record", cls.__module__, cls.__qualname__,
+            tuple(_immutable(getattr(value, name)) for name in _record_fields(cls)))
+
+
+def _digest(data):
+    # Format 2 encodes values without object-sharing references. Never deserialize.
+    return blake2b(marshal.dumps(data, 2), digest_size=32).digest()
+
+
+class _ReplaySession(local):
+    """Bounded per-thread compiler state. Only deep-frozen inputs get memoized hashes."""
+
+    def __init__(self):
+        self.entries = OrderedDict()
+        self.fingerprints = deque(maxlen=128)
+
+    def fingerprint(self, value):
+        # A strong reference guards the shortcut. Equal rebuilt inputs still
+        # address the same content entry, even after this small memo evicts.
+        for original, digest in self.fingerprints:
+            if original is value:
+                return digest
+        digest = _digest(_immutable(value))
+        self.fingerprints.appendleft((value, digest))
+        return digest
+
+    def key(self, stage, descriptors, **options):
+        # A simulator owns mutable calibration and timing state. Custom
+        # providers can consult state outside their declared fields, too.
+        if options.get("sim") is not None:
+            return None
+        for name in ("profile_or_hw", "dag_profile_or_hw", "profile"):
+            target = options.get(name)
+            if target is not None and type(target) not in (TargetProfile, HardwareKnowledge):
+                return None
+        for name in ("arena", "dag_arena", "layout_map", "dag_layout_map"):
+            provider = options.get(name)
+            if provider is not None and type(provider) is not dict:
+                return None
+        try:
+            parts = tuple(map(self.fingerprint, descriptors))
+            settings = []
+            for name, value in sorted(options.items()):
+                if value is None or type(value) in (str, int, bool, float, bytes):
+                    item = value
+                elif type(value) is dict:
+                    # Layout, arena options and per-op prices can change in place.
+                    pairs = [(_immutable(k), _immutable(v)) for k, v in value.items()]
+                    item = ("map", sorted(pairs, key=lambda pair: marshal.dumps(pair[0], 2)))
+                else:
+                    item = ("digest", self.fingerprint(value))
+                settings.append((name, item))
+            return _digest((stage, parts, settings))
+        except _Uncacheable:
+            return None
+
+    def get(self, key):
+        if key in self.entries:
+            self.entries.move_to_end(key)
+            return self.entries[key][1]
+
+    def put(self, key, descriptors, result):
+        if key is not None:
+            self.entries[key] = descriptors, result
+            self.entries.move_to_end(key)
+            if len(self.entries) > 64:
+                self.entries.popitem(last=False)
+
+
+_session = _ReplaySession()
+
+
+def clear_scheduler_cache() -> None:
+    """Release this thread's immutable descriptors at the end of a compile session."""
+    _session.entries.clear()
+    _session.fingerprints.clear()
+
+
+def _prepare(source: tuple[EpochStep, ...], slots: tuple[BufferSlot, ...], rcb: int, line: int,
+             kernels) -> tuple[
     tuple[EpochStep, ...], int, tuple[Op, ...], _Coordinates,
 ]:
-    """Cache only allocation facts. Rebuild the DAG and list schedule on every call."""
-    epochs, splits = guard_concurrent_quotient_splits(tape.epochs, tape.slots, cache_line_bytes=line)
+    """Share allocation facts with callers of the standalone list scheduler."""
+    key = _session.key("coordinates", (source, slots), rcb=rcb, line=line, kernels=kernels)
+    cached = _session.get(key)
+    if cached is not None:
+        return cached
+    # Authorize against original IDs and barriers before splitting renumbers epochs.
+    runtime = _runtime_owners(slots, kernels, line, rcb)
+    pairs = tuple(pair for epoch in source for pair in runtime.step(epoch)) if runtime else ()
+    epochs, splits = guard_concurrent_quotient_splits(source, slots, cache_line_bytes=line, pairs=pairs)
     ops = tuple(op for epoch in epochs for op in epoch.ops)
-    return epochs, splits, ops, _coordinates(ops, tape.slots, rcb, line)
+    result = epochs, splits, ops, _coordinates(ops, slots, rcb, line)
+    _session.put(key, (source, slots), result)
+    return result
 
 
 def _dependencies(layout: _Coordinates, bundles: dict[int, tuple[int, ...]],
@@ -463,8 +604,8 @@ def _emit(groups: list[list[int]], ops: tuple[Op, ...], layout: _Coordinates,
                 barrier = _NONE
             cr |= reads
             cw |= writes
-            if ops[first].op_id in sources:
-                pending_compute.add(ops[first].op_id)
+            if sources:
+                pending_compute.update(ops[i].op_id for i in group if ops[i].op_id in sources)
         else:
             cross = 0
             strong = touched & tw
@@ -542,8 +683,10 @@ def schedule_dag(
     start = perf_counter()
     if max_concurrent_per_epoch is not None and max_concurrent_per_epoch < 1:
         raise ValueError("expected positive concurrency limit")
-    tape = _Tape(tuple(epochs), tuple(slots))
-    epochs, splits, ops, layout = _prepare(tape, rcb_slot, cache_line_bytes)
+    source = tuple(epochs)
+    if kernels is not None and not isinstance(kernels, Mapping):
+        kernels = tuple(kernels)
+    epochs, splits, ops, layout = _prepare(source, tuple(slots), rcb_slot, cache_line_bytes, kernels)
     entries = kernels.values() if isinstance(kernels, Mapping) else kernels or ()
     classifiers = {k.kernel_id for k in entries if k.classify_cutoff is not None}
     prefixes = _ANCHORS if fixed_fence_prefixes is None else tuple(fixed_fence_prefixes)
@@ -604,7 +747,7 @@ def schedule_dag(
     if splits:
         # Guarding a quotient may move independent siblings around a witness.
         # Report edges and indices in the caller's original numbering.
-        ops = tuple(op for e in tape.epochs for op in e.ops)
+        ops = tuple(op for e in source for op in e.ops)
         indices = [ids[op.op_id] for op in ops]
         original = {new: old for old, new in enumerate(indices)}
         order = tuple(original[i] for i in order)
@@ -648,6 +791,7 @@ def verify_dag_schedule(
     rcb_slot: int = -1, ltw_slab_slot: int = -1, cache_line_bytes: int = 128,
     fixed_deps: Sequence[Iterable[int] | int] | Mapping[int, Iterable[int]] | None = None,
     check_cache_lines: bool = True,
+    kernels: Iterable[KernelArtifactRef] | Mapping[str, KernelArtifactRef] | None = None,
 ) -> dict[str, object]:
     """Audit every overlapping pair by an independent address-ordered sweep.
 
@@ -662,10 +806,16 @@ def verify_dag_schedule(
     if len(ids) != len(ops):
         raise ValueError("duplicate input op")
     positions = [-1] * len(ops)
-    serial: set[str] = set()
+    runtime = _runtime_owners(slots, kernels, cache_line_bytes, rcb_slot)
+    # For each destination stage record the last fence before each epoch.
+    # Dispatch-facing barriers do not retire hazards facing later blits.
+    raw = [-1, -1]
+    war = [-1, -1]
+    blit = -1
+    fences = []
     certs: list[Proofs] = []
-    # (start, end, original op, access mode, partition)
-    intervals: dict[int, list[tuple[int, int, int, AccessMode, Tag]]] = defaultdict(list)
+    # Keep the exact authorization with each span through both sweeps.
+    intervals: dict[int, list[tuple[int, int, int, AccessMode, Tag, RuntimePair | None]]] = defaultdict(list)
     mutable = set()
     scheduled = []
     for k, epoch in enumerate(scheduled_epochs):
@@ -678,10 +828,36 @@ def verify_dag_schedule(
         if (epoch.pre_barrier is _PDL or any(isinstance(op, LaunchNode) and op.pdl_overlap
                                              for op in epoch.ops)) and (epoch.concurrent or not compute):
             raise ValueError("PDL requires a serial dispatch")
-        proofs = _proofs(epoch, slots, cache_line_bytes, serial)
+        if epoch.pre_barrier is _BLIT and not compute:
+            raise ValueError("BLIT_TO_DISPATCH requires a dispatch")
+        if epoch.pre_barrier is _PDL and not epoch.ops[0].pdl_overlap:
+            raise ValueError("PDL requires an opted-in dispatch")
+        if epoch.pre_barrier in (_RAW, _BLIT):
+            raw[compute] = war[compute] = k
+            if compute and epoch.pre_barrier is _BLIT:
+                blit = k
+        elif epoch.pre_barrier is _WAR:
+            war[compute] = k
+        fences.append((raw[compute], war[compute], blit, epoch.pre_barrier is _PDL))
+        if epoch.partition_proofs and not epoch.concurrent:
+            raise ValueError("nonconcurrent partition proof")
+        if runtime is not None:
+            pairs = runtime.step(epoch)
+            proofs = runtime.proofs
+            for pair in pairs:
+                pair.check_scope(epoch.epoch_id, proofs)
+        else:
+            pairs = ()
+            visible = set()
+            for p in epoch.partition_proofs:
+                src = ids.get(p.source_op_id)
+                if src is not None and 0 <= positions[src] < (
+                        raw[compute] if isinstance(ops[src], LaunchNode) else blit):
+                    visible.add(p.source_op_id)
+            proofs = _proofs(epoch, slots, cache_line_bytes, visible)
         certs.append(proofs)
         owners: dict[tuple[str, int], set[int]] = defaultdict(set)
-        lines: dict[int, list[tuple[int, int, int, int, Tag]]] = defaultdict(list)
+        lines: dict[int, list[tuple[int, int, int, int, Tag, RuntimePair | None]]] = defaultdict(list)
         for op in epoch.ops:
             i = ids.get(op.op_id)
             if i is None or op != ops[i] or positions[i] >= 0:
@@ -691,27 +867,26 @@ def verify_dag_schedule(
             for s, lo, hi, m, tag in _effects(op, slots, rcb_slot):
                 if not 0 <= lo < hi <= slots[s].nbytes:
                     raise ValueError("invalid byte interval")
+                pair = None
                 if tag is not None:
-                    if not _span_partition_certified(s, lo, hi, tag, proofs):
-                        raise ValueError("uncertified partition")
+                    pair = _certify_span(op.op_id, s, lo, hi, m, tag, proofs, pairs)
                     owners[tag[0], s].add(tag[1])
-                intervals[s].append((lo, hi, i, m, tag))
+                intervals[s].append((lo, hi, i, m, tag, pair))
                 if m is _READ:
                     continue
                 mutable.add(s)
                 if check_cache_lines and epoch.concurrent:
                     first = lo // cache_line_bytes
                     stop = (hi + cache_line_bytes - 1) // cache_line_bytes
-                    for j, a, b, end, part in lines[s]:
+                    for j, a, b, end, part, prior_pair in lines[s]:
                         if (i != j and first < end and a // cache_line_bytes < stop
+                                and not (pair is not None and pair == prior_pair)
                                 and not _disjoint_by_proof(s, lo, hi, tag, a, b, part, proofs)):
                             raise ValueError("concurrent writes share a cache line")
-                    lines[s].append((i, lo, hi, stop, tag))
+                    lines[s].append((i, lo, hi, stop, tag, pair))
         for key, p in proofs.items():
             if owners[key] != set(p.partition_ids):
                 raise ValueError("incomplete partition")
-        if not epoch.concurrent:
-            serial.update(op.op_id for op in epoch.ops)
     if -1 in positions:
         raise ValueError("missing operation")
     if ltw_slab_slot >= 0:
@@ -723,20 +898,30 @@ def verify_dag_schedule(
     counts = {"RAW": 0, "WAR": 0, "WAW": 0}
     for s in mutable:
         active = []
-        for lo, hi, i, m, tag in sorted(intervals[s], key=lambda x: x[0]):
+        for lo, hi, i, m, tag, pair in sorted(intervals[s], key=lambda x: x[0]):
             active = [entry for entry in active if entry[1] > lo]
-            for a, b, j, n, part in active:
+            for a, b, j, n, part, prior_pair in active:
                 if i == j or m is n is _READ:
                     continue
                 if positions[i] == positions[j]:
-                    if _disjoint_by_proof(s, lo, hi, tag, a, b, part, certs[positions[i]]):
+                    if (pair is not None and pair == prior_pair
+                            or _disjoint_by_proof(s, lo, hi, tag, a, b, part, certs[positions[i]])):
                         continue
                     raise ValueError("conflicting concurrent bindings")
                 if (i < j) != (positions[i] < positions[j]):
                     raise ValueError("inverted byte dependency")
                 before, after = (m, n) if i < j else (n, m)
+                src, dst = (i, j) if i < j else (j, i)
+                strong, weak, transfer, pdl = fences[positions[dst]]
+                barrier = weak if before is _READ else strong
+                if isinstance(ops[dst], LaunchNode) and not isinstance(ops[src], LaunchNode):
+                    barrier = transfer
+                if positions[src] >= barrier and not (
+                        pdl and isinstance(ops[src], LaunchNode) and ops[src].pdl_overlap
+                        and ops[dst].pdl_overlap):
+                    raise ValueError("missing device visibility or execution barrier")
                 counts["WAR" if before is _READ else "RAW" if after is _READ else "WAW"] += 1
-            active.append((lo, hi, i, m, tag))
+            active.append((lo, hi, i, m, tag, pair))
     return dict(multiset_equal=True, hazard_violations=0, concurrent_conflicts=0,
                 proof_exceptions=sum(map(len, certs)), fixed_edge_violations=0,
                 edges_checked=counts)
@@ -751,70 +936,191 @@ class _Use:
     hi: int
     mode: AccessMode
     movable: bool
+    pinned: bool = False
 
 
-def _scratch_uses(epochs: Sequence[EpochStep], slot: BufferSlot) -> list[list[_Use]]:
-    rows: list[list[_Use]] = [[] for _ in epochs]
+def _scratch_uses(epochs: Sequence[EpochStep], slots: Slots):
+    """Index scratch effects once, keeping proof producers and witnesses fixed."""
+    scratch = {s.slot_id: s for s in slots if s.storage is StorageClass.SCRATCH_TEMP}
+    by_slot = {s: defaultdict(list) for s in scratch}
+    sources = {p.source_op_id for e in epochs for p in e.partition_proofs if p.source_op_id}
+    starts = []
+    start = 0
     for k, epoch in enumerate(epochs):
+        if epoch.pre_barrier in (_RAW, _BLIT, _PDL):
+            start = k
+        starts.append(start)
+        if epoch.pre_barrier is _WAR:
+            start = k
         for j, op in enumerate(epoch.ops):
             if not isinstance(op, LaunchNode):
                 for s, lo, hi, m, _ in _effects(op, ()):
-                    if s == slot.slot_id:
-                        rows[k].append(_Use(k, j, -1, lo, hi, m, False))
+                    if s in scratch:
+                        by_slot[s][k].append(_Use(k, j, -1, lo, hi, m, False))
                 continue
+            pinned = op.op_id in sources or op.kernel_id.startswith(_ANCHORS)
+            fixed = (pinned or epoch.partition_proofs or op.pdl_overlap
+                     or op.conditional is not None or op.work_window is not None)
             for a, b in enumerate(op.bindings):
-                if b.slot_id != slot.slot_id:
+                slot = scratch.get(b.slot_id)
+                if slot is None:
                     continue
                 effects = expand_binding_effects(slot, b)
                 for lo, hi, m, tag in effects:
-                    movable = (b.nbytes > 0 and len(effects) == 1 and m is b.access
+                    movable = (not fixed and b.nbytes > 0 and len(effects) == 1 and m is b.access
                                and lo == b.byte_offset and hi == lo + b.nbytes and tag is None)
-                    rows[k].append(_Use(k, j, a, lo, hi, m, movable))
-    return rows
+                    by_slot[b.slot_id][k].append(_Use(k, j, a, lo, hi, m, movable, pinned))
+    return by_slot, starts
 
 
-def _consumers(rows: list[list[_Use]], producer: _Use) -> list[_Use]:
-    """Stop at a full overwrite. Reject mixed, partial or unaddressable uses."""
-    found = []
-    for row in rows[producer.epoch:]:
-        killed = False
+class _ScratchIndex:
+    """A segment tree over populated epochs, with one bit per elementary byte range."""
+
+    def __init__(self, rows: dict[int, list[_Use]]):
+        self.epochs = tuple(rows)
+        self.rows = tuple(rows.values())
+        self.points = sorted({p for row in self.rows for u in row for p in (u.lo, u.hi)})
+        index = {p: i for i, p in enumerate(self.points)}
+        self.bits = {(u.lo, u.hi): (1 << index[u.hi]) - (1 << index[u.lo])
+                     for row in self.rows for u in row}
+        n = len(self.rows)
+        self.base = 1 << (n - 1).bit_length()
+        self.tree = [0] * (2 * self.base)
+        self.live_out = [0] * n
+        self.pinned = live = 0
+        for i in reversed(range(n)):
+            self.live_out[i] = live
+            reads = kills = touched = 0
+            for u in self.rows[i]:
+                bits = self.bits[u.lo, u.hi]
+                touched |= bits
+                if u.pinned:
+                    self.pinned |= bits
+                if u.mode is not _WRITE:  # atomics also consume their previous value
+                    reads |= bits
+                elif u.movable:
+                    kills |= bits
+            live = (live & ~kills) | reads
+            self.tree[self.base + i] = touched
+        for i in reversed(range(1, self.base)):
+            self.tree[i] = self.tree[2 * i] | self.tree[2 * i + 1]
+
+    def _overlaps(self, start: int, bits: int, node: int, lo: int, hi: int):
+        if hi <= start or not self.tree[node] & bits:
+            return
+        if hi - lo == 1:
+            yield self.rows[lo]
+            return
+        mid = (lo + hi) // 2
+        yield from self._overlaps(start, bits, node * 2, lo, mid)
+        yield from self._overlaps(start, bits, node * 2 + 1, mid, hi)
+
+    def consumers(self, i: int, producer: _Use, bits: int) -> list[_Use]:
+        """Follow exact reads to the next full kill, skipping unrelated subtrees."""
+        found = []
+        for row in self._overlaps(i, bits, 1, 0, self.base):
+            killed = False
+            for u in row:
+                if u is producer or u.hi <= producer.lo or u.lo >= producer.hi:
+                    continue
+                if u.epoch == producer.epoch or not u.movable:
+                    return []
+                if u.mode is _WRITE and u.lo <= producer.lo and u.hi >= producer.hi:
+                    killed = True
+                elif u.mode is _READ and u.lo == producer.lo and u.hi == producer.hi:
+                    found.append(u)
+                else:
+                    return []
+            if killed:
+                if found and found[-1].epoch == row[0].epoch:
+                    return []
+                break
+        return found
+
+    def occupied(self, start: int, end: int) -> int:
+        """Union all effects in the inclusive window with values live at its exit."""
+        bits = self.pinned | self.live_out[end]
+        left, right = self.base + start, self.base + end + 1
+        while left < right:
+            if left & 1:
+                bits |= self.tree[left]
+                left += 1
+            if right & 1:
+                right -= 1
+                bits |= self.tree[right]
+            left //= 2
+            right //= 2
+        return bits
+
+    def ranges(self, bits: int):
+        """Sweep contiguous occupied runs in byte order without expanding slot bytes."""
+        while bits:
+            first = bits & -bits
+            bits += first
+            stop = bits & -bits
+            yield self.points[first.bit_length() - 1], self.points[stop.bit_length() - 1]
+            bits -= stop
+
+
+def _possible_war(rows: dict[int, list[_Use]], starts: list[int], capacity: int) -> bool:
+    """A read envelope suffices to rule out most tapes before building the index."""
+    lo, hi = capacity, 0
+    for k, row in rows.items():
+        if starts[k] < k and lo < hi:
+            for u in row:
+                if u.movable and u.mode is _WRITE and u.lo < hi and lo < u.hi:
+                    return True
+        if k + 1 == len(starts) or starts[k + 1] > k:
+            lo, hi = capacity, 0
+            continue
+        if starts[k + 1] == k:
+            lo, hi = capacity, 0
         for u in row:
-            if u is producer or u.hi <= producer.lo or u.lo >= producer.hi:
+            if u.mode is _READ:
+                lo, hi = min(lo, u.lo), max(hi, u.hi)
+    return False
+
+
+def _scratch_colors(rows: dict[int, list[_Use]], starts: list[int], capacity: int, line: int):
+    if not _possible_war(rows, starts, capacity):
+        return
+    index = _ScratchIndex(rows)
+    active = []
+    reads = writes = 0
+    for i, (k, row) in enumerate(rows.items()):
+        if not i or index.epochs[i - 1] < starts[k]:
+            reads = writes = 0
+        for u in row:
+            if u.mode is not _WRITE or not u.movable:
                 continue
-            if u.epoch == producer.epoch:
-                return []
-            if u.mode is _WRITE and u.movable and u.lo <= producer.lo and u.hi >= producer.hi:
-                killed = True
-            elif (u.mode is _READ and u.movable
-                  and (u.lo, u.hi) == (producer.lo, producer.hi)):
-                found.append(u)
-            else:
-                return []
-        if killed:
-            break
-    return found
-
-
-def _first_fit(rows: list[list[_Use]], start: int, end: int, capacity: int,
-               size: int, line: int) -> int | None:
-    """Exclude every access in the window and values live through its exit.
-
-    Walking backwards kills only bytes definitely overwritten before the
-    next read. A partitioned or implicit write cannot prove a full kill.
-    """
-    live: set[tuple[int, int]] = set()
-    for row in reversed(rows[end + 1:]):
+            bits = index.bits[u.lo, u.hi]
+            if not bits & reads or bits & (writes | index.pinned):
+                continue
+            uses = index.consumers(i, u, bits)
+            if not uses:
+                continue
+            start = bisect_left(index.epochs, starts[k])
+            end = bisect_left(index.epochs, uses[-1].epoch)
+            # Keep original accesses reserved. Only new locations need dynamic
+            # bookkeeping, and window starts advance monotonically across fences.
+            active = [item for item in active if item[2] >= start]
+            occupied = index.ranges(index.occupied(start, end))
+            size = u.hi - u.lo
+            offset = 0
+            for lo, hi in merge(occupied, ((a, b) for a, b, _ in active)):
+                if offset + size <= lo // line * line:
+                    break
+                offset = max(offset, (hi + line - 1) // line * line)
+            if offset + size <= capacity:
+                insort(active, (offset, offset + size, end))
+                yield u, uses, offset
+        if k + 1 < len(starts) and starts[k + 1] == k:
+            reads = writes = 0
         for u in row:
-            if u.mode is _WRITE and u.movable:
-                live = {(a, b) for a, b in live if not (u.lo <= a and b <= u.hi)}
-        live.update((u.lo, u.hi) for u in row if u.mode is not _WRITE)
-    live.update((u.lo, u.hi) for row in rows[start:end + 1] for u in row)
-    offset = 0
-    for lo, hi in sorted(live):
-        if offset + size <= lo // line * line:
-            return offset
-        offset = max(offset, (hi + line - 1) // line * line)
-    return offset if offset + size <= capacity else None
+            if u.mode is _READ:
+                reads |= index.bits[u.lo, u.hi]
+            else:
+                writes |= index.bits[u.lo, u.hi]
 
 
 def eliminate_scratch_war_aliases(
@@ -828,106 +1134,121 @@ def eliminate_scratch_war_aliases(
     """
     if max_extra_bytes < 0 or cache_line_bytes < 1:
         raise ValueError("invalid relocation budget or alignment")
-    result = list(epochs)
+    original = tuple(epochs)
+    slots = tuple(slots)
+    key = _session.key("war", (original, slots), line=cache_line_bytes, budget=max_extra_bytes)
+    cached = _session.get(key)
+    if cached is not None:
+        return cached if cached[1] else (original, ())
+    result = list(original)
+    by_slot, starts = _scratch_uses(original, slots)
     moves = []
     for slot in slots:
-        if slot.storage is not StorageClass.SCRATCH_TEMP:
+        rows = by_slot.get(slot.slot_id)
+        if not rows:
             continue
-        rows = _scratch_uses(result, slot)
-        start = 0
-        for k, epoch in enumerate(result):
-            if epoch.pre_barrier in (_RAW, _BLIT, _PDL):
-                start = k
-                continue
-            for producer in tuple(rows[k]):
-                if producer.mode is not _WRITE or not producer.movable:
-                    continue
-                prior = [u for row in rows[start:k] for u in row
-                         if u.lo < producer.hi and producer.lo < u.hi]
-                if not prior or any(u.mode is not _READ for u in prior):
-                    continue
-                uses = _consumers(rows, producer)
-                if not uses:
-                    continue
-                nbytes = producer.hi - producer.lo
-                offset = _first_fit(rows, start, uses[-1].epoch, slot.nbytes, nbytes, cache_line_bytes)
-                if offset is None:
-                    continue
-                # Keep the interval graph current for subsequent candidate moves.
-                names = []
-                for u in [producer, *uses]:
-                    current = result[u.epoch]
-                    ops = list(current.ops)
-                    op = ops[u.op]
-                    if not isinstance(op, LaunchNode):
-                        raise ValueError("unaddressable scratch use")
-                    names.append(op.op_id)
-                    bindings = list(op.bindings)
-                    bindings[u.arg] = replace(bindings[u.arg], byte_offset=offset)
-                    ops[u.op] = replace(op, bindings=tuple(bindings))
-                    result[u.epoch] = replace(current, ops=tuple(ops))
-                    row = rows[u.epoch]
-                    row[row.index(u)] = replace(u, lo=offset, hi=offset + nbytes)
-                moves.append(WarRelocation(slot.slot_id, producer.lo, offset, nbytes,
-                                           names[0], tuple(names[1:])))
-            if epoch.pre_barrier is _WAR:
-                start = k
-    return tuple(result), tuple(moves)
+        for producer, uses, offset in _scratch_colors(rows, starts, slot.nbytes, cache_line_bytes):
+            names = []
+            for u in (producer, *uses):
+                current = result[u.epoch]
+                ops = list(current.ops)
+                op = ops[u.op]
+                if not isinstance(op, LaunchNode):
+                    raise ValueError("unaddressable scratch use")
+                names.append(op.op_id)
+                bindings = list(op.bindings)
+                bindings[u.arg] = replace(bindings[u.arg], byte_offset=offset)
+                ops[u.op] = replace(op, bindings=tuple(bindings))
+                result[u.epoch] = replace(current, ops=tuple(ops))
+            moves.append(WarRelocation(slot.slot_id, producer.lo, offset, producer.hi - producer.lo,
+                                       names[0], tuple(names[1:])))
+    renamed = (tuple(result) if moves else original), tuple(moves)
+    _session.put(key, (original, slots), renamed)
+    return renamed
+
+
+def _copy_stats(stats):
+    return replace(stats, barrier_counts=stats.barrier_counts.copy())
 
 
 def schedule_annotated_epochs(
-    epochs: Iterable[EpochStep], slots: Slots, *, kernels=(), bucket_m=1,
+    epochs: Iterable[EpochStep], slots: Slots, *, kernels=None, bucket_m=1,
     rcb_slot=-1, ltw_slab_slot=-1, cache_line_bytes: int = 128,
     annotate_spans: bool = True, eliminate_war: bool = True,
     layout_map: Mapping[str, tuple[int, int, int]] | None = None,
     arena: Arena | Mapping[str, object] | None = None, **schedule_options,
 ) -> tuple[ScheduleDagResult, tuple[WarRelocation, ...]]:
     """Audit against the renamed source operands, before any reordering."""
-    moves = ()
-    if not isinstance(kernels, Mapping):
+    epochs, slots = tuple(epochs), tuple(slots)
+    if kernels is not None and not isinstance(kernels, Mapping):
         kernels = tuple(kernels)
+    bounds = dict(rcb_slot=rcb_slot, ltw_slab_slot=ltw_slab_slot, cache_line_bytes=cache_line_bytes)
+    inputs = epochs, slots
+    key = _session.key("verified", inputs, kernels=kernels, bucket_m=bucket_m,
+                       annotate_spans=annotate_spans, eliminate_war=eliminate_war,
+                       layout_map=layout_map, arena=arena, **bounds, **schedule_options)
+    cached = _session.get(key)
+    if cached is not None:
+        result, moves = cached
+        return replace(result, stats=_copy_stats(result.stats)), moves
+    moves = ()
     if annotate_spans or layout_map is not None or arena is not None:
         epochs = annotate_epochs_bytespans(epochs, slots, kernels=kernels, bucket_m=bucket_m,
                                            layout_map=layout_map, arena=arena)
     if eliminate_war:
         epochs, moves = eliminate_scratch_war_aliases(epochs, slots, cache_line_bytes=cache_line_bytes)
-    bounds = dict(rcb_slot=rcb_slot, ltw_slab_slot=ltw_slab_slot, cache_line_bytes=cache_line_bytes)
     result = schedule_dag(epochs, slots, kernels=kernels, **bounds, **schedule_options)
-    verify_dag_schedule(result.orig_ops, result.epochs, slots, fixed_deps=result.dependencies, **bounds)
-    return replace(result, stats=replace(result.stats, war_relocations=len(moves))), moves
+    verify_dag_schedule(result.orig_ops, result.epochs, slots, kernels=kernels,
+                        fixed_deps=result.dependencies, **bounds)
+    result = replace(result, stats=replace(result.stats, war_relocations=len(moves)))
+    _session.put(key, inputs, (result, moves))
+    return replace(result, stats=_copy_stats(result.stats)), moves
 
 
 def reschedule_execution_plan_with_stats(
     plan, profile_or_hw: Target | None = None, *, preserve_pdl: bool = True,
-    allow_reorder: bool = True, cost_guided: bool = False, force_direct: bool | None = None,
-    cache_line_bytes: int = 128, eliminate_war: bool = True, annotate_spans: bool = True,
-    layout_map=None, arena=None, **verification,
+    allow_reorder: bool = True, cost_guided: bool = True, force_direct: bool = True,
+    cache_line_bytes: int = 128, eliminate_war: bool = False, annotate_spans: bool = False,
+    layout_map=None, arena=None, sim: SelkieSim | None = None, op_specs: Specs | None = None,
+    fixed_fence_prefixes: Sequence[str] | None = None, max_concurrent_per_epoch: int | None = None,
+    **verification,
 ):
     """Return a verified tape, schedule statistics and scratch relocations."""
+    options = dict(cache_line_bytes=cache_line_bytes, annotate_spans=annotate_spans,
+                   eliminate_war=eliminate_war, layout_map=layout_map, arena=arena,
+                   profile_or_hw=profile_or_hw, preserve_pdl=preserve_pdl,
+                   allow_reorder=allow_reorder, cost_guided=cost_guided, sim=sim,
+                   op_specs=op_specs, fixed_fence_prefixes=fixed_fence_prefixes,
+                   max_concurrent_per_epoch=max_concurrent_per_epoch)
+    key = _session.key("plan", (plan,), **options, force_direct=force_direct, **verification)
+    cached = _session.get(key)
+    if cached is not None:
+        rebuilt, stats, moves = cached
+        return rebuilt, _copy_stats(stats), moves
     result, moves = schedule_annotated_epochs(
         plan.epochs, plan.slots, kernels=plan.kernels, bucket_m=plan.bucket_m,
-        rcb_slot=plan.rcb_slot, ltw_slab_slot=plan.ltw_slab_slot, cache_line_bytes=cache_line_bytes,
-        annotate_spans=annotate_spans, eliminate_war=eliminate_war, layout_map=layout_map, arena=arena,
-        profile_or_hw=profile_or_hw, preserve_pdl=preserve_pdl, allow_reorder=allow_reorder,
-        cost_guided=cost_guided)
-    if force_direct is not None:
-        verification["force_direct"] = force_direct
-    rebuilt = plan.with_epochs(result.epochs, cache_line_bytes=cache_line_bytes, **verification)
+        rcb_slot=plan.rcb_slot, ltw_slab_slot=plan.ltw_slab_slot, **options)
+    rebuilt = plan.with_epochs(result.epochs, cache_line_bytes=cache_line_bytes,
+                               force_direct=force_direct, **verification)
     stats = replace(result.stats, barrier_counts=dict(Counter(e.pre_barrier.name for e in rebuilt.epochs)))
-    return rebuilt, stats, moves
+    _session.put(key, (plan,), (rebuilt, stats, moves))
+    return rebuilt, _copy_stats(stats), moves
 
 
 def reschedule_execution_plan(
     plan, profile_or_hw: Target | None = None, *, preserve_pdl: bool = True,
     allow_reorder: bool = True, cost_guided: bool = True, force_direct: bool = True,
     cache_line_bytes: int = 128, eliminate_war: bool = False, annotate_spans: bool = False,
-    layout_map=None, arena=None, **verification,
+    layout_map=None, arena=None, sim: SelkieSim | None = None, op_specs: Specs | None = None,
+    fixed_fence_prefixes: Sequence[str] | None = None, max_concurrent_per_epoch: int | None = None,
+    **verification,
 ):
     """Refine an existing allocation, schedule it, then rebuild and audit the tape."""
     rebuilt, _, _ = reschedule_execution_plan_with_stats(
         plan, profile_or_hw, preserve_pdl=preserve_pdl, allow_reorder=allow_reorder,
         cost_guided=cost_guided, force_direct=force_direct, cache_line_bytes=cache_line_bytes,
         eliminate_war=eliminate_war, annotate_spans=annotate_spans, layout_map=layout_map,
-        arena=arena, **verification)
+        arena=arena, sim=sim, op_specs=op_specs, fixed_fence_prefixes=fixed_fence_prefixes,
+        max_concurrent_per_epoch=max_concurrent_per_epoch, **verification)
     return rebuilt
 

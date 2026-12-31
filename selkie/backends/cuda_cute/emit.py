@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from selkie._schedule import Schedule
+from selkie.algebra.layout import Swizzle
 from selkie.lower.plan import (
     CUDA_BLOCK_GROUPS, CUDA_DELTA_WIDTHS, CUDA_SPARSE_WIDTHS, kernel_launch_geometry,
     verify_cuda_dims as _check_dims, verify_cuda_flash, verify_cuda_linear, verify_cuda_moe,
@@ -17,7 +18,12 @@ from selkie.schedule import NVIDIA_ARCHES as SUPPORTED_CUDA_ARCHES
 from .ops_cuh import emit_ops_cuh
 
 
-_SWIZZLE = "Swizzle<3,4,3>"
+_W8_FIELDS = (3, 4, 3)
+W8_SWIZZLE = Swizzle.from_cute(*_W8_FIELDS)
+W8_SWIZZLE.validate_atom_bits(128)
+if any(W8_SWIZZLE(i * 128) != (i ^ (i >> 3)) * 128 for i in range(64)):
+    raise ValueError("incompatible tiled vector swizzle")
+_SWIZZLE = "Swizzle<%d,%d,%d>" % _W8_FIELDS
 _CODECS = ("w8a8", "fp16", "bf16", "nvfp4", "mxfp8", "q4_g64", "fp8_e4m3fn")
 _FP8_GUARD = ("defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && "
               "(!defined(__CUDACC_VER_MAJOR__) || (__CUDACC_VER_MAJOR__ > 12 || "

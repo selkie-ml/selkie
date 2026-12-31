@@ -10,7 +10,8 @@ import math
 import re
 from typing import Any
 
-from ...counters import CAPTURE_MODES, CaptureMode, GIB_TO_GB, KernelCounterRecord, extract_hw_knowledge
+from ...counters import (CAPTURE_MODES, CaptureMode, GIB_TO_GB, KernelCounterRecord,
+                         extract_hw_knowledge, normalize_record)
 
 __all__ = ("parse_ncu_csv", "parse_ncu_json", "parse_cupti_records")
 
@@ -351,9 +352,10 @@ def _record(row, *, capture_mode, per_iter_flush, flush_bytes, working_set_bytes
         if dev_key != "Device":
             raise ValueError(f"invalid {dev_key} for {name}: {raw_dev!r}")
 
-    return KernelCounterRecord(
+    return normalize_record(
+        "cuda_cute",
         op_name=name, kernel_family=family_fn(name) if family_fn else row.get("kernel_family") or name,
-        vendor="nvidia", granularity="dispatch", capture_mode=eff_mode, gpu_us=gpu_us,
+        granularity="dispatch", capture_mode=eff_mode, gpu_us=gpu_us,
         op_ids=_op_ids(row),
         grid=_dims(row.get("Grid Size") or row.get("grid") or row.get("grid_size")),
         threads=_dims(row.get("Block Size") or row.get("threads") or row.get("block") or row.get("block_size")),

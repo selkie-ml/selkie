@@ -23,7 +23,8 @@ import tempfile
 from typing import Any, Literal
 import xml.etree.ElementTree as ET
 
-from ...counters import CaptureMode, CounterGranularity, GIB_TO_GB, KernelCounterRecord, extract_hw_knowledge
+from ...counters import (CaptureMode, CounterGranularity, GIB_TO_GB, KernelCounterRecord,
+                         extract_hw_knowledge, normalize_record)
 from ..base import RoundTicket
 
 __all__ = (
@@ -199,8 +200,8 @@ def normalize_xctrace_summary(
         if value is not None:
             extra[key] = value if key.endswith(("Inflight", "Bandwidth")) else _percent(value)
 
-    return KernelCounterRecord(
-        op_name=op_name, kernel_family=kernel_family, vendor="apple", capture_mode=capture_mode,
+    return normalize_record(
+        "metal4", op_name=op_name, kernel_family=kernel_family, capture_mode=capture_mode,
         granularity=granularity, op_ids=tuple(op_ids), dispatch_count=dispatch_count, gpu_us=gpu_us, grid=tuple(grid),
         threads=tuple(threads), perturbation_pct=perturbation_pct, sample_count=sample_count,
         flush_bytes=flush_bytes, per_iter_flush=per_iter_flush, working_set_bytes=working_set_bytes,
@@ -563,8 +564,8 @@ def aggregate_dispatch_windows(
                 shape = dims.pop()
                 if len(shape) == 3 and min(shape) > 0:
                     geometry[key] = shape
-        records.append(KernelCounterRecord(
-            op_name=family, kernel_family=family, vendor="apple", capture_mode=record_mode,
+        records.append(normalize_record(
+            "metal4", op_name=family, kernel_family=family, capture_mode=record_mode,
             granularity="family" if full_coverage else "dispatch",
             op_ids=tuple(op["op_id"] for op in ops), gpu_us=totals[family],
             dispatch_count=len(ops), sample_count=min(op["sample_count"] for op in ops),
@@ -636,7 +637,7 @@ def capture_session_dispatch_windows(
         raise ValueError(
             "stateful session requires an explicit GPU-safe restore_state_fn; "
             "pass allow_stateful_replay=True only on dedicated throwaway benchmark sessions "
-            "(Python-side KV/history byte snapshots are forbidden by Static isolation wiping invariants)"
+            "(Python-side KV/history byte snapshots violate session wiping requirements)"
         )
 
     def _restore():
@@ -784,8 +785,8 @@ def run_cold_flushed_micro_probe(
     gpu_us = median(samples)
     op = plan.epochs[0].ops[0]
     total_read_bytes = size * inner_passes
-    return KernelCounterRecord(
-        op_name=op.op_id, kernel_family="stream_read", vendor="apple", capture_mode=mode,
+    return normalize_record(
+        "metal4", op_name=op.op_id, kernel_family="stream_read", capture_mode=mode,
         granularity="dispatch", gpu_us=gpu_us, grid=op.grid, threads=op.threads,
         sample_count=len(samples), working_set_bytes=size, compulsory_read_bytes=total_read_bytes,
         compulsory_write_bytes=op.grid[0] * op.threads[0] // 32 * 4,

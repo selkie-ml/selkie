@@ -2,8 +2,10 @@
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from enum import Enum
+import hashlib
+import json
 from math import fsum, isfinite
 
 from ..counters import (CounterAttributionReport, KernelCounterRecord, _capture_coverage,
@@ -468,6 +470,9 @@ def _fits_capture_window(report, max_perturbation_pct):
     return True
 
 
+_SPILL_TARGETS = ("stack_spill_gbs", "reg_spill_gbs", "combined_spill_gbs", "vmem_spill_gbs")
+
+
 def verify_and_accept_rewrite(
     before_report: CounterAttributionReport, after_report: CounterAttributionReport,
     proposal: RewriteProposal, hw_or_profile: HardwareKnowledge | TargetProfile, *,
@@ -545,8 +550,8 @@ def verify_and_accept_rewrite(
     before, after = before_report.total_obs_us, after_report.total_obs_us
     valid_time = all(isfinite(t) and t > 0 for t in (before, after))
     speedup = _drop_pct(before, after) if valid_time else 0.
-    spill = target in ("stack_spill_gbs", "reg_spill_gbs", "combined_spill_gbs", "vmem_spill_gbs")
-    neutral = allow_neutral_timing_for_spill_cleanup and spill and improved and speedup >= -.25
+    neutral = (allow_neutral_timing_for_spill_cleanup and target in _SPILL_TARGETS
+               and improved and improvement > 0 and speedup >= -.25)
     if not valid_time or not (speedup >= min_speedup_pct or neutral):
         reasons.append("whole_graph_speedup")
     if not improved:
@@ -556,6 +561,37 @@ def verify_and_accept_rewrite(
     return VerificationOutcome(
         parity_ok, max_ulp, teardown_ok, perturbation, before / 1000, after / 1000,
         speedup, improvement, introduced, not reasons, tuple(reasons))
+
+
+_TIMING_KEYS = frozenset(("gpu_us", "hw_exec_us", "host_enqueue_us", "elapsed_ms", "obs_us"))
+
+
+def _state_hash(state, state_key=None):
+    """Hash structural values. Omit timing keys in mappings only for the default key."""
+    def canonical(value):
+        cls = type(value)
+        if isinstance(value, Enum):
+            return ("enum", cls.__module__, cls.__qualname__, value.name)
+        if value is None or cls in (str, bool, int, float):
+            return value
+        if cls is bytes:
+            return ("bytes", value.hex())
+        if is_dataclass(value) and not isinstance(value, type):
+            return ("dataclass", cls.__module__, cls.__qualname__,
+                    [(f.name, canonical(getattr(value, f.name))) for f in fields(value)])
+        if isinstance(value, Mapping):
+            pairs = [(canonical(k), canonical(v)) for k, v in value.items()
+                     if state_key is not None or k not in _TIMING_KEYS]
+            return ("mapping", sorted(pairs, key=json.dumps))
+        if isinstance(value, (tuple, list)):
+            return (cls.__name__, [canonical(v) for v in value])
+        if isinstance(value, (set, frozenset)):
+            return (cls.__name__, sorted(map(canonical, value), key=json.dumps))
+        raise TypeError(f"unsupported schedule value {cls.__name__}, supply a structural state_key")
+
+    key = state if state_key is None else state_key(state)
+    encoded = json.dumps(canonical(key), separators=(",", ":")).encode()
+    return hashlib.blake2b(encoded, digest_size=16).hexdigest()
 
 
 class CounterGuidedRewriteLoop:
@@ -575,21 +611,53 @@ class CounterGuidedRewriteLoop:
         self.verification_options = verification_options
         self.state = None
 
-    def run(self, initial_state, capture_fn, apply_fn, verify_fn, *, max_iters=4) -> GuidedRewriteResult:
+    def run(self, initial_state, capture_fn, apply_fn, verify_fn, *, max_iters=4,
+            state_key=None, noise_pct=0.0, on_commit=None) -> GuidedRewriteResult:
+        """Skip previously evaluated schedules, including failed candidates.
+
+        By default mapping keys gpu_us, hw_exec_us, host_enqueue_us, elapsed_ms
+        and obs_us are ignored. A custom state_key is hashed in full.
+        """
+        if not isfinite(noise_pct) or noise_pct < 0:
+            raise ValueError("noise_pct must be nonnegative and finite")
+        hysteresis_pct = max(.5, 2. * noise_pct)
+        options = self.verification_options.copy()
+        options["min_speedup_pct"] = max(options.get("min_speedup_pct", .5), hysteresis_pct)
         self.state = deepcopy(initial_state)
+        visited_states = {_state_hash(self.state, state_key)}
         initial = current = capture_fn(self.state)
+        best_obs_us = initial.total_obs_us
         blocked = set()
+        accepted_pairs = set()
+        last_accepted_iter = {}
         steps = []
         for iteration in range(1, max_iters + 1):
-            # Filter before limiting the list, even if many attempts failed.
-            proposal = next((p for p in _ranked(current, self.hw)
-                             if (p.op_name, p.rule_id) not in blocked), None)
-            if proposal is None:
+            eligible = [p for p in _ranked(current, self.hw)
+                        if (p.op_name, p.rule_id) not in blocked
+                        and (p.op_name, p.rule_id) not in accepted_pairs]
+            if not eligible:
                 break
+            proposal = next((p for p in eligible
+                             if last_accepted_iter.get(p.op_name) != iteration - 1), None)
+            if proposal is None:
+                continue  # All remaining operations are cooling down for this iteration.
+            pair = (proposal.op_name, proposal.rule_id)
             candidate = deepcopy(self.state)
             replacement = apply_fn(candidate, proposal)
             if replacement is not None:
                 candidate = replacement
+            cand_hash = _state_hash(candidate, state_key)
+            if cand_hash in visited_states:
+                blocked.add(pair)
+                kept_ms = current.total_obs_us / 1000
+                outcome = VerificationOutcome(
+                    parity_ok=False, max_ulp=0, teardown_ok=False, perturbation_pct=0.,
+                    before_gpu_ms=kept_ms, after_gpu_ms=kept_ms, speedup_pct=0.,
+                    counter_improvement_pct=None, new_pathologies=(), accepted=False,
+                    rejection_reasons=("cycle_detected",))
+                steps.append(GuidedRewriteStep(iteration, proposal, outcome, False))
+                continue
+            visited_states.add(cand_hash)
             after = capture_fn(candidate)
             evidence = verify_fn(deepcopy(self.state), deepcopy(candidate), proposal)
             if isinstance(evidence, Mapping):
@@ -602,11 +670,23 @@ class CounterGuidedRewriteLoop:
                 parity, ulp, teardown = evidence
             outcome = verify_and_accept_rewrite(
                 current, after, proposal, self.hw, parity_ok=parity, max_ulp=ulp,
-                teardown_ok=teardown, **self.verification_options)
+                teardown_ok=teardown, **options)
+            if outcome.accepted:
+                cleanup = (options.get("allow_neutral_timing_for_spill_cleanup")
+                           and proposal.expected_counter_target in _SPILL_TARGETS
+                           and outcome.counter_improvement_pct > 0)
+                limit = best_obs_us * (1.0025 if cleanup else 1. - hysteresis_pct / 100.)
+                if after.total_obs_us > limit:
+                    outcome = replace(outcome, accepted=False, rejection_reasons=("whole_graph_speedup",))
             if outcome.accepted:
                 self.state, current = candidate, after
+                best_obs_us = min(best_obs_us, current.total_obs_us)
+                accepted_pairs.add(pair)
+                last_accepted_iter[proposal.op_name] = iteration
+                if on_commit is not None:
+                    on_commit(deepcopy(self.state), current, proposal, outcome)
             else:
-                blocked.add((proposal.op_name, proposal.rule_id))
+                blocked.add(pair)
             steps.append(GuidedRewriteStep(iteration, proposal, outcome, outcome.accepted))
 
         return GuidedRewriteResult(

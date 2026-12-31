@@ -483,8 +483,7 @@ def emit_pallas(program, target=PALLAS_TPU_V6E):
     s = schedule_program(program, target)
     if s.target.backend != "pallas" or s.target.tile != (8, 128):
         raise ValueError("expected a Pallas target with native 8x128 tiles")
-    if not s.target.vmem_limit_bytes or s.vmem_bytes > s.target.vmem_limit_bytes:
-        raise ValueError("Pallas VMEM limit exceeded or missing")
+    s.target.check_vmem(s.vmem_bytes)
     emitter = _Emitter(s)
     name = "run_" + program.name
     source = emitter.emit(name)

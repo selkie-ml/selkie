@@ -9,6 +9,7 @@ import re
 
 import numpy as np
 
+from ...numeric import FPEnv, IEEE_F16, project_env, validate_env
 from .mil_emit import MilArtifact, MilOp, _check_spatial, _lower_ops
 from .weight_pack import unpack_weights
 
@@ -226,15 +227,28 @@ def verify_package(artifact: MilArtifact) -> dict:
                 sram_spilled=artifact.sram_spilled, digest_sha256=artifact.digest_sha256)
 
 
-def eval_mil_numpy(artifact: MilArtifact, x_fp16: np.ndarray) -> np.ndarray:
-    """Interpret the verified text with FP32 accumulation and FP16 SSA values."""
+def eval_mil_numpy(artifact: MilArtifact, x_fp16: np.ndarray, *,
+                   env: FPEnv = IEEE_F16, flush_mode="flush") -> np.ndarray:
+    """Interpret verified MIL with FP32 accumulation and projected FP16 SSA stores."""
+    validate_env(env, flush_mode=flush_mode)
+    if env.storage != "f16" or env.fused or env.rsqrt_mode != "ieee":
+        raise ValueError("MIL requires FP16 storage and unfused FP32 arithmetic")
     ops, tensors = _validated(artifact)
     if (not isinstance(x_fp16, np.ndarray) or x_fp16.dtype != np.float16
             or x_fp16.shape != artifact.input_shape or not np.isfinite(x_fp16).all()):
         raise ValueError("expected a finite FP16 input matching the MIL input shape")
-    env = {"x": x_fp16}
+
+    def store(value):
+        if env != IEEE_F16:
+            value = project_env(value, env, flush_mode=flush_mode)
+        return np.ascontiguousarray(value, dtype=np.float16)
+
+    if env != IEEE_F16:
+        x_fp16 = store(x_fp16)
+        tensors = {name: store(value) for name, value in tensors.items()}
+    values = {"x": x_fp16}
     for op in ops:
-        args = [env[key] for key in op.inputs]
+        args = [values[key] for key in op.inputs]
         x = args[0].astype(np.float32)
         if op.kind == "conv1x1":
             w = tensors[op.weight_name][:, :, 0, 0].astype(np.float32)
@@ -274,5 +288,5 @@ def eval_mil_numpy(artifact: MilArtifact, x_fp16: np.ndarray) -> np.ndarray:
                 y *= x
         else:
             raise ValueError(f"unsupported operation {op.kind}")
-        env[op.name] = np.ascontiguousarray(y, dtype=np.float16)
-    return env[ops[-1].name]
+        values[op.name] = store(y)
+    return values[ops[-1].name]

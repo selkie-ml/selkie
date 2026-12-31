@@ -59,6 +59,7 @@ def _counts(plan, *, epochs, raw, war=0):
 def _verify(original, scheduled):
     ep.verify_execution_plan(scheduled, cache_line_bytes=128)
     report = dag.verify_dag_schedule(_ops(original), scheduled.epochs, original.slots,
+                                     kernels=original.kernels,
                                      rcb_slot=original.rcb_slot, ltw_slab_slot=original.ltw_slab_slot,
                                      cache_line_bytes=128)
     assert report["hazard_violations"] == 0
@@ -314,7 +315,7 @@ def test_split_preserves_partition_witness():
     proof = ep.PartitionProof("split", 2, 0, 256, 128, (0, 1), (0, 1), source_op_id="classify")
 
     def owner(i):
-        span = ep.ByteSpan(0, 256, WRITE, (proof.domain, i))
+        span = ep.ByteSpan(i * 128, (i + 1) * 128, WRITE, (proof.domain, i))
         return replace(_op(f"writer{i}"), bindings=(ep.BufferBinding(0, 2, 0, WRITE, 256, (span,)),))
 
     a, b = owner(0), owner(1)

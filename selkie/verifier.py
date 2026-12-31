@@ -14,14 +14,16 @@ from operator import or_
 
 from .contracts import CanonicalTarget, DraftKLNeutral, OrderPolicy, VerificationError, require
 from .ir import Allocation, DTYPE_BYTES, ModelSpec, WipeSpan
+from .numeric import IEEE_F32, project_env
 from .ops import OpKind as K
 from .contracts import StaticIsolationPolicy, StaticIsolationProof
 from .verifier_core import (
     _INPUTS, _coverage, _check_pure_descriptor,
     _slots, _weights, build_episode_storage_plan,
-    derive_commit_bindings, nonoverlapping_strides, verify_static_isolation,
+    derive_commit_bindings, nonoverlapping_strides, numeric_storage, verify_static_isolation,
     verify_episode_storage_plan, verify_execution_plan_static_isolation,
-    verify_feature_axes, verify_model_spec, verify_row_shapes, verify_speculative_pair,
+    verify_feature_axes, verify_model_spec, verify_numeric_env, verify_row_shapes,
+    verify_rsqrt_domain, verify_speculative_pair,
 )
 from .algebra.fidelity import (
     DEFAULT_APPROX_BUDGET_MBPB, CausalSliceWitness, Fidelity, FidelityTier, admits_observer_fidelity,
@@ -114,6 +116,12 @@ def _verify_codec_lowering(lowering: ExecutionCodecLowering, precision, max_loss
     limit = _codec_budget(policy_ceiling_mbpb, max_lossy_kl_mbpb)
     pack: PiecePack = lowering.piece_pack
     prov: ProvenanceTag = lowering.provenance
+    # A repack label cannot prove a conversion between different exponent
+    # biases and different encodings of signed zero and NaN.
+    lineage = (prov.origin_dtype, prov.prior_codec, *prov.repack_chain, *pack.piece_names,
+               *(receipt.codec_name for receipt in lowering.expected_codec_receipts))
+    require(not {"e4m3fn", "e4m3fnuz"} <= {numeric_storage(name) for name in lineage},
+            "cross-format FP8 lowering requires a checked transcode")
     if prov.prior_codec == "none":
         require(prov.origin_dtype.lower() in _UNQUANTIZED_ORIGIN_DTYPES,
                 "unquantized provenance requires a floating-point origin_dtype")
@@ -1280,7 +1288,7 @@ def verify_chain_witness(witness, shapes, policy, *, private=True, rounding_free
 
 @_algebraic_checks
 def verify_arithmetic_witness(site: ArithmeticSite, witness: AlgebraicRewriteWitness,
-                              policy: AlgebraicExposurePolicy, values):
+                              policy: AlgebraicExposurePolicy, values, *, env=IEEE_F32):
     """Check a finite, input-specific arithmetic witness independently of stage admission."""
     import numpy as np
 
@@ -1295,21 +1303,27 @@ def verify_arithmetic_witness(site: ArithmeticSite, witness: AlgebraicRewriteWit
             and w.operand == 'x' and w.dimensions == (site.width,) and site.width > 0
             and _admitted(policy, w), 'site/observer')
     replace(w)
-    x = np.asarray(values)
-    require(x.dtype in (np.float32, np.float64) and x.shape[-1] == site.width
-            and np.all(np.isfinite(x)), 'finite typed operands')
+    x = verify_numeric_env(site, env, values)
+    if site.op in (Rule.GREEDY_AFFINE, Rule.SOFTMAX_SHIFT, Rule.DIAGONAL_SCALE):
+        require(site.codec == 'f32', 'expected f32 arithmetic')
+        with np.errstate(over="raise", invalid="raise"):
+            scale, shift = project_env((site.scale, site.shift), env)
+        require(np.isfinite(scale) and scale > 0 and np.isfinite(shift), 'positive finite affine')
     if site.op in (Rule.GREEDY_AFFINE, Rule.SOFTMAX_SHIFT):
-        require(site.codec == 'f32' and math.isfinite(site.scale) and site.scale > 0 and math.isfinite(site.shift),
-                'positive finite affine')
-        y = site.scale * x + site.shift
-        require(np.all(np.isfinite(y)), 'overflow')
+        with np.errstate(over="raise", invalid="raise"):
+            scaled = project_env(x * scale, env)
+            y = project_env(scaled + shift, env)
+        require(np.isfinite(scaled).all() and np.isfinite(y).all(), 'overflow')
         if site.op == Rule.GREEDY_AFFINE:
             require(w.fidelity is FidelityTier.ARGMAX_EXACT and np.array_equal(
                 np.argsort(-x, kind='stable'), np.argsort(-y, kind='stable')), 'tie or order')
         else:
-            require(site.scale == 1 and w.fidelity is FidelityTier.DISTRIBUTION_EXACT, 'not a shift')
-            xx, yy = x - x.max(-1, keepdims=True), y - y.max(-1, keepdims=True)
-            require(np.all(np.isfinite(xx)) and xx.tobytes() == yy.tobytes(), 'rounded shift')
+            require(site.scale == 1 and scale == 1 and w.fidelity is FidelityTier.DISTRIBUTION_EXACT,
+                    'not a shift')
+            with np.errstate(over="raise", invalid="raise"):
+                xx = project_env(x - x.max(-1, keepdims=True), env)
+                yy = project_env(y - y.max(-1, keepdims=True), env)
+            require(np.isfinite(xx).all() and xx.tobytes() == yy.tobytes(), 'rounded shift')
     elif site.op == Rule.INVERSE_FRAME:
         require(site.frozen and site.codec in ('f32', 'bf16') and len(site.frames) == 3
                 and 'fwht128_sign' not in site.frames
@@ -1324,19 +1338,21 @@ def verify_arithmetic_witness(site: ArithmeticSite, witness: AlgebraicRewriteWit
         require(np.max(np.abs(x)) <= 1e30, 'Hadamard overflow domain')
         require(w.envelope == hadamard128_error_bound(), 'Hadamard envelope')
         with np.errstate(under="raise", over="raise", invalid="raise"):
-            return _unsigned_rotation(_unsigned_rotation(x))
+            return _unsigned_rotation(_unsigned_rotation(x, env), env)
     elif site.op == Rule.DIAGONAL_SCALE:
         # Check the activation rounding as well as invertibility on the weights.
         require(site.frozen and site.codec == 'f32' and x.dtype == np.float32
                 and w.fidelity is FidelityTier.EXACT_0ULP
-                and math.isfinite(site.scale) and site.scale > 0 and math.frexp(site.scale)[0] == 0.5
-                and site.shift == 0 and site.frames == ('plain', 'plain'), 'unproved scale or quantization')
+                and math.frexp(site.scale)[0] == math.frexp(scale)[0] == 0.5
+                and site.shift == 0 and shift == 0
+                and site.frames == ('plain', 'plain'), 'unproved scale or quantization')
         # values[...,0,:] and values[...,1,:] are activations and weight rows.
-        scaled = x * site.scale
-        require(x.ndim >= 2 and x.shape[-2] == 2 and np.all(np.isfinite(scaled))
-                and np.array_equal(scaled / site.scale, x), 'scale underflow or overflow')
-        left = scaled[..., 0, :] * x[..., 1, :]
-        right = x[..., 0, :] * scaled[..., 1, :]
+        with np.errstate(over="raise", invalid="raise"):
+            scaled = project_env(x * scale, env)
+            require(x.ndim >= 2 and x.shape[-2] == 2 and np.isfinite(scaled).all()
+                    and np.array_equal(project_env(scaled / scale, env), x), 'scale underflow or overflow')
+            left = project_env(scaled[..., 0, :] * x[..., 1, :], env)
+            right = project_env(x[..., 0, :] * scaled[..., 1, :], env)
         require(np.isfinite(left).all() and left.tobytes() == right.tobytes(), 'unequal dot terms')
         return right
     else:
@@ -1344,13 +1360,20 @@ def verify_arithmetic_witness(site: ArithmeticSite, witness: AlgebraicRewriteWit
     return x
 
 
-def _unsigned_rotation(x):
+def _unsigned_rotation(x, env):
     """Independent normalized butterfly for a single unsigned frame change."""
     import numpy as np
+
+    def fence(value):
+        projected = project_env(value, env)
+        # The relative roundoff bound excludes any extra flush to zero.
+        require(np.array_equal(value, projected), "Hadamard underflow domain")
+        return projected
 
     y = x.copy().reshape(-1, 128)
     for step in (1, 2, 4, 8, 16, 32, 64):
         z = y.reshape(-1, 2, step)
         a, b = z[:, 0].copy(), z[:, 1].copy()
-        z[:, 0], z[:, 1] = a + b, a - b
-    return (y * np.float32(1 / math.sqrt(128))).reshape(x.shape)
+        z[:, 0], z[:, 1] = fence(a + b), fence(a - b)
+    scale = project_env(1 / math.sqrt(128), env)
+    return fence(y * scale).reshape(x.shape)

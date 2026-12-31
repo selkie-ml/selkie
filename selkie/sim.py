@@ -876,6 +876,25 @@ def _advance_lanes(lanes, fabric):
     return dt
 
 
+def _handoff_us(fabric, link, buffers, *, asynchronous=False, return_leg=None):
+    """Floor synchronization alone. A column split has one shared return fence."""
+    def leg(edge, payload):
+        latency = (edge.async_us if asynchronous else edge.sync_us) if edge else fabric.iosurf_lock_us
+        copy = edge is not None and not edge.zero_copy
+        size = sum(n for n, cast in payload if copy or cast)
+        return latency, 2*size/(1000*fabric.cast_gbs)
+
+    forward, copy = leg(link, buffers)
+    if return_leg is None:
+        if fabric.use_handoff_proxy:
+            forward = max(forward, fabric.handoff_us)
+        return forward + copy
+    reverse, back_copy = leg(*return_leg)
+    if fabric.use_handoff_proxy:
+        return max(forward + reverse, fabric.roundtrip_us) + copy + back_copy
+    return (forward + copy) + (reverse + back_copy)
+
+
 def _column_lanes(host, accel, ops, fabric, fractions, fwd_link, rev_link):
     """Return two solo workloads. Only the event loop charges contention."""
     pool, = host.pool
@@ -918,15 +937,10 @@ def _column_lanes(host, accel, ops, fabric, fractions, fwd_link, rev_link):
     accel_lane = _Lane((2*k*cols + 2*sp*(k+cols)) / (1000*bw), bw,
                        startup_us=law.sync_dispatch_us, compute_us=accel_compute)
 
-    def handoff(link, buffers):
-        latency = link.sync_us if link else fabric.iosurf_lock_us
-        copy = link is not None and not link.zero_copy
-        size = sum(size for op, size in buffers if copy or op.weight_codec != "fp16")
-        return latency + 2*size/(1000*fabric.cast_gbs)
-
     # Parallel projections share one input and one return fence.
-    boundary_us = handoff(fwd_link, ((ops[0], ops[0].act_in_bytes),))
-    boundary_us += handoff(rev_link, ((op, op.act_out_bytes*cols/n) for op in ops))
+    inputs = ((ops[0].act_in_bytes, ops[0].weight_codec != "fp16"),)
+    outputs = ((op.act_out_bytes*cols/n, op.weight_codec != "fp16") for op in ops)
+    boundary_us = _handoff_us(fabric, fwd_link, inputs, return_leg=(rev_link, outputs))
     return host_lane, accel_lane, boundary_us, tiles, cols/n
 
 
@@ -1029,26 +1043,31 @@ class _PlatformEvent:
     peer: int = -1
 
 
-def _platform_events(program, knowledge):
+def _platform_events(program, knowledge, *, partial=False):
     """Expand the visit order into per-engine FIFO queues with chunk completion dependencies."""
     engines = knowledge.engines
     n_engines = len(engines)
     ops, regions = program.ops, program.regions
     ids = {r.region_id: i for i, r in enumerate(regions)}
     owner = {j: i for i, r in enumerate(regions) for j in r.op_indices}
-    if (len(ids) != len(regions) or sorted(owner) != list(range(len(ops)))
-            or sum(len(r.op_indices) for r in regions) != len(ops)):
+    if (len(ids) != len(regions) or (not partial and sorted(owner) != list(range(len(ops))))
+            or sum(len(r.op_indices) for r in regions) != len(owner)):
         raise ValueError("invalid region identifiers or visit coverage")
     preds = [{owner[p] for j in r.op_indices for p in ops[j].preds if owner[p] != i}
              for i, r in enumerate(regions)]
     cuts = [0.] * len(regions)
+    links = {(edge.src, edge.dst): edge for edge in knowledge.links}
     for edge in program.boundaries:
         if not isfinite(edge.exposed_us) or edge.exposed_us < 0:
             raise ValueError("invalid boundary cost")
         i = ids[edge.dst_region]
         preds[i].add(ids[edge.src_region])
-        cuts[i] += edge.exposed_us
-    links = {(edge.src, edge.dst): edge for edge in knowledge.links}
+        us = edge.exposed_us
+        if knowledge.fabric.use_handoff_proxy and edge.src_engine != edge.dst_engine:
+            link = links.get((edge.src_engine, edge.dst_engine))
+            us = max(us, _handoff_us(knowledge.fabric, link, ((edge.nbytes, edge.cast_needed),),
+                                     asynchronous=regions[i].async_depth > 1))
+        cuts[i] += us
     queues = tuple([] for _ in range(n_engines))
     chunks = []
     chain_idx = next((idx for idx, eng in enumerate(engines) if eng.chain), None)
@@ -1104,18 +1123,11 @@ def _platform_events(program, knowledge):
     return queues
 
 
-def simulate_heterogeneous(program: HeteroProgram, knowledge: PlatformKnowledge, *,
-                           platform_id: str = "opaque") -> PlatformReport:
-    """Advance to each transfer or compute completion, sharing DRAM across N engines only during overlap."""
+def _platform_timeline(program, knowledge, *, finish=None):
+    """Optionally record completion times for a dependency-closed subset during placement."""
     engines = knowledge.engines
     n_engines = len(engines)
-    primary_pool = next(i for i, e in enumerate(engines) if e.pool)
-    host = engines[primary_pool]
-    if all(pool_supports_op(host, op) for op in program.ops):
-        solo = sum(predict_pool_op(host, op)["us"] for op in program.ops)
-    else:
-        solo = 0.
-    queues = _platform_events(program, knowledge)
+    queues = _platform_events(program, knowledge, partial=finish is not None)
     next_event = [0] * n_engines
     active = [None] * n_engines
     busy = [0.] * n_engines
@@ -1167,8 +1179,24 @@ def simulate_heterogeneous(program: HeteroProgram, knowledge: PlatformKnowledge,
             peer = event.peer
             if peer < 0 or not active[peer] or active[peer].region != event.region:
                 completed.add((event.region, event.chunk))
+                if finish is not None:
+                    finish[program.regions[event.region].region_id] = wall
     if wall <= 0:
         raise ValueError("expected a nonempty program")
+    return wall, busy, overlap, boundary, costs, queues
+
+
+def simulate_heterogeneous(program: HeteroProgram, knowledge: PlatformKnowledge, *,
+                           platform_id: str = "opaque") -> PlatformReport:
+    """Advance to each transfer or compute completion, sharing DRAM across N engines only during overlap."""
+    engines = knowledge.engines
+    primary_pool = next(i for i, e in enumerate(engines) if e.pool)
+    host = engines[primary_pool]
+    if all(pool_supports_op(host, op) for op in program.ops):
+        solo = sum(predict_pool_op(host, op)["us"] for op in program.ops)
+    else:
+        solo = 0.
+    wall, busy, overlap, boundary, costs, queues = _platform_timeline(program, knowledge)
     peak = program.total_weight_bytes + program.state_bytes + program.scratch_bytes
     budget = knowledge.fabric.ram_bytes
     times = tuple(b/1000 for b in busy)

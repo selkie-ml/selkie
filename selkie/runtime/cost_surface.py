@@ -12,6 +12,7 @@ from ..lower.stagger import (
 )
 from ..model_sim import ModelSpec, dtype_pair_tiers, resolve_profile, simulate_model, state_slot_bytes
 from ..sim import SelkieSim
+from .bucket_dp import BucketPlan, select_buckets
 from .cohorts import cohort_cache_delta
 from .fairness import pack_prefill_chunks
 from .types import (
@@ -321,6 +322,30 @@ class CostSurface:
         """Inspect a physical point, including its RAM verdict, without dispatch."""
         return self._points[_index(model_id, batch_size, verify_m, ctx_len,
                                    allow_extrapolation=allow_extrapolation)]
+
+    def plan_ctx_buckets(self, model_id, batch_size, verify_m, k, *, p=None, transitions=None,
+                         fixed=0.0, switch_cost=0.0, allow_stagger=True, prefill_tokens=0,
+                         exact_k=False) -> BucketPlan:
+        """Recommend context buckets from the offline wall-time grid in ms.
+
+        Defaults to uniform context probabilities and zero transition mass.
+        Prices hold batch and width fixed even at nonresident grid points.
+        The plan neither admits requests nor changes executable replay keys.
+        """
+        if type(allow_stagger) is not bool or model_id not in self.min_step_ms:
+            raise ValueError("invalid stagger flag or unknown model")
+        chunk = _prefill(prefill_tokens)
+        n = len(BUCKETS_CTX)
+        if p is None:
+            p = (1 / n,) * n
+        if transitions is None:
+            transitions = ((0.,) * n,) * n
+        latency = []
+        for ctx in BUCKETS_CTX:
+            idx = _index(model_id, batch_size, verify_m, ctx)
+            latency.append((self._prices[idx, allow_stagger, chunk][0],) * n)
+        return select_buckets(BUCKETS_CTX, p, latency, fixed, transitions, switch_cost, k,
+                              exact_k=exact_k, rcb_lane_cap=None)
 
     def admit(self, model_id, batch_size, verify_m, ctx, prefill_tokens=0) -> tuple[int, int]:
         """Keep the largest stream count, then the largest resident logical width."""

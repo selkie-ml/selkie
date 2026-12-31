@@ -128,12 +128,15 @@ def test_legacy_digest_and_verified_partition():
     assert plan == plan.with_epochs(plan.epochs, schedule_dag_opt=False, dag_arena=object())
     proof = ep.PartitionProof("split", 2, 0, 256, 128, (0, 1), (0, 1), source_op_id="classify")
 
-    def writer(i):
-        span = ep.ByteSpan(0, 256, WRITE, ("split", i))
+    def writer(i, *, broad=False):
+        lo, hi = (0, 256) if broad else (128*i, 128*(i + 1))
+        span = ep.ByteSpan(lo, hi, WRITE, ("split", i))
         return replace(_op(f"writer{i}"), bindings=(ep.BufferBinding(0, 2, 0, WRITE, 256, (span,)),))
 
     epochs = (_epoch(0, _op("classify", 256)),
               replace(_epoch(1, writer(0), writer(1), barrier=RAW), partition_proofs=(proof,)))
+    with pytest.raises(VerificationError, match="uncertified span"):
+        _build((epochs[0], replace(epochs[1], ops=(writer(0, broad=True), writer(1, broad=True)))))
     original = _build(epochs)
     scheduled = ep.build_execution_plan(1, SLOTS, epochs, KERNELS, rcb_slot=0, out_slot=1,
                                         schedule_dag_opt=True)

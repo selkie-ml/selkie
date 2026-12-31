@@ -18,7 +18,7 @@ from ..model_sim import _ATTENTION
 from ..ops import OpKind as K
 from ..verifier import (_check_pure_descriptor, derive_commit_bindings,
                         verify_algebraic_exposure_soundness)
-from .causal_slice import specialize_causal_slice
+from .causal_slice import _verified_quotient, specialize_causal_slice
 
 __all__ = (
     "TemplateCacheKey", "template_family_key", "assignment_seal_key",
@@ -283,12 +283,13 @@ def _consume(spec, evidence, table, contract):
 _MIX = (K.CrossBlockMix, K.GatedLowRankMix)
 
 
-def _discover(spec, contract, allow_variants):
+def _discover(spec, contract, allow_variants, *, escaped=()):
     """Only adjacent dataflow within a scope can remove an intermediate."""
     weights = {w.name: w for p in spec.weight_packs for w in p.weights}
     users = Counter(x for op in spec.ops for x in op.inputs)
     norms = {op.outputs[0].name: op for op in spec.ops if op.op is K.RMSNorm}
     observed = {x for b in spec.commit_bindings for x in b.values}
+    observed.update(escaped)
     observed.update(x for x, mask in getattr(contract, "roots", ()) if mask)
     commits, variants, rejected = [], [], []
     owned = set()
@@ -361,6 +362,47 @@ def _discover(spec, contract, allow_variants):
     return tuple(commits), tuple(variants), tuple(rejected)
 
 
+def _discover_templates(q, contract, allow_variants):
+    """Discover once per physical key and relocate only visit-local rewrites."""
+    if q.used_fallback:
+        return _discover(q.spec, contract, allow_variants)
+    table = q.table
+    escaped = {p[0] for i in table.representatives for j, p in enumerate(q.visit_args[i].out_ports)
+               if q.visit_args[i].escape_mask >> j & 1}
+    inventories = _discover(q.compact, contract, allow_variants, escaped=escaped)
+    owners = {o.op_id: key for key, i in enumerate(table.representatives)
+              for o in q.spec.visits[i].ops}
+    pre = {o.op_id for o in q.spec.pre_ops}
+    result = []
+    for rows in inventories:
+        local = [[] for _ in table.representatives]
+        lifted, post = [], []
+        for row in rows:
+            op = row.op_ids[0]
+            if op in owners:
+                if any(owners.get(x) != owners[op] for x in row.op_ids):
+                    return _discover(q.spec, contract, allow_variants)
+                local[owners[op]].append(row)
+            else:
+                (lifted if op in pre else post).append(row)
+        for key, visit in zip(table.key_ids, q.spec.visits, strict=True):
+            if not local[key]:
+                continue
+            rep = q.spec.visits[table.representatives[key]]
+            ids = {a.op_id: b.op_id for a, b in zip(rep.ops, visit.ops, strict=True)}
+            names = {x.name: y.name for a, b in zip(rep.ops, visit.ops)
+                     for x, y in zip(a.outputs, b.outputs, strict=True)}
+            for row in local[key]:
+                ops = tuple(map(ids.__getitem__, row.op_ids))
+                if type(row) is RejectedRewrite:
+                    lifted.append(replace(row, op_ids=ops))
+                else:
+                    lifted.append(replace(row, op_ids=ops, rewrite_id=row.rule + ":" + ops[0],
+                                          outputs=tuple(map(names.__getitem__, row.outputs))))
+        result.append(tuple(lifted + post))
+    return tuple(result)
+
+
 def prefusion_digest(plan: PrefusionPlan) -> str:
     return _hash("prefusion", replace(plan, digest="")).hex()
 
@@ -370,20 +412,24 @@ def _assignment(spec, table, contract, regime, digests, count):
                                boundary_tags=digests, relocation_tags=(count,) if digests else ())
 
 
-def _check_partition(spec, table):
+def _check_partition(spec, table, bindings=None, contract=None):
     """Domain salts can change digests but never the ordered source partition."""
     require(type(table) is VisitTemplateTable and table.visit_count == len(spec.visits),
             "invalid template table")
-    bindings = derive_commit_bindings(spec)
+    if bindings is None:
+        bindings = derive_commit_bindings(spec)
     if table.used_fallback:
         require(table == VisitTemplateTable(len(spec.visits), fallback_reason=table.fallback_reason),
                 "fallback carries template assignments")
         return
     source = spec if spec.commit_bindings else replace(spec, commit_bindings=bindings)
     expected = _index_verified_visits(source, b"")
+    if table.key_ids != expected.key_ids or table.representatives != expected.representatives:
+        expected = _verified_quotient(spec, bindings, contract, table=expected,
+                                      allow_pack_closure=True).table
     require(not expected.used_fallback and table.template_count == expected.template_count
             and len(set(table.template_digests)) == table.template_count
-            and replace(table, template_digests=expected.template_digests) == expected,
+            and _hash(replace(table, template_digests=expected.template_digests)) == _hash(expected),
             "stale ordered template assignment")
 
 
@@ -398,11 +444,23 @@ def build_prefusion_plan(spec: ModelSpec, certificate=None, *, template_table=No
     if table is None:
         table = build_visit_template_table(spec)
     elif template_table is not None:
-        _check_partition(spec, table)
+        _check_partition(spec, table, contract=contract)
+    return _make_plan(spec, table, contract, regime, allow_variants, digests, count)
+
+
+def _make_plan(spec, table, contract, regime, allow_variants, digests, count, *,
+               quotient=None, canonical_source=None):
     require(type(table) is VisitTemplateTable and table.visit_count == len(spec.visits)
             and type(regime) is str and regime, "invalid assignment scope")
-    key = _assignment(spec, table, contract, regime, digests, count)
-    plan = PrefusionPlan(spec.name, key, *_discover(spec, contract, allow_variants), digests, count,
+    if canonical_source is None:
+        key = _assignment(spec, table, contract, regime, digests, count)
+    else:
+        # Same protocol-2 stream as assignment_seal_key, without another source walk.
+        rest = _canonical((table, contract, digests, (count,) if digests else (), regime))
+        key = sha256(dumps(("assignment", canonical_source, *rest), 2)).digest()
+    inventory = (_discover(spec, contract, allow_variants) if quotient is None else
+                 _discover_templates(quotient, contract, allow_variants))
+    plan = PrefusionPlan(spec.name, key, *inventory, digests, count,
                          template_table=table, contract=contract, regime=regime,
                          allow_variants=allow_variants)
     return replace(plan, digest=prefusion_digest(plan))
@@ -424,7 +482,7 @@ def verify_prefusion(spec: ModelSpec, plan: PrefusionPlan) -> None:
             and type(count) is int and count >= 0 and (digests or not count)
             and plan.assignment_key == _assignment(spec, plan.template_table, plan.contract,
                                                    plan.regime, digests, count), "stale assignment seal")
-    _check_partition(spec, plan.template_table)
+    _check_partition(spec, plan.template_table, contract=plan.contract)
     ids = {o.op_id for o in spec.ops}
     owned = set()
     expected = _discover(spec, plan.contract, plan.allow_variants)

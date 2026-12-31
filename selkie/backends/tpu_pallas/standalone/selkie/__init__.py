@@ -44,5 +44,5 @@ _empty = MappingProxyType({})
 target = _declarations("target", {"Pairs", "NVIDIA_SKU_ALIASES", "TPU_HARDWARE_PROFILES"},
                        HARDWARE_PROFILES=_empty, REFERENCE_TARGET_PROFILES=_empty,
                        SYNTHETIC_M5U_PROFILE=None)
-model_sim = _declarations("model_sim", {"TARGET_ALIASES", "SUPPORTED_CODECS", "OP_FAMILIES"},
+model_sim = _declarations("model_sim", {"TARGET_ALIASES", "SUPPORTED_CODECS", "OP_FAMILIES", "_ATTENTION"},
                           EXTENDED_HARDWARE_PROFILES=target.TPU_HARDWARE_PROFILES)

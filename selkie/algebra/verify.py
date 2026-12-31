@@ -597,33 +597,21 @@ def check_execution_plan_line_aliasing(
 ) -> tuple[Violation, ...]:
     """Check concurrent launch bindings using the plan's native byte-range rules."""
     from selkie.lower.execution_plan import (
-        AccessMode, BarrierKind, LaunchNode, _disjoint_by_proof, _epoch_partition_proofs,
+        AccessMode, LaunchNode, RuntimeOwners, _disjoint_by_proof,
         _slot, _span_partition_certified, expand_binding_effects,
     )
 
     if type(cache_line_bytes) is not int or cache_line_bytes <= 0:
         raise ValueError("cache_line_bytes must be a positive integer")
     errors: list[Violation] = []
-    pending_compute_ops, pending_blit_ops, visible_op_ids = set(), set(), set()
+    owners = RuntimeOwners(plan.slots, plan.kernels, cache_line_bytes, rcb_slot=plan.rcb_slot)
     for epoch in plan.epochs:
-        compute = bool(epoch.ops) and all(isinstance(op, LaunchNode) for op in epoch.ops)
-        if compute:
-            if epoch.pre_barrier is BarrierKind.BLIT_TO_DISPATCH:
-                visible_op_ids.update(pending_blit_ops)
-                pending_blit_ops.clear()
-            if epoch.pre_barrier in (BarrierKind.DEVICE_RAW, BarrierKind.BLIT_TO_DISPATCH):
-                visible_op_ids.update(pending_compute_ops)
-                pending_compute_ops.clear()
         try:
-            proofs = _epoch_partition_proofs(plan, epoch, line_bytes=cache_line_bytes,
-                                             prior_op_ids=visible_op_ids)
+            pairs = owners.step(epoch)
+            proofs = owners.proofs
         except VerificationError as exc:
             errors.append(Violation("invalid_partition_proof", str(epoch.epoch_id), str(exc)))
-            proofs = {}
-        if compute:
-            pending_compute_ops.update(op.op_id for op in epoch.ops)
-        else:
-            pending_blit_ops.update(op.op_id for op in epoch.ops)
+            proofs, pairs = {}, ()
         if not epoch.concurrent:
             continue
         writes = []
@@ -638,17 +626,21 @@ def check_execution_plan_line_aliasing(
                     errors.append(Violation("invalid_binding", op.op_id, str(exc)))
                     continue
                 for start, end, mode, part in expanded:
-                    if part is not None and not _span_partition_certified(slot, start, end, part, proofs):
+                    pair = next((p for p in pairs if p.matches(op.op_id, slot, start, end, mode, part)), None)
+                    if (part is not None and pair is None
+                            and not _span_partition_certified(slot, start, end, part, proofs)):
                         errors.append(Violation("invalid_partition_proof", op.op_id,
                                                 f"uncertified partition on slot {slot}"))
                     if mode is not AccessMode.READ:
-                        writes.append((op.op_id, slot, start, end, mode is AccessMode.ATOMIC_ADD, part))
+                        writes.append((op.op_id, slot, start, end, mode is AccessMode.ATOMIC_ADD, part, pair))
         ranges = ((slot, start, end, "atomic" if atomic else "write")
-                  for _, slot, start, end, atomic, _ in writes)
+                  for _, slot, start, end, atomic, _, _ in writes)
         issues = []
         for i, j in _line_overlaps(ranges, (cache_line_bytes,)):
-            name, slot, start, end, _, part = writes[i]
-            other, _, prior_start, prior_end, _, prior_part = writes[j]
+            name, slot, start, end, _, part, pair = writes[i]
+            other, _, prior_start, prior_end, _, prior_part, prior_pair = writes[j]
+            if pair is not None and pair == prior_pair:
+                continue
             if name != other and not _disjoint_by_proof(
                     slot, start, end, part, prior_start, prior_end, prior_part, proofs):
                 line = max(start, prior_start) // cache_line_bytes

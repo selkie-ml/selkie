@@ -18,7 +18,8 @@ from ..autodiff import TrainingOp, build_training_graph
 from ..contracts import require
 from ..dsl import (CODEC_REGISTRY, CausalOpRecipe, CausalSlicePlan, DemandCertificate, ExecutionMode,
                    HistoryView, ObservableContract, ProjectionRectangle, SeqSpan, WorkWindow)
-from ..ir import DTYPE_BYTES, ModelSpec, VisitTemplateTable, WipeSpan, _index_verified_visits
+from ..ir import (DTYPE_BYTES, ModelSpec, VisitArguments, VisitTemplateTable, WipeSpan,
+                  _index_verified_visits, _refine_visit_keys, _successor_norms, _visit_arguments)
 from ..ops import OpKind as K
 from ..verifier import certify_causal_slice, derive_commit_bindings, verify_observations
 
@@ -445,11 +446,12 @@ def _model_stamp(spec):
     return h.digest()
 
 
-def _quotient_seal(spec, compact, table, contract):
+def _quotient_seal(spec, compact, table, contract, visit_args=()):
     source = _model_stamp(spec)
     target = source if compact is spec else _model_stamp(compact)
     scope = None if contract is None else (contract.mode.value, *_columns(contract)[1:])
-    return blake2b(dumps((source, target, _columns(table), scope), 2),
+    return blake2b(dumps((source, target, _columns(table), scope,
+                          tuple(map(_columns, visit_args))), 2),
                    key=_SEAL, digest_size=32).digest()
 
 
@@ -461,6 +463,7 @@ class TemplateQuotient:
     table: VisitTemplateTable
     contract: ObservableContract | None
     _origin: bytes = field(repr=False, compare=False)
+    visit_args: tuple[VisitArguments, ...] = ()
 
     @property
     def used_fallback(self):
@@ -469,8 +472,9 @@ class TemplateQuotient:
     def checked(self, spec, contract=None):
         require(spec is self.spec and (contract is None or contract == self.contract)
                 and type(self._origin) is bytes and type(self.table) is VisitTemplateTable
+                and type(self.visit_args) is tuple and all(type(a) is VisitArguments for a in self.visit_args)
                 and type(self.compact) is ModelSpec and compare_digest(self._origin,
-                    _quotient_seal(self.spec, self.compact, self.table, self.contract)),
+                    _quotient_seal(self.spec, self.compact, self.table, self.contract, self.visit_args)),
                 "detached template quotient")
         return self
 
@@ -543,21 +547,49 @@ def _contract_visits(spec, table):
                    commit_bindings=commits, post_ops=(*spec.post_ops[:-1], end))
 
 
-def quotient_model_for_templates(spec: ModelSpec, contract=None, *, domain=b"", fallback_reason=""):
+def quotient_model_for_templates(spec: ModelSpec, contract=None, *, domain=b"", fallback_reason="",
+                                 allow_pack_closure=False):
     """Verify before discarding anything, even when explicit bindings were supplied."""
-    bindings = derive_commit_bindings(spec)
+    return _verified_quotient(spec, derive_commit_bindings(spec), contract, domain=domain,
+                              fallback_reason=fallback_reason, allow_pack_closure=allow_pack_closure)
+
+
+def _verified_quotient(spec, bindings, contract, *, domain=b"", fallback_reason="",
+                       allow_pack_closure=False, table=None):
     compact = spec
-    if fallback_reason or not _template_domain(spec, contract):
+    source = spec if spec.commit_bindings else replace(spec, commit_bindings=bindings)
+    args = _visit_arguments(source, contract) if allow_pack_closure else ()
+    # Fusion preserves local observations as exports. Slice proofs still require
+    # the stricter terminal-only observation domain.
+    scope = (replace(contract, safety=(), values=(), diagnostics=(), aliases=())
+             if allow_pack_closure and contract is not None else contract)
+    if fallback_reason or not _template_domain(spec, scope):
         table = VisitTemplateTable(len(spec.visits), fallback_reason=fallback_reason or "observation")
     else:
-        source = spec if spec.commit_bindings else replace(spec, commit_bindings=bindings)
-        table = _index_verified_visits(source, domain)
+        if table is None:
+            table = _index_verified_visits(source, domain)
+        if allow_pack_closure and not table.used_fallback:
+            table = _refine_visit_keys(source, table, args)
         if not table.used_fallback:
             compact = _contract_visits(source, table)
             if compact is None:
                 compact = spec
                 table = VisitTemplateTable(len(spec.visits), fallback_reason="nonlocal mix producer")
-    return TemplateQuotient(spec, compact, table, contract, _quotient_seal(spec, compact, table, contract))
+            elif args and compact is not source:
+                # Reconnecting a carry must preserve its type and every
+                # downstream condition consulted by the optional norm tail.
+                ports = _visit_arguments(compact, contract)
+                for j, i in enumerate(sorted(table.representatives)):
+                    before = tuple(p[1:] or p for p in args[i].in_ports)
+                    after = tuple(p[1:] or p for p in ports[j].in_ports)
+                    if (before != after or ports[j].escape_mask != args[i].escape_mask
+                            or ports[j].commit_mask != args[i].commit_mask
+                            or dumps(_successor_norms(source, i), 2) != dumps(_successor_norms(compact, j), 2)):
+                        compact = spec
+                        table = VisitTemplateTable(len(spec.visits), fallback_reason="changed boundary")
+                        break
+    return TemplateQuotient(spec, compact, table, contract,
+                            _quotient_seal(spec, compact, table, contract, args), args)
 
 
 def _template_regions(spec, contract):

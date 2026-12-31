@@ -5,6 +5,7 @@ from functools import cache
 from inspect import signature
 from types import MappingProxyType
 
+from ...algebra.layout import check_memory_bounds
 from ...contracts import require
 from ...dsl import MoeRoutingContract
 from ...lower.physical_ir import LaunchPolicy
@@ -87,9 +88,9 @@ def emit(launch: TpuKernelLaunch | str, *, arch="v6e", interpret=False, **option
         family = launch.family
         schedule = launch.schedule
         table = load_tpu_v1(arch)
-        require(schedule.kernel == family and type(launch.vmem_bytes) is int
-                and 0 < launch.vmem_bytes < schedule.vmem_limit_bytes <= table.max_vmem_limit_bytes,
-                "unsupported TPU schedule or VMEM footprint")
+        require(schedule.kernel == family, "unsupported TPU schedule")
+        check_memory_bounds(launch.vmem_bytes, configured=schedule.vmem_limit_bytes,
+                            architecture=table.max_vmem_limit_bytes)
         policy = launch.policy
         require(type(policy) is LaunchPolicy and not policy.waits and not policy.pdl_trigger,
                 "single TPU kernel cannot implement launch synchronization")

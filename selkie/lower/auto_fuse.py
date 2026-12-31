@@ -10,8 +10,10 @@ from ..numcheck.types import CaseSpec
 from ..ops import OpKind
 from .dag_scheduler import DagScheduleStats, WarRelocation, reschedule_execution_plan_with_stats
 from .execution_plan import ExecutionPlan, verify_execution_plan
-from .fusion import FusedGraph, fuse_model
-from .prefusion import PrefusionPlan, build_prefusion_plan
+from .fusion import FusedGraph, _rules
+from .prefusion import PrefusionPlan
+from .template_compile import (PreparedFusion, TemplateProgram, compile_prepared_fusion,
+                               prepare_fusion)
 from .subgraph_ir import Elementwise, Load, Store, SubgraphProgram, Tensor, make_numcheck_cases
 
 
@@ -53,13 +55,15 @@ def _representative_programs(graph):
 
 
 def run_auto_fusion_pipeline(
-    spec: ModelSpec, *, backend="msl", target=None, overlay=None, certificate=None,
-    prefusion: PrefusionPlan | None = None, prefusion_kwargs=None, ar_inplace=False,
-    pack_state_slabs=True, profile_or_hw=None, cost_guided=True, allow_sibling_fusion=True,
+    spec: ModelSpec | PreparedFusion, *, backend="msl", target=None, overlay=None, certificate=None,
+    prefusion: PrefusionPlan | None = None, prefusion_kwargs=None, ar_inplace=None,
+    pack_state_slabs=None, profile_or_hw=None, cost_guided=None, allow_sibling_fusion=None,
     cost_profile=None, programs: Sequence[SubgraphProgram] = (), execution_plan: ExecutionPlan | None = None,
     layout_map=None, schedule_dag_opt=True, eliminate_war_aliases=True, dag_cost_guided=False,
-    dag_allow_reorder=True, emit_numcheck=True, numcheck_seed=0,
-) -> AutoFusionResult:
+    dag_allow_reorder=True, emit_numcheck=True, numcheck_seed=0, materialize=True,
+    contract=None, optimize=None, enabled_rules=None, disabled_rules=(), discover_clusters=None,
+    external_cache_pressure_bytes=None, regime=None, allow_variants=None,
+) -> AutoFusionResult | TemplateProgram:
     """Emit explicit programs or a supported example from the verified graph.
 
     The optional tape already owns its kernel bindings. Emission never replaces
@@ -73,16 +77,30 @@ def run_auto_fusion_pipeline(
         target = BACKEND_TARGETS.get(target)
     if not isinstance(target, TargetSpec) or target.backend != backend:
         raise ValueError(f"expected a {backend} target")
-    if prefusion is None:
-        prefusion = build_prefusion_plan(spec, certificate, **(prefusion_kwargs or {}))
-    elif certificate is not None or prefusion_kwargs:
+    if prefusion is not None and (certificate is not None or prefusion_kwargs):
         raise ValueError("provide either a prefusion plan or its construction inputs")
-    # fuse_model verifies the source-bound plan before selection and replays
-    # verify_fused_graph(proof_carrying=True) before returning.
-    graph = fuse_model(
-        spec, overlay, ar_inplace=ar_inplace, pack_state_slabs=pack_state_slabs,
-        profile_or_hw=profile_or_hw, cost_guided=cost_guided, allow_sibling_fusion=allow_sibling_fusion,
-        prefusion=prefusion, cost_profile=cost_profile, proof_carrying_verify=True)
+    options = dict(prefusion_kwargs or {})
+    options["target"] = target
+    supplied = dict(contract=contract, optimize=optimize, ar_inplace=ar_inplace,
+                    pack_state_slabs=pack_state_slabs, profile_or_hw=profile_or_hw,
+                    cost_guided=cost_guided, allow_sibling_fusion=allow_sibling_fusion,
+                    cost_profile=cost_profile, overlay=overlay, discover_clusters=discover_clusters,
+                    external_cache_pressure_bytes=external_cache_pressure_bytes,
+                    regime=regime, allow_variants=allow_variants)
+    options.update((k, v) for k, v in supplied.items() if v is not None)
+    if enabled_rules is not None or disabled_rules:
+        options["enabled_rules"] = _rules(enabled_rules, disabled_rules)
+    if type(spec) is PreparedFusion:
+        if prefusion is not None or certificate is not None:
+            raise ValueError("prepared fusion already has a prefusion plan")
+        prepared = spec
+    else:
+        prepared = prepare_fusion(spec, certificate=certificate, prefusion=prefusion, **options)
+        options = {}
+    graph = compile_prepared_fusion(prepared, materialize=materialize, **options)
+    if not materialize:
+        return graph
+    prefusion = prepared.prefusion_plan
     programs = tuple(programs) or _representative_programs(graph)
     for program in programs:
         if not isinstance(program, SubgraphProgram):
@@ -93,9 +111,12 @@ def run_auto_fusion_pipeline(
     emission_ms = (perf_counter() - start) * 1000
     stats, moves = None, ()
     if execution_plan is not None and schedule_dag_opt:
+        if profile_or_hw is None:
+            profile_or_hw = prepared.profile_or_hw
         verify_execution_plan(execution_plan, profile=profile_or_hw)
         execution_plan, stats, moves = reschedule_execution_plan_with_stats(
             execution_plan, profile_or_hw, layout_map=layout_map, eliminate_war=eliminate_war_aliases,
+            annotate_spans=True, force_direct=all(s.kind != "icb" for s in execution_plan.segments),
             allow_reorder=dag_allow_reorder, cost_guided=dag_cost_guided, profile=profile_or_hw)
     cases = tuple(case for p in programs for case in make_numcheck_cases(
         p, seed=numcheck_seed)) if emit_numcheck else ()

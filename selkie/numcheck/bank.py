@@ -1,5 +1,11 @@
 """Reproducible regimes and inactive-storage perturbations."""
+from collections.abc import Mapping
+from dataclasses import dataclass
+from math import fsum, isfinite
+
 import numpy as np
+
+from selkie.numeric import FPEnv, validate_env
 
 
 LANES = (
@@ -8,6 +14,74 @@ LANES = (
     "prime_shape", "high_pos_rope", "empty_partition", "stale_state_sentinel",
 )
 ALL_LANES = tuple(range(len(LANES)))
+
+
+@dataclass(frozen=True, slots=True)
+class CliffTrap:
+    id: str
+    values: tuple[float, ...]
+    classes: tuple[str, ...]
+
+
+def select_traps(candidates, k=12):
+    """Greedy weighted coverage at unit cost, stable by id then input order.
+
+    Candidates are records or mappings. `classes` is a class-to-weight map
+    or an iterable of names with optional `weights` and default `weight`.
+    """
+    if type(k) is not int or k < 0:
+        raise ValueError("invalid trap count")
+    remaining = []
+    for index, candidate in enumerate(candidates):
+        get = candidate.get if isinstance(candidate, Mapping) else (
+            lambda key, default=None: getattr(candidate, key, default))
+        key = get("id", index)
+        classes = get("classes", get("failure_classes"))
+        if isinstance(classes, Mapping):
+            weights = dict(classes)
+        else:
+            weights = {c: get("weights", {}).get(c, get("weight", 1)) for c in classes}
+        if not all(isfinite(w) and w >= 0 for w in weights.values()):
+            raise ValueError("invalid failure class weight")
+        remaining.append((key, index, weights, candidate))
+    remaining.sort(key=lambda row: (type(row[0]).__name__, row[0], row[1]))
+    selected, covered = [], set()
+    while remaining and len(selected) < k:
+        gains = [fsum(w for c, w in weights.items() if c not in covered)
+                 for _, _, weights, _ in remaining]
+        gain = max(gains)
+        if not gain:
+            break
+        _, _, weights, candidate = remaining.pop(gains.index(gain))
+        selected.append(candidate)
+        covered.update(weights)
+    return tuple(selected)
+
+
+def numeric_env_cliff_basis(env: FPEnv):
+    """Unrounded inputs. Keep the low bit of the absorption pair until the tested cast."""
+    validate_env(env)
+    tiny = 2. ** env.emin
+    unit = 2. ** -env.mbits
+    q = env.subnormal_quantum or tiny * unit
+    large = 2. ** (env.mbits + 1)
+    traps = [
+        CliffTrap("zero", (0., -0.), ("signed_zero",)),
+        CliffTrap("maximum", (env.max_finite, -env.max_finite), ("saturation",)),
+        CliffTrap("normal", (tiny, -tiny, tiny - q, q - tiny), ("normal_boundary",)),
+        CliffTrap("subnormal", (tiny / 2, -tiny / 2, q, -q), ("ftz", "rsqrt")),
+        CliffTrap("quantum", (.75 * q, -.75 * q, 1.5 * q, -1.5 * q), ("lattice",)),
+        CliffTrap("absorption", (large, large + 1.), ("absorption",)),
+        CliffTrap("midpoint", (1 + unit / 2, 1 + 1.5 * unit), ("ties_even",)),
+        CliffTrap("cancellation", (1., -1. + unit), ("cancellation",)),
+        CliffTrap("ranking", (1., 1. + unit, 1., 1.), ("near_tie", "routing")),
+        # A NaN is only legal in inactive storage. Replay poisons that
+        # storage independently of the finite values of the clean pass.
+        CliffTrap("tail", (np.nan,), ("poison",)),
+    ]
+    if env.storage in ("e4m3fn", "e4m3fnuz"):
+        traps.append(CliffTrap("fp8", (0x7f, 0x80, 0xff, 0x38, 0x01), ("sentinel", "bias")))
+    return tuple(traps)
 
 
 def _subnormals(size, uint, dtype, max_bits):

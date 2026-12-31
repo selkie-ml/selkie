@@ -514,6 +514,91 @@ class VisitTemplateTable:
         return bool(self.fallback_reason)
 
 
+@dataclass(frozen=True, slots=True)
+class VisitArguments:
+    """Ordered external SSA arguments and local result ordinals for one visit."""
+    in_ports: tuple[tuple, ...]
+    out_ports: tuple[tuple, ...]
+    escape_mask: int
+    commit_mask: int
+
+
+def _visit_arguments(spec, contract):
+    tensors = {t.name: t for op in spec.ops for t in op.outputs}
+    committed = {x for b in spec.commit_bindings for x in b.values}
+    escapes = committed | {x for x, mask in getattr(contract, "roots", ()) if mask}
+    escapes.update(x for op in spec.post_ops for x in op.inputs)
+
+    def port(name):
+        t = tensors.get(name)
+        return (name, t.dtype, t.shape, t.strides, t.layout, t.space) if t else (name,)
+
+    scopes = []
+    for v in spec.visits:
+        outputs = tuple(t.name for o in v.ops for t in o.outputs)
+        local = set(outputs)
+        inputs = tuple(x for o in v.ops for x in o.inputs if x not in local)
+        escapes.update(inputs)
+        scopes.append((inputs, outputs))
+    return tuple(VisitArguments(tuple(map(port, inputs)), tuple(map(port, outputs)),
+                                sum(1 << i for i, x in enumerate(outputs) if x in escapes),
+                                sum(1 << i for i, x in enumerate(outputs) if x in committed))
+                 for inputs, outputs in scopes)
+
+
+def _successor_norms(spec, i):
+    v = spec.visits[i]
+    last = v.ops[-1].outputs[0].name
+    successor = spec.visits[i + 1].ops if i + 1 < len(spec.visits) else spec.post_ops
+    inject = v.ops[-1].op is OpKind.HyperConnection and ("mode", "inject") in v.ops[-1].attrs
+    return tuple((j, o.attrs if inject else tuple((t.shape, t.dtype) for t in o.outputs),
+                  any(u.op is OpKind.RowReduce and ("monoid", "dot") in u.attrs
+                      and o.outputs[0].name in u.inputs for u in successor))
+                 for j, o in enumerate(successor) if o.op is OpKind.RMSNorm and last in o.inputs)
+
+
+def _refine_visit_keys(spec, table, args):
+    """Keep semantic families stable. Split physical recipes on their interfaces."""
+    weights = {w.name: w for p in spec.weight_packs for w in p.weights}
+    groups, ids, representatives = {}, [], []
+    producers = {}
+    for i, (v, ports) in enumerate(zip(spec.visits, args, strict=True)):
+        last = v.ops[-1].outputs[0].name
+        producers[last] = i
+        # A stream injection can absorb exactly one norm unless it feeds a dot.
+        # Merge clusters can also consume a successor norm.
+        norms = _successor_norms(spec, i)
+        # Cluster discovery marks a norm as interior to an incoming merge
+        # even if pricing subsequently rejects that merge.
+        prev = spec.visits[i - 1].ops[-1] if i else spec.pre_ops[-1]
+        merge = (v.ops[0].op is OpKind.RMSNorm and prev.op is OpKind.ElementwiseAct
+                 and ("op", "add") in prev.attrs)
+        signature = dumps((table.key_ids[i], merge, ports.escape_mask, ports.commit_mask,
+                           tuple(p[1:] or p for p in ports.in_ports), norms,
+                           tuple(weights[w].tied_to is not None for o in v.ops for w in o.weights)), 2)
+        key = groups.setdefault(signature, len(groups))
+        if key == len(representatives):
+            representatives.append(i)
+        ids.append(key)
+
+    # A gated mix refers to the actual previous visit of the same pack. Walk
+    # backwards, replacing an unconstrained representative by that producer.
+    # Conflicting demands cannot be represented by one instance per key.
+    required = {}
+    for i in reversed(range(len(ids))):
+        if representatives[ids[i]] != i:
+            continue
+        for o in spec.visits[i].ops:
+            if o.op is not OpKind.GatedLowRankMix:
+                continue
+            j = producers[o.inputs[-1]]
+            key = ids[j]
+            if key == ids[i] or required.setdefault(key, j) != j:
+                return VisitTemplateTable(len(ids), fallback_reason="nonlocal mix producer")
+            representatives[key] = j
+    return replace(table, key_ids=tuple(ids), representatives=tuple(representatives))
+
+
 _CONTROLS = {"ancestors": -1, "active_M": -2, "position": -3, "tokens": -4, "features": -5}
 
 

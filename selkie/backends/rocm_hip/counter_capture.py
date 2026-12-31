@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from tempfile import mkdtemp
 
-from selkie.counters import KernelCounterRecord
+from selkie.counters import normalize_record
 
 PMC = (
     "SQ_WAVES",
@@ -125,10 +125,10 @@ def _record(row, raw, capture_mode):
     if min(threads) < 1:
         raise ValueError("invalid workgroup size")
     groups = tuple((n + t - 1) // t for n, t in zip(work, threads, strict=True))
-    return KernelCounterRecord(
+    return normalize_record(
+        "rocm_hip",
         op_name=name,
         kernel_family=row.get("kernel_family", name),
-        vendor="amd",
         capture_mode=capture_mode,
         granularity="dispatch",
         gpu_us=us,

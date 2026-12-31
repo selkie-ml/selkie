@@ -1,4 +1,6 @@
 """Immutable control, launch and byte-effect descriptors shared by tape passes."""
+from bisect import bisect_left
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 import struct
@@ -319,11 +321,12 @@ def _span_partition_certified(slot_id, lo, hi, partition, proofs):
             and (lo - proof.base_offset) % proof.grain_bytes == 0
             and (hi - proof.base_offset) % proof.grain_bytes == 0):
         return False
-    if proof.cutoff is None:
-        first = (lo - proof.base_offset) // proof.grain_bytes
-        stop = (hi - proof.base_offset) // proof.grain_bytes
-        return partition[1] in proof.element_owners[first:stop]
-    return True
+    if proof.run_length_owners:
+        return False
+    first = (lo - proof.base_offset) // proof.grain_bytes
+    stop = (hi - proof.base_offset) // proof.grain_bytes
+    owners = proof.element_owners
+    return first < stop <= len(owners) and all(owners[i] == partition[1] for i in range(first, stop))
 
 
 def _disjoint_by_proof(slot_id, lo1, hi1, p1, lo2, hi2, p2, proofs):
@@ -414,3 +417,284 @@ class EpochStep:
     barrier_slots: tuple[int, ...]
     ops: tuple[LaunchNode | FillNode | CopyNode, ...]
     partition_proofs: tuple[PartitionProof, ...] = ()
+
+
+def _interval_lookup(intervals):
+    """Index a union without merging the original, independently retired accesses."""
+    starts, ends = [], []
+    for lo, hi in sorted(intervals):
+        if ends and lo <= ends[-1]:
+            ends[-1] = max(hi, ends[-1])
+        else:
+            starts.append(lo)
+            ends.append(hi)
+
+    def overlaps(lo, hi):
+        i = bisect_left(starts, hi)
+        return i > 0 and lo < ends[i - 1]
+
+    return overlaps
+
+
+_ADDRESS_SPACE = 1 << 64
+
+
+def _byte_ranges(node, lo, hi, value=None, left=0, right=_ADDRESS_SPACE):
+    """Query (None) or assign a half-open interval in a sparse 64-bit radix tree.
+
+    Uniform subtrees are booleans. An overwrite retires a covered subtree in
+    one operation, and only the two boundary paths can require descent.
+    """
+    if type(node) is bool and (value is None or node is value):
+        return node
+    if lo <= left and right <= hi:
+        return True if value is None else value
+    a, b = (node, node) if type(node) is bool else node
+    mid = (left + right) // 2
+    if value is None:
+        return ((lo < mid and _byte_ranges(a, lo, hi, None, left, mid))
+                or (hi > mid and _byte_ranges(b, lo, hi, None, mid, right)))
+    if lo < mid:
+        a = _byte_ranges(a, lo, hi, value, left, mid)
+    if hi > mid:
+        b = _byte_ranges(b, lo, hi, value, mid, right)
+    return a if a is b else (a, b)
+
+
+class _Ranges(list):
+    """Keep the common ascending, disjoint staging ranges searchable."""
+    ordered = True
+    indexed = 0
+    tree = False
+
+    def append(self, interval):
+        if self and interval[0] < self[-1][1]:
+            self.ordered = False
+        super().append(interval)
+
+    def extend(self, intervals):
+        for interval in intervals:
+            self.append(interval)
+
+    def overlaps(self, lo, hi):
+        if not self.ordered:
+            # Broadcast readers in a wide wave often bind the same bytes.
+            # A hit on the latest binding needs no index construction.
+            if self and lo < self[-1][1] and self[-1][0] < hi:
+                return True
+            # Avoid paying for an index on small lists or never-queried stages.
+            if len(self) <= 16:
+                return any(lo < end and start < hi for start, end in self)
+            for i in range(self.indexed, len(self)):
+                if not i or self[i] != self[i - 1]:
+                    self.tree = _byte_ranges(self.tree, *self[i], True)
+            self.indexed = len(self)
+            return _byte_ranges(self.tree, lo, hi)
+        i = bisect_left(self, (hi,))
+        return i > 0 and lo < self[i - 1][1]
+
+
+class BufferEffects:
+    """Half-open byte intervals for one operation, epoch or outstanding stage."""
+
+    def __init__(self):
+        self.reads: dict[int, list[tuple[int, int]]] = {}
+        self.writes: dict[int, list[tuple[int, int]]] = {}
+
+    def add_binding(self, slot: BufferSlot, binding: BufferBinding, *, expanded=None):
+        for start, end, mode, part in expand_binding_effects(slot, binding):
+            ranges = self.reads if mode is AccessMode.READ else self.writes
+            ranges.setdefault(slot.slot_id, []).append((start, end))
+            if expanded is not None:
+                expanded.append((slot.slot_id, start, end, mode, part))
+
+    def extend(self, other):
+        for target, source in ((self.reads, other.reads), (self.writes, other.writes)):
+            for slot, intervals in source.items():
+                target.setdefault(slot, _Ranges()).extend(intervals)
+
+    def hazards(self, prior):
+        """Return slots with outstanding write and read hazards respectively."""
+        def intersects(left, right):
+            if len(left) > len(right):
+                left, right = right, left
+            if isinstance(right, _Ranges):
+                return any(right.overlaps(lo, hi) for lo, hi in left)
+            if len(left) == 1:
+                lo, hi = left[0]
+                return any(lo < end and start < hi for start, end in right)
+            overlaps = _interval_lookup(left)
+            return any(overlaps(lo, hi) for lo, hi in right)
+
+        def overlap(current, previous):
+            return {slot for slot in current.keys() & previous.keys()
+                    if intersects(current[slot], previous[slot])}
+
+        return (overlap(self.reads, prior.writes) | overlap(self.writes, prior.writes),
+                overlap(self.writes, prior.reads))
+
+    def retire_overlapping(self, consumer):
+        """Retire only outstanding intervals that actually conflict with consumer."""
+        def prune(outstanding, accessed):
+            for slot in list(outstanding.keys() & accessed.keys()):
+                overlaps = _interval_lookup(accessed[slot])
+                kept = [(start, end) for start, end in outstanding[slot]
+                        if not overlaps(start, end)]
+                if kept:
+                    outstanding[slot] = kept
+                else:
+                    del outstanding[slot]
+
+        all_accessed = BufferEffects()
+        all_accessed.extend(consumer)
+        combined = {slot: all_accessed.reads.get(slot, []) + all_accessed.writes.get(slot, [])
+                    for slot in all_accessed.reads.keys() | all_accessed.writes.keys()}
+        prune(self.writes, combined)
+        prune(self.reads, consumer.writes)
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimePair:
+    """The two full-domain writes justified by one visible classifier."""
+    epoch_id: int
+    source_op_id: str
+    domain: str
+    slot_id: int
+    writers: tuple[str, str]
+    lo: int
+    hi: int
+
+    def check_scope(self, epoch_id, proofs):
+        proof = proofs.get((self.domain, self.slot_id))
+        require(self.epoch_id == epoch_id and proof is not None and proof.run_length_owners
+                and self.source_op_id == proof.source_op_id and self.lo == proof.base_offset
+                and self.hi == self.lo + proof.nbytes, "stale runtime authorization")
+
+    def matches(self, op_id, slot_id, lo, hi, mode, part):
+        return (mode is AccessMode.WRITE and part is not None and _valid_partition(part)
+                and part[0] == self.domain
+                and slot_id == self.slot_id and lo == self.lo and hi == self.hi
+                and part[1] in (0, 1) and self.writers[part[1]] == op_id)
+
+
+def _partition_slot(slots, slot_id):
+    require(type(slot_id) is int and slot_id >= 0
+            and (slot_id in slots if isinstance(slots, Mapping) else slot_id < len(slots)),
+            "invalid slot index")
+    return slots[slot_id]
+
+
+def epoch_partition_proofs(slots, epoch, *, line_bytes=128, prior_op_ids=None):
+    require(type(epoch.partition_proofs) is tuple, "expected partition proof tuple")
+    proofs = {}
+    for proof in epoch.partition_proofs:
+        require(type(proof) is PartitionProof, "invalid partition proof")
+        verify_partition_proof(proof, _partition_slot(slots, proof.slot_id), line_bytes=line_bytes,
+                               prior_op_ids=prior_op_ids)
+        key = proof.domain, proof.slot_id
+        require(key not in proofs, "duplicate partition proof")
+        proofs[key] = proof
+    return proofs
+
+
+class RuntimeOwners:
+    """Track producer visibility and the lifetime of classified run metadata."""
+
+    def __init__(self, slots, kernels, line_bytes=128, *, rcb_slot=None):
+        self.slots = slots
+        self.kernels = kernels if isinstance(kernels, Mapping) else {k.kernel_id: k for k in kernels}
+        self.line_bytes = line_bytes
+        self.rcb_slot = rcb_slot
+        self.pending_compute = set()
+        self.pending_blit = set()
+        self.visible = set()
+        self.classifiers = {}
+        self.proofs = {}
+
+    def step(self, epoch: EpochStep) -> frozenset[RuntimePair]:
+        """Advance in tape order. Authorizations apply only to this epoch."""
+        require(type(epoch) is EpochStep and epoch.ops, "invalid or empty epoch")
+        compute = type(epoch.ops[0]) is LaunchNode
+        if compute:
+            if epoch.pre_barrier is BarrierKind.BLIT_TO_DISPATCH:
+                self.visible.update(self.pending_blit)
+                self.pending_blit.clear()
+            if epoch.pre_barrier in (BarrierKind.DEVICE_RAW, BarrierKind.BLIT_TO_DISPATCH):
+                self.visible.update(self.pending_compute)
+                self.pending_compute.clear()
+        pending = self.pending_compute if compute else self.pending_blit
+        classifier = False
+        for op in epoch.ops:
+            require(_name(op.op_id) and op.op_id not in self.visible
+                    and op.op_id not in self.pending_compute and op.op_id not in self.pending_blit,
+                    "invalid or duplicate operation")
+            pending.add(op.op_id)
+            if compute:
+                require(type(op) is LaunchNode and _name(op.kernel_id) and op.kernel_id in self.kernels,
+                        "unknown launch kernel")
+                classifier |= self.kernels[op.kernel_id].classify_cutoff is not None
+            else:
+                require(type(op) in (FillNode, CopyNode), "mixed blit and launch epoch")
+        self.proofs = epoch_partition_proofs(self.slots, epoch, line_bytes=self.line_bytes,
+                                             prior_op_ids=self.visible)
+        runtime = {key: p for key, p in self.proofs.items() if p.run_length_owners}
+        if not (runtime or self.classifiers or classifier):
+            return frozenset()
+
+        writes = BufferEffects()
+        launches = []
+        for op in epoch.ops:
+            if type(op) is LaunchNode:
+                current = BufferEffects()
+                spans = []
+                for binding in op.bindings:
+                    current.add_binding(_partition_slot(self.slots, binding.slot_id), binding,
+                                        expanded=spans)
+                if op.uses_rcb and self.rcb_slot is not None:
+                    current.add_binding(self.slots[self.rcb_slot],
+                                        BufferBinding(RCB_BUFFER_INDEX, self.rcb_slot, 0, AccessMode.READ))
+                launches.append((op, current, spans))
+                for slot, ranges in current.writes.items():
+                    writes.writes.setdefault(slot, []).extend(ranges)
+            else:
+                slot, lo = (op.slot_id, op.offset) if type(op) is FillNode else (op.dst_slot, op.dst_off)
+                writes.writes.setdefault(slot, []).append((lo, lo + op.nbytes))
+
+        # Invalidate on writes to any input or output, including a clobber
+        # by a sibling of the two masked writers.
+        for slot, (_, _, classified) in tuple(self.classifiers.items()):
+            if any(writes.hazards(classified)):
+                del self.classifiers[slot]
+        for op, current, _ in launches:
+            kernel = self.kernels[op.kernel_id]
+            cutoff = kernel.classify_cutoff
+            if cutoff is not None:
+                require(type(cutoff) is int and 1 <= cutoff <= 8 and kernel.run_owner is None
+                        and op.conditional is None
+                        and not epoch.concurrent and len(epoch.ops) == 1 and current.reads and current.writes,
+                        "expected a serial run classifier")
+                for slot in current.writes:
+                    self.classifiers[slot] = op.op_id, cutoff, current
+
+        pairs = set()
+        for key, proof in runtime.items():
+            require(compute and epoch.concurrent and self.classifiers.get(proof.slot_id, ())[:2]
+                    == (proof.source_op_id, proof.cutoff), "missing or stale runtime classifier")
+            classified = self.classifiers[proof.slot_id][2]
+            writers = {}
+            for op, current, spans in launches:
+                for slot, lo, hi, mode, tag in spans:
+                    if tag is None or (tag[0], slot) != key:
+                        continue
+                    owner = self.kernels[op.kernel_id].run_owner
+                    require(type(owner) is int and owner == tag[1] and owner not in writers
+                            and slot in current.hazards(classified)[0]
+                            and mode is AccessMode.WRITE and lo == proof.base_offset
+                            and hi == lo + proof.nbytes, "wrong runtime partition writer")
+                    writers[owner] = op.op_id
+            require(set(writers) == set(proof.partition_ids) and writers[0] != writers[1],
+                    "incomplete runtime partition")
+            pairs.add(RuntimePair(epoch.epoch_id, proof.source_op_id, proof.domain, proof.slot_id,
+                                  (writers[0], writers[1]), proof.base_offset,
+                                  proof.base_offset + proof.nbytes))
+        return frozenset(pairs)

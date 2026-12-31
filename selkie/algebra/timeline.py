@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Literal, get_args
 
 from selkie.algebra.fidelity import SlotSlice
 from selkie.algebra.resource_fabric import MemoryTier, ResourceFabricGraph, Scope
+from selkie.algebra.ring import RingProtocol, verify_ring_credits
 
 if TYPE_CHECKING:
     from selkie.dsl import WorkWindow
@@ -784,10 +785,13 @@ def synthesize_two_phase_pair(
 
 def synthesize_ring_strategy(
     fabric: ResourceFabricGraph, *, barrier_step_us: float, ring_step_us: float,
+    protocol: RingProtocol | None = None,
 ) -> tuple[str, float]:
     """A persistent ring needs device-wide progress and a strict cost win."""
     _check_duration("barrier_step_us", barrier_step_us)
     _check_duration("ring_step_us", ring_step_us)
+    if protocol is not None:
+        verify_ring_credits(protocol)
     engine = _schedule_engine(fabric)
     if engine.forward_progress_scope == Scope.DEVICE and ring_step_us < barrier_step_us:
         return "persistent_ring", ring_step_us

@@ -21,6 +21,7 @@ WORK = Path(os.environ.get("SELKIE_STAGE_DIR", "selkie_stage"))
 BASE_REVISION = "160ca3fa1f5bfa18956f89642beb356b28fc3d3f"
 CUDA = "backends/cuda_cute/"
 EXTRA = r"experiments/|metal4/|apple_ane/|cpu_sme/|tpu_pallas/|reviews/|workers/|results/|\.md\b|_results\.json"
+_LAYOUT_LEAVES = ("algebra/layout", "algebra/ring")
 CORE = (
     "_schedule",
     "contracts",
@@ -30,6 +31,7 @@ CORE = (
     "regions",
     "verifier_core",
     "algebra/fidelity",
+    *_LAYOUT_LEAVES,
     "lower/counters",
     "lower/plan",
     "lower/physical_ir",
@@ -171,10 +173,11 @@ def _add_numcheck(files, source, extract):
     files["autodiff.py"] = "import math\nimport numpy as np\nfrom .ops import OpKind\n" + oracle
 
 
-def manifest(source=source, *, numcheck=True):
+def manifest(source=source, *, numcheck=True, include_layout=True):
     extract = partial(select, read=source)
+    core = CORE if include_layout else tuple(name for name in CORE if name not in _LAYOUT_LEAVES)
     files = {
-        x + ".py": source(x + ".py") for x in (*CORE, *(CUDA + k for k in GENERIC))
+        x + ".py": source(x + ".py") for x in (*core, *(CUDA + k for k in GENERIC))
     }
     for package in ("", "lower/", "algebra/", "backends/", CUDA):
         files[package + "__init__.py"] = ""
@@ -310,7 +313,13 @@ def base_manifest():
             ["git", "show", f"{BASE_REVISION}:selkie/{path}"], cwd=ROOT
         ).decode()
 
-    return manifest(read, numcheck=False)
+    # Older pinned revisions precede both leaves. Never populate a frozen
+    # snapshot with working-tree bytes, even for newly introduced modules.
+    paths = ["selkie/" + name + ".py" for name in _LAYOUT_LEAVES]
+    present = subprocess.check_output(
+        ["git", "ls-tree", "--name-only", BASE_REVISION, "--", *paths], cwd=ROOT, text=True
+    )
+    return manifest(read, numcheck=False, include_layout=bool(present))
 
 
 def snapshot(work):
@@ -335,10 +344,14 @@ def frozen(work, allowed):
     audit = gate(root)
     hashes = json.loads((work / "base_manifest.json").read_text())
     expected = {k: hashlib.sha256(v).hexdigest() for k, v in base_manifest().items()}
-    if hashes != expected or set(hashes) != set(allowed):
+    leaves = {"selkie/" + name + ".py" for name in _LAYOUT_LEAVES}
+    if hashes != expected or (set(hashes) | leaves) != set(allowed):
         raise ValueError("baseline manifest mismatch")
+    for path in leaves - hashes.keys():
+        if allowed[path] != source(path.removeprefix("selkie/")).encode():
+            raise ValueError("candidate layout dependency changed")
     files = {}
-    for path in allowed:
+    for path in hashes:
         src = root / path
         if src.is_symlink() or src.resolve() != src:
             raise ValueError("unsafe baseline")

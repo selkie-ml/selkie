@@ -37,6 +37,7 @@ from ..verifier import (
 )
 from .checkpointing import prune_dead_checkpoint_saves, solve_remat
 from .causal_slice import TemplateQuotient, _slice_quotient, quotient_model_for_templates
+from .rewrite_search import bounded_proposals, select_owner_witnesses
 
 
 def cost_profile_from_target(profile=SYNTHETIC_M5U_PROFILE) -> SiliconCostProfile:
@@ -242,8 +243,19 @@ def expose_algebraic_dead_work(
             "invalid algebraic exposure policy or target")
     verify_causal_slice_soundness(spec, sliced_plan, sliced_plan.contract, sliced_plan.certificate)
     index = _build_algebraic_index(spec, sliced_plan)
-    selected, sizes = [], index.alloc.copy()
-    for witness in propose(index, policy, allow_real_exact_bounded_fp=allow_real_exact_bounded_fp):
+    sections = (spec.pre_ops, *(v.ops for v in spec.visits), spec.post_ops)
+    owners = {op.op_id: i for i, ops in enumerate(sections) for op in ops}
+
+    def section(w):
+        # Match the ownership used by _lift_witnesses. Unknown proposals share one budget.
+        ops = getattr(w, "before_ops", ()) if type(w) is AlgebraicRewriteWitness else ()
+        if type(ops) is tuple and ops and type(ops[0]) is str:
+            return owners.get(ops[0])
+        return None
+
+    admitted = []
+    proposals = propose(index, policy, allow_real_exact_bounded_fp=allow_real_exact_bounded_fp)
+    for witness in bounded_proposals(proposals, key=section):
         try:
             _, receipt = verify_algebraic_rewrite_local(
                 spec, sliced_plan, policy, cost_profile, witness, _index=index,
@@ -251,7 +263,11 @@ def expose_algebraic_dead_work(
             )
         except VerificationError:
             continue
-        selected.append(replace(witness, cost_gate=receipt))
+        admitted.append(replace(witness, cost_gate=receipt))
+    selected = select_owner_witnesses(admitted, key=section,
+                                      allow_real_exact_bounded_fp=allow_real_exact_bounded_fp)
+    sizes = index.alloc.copy()
+    for witness in selected:
         if witness.slot:
             sizes[witness.slot] = witness.capacity
 

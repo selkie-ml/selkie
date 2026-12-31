@@ -16,153 +16,20 @@ from ..verifier import (
     verify_algebraic_exposure_soundness, verify_static_isolation, verify_causal_slice_soundness,
     verify_codec_provenance_receipts, verify_execution_plan_static_isolation,
 )
-from ..verifier_core import _coverage
+from ..verifier_core import _coverage, numeric_storage
 from .execution_ir import (
     MAX_DATA_BINDINGS, RCB_ALIGN, RCB_BUFFER_INDEX, RCB_FLAG_COUPLED,
     RCB_FLAG_LOGITS, RCB_INACTIVE_ANC, RCB_INACTIVE_TOKEN, RCB_SIZE, RCB_STRUCT_FORMAT,
     BarrierKind, BoundedConditional, BufferBinding, BufferSlot, ByteSpan, CopyNode, CudaResources,
     EpochStep, FillNode, GridPolicy, KernelArtifactRef, LaunchNode, PartitionProof, RoundControlBlock,
-    StorageClass, _BUCKETS, _check_width, _disjoint_by_proof, _name, _positive,
+    BufferEffects, RuntimeOwners, StorageClass, _ADDRESS_SPACE, _BUCKETS, _Ranges, _byte_ranges,
+    _check_width, _disjoint_by_proof, _name, _positive, epoch_partition_proofs,
     _span_partition_certified, _valid_partition, expand_binding_effects, make_rcb, verify_partition_proof,
 )
 from .physical_ir import PhysicalPlan, encoder_windows
 
 
 RCB_FLAG_DRAFT_ENABLED = 4
-
-
-def _interval_lookup(intervals):
-    """Index a union without merging the original, independently retired accesses."""
-    starts, ends = [], []
-    for lo, hi in sorted(intervals):
-        if ends and lo <= ends[-1]:
-            ends[-1] = max(hi, ends[-1])
-        else:
-            starts.append(lo)
-            ends.append(hi)
-
-    def overlaps(lo, hi):
-        i = bisect_left(starts, hi)
-        return i > 0 and lo < ends[i - 1]
-
-    return overlaps
-
-
-_ADDRESS_SPACE = 1 << 64
-
-
-def _byte_ranges(node, lo, hi, value=None, left=0, right=_ADDRESS_SPACE):
-    """Query (None) or assign a half-open interval in a sparse 64-bit radix tree.
-
-    Uniform subtrees are booleans. An overwrite retires a covered subtree in
-    one operation, and only the two boundary paths can require descent.
-    """
-    if type(node) is bool and (value is None or node is value):
-        return node
-    if lo <= left and right <= hi:
-        return True if value is None else value
-    a, b = (node, node) if type(node) is bool else node
-    mid = (left + right) // 2
-    if value is None:
-        return ((lo < mid and _byte_ranges(a, lo, hi, None, left, mid))
-                or (hi > mid and _byte_ranges(b, lo, hi, None, mid, right)))
-    if lo < mid:
-        a = _byte_ranges(a, lo, hi, value, left, mid)
-    if hi > mid:
-        b = _byte_ranges(b, lo, hi, value, mid, right)
-    return a if a is b else (a, b)
-
-
-class _Ranges(list):
-    """Keep the common ascending, disjoint staging ranges searchable."""
-    ordered = True
-    indexed = 0
-    tree = False
-
-    def append(self, interval):
-        if self and interval[0] < self[-1][1]:
-            self.ordered = False
-        super().append(interval)
-
-    def extend(self, intervals):
-        for interval in intervals:
-            self.append(interval)
-
-    def overlaps(self, lo, hi):
-        if not self.ordered:
-            # Broadcast readers in a wide wave often bind the same bytes.
-            # A hit on the latest binding needs no index construction.
-            if self and lo < self[-1][1] and self[-1][0] < hi:
-                return True
-            # Avoid paying for an index on small lists or never-queried stages.
-            if len(self) <= 16:
-                return any(lo < end and start < hi for start, end in self)
-            for i in range(self.indexed, len(self)):
-                if not i or self[i] != self[i - 1]:
-                    self.tree = _byte_ranges(self.tree, *self[i], True)
-            self.indexed = len(self)
-            return _byte_ranges(self.tree, lo, hi)
-        i = bisect_left(self, (hi,))
-        return i > 0 and lo < self[i - 1][1]
-
-
-class BufferEffects:
-    """Half-open byte intervals for one operation, epoch or outstanding stage."""
-
-    def __init__(self):
-        self.reads: dict[int, list[tuple[int, int]]] = {}
-        self.writes: dict[int, list[tuple[int, int]]] = {}
-
-    def add_binding(self, slot: BufferSlot, binding: BufferBinding, *, expanded=None):
-        for start, end, mode, part in expand_binding_effects(slot, binding):
-            ranges = self.reads if mode is AccessMode.READ else self.writes
-            ranges.setdefault(slot.slot_id, []).append((start, end))
-            if expanded is not None:
-                expanded.append((slot.slot_id, start, end, mode, part))
-
-    def extend(self, other):
-        for target, source in ((self.reads, other.reads), (self.writes, other.writes)):
-            for slot, intervals in source.items():
-                target.setdefault(slot, _Ranges()).extend(intervals)
-
-    def hazards(self, prior):
-        """Return slots with outstanding write and read hazards respectively."""
-        def intersects(left, right):
-            if len(left) > len(right):
-                left, right = right, left
-            if isinstance(right, _Ranges):
-                return any(right.overlaps(lo, hi) for lo, hi in left)
-            if len(left) == 1:
-                lo, hi = left[0]
-                return any(lo < end and start < hi for start, end in right)
-            overlaps = _interval_lookup(left)
-            return any(overlaps(lo, hi) for lo, hi in right)
-
-        def overlap(current, previous):
-            return {slot for slot in current.keys() & previous.keys()
-                    if intersects(current[slot], previous[slot])}
-
-        return (overlap(self.reads, prior.writes) | overlap(self.writes, prior.writes),
-                overlap(self.writes, prior.reads))
-
-    def retire_overlapping(self, consumer):
-        """Retire only outstanding intervals that actually conflict with consumer."""
-        def prune(outstanding, accessed):
-            for slot in list(outstanding.keys() & accessed.keys()):
-                overlaps = _interval_lookup(accessed[slot])
-                kept = [(start, end) for start, end in outstanding[slot]
-                        if not overlaps(start, end)]
-                if kept:
-                    outstanding[slot] = kept
-                else:
-                    del outstanding[slot]
-
-        all_accessed = BufferEffects()
-        all_accessed.extend(consumer)
-        combined = {slot: all_accessed.reads.get(slot, []) + all_accessed.writes.get(slot, [])
-                    for slot in all_accessed.reads.keys() | all_accessed.writes.keys()}
-        prune(self.writes, combined)
-        prune(self.reads, consumer.writes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,16 +129,7 @@ def _slot(plan, index):
 def _epoch_partition_proofs(
     plan, epoch, *, line_bytes=128, prior_op_ids=None,
 ) -> dict[tuple[str, int], PartitionProof]:
-    require(type(epoch.partition_proofs) is tuple, "expected partition proof tuple")
-    proofs = {}
-    for proof in epoch.partition_proofs:
-        require(type(proof) is PartitionProof, "invalid partition proof")
-        verify_partition_proof(proof, _slot(plan, proof.slot_id), line_bytes=line_bytes,
-                               prior_op_ids=prior_op_ids)
-        key = proof.domain, proof.slot_id
-        require(key not in proofs, "duplicate partition proof")
-        proofs[key] = proof
-    return proofs
+    return epoch_partition_proofs(plan.slots, epoch, line_bytes=line_bytes, prior_op_ids=prior_op_ids)
 
 
 def _cuda_arch(profile):
@@ -398,13 +256,17 @@ def _blit_effects(plan, op, effects):
     return dst
 
 
-def _check_concurrent_ranges(plan, launches, proofs, line_bytes=None):
+def _check_concurrent_ranges(plan, launches, proofs, line_bytes=None, *, pairs=(), epoch_id=None):
     """Sweep bytes (read/read exempt) or writer lines (atomic/atomic exempt)."""
+    for pair in pairs:
+        pair.check_scope(epoch_id, proofs)
     events = {}
     for name, spans in launches:
         for slot_id, lo, hi, mode, part in spans:
+            pair = None
             if part is not None:
-                require(_span_partition_certified(slot_id, lo, hi, part, proofs),
+                pair = next((p for p in pairs if p.matches(name, slot_id, lo, hi, mode, part)), None)
+                require(pair is not None or _span_partition_certified(slot_id, lo, hi, part, proofs),
                         "uncertified span partition")
             if line_bytes is None:
                 first, stop = lo, hi
@@ -416,32 +278,33 @@ def _check_concurrent_ranges(plan, launches, proofs, line_bytes=None):
                 shared = mode is AccessMode.ATOMIC_ADD
             group = events.setdefault(slot_id, [])
             # A unique index keeps repeated spans independent and avoids sorting tags.
-            entry = (len(group), name, shared, (lo, hi, part))
+            entry = (len(group), name, shared, (lo, hi, part), pair)
             group.append((first, True, entry))
             group.append((stop, False, entry))
 
     for slot_id, group in events.items():
         active, exclusive = {}, {}
-        for _, entering, (index, name, shared, span) in sorted(group):
+        for _, entering, (index, name, shared, span, pair) in sorted(group):
             if entering:
                 peers = exclusive if shared else active
                 for other, prior in peers.items():
                     if other == name:
                         continue
-                    for previous in prior.values():
-                        require(_disjoint_by_proof(slot_id, *span, *previous, proofs),
+                    for previous, prior_pair in prior.values():
+                        require(pair is not None and pair == prior_pair
+                                or _disjoint_by_proof(slot_id, *span, *previous, proofs),
                                 "conflicting concurrent bindings" if line_bytes is None else
                                 f"concurrent writes share a cache line on {plan.slots[slot_id].name}")
             for table in ((active,) if shared else (active, exclusive)):
                 if entering:
-                    table.setdefault(name, {})[index] = span
+                    table.setdefault(name, {})[index] = span, pair
                 else:
                     del table[name][index]
                     if not table[name]:
                         del table[name]
 
 
-def _check_cache_lines(plan, epoch, line_bytes, proofs=None):
+def _check_cache_lines(plan, epoch, line_bytes, proofs=None, *, pairs=()):
     """Disallow false sharing between distinct, non-disjoint writers."""
     if proofs is None:
         proofs = _epoch_partition_proofs(plan, epoch, line_bytes=line_bytes)
@@ -451,7 +314,8 @@ def _check_cache_lines(plan, epoch, line_bytes, proofs=None):
             for span in expand_binding_effects(plan.slots[b.slot_id], b):
                 yield b.slot_id, *span
 
-    _check_concurrent_ranges(plan, ((op.op_id, writers(op)) for op in epoch.ops), proofs, line_bytes)
+    _check_concurrent_ranges(plan, ((op.op_id, writers(op)) for op in epoch.ops), proofs,
+                             line_bytes, pairs=pairs, epoch_id=epoch.epoch_id)
 
 
 def _launch_effects(plan, epoch, kernels, effects, proofs, *, profile=None):
@@ -563,8 +427,7 @@ def _schedule(plan, kernels, *, building=False, auto_barriers=False, cache_line_
     require(type(plan.epochs) is tuple and plan.epochs, "expected nonempty epoch tuple")
     require(cache_line_bytes is None or _positive(cache_line_bytes), "invalid cache line size")
     seen_op_ids = set()
-    pending_compute_ops, pending_blit_ops, visible_op_ids = set(), set(), set()
-    classifiers = {}
+    owners = RuntimeOwners(plan.slots, kernels, cache_line_bytes or 128, rcb_slot=plan.rcb_slot)
     dispatches_for_compute, dispatches_for_blit = BufferEffects(), BufferEffects()
     # Dependent launches only retire participating producers. Preserve byte
     # ranges separately even when two launches share an allocation.
@@ -627,7 +490,7 @@ def _schedule(plan, kernels, *, building=False, auto_barriers=False, cache_line_
         comp_w, comp_r = effects.hazards(dispatches_for_compute if compute else dispatches_for_blit)
         barrier = epoch.pre_barrier
         if conditional or after_conditional:
-            required = (BarrierKind.BLIT_TO_DISPATCH if compute and pending_blit_ops
+            required = (BarrierKind.BLIT_TO_DISPATCH if compute and owners.pending_blit
                         else BarrierKind.DEVICE_RAW)
             if auto_barriers and barrier is not BarrierKind.PDL_OVERLAP:
                 barrier = required
@@ -658,52 +521,11 @@ def _schedule(plan, kernels, *, building=False, auto_barriers=False, cache_line_
                 slots = tuple(sorted(set(epoch.barrier_slots) | blit_w | blit_r | comp_w | comp_r))
                 epoch = replace(epoch, pre_barrier=barrier, barrier_slots=slots)
 
-        if compute:
-            if barrier is BarrierKind.BLIT_TO_DISPATCH:
-                visible_op_ids.update(pending_blit_ops)
-                pending_blit_ops.clear()
-            if barrier in (BarrierKind.DEVICE_RAW, BarrierKind.BLIT_TO_DISPATCH):
-                visible_op_ids.update(pending_compute_ops)
-                pending_compute_ops.clear()
-        # A later write to the run boundaries or the classification output
-        # invalidates the witness even if its producer is still visible.
-        if classifiers:
-            writes = BufferEffects()
-            writes.writes = effects.writes
-            for slot, (_, _, classified) in tuple(classifiers.items()):
-                if any(writes.hazards(classified)):
-                    del classifiers[slot]
-        if compute:
-            for op, (_, current) in zip(epoch.ops, launches):
-                cutoff = kernels[op.kernel_id].classify_cutoff
-                if cutoff is not None:
-                    require(not epoch.concurrent and current.reads and current.writes,
-                            "expected a serial run classifier")
-                    for slot in current.writes:
-                        classifiers[slot] = op.op_id, cutoff, current
-        proofs = _epoch_partition_proofs(plan, epoch, line_bytes=cache_line_bytes or 128,
-                                         prior_op_ids=visible_op_ids)
-        for key, proof in proofs.items():
-            if not proof.run_length_owners:
-                continue
-            require(compute and epoch.concurrent
-                    and classifiers.get(proof.slot_id, ())[:2] == (proof.source_op_id, proof.cutoff),
-                    "missing or stale runtime classifier")
-            classified = classifiers[proof.slot_id][2]
-            owners = set()
-            for op, (_, spans), (_, current) in zip(epoch.ops, ranges, launches):
-                for slot, lo, hi, mode, tag in spans:
-                    if tag is not None and (tag[0], slot) == key:
-                        require(kernels[op.kernel_id].run_owner == tag[1]
-                                and slot in current.hazards(classified)[0]
-                                and mode is AccessMode.WRITE and lo == proof.base_offset
-                                and hi == lo + proof.nbytes, "wrong runtime partition writer")
-                        owners.add(tag[1])
-            require(owners == set(proof.partition_ids), "incomplete runtime partition")
+        pairs = owners.step(epoch)
         if compute and epoch.concurrent:
-            _check_concurrent_ranges(plan, ranges, proofs)
+            _check_concurrent_ranges(plan, ranges, owners.proofs, pairs=pairs, epoch_id=epoch.epoch_id)
             if cache_line_bytes is not None:
-                _check_cache_lines(plan, epoch, cache_line_bytes, proofs)
+                _check_cache_lines(plan, epoch, cache_line_bytes, owners.proofs, pairs=pairs)
             ordered = order_concurrent_ops(epoch.ops)
             require(building or ordered == epoch.ops, "concurrent launches must be small-grid-first")
             epoch = replace(epoch, ops=ordered)
@@ -732,7 +554,6 @@ def _schedule(plan, kernels, *, building=False, auto_barriers=False, cache_line_
             for opted_in, current in launches:
                 (pdl_for_compute if opted_in else dispatches_for_compute).extend(current)
             dispatches_for_blit.extend(effects)
-            pending_compute_ops.update(epoch_ids)
         else:
             require(not (blit_w or comp_w) or visible, "RAW/WAW hazard requires device visibility")
             require(not (blit_r or comp_r) or barrier is not BarrierKind.NONE,
@@ -746,7 +567,6 @@ def _schedule(plan, kernels, *, building=False, auto_barriers=False, cache_line_
                 dispatches_for_blit.reads.clear()
             blits_for_blit.extend(effects)
             blits_for_compute.extend(effects)
-            pending_blit_ops.update(epoch_ids)
         seen_op_ids.update(epoch_ids)
         yield epoch
 
@@ -823,7 +643,9 @@ def verify_shared_prefix_ro(plan: ExecutionPlan, shared_prefix_slots=(), *,
         protected = verify_codec_provenance_receipts(
             codec_receipts, expected=expected_codec_receipts, alias_sets=aliases)
         for receipt in codec_receipts:
-            _slot(plan, receipt.slot_id)
+            slot = _slot(plan, receipt.slot_id)
+            require({numeric_storage(slot.dtype), numeric_storage(receipt.codec_name)}
+                    != {"e4m3fn", "e4m3fnuz"}, "FP8 receipt changes physical format")
         prefix.update(protected)
     if not prefix:
         return

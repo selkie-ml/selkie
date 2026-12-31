@@ -8,6 +8,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from ....algebra.layout import check_memory_bounds, tpu_dense_vmem_bytes
 from ....lower.tpu_schedule import load_tpu_v1
 from .primitives import tile_size
 
@@ -172,18 +173,8 @@ def _resolve_tiles(m, n, k, fused, arch, tile_m, tile_n, tile_k, split_k, vmem_b
     if (any(type(v) is not int or v < 1 for v in (rows, tn, tk))
             or rows % 8 or tn % 128 or tk % 128):
         raise ValueError("expected positive (8,128,128)-aligned dense TPU tiles")
-    limit = table.max_vmem_limit_bytes
-    if vmem_budget is not None:
-        limit = min(limit, vmem_budget)
-    kp = k + (-k % (tk * split_k))
-    # Only the single-split kernel carries quantization or scale metadata.
-    carrier = fused and split_k == 1
-    blocks = rows * (4*kp if carrier else tk) + tk*tn + 4*rows*tn
-    if scaled and split_k == 1:
-        blocks += 4 * (8*tn + (0 if carrier else rows*128))
-    scratch_bytes = 4*rows*tn + (rows*(kp + 4*128) if carrier else 0)
-    if 2*blocks + scratch_bytes > limit:
-        raise ValueError("dense TPU operands exceed the VMEM limit")
+    actual = tpu_dense_vmem_bytes(rows, tn, tk, k, split_k, scaled=scaled, fused=fused)
+    check_memory_bounds(actual, configured=table.max_vmem_limit_bytes, reservation=vmem_budget)
     return rows, tn, tk
 
 

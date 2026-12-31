@@ -1,4 +1,5 @@
 """Standalone NVRTC sources for SM103a."""
+from selkie.algebra.layout import Swizzle, check_b300_smem_bounds, check_b300_tmem_bounds
 
 CLUSTER_PROBE = r"""
 extern "C" __global__ void __cluster_dims__(2,1,1) probe_pair(int *out) {
@@ -341,6 +342,15 @@ def tma_smem(codec, stages, width, depth, group=1, early=False, direct=False):
     return size
 
 
+def tensor_map_swizzle(box_bytes, box_rows, mode):
+    """Match the K-major tensor map's 16-byte atom and swizzle mode."""
+    if box_rows not in (128, 256) or (box_bytes, mode) not in ((64, 2), (128, 3)):
+        raise ValueError("invalid tensor map box or swizzle mode")
+    swizzle = Swizzle.from_cute(mode, 4, 3)
+    swizzle.validate_atom_bits(128)
+    return swizzle
+
+
 def tma_source(codec, stages=4, width=128, depth=2, group=1, early=False, direct=False):
     """Launch 64 producer/MMA threads and 128 or 256 epilogue threads.
 
@@ -349,8 +359,11 @@ def tma_source(codec, stages=4, width=128, depth=2, group=1, early=False, direct
     The last axes hold lane, row quartet member, and K group within an MMA.
     """
     shared = tma_smem(codec, stages, width, depth, group, early, direct)
-    if shared + 1024 > 232448:
-        raise ValueError("TMA tile exceeds the shared memory budget")
+    check_b300_smem_bounds(shared)
+    if codec == "nvfp4":
+        check_b300_tmem_bounds(2 if width == 128 else 1, width, stages, depth)
+    for rows in (128, width // group):
+        tensor_map_swizzle(64 * depth, rows, 3 if depth == 2 else 2)
     load = 128 if early else 16
     registers = ",".join(f"%{i}" for i in range(load))
     outputs = ",".join(f'"=f"(v[{i}])' for i in range(load))

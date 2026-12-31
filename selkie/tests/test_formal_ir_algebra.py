@@ -727,7 +727,9 @@ def test_zero_chip_vendor_sdk_literals_in_algebra():
     )
     algebra_dir = Path(__file__).resolve().parents[1] / "algebra"
     files = sorted(algebra_dir.glob("*.py"))
-    assert {p.name for p in files} == {"__init__.py", "fidelity.py", "resource_fabric.py", "timeline.py", "verify.py"}
+    assert {p.name for p in files} == {
+        "__init__.py", "fidelity.py", "layout.py", "resource_fabric.py", "ring.py", "timeline.py", "verify.py",
+    }
     for path in files:
         hits = forbidden.findall(path.read_text(encoding="utf-8"))
         assert not hits, f"forbidden literals in {path.name}: {hits}"

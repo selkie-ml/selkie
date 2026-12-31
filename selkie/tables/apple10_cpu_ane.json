@@ -14,7 +14,11 @@
       "marginal_conc_kappa": 0.5711,
       "retention": [0.8262, 0.9112],
       "cast_gbs": 454.2,
-      "iosurf_lock_us": 3.5
+      "iosurf_lock_us": 3.5,
+      "handoff_us": 18.53,
+      "roundtrip_us": 37.36,
+      "handoff_source": "metal4_warm",
+      "use_handoff_proxy": false
     },
     "engines": [
       {

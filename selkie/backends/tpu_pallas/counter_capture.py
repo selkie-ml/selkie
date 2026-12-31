@@ -14,7 +14,7 @@ import struct
 import tempfile
 from typing import Any
 
-from ...counters import CaptureMode, CounterGranularity, KernelCounterRecord
+from ...counters import CaptureMode, CounterGranularity, KernelCounterRecord, normalize_record
 
 __all__ = ("normalize_xprof_op", "parse_xprof_trace", "decode_xspace_pb",
            "capture_live_xprof_trace", "extract_host_stall_summary")
@@ -148,8 +148,8 @@ def normalize_xprof_op(
         if val is not None:
             extra_metrics.append((key, float(val)))
 
-    return KernelCounterRecord(
-        op_name=name, kernel_family=family, vendor="google", capture_mode=entry["capture_mode"],
+    return normalize_record(
+        "tpu_pallas", op_name=name, kernel_family=family, capture_mode=entry["capture_mode"],
         granularity=granularity, gpu_us=gpu_us, perturbation_pct=entry["perturbation_pct"],
         op_ids=tuple(op_ids),
         working_set_bytes=eff_ws, graph_working_set_bytes=eff_gws,

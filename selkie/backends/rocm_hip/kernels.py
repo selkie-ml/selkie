@@ -3,8 +3,47 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 
 import numpy as np
+
+from selkie.algebra.layout import Swizzle, bank_conflict_degree
+
+
+X_SWIZZLE = Swizzle.from_cute(3, 4, 3)
+
+
+def panel_slot(pair, fragment):
+    return pair * 16 + (fragment % 2) * 8 + ((fragment // 2) ^ (pair % 8))
+
+
+def ping_slot(pair, fragment):
+    return (pair // 8) * 64 + (panel_slot(pair % 4, fragment) ^ (pair & 4))
+
+
+@cache
+def validate_lds_variant(variant):
+    """Check the two row-pair permutations and the float4 staging permutation."""
+    if variant not in (0, 1, 2):
+        raise ValueError("unknown LDS variant")
+    if not variant:
+        return
+    X_SWIZZLE.validate_atom_bits(128)
+    for i in range(64):
+        if X_SWIZZLE(i * 128) != (i ^ (i >> 3)) * 128:
+            raise ValueError("invalid vector staging swizzle")
+    # Each pair holds two interleaved fragments. Ping folds pair bit 2
+    # into the vector slot while retaining both halves of the row pair.
+    for slot, count in ((panel_slot, 16), (ping_slot, 8))[:variant]:
+        offsets = {slot(p, f) for p in range(16) for f in range(count)}
+        if offsets != set(range(16 * count)):
+            raise ValueError("invalid LDS slot permutation")
+        for f in range(count):
+            phase = [slot(p, f) * 16 for p in range(8)]
+            if bank_conflict_degree(phase) != 1 or any(
+                    a % 128 != X_SWIZZLE((p * 8 + f // 2) * 128) // 8 % 128
+                    for p, a in enumerate(phase)):
+                raise ValueError("conflicting LDS row-pair phase")
 
 
 def fp8_decode(codes):
@@ -337,6 +376,9 @@ class Launch:
 
 def _layout(name, a, variants=()):
     """Return launch sequence, output shapes, scratch shapes and logical operation count."""
+    if name in (*GEMMS, Q4, MOE):
+        for variant in variants:
+            validate_lds_variant(variant)
     m = len(a["q" if name in (DELTA, ATTN) else "x"]) - _PAD
     if name in (*GEMMS, Q4):
         n, k = len(a["w"]), a["x"].shape[1]
@@ -457,6 +499,8 @@ class Prepared:
         return step.dims
 
     def launch(self, variant):
+        if self.name in (*GEMMS, Q4, MOE):
+            validate_lds_variant(variant)
         pointers = self.pointers
         if variant == 2 and self.panels:
             pointers = pointers.copy()
