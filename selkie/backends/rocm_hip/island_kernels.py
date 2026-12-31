@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import prod
 
-GFX942_MAX_LDS_BYTES = 65_536
+GFX942_MAX_LDS_BYTES = 32_768  # Safe min_occ=2 LDS cap (Gate R 1.53x cliff at 48-64 KiB)
 GFX942_XCD_COUNT = 8
 GFX942_CUS_PER_XCD = 38
 GFX942_TOTAL_CUS = 304

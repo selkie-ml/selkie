@@ -97,7 +97,7 @@ def l4_sm89_profile():
 
 def mi300x_gfx942_profile(*, l2_bytes=32 << 20):
     return HardwareCoherencyProfile(
-        "gfx942", "mi300x_gfx942", 304, l2_bytes, 65_536, l2_frac=0.8,
+        "gfx942", "mi300x_gfx942", 304, l2_bytes, 32_768, l2_frac=0.8,
         has_device_acq_rel=True, cooperative_launch=True)
 
 

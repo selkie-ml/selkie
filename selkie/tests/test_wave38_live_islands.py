@@ -110,7 +110,7 @@ def test_cuda_cooperative_launch_and_probe_limits():
 
 
 @pytest.mark.parametrize("change,reason", [
-    (dict(static_lds_bytes=65536, dynamic_lds_bytes=1), "GFX942_LDS_CAP_EXCEEDED"),
+    (dict(static_lds_bytes=32768, dynamic_lds_bytes=1), "GFX942_LDS_CAP_EXCEEDED"),
     (dict(spill_bytes=1), "HIP_SPILL_DISALLOWED"), (dict(active_blocks_per_cu=1), "HIP_OCCUPANCY"),
     (dict(certified=False), "HIP_UNCERTIFIED"),
     (dict(has_coherent_plain_device_io=False), "HIP_PLAIN_IO_UNCERTIFIED"),
@@ -125,7 +125,7 @@ def test_hip_gates(change, reason):
 
 
 def test_hip_gate_r():
-    assert hip.validate_hip_island(replace(HIP, static_lds_bytes=65536))[0]
+    assert hip.validate_hip_island(replace(HIP, static_lds_bytes=32768))[0]
     assert hip.validate_hip_island(PERSISTENT)[0]
     assert not hip.validate_hip_island(PERSISTENT, n_cus=15)[0]
     assert not hip.validate_hip_island(replace(HIP, tier=3))[0]

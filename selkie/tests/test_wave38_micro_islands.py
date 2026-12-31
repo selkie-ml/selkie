@@ -194,7 +194,7 @@ def test_atomic_reduction_handoff(change):
             replace(_spec(), reduction_handoff=replace(handoff, **change)), APPLE)
 
 
-@pytest.mark.parametrize("profile,cap", [(L4, 49_152), (MI300X, 65_536), (B300, 231_424)])
+@pytest.mark.parametrize("profile,cap", [(L4, 49_152), (MI300X, 32_768), (B300, 231_424)])
 def test_smem_caps(profile, cap):
     mi.verify_island_contract(_spec(cap), profile)
     _reject("TG_MEM_CAP", _spec(cap + 1), profile)

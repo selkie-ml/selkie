@@ -335,7 +335,8 @@ def _resident(plan, cost):
         return KernelFootprint(max(1, plan.n_large_max), 128, _staging_bytes(bm),
                                64, 0, 0, 0, 0., True)
 
-    return not check_residency_cliff(footprint(16), footprint(plan.bm), cost).crossed_cliff
+    cliff = check_residency_cliff(footprint(16), footprint(plan.bm), cost)
+    return not cliff.crossed_cliff and cliff.fused_occ.active_tgs_per_core >= cliff.base_occ.active_tgs_per_core
 
 
 def uniform_dead_expert_fraction(E, K, rows) -> float:

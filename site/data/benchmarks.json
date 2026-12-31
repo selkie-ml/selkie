@@ -7,7 +7,7 @@
       "spec": "gfx942 · 4,525 GB/s HBM3",
       "groups": [
         {
-          "title": "InferenceX 1k/1k Pass 5 · Qwen3-8B Q4 (matched 4-bit, BF16 KV & lm_head)",
+          "title": "InferenceX 1k/1k · Qwen3-8B Q4 (matched 4-bit, BF16 KV & lm_head)",
           "rows": [
             {
               "name": "c=1",

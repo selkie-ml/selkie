@@ -1,12 +1,15 @@
 """Host oracles and dispatch contracts for lossless CUDA specializations."""
-from threading import Event
+from contextlib import ExitStack, closing
+import ctypes as ct
+from threading import Event, RLock
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
-from selkie.backends.cuda_cute import emit, real_decode as decode, serve_adapter as serve
+from selkie.backends.cuda_cute import emit, pure_serve_engine as native, real_decode as decode
+from selkie.backends.cuda_cute import serve_adapter as serve
 from selkie.backends.cuda_cute import sm103_kernels as kernels
 from selkie.serve.engine import GenerationRequest
 from selkie.serve.tokenizer import EchoTokenizer
@@ -23,28 +26,71 @@ def torch():
         lib.set_num_threads(threads)
 
 
+class _StubDriver:
+    compute_major, compute_minor, blas = 8, 9, None
+
+    def __init__(self):
+        self.lock = RLock()
+        self.ops, self.wipes = [], []
+
+    def bind(self):
+        pass
+
+    def alloc(self, size, owner):
+        buf = ct.create_string_buffer(b"\x5a" * size)
+        owner.callback(lambda: ct.addressof(buf))
+        return ct.addressof(buf)
+
+    pinned = alloc
+    write = read = staticmethod(ct.memmove)
+
+    def wipe(self, ptr, size):
+        ct.memset(ptr, 0, size)
+        assert not any(ct.string_at(ptr, size))
+        self.wipes.append(size)
+
+    def launch(self, name, blocks, threads, pointers, dims=()):
+        assert blocks > 0 and threads > 0
+        self.ops.append((name, pointers, dims))
+
+
 @pytest.fixture
-def episode(torch):
-    caches, prompts = [], []
-    stream = Mock()
-    runtime = NS(cuda=NS(current_stream=lambda device: stream), inference_mode=torch.inference_mode)
+def episode(monkeypatch):
+    sessions, prompts = [], []
+    driver = _StubDriver()
     cfg = NS(layers=2, kv_heads=2, head_dim=8)
-    engine = serve._CudaEngine(EchoTokenizer(), "tiny", runtime, cfg,
-                               {"model.embed_tokens.weight": torch.empty(0)},
+
+    class _FakeEpisode:
+        def __init__(self, drv, dec, weights, capacity, prompt_len, vocab):
+            self.driver = drv
+            self.capacity = capacity
+            self.prompt_len = prompt_len
+            self.vocab = vocab
+            self.closed = False
+            self.wiped = False
+            self.calls = 0
+            self.fail = None
+            sessions.append(self)
+
+        def forward(self, ids, start, cancel):
+            self.calls += 1
+            if not start:
+                prompts.append(list(ids))
+            if self.fail is not None:
+                raise self.fail
+            logits = np.zeros(self.vocab, np.float32)
+            logits[65] = 1
+            return logits
+
+        def close(self):
+            if not self.closed:
+                self.closed = True
+                self.wiped = True
+
+    monkeypatch.setattr(native, "Episode", _FakeEpisode)
+    engine = serve._CudaEngine(EchoTokenizer(), "tiny", driver, cfg, {}, ExitStack(),
                                max_model_len=12, quant="bf16")
-    engine._bound_kv = True
-
-    def forward(ids, start, cache, cancel):
-        if not start:
-            caches.append(cache)
-            prompts.append(ids)
-        cache.fill_(42)
-        logits = np.zeros(engine.info.vocab_size, np.float32)
-        logits[65] = 1
-        return logits
-
-    engine._forward = forward
-    return engine, caches, prompts, stream
+    return engine, sessions, prompts, driver
 
 
 @pytest.mark.parametrize("prompt,tokens,bos,expected", [
@@ -52,32 +98,31 @@ def episode(torch):
     ([1]*10, 5, None, 12), ([1]*12, 3, None, 0), ([], 0, None, 0),
 ])
 def test_capacity(episode, prompt, tokens, bos, expected):
-    engine, caches, prompts, stream = episode
+    engine, sessions, prompts, _ = episode
     engine.tokenizer.bos_token_id = bos
     events = list(engine.generate(GenerationRequest(prompt, tokens, temperature=0)))
     assert events[-1].finish_reason == "length"
     assert serve._generation.get() is None
     if not expected:
-        assert not caches and not stream.synchronize.called
+        assert not sessions and not engine._episodes
         return
     assert prompts == [prompt or [bos or engine.info.eos_token_ids[0]]]
-    assert caches[0].shape == (2, 2, 2, expected, 8)
-    assert not caches[0].count_nonzero()
-    stream.synchronize.assert_called_once()
+    assert sessions[0].capacity == expected
+    assert sessions[0].closed and sessions[0].wiped and not engine._episodes
 
 
 @pytest.mark.parametrize("outcome", ["close", "cancel", "exception"])
 def test_interleaved_and_direct_teardown(episode, outcome):
-    engine, caches, _, stream = episode
+    engine, sessions, _, _ = episode
     cancel = Event()
     request = engine.generate(GenerationRequest([1], 4, temperature=0), cancel)
     next(request)
     assert serve._generation.get() is None
     direct = engine._logits([2], Event())
     next(direct)
-    assert [t.size(-2) for t in caches] == [5, 12]
+    assert [s.capacity for s in sessions] == [5, 12]
     if outcome == "exception":
-        engine._forward = Mock(side_effect=ValueError("failed forward"))
+        sessions[0].fail = ValueError("failed forward")
         with pytest.raises(ValueError, match="failed forward"):
             next(request)
     elif outcome == "cancel":
@@ -85,55 +130,58 @@ def test_interleaved_and_direct_teardown(episode, outcome):
         assert list(request) == []
     else:
         request.close()
-    assert not caches[0].count_nonzero() and caches[1].count_nonzero()
+    assert sessions[0].closed and sessions[0].wiped
+    assert not sessions[1].closed and not sessions[1].wiped
     direct.close()
-    assert not caches[1].count_nonzero() and stream.synchronize.call_count == 2
+    assert sessions[1].closed and sessions[1].wiped and not engine._episodes
     assert list(engine._logits([1], Event(), 0)) == []
-    assert len(caches) == 2
+    assert len(sessions) == 2
 
 
 def test_first_next_error_and_opt_out(episode):
-    engine, caches, _, stream = episode
-    engine._bound_kv = False
-    before = engine._forward
+    engine, sessions, _, _ = episode
+    orig_init = native.Episode.__init__
 
-    def fail(*args):
-        before(*args)
-        raise ValueError("prefill")
+    def failing_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        self.fail = ValueError("prefill")
 
-    engine._forward = fail
-    with pytest.raises(ValueError, match="prefill"):
-        next(engine.generate(GenerationRequest([1], 1)))
-    assert serve._generation.get() is None and not caches[0].count_nonzero()
-    assert caches[0].size(-2) == 12
-    stream.synchronize.assert_called_once()
+    native.Episode.__init__ = failing_init
+    try:
+        with pytest.raises(ValueError, match="prefill"):
+            next(engine.generate(GenerationRequest([1], 1)))
+    finally:
+        native.Episode.__init__ = orig_init
+    assert serve._generation.get() is None
+    assert sessions[0].closed and sessions[0].wiped and sessions[0].capacity == 2
+    assert not engine._episodes
+    with closing(engine._logits([1], Event())) as direct:
+        next(direct)
+        assert sessions[1].capacity == 12
+    assert sessions[1].closed and sessions[1].wiped
 
 
 @pytest.mark.parametrize("kind", ["llama", "qwen3"])
 @pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
-def test_forward_local_angles(torch, monkeypatch, kind, dtype):
+def test_forward_local_angles(kind, dtype):
     cfg = serve._layout(dict(model_type=kind, num_hidden_layers=2, hidden_size=32,
                              num_attention_heads=4, num_key_value_heads=2, head_dim=8,
                              intermediate_size=64, vocab_size=16, rms_norm_eps=1e-6))
-    rng = torch.Generator().manual_seed(12)
-    weights = {n: (torch.randn(s, generator=rng)*0.25).to(getattr(torch, dtype))
-               for n, s in cfg.shapes.items()}
-    engine = serve._CudaEngine(NS(vocab_size=16, eos_token_ids=(0,)), "tiny", torch,
-                               cfg, weights, quant=dtype, max_model_len=8)
-    angles = Mock(wraps=decode._angles)
-    monkeypatch.setattr(decode, "_angles", angles)
-    outputs = []
-    for mode in ("baseline", "hoist", "fused"):
-        angles.reset_mock()
-        engine._rope_mode = mode
-        cache = torch.zeros(2, 2, 2, 8, 8, dtype=getattr(torch, dtype))
-        results = [engine._forward(ids, start, cache, Event())
-                   for ids, start in (([1, 2], 0), ([3], 2), ([4], 3))]
-        assert angles.call_count == (12 if mode == "baseline" else 3)
-        if mode != "baseline":
-            assert [c.args[0].tolist() for c in angles.call_args_list] == [[0, 1], [2], [3]]
-        outputs.append((np.stack(results).tobytes(), cache.view(torch.int16).numpy().tobytes()))
-    assert outputs[0] == outputs[1] == outputs[2]
+    driver = _StubDriver()
+    weights = {name: i + 1 for i, name in enumerate(cfg.shapes)}
+    weights["freq"] = 999
+    if "lm_head.weight" not in weights:
+        weights["lm_head.weight"] = weights["model.embed_tokens.weight"]
+    with closing(native.Episode(driver, cfg, weights, 8, 2, 16)) as ep:
+        for ids, start in (([1, 2], 0), ([3], 2), ([4], 3)):
+            before = len(driver.ops)
+            ep.forward(ids, start, Event(), eager=True)
+            step_ops = driver.ops[before:]
+            assert [name for name, _, _ in step_ops].count("angles") == 1
+            rope_ops = [(ptrs, dims) for name, ptrs, dims in step_ops if name == "rope_kv_append"]
+            assert len(rope_ops) == cfg.layers
+            assert all(ptrs[5] == ep.buf["angles"] for ptrs, _ in rope_ops)
+    assert len(driver.wipes) == 1
     src = decode.rotate_append_source(dtype == "bfloat16")
     assert src.count("__fmul_rn") == 4 and "__fsub_rn" in src and "__fadd_rn" in src
     assert "fmaf" not in src
