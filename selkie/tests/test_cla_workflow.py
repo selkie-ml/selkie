@@ -299,7 +299,7 @@ def test_cla_workflow_structure():
     assert list(workflow["jobs"]) == ["cla"]
     job = workflow["jobs"]["cla"]
     assert job["permissions"] == {
-        "contents": "write", "pull-requests": "read", "issues": "write", "statuses": "write",
+        "contents": "write", "pull-requests": "write", "issues": "write", "statuses": "write",
     }
     assert job["concurrency"] == {
         "group": "cla-signatures", "cancel-in-progress": False, "queue": "max",
