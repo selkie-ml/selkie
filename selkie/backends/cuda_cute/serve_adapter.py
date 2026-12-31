@@ -143,6 +143,60 @@ def _weights(torch, path, shapes, dtype, device):
     return weights
 
 
+def _prefill_sdpa(torch, query, keys, values, end: int):
+    """Causal square attention with the first two output axes in query head order."""
+    heads, length, dim = query.shape
+    kv_heads = keys.shape[0]
+    if kv_heads <= 0 or heads <= 0 or heads % kv_heads:
+        raise ValueError("query heads must be a positive multiple of KV heads")
+    if end != length or end > keys.shape[1] or keys.shape != values.shape or keys.shape[2] != dim:
+        raise ValueError("prefill requires a matching KV cache and end equal to query length")
+
+    ops = torch.nn.functional
+    groups = heads // kv_heads
+    k, v = keys[:, :end], values[:, :end]
+    if groups == 1:
+        return ops.scaled_dot_product_attention(query[None], k[None], v[None], is_causal=True)
+
+    attention = getattr(torch.nn, "attention", None)
+    params_type = getattr(attention, "SDPAParams", None)
+    sdpa_kernel = getattr(attention, "sdpa_kernel", None)
+    flash = getattr(getattr(attention, "SDPBackend", None), "FLASH_ATTENTION", None)
+    cuda = getattr(getattr(torch, "backends", None), "cuda", None)
+    can_flash = getattr(cuda, "can_use_flash_attention", None)
+    if callable(params_type) and callable(sdpa_kernel) and flash is not None and callable(can_flash):
+        # Avoid a pybind argument error that would format CUDA tensors on 2.4.
+        legacy = hasattr(params_type, "is_causal") and not hasattr(params_type, "enable_gqa")
+        params = None
+        if not legacy:
+            q4, k4, v4 = query[None], k[None], v[None]
+            try:
+                params = params_type(q4, k4, v4, None, 0.0, True, True)
+            except TypeError:  # Six-argument constructor without exposed fields.
+                legacy = True
+        if params is not None and can_flash(params, False):
+            with sdpa_kernel(flash):
+                return ops.scaled_dot_product_attention(q4, k4, v4, is_causal=True, enable_gqa=True)
+
+        # Use KV heads as the batch and broadcast each across its query heads.
+        q4 = query.unflatten(0, (kv_heads, groups))
+        k4 = k[:, None].expand(-1, groups, -1, -1)
+        v4 = v[:, None].expand(-1, groups, -1, -1)
+        try:
+            if legacy:
+                params = params_type(q4, k4, v4, None, 0.0, True)
+            else:
+                params = params_type(q4, k4, v4, None, 0.0, True, False)
+        except TypeError:
+            params = None
+        if params is not None and can_flash(params, False):
+            with sdpa_kernel(flash):
+                return ops.scaled_dot_product_attention(q4, k4, v4, is_causal=True)
+
+    k_rep, v_rep = k.repeat_interleave(groups, 0), v.repeat_interleave(groups, 0)
+    return ops.scaled_dot_product_attention(query[None], k_rep[None], v_rep[None], is_causal=True)
+
+
 class _CudaEngine(LogitsEngine):
     def __init__(self, tokenizer, model_path, torch, decoder, weights, **options):
         super().__init__(tokenizer, model_path, backend="cuda_cute", **options)
@@ -153,6 +207,8 @@ class _CudaEngine(LogitsEngine):
     def _forward(self, ids, start, cache, cancel_event):
         from .real_decode import rope
 
+        if start > 0 and len(ids) != 1:
+            raise ValueError("non-zero KV cache offset requires single-token decode (len(ids) == 1)")
         torch, cfg, weights = self._torch, self._decoder, self._weights
         ops = torch.nn.functional
         end = start + len(ids)
@@ -187,15 +243,11 @@ class _CudaEngine(LogitsEngine):
             keys, values = cache[i]
             keys[:, start:end].copy_(k.transpose(0, 1))
             values[:, start:end].copy_(v.transpose(0, 1))
-            # Match head counts for fused causal prefill on PyTorch 2.4.
-            # Decode sees the entire prefix and can broadcast each KV head.
             query = q.transpose(0, 1)
             if start == 0:
-                groups = cfg.heads // cfg.kv_heads
-                k, v = (z[:, :end].repeat_interleave(groups, 0) if groups > 1 else z[:, :end]
-                        for z in (keys, values))
-                context = ops.scaled_dot_product_attention(query[None], k[None], v[None], is_causal=True)
+                context = _prefill_sdpa(torch, query, keys, values, end)
             else:
+                # Single-token decode sees the entire prefix.
                 query = query.reshape(cfg.kv_heads, -1, 1, cfg.head_dim)
                 context = ops.scaled_dot_product_attention(query, keys[:, None, :end], values[:, None, :end])
             y = context.flatten(0, 1).transpose(0, 1).reshape(len(ids), -1)
