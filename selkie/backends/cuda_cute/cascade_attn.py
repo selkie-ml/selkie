@@ -78,6 +78,7 @@ def lower_prefix_tree_plan(plan: PrefixTreePlan | None, *, arch: str,
                            control_io: PrefixTreeControlIO | None = None, kv_tile: int = 64) -> dict:
     """Bind a verified visit. The kernel slen includes candidates, S is the physical stride.
 
+    Windowed kernels also take the int32 positions[B,M] after tree.
     The returned kernels use the active_m ABI. A disabled visit contributes no
     keys to a caller's descriptor. The legacy tile lowering remains independent.
     """
@@ -120,17 +121,17 @@ def lower_prefix_tree_plan(plan: PrefixTreePlan | None, *, arch: str,
     for kernel in desc["kernels"]:
         kernel["name"] += "_active_m"
         kernel["fp32_entry"] = kernel["name"] + "_f32"
-    positions = ()
     if plan.window is not None:
         rows = _layout(plan.parents, plan.streams, plan.positions, plan.batch_size, plan.bucket_m,
                        plan.prefix, plan.suffix_len, ctrl)
-        positions = tuple(row[m][0] if m < len(row) else 0
-                          for row in rows for m in range(plan.bucket_m))
+        desc["positions"] = tuple(row[m][0] if m < len(row) else 0
+                                  for row in rows for m in range(plan.bucket_m))
     source = emit_cascade_prefix_attn_source(
         arch, **dims, prefix_kv_splits=plan.splits, q_macro=plan.q_macro, kv_tile=kv_tile,
-        window=plan.window, positions=positions)
+        window=plan.window, positions=desc.get("positions", ()))
     # Dynamic control values may change between launches of the same binary.
-    binding = json.dumps([arch, desc["tree_plan"], desc["descriptor"]], sort_keys=True)
+    static = {k: v for k, v in topology.items() if k != "positions"}
+    binding = json.dumps([arch, static, desc["descriptor"]], sort_keys=True)
     desc["source_key"] = "cascade-v2:" + sha256((binding + source).encode()).hexdigest()
     desc["source"] = source
     return desc
@@ -200,7 +201,10 @@ def emit_cascade_prefix_attn_source(arch: str, *, n_heads: int, kv_heads: int, h
                                     prefix_kv_splits: int, q_macro: int = 64, kv_tile: int = 64,
                                     block_threads: int = 128, window: int | None = None,
                                     positions: tuple[int, ...] = ()) -> str:
-    """Emit both ABIs. The *_active_m entries insert a nullable pointer after slen."""
+    """Insert active_m after slen and, only for sliding windows, positions after tree.
+
+    The legacy positions keyword is validated but never specializes the source.
+    """
     _positive(q_macro, kv_tile, block_threads)
     tile = SharedPrefixAttnTile("cascade", shared_only=False, kv_tile=kv_tile,
                                 prefix_kv_splits=prefix_kv_splits, suffix_mode="stream_grouped_cascade")
@@ -213,15 +217,15 @@ def emit_cascade_prefix_attn_source(arch: str, *, n_heads: int, kv_heads: int, h
         raise ValueError("positions require a sliding window")
     if window is not None:
         _positive(window)
-        if window >= 2**30 or not positions or any(type(p) is not int or not 0 <= p < 2**30
-                                                   for p in positions):
+        if window >= 2**30 or any(type(p) is not int or not 0 <= p < 2**30 for p in positions):
             raise ValueError("invalid sliding window or positions")
     defines = f"""
 constexpr int H={n_heads}, KV={kv_heads}, D={head_dim}, SK={prefix_kv_splits};
 constexpr int Q={q_macro}, T={info['kv_tile']}, W={block_threads//32};
-constexpr int WINDOW={window or 0}, NPOS={len(positions)};
-__device__ const int positions[]={{{','.join(map(str, positions)) or '0'}}};
+constexpr int WINDOW={window or 0};
 """
+    pos_arg = "const int* positions, " if window else ""
+    pos = "positions" if window else "nullptr"
     entries = []
     for i, name in enumerate(_NAMES):
         for dtype, suffix in (("unsigned short", ""), ("float", "_f32")):
@@ -234,8 +238,8 @@ __device__ const int positions[]={{{','.join(map(str, positions)) or '0'}}};
 extern "C" __global__ void {name}{tag}{suffix}(
     const {dtype}* q, const {dtype}* pk, const {dtype}* pv,
     const {dtype}* sk, const {dtype}* sv, const int* plen, const int* slen,
-    {arg}const unsigned* tree, float* partial, float* out, int B, int M, int P, int S, int lo) {{
-    {engine}<{i}>(q,pk,pv,sk,sv,plen,slen,{live},tree,partial,out,B,M,P,S,lo);
+    {arg}const unsigned* tree, {pos_arg}float* partial, float* out, int B, int M, int P, int S, int lo) {{
+    {engine}<{i}>(q,pk,pv,sk,sv,plen,slen,{live},tree,partial,out,B,M,P,S,lo,{pos});
 }}
 """)
     return defines + _SOURCE + BF16_MMA + _TENSOR + ''.join(entries)
@@ -254,7 +258,7 @@ __device__ inline int live_count(const unsigned* tree,const int* active_m,int st
 
 // First visible key relative to the start of committed suffix history.
 // Candidate positions can coincide on different branches.
-__device__ inline int window_left(int m,int b,int M,int live,int history,unsigned& bits) {
+__device__ inline int window_left(const int* positions,int m,int b,int M,int live,int history,unsigned& bits) {
     if constexpr(WINDOW==0) return -0x40000000;
     int base=b*M, origin=positions[base];
     for(int j=1;j<live;j++) origin=min(origin,positions[base+j]);
@@ -266,7 +270,7 @@ __device__ inline int window_left(int m,int b,int M,int live,int history,unsigne
 template<int Pass, class X>
 __device__ void cascade(const X* q,const X* pk,const X* pv,const X* sk,const X* sv,
         const int* plen,const int* slen,const int* active_m,const unsigned* tree,float* partial,float* out,
-        int B,int M,int P,int S,int lo) {
+        int B,int M,int P,int S,int lo,const int* positions) {
     // Consecutive lanes access consecutive 32-bit shared banks.
     __shared__ __align__(8) float keys[T*D], vals[T*D];
     constexpr int R = Pass==0 ? Q/W : (4*G+W-1)/W;
@@ -274,7 +278,7 @@ __device__ void cascade(const X* q,const X* pk,const X* pv,const X* sk,const X* 
     int split=Pass==0 ? blockIdx.y : 0, stream=Pass==0 ? 0 : blockIdx.y;
     int rows=B*M*G, count=Pass==0 ? Q : M*G;
     if (stream>=B || kv>=KV || M<1 || M>16) return;
-    if (WINDOW && B*M!=NPOS) return;
+    if (WINDOW && (!positions || B*M<=0)) return;
     lo=min(P,max(0,lo));
     int left=Pass==0 ? lo+Index(P-lo)*split/SK : lo;
     int right=Pass==0 ? lo+Index(P-lo)*(split+1)/SK : min(P,max(0,plen[stream]));
@@ -294,8 +298,11 @@ __device__ void cascade(const X* q,const X* pk,const X* pv,const X* sk,const X* 
             if(WINDOW && live_row) {
                 int live=live_count(tree,active_m,b,M);
                 int hist=max(0,min(S,slen[b])-(tree ? live : 0));
-                lower[r]=window_left(z/G%M,b,M,live,hist,bits[r]);
+                lower[r]=window_left(positions,z/G%M,b,M,live,hist,bits[r]);
                 if(lower[r]>=0) end[r]=0;
+                // The prefix-only pass can compare absolute bounds in the hot loop.
+                // The single-pass kernel still needs a suffix-relative offset.
+                if constexpr(Pass==0) lower[r]+=end[r];
             }
             Index base=(Index(z/G)*H+kv*G+z%G)*D+lane;
             peak[r]=__uint_as_float(0xff800000u);
@@ -348,7 +355,8 @@ __device__ void cascade(const X* q,const X* pk,const X* pv,const X* sk,const X* 
                         if(phase && z/G%M>=live) continue;
                         int u=j-history;
                         if(phase && u>=0 && !(u<live && u<=z/G%M && (bits[r]&(1u<<u)))) continue;
-                        if(WINDOW && (phase ? u<0 && j<lower[r] : j-end[r]<lower[r])) continue;
+                        if(WINDOW && (phase ? u<0 && j<lower[r]
+                                           : (Pass==0 ? j : j-end[r])<lower[r])) continue;
                         float x=0.f;
                         #pragma unroll
                         for(int c=0;c<C;c++) x=fmaf(query[r][c],keys[i*D+c*32+lane],x);
@@ -407,16 +415,17 @@ __device__ __forceinline__ float quad_sum(float x) {
 template<int Pass>
 __device__ __forceinline__ void tensor_cascade(const BF* q,const BF* pk,const BF* pv,
         const BF* sk,const BF* sv,const int* plen,const int* slen,const int* active_m,const unsigned* tree,
-        float* partial,float* out,int B,int M,int P,int S,int lo) {
+        float* partial,float* out,int B,int M,int P,int S,int lo,const int* positions) {
     // Private CTAs share a single query tile. Stripe the output
     // dimension across warps so the suffix needs only 16 accumulators.
     constexpr int stripes=Pass!=0 && D==128 && W==4 ? 4 : 1;
     constexpr int R=16*W/stripes, F=L/stripes;
     __shared__ __align__(16) BF queries[R*D], keys[2][16*D], vals[2][16*D];
+    __shared__ unsigned bad_kv[16];
     int tid=threadIdx.x, warp=tid/32/stripes, lane=tid%32, g=lane/4, j=lane%4;
     int kv=blockIdx.x, split=Pass==0 ? blockIdx.y : 0, stream=Pass==0 ? 0 : blockIdx.y;
     if(stream>=B || kv>=KV || M<1 || M>16) return;
-    if(WINDOW && B*M!=NPOS) return;
+    if(WINDOW && (!positions || B*M<=0)) return;
     int rows=B*M*G, base=Pass==0 ? blockIdx.z*Q : stream*M*G;
     int end=Pass==0 ? min(base+Q,rows) : base+M*G;
     lo=min(P,max(0,lo));
@@ -435,6 +444,7 @@ __device__ __forceinline__ void tensor_cascade(const BF* q,const BF* pk,const BF
         int z0=first+warp*16+g;
         int stop[2], candidate[2], lower[2]={};
         unsigned bits[2];
+        bool poison[2]={};
         float peak[2]={empty,empty},mass[2]={},acc[F][4]={};
         #pragma unroll
         for(int r=0;r<2;r++) {
@@ -447,7 +457,7 @@ __device__ __forceinline__ void tensor_cascade(const BF* q,const BF* pk,const BF
             if(WINDOW && live_row) {
                 int live=live_count(tree,active_m,b,M);
                 int hist=max(0,min(S,slen[b])-(tree ? live : 0));
-                lower[r]=window_left(candidate[r],b,M,live,hist,bits[r]);
+                lower[r]=window_left(positions,candidate[r],b,M,live,hist,bits[r]);
                 if(lower[r]>=0) stop[r]=0;
             }
             if constexpr(Pass==1) {
@@ -495,6 +505,22 @@ __device__ __forceinline__ void tensor_cascade(const BF* q,const BF* pk,const BF
                 asm volatile("cp.async.wait_group 0;" ::: "memory");
                 __syncthreads();
                 if(start+16<limit) stage(start+16,ping^1);
+                // A zero probability cannot mask NaN/Inf in an MMA. Clean both
+                // panels and remember the bad tokens for the per-row mask below.
+                // L is 8 or 16 sectors, so each token lies within one ballot.
+                for(int i=tid;i<16*L;i+=blockDim.x) {
+                    bool bad=false;
+                    #pragma unroll
+                    for(int c=0;c<8;c++) {
+                        BF& key=keys[ping][8*i+c];
+                        BF& val=vals[ping][8*i+c];
+                        if((key & 0x7fffu)>=0x7f80u) { key=0; bad=true; }
+                        if((val & 0x7fffu)>=0x7f80u) { val=0; bad=true; }
+                    }
+                    unsigned mask=__ballot_sync(~0u,bad);
+                    if(i%L==0) bad_kv[i/L]=(mask>>lane)&((1u<<L)-1);
+                }
+                __syncthreads();
                 float score[8]={};
                 #pragma unroll
                 for(int d=0;d<D/16;d++) {
@@ -512,6 +538,7 @@ __device__ __forceinline__ void tensor_cascade(const BF* q,const BF* pk,const BF
                 #pragma unroll
                 for(int r=0;r<2;r++) {
                     float top=peak[r];
+                    bool bad=false;
                     #pragma unroll
                     for(int t=0;t<4;t++) {
                         int idx=2*r+4*(t/2)+t%2;
@@ -520,9 +547,12 @@ __device__ __forceinline__ void tensor_cascade(const BF* q,const BF* pk,const BF
                             ? !WINDOW || col>=lower[r]
                             : u<live && u<=candidate[r] && (bits[r]&(1u<<(u&31)))))
                             : col<min(limit,stop[r]) && (!WINDOW || col-stop[r]>=lower[r]);
-                        score[idx]=ok ? score[idx]*rsqrtf(float(D)) : empty;
+                        bool finite=(__float_as_uint(score[idx])&0x7fffffffu)<0x7f800000u;
+                        bad |= ok && (!finite || bad_kv[col-start]);
+                        score[idx]=ok ? (finite ? score[idx]*rsqrtf(float(D)) : 0.f) : empty;
                         top=fmaxf(top,score[idx]);
                     }
+                    poison[r] |= (__ballot_sync(~0u,bad)&(0xfu<<(4*g)))!=0;
                     top=quad_max(top);
                     alpha[r]=mass[r]>0 ? __expf(peak[r]-top) : 0.f;
                     peak[r]=top;
@@ -568,9 +598,11 @@ __device__ __forceinline__ void tensor_cascade(const BF* q,const BF* pk,const BF
                 factor=mass[r]>0 ? 1.f/mass[r] : 0.f;
             }
             #pragma unroll
-            for(int f=0;f<F;f++)
+            for(int f=0;f<F;f++) {
+                if(poison[r]) acc[f][2*r]=acc[f][2*r+1]=__uint_as_float(0x7fc00000u);
                 *reinterpret_cast<float2*>(dst+8*(f0+f)+2*j)=mass[r]>0 ? make_float2(
                     factor*acc[f][2*r],factor*acc[f][2*r+1]) : make_float2(0.f,0.f);
+            }
         }
     }
 }

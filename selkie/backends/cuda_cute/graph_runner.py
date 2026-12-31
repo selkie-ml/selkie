@@ -133,6 +133,12 @@ class CudaGraphNode:
     # Pointer factories need the renamed scratch offsets on optimized tapes.
     bindings: tuple[BufferBinding, ...] = field(default=(), repr=False)
     device_flag: tuple[int, int] | None = field(default=None, repr=False)
+    route: str = field(default="", repr=False)
+    workspace_bytes: int = field(default=0, repr=False)
+
+    @property
+    def direct_write(self):
+        return self.route == "direct"
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +222,13 @@ class CudaGraphEdge:
     raw_pdl: bool = field(default=False, repr=False)
 
 
+def _verify_decode_route(route, splits):
+    if route not in ("direct", "split"):
+        raise ValueError("invalid CUDA decode route")
+    if route == "direct" and splits != 1:
+        raise ValueError("direct decode requires flash_splits=1")
+
+
 @dataclass(frozen=True, slots=True)
 class CudaGraphPlan:
     arch: str
@@ -230,6 +243,7 @@ class CudaGraphPlan:
     persistent_handles: tuple = ()
     is_topology_only: bool = True
     flash_splits: int = 16
+    decode_route: str = field(default="split", kw_only=True)
     max_ctx: int = 4096
     removed_join_edges: int = 0
     profile_fingerprint: str | None = None
@@ -241,6 +255,7 @@ class CudaGraphPlan:
         if self.persistent_handles != () or self.stream_count != 2:
             raise ValueError("expected two streams and zero persistent handles")
         verify_cuda_launch(self.arch, self.bucket_m, self.flash_splits)
+        _verify_decode_route(self.decode_route, self.flash_splits)
         if type(self.max_ctx) is not int or not 0 < self.max_ctx < 2**31:
             raise ValueError("invalid compiled CUDA context")
         if self.has_pdl and self.arch not in _PDL_ARCHES:
@@ -287,6 +302,12 @@ class CudaGraphPlan:
                 verify_cuda_geometry(node.grid, node.threads, node.shared_bytes)
                 if type(node.kernel_shape) is not tuple:
                     raise ValueError("invalid kernel dimensions")
+                if node.route and node.route != self.decode_route:
+                    raise ValueError("CUDA decode route disagrees with deployment")
+                if self.decode_route == "direct" and (
+                        node.kernel_name.startswith("selkie_flash_merge")
+                        or node.direct_write and (node.workspace_bytes or node.kernel_shape[2:] != (1,))):
+                    raise ValueError("direct decode cannot use a merge or split workspace")
                 if node.kernel_shape:
                     if node.deployment and node.kernel_name.endswith("_tiled"):
                         required = cuda_tile_geometry(node.kernel_shape, node.deployment.policy.attention,
@@ -337,7 +358,8 @@ class CudaGraphPlan:
         # The RCB and individual launches can be internally consistent yet
         # exceed the storage or row count chosen at lowering.
         if (self.arch, self.bucket_m, self.flash_splits, self.max_ctx, self.nodes, self.wipe_spans,
-                self.profile_fingerprint, self.certified_pdl, self.plan_digest) != self._compiled_geometry:
+                self.profile_fingerprint, self.certified_pdl, self.plan_digest,
+                self.decode_route) != self._compiled_geometry:
             raise ValueError("CUDA graph allocations or launches disagree with compiled geometry")
 
     @property
@@ -509,7 +531,7 @@ def _bound_graph(graph, bindings):
                                        "DEVICE_RAW" if kernels else "BLIT_TO_DISPATCH"))
     return _graph_plan(graph.plan_digest, graph.arch, graph.bucket_m, False, nodes, edges,
                        graph.wipe_spans, 0, graph.flash_splits, graph.max_ctx,
-                       fingerprint=graph.profile_fingerprint)
+                       fingerprint=graph.profile_fingerprint, decode_route=graph.decode_route)
 
 
 @dataclass(frozen=True, slots=True)
@@ -683,7 +705,7 @@ def _device_flags(plan):
 
 
 def build_cuda_graph_plan(plan, *, arch="sm89", bucket_m=None, pdl_overlap=False, pdl_raw: bool = False,
-                          flash_splits: int | None = None,
+                          flash_splits: int | None = None, decode_route: str = "split",
                           causal_windows: Mapping[str, WorkWindow] | None = None,
                           explicit_dag: bool = True, profile=None, pdl_proofs=(),
                           schedule_dag_opt: bool = False, eliminate_war_aliases: bool = True,
@@ -741,6 +763,7 @@ def build_cuda_graph_plan(plan, *, arch="sm89", bucket_m=None, pdl_overlap=False
         raise ValueError("CUDA bucket_m disagrees with verified plan width")
     splits = getattr(plan, "flash_splits", 16) if flash_splits is None else flash_splits
     verify_cuda_launch(arch, bucket_m, splits)
+    _verify_decode_route(decode_route, splits)
     if getattr(plan, "persistent_handles", ()) != ():
         raise ValueError("persistent handles forbidden")
     spans, clears, rcb = _storage(plan, deployment_storage)
@@ -793,11 +816,14 @@ def build_cuda_graph_plan(plan, *, arch="sm89", bucket_m=None, pdl_overlap=False
     schedules = {}
     if physical:
         conv = _conv_options(plan.model)
-        for op_id, stages in (deployment or cuda_launches(plan, arch, bucket_m, splits, profile)).items():
+        launches = deployment or cuda_launches(plan, arch, bucket_m, splits, profile,
+                                                decode_route=decode_route)
+        for op_id, stages in launches.items():
             schedules[op_id] = tuple(
                 CudaGraphNode(-1, kind.KERNEL, k.op_id, kernel_name=k.kernel_name, grid=k.grid,
                               threads=k.threads, shared_bytes=k.shared_bytes,
                               kernel_shape=k.kernel_shape, split_k=k.split_k,
+                              route=k.route, workspace_bytes=k.workspace_bytes,
                               deployment=k if deployment else None, conv=conv.get(op_id))
                 for k in stages)
 
@@ -980,12 +1006,15 @@ def build_cuda_graph_plan(plan, *, arch="sm89", bucket_m=None, pdl_overlap=False
     model = getattr(plan if physical else getattr(plan, "physical", None), "model", None)
     max_ctx = getattr(model, "max_len", 4096)
     return _graph_plan(identity, arch, bucket_m, pdl_overlap, nodes, edges, spans, concurrent,
-                       splits, max_ctx, removed, fingerprint=fingerprint, certified=bool(validated))
+                       splits, max_ctx, removed, fingerprint=fingerprint, certified=bool(validated),
+                       decode_route=decode_route)
 
 
 def _graph_plan(identity, arch, bucket_m, pdl_overlap, nodes, edges, spans, concurrent, splits, max_ctx,
-                removed=0, *, fingerprint=None, certified=False):
+                removed=0, *, fingerprint=None, certified=False, decode_route="split"):
     payload = (identity, arch, bucket_m, pdl_overlap, splits, max_ctx, nodes, edges, spans)
+    if decode_route != "split":
+        payload += (decode_route,)
     # Preserve the legacy edge repr and digest when there are no RAW PDL edges.
     raw_edges = tuple(i for i, edge in enumerate(edges) if edge.raw_pdl)
     if raw_edges:
@@ -1002,10 +1031,10 @@ def _graph_plan(identity, arch, bucket_m, pdl_overlap, nodes, edges, spans, conc
     launches = tuple(nodes)
     return CudaGraphPlan(arch, bucket_m, digest, launches, tuple(edges), spans,
                          pdl_overlap, concurrent, flash_splits=splits, max_ctx=max_ctx,
-                         removed_join_edges=removed,
+                         removed_join_edges=removed, decode_route=decode_route,
                          profile_fingerprint=fingerprint, certified_pdl=certified,
                          _compiled_geometry=(arch, bucket_m, splits, max_ctx, launches, spans,
-                                             fingerprint, certified, digest),
+                                             fingerprint, certified, digest, decode_route),
                          _required_edges=tuple((e.src_id, e.dst_id, e.kind) for e in edges))
 
 

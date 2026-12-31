@@ -33,6 +33,7 @@ CORE = (
     "algebra/fidelity",
     *_LAYOUT_LEAVES,
     "lower/counters",
+    "lower/gqa_flash_decode",
     "lower/plan",
     "lower/physical_ir",
     "models/llama",
