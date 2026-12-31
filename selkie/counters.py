@@ -4,12 +4,12 @@ from collections.abc import Iterable, Mapping
 from dataclasses import InitVar, asdict, dataclass, field, fields, replace
 import json
 from math import fsum, isclose, isfinite
-from statistics import fmean
+from statistics import fmean, median
 from typing import Any, Literal
 
 from .hw_knowledge import HardwareKnowledge
 from .sim import MultiStreamSpec, SelkieSim
-from .target import CalibrationCoeffs, TargetProfile
+from .target import CalibrationCoeffs, CounterSample, CusumDriftState, SkuFingerprint, TargetProfile
 from .train_sim import (RAW_COLLECTIVE_SCOPES, TRAINING_OP_FAMILIES, TrainingConfig,
                         _resolve_training_betas, canonical_training_family,
                         simulate_training, training_comm_components_ms)
@@ -54,7 +54,7 @@ class KernelCounterRecord:
     dispatch_count: int = 1
     grid: tuple[int, int, int] = (1, 1, 1)
     threads: tuple[int, int, int] = (1, 1, 1)
-    perturbation_pct: float = 0.0
+    perturbation_pct: float | None = None
     sample_count: int = 1
     flush_bytes: int = 0
     per_iter_flush: bool = False
@@ -147,7 +147,8 @@ class KernelCounterRecord:
             raise ValueError("expected boolean flags")
         if self.empty_tg_fraction is not None:
             _number("empty_tg_fraction", self.empty_tg_fraction, hi=1)
-        _number("perturbation_pct", self.perturbation_pct, lo=None)
+        if self.perturbation_pct is not None:
+            _number("perturbation_pct", self.perturbation_pct, lo=None)
         for name in _PMC_NAMES:
             value = getattr(self, name)
             if value is not None:
@@ -527,7 +528,7 @@ def detect_hot_cache_mirage(
             reasons.append("missing per_iter_flush")
         if record.flush_bytes < 2 * capacity:
             reasons.append("flush_bytes below twice the cache capacity")
-    if abs(record.perturbation_pct) > max_perturbation_pct:
+    if record.perturbation_pct is not None and abs(record.perturbation_pct) > max_perturbation_pct:
         reasons.append("timing perturbation exceeds limit")
     if record.graph_working_set_bytes > 0 and record.working_set_bytes > record.graph_working_set_bytes:
         reasons.append("working_set_bytes exceeds graph_working_set_bytes")
@@ -576,7 +577,7 @@ class ValidatedCounterRecord:
         if _token is not _MINT:
             raise PermissionError("use validate_counter_record to validate a capture")
         if (self.mirage_check.is_mirage or self.record.capture_mode == "hot_isolated_invalid"
-                or abs(self.record.perturbation_pct) > 2.):
+                or (self.record.perturbation_pct is not None and abs(self.record.perturbation_pct) > 2.)):
             raise ValueError("invalid calibration capture")
         # Consume the constructor token so dataclasses.replace cannot replay it.
         object.__setattr__(self, "_validated_token", id(self))
@@ -1055,7 +1056,7 @@ class ResidualCalibrator:
                        or (len(records) == 1 and records[0].granularity == "whole_graph"))
         return CounterAttributionReport(
             self.profile.key.sku, total, predicted, max(0., total - covered),
-            max((abs(r.perturbation_pct) for r in records), default=0.),
+            max((abs(r.perturbation_pct) for r in records if r.perturbation_pct is not None), default=0.),
             overall, family, family / max(overall, .1) if matched_rows else 0., records, tuple(rows),
             sum(row.is_mirage for row in rows),
             sum(row.classification == "pathology_rewrite" for row in rows), tuple(alerts),
@@ -1156,7 +1157,7 @@ class ResidualCalibrator:
         contaminated_families = set(external_excluded)
         contaminated_families.update(
             row.kernel_family for row in report.residuals
-            if row.classification in ("pathology_rewrite", "mirage_rejected", "model_spec_gap")
+            if row.classification in ("pathology_rewrite", "mirage_rejected")
         )
         clean = []
         excluded = defaultdict(list)
@@ -1231,3 +1232,96 @@ class ResidualCalibrator:
             tuple(excluded["pathology_rewrite"]), tuple(excluded["mirage_rejected"]),
             tuple(excluded["model_spec_gap"]), report.physics_gap_alerts,
             before, before if not clean else after, not reason, reason)
+
+
+@dataclass(frozen=True, slots=True)
+class CounterBatchValidation:
+    accepted: bool
+    rejection_reasons: tuple[str, ...]
+    accepted_samples: tuple[CounterSample, ...]
+    rejected_samples: tuple[tuple[CounterSample, tuple[str, ...]], ...]
+    median_abs_z: float | None = None
+
+
+def validate_counter_batch(samples: Iterable[CounterSample], *, expected_sku: SkuFingerprint | None = None,
+                           require_measured_perturbation: bool = True) -> CounterBatchValidation:
+    """Report row failures, including SKU_MISMATCH. Any failure vetoes the batch."""
+    clean, rejected = [], []
+    for sample in samples:
+        reasons = []
+        if sample.tier != "tier0_calibration":
+            reasons.append("TIER1_NOT_ALLOWED")
+        if sample.diagnostic_only:
+            reasons.append("DIAGNOSTIC_ONLY")
+        if expected_sku is not None and not sample.sku.matches(expected_sku):
+            reasons.append("SKU_MISMATCH")
+        if require_measured_perturbation and sample.perturbation_pct is None:
+            reasons.append("PERTURBATION_MISSING")
+        for value, limit, reason in (
+            (sample.perturbation_pct, 2., "PERTURBATION_EXCEEDED"),
+            (sample.anchor_drift_pct, 2., "ANCHOR_DRIFT"),
+            (sample.iqr_over_median, .03, "HIGH_IQR"),
+            (sample.p95_over_median, 1.06, "HIGH_P95_TAIL"),
+        ):
+            if value is not None and (not isfinite(value) or abs(value) > limit):
+                reasons.append(reason)
+        if sample.parity_ok is False:
+            reasons.append("PARITY_FAILED")
+        if sample.duration_us is None or not isfinite(sample.duration_us) or sample.duration_us <= 0:
+            reasons.append("INVALID_DURATION")
+        if reasons:
+            rejected.append((sample, tuple(reasons)))
+        else:
+            clean.append(sample)
+    failures = tuple(dict.fromkeys(code for _, codes in rejected for code in codes))
+    if not clean and not rejected:
+        failures = ("EMPTY_BATCH",)
+    return CounterBatchValidation(not failures, failures, tuple(clean), tuple(rejected))
+
+
+@dataclass(frozen=True, slots=True)
+class CusumDriftResult:
+    state: CusumDriftState
+    reason: str
+    median_abs_z: float | None
+
+    @property
+    def status(self) -> str:
+        return self.state.status
+
+
+def update_cusum_drift(state: CusumDriftState, z_scores: Iterable[float], *,
+                       driver_major: int | None = None, k: float = 1.5, h: float = 5.,
+                       contention_threshold: float = 4.) -> CusumDriftResult:
+    """Accumulate signed batch medians, quarantining isolated contention spikes."""
+    for name, value in (("k", k), ("h", h), ("contention_threshold", contention_threshold)):
+        _number(name, value)
+    if driver_major is not None:
+        if type(driver_major) is not int or driver_major < 0:
+            raise ValueError("invalid driver_major")
+        if state.driver_major is not None and driver_major != state.driver_major:
+            reset = CusumDriftState(driver_major=driver_major, status="REGIME_RECALIBRATE")
+            return CusumDriftResult(reset, "DRIVER_MAJOR_BUMP", None)
+    else:
+        driver_major = state.driver_major
+    scores = tuple(z_scores)
+    if not scores or not all(isfinite(x) for x in scores):
+        raise ValueError("expected finite nonempty drift evidence")
+    magnitude = float(median(map(abs, scores)))
+    z = float(median(scores))
+    repeated = state.suspect_batches > 0 and state.suspect_z * z > 0 and abs(z) > k
+    if magnitude > contention_threshold and not repeated:
+        suspect = replace(state, driver_major=driver_major, status="SUSPECT_CONTENTION",
+                          suspect_batches=state.suspect_batches + 1, suspect_z=z)
+        return CusumDriftResult(suspect, "SUSPECT_CONTENTION", magnitude)
+
+    pos, neg = state.s_pos, state.s_neg
+    if repeated:
+        pos = max(0., pos + state.suspect_z - k)
+        neg = max(0., neg - state.suspect_z - k)
+    pos, neg = max(0., pos + z - k), max(0., neg - z - k)
+    count = state.n_clean_batches + 1
+    crossed = (count >= 2 or repeated) and max(pos, neg) > h
+    status = "REGIME_RECALIBRATE" if crossed else "OK"
+    updated = CusumDriftState(pos, neg, count, 0, driver_major, status)
+    return CusumDriftResult(updated, "CUSUM_THRESHOLD" if crossed else "", magnitude)
