@@ -9,15 +9,11 @@ from functools import partial
 from statistics import median, quantiles
 from types import SimpleNamespace
 
-import torch
-
 from selkie.models import llama3_8b, qwen3_30b_a3b, qwen4_35b_a3b, qwen4_mtp
 
 from . import b300_open_cert as cert
-from . import open_decode as cand
 from . import sm103_kernels as sm103
 from .graph_runner import _ChildLaunch, build_cuda_graph_plan, graph_topology
-from .paired_base import Cascade, base, old
 from .real_cuda import episode, profile_call, timed
 
 HBM = 800.7453474311588
@@ -93,6 +89,10 @@ extern "C" __global__ void splits(const float* x,const float* w,float* out,int n
 
 
 def diagnose(row, pool, probe):
+    import torch
+    from . import open_decode as cand
+    from .paired_base import base, old
+
     row["base"] = resources(old)
     row["cand"] = resources(sm103)
     shapes = row["shapes"] = {}
@@ -132,6 +132,9 @@ def diagnose(row, pool, probe):
 
 
 def graphs(report, profile):
+    import torch
+    from .paired_base import base
+
     cases = [
         (llama3_8b(codec="q4_g64", max_len=4100), 0),
         (qwen4_35b_a3b(), 0),
@@ -177,6 +180,8 @@ def graphs(report, profile):
 
 
 def main(mode):
+    import torch
+
     torch.manual_seed(53)
     report = {"hardware": cert.hardware()}
     try:
@@ -213,6 +218,8 @@ def abba(row, a, b):
 
 
 def compare(row, y, ref, label="max_abs_base", tol=1e-4):
+    import torch
+
     error = (y.double() - ref.double()).abs()
     nf = int((~error.isfinite()).sum())
     row[label] = None if nf else float(error.max())
@@ -228,6 +235,9 @@ def check_logits(row, y, ref):
 
 
 def baseline_graph(aux, aux_pool, pool, row, spec, weights, state, other):
+    import torch
+    from .paired_base import base
+
     with replay(base, row, pool, aux_pool, spec, weights, state) as captured:
         a, x, eager, _, session, _ = captured
         with torch.cuda.use_mem_pool(pool):
@@ -243,6 +253,9 @@ def baseline_graph(aux, aux_pool, pool, row, spec, weights, state, other):
 
 
 def serve(row, pool, spec):
+    import torch
+    from .paired_base import Cascade, base
+
     with torch.cuda.use_mem_pool(pool):
         weights, state = base.prepare(spec, row["m"])
         row["weight_bytes_executed"] = sum(
@@ -302,6 +315,8 @@ def child_plan(spec, m, explicit=True):
 
 
 def capture_children(arm, stack, ops, pools, streams, weights, state):
+    import torch
+
     # Retain every output until both sessions close, including views of splits.
     values, children = dict(state), {}
     for op, lane in ops:
@@ -329,6 +344,10 @@ def compare_graphs(scratch, pool, row, spec, weights, other, a, x):
 
 @contextmanager
 def replay(arm, row, pool, aux_pool, spec, weights, state):
+    import torch
+    from . import open_decode as cand
+    from .paired_base import base
+
     m = row["m"]
     prefix = "base_" if arm is base else ""
     state = dict(state, fixed_angles={})
@@ -423,6 +442,8 @@ def activity_intervals(intervals):
 
 def profile_graph(run):
     """Count SGEMM across every activity, including kernels below the top 15."""
+    import torch
+
     with torch.profiler.profile(
         activities=[
             torch.profiler.ProfilerActivity.CPU,
@@ -453,6 +474,9 @@ def profile_graph(run):
 
 
 def dag_replay(aux, aux_pool, pool, row, spec, weights, state, a, x):
+    import torch
+    from . import open_decode as cand
+
     m = row["m"]
     with replay(cand, row, pool, aux_pool, spec, weights, state) as captured:
         b, y, eager, values, candidate, control = captured
@@ -526,6 +550,8 @@ def check_wipe(row, key, graph):
 
 
 def measure_pair(row, a, b, repeats=4):
+    import torch
+
     start, end = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
 
     def sample(fn):
@@ -554,6 +580,8 @@ def module(stack, source):
 
 def tma_run(lib, codec, args, y, n, config):
     """Build maps once. The timed callable repacks both scale inputs on every call."""
+    import torch
+
     stages, width, depth, blocks, group, early, direct = config
     if blocks % group or n % (group * 128) or n % width:
         raise ValueError("incomplete TMA tile or cluster")
@@ -590,6 +618,8 @@ def tma_run(lib, codec, args, y, n, config):
 
 def tune_tensor(row, pool, codec, sms):
     """Sweep TMA rings and tile shapes with prepacked and end-to-end timing."""
+    import torch
+
     row["nonfinite_count"] = 0
     with ExitStack() as stack:
         configs = [
@@ -686,6 +716,9 @@ def tune_tensor(row, pool, codec, sms):
 
 
 def gemm(row, pool, codec, sms, n=512):
+    import torch
+    from .paired_base import base, old
+
     torch.manual_seed(53)
     dtype = torch.int32 if codec == "w8a8" else torch.float32
     x, y = [torch.empty(n, n, device="cuda", dtype=dtype) for _ in range(2)]
@@ -870,6 +903,10 @@ def gemm(row, pool, codec, sms, n=512):
 
 def route_controls(row, pool):
     """Exercise both extremes with nonuniform metadata, active caps and 64 routes."""
+    import torch
+    from . import open_decode as cand
+    from .paired_base import base
+
     e, k, m, d, f = 64, 8, 8, 512, 512
     attrs = {
         "E": e,
@@ -911,6 +948,10 @@ def dense_run(lib, x, packed, weights, y, rows, lanes, warps, splits):
 
 def dense_sweep(row, pool, sms, tune=False):
     """Measure packing plus projection. The oracle includes both nibbles."""
+    import torch
+    from . import open_decode as cand
+    from .paired_base import base
+
     row["nonfinite_count"] = 0
     for m in (1, 4, 8):
         shapes = (
@@ -1015,6 +1056,9 @@ def dense_sweep(row, pool, sms, tune=False):
 
 
 def expert_sweep(row, pool):
+    import torch
+    from .paired_base import base
+
     row["nonfinite_count"] = 0
     e, k, d = 32, 8, 2048
     for f in (512, 768):
@@ -1134,6 +1178,9 @@ def expert_sweep(row, pool):
 
 def panel_sweep(row, pool, selected=False):
     """Time the incumbent and factored projections using identical affine weights."""
+    import torch
+    from .paired_base import base, old
+
     rng = torch.Generator(device="cuda").manual_seed(103)
     row["nonfinite_count"] = 0
     for m in (1, 4):
@@ -1286,6 +1333,8 @@ def panel_sweep(row, pool, selected=False):
 
 def cluster_probe(row, pool):
     """Test two-CTA scheduling separately from the single-CTA MMA ABI."""
+    import torch
+
     with ExitStack() as stack:
         out = torch.zeros(2, dtype=torch.int32, device="cuda")
         fn = module(stack, sm103.CLUSTER_PROBE)("probe_pair", (2, 1, 1), 32, out)
@@ -1295,6 +1344,7 @@ def cluster_probe(row, pool):
 
 
 def int8(row, pool):
+    import torch
     from .real_cuda import profile_call
 
     n = 4096
@@ -1314,6 +1364,10 @@ def int8(row, pool):
 
 
 def flash(row, pool, sms, l2):
+    import torch
+    from . import open_decode as cand
+    from .paired_base import base
+
     length = 4096
     q = torch.randn(32, 128, device="cuda")
     k, v = [
@@ -1366,6 +1420,10 @@ def flash(row, pool, sms, l2):
 
 
 def delta(row, pool, sms):
+    import torch
+    from . import open_decode as cand
+    from .paired_base import base
+
     def rand(*shape):
         return torch.randn(*shape, device="cuda")
 
@@ -1452,6 +1510,10 @@ def delta(row, pool, sms):
 
 
 def cascade(row, pool, sms, l2):
+    import torch
+    from . import open_decode as cand
+    from .paired_base import Cascade
+
     orig = Cascade(4, 4096, [0])
     q, k, v = [
         torch.randn(4, h, 128, device="cuda", dtype=torch.bfloat16) for h in (32, 8, 8)
@@ -1494,6 +1556,9 @@ def cascade(row, pool, sms, l2):
 
 def read_ceiling(row, pool, sms):
     """Ten seconds of whole-model reads on high-entropy data, no dequantization."""
+    import torch
+    from .paired_base import base
+
     nbytes = base.inventory(llama3_8b(codec="q4_g64", max_len=4100))[
         "logical_weight_read_bytes"
     ]
@@ -1546,6 +1611,8 @@ extern "C" __global__ void stream_xor(const uint4* data, unsigned* out, int coun
 
 
 def micros(report, mode):
+    import torch
+
     device = report["hardware"]
     sms = device["sm_count"]
     l2 = device["attributes"]["l2CacheSize"]

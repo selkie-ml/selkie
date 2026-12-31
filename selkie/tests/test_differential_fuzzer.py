@@ -8,18 +8,18 @@ import re
 
 import numpy as np
 import pytest
-import torch
 
 _SEEDS = range(100)
 
 
-@pytest.fixture(scope="module", autouse=True)
+@pytest.fixture(scope="module")
 def _tiny_tensor_threads():
+    torch = pytest.importorskip("torch")
     # On small tensors a thread pool barrier costs more than the actual work.
     previous = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
-        yield
+        yield torch
     finally:
         torch.set_num_threads(previous)
 
@@ -348,6 +348,8 @@ def _training_case(seed, *, graph):
 
 
 def _training_gradients(rng, params, evaluate, reference):
+    import torch
+
     actual, grads = evaluate(params)
     weights = {k: torch.tensor(x, dtype=torch.float64, requires_grad=True) for k, x in params.items()}
     expected = reference(weights)
@@ -384,6 +386,7 @@ def _training_activation(name, x):
 
 
 def _run_training_vjp(case):
+    import torch
     from selkie import autodiff as ad
     from torch.nn import functional as F
 
@@ -413,8 +416,10 @@ def _run_training_vjp(case):
     _training_gradients(rng, params, evaluate, reference)
 
 
-def test_training_relu_at_kink():
+def test_training_relu_at_kink(_tiny_tensor_threads):
     from selkie import autodiff as ad
+
+    torch = _tiny_tensor_threads
 
     # A centered secant at zero is not the derivative chosen by autograd.
     x = torch.zeros(1, dtype=torch.float64, requires_grad=True)
@@ -464,6 +469,7 @@ def _training_graph(case):
 
 
 def _torch_training_attention(x, w, hd, window):
+    import torch
     from torch.nn import functional as F
 
     pos = torch.arange(x.shape[1], dtype=x.dtype)
@@ -483,6 +489,7 @@ def _torch_training_attention(x, w, hd, window):
 
 
 def _torch_training_delta(x, w, hd):
+    import torch
     from torch.nn import functional as F
 
     qkv = F.linear(x, w["qkv.weight"]).transpose(1, 2)
@@ -508,6 +515,7 @@ def _torch_training_delta(x, w, hd):
 
 
 def _torch_training_loss(case, weights, tokens, labels):
+    import torch
     from torch.nn import functional as F
 
     x = F.embedding(torch.from_numpy(tokens), weights["embed_tokens"])
@@ -554,16 +562,16 @@ def _run_training_graph(case):
 
 
 @pytest.mark.parametrize("seed", _SEEDS)
-def test_training_vjp_fuzz(seed):
+def test_training_vjp_fuzz(seed, _tiny_tensor_threads):
     _check(_training_case(seed, graph=False), _run_training_vjp)
 
 
 @pytest.mark.parametrize("seed", _SEEDS)
-def test_training_graph_fuzz(seed):
+def test_training_graph_fuzz(seed, _tiny_tensor_threads):
     _check(_training_case(seed, graph=True), _run_training_graph)
 
 
-def test_training_rejects_wrong_gradient(monkeypatch):
+def test_training_rejects_wrong_gradient(monkeypatch, _tiny_tensor_threads):
     from selkie import autodiff as ad
 
     evaluate = ad.eval_training_step_numpy
@@ -594,6 +602,7 @@ class _AttentionCase:
 
 def _run_attention(c):
     """Use a single query's cotangent to expose any off-mask Jacobian entries."""
+    import torch
     from selkie import autodiff as ad
     from torch.nn.functional import scaled_dot_product_attention
 
@@ -632,7 +641,7 @@ def _run_attention(c):
 
 
 @pytest.mark.parametrize("seed", _SEEDS)
-def test_attention_vjp(seed):
+def test_attention_vjp(seed, _tiny_tensor_threads):
     rng = np.random.default_rng([seed, 3])
     length = _PANEL_EDGES[seed % len(_PANEL_EDGES)]
     window = int(rng.integers(1, length + 1)) if seed % 3 else 0
