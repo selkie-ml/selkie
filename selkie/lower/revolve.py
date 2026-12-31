@@ -1,4 +1,5 @@
 """Exact offline checkpoint schedules for a chain of equally priced visits."""
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
@@ -143,7 +144,8 @@ def _first_fit(intervals, *, by_size):
 
 def verify_revolve_trace(actions, n, c, *, boundary_bytes=0, turn_workspace_bytes=0,
                          visit_intervals=None, protected_op_ids=(), kv_commit_op_ids=(),
-                         kv_identity_proofs=(), check_optimal=True) -> RevolveTraceReport:
+                         kv_identity_proofs=(), check_optimal=True, pinned_bytes=0,
+                         advance_workspace=None) -> RevolveTraceReport:
     """Verify execution and pack logical lifetimes independently of the reservation.
 
     Supply inclusive (birth, last, bytes) triples on the action timeline, or
@@ -151,7 +153,7 @@ def verify_revolve_trace(actions, n, c, *, boundary_bytes=0, turn_workspace_byte
     excludes restart storage. By default the turn pool includes its current
     input, which aliases a slot only when entering via save or restore.
     """
-    require(boundary_bytes >= 0 and turn_workspace_bytes >= 0, "negative checkpoint size")
+    require(min(boundary_bytes, turn_workspace_bytes, pinned_bytes) >= 0, "negative checkpoint size")
     actions = tuple(actions)
     advances, slots = _simulate_revolve(actions, n, c, set(protected_op_ids))
     _verify_kv_proofs(kv_commit_op_ids, kv_identity_proofs)
@@ -162,7 +164,7 @@ def verify_revolve_trace(actions, n, c, *, boundary_bytes=0, turn_workspace_byte
     if visit_intervals is None:
         for step, a in enumerate(actions):
             if a.kind == "turn":
-                shared = 0 if actions[step - 1].kind == "advance" else boundary_bytes
+                shared = boundary_bytes if actions[step - 1].kind in ("save_slot", "restore_slot") else 0
                 intervals.append((step, step, max(0, turn_workspace_bytes - shared)))
     elif isinstance(visit_intervals, Mapping):
         stride += max((end for row in visit_intervals.values() for _, end, _ in row), default=0)
@@ -174,13 +176,29 @@ def verify_revolve_trace(actions, n, c, *, boundary_bytes=0, turn_workspace_byte
         intervals.extend(visit_intervals)
     intervals.extend((i * stride, (j + 1) * stride - 1, boundary_bytes)
                      for i, j, _ in slots)
+    if advance_workspace is not None:
+        for step, a in enumerate(actions):
+            if a.kind == "advance":
+                size = max(advance_workspace[a.visit_start:a.visit_stop])
+                intervals.append((step * stride, step * stride, size))
+    # A transient turn input can coexist with every restart, including slot zero.
+    changes = Counter()
+    for start, end, size in intervals:
+        changes[start] += size
+        changes[end + 1] -= size
+    live = pinned_bytes
+    peak = max(live, turn_workspace_bytes)
+    for step in sorted(changes):
+        live += changes[step]
+        peak = max(peak, live)
     return RevolveTraceReport(actions, advances, c, n, (),
-                              turn_workspace_bytes + (c - 1) * boundary_bytes,
+                              peak,
                               _first_fit(intervals, by_size=True), _first_fit(intervals, by_size=False))
 
 
 def select_revolve_slots(budget_bytes: int, boundary_bytes: int, turn_workspace_bytes: int,
                          max_slots: int) -> int:
+    """Optimistic candidate assuming one alias. Verify the concrete trace before use."""
     require(min(boundary_bytes, turn_workspace_bytes, max_slots) >= 0, "invalid checkpoint capacity")
     remaining = budget_bytes - turn_workspace_bytes
     if remaining < 0:

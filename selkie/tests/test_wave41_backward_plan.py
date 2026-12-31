@@ -6,16 +6,18 @@ import numpy as np
 import pytest
 
 from selkie.contracts import VerificationError
+from selkie.autodiff import build_training_graph
 from selkie.ir import AccessMode
 from selkie.lower.backward_plan import (
     BackwardPlan, BackwardStorageClass, CheckpointAccessSpec, CheckpointPoolSpec,
-    CheckpointSlotSpec, DualDxDwCandidate, FusedRMSNormResidualBwd, FusedRoPEBwd,
+    CheckpointSlotSpec, CheckpointViewSpec, DualDxDwCandidate, FusedRMSNormResidualBwd, FusedRoPEBwd,
     FusedSwiGLUBwd, can_emit_dual_dx_dw, cast_bf16_f32, explain_dual_dx_dw,
     fused_rmsnorm_residual_bwd_bf16_acc_f32, fused_rmsnorm_residual_bwd_fp64,
     fused_rope_bwd_bf16_acc_f32, fused_rope_bwd_fp64, fused_swiglu_bwd_bf16_acc_f32,
-    fused_swiglu_bwd_fp64, verify_backward_plan, verify_checkpoint_pool,
+    fused_swiglu_bwd_fp64, verify_backward_bindings, verify_backward_plan, verify_checkpoint_pool,
     verify_inference_digest_unchanged,
 )
+from selkie.lower.checkpointing import solve_remat
 from selkie.lower.deterministic_reduce import (
     CanonicalMTreeSpec, build_canonical_m_tree_schedule, canonical_m_tree_dw,
     canonical_m_tree_reduce_leaves_f32, canonical_m_tree_sum, canonicalize_signed_zero_f32,
@@ -23,6 +25,7 @@ from selkie.lower.deterministic_reduce import (
 )
 from selkie.lower.execution_ir import BarrierKind, BufferSlot, EpochStep, FillNode, StorageClass
 from selkie.lower.execution_plan import build_execution_plan, compute_plan_digest
+from selkie.models import training_decoder, training_moe
 
 
 CONFIGS = tuple(product((300, 384, 512, 1024), (1, 2, 4, 8), ("forward", "reversed", "shuffled")))
@@ -275,6 +278,10 @@ def test_rope_broadcast_and_fence():
     _check_acc(actual, expected)
     assert is_zero_ulp_equal_f32(actual[0, :, 0], fused_rope_bwd_bf16_acc_f32(
         dy[0, :, 0], positions, fence_dy=True))
+    with pytest.raises(VerificationError, match="ambiguous"):
+        fused_rope_bwd_fp64(dy[:2, :2, 0], positions[:2])
+    assert np.array_equal(fused_rope_bwd_fp64(dy[:2, :2, 0], positions[None, :2]),
+                          fused_rope_bwd_fp64(dy[:2, :2], positions[:2])[:, :, 0])
 
 
 MIB = 1024 * 1024
@@ -295,7 +302,7 @@ def test_dual_admission(tokens, budget):
     dict(partial_rw_bytes=1), dict(partial_rw_bytes=-1), dict(live_vmem_bytes=16 * MIB + 1),
     dict(live_vmem_bytes=-1), dict(vmem_budget_bytes=0), dict(mxu_fill_ratio=.999),
     dict(delta_vs_tuned_us=0), dict(delta_vs_tuned_us=-1), dict(delta_vs_tuned_us=np.nan),
-    dict(mxu_fill_ratio=np.inf), dict(split_k=True), dict(partial_rw_bytes=False),
+    dict(mxu_fill_ratio=np.inf), dict(mxu_fill_ratio=1.5), dict(split_k=True), dict(partial_rw_bytes=False),
     dict(live_vmem_bytes=True), dict(vmem_budget_bytes=True), dict(mxu_fill_ratio=True),
     dict(delta_vs_tuned_us=True),
 ])
@@ -356,6 +363,79 @@ def test_invalid_checkpoint_pool(pool):
 def test_invalid_checkpoint_access(event):
     with pytest.raises(VerificationError):
         verify_checkpoint_pool(POOL, (SAVE, USE, event))
+
+
+def test_checkpoint_capacity_and_generations():
+    for fields in (dict(nbytes=1, dtype="f32", shape=(1024,)), dict(dtype="unknown"), dict(shape=(-1,))):
+        with pytest.raises(VerificationError):
+            verify_checkpoint_pool(replace(POOL, slots=(replace(SLOT, **fields),)))
+    for slot in (1, 3, 4):
+        with pytest.raises(VerificationError, match="atomic"):
+            verify_checkpoint_pool(POOL, (CheckpointAccessSpec(1, slot, ATOMIC),))
+    late = replace(USE, step=4)
+    for events in ((SAVE, late), (SAVE, USE, RETIRE, late), (SAVE, USE, replace(RETIRE, access=READ))):
+        with pytest.raises(VerificationError):
+            verify_checkpoint_pool(POOL, events)
+    reuse = replace(SAVE, step=4, new_last_consumer_step=6)
+    verify_checkpoint_pool(POOL, (SAVE, USE, RETIRE, reuse, replace(USE, step=6)))
+    with pytest.raises(VerificationError):
+        verify_checkpoint_pool(POOL, (SAVE, USE, RETIRE, reuse, replace(USE, step=7)))
+
+
+def _slot(i, t, last):
+    return CheckpointSlotSpec(i, t.name, int(np.prod(t.shape)) * 4, dtype=t.dtype, shape=t.shape,
+                              last_consumer_step=last)
+
+
+def test_backward_bindings():
+    graph = build_training_graph(training_decoder(tiny=True, loop_passes=1), seq_len=8)
+    remat = solve_remat(graph, "tpu_v6e_1", policy="none")
+    ids = ("bwd.l0.swiglu", "bwd.l0.mlp_norm", "bwd.l0.q_rope")
+    specs = (FusedSwiGLUBwd, FusedRMSNormResidualBwd, FusedRoPEBwd)
+    tensors = {t.name: t for op in graph.forward_ops for t in op.outputs}
+    slots = []
+    for step, b in enumerate(graph.backward_ops, len(graph.forward_ops)):
+        for t in b.saved_residuals:
+            slots.append(_slot(len(slots), t, step))
+        if b.op_id in ids:
+            for name in b.saved:
+                slots.append(_slot(len(slots), tensors[name], step))
+    plan = BackwardPlan("dense", CheckpointPoolSpec(tuple(slots)), specs, epilogue_op_ids=ids)
+    verify_backward_bindings(graph, remat, plan)
+    ce, gate, *rest = slots
+    for bad in ((), (ce, *rest), (replace(ce, dtype="bf16"), gate, *rest),
+                (ce, replace(gate, shape=(1,)), *rest),
+                (ce, replace(gate, last_consumer_step=gate.last_consumer_step - 1), *rest)):
+        with pytest.raises(VerificationError):
+            verify_backward_bindings(graph, remat, replace(plan, pool=CheckpointPoolSpec(bad)))
+    for bad in (replace(plan, epilogue_op_ids=ids[::-1]), replace(plan, epilogues=specs[::-1])):
+        with pytest.raises(VerificationError):
+            verify_backward_bindings(graph, remat, bad)
+    # The layer replay supplies both SwiGLU inputs, the norm input and attention LSE.
+    replay = solve_remat(graph, "tpu_v6e_1", policy="per_layer")
+    verify_backward_bindings(graph, replay, replace(plan, pool=CheckpointPoolSpec((ce,))))
+    cut = next(i for i, op in enumerate(graph.forward_ops) if op.op_id == "l0.swiglu")
+    segments = dict(replay.segments)
+    (left, right), = segments["ranges"]
+    segments["ranges"] = ((left, cut), (cut, right))
+    with pytest.raises(VerificationError, match="after consuming VJP"):
+        verify_backward_bindings(graph, replace(replay, segments=tuple(segments.items())), plan)
+
+
+def test_packed_moe_residual_binding():
+    graph = build_training_graph(training_moe(d_model=128, layers=1), seq_len=8)
+    remat = solve_remat(graph, "tpu_v6e_1", policy="none")
+    slots = [_slot(i, t, i) for i, b in enumerate(graph.backward_ops, len(graph.forward_ops))
+             for t in b.saved_residuals]
+    ce, moe, attn = slots
+    gu = next(t for b in graph.backward_ops for t in b.saved_residuals if t.name.endswith(".moe_gu"))
+    view = CheckpointViewSpec(gu, 128)
+    packed = replace(moe, name="internal.l0.moe", shape=(moe.nbytes // 2,), views=(view,))
+    for bad in (moe, replace(packed, views=()), replace(packed, views=(replace(view, offset_bytes=moe.nbytes),)),
+                replace(packed, views=(replace(view, tensor=replace(gu, shape=(1,), strides=())),))):
+        with pytest.raises(VerificationError):
+            verify_backward_bindings(graph, remat, BackwardPlan("moe", CheckpointPoolSpec((ce, bad, attn)), ()))
+    verify_backward_bindings(graph, remat, BackwardPlan("moe", CheckpointPoolSpec((ce, packed, attn)), ()))
 
 
 @pytest.mark.parametrize("change", [

@@ -642,6 +642,30 @@ def _verify_commit_inputs(graph, commits, metadata):
                 "K/V identity proof disagrees with training inputs")
 
 
+def _revolve_visits(graph, protected):
+    """Ordered replay work per visit. K/V aliases require separate witnesses."""
+    return tuple(tuple(op.op_id for op in v.ops if op.op_id not in protected
+                       and op.op not in (OpKind.KVQuantCommit, OpKind.TopKRouter))
+                 for v in graph.spec.visits if v.ops)
+
+
+def _advance_ids(visits, actions):
+    for action in actions:
+        if action.kind == "advance":
+            for i in range(action.visit_start, action.visit_stop):
+                yield from visits[i]
+
+
+def _replay_op_ids(graph, remat):
+    """Extra forward work only. Each turn already contributes one ordinary forward."""
+    if not remat.revolve_actions:
+        aliases = {p.op_id for p in dict(remat.segments).get("kv_identity_proofs", ())}
+        yield from (key for key in remat.recompute_op_ids if key not in aliases)
+        return
+    visits = _revolve_visits(graph, set(default_protected_remat_ops(graph)))
+    yield from _advance_ids(visits, remat.revolve_actions)
+
+
 def _verify_revolve_plan(graph, remat, protected, available, internal_by_op):
     visits = [v for v in graph.spec.visits if v.ops]
     metadata = dict(remat.segments)
@@ -654,15 +678,13 @@ def _verify_revolve_plan(graph, remat, protected, available, internal_by_op):
 
     # Advances and turns execute a whole visit with pinned values substituted
     # for protected producers. Validate the substitution in forward SSA order.
+    expected = _revolve_visits(graph, protected)
     turn_ids = set()
     for action in remat.revolve_actions:
         if action.kind != "turn":
             continue
         names = action.turn_recompute_ops
-        visit = visits[action.visit_start]
-        selected = set(names)
-        require(tuple(o.op_id for o in visit.ops if o.op_id in selected) == names,
-                "unknown or unordered turn operation")
+        require(names == expected[action.visit_start], "incomplete or unordered Revolve turn")
         turn_ids.update(names)
     require(turn_ids.issuperset(remat.recompute_op_ids), "recompute outside Revolve turns")
     for op in graph.forward_ops:
@@ -802,13 +824,7 @@ def analytical_training_flops(graph: TrainingGraph, remat=None) -> dict:
     fwd = sum(costs.values())
     bwd = sum(_matmul_flops(op, shapes, graph.batch_size, graph.seq_len, backward=True)
               for op in graph.forward_ops)
-    extra = sum(costs[key] for key in remat.recompute_op_ids) if remat else 0
-    if remat and remat.revolve_actions:
-        protected = set(default_protected_remat_ops(graph))
-        visits = [sum(costs[op.op_id] for op in v.ops if op.op_id not in protected)
-                  for v in graph.spec.visits if v.ops]
-        extra = sum(sum(visits[a.visit_start:a.visit_stop]) for a in remat.revolve_actions
-                    if a.kind == "advance")
+    extra = sum(costs[key] for key in _replay_op_ids(graph, remat)) if remat else 0
     vector = sum(math.prod(t.shape) for op in graph.forward_ops if not costs[op.op_id] for t in op.outputs)
     pe6 = 0
     for group in graph.optimizer_groups:

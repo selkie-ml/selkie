@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from itertools import accumulate
 
-from ..autodiff import (RematPlan, ShardingPlan, TrainingGraph, _internal_residual_map,
-                        default_protected_remat_ops)
+from ..autodiff import (RematPlan, ShardingPlan, TrainingGraph, _advance_ids, _internal_residual_map,
+                        _revolve_visits, default_protected_remat_ops)
 from ..dsl import _tensor_bytes
 from ..hw_knowledge import HardwareKnowledge
 from ..model_sim import resolve_profile
@@ -478,8 +478,11 @@ def _visit_storage(tape, parts):
         for birth, death, count in row + inputs:
             delta[birth] += count
             delta[death + 1] -= count
-        workspace = max(workspace, permanent + max(accumulate(delta[k] for k in sorted(delta)), default=0))
-        turns[visit] = row, inputs
+        steps = sorted(delta)
+        usage = list(accumulate(delta[k] for k in steps))
+        workspace = max(workspace, permanent + max(usage, default=0))
+        forward = max((s for k, s in zip(steps, usage) if k < stop), default=0)
+        turns[visit] = row, inputs, forward
     return keep, boundary, workspace, permanent, turns
 
 
@@ -492,7 +495,7 @@ def _revolve_plan(ref, tape, costs, budget, parts, sharding):
     slots = select_revolve_slots(budget, boundary, workspace, len(visits))
     if not slots:
         return None
-    proofs, replay = [], []
+    proofs = []
     for start, stop in visits:
         for op in tape.ops[start:stop]:
             if op.op is OpKind.KVQuantCommit:
@@ -500,37 +503,44 @@ def _revolve_plan(ref, tape, costs, budget, parts, sharding):
                 if proof is None:
                     return None
                 proofs.append(proof)
-        replay.append(tuple(tape.ops[i].op_id for i in range(start, stop)
-                            if i not in tape.no_replay and tape.ops[i].op is not OpKind.KVQuantCommit))
-    actions = build_revolve_schedule(len(visits), slots, turn_recompute_ops_by_visit=replay)
-    # A turn reached by an advance owns a transient input. After a save or
-    # restore the restart slot itself supplies the input, without a copy.
-    intervals = {}
+    protected = set(default_protected_remat_ops(graph))
+    replay = _revolve_visits(graph, protected)
+    forward = [turns[i][2] for i in range(len(visits))]
+    while slots:
+        actions = build_revolve_schedule(len(visits), slots, turn_recompute_ops_by_visit=replay)
+        intervals = {}
+        for step, action in enumerate(actions):
+            if action.kind == "turn":
+                row, inputs, _ = turns[action.visit_start]
+                # Only a save or restore supplies the current boundary without a copy.
+                shared = actions[step - 1].kind in ("save_slot", "restore_slot")
+                intervals[action.visit_start] = row if shared else row + inputs
+        report = verify_revolve_trace(
+            actions, len(visits), slots, boundary_bytes=boundary, turn_workspace_bytes=workspace,
+            visit_intervals=intervals, pinned_bytes=permanent, advance_workspace=forward,
+            protected_op_ids=protected, kv_commit_op_ids=tuple(p.op_id for p in proofs),
+            kv_identity_proofs=proofs)
+        peak = report.modeled_reservation_bytes
+        if peak <= budget:
+            break
+        slots -= 1
+    else:
+        return None
     extra_flops = extra_ms = 0
-    for step, action in enumerate(actions):
-        if action.kind == "turn":
-            row, inputs = turns[action.visit_start]
-            if actions[step - 1].kind == "advance":
-                row.extend(inputs)
-            intervals[action.visit_start] = row
-        elif action.kind == "advance":
-            for visit in range(action.visit_start, action.visit_stop):
-                for key in replay[visit]:
-                    flops, ms = costs[key]
-                    extra_flops += flops
-                    extra_ms += ms
-    report = verify_revolve_trace(
-        actions, len(visits), slots, boundary_bytes=boundary, turn_workspace_bytes=workspace,
-        visit_intervals=intervals, protected_op_ids=default_protected_remat_ops(graph),
-        kv_commit_op_ids=tuple(p.op_id for p in proofs), kv_identity_proofs=proofs)
-    peak = report.modeled_reservation_bytes
+    for key in _advance_ids(replay, actions):
+        flops, ms = costs[key]
+        extra_flops += flops
+        extra_ms += ms
     segments = (("fits", peak <= budget), ("tier", "revolve"), ("revolve_slots", slots),
                 ("revolve_advances", report.advances), ("modeled_reservation_bytes", peak),
                 ("logical_peak_size_desc_bytes", permanent + report.logical_peak_size_desc_bytes),
                 ("logical_peak_birth_order_bytes", permanent + report.logical_peak_birth_order_bytes),
                 ("kv_identity_proofs", tuple(proofs)), ("ranges", ()))
     checkpoints = tuple(tape.labels[x] for x in tape.born if x in keep)
-    saved = (sum(tape.size[x] for x in keep) + parts - 1) // parts
+    saved = sum((tape.size[x] + parts - 1) // parts for x in keep)
+    # Outstanding microbatches retain the forward restart stack in addition to the saved root.
+    first_turn = next(i for i, a in enumerate(actions) if a.kind == "turn")
+    saved += boundary * sum(a.kind == "save_slot" and a.slot_idx != 0 for a in actions[:first_turn])
     return RematPlan("auto", checkpoints, (), peak, saved, extra_flops, extra_ms, segments,
                      _graph_fingerprint(ref), graph.batch_size, graph.seq_len, sharding, budget, report.actions)
 
@@ -565,6 +575,9 @@ def solve_remat(graph: TrainingGraph, profile: TargetProfile | HardwareKnowledge
     if policy != "none" and (not optimize or peak > budget):
         costs = _forward_costs(graph, resolve_profile(profile), s, moe_imbalance=moe_imbalance,
                                full_causal_attn=full_causal_attn, registry=registry)
+        for key, proof in tape.kv_proofs.items():
+            if proof is not None:
+                costs[key] = (0, 0.)
         if optimize:
             floor = _bounds(tape, policy)[0][0]
             if policy == "auto" and budget < floor:

@@ -1286,6 +1286,7 @@ def emit_metal4_training_tape(graph: TrainingGraph | Metal4TrainConfig | None = 
     explicit = set(overrides)
     if remat is not None:
         require(isinstance(remat, RematPlan), "expected a RematPlan")
+        require(not remat.revolve_actions, "Metal training does not support Revolve schedules")
         overrides.setdefault("activation_checkpointing", bool(remat.recompute_op_ids))
     if overrides:
         cfg = replace(cfg, **overrides)
@@ -1411,6 +1412,7 @@ def verify_metal4_rank8_tape(tape: Metal4TrainTape, *, pe6_spec: MuonPE6Schedule
             verify_protected_remat_plan(graph, protected_remat)
         else:
             _verify_protected_remat_descriptor(protected_remat)
+        require(not protected_remat.remat.revolve_actions, "Metal training does not support Revolve schedules")
         require(tape.config.activation_checkpointing is bool(protected_remat.remat.recompute_op_ids),
                 "protected remat schedule drift")
     plan, backward = tape.plan, tape.backward_plan

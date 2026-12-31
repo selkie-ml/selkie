@@ -1,12 +1,14 @@
 """Backward-only storage, fusion decisions and NumPy pointwise adjoints."""
 from dataclasses import dataclass
 from enum import Enum
-from math import isfinite
+from math import isfinite, prod
 
 import numpy as np
 
+from ..autodiff import _internal_residual_map, build_protected_remat_plan
 from ..contracts import require
-from ..ir import AccessMode
+from ..ir import AccessMode, DTYPE_BYTES, TensorSpec
+from ..ops import OpKind
 from .deterministic_reduce import CanonicalMTreeSpec, canonical_m_tree_sum, mask_inactive_rows
 from .execution_ir import BarrierKind, StorageClass
 from .execution_plan import ExecutionPlan, compute_plan_digest
@@ -14,6 +16,12 @@ from .execution_plan import ExecutionPlan, compute_plan_digest
 
 class BackwardStorageClass(Enum):
     CHECKPOINT_ACT = 5
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointViewSpec:
+    tensor: TensorSpec
+    offset_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +37,7 @@ class CheckpointSlotSpec:
     last_consumer_step: int = 0
     is_protected_route: bool = False
     uses_rcb: bool = False
+    views: tuple[CheckpointViewSpec, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +48,7 @@ class CheckpointAccessSpec:
     op_id: str = ""
     is_retirement: bool = False
     pre_barrier: BarrierKind = BarrierKind.NONE
+    new_last_consumer_step: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +67,12 @@ def _index(value):
     return type(value) is int and value >= 0
 
 
+def _capacity(dtype, shape):
+    require(type(dtype) is str and dtype in DTYPE_BYTES and type(shape) is tuple
+            and all(_index(d) and d > 0 for d in shape), "invalid checkpoint tensor schema")
+    return prod(shape) * DTYPE_BYTES[dtype]
+
+
 def verify_checkpoint_pool(pool, accesses=()):
     require(type(pool) is CheckpointPoolSpec and pool.uses_rcb is False
             and pool.wipe_on_exit is True and pool.forbid_atomic_add is True,
@@ -65,7 +81,8 @@ def verify_checkpoint_pool(pool, accesses=()):
     pool.canonical_reduce_spec.validate()
     reserved = set()
     for ids in (pool.cotangent_scratch_slot_ids, pool.weight_slot_ids, pool.grad_out_slot_ids):
-        require(all(map(_index, ids)), "invalid reserved slot ID")
+        require(all(map(_index, ids)) and reserved.isdisjoint(ids) and len(ids) == len(set(ids)),
+                "invalid or aliased reserved slot ID")
         reserved.update(ids)
     slots = {}
     for slot in pool.slots:
@@ -78,6 +95,18 @@ def verify_checkpoint_pool(pool, accesses=()):
         require(type(slot.nbytes) is int and slot.nbytes > 0 and type(slot.align) is int
                 and slot.align > 0 and slot.align & (slot.align - 1) == 0,
                 "invalid checkpoint size or alignment")
+        require(type(slot.name) is str and slot.name and type(slot.views) is tuple,
+                "invalid checkpoint name or views")
+        require(_capacity(slot.dtype, slot.shape) <= slot.nbytes, "undersized checkpoint")
+        end = 0
+        for view in slot.views:
+            require(type(view) is CheckpointViewSpec and type(view.tensor) is TensorSpec
+                    and _index(view.offset_bytes) and view.offset_bytes >= end, "invalid checkpoint view")
+            t = view.tensor
+            end = view.offset_bytes + _capacity(t.dtype, t.shape)
+            require(end <= slot.nbytes and view.offset_bytes % DTYPE_BYTES[t.dtype] == 0
+                    and t.strides == tuple(prod(t.shape[i + 1:]) for i in range(len(t.shape))),
+                    "invalid checkpoint view extent or alignment")
         require(_index(slot.last_consumer_step), "invalid last consumer step")
         slots[slot.slot_id] = slot
 
@@ -86,19 +115,36 @@ def verify_checkpoint_pool(pool, accesses=()):
         require(type(event) is CheckpointAccessSpec and _index(event.step) and _index(event.slot_id)
                 and type(event.access) is AccessMode and type(event.is_retirement) is bool
                 and type(event.pre_barrier) is BarrierKind, "invalid checkpoint access")
-    seen = set()
+    # A partial trace may start with an already saved generation.
+    last = {key: slot.last_consumer_step for key, slot in slots.items()}
+    previous = {}
     for event in sorted(accesses, key=lambda a: a.step):
         key = event.slot_id
+        if key in slots or key in reserved:
+            require(event.access is not AccessMode.ATOMIC_ADD, "atomic backward update")
         if key in pool.weight_slot_ids:
             require(event.access is AccessMode.READ and not event.is_retirement, "weights are read-only")
         if key not in slots:
             continue
-        require(event.access is not AccessMode.ATOMIC_ADD, "atomic checkpoint update")
-        # A partial trace may start at a read of an already saved activation.
-        if event.is_retirement or (event.access is AccessMode.WRITE and key in seen):
-            require(event.step > slots[key].last_consumer_step, "checkpoint still live")
-            require(event.pre_barrier is BarrierKind.EXEC_WAR, "retirement requires EXEC_WAR")
-        seen.add(key)
+        new_last = event.new_last_consumer_step
+        if event.access is AccessMode.READ:
+            require(not event.is_retirement and new_last is None and key in last
+                    and event.step <= last[key], "read outside checkpoint lifetime")
+        elif event.is_retirement or key in previous:
+            if key in last:
+                require(event.step > last.pop(key), "checkpoint still live")
+                require(event.pre_barrier is BarrierKind.EXEC_WAR, "retirement requires EXEC_WAR")
+            else:
+                require(not event.is_retirement and new_last is not None and event.step > previous[key],
+                        "checkpoint already retired")
+            # An overwrite without a new lifetime is a terminal clobber.
+            if new_last is not None:
+                require(not event.is_retirement and _index(new_last) and event.step <= new_last,
+                        "invalid checkpoint generation")
+                last[key] = new_last
+        else:
+            require(new_last is None and event.step <= last[key], "save after last consumer")
+        previous[key] = event.step
 
 
 def verify_inference_digest_unchanged(before_plan: ExecutionPlan, after_plan: ExecutionPlan) -> str:
@@ -136,7 +182,7 @@ def explain_dual_dx_dw(candidate: DualDxDwCandidate) -> tuple[bool, str]:
         return False, "invalid vmem_budget_bytes"
     if not _index(candidate.live_vmem_bytes) or candidate.live_vmem_bytes > candidate.vmem_budget_bytes:
         return False, "invalid or over-budget live_vmem_bytes"
-    if not _finite(candidate.mxu_fill_ratio) or candidate.mxu_fill_ratio < 1:
+    if not _finite(candidate.mxu_fill_ratio) or candidate.mxu_fill_ratio != 1:
         return False, "requires full MXU utilization"
     if not _finite(candidate.delta_vs_tuned_us) or candidate.delta_vs_tuned_us <= 0:
         return False, "requires positive delta_vs_tuned_us"
@@ -172,6 +218,7 @@ class BackwardPlan:
     dual_dx_dw_decisions: tuple[DualDxDwCandidate, ...] = ()
     uses_rcb: bool = False
     wipe_on_exit: bool = True
+    epilogue_op_ids: tuple[str, ...] = ()
 
 
 def verify_backward_plan(plan, accesses=()):
@@ -190,6 +237,91 @@ def verify_backward_plan(plan, accesses=()):
     for candidate in plan.dual_dx_dw_decisions:
         require(type(candidate) is DualDxDwCandidate and can_emit_dual_dx_dw(candidate),
                 "inadmissible dual dX/dW emission")
+
+
+def verify_backward_bindings(graph, remat, plan, accesses=(), *, registry=None):
+    """Bind global tensor schemas on the concatenated forward/VJP timeline.
+
+    Epilogue IDs name backward ops in execution order. A packed private save
+    uses its remat label as slot name and exposes typed, contiguous views.
+    """
+    accesses = tuple(accesses)
+    verify_backward_plan(plan)
+    build_protected_remat_plan(graph, remat, registry=registry)
+    slots = {s.name: s for s in plan.pool.slots}
+    require(len(slots) == len(plan.pool.slots), "duplicate checkpoint name")
+    ids = plan.epilogue_op_ids
+    require(len(ids) == len(plan.epilogues)
+            and ids == tuple(b.op_id for b in graph.backward_ops if b.op_id in ids),
+            "missing or unordered epilogue bindings")
+    epilogues = dict(zip(ids, plan.epilogues))
+    private = _internal_residual_map(graph)
+    saved = set(remat.checkpoint_tensors)
+    forward = {op.op_id: op for op in graph.forward_ops}
+    index = {name: i for i, name in enumerate(forward)}
+    producers = {t.name: (op.op_id, t) for op in graph.forward_ops for t in op.outputs}
+    replay = set(remat.recompute_op_ids)
+    # Native regions run immediately before their first VJP. A producer in
+    # an earlier region is still unavailable while reversing a later region.
+    replay_stop = {}
+    ranges = dict(remat.segments).get("ranges")
+    if ranges is not None and not remat.revolve_actions:
+        end = 0
+        for start, stop in ranges:
+            require(end <= start < stop <= len(forward), "invalid replay range")
+            replay_stop.update((op.op_id, stop) for op in graph.forward_ops[start:stop])
+            end = stop
+    for action in remat.revolve_actions:
+        replay.update(action.turn_recompute_ops)
+    reads = []
+
+    def bind(tensor, label, producer, step, consumer):
+        if label not in saved:
+            require(producer in replay, "missing replay producer")
+            if ranges is not None and not remat.revolve_actions:
+                require(index[consumer.fwd_op_id] < replay_stop.get(producer, 0),
+                        "replay occurs after consuming VJP")
+            return
+        require(label in slots, f"missing checkpoint slot for {label}")
+        slot = slots[label]
+        if label == tensor.name:
+            require((slot.dtype, slot.shape) == (tensor.dtype, tensor.shape),
+                    f"checkpoint schema mismatch for {label}")
+        else:
+            require(sum(v.tensor == tensor for v in slot.views) == 1,
+                    f"missing packed checkpoint view for {tensor.name}")
+        require(step <= slot.last_consumer_step, f"expired checkpoint {label}")
+        reads.append(CheckpointAccessSpec(step, slot.slot_id, AccessMode.READ, consumer.op_id))
+
+    for step, b in enumerate(graph.backward_ops, len(forward)):
+        for tensor in b.saved_residuals:
+            bind(tensor, private[b.fwd_op_id], b.fwd_op_id, step, b)
+        if b.op_id not in epilogues:
+            continue
+        spec = epilogues[b.op_id]
+        op = forward[b.fwd_op_id]
+        attrs = dict(op.attrs)
+        if spec == FusedRoPEBwd:
+            require(op.op is OpKind.PositionalEncode and attrs.get("mode") == "rope"
+                    and not b.saved, "invalid RoPE binding")
+            continue
+        shape = op.outputs[0].shape
+        if spec == FusedSwiGLUBwd:
+            require(op.op is OpKind.ElementwiseAct and attrs.get("op") == "swiglu"
+                    and len(b.saved) in (1, 2), "invalid SwiGLU binding")
+            if len(b.saved) == 1:  # Packed gate and up share the last axis.
+                shape = (*shape[:-1], 2 * shape[-1])
+        else:
+            require(op.op is OpKind.RMSNorm and len(b.saved) == 1
+                    and not attrs.get("rot128") and attrs.get("gate", "none") == "none"
+                    and (attrs.get("group_size") or attrs.get("dim")) == shape[-1],
+                    "invalid RMSNorm binding")
+        for name in b.saved:
+            producer, tensor = producers[name]
+            require(tensor.shape == shape and tensor.dtype == spec.regen_fence,
+                    "invalid epilogue input schema")
+            bind(tensor, name, producer, step, b)
+    verify_checkpoint_pool(plan.pool, (*accesses, *reads))
 
 
 def cast_bf16_f32(values) -> np.ndarray:
@@ -309,6 +441,8 @@ def _rope(dy, positions, rotary_dim, theta, scaling, interleaved, q_scale):
             require(_finite(scaling) and scaling > 0, "invalid RoPE scaling")
             freq /= scaling
         pos = np.asarray(positions, dtype=np.float64)
+        require(not (dy.ndim == 3 and dy.shape[0] == dy.shape[1] > 1 and pos.shape == dy.shape[:1]),
+                "ambiguous RoPE positions, use explicit token axes")
         # A position can index a token with multiple heads, or a single vector.
         if dy.ndim >= 3 and _broadcasts_to(pos.shape, dy.shape[:-2]):
             pos = pos[..., None]
