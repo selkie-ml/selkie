@@ -85,7 +85,7 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
     from .hf_q4_engine import is_hf_q4_checkpoint
 
     with checks.require("cannot read the model layout in config.json", "a qwen4* or affine Q4 checkpoint",
-                        "Use a Qwen4 or affine 4-bit (group size 64) Qwen3/Llama checkpoint."):
+                        "Use a Qwen4 or affine 4-bit (group size 64) Qwen3/Qwen2/Llama checkpoint."):
         config = raw.get("text_config", raw)
         family = config.get("model_type", raw.get("model_type"))
         hf_q4 = is_hf_q4_checkpoint(raw)
@@ -97,7 +97,7 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
         if not hf_q4 and (not isinstance(family, str) or not family.startswith("qwen4")):
             raise checks.error(
                 f"found model_type={family!r} in config.json", "a qwen4* checkpoint",
-                "Select a Qwen4 model directory or an affine 4-bit (group size 64) Qwen3/Llama checkpoint.")
+                "Select a Qwen4 model directory or an affine 4-bit (group size 64) Qwen3/Qwen2/Llama checkpoint.")
         limit = min(4096, config.get("max_position_embeddings", 4096))
         if not hf_q4:
             limit = min(limit, config.get("max_len", 4096))

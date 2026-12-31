@@ -14,6 +14,7 @@ import numpy as np
 
 from .hf_q4_kernels import (
     FLAG_CAPTURE_LOGITS, FLAG_SKIP_HEAD, HFQ4Config, HFQ4Ctrl, build_hf_q4_program_spec, weight_layout,
+    supports_nax,
 )
 
 
@@ -44,7 +45,7 @@ class HFQ4StepResult:
 
 def is_hf_q4_checkpoint(raw_config: dict) -> bool:
     """Recognize the affine layout before opening any weight files."""
-    if not isinstance(raw_config, dict) or raw_config.get("model_type") not in ("qwen3", "llama"):
+    if not isinstance(raw_config, dict) or raw_config.get("model_type") not in ("qwen3", "qwen2", "llama"):
         return False
     quant = raw_config.get("quantization") or raw_config.get("quantization_config")
     return (isinstance(quant, dict) and quant.get("group_size") == 64
@@ -54,7 +55,10 @@ def is_hf_q4_checkpoint(raw_config: dict) -> bool:
 
 def _config(raw, tensors):
     qwen = raw["model_type"] == "qwen3"
-    arch = "Qwen3ForCausalLM" if qwen else "LlamaForCausalLM"
+    arch = {"qwen3": "Qwen3ForCausalLM", "qwen2": "Qwen2ForCausalLM",
+            "llama": "LlamaForCausalLM"}[raw["model_type"]]
+    if any(name.endswith(".bias") for name in tensors):
+        raise ValueError("unsupported projection bias tensor")
     if (raw.get("architectures", [arch]) != [arch] or raw.get("hidden_act", "silu") != "silu"
             or raw.get("use_sliding_window", bool(raw.get("sliding_window")))
             or any(t != "full_attention" for t in raw.get("layer_types") or ())
@@ -221,11 +225,13 @@ def _integer(value, lower, upper, name):
 class HFQ4Metal4Engine:
     """Cache native programs by capacity and share only immutable weight buffers."""
 
-    def __init__(self, weights, *, ext=None, max_batch=16, max_seq_len=2048, prefill_chunk=64):
+    def __init__(self, weights, *, ext=None, max_batch=16, max_seq_len=2048, prefill_chunk=64,
+                 use_nax: bool | None = None):
         if ext is None:
             from .build_ext import load_metal4_ext
             ext = load_metal4_ext()
         self.ext = ext
+        self.use_nax = use_nax is not False and supports_nax(ext.device_info())
         self.config = weights.config
         self.max_batch = _integer(max_batch, 1, 16, "max_batch")
         self.max_seq_len = _integer(max_seq_len, 1, self.config.max_position_embeddings, "max_seq_len")
@@ -244,7 +250,8 @@ class HFQ4Metal4Engine:
 
     def _compile(self, batch, length):
         kernels, buckets, slots = build_hf_q4_program_spec(
-            self.config, max_batch=batch, max_seq_len=length, prefill_chunk=self.prefill_chunk)
+            self.config, max_batch=batch, max_seq_len=length, prefill_chunk=self.prefill_chunk,
+            use_nax=self.use_nax)
         mutable = [s for s in next(iter(buckets.values()))["slots"] if s["storage"] != 0]
         wipe_slots = tuple(sorted(s["slot_id"] for s in mutable))
         wipe_bytes = sum(s["nbytes"] for s in mutable)
