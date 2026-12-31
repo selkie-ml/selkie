@@ -552,7 +552,8 @@ def hyper_connection_down_and_inject(x, down, inject, down_scale, *, arch="v6e",
 
 
 def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, norm=None,
-                   q4_dot=None, integer=True, interpret=False, vmem_budget=None, guard_rounding=False):
+                   q4_dot=None, integer=True, interpret=False, vmem_budget=None, guard_rounding=False,
+                   rms_eps=1e-5, q4_extra_bytes=0):
     """One row owner streams one projection, a gated FFN, or O + residual + FFN.
 
     All weights use [L,Nt,Kt,panel_rows,Ntile]. One DMA queue spans K, N,
@@ -579,7 +580,7 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
     # gate/up panels contiguous and split in VMEM after the projection.
     split_after = hidden % tn != 0
     mid_width = 2*hidden if split_after else hidden
-    if (count > 1 and (outputs[-1] != width or hidden % 128)
+    if (rms_eps <= 0 or count > 1 and (outputs[-1] != width or hidden % 128)
             or count == 3 and (outputs[0] != width or getattr(residual, "shape", None) != x.shape
                                or getattr(norm, "shape", None) != (width,))
             or count != 3 and (residual is not None or norm is not None)):
@@ -597,7 +598,7 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
     # Two compiler buffers for external rows and scales, ping-pong panels,
     # hidden, carrier, residual and live gate/up accumulators.
     panel_bytes = pr*tn*(1 if q4_dot is None else 4)
-    live = (2*panel_bytes + 8*rows*(width + outputs[-1] + (width if count == 3 else 0))
+    live = (2*panel_bytes + q4_extra_bytes + 8*rows*(width + outputs[-1] + (width if count == 3 else 0))
             + 64*(sum(outputs) if scales else 0) + 64*width
             + rows*(4*mid_width + 2*largest + 4*width + 16*tn + 512))
     if guard_rounding:
@@ -687,7 +688,7 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
             run(0, a, skip)
             skip[...] = skip[...] + extra[0][...]
             a = skip[...]
-            a = a * lax.rsqrt(jnp.mean(a*a, axis=1, keepdims=True) + 1e-5) * extra[1][:1, :]
+            a = a * lax.rsqrt(jnp.mean(a*a, axis=1, keepdims=True) + rms_eps) * extra[1][:1, :]
         if count > 1:
             run(count-2, a, intermediate, gated=not split_after)
             if split_after:
@@ -735,7 +736,7 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
 
 
 def w8a8_fused_decode(x, projections, layer_idx, *, residual=None, norm=None,
-                      interpret=False, vmem_budget=None, guard_rounding=False):
+                      interpret=False, vmem_budget=None, guard_rounding=False, rms_eps=1e-5):
     """Stream (packed bank, scale bank) pairs for [O,] gate_up + down or QKV.
 
     The three-projection form returns the final residual. All other forms
@@ -751,7 +752,7 @@ def w8a8_fused_decode(x, projections, layer_idx, *, residual=None, norm=None,
         raise ValueError("expected aligned v6e rank-5 single-split weights")
     result = _decode_stream(x, tuple(w.data for w in weights), layer_idx, tile_k=tk,
                             scales=scales, residual=residual, norm=norm, interpret=interpret,
-                            vmem_budget=vmem_budget, guard_rounding=guard_rounding)
+                            vmem_budget=vmem_budget, guard_rounding=guard_rounding, rms_eps=rms_eps)
     if not guard_rounding:
         return result
 
@@ -763,7 +764,7 @@ def w8a8_fused_decode(x, projections, layer_idx, *, residual=None, norm=None,
         a = x
         if residual is not None:
             skip = residual + project(a, 0)
-            a = skip*lax.rsqrt(jnp.mean(skip*skip, axis=-1, keepdims=True)+1e-5)*norm
+            a = skip*lax.rsqrt(jnp.mean(skip*skip, axis=-1, keepdims=True)+rms_eps)*norm
         g, u = jnp.split(project(a, -2), 2, axis=-1)
         down = project(jax.nn.silu(g)*u, -1)
         return down if residual is None else skip + down

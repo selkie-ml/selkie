@@ -1,9 +1,14 @@
 """Causal GQA training with independent query and KV gradient owners."""
 
 
+def flash_train_live_bytes(qt, kt, dim):
+    """Bound live score/probability/gradient tiles and double buffers."""
+    return 24*qt*kt + 16*(qt+kt)*(dim + (-dim % 128)) + 128*qt
+
+
 def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
-                     bf16_matmul=True, interpret=False):
-    """Return FP32 [B,H,T,D] attention on heads-first arrays.
+                     bf16_matmul=True, interpret=False, native_bf16=False):
+    """Return FP32 [B,H,T,D] attention, or native BF16 for fast BF16 inputs.
 
     Pad sequence and channel tails independently. Each program streams only
     its intersecting band. The transpose visits that same band in reverse
@@ -41,13 +46,18 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
     log2e = 1.4426950408889634
     score_scale = scale * log2e if base2 else scale
     exponential = jnp.exp2 if base2 else jnp.exp
-    # Bound the live score/probability/gradient tiles and double buffers.
-    live_bytes = 24*qt*kt + 16*(qt+kt)*d + 128*qt
+    if native_bf16 and (not fast or any(x.dtype != carrier for x in (q, k, v))):
+        raise ValueError("native BF16 requires fast BF16 inputs")
+    io_dtype = carrier if native_bf16 else fp
+    live_bytes = flash_train_live_bytes(qt, kt, dim)
     if live_bytes >= 48 << 20:
         raise ValueError("attention tiles exceed VMEM budget")
 
     def pad(x, tile):
-        return jnp.pad(x.astype(fp), ((0, 0), (0, 0), (0, -t % tile), (0, d-dim)))
+        x = x.astype(io_dtype)
+        if t % tile == 0 and d == dim:
+            return x
+        return jnp.pad(x, ((0, 0), (0, 0), (0, -t % tile), (0, d-dim)))
 
     def dot(a, w):
         if bf16_matmul in (False, "fp32"):
@@ -137,9 +147,9 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
     qspec = pl.BlockSpec((None, None, qt, d), lambda i, a, r: (i, a, r, 0))
     kspec = pl.BlockSpec((None, None, kt, d), lambda i, a, r: (i, a, r, 0))
     statspec = pl.BlockSpec((None, None, 8, qt), lambda i, a, r: (i, a, 0, r))
-    qout = jax.ShapeDtypeStruct((b, h, nq*qt, d), fp)
+    qout = jax.ShapeDtypeStruct((b, h, nq*qt, d), io_dtype)
     forward_out = jax.ShapeDtypeStruct(qout.shape, carrier)
-    kout = jax.ShapeDtypeStruct((b, kv, nk*kt, d), fp)
+    kout = jax.ShapeDtypeStruct((b, kv, nk*kt, d), io_dtype)
     sout = jax.ShapeDtypeStruct((b, h, 8, nq*qt), fp)
 
     def query_pass(x, key, value, *backward):
@@ -185,7 +195,7 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
                         jnp.zeros((qt, 1), jnp.int32))
             result = stream(first, end, sources, tmp[:2], tmp[2:], visit, init)
             if grad:
-                out[...] = jnp.where(lse != lse, jnp.nan, result)
+                out[...] = jnp.where(lse != lse, jnp.nan, result).astype(io_dtype)
             else:
                 acc, peak, mass, bad = result
                 denom = jnp.where(mass == 0, 1., mass)
@@ -229,8 +239,8 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
             zero = jnp.zeros((kt, d), fp)
             ak, av, bad = stream(first*group, end*group, sources, tmp[:3], tmp[3:], visit,
                                  (zero, zero, jnp.zeros((kt, 1), jnp.int32)))
-            dk[...] = jnp.where(bad != 0, jnp.nan, ak)
-            dv[...] = jnp.where(bad != 0, jnp.nan, av)
+            dk[...] = jnp.where(bad != 0, jnp.nan, ak).astype(io_dtype)
+            dv[...] = jnp.where(bad != 0, jnp.nan, av).astype(io_dtype)
 
         return pl.pallas_call(
             kernel, grid=(b, kv, nk), name="flash_train_dkv",
@@ -243,7 +253,7 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
     def forward(x, key, value):
         x, key, value = (a.astype(carrier) for a in (x, key, value))
         out, ls = query_pass(x, key, value)
-        return out.astype(fp), (x, key, value, out, ls[:, :, 0])
+        return out.astype(io_dtype), (x, key, value, out, ls[:, :, 0])
 
     def backward(saved, dy):
         x, key, value, out, ls = saved

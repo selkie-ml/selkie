@@ -73,6 +73,7 @@ def _duration_us(entry):
         (("total_time_us", "totalTimeUs", "duration_us", "gpu_us"), 1),
         (("duration_ps", "durationPs"), 1e6),
         (("duration_ns", "durationNs"), 1e3),
+        (("device_duration_ps",), 1e6),
     ):
         duration = _number(entry, *keys)
         if duration is not None and duration > 0:
@@ -133,6 +134,21 @@ def normalize_xprof_op(
     read = _number(entry, "hbm_read_gbs")
     write = _number(entry, "hbm_write_gbs")
     total = _number(entry, "memory_bandwidth_gbs")
+    # Trillium exports device work and time separately. Event duration
+    # can include other activity, so prefer the device interval for rates.
+    ps = _number(entry, "device_duration_ps")
+    if not ps or ps <= 0:
+        ps = gpu_us * 1e6
+    model = _count(entry, "model_flops", "modelFlops")
+    work = _count(entry, "flops") if (_number(entry, "flops") or 0) > 0 else model or 0
+    accessed = _count(entry, "bytes_accessed", "total_bytes_accessed")
+    mxu = _percent(entry, "mxu_utilization_pct", "flop_utilization_pct")
+    peak = _number(entry, "peak_teraflops_per_second")
+    if mxu is None and peak and peak > 0 and work:
+        mxu = min(100., 100. * (work / ps) / peak)
+    if total is None and accessed is not None:
+        rate = (accessed / ps) * 1e3
+        total = rate if isfinite(rate) else None
     if read is None and write is None and total is not None:
         if read_bytes is not None and write_bytes is not None and read_bytes + write_bytes > 0:
             read = total * (read_bytes / (read_bytes + write_bytes))
@@ -143,6 +159,11 @@ def normalize_xprof_op(
     eff_flush = int(_number(entry, "flush_bytes") or 0)
     eff_pif = entry.get("per_iter_flush", False)
     extra_metrics = []
+    hbm_peak = _number(entry, "peak_hbm_bw_gigabytes_per_second")
+    if hbm_peak and hbm_peak > 0:
+        extra_metrics.append(("peak_hbm_bw_gbs", hbm_peak))
+        if total is not None:
+            extra_metrics.append(("dram_bw_pct", min(100., 100. * total / hbm_peak)))
     for key in ("device_id", "tpu_core_id"):
         val = _number(entry, key)
         if val is not None:
@@ -155,15 +176,13 @@ def normalize_xprof_op(
         working_set_bytes=eff_ws, graph_working_set_bytes=eff_gws,
         flush_bytes=eff_flush, per_iter_flush=eff_pif,
         dispatch_count=int(entry.get("occurrences", entry.get("dispatch_count", 1))),
-        expected_ops=_count(entry, "flops", "model_flops", "modelFlops") or 0,
-        model_flops=_count(entry, "model_flops", "modelFlops"),
-        bytes_accessed=_count(entry, "bytes_accessed", "total_bytes_accessed"),
+        expected_ops=work, model_flops=model, bytes_accessed=accessed,
         raw_bytes_accessed=_count(entry, "raw_bytes_accessed"),
         bound_by=_bound(entry),
         copy_overhead_pct=_percent(entry, "copy_overhead_pct", "hlo_copy_overhead_pct", "copy_pct"),
         compulsory_read_bytes=int(read_bytes or 0), compulsory_write_bytes=int(write_bytes or 0),
         dram_read_gbs=read, dram_write_gbs=write, dram_bw_gbs=total,
-        tensor_unit_pct=_percent(entry, "mxu_utilization_pct", "flop_utilization_pct"),
+        tensor_unit_pct=mxu,
         alu_f32_pct=_percent(entry, "vpu_utilization_pct"),
         scratchpad_bw_gbs=_number(entry, "vmem_bw_gbs"),
         vmem_spill_gbs=_number(entry, "vmem_spill_gbs"),
@@ -184,10 +203,29 @@ def _metadata(table, item):
     return table.get(str(key), table.get(key, {}))
 
 
+def _stat_values(fields, stats):
+    if isinstance(fields, Mapping):
+        return fields
+    values = {}
+    for stat in fields:
+        key = stat.get("name") or _metadata(stats, stat).get("name")
+        for field, value in stat.items():
+            if key and (field == "value" or field.endswith(("_value", "Value"))):
+                if field in ("refValue", "ref_value"):
+                    value = stats.get(str(value), stats.get(value, {})).get("name")
+                values[key] = value
+                break
+    return values
+
+
 def _events(plane):
     """Resolve per-plane metadata IDs in decoded XSpace protobuf JSON."""
     names = plane.get("event_metadata", plane.get("eventMetadata", {}))
     stats = plane.get("stat_metadata", plane.get("statMetadata", {}))
+    # Device limits may be shared by all events on a plane.
+    limits = _stat_values(plane.get("stats", ()), stats)
+    peaks = {k: limits[k] for k in ("peak_teraflops_per_second", "peak_hbm_bw_gigabytes_per_second")
+             if k in limits}
     plane_name = str(plane.get("name", ""))
     plane_core = None
     if plane_name.lower().startswith("/device:tpu:"):
@@ -196,28 +234,17 @@ def _events(plane):
             plane_core = int(suffix)
     for line in plane.get("lines", [plane]):
         for event in line.get("events", ()):
-            # XSpace can include instantaneous markers with zero or omitted duration.
-            dur = _number(event, "duration_ps", "durationPs", "duration_ns", "durationNs",
-                          "self_time_us", "selfTimeUs", "total_time_us", "totalTimeUs",
-                          "duration_us", "gpu_us")
-            if dur is None or dur <= 0:
-                continue
-            row = dict(event)
+            row = {**peaks, **event}
             row.setdefault("name", _metadata(names, event).get("name"))
             if plane_core is not None:
                 row.setdefault("tpu_core_id", plane_core)
-            fields = row.pop("stats", ())
-            if isinstance(fields, Mapping):
-                row.update(fields)
-            else:
-                for stat in fields:
-                    key = stat.get("name") or _metadata(stats, stat).get("name")
-                    for field, value in stat.items():
-                        if key and (field == "value" or field.endswith(("_value", "Value"))):
-                            if field in ("refValue", "ref_value"):
-                                value = stats.get(str(value), stats.get(value, {})).get("name")
-                            row[key] = value
-                            break
+            row.update(_stat_values(row.pop("stats", ()), stats))
+            # Skip instantaneous markers, accepting device-only timed ops.
+            dur = _number(row, "duration_ps", "durationPs", "duration_ns", "durationNs",
+                          "self_time_us", "selfTimeUs", "total_time_us", "totalTimeUs",
+                          "duration_us", "gpu_us")
+            if (dur or 0) <= 0 and (_number(row, "device_duration_ps") or 0) <= 0:
+                continue
             if row.get("name") or row.get("hlo_op"):
                 yield _capture_evidence(line, row)
 
@@ -432,6 +459,8 @@ def _plane(data):
             table = plane["event_metadata" if field == 4 else "stat_metadata"]
             key, meta = _metadata_entry(value, field == 4)
             table[key] = meta
+        elif field == 6 and wire == 2:
+            plane.setdefault("stats", []).append(_stat(value))
     # XLA can share static op stats across many occurrences of the same event.
     for line in plane["lines"]:
         for event in line["events"]:
