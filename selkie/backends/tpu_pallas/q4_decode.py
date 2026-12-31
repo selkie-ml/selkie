@@ -11,7 +11,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from ...lower.tpu_schedule import packed_panel_rows
-from .kernels.flash_attn_fp8_kv import encode_fp8, flash_attn_fp8_kv, flash_attn_fp8_kv_decode
+from .kernels.flash_attn_fp8_kv import PIPELINED_DECODE, encode_fp8, flash_attn_fp8_kv, flash_attn_fp8_kv_decode
 from .kernels.primitives import swar_e4m3fn_decode_jax
 from .kernels.ragged_gmm_moe import PackedTpuMoeWeights, q4_fused_decode, ragged_gmm_moe
 from .train_emit import _rotary
@@ -72,8 +72,11 @@ def rms_norm(x, weight, eps=1e-6):
     return x * lax.rsqrt(jnp.mean(x*x, axis=-1, keepdims=True) + eps) * weight
 
 
-def route_top_k(x, router, top_k):
+def route_top_k(x, router, top_k, *, logits_first=False):
     logits = jnp.matmul(x, router.T, preferred_element_type=jnp.float32)
+    if logits_first:
+        scores, ids = lax.top_k(logits, top_k)
+        return ids, jax.nn.softmax(scores, axis=-1)
     scores, ids = lax.top_k(jax.nn.softmax(logits, axis=-1), top_k)
     return ids, scores / scores.sum(axis=-1, keepdims=True)
 
@@ -86,7 +89,7 @@ def rope_token(x, pos, spec, qk):
         a = a.reshape(b, -1, d)
         if spec.qk_norm:
             a = rms_norm(a, qk[j], spec.eps)
-        return _rotary(a, pos, d, theta=spec.theta)
+        return _rotary(a, jnp.asarray(pos), d, theta=spec.theta)
 
     return rotate(q, 0).reshape(b, kv, -1, d), jnp.stack((rotate(k, 1), v.reshape(b, kv, d)))
 
@@ -110,13 +113,15 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
     """[B,KV,G,D] GQA with a shared scalar position and inclusive causal prefix."""
     b, h, g, d = q.shape
     length = kv.shape[-2]
-    if backend in ("pallas_decode", "pallas_decode_fp8_dot"):
+    if backend in ("pallas_decode", "pallas_decode_fp8_dot", *PIPELINED_DECODE):
         k, v = (kv, None) if layer_idx is not None else kv
         ks, vs = (None, None) if scales is None else scales
         return flash_attn_fp8_kv_decode(
             q, k, v, pos, k_scale=ks, v_scale=vs, layer_idx=layer_idx, tile_kv=tile_kv,
+            backend=backend if backend in PIPELINED_DECODE else "pallas_decode",
             fp8_dot=backend.endswith("fp8_dot"), interpret=interpret).reshape(b, -1)
-    if layer_idx is not None:
+    folded_chunk = backend == "xla_folded_pmask_chunked"
+    if layer_idx is not None and not folded_chunk:
         kv = kv[layer_idx]
     if backend == "pallas":
         mask = jnp.broadcast_to(jnp.arange(length) <= pos, (b, 1, length))
@@ -124,22 +129,39 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
         return flash_attn_fp8_kv(q.reshape(b, 1, h*g, d), *kv, mask, kv_heads_first=True,
                                  k_scale=ks, v_scale=vs, fast=True, tile_kv=512,
                                  interpret=interpret).reshape(b, -1)
-    if backend not in ("xla", "chunked", "xla_folded_bf16", "xla_bf16_scores", "xla_fp8_dot"):
+    if backend not in ("xla", "chunked", "xla_folded_bf16", "xla_folded_pmask", "xla_bf16_scores",
+                       "xla_fp8_dot", "xla_fp8_dot_pmask", "xla_folded_pmask_exp2",
+                       "xla_folded_pmask_chunked", "xla_dequant_ref"):
         raise ValueError("unknown decode attention backend")
     blocks = 1 if scales is None else scales.shape[-2]
     if length % blocks:
         raise ValueError("XLA decode requires equal-size scale blocks")
     width = length // blocks
-    tile = tile_kv if backend == "chunked" and width % tile_kv == 0 else width
+    tile = tile_kv if (backend == "chunked" or folded_chunk) and width % tile_kv == 0 else width
     bf = jnp.bfloat16
     opts = dict(precision=lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
-    if backend.startswith("xla_"):
+    complete = isinstance(pos, int) and pos == length-1
+    if backend == "xla_dequant_ref":
+        # Independent full-stack oracle. The caller appends the quantized
+        # token before dequantization, just as for the timed FP8 candidates.
+        from .kernels.flash_attn_fp8_kv import dequantize_fp8_kv
+        key, value = (dequantize_fp8_kv(a, scale) for a, scale in zip(kv, scales))
+        precision = lax.Precision.HIGHEST
+        live = jnp.arange(length) <= pos
+        logits = jnp.matmul(q.astype(jnp.float32), key.swapaxes(-1, -2), precision=precision) * d**-.5
+        p = jax.nn.softmax(jnp.where(live, logits, -jnp.inf), axis=-1)
+        out = jnp.matmul(jnp.where(live, p, 0.), jnp.where(live[:, None], value, 0.), precision=precision)
+        return out.reshape(b, -1)
+    if backend.startswith("xla_") and not folded_chunk:
         if blocks != 1 or scales is None:
             raise ValueError("folded XLA decode requires per-head scales")
         ks, vs = scales
-        query = q.astype(jnp.float32) * (ks * d**-.5)
-        native = backend == "xla_fp8_dot"
+        base2 = backend in ("xla_fp8_dot_pmask", "xla_folded_pmask_exp2")
+        query = q.astype(jnp.float32) * (ks * (d**-.5 * (1.4426950408889634 if base2 else 1.)))
+        native = backend in ("xla_fp8_dot", "xla_fp8_dot_pmask")
         if native:
+            if kv.dtype == jnp.uint8 and base2:
+                kv = lax.bitcast_convert_type(kv, jnp.float8_e4m3fn)
             if kv.dtype != jnp.float8_e4m3fn:
                 raise ValueError("native FP8 dots require E4M3FN")
             unit = jnp.maximum(jnp.abs(query).max(-1, keepdims=True), 1.e-12) / 448.
@@ -157,13 +179,26 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
             logits = logits.astype(bf)
         live = jnp.arange(length) <= pos
         logits = jnp.where(live, logits, -jnp.inf)
-        val = jnp.where(live[:, None], val, jnp.zeros_like(val))
-        if native:
+        # A zero probability alone cannot mask a NaN. Skip rewriting V
+        # entirely for a known full cache, sanitize only NaNs otherwise.
+        pmask = "pmask" in backend
+        if not pmask:
+            val = jnp.where(live[:, None], val, jnp.zeros_like(val))
+        elif not complete:
+            val = jnp.where(live[:, None], val, jnp.zeros_like(val))
+        if base2:
+            p = jnp.where(live, jnp.exp2(logits-logits.max(-1, keepdims=True)), 0.)
+            gain = 448. if native else 1.
+            vs = vs / (gain*jnp.maximum(p.sum(-1, keepdims=True), 1.))
+            p = (gain*p).astype(query.dtype)
+        elif native:
             p = jnp.exp(logits-logits.max(-1, keepdims=True))
             vs = vs / (448.*p.sum(-1, keepdims=True))
             p = (448.*p).astype(jnp.float8_e4m3fn)
         else:
             p = jax.nn.softmax(logits, -1).astype(bf)
+            if pmask:
+                p = jnp.where(live, p, 0)
         return (lax.dot_general(p, val, (((3,), (2,)), batch), **opts)*vs).reshape(b, -1)
 
     def load(plane):
@@ -171,20 +206,31 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
             plane = swar_e4m3fn_decode_jax(plane)
         return plane.astype(bf)
 
+    if folded_chunk:
+        if blocks != 1 or scales is None:
+            raise ValueError("folded XLA decode requires per-head scales")
+        q = (q.astype(jnp.float32) * (scales[0] * d**-.5)).astype(bf)
+
     def scores(i):
         offset = i*tile
-        block = lax.dynamic_slice_in_dim(kv, offset, tile, axis=-2)
-        ks, vs = (1., 1.) if scales is None else lax.dynamic_slice_in_dim(
+        if folded_chunk and layer_idx is not None:
+            block = lax.dynamic_slice(kv, (layer_idx, 0, 0, 0, offset, 0), (1, 2, b, h, tile, d))[0]
+        else:
+            block = lax.dynamic_slice_in_dim(kv, offset, tile, axis=-2)
+        ks, vs = (1., 1.) if scales is None or folded_chunk else lax.dynamic_slice_in_dim(
             scales, offset // width, 1, axis=-2)
         s = jnp.einsum("bhgd,bhtd->bhgt", q.astype(bf), load(block[0]), **opts)
         live = offset + jnp.arange(tile) <= pos
-        return jnp.where(live, s * (ks * d**-.5), -jnp.inf), load(block[1]), vs, live
+        return jnp.where(live, s if folded_chunk else s * (ks * d**-.5), -jnp.inf), load(block[1]), vs, live
 
     def contract(p, v, vs, live):
-        v = jnp.where(live[:, None], v, 0)
+        if not folded_chunk or not complete:
+            v = jnp.where(live[:, None], v, 0)
+        if folded_chunk:
+            p = jnp.where(live, p, 0.)
         return jnp.einsum("bhgt,bhtd->bhgd", p.astype(bf), v, **opts) * vs
 
-    if tile == length:
+    if tile == length and not folded_chunk:
         s, v, vs, live = scores(0)
         return contract(jax.nn.softmax(s, -1), v, vs, live).reshape(b, -1)
 
@@ -192,6 +238,8 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
         peak, mass, acc = state
         s, v, vs, live = scores(i)
         origin = jnp.maximum(peak, s.max(axis=-1, keepdims=True))
+        if folded_chunk:
+            origin = jnp.where(origin == -jnp.inf, 0., origin)
         factor = jnp.exp(peak - origin)
         p = jnp.exp(s - origin)
         return origin, mass*factor + p.sum(-1, keepdims=True), acc*factor + contract(p, v, vs, live)
@@ -199,15 +247,19 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
     zeros = jnp.zeros((b, h, g, 1), jnp.float32)
     _, mass, acc = lax.fori_loop(0, length//tile, visit,
                                  (zeros - jnp.inf, zeros, jnp.zeros(q.shape, jnp.float32)))
+    if folded_chunk:
+        return (acc * (scales[1]/jnp.maximum(mass, 1.))).reshape(b, -1)
     return (acc/mass).reshape(b, -1)
 
 
 def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256, interpret=False,
-                trace=False, mxu_prefix=0, expert_mode=None, uniform_symmetric_scale=None):
+                trace=False, mxu_prefix=0, expert_mode=None, uniform_symmetric_scale=None,
+                compact_routes=False, expert_chunk=128, fuse_qkv_norm=False):
     """Build a stack over layer-major banks, with one carried [L,2,B,KV,S,D] cache.
 
     The optional trace returns per-layer residuals and selected expert IDs for
     accuracy and active-panel traffic accounting outside the timed execution.
+    With trace="routes" only the final residual and route IDs are returned.
     """
     layout = "byte_pair" if mode.startswith("w4a8") else "bf16_pair"
     if mode in ("w4a16_mxu_pipelined", "w4a8_int8_fast_pipelined"):
@@ -242,7 +294,8 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                                        uniform_symmetric_scale=uniform_symmetric_scale,
                                        rms_eps=spec.eps, interpret=interpret, **kwargs)
 
-            qkv = stream(rms_norm(x, n1, spec.eps), banks[:1])
+            qkv = (stream(x, banks[:1], input_norm=n1) if fuse_qkv_norm else
+                   stream(rms_norm(x, n1, spec.eps), banks[:1]))
             q, pair = rope_token(qkv, pos, spec, qk)
             scale = None if scales is None else scales[local]
             cache = append_kv(cache, local, pos, pair, scale)
@@ -255,14 +308,17 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                 x = x + stream(a, banks[1:2])
                 y = rms_norm(x, n2, spec.eps)
                 if spec.experts:
-                    ids, probs = route_top_k(y, weights.router[i], spec.top_k)
+                    ids, probs = route_top_k(y, weights.router[i], spec.top_k, logits_first=compact_routes)
                     x = x + ragged_gmm_moe(y, weights.experts, ids, probs, layer_idx=i,
+                                           compact_routes=compact_routes, k_chunk=expert_chunk,
                                            q4_decode=expert_mode or variant, interpret=interpret)
                 elif fuse == 2:
                     x = x + stream(y, banks[2:])
                 else:
                     gate, up = jnp.split(stream(y, banks[2:3]), 2, axis=-1)
                     x = x + stream(jax.nn.silu(gate)*up, banks[3:])
+            if trace == "routes":
+                return (x, cache), ids
             return (x, cache), (x, ids) if trace else None
 
         def step(state, i):
@@ -272,6 +328,8 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
             return layer(i, state, mode, fusion)
 
         result, history = lax.scan(step, (x, cache), jnp.arange(cache.shape[0], dtype=jnp.int32))
+        if trace == "routes":
+            return (result[0], history), result[1]
         return (history, result[1]) if trace else result
 
     return decode

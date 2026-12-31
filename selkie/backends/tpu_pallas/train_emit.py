@@ -1969,11 +1969,45 @@ def pass7_rope(q, k, *, head_dim=128, combined=False, barrier=False, use_pallas=
     return lax.optimization_barrier((q, k)) if barrier else (q, k)
 
 
+def splash_capabilities():
+    """Inspect the installed Splash API without assuming a particular SDK."""
+    import inspect
+    from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_kernel as splash
+
+    return {name: tuple(inspect.signature(getattr(splash, name)).parameters)
+            for name in ("make_splash_mha", "BlockSizes")}
+
+
+def _xla_chunked_ce(z, w, labels, chunk):
+    """Replay FP32 logsumexp stripes in the VJP, keeping the weights shared."""
+    import jax
+    import jax.numpy as jnp
+
+    n = labels.size
+    rows = min(n, chunk)
+    if rows <= 0:
+        raise ValueError("empty CE chunk")
+    pad = -n % rows
+    x = jnp.pad(z.reshape(n, -1), ((0, pad), (0, 0))).reshape(-1, rows, w.shape[1])
+    ids = jnp.pad(_signed_ids(labels).ravel(), (0, pad), constant_values=-100).reshape(-1, rows)
+
+    @jax.checkpoint
+    def stripe(pair):
+        hidden, target = pair
+        logits = _training_dot(True)(hidden, w.T)
+        gold = jnp.take_along_axis(logits, jnp.maximum(target, 0)[:, None], axis=1)[:, 0]
+        return jnp.where(target == -100, 0., jax.nn.logsumexp(logits, axis=1) - gold).sum()
+
+    return jax.lax.map(stripe, (x, ids)).sum() / jnp.maximum((ids != -100).sum(), 1)
+
+
 def pass7_training_stages(*, rope_mode="xla", rope_tile=128, rope_barrier=True, rope_combined=False,
                           qkv_mode="xla_bf16", gate="split", bf16_x=True, ce_save=True,
                           ce_chunk=4096, ce_vtile=8192, fast_linear_xla=True,
                           attention="flash", q_tile=512, k_tile=512, preclean_bwd=False,
                           block_q_dq=None, block_kv_dq=None, block_q_dkv=None, block_kv_dkv=None,
+                          block_kv_compute=None, block_kv_dkv_compute=None, splash_options=None,
+                          xla_fused_ce=False, bf16_down=False,
                           centered_bf16=False, bf16_dlogits=False, bf16_silu=False, bf16_rms=False,
                           head_dim=128, window=512, reference=False, interpret=False):
     """Stages of the v6e windowed decoder benchmark, also usable in isolation.
@@ -2034,14 +2068,21 @@ def pass7_training_stages(*, rope_mode="xla", rope_tile=128, rope_barrier=True, 
             local = masks.LocalMask((t, t), (window-1, 0), offset=0)
             sizes = None
             if attention == "splash_tuned":
-                sizes = splash.BlockSizes(block_q=q_tile, block_kv=k_tile, block_kv_compute=k_tile,
+                sizes = splash.BlockSizes(block_q=q_tile, block_kv=k_tile,
+                                          block_kv_compute=block_kv_compute or k_tile,
                                           block_q_dkv=block_q_dkv or q_tile,
                                           block_kv_dkv=block_kv_dkv or k_tile,
-                                          block_kv_dkv_compute=block_kv_dkv or k_tile,
+                                          block_kv_dkv_compute=block_kv_dkv_compute or block_kv_dkv or k_tile,
                                           block_q_dq=block_q_dq or q_tile,
                                           block_kv_dq=block_kv_dq or k_tile)
-            fn = splash.make_splash_mha(masks.MultiHeadMask((local,)*heads), head_shards=1,
-                                        q_seq_shards=1, interpret=interpret, block_sizes=sizes)
+            supported = splash_capabilities()["make_splash_mha"]
+            opts = dict(head_shards=1, q_seq_shards=1, interpret=interpret, block_sizes=sizes)
+            for name, value in (splash_options or {}).items():
+                if name not in supported:
+                    raise ValueError(f"unsupported Splash argument {name}")
+                opts[name] = value
+            fn = splash.make_splash_mha(masks.MultiHeadMask((local,)*heads),
+                                        **{k: v for k, v in opts.items() if k in supported})
             out = jax.vmap(fn)(query * head_dim**-.5, key, value)
         else:
             out = flash_attn_train(query, key, value, window=window, q_tile=q_tile, k_tile=k_tile,
@@ -2067,15 +2108,23 @@ def pass7_training_stages(*, rope_mode="xla", rope_tile=128, rope_barrier=True, 
             return jax.nn.silu(g)*u
         return (jax.nn.silu(g.astype(jnp.float32))*u.astype(jnp.float32)).astype(bf)
 
+    def down(x, a, w):
+        if reference or not bf16_down:
+            return residual(x, a, w)
+        return x + jnp.matmul(a.astype(bf), w.T.astype(bf), precision=lax.Precision.DEFAULT,
+                              preferred_element_type=bf)
+
     def ce(z, w, labels):
         if reference:
             return tiled_linear_ce_vjp(z, w, labels, interpret=interpret, matmul_mode="fp32")
+        if xla_fused_ce:
+            return _xla_chunked_ce(z, w, labels, ce_chunk)
         return tiled_linear_ce_vjp(z, w, labels, interpret=interpret, chunk_size=ce_chunk,
                                    v_tile=ce_vtile, matmul_mode="bf16_fast", save_logits=ce_save,
                                    centered_bf16=centered_bf16, bf16_dlogits=bf16_dlogits)
 
     return dict(rms_proj=project, rope=rope, flash_attn=attend, o_proj_residual=residual,
-                gate_up_swiglu=mlp, down_residual=residual, linear_ce=ce)
+                gate_up_swiglu=mlp, down_residual=down, linear_ce=ce)
 
 
 def build_pass7_training_step(**options):

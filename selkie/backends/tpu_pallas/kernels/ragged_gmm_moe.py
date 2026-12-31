@@ -302,7 +302,7 @@ def _project(x, weights, active, rows, t, codec, mode, interpret, *, pipeline_dm
 def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a16",
                    down=None, shared=None, arch="v6e", interpret=False,
                    max_chunk_rows=None, pipeline_dma=True, q4_decode=None, k_chunk=128,
-                   layer_idx=None):
+                   layer_idx=None, compact_routes=False):
     """Route [M,K] rows to [E,N,K] weights, returning weighted [M,N].
 
     Pass pack_moe_weights_tpu output to run the persistent BF16 pipeline
@@ -332,7 +332,8 @@ def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a1
         if down is not None or mode != "w4a16":
             raise ValueError("packed weights include down and require w4a16 execution")
         return _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_rows,
-                           q4_decode=q4_decode, k_chunk=k_chunk, layer_idx=layer_idx)
+                           q4_decode=q4_decode, k_chunk=k_chunk, layer_idx=layer_idx,
+                           compact_routes=compact_routes)
     if q4_decode not in (None, "auto", "legacy") or k_chunk != 128 or layer_idx is not None:
         raise ValueError("decode tuning requires packed Q4")
     t = tile_size(arch)
@@ -716,6 +717,25 @@ def ragged_dot_moe(x, gate_up, ids, probabilities, *, down=None, shared=None,
     return _mix(ordered, probabilities, valid, shared, down is not None)
 
 
+def _compact_routes(safe, experts):
+    """Stable 8-row microtiles for decode. Trade a small [routes,E] prefix
+    scan for argsort, inverse permutation and binary-search gathers.
+    """
+    flat = safe.ravel()
+    r = flat.size
+    selected = flat[:, None] == jnp.arange(experts)
+    ranks = jnp.cumsum(selected, axis=0, dtype=jnp.int32)
+    chunks = (ranks[-1] + 7) // 8
+    ends = jnp.cumsum(chunks)
+    offsets = (ends-chunks)*8
+    positions = jnp.sum(jnp.where(selected, offsets+ranks-1, 0), axis=1)
+    r_pad = _round_up(r + 7*min(r, experts), 8)
+    indices = jnp.arange(r_pad//8, dtype=jnp.int32)
+    owners = jnp.sum(indices[:, None] >= ends, axis=1)
+    owners = jnp.minimum(owners, experts-1)
+    return ends[-1:], owners, indices*8, None, positions, r_pad
+
+
 def _packed_routes(safe, experts, max_chunk_rows=128, *, microtiles=False):
     """Split stable expert runs without changing the padding or inverse permutation."""
     if type(max_chunk_rows) is not int or max_chunk_rows not in (64, 128):
@@ -906,6 +926,18 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None):
         groups = width // 64
         sums = jnp.sum(lhs.reshape(lhs.shape[0], groups, 64), axis=-1, dtype=jnp.float32)
         batch = 4 if mode.endswith("_k256") else 2 if mode.endswith("_k128") else 1
+        # The split-u8 control issues one group at a time. The 512-wide
+        # expert probe unpacks eight together but keeps each affine scale
+        # and the original INT32 dot and FP32 reduction order.
+        if mode == "w4a8_split_u8" and k_chunk == 512:
+            for start in range(0, groups, 8):
+                stop = min(start+8, groups)
+                words = buf[slot, 8*start:8*stop, :].reshape(stop-start, 8, -1)
+                rhs = _unpack_groups(words, mode)
+                for g in range(start, stop):
+                    dot = _int_dot(lhs[:, 64*g:64*(g+1)], rhs[g-start]).astype(jnp.float32)
+                    acc = acc + (dot * scales[g:g+1] + sums[:, g:g+1] * biases[g:g+1])
+            return acc
         for g in range(0, groups, batch):
             count = min(batch, groups-g)
             a = lhs[:, 64*g:64*(g+count)]
@@ -945,7 +977,7 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None):
 
 def q4_fused_decode(x, banks, layer_idx, *, tile_k=1024, mode=None, q4_layout="legacy", k_chunk=256,
                     residual=None, norm=None, rms_eps=1e-5, interpret=False, vmem_budget=None,
-                    uniform_symmetric_scale=None):
+                    uniform_symmetric_scale=None, input_norm=None):
     """Stream rank-5 Q4 banks for one projection, FFN, or O + residual + FFN.
 
     Factored mode computes the original FP16 affine values in FP32. Use
@@ -988,7 +1020,7 @@ def q4_fused_decode(x, banks, layer_idx, *, tile_k=1024, mode=None, q4_layout="l
     return _decode_stream(x, banks, layer_idx, tile_k=tile_k, q4_dot=dot,
                           integer=mode.startswith("w4a8"), residual=residual, norm=norm,
                           rms_eps=rms_eps, interpret=interpret, vmem_budget=vmem_budget,
-                          q4_extra_bytes=extra)
+                          q4_extra_bytes=extra, input_norm=input_norm)
 
 
 def _multitile_vmem_bytes(bk, bn, d_pad, coarse_panels=False):
@@ -1776,7 +1808,7 @@ def _project_fused_vmem_resident_tpu(x, e_probs, selected, active_e, num_active,
 
 
 def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_rows=None, *,
-                q4_decode=None, k_chunk=128, layer_idx=None):
+                q4_decode=None, k_chunk=128, layer_idx=None, compact_routes=False):
     if max_chunk_rows is not None and (
             type(max_chunk_rows) is not int or max_chunk_rows not in (64, 128)):
         raise ValueError("max_chunk_rows must be None, 64, or 128")
@@ -1846,13 +1878,13 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
         width = k if weights.coarse_panels else kt*bk
         if _multitile_vmem_bytes(bk, bn, width, weights.coarse_panels) >= (16 if weights.arch == "v5e" else 32) << 20:
             raise ValueError("multitile projection exceeds VMEM limit")
-        routes = _packed_routes(safe, e, microtiles=True)
+        routes = _compact_routes(safe, e) if compact_routes else _packed_routes(safe, e, microtiles=True)
         if layer_idx is not None:
             valid = valid & (index >= 0) & (index < bank_size // e)
             offset = jnp.clip(index, 0, bank_size // e - 1).astype(jnp.int32) * e
             routes = (routes[0], routes[1] + offset, *routes[2:])
         positions, r_pad = routes[-2:]
-        rows = jnp.asarray(x, jnp.bfloat16)[jnp.arange(safe.size) // safe.shape[1]]
+        rows = jnp.broadcast_to(jnp.asarray(x, jnp.bfloat16)[:, None, :], (*safe.shape, k)).reshape(-1, k)
         routed = jnp.zeros((r_pad, width), rows.dtype).at[positions, :k].set(rows, unique_indices=True)
         values = _project_fused_multitile_tpu(routed, routes, weights, interpret, q4_decode, k_chunk,
                                              dma_only=q4_decode == "_dma_only")

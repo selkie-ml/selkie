@@ -553,7 +553,7 @@ def hyper_connection_down_and_inject(x, down, inject, down_scale, *, arch="v6e",
 
 def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, norm=None,
                    q4_dot=None, integer=True, interpret=False, vmem_budget=None, guard_rounding=False,
-                   rms_eps=1e-5, q4_extra_bytes=0):
+                   rms_eps=1e-5, q4_extra_bytes=0, input_norm=None):
     """One row owner streams one projection, a gated FFN, or O + residual + FFN.
 
     All weights use [L,Nt,Kt,panel_rows,Ntile]. One DMA queue spans K, N,
@@ -580,7 +580,8 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
     # gate/up panels contiguous and split in VMEM after the projection.
     split_after = hidden % tn != 0
     mid_width = 2*hidden if split_after else hidden
-    if (rms_eps <= 0 or count > 1 and (outputs[-1] != width or hidden % 128)
+    if (input_norm is not None and (count != 1 or input_norm.shape != (width,))
+            or rms_eps <= 0 or count > 1 and (outputs[-1] != width or hidden % 128)
             or count == 3 and (outputs[0] != width or getattr(residual, "shape", None) != x.shape
                                or getattr(norm, "shape", None) != (width,))
             or count != 3 and (residual is not None or norm is not None)):
@@ -684,6 +685,8 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
             lax.fori_loop(0, nt//2 if gated else nt, emit, None)
 
         a = src[...]
+        if input_norm is not None:
+            a = a * lax.rsqrt(jnp.mean(a*a, axis=1, keepdims=True) + rms_eps) * extra[0][:1, :]
         if count == 3:
             run(0, a, skip)
             skip[...] = skip[...] + extra[0][...]
@@ -707,6 +710,8 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
 
     metadata = tuple(jnp.broadcast_to(s[idx[0]].astype(jnp.float32), (8, n))
                      for s, n in zip(scales, outputs))
+    if input_norm is not None:
+        metadata += (jnp.broadcast_to(input_norm.astype(jnp.float32), (8, width)),)
     if count == 3:
         metadata += (padded(residual), jnp.broadcast_to(norm.astype(jnp.float32), (8, width)))
     shape = (rows, outputs[-1])

@@ -18,7 +18,7 @@ from ...counters import CaptureMode, CounterGranularity, KernelCounterRecord, no
 
 __all__ = ("normalize_xprof_op", "parse_xprof_trace", "decode_xspace_pb",
            "capture_live_xprof_trace", "extract_host_stall_summary",
-           "MIN_RATE_DEVICE_DURATION_PS", "summarize_sustained_xprof_metrics")
+           "MIN_RATE_DEVICE_DURATION_PS", "summarize_sustained_xprof_metrics", "sku_calibration_summary")
 
 MIN_RATE_DEVICE_DURATION_PS = 1_000.
 
@@ -153,6 +153,8 @@ def normalize_xprof_op(
     model = _count(entry, "model_flops", "modelFlops")
     work = _count(entry, "flops") if (_number(entry, "flops") or 0) > 0 else model or 0
     accessed = _count(entry, "bytes_accessed", "total_bytes_accessed")
+    if accessed is None and read_bytes is not None and write_bytes is not None:
+        accessed = _count(entry, "hbm_bytes_read", "read_bytes") + _count(entry, "hbm_bytes_written", "write_bytes")
     mxu = _percent(entry, "mxu_utilization_pct", "flop_utilization_pct", "tensor_unit_pct")
     peak = _number(entry, "peak_teraflops_per_second")
     derive = ps >= MIN_RATE_DEVICE_DURATION_PS and not _async_marker(name)
@@ -225,13 +227,27 @@ def summarize_sustained_xprof_metrics(records, *, min_duration_us=1., peak_hbm_g
     floor = max(min_duration_us, MIN_RATE_DEVICE_DURATION_PS / 1e6)
     count = short = markers = above = total_bytes = 0
     durations, active, bandwidth, mxu = [], [], [], []
+    coverage = {}
     for op in records:
         count += 1
         us = dict(op.extra_vendor_metrics).get("device_duration_ps", op.gpu_us * 1e6) / 1e6
+        family = re.search(r"custom[-_]call|pallas|fusion|copy|gather", op.op_name.split("=")[0], re.I)
+        family = family.group().lower() if family else "other"
+
+        def account(reason):
+            row = coverage.setdefault(reason, {}).setdefault(
+                family, dict(count=0, duration_us=0., bytes_accessed=0, raw_bytes_accessed=0))
+            row["count"] += 1
+            row["duration_us"] += us
+            row["bytes_accessed"] += op.bytes_accessed or 0
+            row["raw_bytes_accessed"] += op.raw_bytes_accessed or 0
+
         if us < floor:
+            account("sub_floor")
             short += 1
             continue
         if _async_marker(op.op_name):
+            account("async")
             markers += 1
             continue
         info = dict(op_name=op.op_name, duration_us=us)
@@ -242,8 +258,10 @@ def summarize_sustained_xprof_metrics(records, *, min_duration_us=1., peak_hbm_g
         if rate is None:
             rate = byte_rate
         if peak_hbm_gbs and max(rate or 0, byte_rate or 0) > peak_hbm_gbs:
+            account("above_peak")
             above += 1
             continue
+        account("missing" if byte_rate is None else "zero" if not op.bytes_accessed else "active")
         if rate is not None:
             bandwidth.append(dict(info, dram_bw_gbs=rate, bytes_accessed=op.bytes_accessed))
         if byte_rate is not None:
@@ -257,7 +275,7 @@ def summarize_sustained_xprof_metrics(records, *, min_duration_us=1., peak_hbm_g
     bandwidth.sort(key=lambda x: -x["dram_bw_gbs"])
     mxu.sort(key=lambda x: -x["tensor_unit_pct"])
     return dict(op_count=count, filtered_sub_floor_count=short, filtered_async_count=markers,
-                above_peak_count=above, min_duration_us=floor, total_duration_us=duration,
+                above_peak_count=above, byte_coverage=coverage, min_duration_us=floor, total_duration_us=duration,
                 total_bytes_accessed=total_bytes,
                 sustained_dram_bw_gbs=total_bytes / (duration * 1000) if duration else None,
                 leaf_active_dram_bw_gbs=total_bytes / (active_us * 1000) if active_us else None,
@@ -266,6 +284,26 @@ def summarize_sustained_xprof_metrics(records, *, min_duration_us=1., peak_hbm_g
                                               for x in mxu) / mxu_us if mxu else None,
                 max_tensor_unit_pct=mxu[0]["tensor_unit_pct"] if mxu else None,
                 top_bw_ops=bandwidth[:top_n], top_mxu_ops=mxu[:top_n])
+
+
+def sku_calibration_summary(capture, *, workload, device, wall_dev_ms, logical_bytes_per_step,
+                            peak_hbm_gbs=None, min_duration_us=1., profile_iters=1):
+    """Keep fenced per-step logical traffic separate from XSpace leaf estimates.
+
+    Host overhead is the profiler's wait share, which can include explicit
+    benchmark fences. Raw/filtered byte counts may include overlapping ops.
+    """
+    if (not isfinite(wall_dev_ms) or wall_dev_ms <= 0 or logical_bytes_per_step < 0
+            or not isfinite(logical_bytes_per_step) or profile_iters < 1):
+        raise ValueError("invalid calibration interval or traffic")
+    metrics = summarize_sustained_xprof_metrics(capture["records"], peak_hbm_gbs=peak_hbm_gbs,
+                                                min_duration_us=min_duration_us)
+    return dict(workload=workload, device=device, wall_dev_ms=wall_dev_ms,
+                logical_bytes_per_step=logical_bytes_per_step,
+                logical_bw_gbs=logical_bytes_per_step / (wall_dev_ms * 1e6),
+                profile_iters=profile_iters, leaf_bytes_per_step=metrics["total_bytes_accessed"]/profile_iters,
+                host_dispatch_overhead_pct=capture.get("host_stall_summary", {}).get("host_dispatch_overhead_pct"),
+                trace_dir_wiped=capture["trace_dir_wiped"], **metrics)
 
 
 def _metadata(table, item):
