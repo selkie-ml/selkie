@@ -1,5 +1,6 @@
 """Plant faults after compilation, then recheck the unchanged sound schedule."""
 from dataclasses import replace
+from hashlib import sha256
 
 import pytest
 from selkie.tests.graphs import stencil_block, routed_block
@@ -8,7 +9,7 @@ from selkie import models
 from selkie.algebra.fidelity import CausalSliceWitness
 from selkie.autodiff import build_training_graph
 from selkie.contracts import VerificationError
-from selkie.dsl import ObservableContract
+from selkie.dsl import ObservableContract, causal_recipe_id
 from selkie.ir import ModelSpec, OpNode, TensorSpec, WeightPack, WeightSpec
 from selkie.lower.causal_slice import specialize_causal_slice, specialize_training_causal_slice
 from selkie.lower.checkpointing import prune_dead_checkpoint_saves, solve_remat
@@ -22,6 +23,18 @@ def prefill():
     c = ObservableContract("prefill_for_decode", 31, finite_scope="declared",
                            safety=((spec.pre_ops[0].outputs[0].name, 1),))
     return spec, specialize_causal_slice(spec, c)
+
+
+def test_recipe_digest_matches_v1_representation(prefill):
+    _, plan = prefill
+    digest = sha256(b"selkie/guarded-ordered-rows/v1")
+    for recipe, window in zip(plan.recipes, plan.windows, strict=True):
+        digest.update(repr((recipe.source, tuple(map(hex, recipe.read_masks)), recipe.expert_order,
+                            recipe.quant_input, recipe.matrix_widths, window.op_id, hex(window.mask),
+                            window.pos_base, window.parents)).encode())
+    for panel in plan.rectangles:
+        digest.update(repr((panel.op_id, hex(panel.mask), panel.col_off, panel.col_w)).encode())
+    assert causal_recipe_id(plan.recipes, plan.windows, plan.rectangles) == digest.hexdigest()
 
 
 def _reject(spec, good, broken, reason):

@@ -9,7 +9,7 @@ from typing import Literal, get_args
 
 from .algebra.fidelity import CausalSliceWitness, FidelityTier, ObserverKind
 from .autodiff import TrainingGraph
-from .contracts import CanonicalTarget, DraftKLNeutral, require
+from .contracts import CanonicalTarget, DraftKLNeutral, OrderPolicy, require
 from .ir import Allocation, DTYPE_BYTES, ModelSpec, OpNode, WeightSpec, WipeSpan, block_scale_dtype
 from .ops import OpKind
 from .regions import View
@@ -760,13 +760,33 @@ class CausalOpRecipe:
         return 0
 
 
+_OP_REPR = OpNode.__repr__
+
+
 def causal_recipe_id(recipes, windows, rectangles):
     """Bind the logical recipe to its original operands, schedule and panel partition."""
     digest = sha256(b"selkie/guarded-ordered-rows/v1")
+    # Preserve the v1 dataclass representation byte for byte. Large decoders
+    # repeat the same two enum fields across thousands of distinct sources.
+    enums = {}
     for recipe, window in zip(recipes, windows, strict=True):
-        digest.update(repr((recipe.source, tuple(map(hex, recipe.read_masks)), recipe.expert_order,
-                            recipe.quant_input, recipe.matrix_widths, window.op_id, hex(window.mask), window.pos_base,
-                            window.parents)).encode())
+        op = recipe.source
+        if (type(op) is OpNode and OpNode.__repr__ is _OP_REPR
+                and type(op.op) is OpKind and type(op.order) is OrderPolicy):
+            kind, order = id(op.op), id(op.order)
+            if kind not in enums:
+                enums[kind] = repr(op.op)
+            if order not in enums:
+                enums[order] = repr(op.order)
+            source = (f"OpNode(op_id={op.op_id!r}, op={enums[kind]}, inputs={op.inputs!r}, outputs={op.outputs!r}, "
+                      f"weights={op.weights!r}, state_reads={op.state_reads!r}, state_writes={op.state_writes!r}, "
+                      f"order={enums[order]}, attrs={op.attrs!r})")
+        else:
+            source = repr(op)
+        masks = tuple(map(hex, recipe.read_masks))
+        digest.update((f"({source}, {masks!r}, {recipe.expert_order!r}, {recipe.quant_input!r}, "
+                       f"{recipe.matrix_widths!r}, {window.op_id!r}, {hex(window.mask)!r}, "
+                       f"{window.pos_base!r}, {window.parents!r})").encode())
     for panel in rectangles:
         digest.update(repr((panel.op_id, hex(panel.mask), panel.col_off, panel.col_w)).encode())
     return digest.hexdigest()

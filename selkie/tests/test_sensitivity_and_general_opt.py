@@ -796,13 +796,13 @@ def test_cli_requests_high_width_before_verification(monkeypatch, command, model
     assert request.value.args == (model, {"max_verify_m": 64, "max_len": 8192})
 
 
-def test_cli_prediction_only_codec_search(capsys):
+def test_cli_prediction_only_codec_search(capsys, cli_models):
     table, result = _cli(capsys, "optimize", LLAMA, "--target", V5, "--allow-bounded")
     assert "Exec" in table and "pred" in table
     assert result["best"]["executable"] is False and result["best"]["numeric_tier"] >= 2
 
 
-def test_cli_heterogeneous_sparse_moe_splits(capsys, monkeypatch):
+def test_cli_heterogeneous_sparse_moe_splits(capsys, monkeypatch, cli_models):
     result = selkie.optimize(_model(DRAFT), P)
     base = result.incumbent
     alternate = next(c for c in result.candidates if c.choices[0] != base.choices[0])

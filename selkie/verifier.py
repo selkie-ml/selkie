@@ -18,7 +18,7 @@ from .numeric import IEEE_F32, project_env
 from .ops import OpKind as K
 from .contracts import StaticIsolationPolicy, StaticIsolationProof
 from .verifier_core import (
-    _INPUTS, _coverage, _check_pure_descriptor,
+    _INPUTS, _coverage, _check_pure_descriptor, _verification_scope,
     _slots, _weights, build_episode_storage_plan,
     derive_commit_bindings, nonoverlapping_strides, numeric_storage, verify_static_isolation,
     verify_episode_storage_plan, verify_execution_plan_static_isolation,
@@ -283,9 +283,11 @@ _WHOLE_ROW = frozenset((
 _OPAQUE = frozenset((K.CustomOp, K.DeferredCarrier, K.JoinReduce, K.RegionEpoch))
 
 
-def _operand_masks(op, outputs, c, pending, lags, coupled):
+def _operand_masks(op, outputs, c, pending, lags, coupled, *, rows=None):
     """Reconstruct every input footprint from actual writes, in original operand order."""
-    kind, attrs, rows = op.op, dict(op.attrs), _union(outputs)
+    kind, attrs = op.op, dict(op.attrs)
+    if rows is None:
+        rows = _union(outputs)
     needs = [rows] * len(op.inputs)
     if kind in _OPAQUE or attrs.get("lpt") or attrs.get("fused_conv") or op.op_id in coupled:
         require(not rows or all(v == c.all for v in outputs), "incomplete row coupling group")
@@ -382,8 +384,9 @@ def verify_observations(spec: ModelSpec, contract: ObservableContract, *, _forwa
     else:
         require(not c.parents and c.possible_tips is None, "unexpected tree")
     require(not any(s.alias_group for s in spec.state_slots), "unproved state alias")
+    ops = spec.ops
     require(all(op.op in (K.TreeVerifyCommit, K.RecurrentCell) or not op.state_writes
-                for op in spec.ops), "unclassified effect")
+                for op in ops), "unclassified effect")
     training = None
     if c.mode in (ExecutionMode.TRAIN_FWD_BWD, ExecutionMode.EVAL_LOSS_ONLY):
         if c.trainable is not None:
@@ -402,7 +405,6 @@ def verify_observations(spec: ModelSpec, contract: ObservableContract, *, _forwa
     else:
         require(c.streams <= spec.max_batch, "invalid stream count")
         require(c.labels is None and c.trainable is None, "unexpected training observation")
-        ops = spec.ops
         selectors = [dict(op.attrs)["mode"] for op in ops if op.op is K.StochasticSelect]
         require(all(mode in ("greedy", "best_first") for mode in selectors), "unproved RNG sequence")
         require(len(selectors) == 1 or not selectors and not c.last and c.values,
@@ -581,13 +583,15 @@ def _check_allocations(spec, plan, ops, rows, slots, state, training):
                 strides = strides[1:]
             # Positive, nonaliasing strides make the last retained coordinate
             # an upper bound for every write, including fragmented masks.
-            require(nonoverlapping_strides(shape, strides), "overlapping specialized rows")
+            if not nonoverlapping_strides(shape, strides):
+                raise VerificationError("overlapping specialized rows")
             end = unit
             for axis, step in enumerate(strides):
                 end += unit * step * (shape[axis] - 1)
             pitch = max(end, unit * t.strides[0]) if count > 1 else end
             last_write = (count - 1) * ((pitch + 63) & ~63) + end
-            require(last_write <= capacities.get(name, 0), "retained write exceeds allocation")
+            if last_write > capacities.get(name, 0):
+                raise VerificationError("retained write exceeds allocation")
             allocate(name, pitch, count, True)
     for key in state:
         slot = slots[key]
@@ -611,26 +615,29 @@ def _check_allocations(spec, plan, ops, rows, slots, state, training):
                 and len({s.allocation for s in spans}) == len(required), "incomplete " + reason)
 
 
+_ARITHMETIC_ORDERS = (OrderPolicy.EXACT, OrderPolicy.ORDERED)
+
+
 def _check_arithmetic(plan, ops, reads, effects, weights):
     """Verify the interpreted recipe after checking all transfer and wipe inventories."""
     retained = [op for op in ops if effects[op.op_id]]
     require(len(plan.recipes) == len(retained), "missing arithmetic recipe")
     for op, recipe in zip(retained, plan.recipes, strict=True):
-        require(type(recipe) is CausalOpRecipe and recipe.source == op
-                and op.order in (OrderPolicy.EXACT, OrderPolicy.ORDERED),
+        require(type(recipe) is CausalOpRecipe and (recipe.source is op or recipe.source == op)
+                and op.order in _ARITHMETIC_ORDERS,
                 "changed arithmetic or reduction policy")
         require(recipe.read_masks == reads[op.op_id]
                 and all(type(m) is int for m in recipe.read_masks), "unpredicated operand")
         order = recipe.expert_order
         k = dict(op.attrs)["K"] if op.op is K.GroupedMoE else 0
-        require(len(order) == k and all(type(r) is int and i == r for i, r in enumerate(order)),
+        require(len(order) == k and (not k or all(type(r) is int and i == r for i, r in enumerate(order))),
                 "noncanonical expert reduction order")
         if op.op is K.Linear:
             require(recipe.quant_input == op.inputs[0] and recipe.read_masks == (effects[op.op_id],),
                     "unshared quantized input")
             segments = dict(op.attrs)["segments"]
-            backing = ((sum(segments),) if weights[op.weights[0]].shape[0] == sum(segments)
-                       else segments)
+            width = sum(segments)
+            backing = (width,) if weights[op.weights[0]].shape[0] == width else segments
             require(recipe.matrix_widths == backing and all(type(w) is int for w in recipe.matrix_widths),
                     "incorrect projection backing matrices")
         else:
@@ -650,7 +657,8 @@ def _check_causal_plan(spec, plan, c, cert, registry):
     effects = _inventory(cert.effects, "effect")
     require(rows.keys() == {t.name for op in ops for t in op.outputs}
             and reads.keys() == effects.keys() == {op.op_id for op in ops}, "certificate inventory")
-    require(all(type(mask) is int and 0 <= mask <= c.all for mask in rows.values()), "invalid write domain")
+    all_rows = c.all
+    require(all(type(mask) is int and 0 <= mask <= all_rows for mask in rows.values()), "invalid write domain")
     require(all(type(mask) is int for group in (cert.effects, cert.commits, cert.hidden, cert.saved,
                                                 cert.checks, plan.transfers) for _, mask in group)
             and all(type(mask) is int for group in reads.values() for mask in group),
@@ -658,7 +666,6 @@ def _check_causal_plan(spec, plan, c, cert, registry):
     _check_roots(c, ops, tape, cert, rows)
     _check_backward(c, tape, cert, rows)
     slots = {s.name: s for s in spec.state_slots}
-    by_slot = {b.slot: b for b in bindings}
     commits, pending = _commit_inventory(bindings, slots, c)
     require(_inventory(cert.commits, "commit") == commits, "missing commit or tree ancestor")
     weights = {w.name: w for pack in spec.weight_packs for w in pack.weights}
@@ -672,14 +679,7 @@ def _check_causal_plan(spec, plan, c, cert, registry):
     lags, coupled = dict(c.max_lags), set(c.coupled)
     grouped_routes = set()
     coupled_vocab = spec.vocab if any(op.op is K.TreeVerifyCommit and dict(op.attrs)["coupled"]
-                                       for op in spec.ops) else None
-
-    def transfer(edge, name, mask):
-        if mask:
-            transfers[edge] = mask
-            if name in rows:
-                require(mask & ~rows[name] == 0, f"uninitialized read of {name}")
-                barriers.append(edge)
+                                       for op in (spec.ops if tape else ops)) else None
 
     for op in ops:
         key = op.op_id
@@ -687,15 +687,17 @@ def _check_causal_plan(spec, plan, c, cert, registry):
             grouped_routes.update(t.name for t in op.outputs)
         if op.op is K.GroupedMoE and not grouped_routes.isdisjoint(op.inputs):
             coupled.add(key)
-        outputs = tuple(rows[t.name] for t in op.outputs)
-        effect = _union(outputs)
+        outputs = [rows[t.name] for t in op.outputs]
+        effect = write_rows = _union(outputs)
         if op.op is K.TreeVerifyCommit:
             effect |= _union(commits.values())
         if op.op is TrainingOp.FusedLinearCrossEntropy and not c.active and tape.loss.aux_losses:
             effect = c.all
-        require(effects[key] == effect, f"incorrect effect at {key}")
-        expected = _operand_masks(op, outputs, c, pending, lags, coupled)
-        require(len(expected) == len(op.inputs) and reads[key] == expected, f"input footprint at {key}")
+        if effects[key] != effect:
+            raise VerificationError(f"incorrect effect at {key}")
+        expected = _operand_masks(op, outputs, c, pending, lags, coupled, rows=write_rows)
+        if len(expected) != len(op.inputs) or reads[key] != expected:
+            raise VerificationError(f"input footprint at {key}")
         if not effect:
             require(not any(expected), "missing live launch")
             continue
@@ -704,12 +706,19 @@ def _check_causal_plan(spec, plan, c, cert, registry):
         if op.op is K.Linear:
             _check_projection(op, outputs, panels.pop(key, ()), c, plan.split_mode,
                               weights[op.weights[0]], coupled_vocab)
-        for i, name in enumerate(op.inputs):
-            transfer((key, i), name, expected[i])
+        for i, mask in enumerate(expected):
+            if mask:
+                edge = (key, i)
+                transfers[edge] = mask
+                name = op.inputs[i]
+                if name in rows:
+                    if mask & ~rows[name]:
+                        raise VerificationError(f"uninitialized read of {name}")
+                    barriers.append(edge)
         if not tape and (c.prefix or c.parents or op.op is K.RecurrentCell):
             states.extend((key, name) for name in op.state_reads)
             allocated.update(op.state_reads + op.state_writes)
-        if op.op is not TrainingOp.FusedLinearCrossEntropy or c.active:
+        if op.weights and (op.op is not TrainingOp.FusedLinearCrossEntropy or c.active):
             weight_reads.extend((key, name) for name in op.weights)
     require(not panels, "unexpected projection")
     require(tuple(windows) == plan.windows, "incorrect launch domain, position or order")
@@ -1069,16 +1078,16 @@ def verify_algebraic_storage(allocs, sizes, temps, round_wipe, episode_wipe, zer
                 and a.lifetime == ('round_temp' if a.name in temps else 'episode'), 'owner/alias')
         seen.add(a.name)
     require(seen == sizes.keys(), 'missing allocation')
-    for spans, inventory in ((episode_wipe,sizes), (zero_verify,sizes),
-                             (round_wipe,{k:sizes[k] for k in temps if k in sizes})):
+    # Track 8 uses names with colons. Core storage requires identifier syntax.
+    canon = {name: f"slot{i}" for i, name in enumerate(sizes)}
+    for spans, inventory in ((episode_wipe, sizes), (zero_verify, sizes),
+                             (round_wipe, {k: sizes[k] for k in temps if k in sizes})):
         require(type(spans) is tuple and len(spans) == len(inventory)
                 and all(type(s) is WipeSpan and type(s.start) is type(s.stop) is int
                         and s.start == 0 and inventory.get(s.allocation) == s.stop for s in spans)
                 and len({s.allocation for s in spans}) == len(spans), 'full wipe/zero verification')
-        # Track 8 uses names with colons. Core storage requires identifier syntax.
-        canon = {name: f"slot{i}" for i,name in enumerate(inventory)}
-        _coverage(tuple(WipeSpan(canon[s.allocation],s.start,s.stop) for s in spans),
-                  {canon[k]:v for k,v in inventory.items()})
+        _coverage(tuple(WipeSpan(canon[s.allocation], s.start, s.stop) for s in spans),
+                  {canon[k]: v for k, v in inventory.items()})
 
 
 def _verify_algebraic_demand(spec, sliced_plan, rewrites, index):
@@ -1114,7 +1123,7 @@ def _verify_algebraic_demand(spec, sliced_plan, rewrites, index):
     for (_, x), m in ctx.cert.hidden:
         live[x] |= m
     lags = dict(c.max_lags)
-    for op in reversed(spec.ops):
+    for op in reversed(ctx.ops):
         k = op.op_id
         if op.op == K.StochasticSelect:
             for name in op.inputs:
@@ -1148,6 +1157,7 @@ def _verify_algebraic_demand(spec, sliced_plan, rewrites, index):
             require(live[w.operand] == c.tail(1), 'interior state still demanded')
 
 
+@_verification_scope
 @_algebraic_checks
 def verify_algebraic_exposure_soundness(spec, sliced_plan, trusted_contract, cert, *,
                                         allow_real_exact_bounded_fp: bool = False) -> tuple[

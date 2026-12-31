@@ -105,6 +105,55 @@ def test_verification_lifetime_registry_and_policy():
     check_tampering()
 
 
+def test_verification_rechecks_class_slots(monkeypatch):
+    spec = sk.llama3_8b(layers=1)
+    cls = type(spec.visits[0])
+
+    @vc._verification_scope
+    def check():
+        vc.verify_model_spec(spec)
+        monkeypatch.setattr(cls, "__slots__", (*cls.__slots__, "extra"))
+        with pytest.raises(VerificationError, match="undeclared slots on LayerVisit"):
+            vc.verify_model_spec(spec)
+
+    check()
+
+
+def test_attribute_cache_checks_types_and_operand_positions():
+    spec = sk.llama3_8b(layers=1)
+    cache = {}
+    linear = next(op for op in spec.ops if op.op is vc.OpKind.Linear)
+    attrs = dict(linear.attrs, segments=(1,))
+    vc._node_attributes(replace(linear, attrs=tuple(attrs.items())), spec, cache)
+    for bad in (True, 1.0):
+        attrs["segments"] = (bad,)
+        with pytest.raises(VerificationError, match="invalid segments"):
+            vc._node_attributes(replace(linear, attrs=tuple(attrs.items())), spec, cache)
+    pos = next(op for op in spec.ops if op.op is vc.OpKind.PositionalEncode)
+    vc._node_attributes(pos, spec, cache)
+    with pytest.raises(VerificationError, match="missing active_M or ancestor guard"):
+        vc._node_attributes(replace(pos, inputs=pos.inputs[:-1]), spec, cache)
+
+
+def test_verification_rechecks_hashability(monkeypatch):
+    spec = sk.llama3_8b(layers=1)
+
+    def broken(self):
+        raise TypeError("custom hash failed")
+
+    @vc._verification_scope
+    def check():
+        vc.verify_model_spec(spec)
+        monkeypatch.setattr(type(spec.visits[0]), "__hash__", broken)
+        with pytest.raises(VerificationError, match="custom hash failed"):
+            vc.verify_model_spec(spec)
+        monkeypatch.setattr(type(spec.visits[0]), "__hash__", None)
+        with pytest.raises(VerificationError, match="unhashable type: 'LayerVisit'"):
+            vc.verify_model_spec(spec)
+
+    check()
+
+
 def _naive_dependencies(dag):
     order = dag.topological_order()
     ancestors = {}

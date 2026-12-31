@@ -53,6 +53,12 @@ def test_dynamic_import_aliases(tmp_path):
     assert failures == [f"sim.py:{line} imports {sdk}" for line, sdk in expected]
 
 
+def test_dynamic_import_alias_discovered_after_call():
+    tree = ast.parse("load('outside')\nimport os\nif enabled:\n    from importlib import import_module as load")
+    # The top-level Import precedes the Call in breadth-first walk order.
+    assert list(_imports(tree, "selkie")) == [(2, "os"), (1, "outside"), (4, "importlib.import_module")]
+
+
 def test_dag_acyclic():
     paths = {}
     for path in ROOT.rglob("*.py"):

@@ -31,6 +31,7 @@ from ..numeric import fwht128_sign
 from ..numpy_ref import _cap, _linear
 from ..ops import OpKind as K
 from ..target import SYNTHETIC_M5U_PROFILE
+from ..verifier_core import _verification_scope
 from ..verifier import (
     _build_algebraic_index, certify_algebraic_exposure, verify_algebraic_rewrite_local,
     verify_causal_slice_soundness, verify_storage_tail,
@@ -229,6 +230,7 @@ def _inference_proposals(index, policy):
                 )
 
 
+@_verification_scope
 def expose_algebraic_dead_work(
     spec: ModelSpec, sliced_plan: CausalSlicePlan, policy: AlgebraicExposurePolicy | None = None,
     *, cost_profile: SiliconCostProfile | None = None, allow_real_exact_bounded_fp: bool = False,
@@ -963,6 +965,7 @@ def _full_template_edges(parts):
     return True
 
 
+@_verification_scope
 def expose_algebraic_dead_work_templates(
     spec: ModelSpec, contract: ObservableContract | CausalSlicePlan,
     policy: AlgebraicExposurePolicy | None = None, *, cost_profile=None,
