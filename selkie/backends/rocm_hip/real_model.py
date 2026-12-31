@@ -417,7 +417,7 @@ class Session:
         if batch < 1 or prefix < 1 or self.capacity < prefix:
             raise ValueError("invalid batch, prefix or cache capacity")
         self.splits = 32 if prefix <= 512 else 64
-        self.pad_decode = os.getenv("GFX942_Q4_M4_MFMA") != "0"
+        self.pad_decode = batch == 4 and weights.variant == 2 and os.getenv("GFX942_Q4_M4_MFMA", "0") == "1"
         if weights.variant == 2 and batch > 1:
             # Match launch_attention. Large batches fill the device with
             # independent heads and need no partial softmax buffers.
@@ -426,6 +426,10 @@ class Session:
             waves = total // heads
             cap = 16 if batch >= 16 else 32
             self.splits = 1 if total >= 1536 else min(cap, (2048 + waves - 1) // waves)
+            if batch == 4 and (override := os.getenv("GFX942_ATTN_M4_SPLITS")) is not None:
+                if not override.isdecimal() or not 1 <= int(override) <= 65535:
+                    raise ValueError("GFX942_ATTN_M4_SPLITS must be in [1, 65535]")
+                self.splits = int(override)
         rows = batch * prefix
         q, kv = c.heads * c.hd, c.kv * c.hd
         self.cache_stride = 2 * batch * self.capacity * kv
@@ -438,6 +442,24 @@ class Session:
         self.k, self.v = alloc(2 * rows * kv), alloc(2 * rows * kv)
         self.split_tmp = alloc(4 * batch * c.heads * self.splits * 132) if self.splits > 1 else None
         self.q4_partial = None
+        self.m4_splits = None
+        if weights.variant == 2 and weights.q4 and batch == 4 and not self.pad_decode:
+            # Mode and load policy are consumed by HIP at capture. Reject
+            # misspelled sweep settings before timing a different configuration.
+            for option, choices in (
+                ("GFX942_Q4_M4_MODE", ("2col", "1col", "w32")),
+                ("GFX942_Q4_M4_STREAM", ("1", "0")),
+                ("GFX942_BF16_M4_MODE", ("2col", "1col", "mfma")),
+            ):
+                if os.getenv(option, choices[0]) not in choices:
+                    raise ValueError(f"{option} must be one of {choices}")
+            override = os.getenv("GFX942_Q4_M4_SPLITS")
+            if override is not None:
+                if override not in ("1", "2", "4"):
+                    raise ValueError("GFX942_Q4_M4_SPLITS must be 1, 2 or 4")
+                self.m4_splits = int(override)
+            if self.m4_splits and self.m4_splits > 1 and c.d <= 4096:
+                self.q4_partial = alloc(4 * self.m4_splits * batch * c.d)
         if weights.variant == 2 and weights.q4 and 16 <= batch <= 64:
             self.q4_partial = alloc(4 * 8 * batch * c.d)
         self.router_logits = None
@@ -461,13 +483,31 @@ class Session:
         self.driver.launch(name, ptrs, dims, floats, self.w.variant)
 
     def _use_q4_mfma(self, rows):
-        # Preserve the single-sequence short prompt reduction order.
-        padded = self.pad_decode and rows == self.batch and rows >= 4
+        # HIP previously padded any four-row prompt. Preserve that reduction
+        # order outside B=4, and the existing padded decode for B=5..15.
+        padded = (rows == 4 and (self.batch != 4 or self.pad_decode)) or (rows == self.batch and rows > 4)
         return self.w.q4 and self.w.variant == 2 and (rows >= 16 or padded)
 
     def linear(self, x, matrix, y, rows, residual=None, logits=False, *, prefill=False):
         w, meta, n, k = matrix.data, matrix.meta, matrix.n, matrix.k
         flags = [int(not logits), int(residual is not None)]
+        dims = [rows, n, k, 1, *flags]
+        if meta and self.batch == 4 and self.w.variant == 2 and not self.pad_decode:
+            # A short prompt can cross the 16-row MFMA threshold solely due
+            # to batching. Match B=1's affine FP32 vector dots in that range.
+            if prefill and 4 < self.prefix < 16:
+                self.op("q4_g64_2col", [x, w, meta, None, y, residual], dims)
+                return
+            if (not prefill and not logits and rows == 4 and self.q4_partial
+                    and n == self.w.shape.d and k >= 4096):
+                splits = self.m4_splits or 1
+                if splits > 1 and k % (64 * splits) == 0:
+                    self.op(
+                        "q4_g64_gemv_m4_split",
+                        [x, w, meta, None, y, residual, self.q4_partial],
+                        [*dims, splits],
+                    )
+                    return
         expand = prefill and rows >= 256 and not (rows % 128 or n % 128 or k % 32)
         if meta and self._use_q4_mfma(rows) and not expand:
             if (not prefill and not logits and self.q4_partial and rows == self.batch
@@ -485,7 +525,6 @@ class Session:
                 [rows, n, k, 2, *flags, 0],
             )
             return
-        dims = [rows, n, k, 1, *flags]
         if meta and rows < 64:
             self.op("q4_g64_gemv_bf16", [x, w, meta, None, y, residual], dims)
         else:
@@ -919,8 +958,9 @@ def _llama_q4_b1(storage, lm_head_bf16):
                     result.update(parity=record, B1_P512=bench)
     rate = result["B1_P512"]["decode_tok_s"]
     baseline = result["q4_v1"]["B1_P512"]["decode_tok_s"]
-    result.update(speedup_vs_v1=rate / baseline, floor_tok_s=241.6,
-                  nonregression=rate >= max(241.6, baseline))
+    floor = 314.0 if lm_head_bf16 else 241.6
+    result.update(speedup_vs_v1=rate / baseline, floor_tok_s=floor,
+                  nonregression=rate >= max(floor, baseline))
     result["ok"] = result["parity"]["exact_match_vs_v1"] and result["nonregression"]
     return result
 
@@ -948,7 +988,7 @@ def _check_batched_parity(parity):
         prefill.append(metrics)
         decode.extend(positions)
         row["ok"] = bool(positions) and passes(metrics, 0.99998) and all(
-            passes(point, 0.99995) for point in positions
+            passes(point, 0.99997) for point in positions
         )
     parity.update(
         min_prefill_cosine=min(point["cosine_corr"] for point in prefill),
@@ -1003,7 +1043,7 @@ def run_pass4_cert(lm_head_bf16=False, include_8k1k=False):
             tokens = np.random.default_rng(42).integers(0, 120000, (4, 512), dtype=np.int32)
             target = REFERENCES[moe_name]["vllm_targets"]["B4_P512"]
             moe, _ = _episode(driver, weights, tokens, resident, target)
-    moe.update(model=moe_name, floor_tok_s=388.7)
+    moe.update(model=moe_name, floor_tok_s=640.0 if lm_head_bf16 else 388.7)
     moe["ok"] = moe["decode_tok_s"] >= moe["floor_tok_s"]
     _check_batched_parity(parity)
     parity["ok"] = (

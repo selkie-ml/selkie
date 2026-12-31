@@ -54,11 +54,8 @@ def build(target: str) -> Path:
     }[target]
     dest = Path(_build_dir().name) / target
     flags = ["-shared", "-fPIC"] if target.endswith(".so") else ["-DPROF_BENCH"]
-    if source == "gfx942_kernels.hip":
-        # Fixed compile-time switches for separate profiling processes.
-        for option in ("GFX942_Q4_M4_MFMA", "GFX942_Q4_CACHED_LOAD"):
-            if os.getenv(option) == "0":
-                flags.append(f"-D{option}=0")
+    if source == "gfx942_kernels.hip" and os.getenv("GFX942_Q4_CACHED_LOAD") == "0":
+        flags.append("-DGFX942_Q4_CACHED_LOAD=0")
     subprocess.run(
         [
             "/usr/bin/hipcc",

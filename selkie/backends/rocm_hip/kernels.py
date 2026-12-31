@@ -158,6 +158,7 @@ PASS5_TARGETS = (
     "q4_bf16_qkv_m16", "q4_bf16_qkv_m64", "bf16_lmhead_m16", "bf16_lmhead_m64",
     "q4_bf16_m1_vec", "q4_bf16_m4_vec", "q4_bf16_m4_mfma",
     "q4_bf16_m16_split", "q4_bf16_m64_split",
+    "q4_bf16_qkv_m4", "q4_bf16_dual_m4", "q4_bf16_o_m4", "q4_bf16_down_m4", "bf16_lmhead_m4",
 )
 PASS4_TARGETS = PASS5_TARGETS[:2] + tuple(
     target

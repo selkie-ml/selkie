@@ -957,6 +957,7 @@ def test_reference_metrics():
 def test_real_graph_lifetime_and_traffic(experts, codec, head_bf16, monkeypatch):
     """Exercise the real loader, lowering, replay and cleanup with virtual device spans."""
     monkeypatch.delenv("GFX942_Q4_M4_MFMA", raising=False)
+    monkeypatch.delenv("GFX942_ATTN_M4_SPLITS", raising=False)
     c = real.Shape("small", 1, 128, 64, 1, 256, experts=experts, top=2 if experts else 0, heads=4)
     calls, replays = [], []
 
@@ -1072,17 +1073,17 @@ def test_real_graph_lifetime_and_traffic(experts, codec, head_bf16, monkeypatch)
         assert replays == [20, 64] and data["recaptures"] == data["leaked_bytes"] == 0
         assert data["nonfinite_count"] == data["verify_zero_u64"] == 0
         ops = [op for op, _ in calls]
-        head_op = "q4_g64_mfma_gemm" if packed_head else "bf16_gemv_vec"
-        head_dims = [4, c.vocab, c.d, 2, 0, 0, 0] if packed_head else [4, c.vocab, c.d, 1, 0, 0]
+        head_op = "q4_g64_gemv_bf16" if packed_head else "bf16_gemv_vec"
+        head_dims = [4, c.vocab, c.d, 1, 0, 0]
         assert [op for op, dims in calls if dims == head_dims] == [head_op, head_op]
         assert ("bf16_matmul_bf16w" in ops) == (codec == "bf16")
         assert ("q4_g64_mfma_gemm" in ops) == (codec == "q4_g64")
         assert "dequantize_q4_g64_to_bf16" not in ops
         assert ("quantize_bf16_to_q4_g64" in ops) == (codec == "q4_g64")
         assert ("moe_bf16_decode" in ops) == bool(experts)
-        assert ("q4_g64_mfma_dual" in ops) == (not experts and codec == "q4_g64")
+        assert ("q4_g64_gemv_dual" in ops) == (not experts and codec == "q4_g64")
         assert ("bf16_gemv_gate_up_silu" in ops) == (not experts and codec == "bf16")
-        qkv = "q4_g64_mfma_qkv" if codec == "q4_g64" else "bf16_gemv_qkv"
+        qkv = "q4_g64_gemv_qkv" if codec == "q4_g64" else "bf16_gemv_qkv"
         assert [dims for op, dims in calls if op.endswith("_qkv")] == [[4, 512, 128, 128]]
         assert ops.count(qkv) == 1
         assert [d[-1] for op, d in calls if op == "gqa_decode_attn_bf16"] == [1, 32]
@@ -1154,11 +1155,15 @@ def test_parity_prefill_is_token_zero():
     assert all(logits[i].shape == (weights.shape.vocab,) for i in real.CHECKS)
 
 
-@pytest.mark.parametrize("batch", [4, 16, 64])
-def test_pass5_session_storage_and_dispatch(batch, monkeypatch):
+@pytest.mark.parametrize("batch,pad", [(4, False), (4, True), (16, False), (64, False)])
+def test_pass5_session_storage_and_dispatch(batch, pad, monkeypatch):
     from types import SimpleNamespace
 
     monkeypatch.delenv("GFX942_Q4_M4_MFMA", raising=False)
+    monkeypatch.delenv("GFX942_Q4_M4_SPLITS", raising=False)
+    monkeypatch.delenv("GFX942_ATTN_M4_SPLITS", raising=False)
+    if pad:
+        monkeypatch.setenv("GFX942_Q4_M4_MFMA", "1")
     c = real.MODELS["Qwen3-8B"]
     spans, calls = {}, []
 
@@ -1181,6 +1186,7 @@ def test_pass5_session_storage_and_dispatch(batch, monkeypatch):
     )
     driver = SimpleNamespace(launch=lambda *args: calls.append(args))
     session = real.Session(driver, alloc, weights, batch, 1024, capacity=2048)
+    assert session.pad_decode is pad
     assert session.capacity == 2048
     assert spans[session.expanded] == 2 * c.d * c.vocab
     assert spans[session.cache] == 4 * c.layers * batch * 2048 * kv
@@ -1197,17 +1203,47 @@ def test_pass5_session_storage_and_dispatch(batch, monkeypatch):
         assert names.count("bf16_matmul_bf16w") == (7 if prefill else 0)
         assert names.count("silu_mul_bf16") == int(prefill)
         large = batch >= 16
+        vector = not large and not pad
         if not prefill:
-            assert "q4_g64_mfma_qkv" in names and "q4_g64_mfma_dual" in names
+            path = "gemv" if vector else "mfma"
+            assert f"q4_g64_{path}_qkv" in names and f"q4_g64_{path}_dual" in names
             partial = [(p, d) for op, p, d, *_ in calls if op == "q4_g64_mfma_split"]
             assert [d[7] for _, d in partial] == ([4, 8] if large else [])
             for p, d in partial:
                 assert d[3:6] == [2, 1, 1] and spans[p[6]] >= 4 * batch * c.d * d[7]
         fused = [d for op, _, d, *_ in calls if op == "q4_g64_mfma_gemm"]
-        assert fused[-1] == [batch, c.vocab, c.d, 2, 0, 0, 0]
-        assert len(fused) == (1 if prefill or large else 3)
+        gemv = [(p, d) for op, p, d, *_ in calls if op == "q4_g64_gemv_bf16"]
+        split4 = [(p, d) for op, p, d, *_ in calls if op == "q4_g64_gemv_m4_split"]
+        if vector:
+            assert not fused and session.q4_partial is None
+            assert [d for _, d in gemv] == ([[4, c.vocab, c.d, 1, 0, 0]] if prefill else [
+                [4, c.d, c.d, 1, 1, 1], [4, c.d, c.f, 1, 1, 1], [4, c.vocab, c.d, 1, 0, 0],
+            ])
+            assert split4 == []
+        else:
+            assert not split4 and not gemv and fused[-1] == [batch, c.vocab, c.d, 2, 0, 0, 0]
+            assert len(fused) == (1 if prefill or large else 3)
+    if vector:
+        for count in (1, 2, 4):
+            monkeypatch.setenv("GFX942_Q4_M4_SPLITS", str(count))
+            small = real.Session(driver, alloc, weights, 4, 14)
+            assert (small.q4_partial is None) == (count == 1)
+            calls.clear()
+            small.forward(True)
+            assert [op for op, *_ in calls].count("q4_g64_2col") == 7
+            calls.clear()
+            small.forward(False)
+            split4 = [d[6] for op, _, d, *_ in calls if op == "q4_g64_gemv_m4_split"]
+            assert split4 == ([] if count == 1 else [count, count])
+            assert [op for op, *_ in calls].count("q4_g64_gemv_bf16") == (3 if count == 1 else 1)
+        monkeypatch.setenv("GFX942_Q4_M4_SPLITS", "3")
+        with pytest.raises(ValueError, match="GFX942_Q4_M4_SPLITS"):
+            real.Session(driver, alloc, weights, 4, 14)
+        monkeypatch.delenv("GFX942_Q4_M4_SPLITS")
     short = real.Session(driver, alloc, weights, 1, 14)
     assert short.splits == 32 and not short._use_q4_mfma(14)
+    assert short._use_q4_mfma(4) and not short._use_q4_mfma(1)
+    assert real.Session(driver, alloc, weights, 8, 14)._use_q4_mfma(8)
     assert real.Session(driver, alloc, weights, 1, 1024).splits == 64
     monkeypatch.setenv("GFX942_Q4_M4_MFMA", "0")
     assert not real.Session(driver, alloc, weights, 4, 14)._use_q4_mfma(4)
@@ -1217,6 +1253,31 @@ def test_pass5_session_storage_and_dispatch(batch, monkeypatch):
     assert [op for op, *_ in calls] == ["dequantize_q4_g64_to_bf16", "bf16_matmul_bf16w"]
     assert calls[0][1][-1] == session.expanded
     assert real.Session(driver, alloc, weights, 1, 14).capacity == 14 + real.WARMUP + real.STEPS
+
+
+def test_m4_attention_override_and_variant_isolation(monkeypatch):
+    from types import SimpleNamespace
+
+    c = real.MODELS["Qwen3-8B"]
+    weights = SimpleNamespace(shape=c, variant=2, q4=True)
+    monkeypatch.setenv("GFX942_ATTN_M4_SPLITS", "48")
+    monkeypatch.setenv("GFX942_Q4_M4_MFMA", "1")
+
+    def session(batch):
+        return real.Session(None, lambda size: size, weights, batch, 1024)
+
+    four = session(4)
+    assert four.splits == 48 and four.split_tmp == 4 * 4 * c.heads * 48 * 132
+    assert [session(b).splits for b in (1, 16, 64)] == [64, 8, 1]
+    monkeypatch.setenv("GFX942_ATTN_M4_SPLITS", "1")
+    assert session(4).split_tmp is None
+    for bad in ("0", "-1", "65536", "abc"):
+        monkeypatch.setenv("GFX942_ATTN_M4_SPLITS", bad)
+        with pytest.raises(ValueError, match="GFX942_ATTN_M4_SPLITS"):
+            session(4)
+    for weights.variant in (0, 1):
+        four = session(4)
+        assert four.splits == 64 and not four.pad_decode and not four._use_q4_mfma(4)
 
 
 @pytest.mark.parametrize("head_bf16", [False, True])
@@ -1264,7 +1325,7 @@ def test_pass4_cert_schema_and_gates(monkeypatch, tmp_path, head_bf16, long_cont
     script = stage.script("dry", "pass4-cert", lm_head_bf16=head_bf16, include_8k1k=long_context)
     assert "--mode pass4-cert" in script
     assert ("--lm-head-bf16" in script) == head_bf16 and ("--include-8k1k" in script) == long_context
-    speed, mismatch, llama_speed, drift = 388.7, False, 400, False
+    speed, mismatch, llama_speed, drift = 640.0 if head_bf16 else 388.7, False, 400, False
     flags = (["--lm-head-bf16"] if head_bf16 else []) + (["--include-8k1k"] if long_context else [])
     assert live_cert.main(["--mode", "pass4-cert", "--out-dir", str(tmp_path), *flags]) == 0
     data = json.loads((tmp_path / "pass4-cert.json").read_text())
@@ -1274,6 +1335,8 @@ def test_pass4_cert_schema_and_gates(monkeypatch, tmp_path, head_bf16, long_cont
     if long_context:
         assert list(data["benchmarks_8k1k"]) == ["1", "4", "16"]
     llama = data["llama_q4_b1"]
+    assert llama["floor_tok_s"] == (314 if head_bf16 else 241.6)
+    assert data["moe"]["floor_tok_s"] == speed
     assert llama["ok"] and llama["parity"]["matches_vs_v1"] == 16
     assert llama["B1_P512"]["decode_tok_s"] == llama["q4_v1"]["B1_P512"]["decode_tok_s"] == 400
     assert len(llama_inputs) == 2 and np.array_equal(*llama_inputs)
@@ -1307,15 +1370,15 @@ def test_pass4_cert_schema_and_gates(monkeypatch, tmp_path, head_bf16, long_cont
 
 
 def test_pass5_prefill_and_decode_thresholds():
-    point = dict(cosine_corr=0.99995, kl=0.0005, top1_match=True)
+    point = dict(cosine_corr=0.99997, kl=0.0005, top1_match=True)
     metrics = dict(point, cosine_corr=0.99998, kl=0.0001, decode_by_position={"4": point})
     row = {"vs_q4_b1": metrics}
     parity = {"batched": {"64": row}}
     real._check_batched_parity(parity)
     assert row["ok"] and parity["min_prefill_cosine"] == 0.99998
-    assert parity["min_decode_cosine"] == 0.99995 and parity["max_kl"] == 0.0005
+    assert parity["min_decode_cosine"] == 0.99997 and parity["max_kl"] == 0.0005
     for target, key, value in (
-        (metrics, "cosine_corr", 0.999979), (point, "cosine_corr", 0.999949),
+        (metrics, "cosine_corr", 0.999979), (point, "cosine_corr", 0.999969),
         (metrics, "kl", 0.000501), (point, "kl", 0.000501),
         (metrics, "top1_match", False), (point, "top1_match", False),
     ):
@@ -1359,6 +1422,7 @@ def test_q4_gfx942_private_segment(tmp_path):
         )
         descriptors = re.findall(
             r"\.amdhsa_kernel\s+(\S*(?:q4_g64_mfma_|q4_split_reduce|bf16_mfma_gemm_smallm|"
+            r"q4_g64_gemv_(?:dual_|qkv_)?m4|q4_m4_split_reduce|bf16_gemv_m4|bf16_gemv_vec|"
             r"q4_vec_2col|q4_vec_v2|moe_stream_v2|expertsI|gqa_prefill_attn_bf16|"
             r"attn_split_v2|gqa_cta_split|norm_vec|silu_mul_vec|"
             r"router_scores|router_select|dequantize_q4_g64_to_bf16_vec)\S*)\s+(.*?)\.end_amdhsa_kernel",
@@ -1369,9 +1433,15 @@ def test_q4_gfx942_private_segment(tmp_path):
     assert sum("q4_g64_mfma_dual" in name for name, _ in descriptors) == 2
     assert sum("bf16_mfma_gemm_smallm" in name for name, _ in descriptors) == 3
     assert sum("attn_split_v2" in name for name, _ in descriptors) == 3
+    for kernel, count in (("q4_g64_gemv_m4", 8), ("q4_g64_gemv_m4_flat", 8), ("q4_g64_gemv_dual_m4", 6),
+                          ("q4_g64_gemv_qkv_m4", 6), ("bf16_gemv_m4", 1), ("q4_m4_split_reduce", 1)):
+        assert sum(kernel in name for name, _ in descriptors) == count
     for name, descriptor in descriptors:
         size = re.search(r"\.amdhsa_private_segment_fixed_size\s+(\d+)", descriptor)
         assert size and int(size.group(1)) == 0, (name, descriptor)
+        if "_m4" in name:
+            group = re.search(r"\.amdhsa_group_segment_fixed_size\s+(\d+)", descriptor)
+            assert group and int(group.group(1)) == 0, (name, descriptor)
         if "q4_g64_mfma_" in name:
             group = re.search(r"\.amdhsa_group_segment_fixed_size\s+(\d+)", descriptor)
             assert group and int(group.group(1)) <= 32768, (name, descriptor)
@@ -1398,7 +1468,8 @@ def test_streamk_partitions_lds_phases_and_q4_launches(tmp_path):
         stub.mkdir()
         (stub / "hip_fp16.h").touch()
         (stub / "hip_runtime.h").write_text(_HOST_HIP)
-        for flags in ([], ["-DPROF_BENCH"], ["-DGFX942_Q4_M4_MFMA=0", "-DGFX942_Q4_CACHED_LOAD=0"]):
+        for flags in ([], ["-DPROF_BENCH", "-DGFX942_Q4_M4_MFMA=1"],
+                      ["-DGFX942_Q4_M4_MFMA=0", "-DGFX942_Q4_CACHED_LOAD=0"]):
             subprocess.run(
                 [compiler, "-std=c++17", "-I", folder, "-x", "c++", "-fsyntax-only", "-Werror", *flags,
                  backend / "gfx942_kernels.hip", backend / "hip_graph.cpp"], check=True,
@@ -1597,7 +1668,77 @@ void banks() {
     puts("LDS: 32/32 banks per modeled phase, 0 conflicts");
 }
 
+void check_m4() {
+    alignas(16) int span[64]{};
+    void *p[10];
+    int linear[] = {4,4096,4096,1,1,1}, qkv[] = {4,4096,1024,4096};
+    int head[] = {4,151936,4096,1,0,0};
+    auto check = [&](const char *op, int *d, const char *kernel, unsigned grid, int variant=2) {
+        for (auto &ptr : p) ptr = span;
+        if (d == linear) p[3]=p[6]=nullptr;
+        calls.clear();
+        assert(!launch(op,nullptr,p,d,nullptr,variant));
+        assert(calls.size()==1 && calls.front().find(kernel)!=std::string::npos);
+        assert(gridDim.x==grid && gridDim.y==1 && blockDim.x==256);
+    };
+    for (auto mode : {"1col","2col","w32"}) {
+        setenv("GFX942_Q4_M4_MODE",mode,1);
+        bool half=!strcmp(mode,"w32"), pair=!strcmp(mode,"2col");
+        check("q4_g64_gemv_bf16",linear,"q4_g64_gemv_m4",half || pair ? 512 : 1024);
+        check("q4_g64_gemv_dual",linear,half ? "q4_g64_gemv_dual_m4" : "q4_g64_gemv_m4_flat",half || pair ? 512 : 1024);
+        check("q4_g64_gemv_qkv",qkv,half ? "gemv_qkv_m4<32," : pair ? "gemv_qkv_m4<64, " : "gemv_qkv_m4<64,",pair || half ? 768 : 1536);
+    }
+    auto streaming=[](auto flag){return int(decltype(flag)::value);};
+    assert(q4_m4_load_policy(streaming)==1);
+    setenv("GFX942_Q4_M4_STREAM","0",1);
+    assert(q4_m4_load_policy(streaming)==0);
+    unsetenv("GFX942_Q4_M4_STREAM");
+    p[3]=nullptr;
+    int split[]={4,4096,4096,1,1,1,2};
+    for(int s : {2,4,3,0}){
+        split[6]=s;
+        calls.clear();
+        int status=launch("q4_g64_gemv_m4_split",nullptr,p,split,nullptr,2);
+        if(s==2 || s==4){
+            assert(!status && calls.size()==2 && calls.back()=="q4_m4_split_reduce");
+            assert(gridDim.x==64 && gridDim.y==1);
+        } else assert(status==hipErrorInvalidValue && calls.empty());
+    }
+    split[6]=2;
+    p[6]=nullptr;
+    assert(launch("q4_g64_gemv_m4_split",nullptr,p,split,nullptr,2)==hipErrorInvalidValue);
+    linear[0]=56;
+    calls.clear();
+    assert(!launch("q4_g64_2col",nullptr,p,linear,nullptr,2));
+    assert(calls.front().find("q4_vec_v2<4")!=std::string::npos && gridDim.y==14);
+    linear[0]=4;
+    setenv("GFX942_Q4_M4_MODE","2col",1);
+    linear[1]=4095;
+    check("q4_g64_gemv_bf16",linear,"q4_g64_gemv_m4",1024);
+    linear[1]=4096;
+    setenv("GFX942_Q4_M4_MFMA","1",1);
+    check("q4_g64_gemv_bf16",linear,"q4_g64_mfma_gemm",256);
+    check("q4_g64_gemv_dual",linear,"q4_g64_mfma_dual",128);
+    check("q4_g64_gemv_qkv",qkv,"q4_g64_mfma_qkv",384);
+    check("bf16_gemv_vec",head,"bf16_gemv_m4",18992);
+    setenv("GFX942_BF16_M4_MODE","1col",1);
+    check("bf16_gemv_vec",head,"bf16_gemv_vec<4",37984);
+    setenv("GFX942_BF16_M4_MODE","mfma",1);
+    check("bf16_gemv_vec",head,"bf16_mfma_gemm_smallm<16>",1187);
+    for (int variant : {0,1}) {
+        check("q4_g64_gemv_bf16",linear,"q4_vec_v2",1024,variant);
+        check("q4_g64_gemv_dual",linear,"q4_vec_v2",1024,variant);
+        check("q4_g64_gemv_qkv",qkv,"gemv_qkv<Rows, Fast>",1024,variant);
+        check("bf16_gemv_vec",head,"bf16_gemv_vec<4",37984,variant);
+    }
+}
+
 int main() {
+    unsetenv("GFX942_Q4_M4_MODE");
+    unsetenv("GFX942_Q4_M4_MFMA");
+    unsetenv("GFX942_Q4_M4_STREAM");
+    unsetenv("GFX942_Q4_M4_SPLITS");
+    unsetenv("GFX942_BF16_M4_MODE");
     for (auto name : {TARGET_LIST}) {
         Bench bench;
         bench.variant=2;
@@ -1605,15 +1746,24 @@ int main() {
         calls.clear();
         assert(!bench.step());
         if(strstr(name,"_split")) assert(calls.size()==2 && calls.back()=="q4_split_reduce");
+        else if(strstr(name,"down_m4") || strstr(name,"_o_m4")){
+            assert(calls.size()==2 && calls.back()=="q4_m4_split_reduce");
+            assert(bench.d[6]==(strstr(name,"down_m4") ? 4 : 2));
+        }
         else assert(calls.size()==1);
-        const char *kernel = strstr(name,"lmhead") ? "bf16_mfma_gemm_smallm" :
+        bool m4 = bench.d[0] == 4;
+        const char *kernel = strstr(name,"lmhead") ? (m4 ? "bf16_gemv_m4" : "bf16_mfma_gemm_smallm") :
+                             m4 && strstr(name,"qkv") ? "q4_g64_gemv_qkv_m4" :
+                             m4 && strstr(name,"dual") ? "q4_g64_gemv_m4_flat" :
                              strstr(name,"qkv") ? "q4_g64_mfma_qkv" :
                              strstr(name,"dual") ? "q4_g64_mfma_dual" :
                              strstr(name,"m1_vec") ? "q4_vec_2col" :
-                             strstr(name,"m4_vec") ? "q4_vec_v2" : "q4_g64_mfma_gemm";
+                             m4 && !strstr(name,"mfma") ? "q4_g64_gemv_m4" : "q4_g64_mfma_gemm";
         assert(calls.front().find(kernel)!=std::string::npos);
-        if(strstr(name,"lmhead")) assert(gridDim.x==1187 && !bench.d[4]);
-        if(strstr(name,"qkv") || strstr(name,"dual")) assert(gridDim.x==384);
+        if(strstr(name,"lmhead")) assert(gridDim.x==(m4 ? 18992 : 1187) && !bench.d[4]);
+        if(strstr(name,"qkv")) assert(gridDim.x==(m4 ? 768 : 384));
+        if(strstr(name,"dual")) assert(gridDim.x==(m4 ? 1536 : 384));
+        if(strstr(name,"down")) assert(bench.d[2]==12288 && bench.d[5] && gridDim.x==64);
     }
     partition(32,32,128,608);
     partition(64,64,256,3648);
@@ -1656,7 +1806,7 @@ int main() {
         d[0] = m;
         d[4] = out;
         check("q4_g64_gemv_bf16", m == 1 ? "q4_vec_2col" :
-              (m == 4 || m >= 16) ? "q4_g64_mfma_gemm" : "q4_vec_v2");
+              m == 4 ? "q4_g64_gemv_m4" : m >= 16 ? "q4_g64_mfma_gemm" : "q4_vec_v2");
     }
     void *args[12];
     for (auto &ptr : args) ptr=span;
@@ -1724,6 +1874,7 @@ int main() {
     p[3] = nullptr;
     check("bf16_gemm_streamk", "pingpong_gemm_dp");
     assert(calls.size() == 1 && gridDim.x == 608);
+    check_m4();
     puts("Dispatch: FP32 Q4 staging, BF16 Q4 routing and dense A/B passed");
 }
 """
@@ -1781,6 +1932,9 @@ struct Barrier {
 };
 inline Barrier cta(256);
 inline Barrier waves[] = {Barrier(64),Barrier(64),Barrier(64),Barrier(64)};
+inline Barrier halves[] = {
+    Barrier(32),Barrier(32),Barrier(32),Barrier(32),Barrier(32),Barrier(32),Barrier(32),Barrier(32)
+};
 inline Barrier groups[] = {
     Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16),
     Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16)
@@ -1799,7 +1953,7 @@ inline uint64_t __ballot(bool b){
 template<class T> T __shfl(T x,int src,int width) {
     static T slots[256];
     int i=threadIdx.x;
-    auto &sync=width==16 ? groups[i/16] : waves[i/64];
+    auto &sync=width==64 ? waves[i/64] : width==32 ? halves[i/32] : groups[i/16];
     slots[i]=x;
     sync.wait();
     T y=slots[i/width*width+src];
@@ -1936,6 +2090,115 @@ template<int Rows,bool Dual> void columns(int m){
             x.data(),a.panel(),b.panel(),y.data(),nullptr,m,n,k,false);
     },i,0,2);
     assert(!memcmp(ref.data(),y.data(),y.size()*sizeof(float)));
+}
+
+template<int Width,int Cols> void decode_four(){
+    // Cross a full K stripe and leave partially populated Q, K and V blocks.
+    constexpr int k=2112,n=Cols==2 ? 6 : 3,nk=1;
+    B x=input(4*k,4),res=input(4*n,5),y(4*n),dual(4*n),q(4*n),key(4*nk),v(4*nk);
+    Weights a(n*k,7),b(n*k,11),c(nk*k,19);
+    vector<float> logits(4*n,NAN);
+    run(256,[&]{
+        q4_g64_gemv_m4<Width,Cols,true>(x.data(),a.panel(),logits.data(),nullptr,n,k,k/32,false);
+        q4_g64_gemv_m4<Width,Cols,false>(x.data(),a.panel(),y.data(),res.data(),n,k,k/32,true);
+        q4_g64_gemv_dual_m4<Width,Cols,true>(x.data(),a.panel(),b.panel(),dual.data(),n,k);
+    });
+    for(int i=0;i<4*n;i++){
+        float z=a.dot(x,i/n,i%n,k);
+        assert(logits[i]==z && y[i]==mat_bf16(z+mat_f32(res[i])));
+        assert(dual[i]==mat_bf16(gated(z,b.dot(x,i/n,i%n,k))));
+    }
+    if constexpr (Cols==1) {
+        int grid=blocks(n,256/Width)+2*blocks(nk,256/Width);
+        for(int bx=0;bx<grid;bx++) run(256,[&]{
+            q4_g64_gemv_qkv_m4<Width,true>(x.data(),a.panel(),b.panel(),c.panel(),
+                                            q.data(),key.data(),v.data(),n,nk,k);
+        },bx,0,grid);
+        for(int i=0;i<4*n;i++) assert(q[i]==mat_bf16(logits[i]));
+        for(int i=0;i<4*nk;i++){
+            assert(key[i]==mat_bf16(b.dot(x,i/nk,i%nk,k)));
+            assert(v[i]==mat_bf16(c.dot(x,i/nk,i%nk,k)));
+        }
+    } else {
+        B w=input(n*k,17);
+        vector<float> ref(4*n,NAN);
+        run(256,[&]{bf16_gemv_m4(vec(x),vec(w),logits.data(),n,k);});
+        for(int bx=0;bx<2;bx++) run(256,[&]{
+            bf16_gemv_vec<4>(x.data(),vec(w),ref.data(),nullptr,4,n,k,false);
+        },bx,0,2);
+        assert(logits==ref);
+    }
+}
+
+void m4_split_math(){
+    constexpr int n=6,count=4*n;
+    for(int k : {4096,12288}) {
+        B x=input(4*k,31),res=input(count,19),y(count);
+        Weights a(n*k,13);
+        for(int splits : {2,4}){
+            vector<float> tmp(splits*count,NAN),out(count,NAN);
+            for(int s=0;s<splits;s++) run(256,[&]{
+                q4_g64_gemv_m4<64,2,true>(x.data(),a.panel(),tmp.data(),nullptr,
+                                          n,k,k/(32*splits),false);
+            },0,s,1,splits);
+            blockIdx=dim3(0,0);
+            for(int i=0;i<256;i++){
+                threadIdx.x=i;
+                q4_m4_split_reduce(tmp.data(),out.data(),nullptr,count,splits,false);
+                q4_m4_split_reduce(tmp.data(),y.data(),res.data(),count,splits,true);
+            }
+            for(int i=0;i<count;i++){
+                float expected=a.dot(x,i/n,i%n,k);
+                assert(out[i]==expected && y[i]==mat_bf16(expected+mat_f32(res[i])));
+            }
+        }
+    }
+    // Distinguish ascending FP32 accumulation from a balanced reduction.
+    float values[]={0x1p25f,1.f,-0x1p25f,1.f}, z=0;
+    threadIdx.x=0;
+    q4_m4_split_reduce(values,&z,nullptr,1,4,false);
+    assert(z==1.f);
+}
+
+void m4_vs_single(){
+    // Non-exact chains expose changes in FMA order that the dyadic fixtures miss.
+    constexpr int k=4096,n=4,nk=2;
+    B x=input(4*k,23),w=input(n*k,17),dual(4*n),q(4*n),key(4*nk),v(4*nk);
+    for(unsigned i=0;i<x.size();i++) x[i]=mat_bf16(mat_f32(x[i])/(1+(i%37)));
+    Weights a(n*k,1),b(n*k,2),c(nk*k,3);
+    for(auto weights : {&a,&b,&c}) for(auto &meta : weights->meta){
+        meta.scale=__half(float(meta.scale)*.197f);
+        meta.offset=__half(float(meta.offset)*.431f);
+    }
+    vector<float> y(4*n),head(4*n),ref(n);
+    B gate(n),rq(n),rk(nk),rv(nk);
+    run(256,[&]{
+        q4_g64_gemv_m4<64,2,true>(x.data(),a.panel(),y.data(),nullptr,n,k,k/32,false);
+        q4_g64_gemv_dual_m4<64,2,false>(x.data(),a.panel(),b.panel(),dual.data(),n,k);
+        bf16_gemv_m4(vec(x),vec(w),head.data(),n,k);
+    });
+    for(int bx=0;bx<3;bx++) run(256,[&]{
+        q4_g64_gemv_qkv_m4<64,false>(x.data(),a.panel(),b.panel(),c.panel(),
+                                     q.data(),key.data(),v.data(),n,nk,k);
+    },bx,0,3);
+    for(int r=0;r<4;r++){
+        auto row=x.data()+r*k;
+        run(256,[&]{
+            q4_vec_2col<1,false,true>(row,a.panel(),a.panel(),ref.data(),nullptr,1,n,k,false);
+            q4_vec_2col<1,true,true>(row,a.panel(),b.panel(),gate.data(),nullptr,1,n,k,true);
+            q4_g64_gemv_qkv<1,true>(row,a.panel(),b.panel(),c.panel(),
+                                    rq.data(),rk.data(),rv.data(),1,n,nk,k);
+        });
+        auto close_f = [](float x, float y) { return std::fabs(x - y) <= 2e-5f * (1.f + std::fabs(y)); };
+        auto close_b = [&](uint16_t x, uint16_t y) { return close_f(mat_f32(x), mat_f32(y)); };
+        for(int i=0;i<n;i++) assert(close_f(ref[i], y[r*n+i]));
+        for(int i=0;i<n;i++) assert(close_b(gate[i], dual[r*n+i]));
+        for(int i=0;i<n;i++) assert(close_b(rq[i], q[r*n+i]));
+        for(int i=0;i<nk;i++) assert(close_b(rk[i], key[r*nk+i]));
+        for(int i=0;i<nk;i++) assert(close_b(rv[i], v[r*nk+i]));
+        run(256,[&]{bf16_gemv_vec<1>(row,vec(w),ref.data(),nullptr,1,n,k,false);});
+        assert(std::equal(ref.begin(),ref.end(),head.begin()+r*n));
+    }
 }
 
 template<bool Gate> void expert_math(){
@@ -2095,6 +2358,8 @@ int main(){
     fused<16>(); fused<64>(); head<16>(); head<64>(); head<64,64>();
     expert_math<true>(); expert_math<false>();
     columns<1,false>(1); columns<1,true>(1); columns<4,false>(3); columns<4,true>(4);
+    decode_four<64,1>(); decode_four<64,2>(); decode_four<32,1>();
+    m4_split_math(); m4_vs_single();
     pointwise<1>(); pointwise<2>(); pointwise<1>(192); pointwise<2>(3136);
     routing(128,false,true); routing(69,true,false);
     attention_math<1>(1,74,1,false); attention_math<2>(1,57,3,false);
