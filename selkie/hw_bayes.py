@@ -9,14 +9,13 @@ from numbers import Real
 import os
 from pathlib import Path
 import re
-import tempfile
 
 import numpy as np
 
 from .hw_catalog import PARAM_NAMES, CatalogMatch, HardwareCatalog, HardwarePrior
 from .hw_characterize import CharacterizationResult, auto_characterize
 from .hw_detect import HardwareProbeResult, detect_hardware
-from .target import DeviceKey, TargetProfile, TPU_HARDWARE_PROFILES
+from .target import DeviceKey, TargetProfile, TPU_HARDWARE_PROFILES, _atomic_json
 
 
 _Noise = float | Mapping[str, float]
@@ -267,20 +266,7 @@ def _read_profile(path, probe, match):
 
 
 def _save_profile(path, profile):
-    temp = None
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False,
-                                         encoding="utf-8") as stream:
-            temp = Path(stream.name)
-            json.dump(profile.to_dict() | {"version": 1}, stream, allow_nan=False)
-        temp.replace(path)
-    except (OSError, ValueError, TypeError):
-        if temp is not None:
-            try:
-                temp.unlink(missing_ok=True)
-            except OSError:
-                pass
+    _atomic_json(path, profile.to_dict() | {"version": 1})
 
 
 def resolve_hardware(
