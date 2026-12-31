@@ -14,10 +14,11 @@ from selkie.algebra.resource_fabric import (
 )
 from selkie.algebra.ring import RingProtocol, RingRole
 from selkie.cli import _imports, _layer
-from selkie.lower import micro_islands as mi
+from selkie.lower import barrier_coalesce as bc, micro_islands as mi
 from selkie.lower.execution_ir import BarrierKind
 from selkie.lower.fusion_cost import KernelFootprint, load_fusion_cost_profile
 from selkie.target import SYNTHETIC_M5U_PROFILE
+from .test_w35_dag_scheduler import READ, _build, _epoch, _op
 
 
 LOCAL = mi.MicroIslandTier.TIER1_INTRA_WG
@@ -159,6 +160,7 @@ def test_nonconvex_island_and_joint_quotient_cycle():
     assert not mi.is_quotient_convex(0, 2, {0: (2,), 2: (1,)})
     assert not mi.verify_quotient_acyclic(3, [(0, 2)], edges)
     ops = ("a", "b", "w")
+    _reject("INVALID_DAG", _spec(), dag_edges=edges)
     candidate = mi.IntervalCandidate(0, 2, LOCAL, 10, "cycle")
     plan = mi.partition_micro_islands(ops, [candidate], dag_edges=edges)
     assert plan.tier2_ops == ops and plan.rejected == (("cycle", "NON_CONVEX_ISLAND"),)
@@ -234,6 +236,14 @@ def test_tmem_cap():
 ])
 def test_admission_gate(profile, workload, occ, reason):
     assert mi.can_emit_tier3_persistent(profile, workload, occ) == (False, reason)
+
+
+@pytest.mark.parametrize("batch", [2, 3, 4])
+def test_sm89_measured_batch_limit(batch):
+    w = replace(LEAN, batch=batch)
+    if batch < 4:
+        assert mi.can_emit_tier3_persistent(L4, w, OCC) == (False, "SM89_BATCH_NOT_CERTIFIED")
+    assert mi.can_emit_tier3_persistent(L4, w, OCC, allow_measured_override=True)[0] == (batch < 4)
 
 
 def test_measured_lean_comparison():
@@ -322,6 +332,10 @@ def test_resident_progress_and_fabric():
     _reject("FORWARD_PROGRESS_FAILED", replace(POOL, engine_id="unknown"), fabric=fabric)
     good = replace(engine, forward_progress_scope=Scope.DEVICE)
     mi.verify_island_contract(POOL, L4, fabric=replace(fabric, engines=(good,)))
+    host = replace(fabric, engines=(replace(good, kind="pool"),))
+    for spec in (POOL, _spec()):
+        _reject("INCOMPATIBLE_ENGINE", spec, fabric=host)
+    _reject("FORWARD_PROGRESS_FAILED", replace(_spec(), engine_id="unknown"), fabric=fabric)
     _reject("GRID_EXCEEDS_RESIDENCY", replace(POOL, grid=(83, 7, 1)))
     _reject("GRID_MISMATCH", replace(POOL, grid=(87, 1, 1)))
     _reject("MISSING_WORKLOAD", replace(POOL, workload=None))
@@ -344,6 +358,28 @@ def test_generation_order(second):
 ])
 def test_ring_credit_counterexamples(bad):
     _reject("RING_CREDIT_VIOLATION", replace(POOL, rings=(RING, bad)))
+
+
+def test_coalesced_device_barrier_checks():
+    spec = replace(POOL, tier=mi.MicroIslandTier.TIER2_COALESCED)
+    mi.verify_island_contract(spec, L4)
+    _reject("NESTED_WAIT", replace(spec, nested_wait=True))
+    nested = replace(BARRIER, holds_prior_credit=True, waits_on_other_team=True)
+    _reject("NESTED_WAIT", replace(spec, device_barriers=(nested,)))
+    _reject("INVALID_INPUT", replace(spec, device_barriers=(replace(BARRIER, participants=89),)))
+
+
+def test_exit_epoch_is_independent_of_grid_owner():
+    tape = _build((_epoch(0, _op("a")), _epoch(1, _op("b", access=READ)), _epoch(2, _op("c"))))
+    spec = replace(POOL, source_digest=tape.plan_digest, exit_owner=87)
+    for contract in (spec, replace(spec, exit_epoch=2)):
+        mi.verify_island_contract(contract, L4)
+        schedule = bc.coalesce_boundaries(tape, (contract,))
+        assert bc.verify_coalesced_boundaries(tape, schedule)["enclosed_edges"] == 1
+    bad = replace(spec, exit_epoch=1)
+    _reject("INVALID_EXIT_EPOCH", bad)
+    with pytest.raises(ValueError, match="successor"):
+        bc.coalesce_boundaries(tape, (bad,))
 
 
 def test_nested_wait_and_exit_owner():

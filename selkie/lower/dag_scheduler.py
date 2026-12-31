@@ -28,6 +28,7 @@ from .hw_solver import SyncEdgeQuery, SyncStrategy, select_sync_strategy
 
 Op = LaunchNode | FillNode | CopyNode
 Slots = Sequence[BufferSlot]
+AliasGroups = tuple[tuple[int, ...], ...]
 Tag = tuple[str, int] | None
 Effect = tuple[int, int, int, AccessMode, Tag]
 Proofs = dict[tuple[str, int], PartitionProof]
@@ -232,10 +233,48 @@ class _Coordinates:
     boundary_lines: tuple[int, ...]
 
 
+def _plan_alias_groups(plan) -> AliasGroups:
+    """Resolve physical ties before projecting onto the slots present in this tape."""
+    if plan.physical is None:
+        return ()
+    model = plan.physical.model
+    parent: dict[str, str] = {}
+
+    def root(name):
+        parent.setdefault(name, name)
+        while parent[name] != name:
+            parent[name] = parent[parent[name]]
+            name = parent[name]
+        return name
+
+    def link(name, peer):
+        if peer:
+            parent[root(name)] = root(peer)
+
+    for state in model.state_slots:
+        link(state.name, state.alias_group)
+    for pack in model.weight_packs:
+        for weight in pack.weights:
+            link(weight.name, weight.alias_group)
+            link(weight.name, weight.tied_to)
+    groups = defaultdict(list)
+    for slot in plan.slots:
+        if slot.name in parent:
+            groups[root(slot.name)].append(slot.slot_id)
+    return tuple(tuple(sorted(ids)) for ids in groups.values() if len(ids) > 1)
+
+
+def _backing_slots(groups: AliasGroups) -> dict[int, int]:
+    return {slot: group[0] for group in groups for slot in group}
+
+
 def _coordinates(ops: tuple[Op, ...], slots: tuple[BufferSlot, ...], rcb: int,
-                 line: int) -> _Coordinates:
+                 line: int, backing: dict[int, int]) -> _Coordinates:
     """Resolve half-open ranges to elementary intervals in mutable slots."""
     rows = tuple(tuple(_effects(op, slots, rcb)) for op in ops)
+    if backing:
+        rows = tuple(tuple((backing.get(s, s), lo, hi, mode, tag)
+                           for s, lo, hi, mode, tag in row) for row in rows)
     mutable = {s for row in rows for s, _, _, m, _ in row if m is not _READ}
     points: dict[int, set[int]] = defaultdict(set)
     for row in rows:
@@ -388,11 +427,12 @@ def clear_scheduler_cache() -> None:
 
 
 def _prepare(source: tuple[EpochStep, ...], slots: tuple[BufferSlot, ...], rcb: int, line: int,
-             kernels) -> tuple[
+             kernels, backing: dict[int, int]) -> tuple[
     tuple[EpochStep, ...], int, tuple[Op, ...], _Coordinates,
 ]:
     """Share allocation facts with callers of the standalone list scheduler."""
-    key = _session.key("coordinates", (source, slots), rcb=rcb, line=line, kernels=kernels)
+    key = _session.key("coordinates", (source, slots), rcb=rcb, line=line, kernels=kernels,
+                       backing=backing)
     cached = _session.get(key)
     if cached is not None:
         return cached
@@ -401,7 +441,7 @@ def _prepare(source: tuple[EpochStep, ...], slots: tuple[BufferSlot, ...], rcb: 
     pairs = tuple(pair for epoch in source for pair in runtime.step(epoch)) if runtime else ()
     epochs, splits = guard_concurrent_quotient_splits(source, slots, cache_line_bytes=line, pairs=pairs)
     ops = tuple(op for epoch in epochs for op in epoch.ops)
-    result = epochs, splits, ops, _coordinates(ops, slots, rcb, line)
+    result = epochs, splits, ops, _coordinates(ops, slots, rcb, line, backing)
     _session.put(key, (source, slots), result)
     return result
 
@@ -544,7 +584,7 @@ def _list_schedule(deps: list[set[int]], layout: _Coordinates, fences: set[int],
 
 def _emit(groups: list[list[int]], ops: tuple[Op, ...], layout: _Coordinates,
           required: dict[int, BarrierKind], certificates: dict[int, tuple[PartitionProof, ...]],
-          global_fences: set[int],
+          global_fences: set[int], witness_slots: dict[int, set[int]],
           ) -> tuple[tuple[EpochStep, ...], tuple[int, ...]]:
     """Track compute and blit visibility independently with compressed bitsets."""
     cr = cw = br = bw = 0  # Outstanding dispatch and blit effects facing dispatches
@@ -625,10 +665,10 @@ def _emit(groups: list[list[int]], ops: tuple[Op, ...], layout: _Coordinates,
         tr |= reads
         tw |= writes
         hazards = 0 if first in global_fences else strong | weak | cross
-        affected = []
+        affected = set(witness_slots.get(first, ()))
         while hazards:
             s = layout.slot_at[hazards.bit_length() - 1]
-            affected.append(s)
+            affected.add(s)
             hazards &= ~layout.slot_masks[s]
         launches = (ops[first],) if len(group) == 1 else tuple(ops[i] for i in group)
         epochs.append(EpochStep(number, len(group) > 1, barrier, tuple(sorted(affected)),
@@ -667,6 +707,7 @@ def _check_slab(ops: Iterable[Op], slots: Slots, slab: int) -> None:
 
 def schedule_dag(
     epochs: Iterable[EpochStep], slots: Slots, *,
+    alias_groups: AliasGroups = (),
     kernels: Iterable[KernelArtifactRef] | Mapping[str, KernelArtifactRef] | None = None,
     profile_or_hw: Target | None = None, sim: SelkieSim | None = None,
     op_specs: Specs | None = None, rcb_slot: int = -1, ltw_slab_slot: int = -1,
@@ -686,7 +727,9 @@ def schedule_dag(
     source = tuple(epochs)
     if kernels is not None and not isinstance(kernels, Mapping):
         kernels = tuple(kernels)
-    epochs, splits, ops, layout = _prepare(source, tuple(slots), rcb_slot, cache_line_bytes, kernels)
+    backing = _backing_slots(alias_groups)
+    epochs, splits, ops, layout = _prepare(source, tuple(slots), rcb_slot, cache_line_bytes,
+                                           kernels, backing)
     entries = kernels.values() if isinstance(kernels, Mapping) else kernels or ()
     classifiers = {k.kernel_id for k in entries if k.classify_cutoff is not None}
     prefixes = _ANCHORS if fixed_fence_prefixes is None else tuple(fixed_fence_prefixes)
@@ -699,6 +742,7 @@ def schedule_dag(
     certificates: dict[int, tuple[PartitionProof, ...]] = {}
     fences: set[int] = set()
     global_fences: set[int] = set()
+    witness_slots: dict[int, set[int]] = defaultdict(set)
     required: dict[int, BarrierKind] = {}
     # A PDL consumer cannot emit a second barrier. Prefer a witness naming
     # the dependency's slot. A compatible encoder-wide cut can also cover it.
@@ -709,8 +753,22 @@ def schedule_dag(
         for epoch in epochs:
             if not epoch.ops:
                 raise ValueError("empty epoch")
-            dst = ids[epoch.ops[0].op_id]
-            if epoch.pre_barrier is _PDL:
+            if epoch.pre_barrier is _NONE:
+                continue
+            launches = [ids[op.op_id] for op in epoch.ops if isinstance(op, LaunchNode)]
+            if epoch.pre_barrier is not _PDL:
+                # One pre-barrier precedes all launches, even if the group later splits.
+                if not launches:
+                    continue
+                for kind in (_WAR, _RAW, _BLIT):
+                    if kind.value > epoch.pre_barrier.value:
+                        continue
+                    if not epoch.barrier_slots:
+                        global_cut[kind] = launches[0]
+                    for slot in epoch.barrier_slots:
+                        cuts[kind, backing.get(slot, slot)] = launches[0], epoch.pre_barrier
+                continue
+            for dst in launches:
                 for src in parents[dst]:
                     if src == dst - 1 and isinstance(ops[src], LaunchNode) and ops[src].pdl_overlap:
                         continue
@@ -731,17 +789,10 @@ def schedule_dag(
                         if global_cut.get(kind, -1) > src:
                             continue
                         cut, barrier = cuts.get((kind, slot), (-1, _NONE))
-                        if cut <= src:
-                            cut, barrier = cuts.get((kind, -1), (-1, _NONE))
-                        if cut > src and barrier.value > required.get(cut, _NONE).value:
-                            required[cut] = barrier
-            elif isinstance(ops[dst], LaunchNode) and epoch.pre_barrier is not _NONE:
-                for kind in (_WAR, _RAW, _BLIT):
-                    if kind.value <= epoch.pre_barrier.value:
-                        if not epoch.barrier_slots:
-                            global_cut[kind] = dst
-                        for slot in (-1, *epoch.barrier_slots):
-                            cuts[kind, slot] = dst, epoch.pre_barrier
+                        if cut > src:
+                            witness_slots[cut].add(slot)
+                            if barrier.value > required.get(cut, _NONE).value:
+                                required[cut] = barrier
     i = 0
     for epoch in epochs:
         if not epoch.ops:
@@ -779,7 +830,7 @@ def schedule_dag(
         costs = _Costs(profile_or_hw, sim, op_specs, ops, layout.rows, slots)
     groups, depth = _list_schedule(deps, layout, fences, bundles, costs,
                                    max_concurrent_per_epoch or len(ops), allow_reorder)
-    result, order = _emit(groups, ops, layout, required, certificates, global_fences)
+    result, order = _emit(groups, ops, layout, required, certificates, global_fences, witness_slots)
     counts = Counter(e.pre_barrier.name for e in result)
     if splits:
         # Guarding a quotient may move independent siblings around a witness.
@@ -825,6 +876,7 @@ def _fixed_edges(fixed: Sequence[Iterable[int] | int] | Mapping[int, Iterable[in
 
 def verify_dag_schedule(
     orig_ops: Iterable[Op], scheduled_epochs: Iterable[EpochStep], slots: Slots, *,
+    alias_groups: AliasGroups = (),
     rcb_slot: int = -1, ltw_slab_slot: int = -1, cache_line_bytes: int = 128,
     fixed_deps: Sequence[Iterable[int] | int] | Mapping[int, Iterable[int]] | None = None,
     check_cache_lines: bool = True,
@@ -839,6 +891,7 @@ def verify_dag_schedule(
     if cache_line_bytes <= 0:
         raise ValueError("invalid cache line size")
     ops = tuple(orig_ops)
+    backing = _backing_slots(alias_groups)
     ids = {op.op_id: i for i, op in enumerate(ops)}
     if len(ids) != len(ops):
         raise ValueError("duplicate input op")
@@ -908,6 +961,7 @@ def verify_dag_schedule(
                 if tag is not None:
                     pair = _certify_span(op.op_id, s, lo, hi, m, tag, proofs, pairs)
                     owners[tag[0], s].add(tag[1])
+                s = backing.get(s, s)
                 intervals[s].append((lo, hi, i, m, tag, pair))
                 if m is _READ:
                     continue
@@ -954,7 +1008,8 @@ def verify_dag_schedule(
                 if isinstance(ops[dst], LaunchNode) and not isinstance(ops[src], LaunchNode):
                     barrier = transfer
                 if positions[src] >= barrier and not (
-                        pdl and positions[src] == positions[dst] - 1
+                        pdl and before is not _READ and after is _READ
+                        and positions[src] == positions[dst] - 1
                         and isinstance(ops[src], LaunchNode) and ops[src].pdl_overlap
                         and isinstance(ops[dst], LaunchNode) and ops[dst].pdl_overlap):
                     raise ValueError("missing device visibility or execution barrier")
@@ -1211,6 +1266,7 @@ def _copy_stats(stats):
 
 def schedule_annotated_epochs(
     epochs: Iterable[EpochStep], slots: Slots, *, kernels=None, bucket_m=1,
+    alias_groups: AliasGroups = (),
     rcb_slot=-1, ltw_slab_slot=-1, cache_line_bytes: int = 128,
     annotate_spans: bool = True, eliminate_war: bool = True,
     layout_map: Mapping[str, tuple[int, int, int]] | None = None,
@@ -1220,7 +1276,8 @@ def schedule_annotated_epochs(
     epochs, slots = tuple(epochs), tuple(slots)
     if kernels is not None and not isinstance(kernels, Mapping):
         kernels = tuple(kernels)
-    bounds = dict(rcb_slot=rcb_slot, ltw_slab_slot=ltw_slab_slot, cache_line_bytes=cache_line_bytes)
+    bounds = dict(rcb_slot=rcb_slot, ltw_slab_slot=ltw_slab_slot, cache_line_bytes=cache_line_bytes,
+                  alias_groups=alias_groups)
     inputs = epochs, slots
     key = _session.key("verified", inputs, kernels=kernels, bucket_m=bucket_m,
                        annotate_spans=annotate_spans, eliminate_war=eliminate_war,
@@ -1263,9 +1320,10 @@ def reschedule_execution_plan_with_stats(
     if cached is not None:
         rebuilt, stats, moves = cached
         return rebuilt, _copy_stats(stats), moves
+    alias_groups = _plan_alias_groups(plan)
     result, moves = schedule_annotated_epochs(
         plan.epochs, plan.slots, kernels=plan.kernels, bucket_m=plan.bucket_m,
-        rcb_slot=plan.rcb_slot, ltw_slab_slot=plan.ltw_slab_slot, **options)
+        rcb_slot=plan.rcb_slot, ltw_slab_slot=plan.ltw_slab_slot, alias_groups=alias_groups, **options)
     rebuilt = plan.with_epochs(result.epochs, cache_line_bytes=cache_line_bytes,
                                force_direct=force_direct, **verification)
     stats = replace(result.stats, barrier_counts=dict(Counter(e.pre_barrier.name for e in rebuilt.epochs)))

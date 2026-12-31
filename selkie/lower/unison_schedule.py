@@ -303,34 +303,45 @@ def _program_edges(branches: tuple[UnisonBranch, ...]) -> Iterable[tuple[str, st
             yield a.branch_id, b.branch_id
 
 
-def _check_liveness(schedule: UnisonSchedule, errors: list[str]) -> None:
-    graph = TopologicalSorter()
+def _check_liveness(schedule: UnisonSchedule, errors: list[str]) -> dict:
+    parents = defaultdict(set)
     for src, dst in _program_edges(schedule.branches):
-        graph.add(dst, src)
+        parents[dst].add(src)
 
     # Expand each branch dependency into producer -> signal -> wait -> consumer.
-    # A wait also blocks later signals in its buffer, even when their producers
-    # have already completed. Branch dependencies alone miss this deadlock.
+    # Command order must agree with dependencies in both directions.
     commands = defaultdict(list)
     for h in schedule.handoffs:
         signal, wait = ("signal", h.handoff_id), ("wait", h.handoff_id)
-        graph.add(signal, h.src_branch)
-        graph.add(wait, signal)
-        graph.add(h.dst_branch, wait)
+        parents[signal].add(h.src_branch)
+        parents[wait].add(signal)
+        parents[h.dst_branch].add(wait)
         if _uint(h.signal_order) and _uint(h.wait_order):
             commands[h.src_queue_id, h.src_cmdbuf_id].append((h.signal_order, signal))
             commands[h.dst_queue_id, h.dst_cmdbuf_id].append((h.wait_order, wait))
     for buffer in commands.values():
-        last_wait = None
-        for _, command in sorted(buffer):
-            if last_wait is not None:
-                graph.add(command, last_wait)
-            if command[0] == "wait":
-                last_wait = command
+        for (_, previous), (_, command) in pairwise(sorted(buffer)):
+            parents[command].add(previous)
     try:
-        graph.prepare()
+        TopologicalSorter(parents).prepare()
     except CycleError as exc:
         errors.append(f"deadlock cycle through {exc.args[1]}")
+    return parents
+
+
+def _signal_precedes(a: UnisonHandoff, b: UnisonHandoff, parents: dict) -> bool:
+    """Local command positions alone cannot order signals across buffers."""
+    source = ("signal", a.handoff_id)
+    pending = [("signal", b.handoff_id)]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if node == source:
+            return True
+        if node not in seen:
+            seen.add(node)
+            pending.extend(parents.get(node, ()))
+    return False
 
 
 def _check_isolation(record: UnisonSchedule | UnisonBranch, name: str, errors: list[str]) -> None:
@@ -377,8 +388,6 @@ def _check_branches(schedule: UnisonSchedule, branches: dict[str, UnisonBranch],
 
 def _check_apple_coherency(h: UnisonHandoff, direction: HandoffDirection | None,
                            errors: list[str]) -> None:
-    if h.uses_plain_noncoherent_flag or h.coherency == CoherencyProtocol.PLAIN_DEVICE_FLAG:
-        errors.append(f"{h.handoff_id} plain noncoherent device flag")
     if h.coherency == CoherencyProtocol.COHERENT_DEVICE_QUALIFIER:
         errors.append(f"{h.handoff_id} unsupported coherent(device) qualifier")
     ordered = h.coherency in (CoherencyProtocol.ATOMIC_UINT_RELEASE_WAIT_EVENT_ACQUIRE,
@@ -390,7 +399,7 @@ def _check_apple_coherency(h: UnisonHandoff, direction: HandoffDirection | None,
 
 
 def _check_handoffs(schedule: UnisonSchedule, branches: dict[str, UnisonBranch],
-                    errors: list[str]) -> None:
+                    parents: dict, errors: list[str]) -> None:
     arch = schedule.target_arch
     apple = _name(arch) and arch.strip().lower().startswith(("apple10", "m5"))
     seen = set()
@@ -415,6 +424,8 @@ def _check_handoffs(schedule: UnisonSchedule, branches: dict[str, UnisonBranch],
             errors.append(f"{name} invalid handoff flags")
         if h.scope is not Scope.DEVICE or not isinstance(h.coherency, CoherencyProtocol):
             errors.append(f"{name} expected device scope and a coherency protocol")
+        if h.uses_plain_noncoherent_flag or h.coherency == CoherencyProtocol.PLAIN_DEVICE_FLAG:
+            errors.append(f"{name} plain noncoherent device flag")
         if not _name(h.event_id):
             errors.append(f"{name} invalid event_id")
         if not _uint(h.event_value) or not 1 <= h.event_value <= UINT64_MAX:
@@ -445,10 +456,11 @@ def _check_handoffs(schedule: UnisonSchedule, branches: dict[str, UnisonBranch],
             cpu_gpu.append((src, dst))
 
     for event, group in signals.items():
-        # Stable sorting preserves explicit sequence order for tied local positions.
-        for a, b in pairwise(sorted(group, key=lambda h: h.signal_order)):
-            if b.event_value <= a.event_value:
-                errors.append(f"{event} event values must be strictly increasing (ABA)")
+        for a, b in pairwise(sorted(group, key=lambda h: h.event_value)):
+            if a.event_value == b.event_value:
+                errors.append(f"{event} duplicate event value {a.event_value} (ABA)")
+            elif a.signal_order == b.signal_order or not _signal_precedes(a, b, parents):
+                errors.append(f"{event} event values must be strictly increasing in causal signal order")
     if len(directions) == 2:
         # Unrelated accelerator queues cannot make a ping-pong independent.
         if any(a.queue_id == b.queue_id or a.cmdbuf_id == b.cmdbuf_id for a, b in cpu_gpu):
@@ -472,8 +484,8 @@ def verify_unison_schedule(
     _check_isolation(schedule, schedule.schedule_id, errors)
     branches = {b.branch_id: b for b in schedule.branches}
     _check_branches(schedule, branches, errors)
-    _check_handoffs(schedule, branches, errors)
-    _check_liveness(schedule, errors)
+    parents = _check_liveness(schedule, errors)
+    _check_handoffs(schedule, branches, parents, errors)
     for i, protocol in enumerate(schedule.ring_protocols):
         try:
             verify_ring_credits(protocol)

@@ -5,7 +5,9 @@ from types import SimpleNamespace
 import pytest
 
 from selkie import ir
-from selkie.lower import barrier_coalesce as bc, dag_scheduler as dag, execution_plan as ep, plan
+from selkie.lower import (
+    barrier_coalesce as bc, dag_scheduler as dag, execution_plan as ep, micro_islands as mi, plan,
+)
 from .test_w35_dag_scheduler import (
     KERNELS, NONE, PDL, RAW, READ, SLOTS, WAR, WRITE, _build, _epoch, _op,
 )
@@ -54,6 +56,27 @@ def test_pdl_waiver_requires_stream_adjacency():
     with pytest.raises(ValueError, match="missing device visibility or execution barrier"):
         dag.verify_dag_schedule((a, b, c), (_epoch(0, a), _epoch(1, b), _epoch(2, c, barrier=PDL)), SLOTS)
     dag.verify_dag_schedule((a, c), (_epoch(0, a), _epoch(1, c, barrier=PDL)), SLOTS)
+
+
+@pytest.mark.parametrize("before", [READ, WRITE])
+def test_adjacent_pdl_cannot_waive_war_or_waw(before):
+    a, b = _op("a", access=before, pdl=True), _op("b", pdl=True)
+    with pytest.raises(ValueError, match="missing device visibility"):
+        dag.verify_dag_schedule((a, b), (_epoch(0, a), _epoch(1, b, barrier=PDL)), SLOTS)
+
+
+def test_unrelated_scoped_cut_cannot_witness_pdl():
+    epochs = (_epoch(0, _op("w")), replace(_cut(1, _op("p", 128, pdl=True)), barrier_slots=(1,)),
+              _epoch(2, _op("d", access=READ, pdl=True), barrier=PDL))
+    with pytest.raises(ValueError, match="missing device visibility"):
+        dag.schedule_annotated_epochs(epochs, SLOTS, cost_guided=False)
+
+
+def test_pdl_witness_for_later_op_in_group():
+    epochs = (_epoch(0, _op("w")), _cut(1, _op("p", 128, pdl=True)),
+              _epoch(2, _op("first", 256, pdl=True), _op("d", access=READ, pdl=True), barrier=PDL))
+    result, _ = dag.schedule_annotated_epochs(epochs, SLOTS, cost_guided=False)
+    assert [e.pre_barrier for e in result.epochs] == [NONE, RAW, PDL, NONE]
 
 
 def test_slot_specific_witness_outranks_unrelated_cut_after_writer():
@@ -128,6 +151,25 @@ def test_cuda_exact_pdl_keeps_producer_live():
     assert [b.kind for b in result.boundaries] == [PDL, RAW]
     assert result.pdl_decisions[0].eligible
     assert result.boundaries[1].predecessors == ("a",)
+
+
+def test_engine_capabilities_bound_caller_claims():
+    tape = _sequence(_op("a", pdl=True), _op("c", access=READ, pdl=True))
+    for engine in (replace(mi.l4_sm89_profile(), has_pdl=True),
+                   replace(mi.b300_sm103_profile(), has_pdl=False)):
+        result = _schedule(tape, engine=engine, pdl_proofs=(PROOF,), **CUDA)
+        assert result.boundaries[0].kind is RAW and not result.pdl_decisions[0].eligible
+    hip = _schedule(tape, engine=mi.mi300x_gfx942_profile(), backend="hip",
+                    allow_hip_cross_xcd_persistent=True, hip_cross_xcd_certified=True)
+    assert not hip.hip_stream_plan.cross_xcd_persistent_enabled
+
+
+def test_pdl_verifier_rechecks_arch():
+    tape = _sequence(_op("a", pdl=True), _op("c", access=READ, pdl=True))
+    result = _schedule(tape, pdl_proofs=(PROOF,), **CUDA)
+    assert result.arch == "sm103"
+    with pytest.raises(ValueError, match="unsupported PDL"):
+        bc.verify_coalesced_boundaries(tape, replace(result, arch="sm89"))
 
 
 @pytest.mark.parametrize("options,proof,reason", [
@@ -205,21 +247,72 @@ def test_fan_in_partial_overwrite_and_stage_union():
     assert b.kind is BLIT and b.predecessors == ("fill", "writer")
 
 
-def test_alias_backing_and_partial_visibility():
+def _alias_plan(epochs):
     states = tuple(ir.StateSlot(n, (64,), "float32", "recurrent", "episode", "overwrite", "pool")
                    for n in ("a", "b"))
     physical = plan.lower(ir.ModelSpec("alias", 128, 64, 1, 4096, 8, (), states, (), (), ()))
     slots = (*SLOTS, *(ep.BufferSlot(i, s.name, ep.StorageClass.EPISODE_RW, 256)
                        for i, s in enumerate(states, 3)))
+    return ep.build_execution_plan(1, slots, epochs, KERNELS, rcb_slot=0, out_slot=1, physical=physical)
+
+
+def test_scheduler_resolves_ties_through_names_absent_from_tape():
+    a = ir.WeightSpec("a", (64,), "f32", tied_to="shared")
+    shared = ir.WeightSpec("shared", (64,), "f32", alias_group="pool")
+    weights = (a, shared, replace(shared, name="b"))
+    model = ir.ModelSpec("alias", 128, 64, 1, 4096, 8, (ir.WeightPack(0, "global", weights),),
+                         (), (), (), ())
+    slots = tuple(replace(s, name=name) for s, name in zip(SLOTS, ("a", "out", "b")))
+    tape = SimpleNamespace(slots=slots, physical=SimpleNamespace(model=model))
+    assert dag._plan_alias_groups(tape) == ep._physical_alias_sets(tape)[0] == ((0, 2),)
+
+
+@pytest.mark.parametrize("aliased_first", [False, True])
+def test_reschedule_pdl_uses_physical_backing_and_separate_caches(aliased_first):
+    w = replace(_op("w"), bindings=(ep.BufferBinding(0, 3, 0, WRITE, 64),))
+    p = replace(_cut(1, _op("p", pdl=True)), barrier_slots=(3,))
+    d = replace(_op("d", pdl=True), bindings=(ep.BufferBinding(0, 4, 0, READ, 64),
+                                             ep.BufferBinding(1, 2, 0, READ, 64)))
+    tape = _alias_plan((_epoch(0, w), p, _epoch(2, d, barrier=PDL)))
+    dag.clear_scheduler_cache()
+    for aliased in (aliased_first, not aliased_first, aliased_first):
+        source = tape if aliased else replace(tape, physical=None)
+        result = dag.reschedule_execution_plan(source, cost_guided=False)
+        assert [e.pre_barrier for e in result.epochs] == [NONE, RAW if aliased else NONE, PDL]
+        if aliased:
+            assert result.epochs[1].barrier_slots == (3,)
+        else:
+            with pytest.raises(ValueError, match="missing device visibility"):
+                dag.verify_dag_schedule((w, *p.ops, d), result.epochs, tape.slots, alias_groups=((3, 4),))
+
+
+def test_alias_backing_and_partial_visibility():
     a = replace(_op("a"), bindings=(ep.BufferBinding(0, 3, 0, WRITE, 128),))
     b = replace(_op("b"), bindings=(ep.BufferBinding(0, 4, 0, WRITE, 64),))
     c = replace(_op("c"), bindings=(ep.BufferBinding(0, 4, 0, READ, 128),))
-    tape = ep.build_execution_plan(1, slots, (_epoch(0, a), _epoch(1, b), _epoch(2, c)), KERNELS,
-                                   rcb_slot=0, out_slot=1, physical=physical)
+    tape = _alias_plan((_epoch(0, a), _epoch(1, b), _epoch(2, c)))
+    scheduled = dag.reschedule_execution_plan(tape, cost_guided=False)
+    assert [e.pre_barrier for e in scheduled.epochs] == [NONE, RAW, RAW]
     result = _schedule(tape)
     assert [(b.kind, b.slots) for b in result.boundaries] == [(RAW, (3,)), (RAW, (3,))]
     with pytest.raises(ValueError):
         bc.verify_coalesced_boundaries(tape, replace(result, boundaries=result.boundaries[1:]))
+
+
+def test_nonadjacent_visibility_requires_covering_slot():
+    a = replace(_op("a"), bindings=(ep.BufferBinding(0, 1, 0, WRITE, 64),
+                                    ep.BufferBinding(1, 2, 0, WRITE, 64)))
+    c = replace(_op("c"), bindings=(ep.BufferBinding(0, 1, 0, READ, 64),))
+    tape = _sequence(a, _op("b", access=READ), c)
+    result = _schedule(tape)
+    first, second = result.boundaries
+    assert (first.slots, second.slots) == ((2,), (1,))
+    bad = replace(second, slots=(2,), predecessors=())
+    with pytest.raises(ValueError, match="missing visibility"):
+        bc.verify_coalesced_boundaries(tape, replace(result, boundaries=(first, bad)))
+    for slots in ((), (1, 2)):
+        assert bc.verify_coalesced_boundaries(
+            tape, replace(result, boundaries=(replace(first, slots=slots),)))["ok"]
 
 
 def test_dispatch_does_not_retire_blit_and_mutations():

@@ -153,6 +153,14 @@ def test_queue_program_order_across_buffers_and_explicit_predecessors():
     invalid(plan((replace(g, predecessors=("c",)), c), (handoff(g, c),)), "deadlock cycle")
 
 
+def test_signal_cannot_overtake_required_wait_in_same_buffer():
+    g, d, n = branch("g", GPU), branch("d", CPU), branch("n", NPU)
+    incoming = handoff(g, d, wait_order=8)
+    outgoing = handoff(d, n, 2, event_id="done", signal_order=4)
+    invalid(plan((g, d, n), (incoming, outgoing)), "deadlock cycle")
+    assert verify_unison_schedule(plan((g, d, n), (incoming, replace(outgoing, signal_order=9)))).passed
+
+
 def test_cross_queue_wait_cycle_requires_combined_graph():
     g, g2 = branch("g", GPU), branch("g2", GPU, 1)
     c, c2 = branch("c", CPU), branch("c2", CPU, 1)
@@ -189,6 +197,13 @@ def test_invalid_event_values(values):
     invalid(plan((g, c), edges), "event")
 
 
+@pytest.mark.parametrize("order,value", [(2, 2), (4, 2), (4, 1)])
+def test_independent_signals_cannot_share_event(order, value):
+    g, c, n = branch("g", GPU), branch("c", CPU), branch("n", NPU)
+    edges = (handoff(g, n), handoff(c, n, 2, signal_order=order, event_value=value))
+    invalid(plan((g, c, n), edges), "duplicate event" if value == 1 else "causal signal order")
+
+
 def test_uint64_monotonic_per_event_in_signal_order():
     g, c = branch("g", GPU), branch("c", CPU)
     edges = (handoff(g, c, 2, event_value=UINT64_MAX), handoff(g, c),
@@ -212,6 +227,15 @@ def test_apple_event_coherency(change, match):
     assert verify_unison_schedule(schedule).passed
     for arch in ("Apple10", "APPLE10-family", "M5 Ultra"):
         invalid(updated(schedule, target_arch=arch, handoffs=(replace(edge, **change),)), match)
+
+
+@pytest.mark.parametrize("arch", ["gfx942", "MI300X", "unknown"])
+def test_uncertified_plain_device_flags(arch):
+    g, c = branch("g", GPU), branch("c", CPU)
+    schedule = updated(plan((g, c)), target_arch=arch)
+    for change in (dict(coherency=CoherencyProtocol.PLAIN_DEVICE_FLAG),
+                   dict(uses_plain_noncoherent_flag=True)):
+        invalid(updated(schedule, handoffs=(handoff(g, c, **change),)), "plain")
 
 
 @pytest.mark.parametrize("field,value", [("cross_episode_state", True), ("wipes_scratch_on_exit", False)])

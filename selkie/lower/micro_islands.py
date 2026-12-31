@@ -224,7 +224,7 @@ class MicroIslandSpec:
     device_barriers: tuple[TileAtomicBarrier, ...]
     entry_fence: BarrierKind
     exit_fence: BarrierKind
-    exit_owner: int
+    exit_owner: int  # Grid-local workgroup index.
     footprint: KernelFootprint | None
     occupancy: IslandOccupancy
     workload: IslandWorkload | None
@@ -234,6 +234,7 @@ class MicroIslandSpec:
     artifact_key: str = ""
     proof_digest: str = ""
     nested_wait: bool = False
+    exit_epoch: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,6 +313,8 @@ def can_emit_tier3_persistent(profile: HardwareCoherencyProfile, workload: Islan
         return False, "BATCH_CROSSOVER"
     if p.arch == "sm89" and w.batch >= 4:
         return False, "SM89_BATCH_CROSSOVER"
+    if p.arch == "sm89" and w.batch > 1 and not allow_measured_override:
+        return False, "SM89_BATCH_NOT_CERTIFIED"
     if not occ.certified:
         return False, "UNCERTIFIED_BINARY"
     if occ.lmem_spill_store_bytes or occ.lmem_spill_load_bytes:
@@ -668,6 +671,17 @@ def _verify_persistent(spec, profile, grid_tgs, fabric):
     if violations:
         raise IslandVerificationError("FORWARD_PROGRESS_FAILED", violations[0].detail)
 
+    for ring in spec.rings:
+        _require(isinstance(ring, RingProtocol), "RING_CREDIT_VIOLATION")
+        try:
+            verify_ring_credits(ring)
+        except ValueError as exc:
+            raise IslandVerificationError("RING_CREDIT_VIOLATION", str(exc)) from exc
+    _require(_uint(spec.exit_owner_count) and spec.exit_owner_count == 1
+             and _uint(spec.exit_owner) and spec.exit_owner < grid_tgs, "INVALID_EXIT_OWNER")
+
+
+def _verify_device_barriers(spec, grid_tgs):
     stage = generation = -1
     for b in spec.device_barriers:
         _require(isinstance(b, TileAtomicBarrier) and type(b.scope) is SyncScope
@@ -681,16 +695,8 @@ def _verify_persistent(spec, profile, grid_tgs, fabric):
                  "CYCLIC_BARRIER_GENERATION")
         stage, generation = b.after_stage, b.generation
 
-    for ring in spec.rings:
-        _require(isinstance(ring, RingProtocol), "RING_CREDIT_VIOLATION")
-        try:
-            verify_ring_credits(ring)
-        except ValueError as exc:
-            raise IslandVerificationError("RING_CREDIT_VIOLATION", str(exc)) from exc
     _require(not spec.nested_wait and not any(b.holds_prior_credit and b.waits_on_other_team
                                               for b in spec.device_barriers), "NESTED_WAIT")
-    _require(_uint(spec.exit_owner_count) and spec.exit_owner_count == 1
-             and _uint(spec.exit_owner) and spec.exit_owner < grid_tgs, "INVALID_EXIT_OWNER")
 
 
 def verify_island_contract(spec: MicroIslandSpec, profile: HardwareCoherencyProfile, *,
@@ -712,6 +718,15 @@ def verify_island_contract(spec: MicroIslandSpec, profile: HardwareCoherencyProf
              and len(set(spec.op_ids)) == len(spec.op_ids)
              and len(spec.grid) == len(spec.threads) == 3
              and all(map(_positive, spec.grid + spec.threads)))
+    _require(spec.exit_epoch is None or (_uint(spec.exit_epoch) and spec.exit_epoch == spec.stop_epoch),
+             "INVALID_EXIT_EPOCH")
+    if fabric is not None:
+        _require(isinstance(fabric, ResourceFabricGraph))
+        try:
+            engine = fabric.engine(spec.engine_id)
+        except KeyError as exc:
+            raise IslandVerificationError("FORWARD_PROGRESS_FAILED", "unknown engine") from exc
+        _require(engine.kind == "gpu", "INCOMPATIBLE_ENGINE")
     grid_tgs = prod(spec.grid)
     occ = spec.occupancy
     smem = occ.static_smem_bytes + occ.dynamic_smem_bytes
@@ -738,7 +753,9 @@ def verify_island_contract(spec: MicroIslandSpec, profile: HardwareCoherencyProf
     _verify_tiles(spec, grid_tgs)
     if spec.reduction_handoff is not None:
         validate_coherent_reduction_handoff(spec.reduction_handoff)
-    if dag_edges and all_op_ids is not None:
+    if dag_edges:
+        if all_op_ids is None:
+            raise IslandVerificationError("INVALID_DAG", "all_op_ids required when dag_edges provided")
         index = {op: i for i, op in enumerate(all_op_ids)}
         _require(len(index) == len(all_op_ids) and index.keys() >= set(spec.op_ids),
                  "INVALID_DAG")
@@ -746,3 +763,5 @@ def verify_island_contract(spec: MicroIslandSpec, profile: HardwareCoherencyProf
         _require(_convex(members, _adjacency(dag_edges, len(index))), "NON_CONVEX_ISLAND")
     if spec.tier == MicroIslandTier.TIER3_PERSISTENT:
         _verify_persistent(spec, profile, grid_tgs, fabric)
+    if spec.tier != MicroIslandTier.TIER1_INTRA_WG:
+        _verify_device_barriers(spec, grid_tgs)

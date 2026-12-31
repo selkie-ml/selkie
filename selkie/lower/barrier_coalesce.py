@@ -101,6 +101,7 @@ class IslandSchedule:
     pdl_decisions: tuple[PdlDecision, ...] = ()
     hip_stream_plan: HipStreamPlan | None = None
     backend: str = "generic"
+    arch: str = ""
 
 
 def metal4_visibility_for_barrier(kind: BarrierKind) -> MetalVisibilitySpec:
@@ -238,7 +239,8 @@ def _tape(plan: ExecutionPlan, contracts: tuple[Any, ...], line: int) -> _Tape:
         entry[a:b] = [a] * (b - a)
         pin(a, getattr(contract, "entry_fence", _NONE))
         exit_kind = getattr(contract, "exit_fence", _NONE)
-        if exit_kind is not _NONE and b < len(epochs) and getattr(contract, "exit_owner", b) != b:
+        exit_epoch = getattr(contract, "exit_epoch", None)
+        if exit_epoch is not None and (type(exit_epoch) is not int or exit_epoch != b):
             raise ValueError("island exit must belong to successor")
         pin(b, exit_kind)
     return _Tape(backing, ops, index, spans, pinned, entry)
@@ -406,7 +408,13 @@ def coalesce_boundaries(
     """
     tape = _tape(plan, contracts, cache_line_bytes)
     deps = _dependencies(plan, tape)
-    arch = arch or getattr(engine, "arch", "")
+    if engine is not None:
+        engine_arch = getattr(engine, "arch", "")
+        has_pdl = has_pdl and getattr(engine, "has_pdl", False) is True
+        if not arch or engine_arch not in PDL_ELIGIBLE_ARCHS:
+            arch = engine_arch
+        hip_cross_xcd_certified = (hip_cross_xcd_certified
+                                   and getattr(engine, "cross_xcd_certified", False) is True)
     proofs = {}
     for proof in pdl_proofs:
         key = _get(proof, "src"), _get(proof, "dst")
@@ -417,8 +425,8 @@ def coalesce_boundaries(
     decisions: list[PdlDecision] = []
     diagnostics = [CoalesceDiagnostic("ZERO_GRID_SKIP", tape.index[name], name)
                    for name, op in tape.ops.items() if isinstance(op, LaunchNode) and 0 in op.grid]
-    # Last completion cuts facing dispatches, transfers and blit-to-dispatch.
-    raw = war = blit = transfer = -1
+    # Empty slot lists cover every backing allocation.
+    last_cut: dict[tuple[int | None, int, BarrierKind], int] = {}
     members = {name for c in contracts for name in c.op_ids}
     for i, epoch in enumerate(plan.epochs):
         if tape.entry[i] != i:
@@ -429,14 +437,12 @@ def coalesce_boundaries(
         pairs: dict[tuple[str, str], list[_Edge]] = defaultdict(list)
         for edge in deps[i]:
             pairs[edge.src, edge.dst].append(edge)
-            if stage == STAGE_BLIT:
-                last, need = transfer, _BLIT
-            elif _stage(tape.ops[edge.src]) == STAGE_BLIT:
-                last, need = blit, _BLIT
-            elif edge.kind == "WAR":
-                last, need = war, _WAR
+            if stage == STAGE_BLIT or _stage(tape.ops[edge.src]) == STAGE_BLIT:
+                need = _BLIT
             else:
-                last, need = raw, _RAW
+                need = _WAR if edge.kind == "WAR" else _RAW
+            last = max(last_cut.get((None, stage, need), -1),
+                       last_cut.get((edge.span[0], stage, need), -1))
             if tape.index[edge.src] >= last:
                 pending.append(edge)
                 kind = _stronger(kind, need)
@@ -458,14 +464,6 @@ def coalesce_boundaries(
             continue
         if stage == STAGE_BLIT:
             kind = _BLIT
-            transfer = i
-        elif kind is _BLIT:
-            raw = war = blit = i
-        elif kind is _RAW:
-            raw = war = i
-        elif kind is _WAR:
-            war = i
-        # PDL never advances a completion frontier.
         spec = _mask(kind, stage)
         preds = {e.src for e in pending}
         preds.update(p.source_op_id for p in epoch.partition_proofs if p.source_op_id)
@@ -474,6 +472,11 @@ def coalesce_boundaries(
             slots = ()
             if i:
                 preds.update(o.op_id for o in plan.epochs[i - 1].ops)
+        if kind is not _PDL:
+            for slot in slots or (None,):
+                for need in (_WAR, _RAW, _BLIT):
+                    if need.value <= kind.value:
+                        last_cut[slot, stage, need] = i
         boundaries.append(Boundary(i, kind, slots, spec.after_stages, spec.before_stages,
                                    spec.device_visibility, tuple(sorted(preds))))
 
@@ -501,7 +504,7 @@ def coalesce_boundaries(
     rejected = tuple((d.dst_op_id, d.reason) for d in decisions if not d.eligible)
     return IslandSchedule(plan.plan_digest, contracts, tuple(boundaries), savings, rejected,
                           tuple(diagnostics), original, len(boundaries), splits, redundant,
-                          clears, tuple(decisions), hip, backend)
+                          clears, tuple(decisions), hip, backend, arch)
 
 
 def verify_coalesced_boundaries(
@@ -529,7 +532,8 @@ def verify_coalesced_boundaries(
         if any(tape.index.get(name, i) >= i for name in boundary.predecessors):
             raise ValueError("invalid predecessor")
         if kind is _PDL:
-            if not i or schedule.backend not in _CUDA:
+            if (not i or schedule.backend not in _CUDA
+                    or schedule.arch and schedule.arch not in PDL_ELIGIBLE_ARCHS):
                 raise ValueError("unsupported PDL boundary")
             prev = plan.epochs[i - 1]
             u, v = prev.ops[0], epoch.ops[0]
@@ -550,8 +554,7 @@ def verify_coalesced_boundaries(
             raise ValueError("missing global, contract or partition visibility")
     # Replay owner proofs on the retained barriers, including producer lifetime.
     owners = RuntimeOwners(plan.slots, plan.kernels, cache_line_bytes, rcb_slot=plan.rcb_slot)
-    history: dict[tuple[int, int, bool], int] = {}
-    snapshots = []
+    history: dict[tuple[int, int, bool, int | None], list[int]] = defaultdict(list)
     ranges: dict[int, list[tuple[int, int, str, bool]]] = defaultdict(list)
     mutable = set()
     for i, epoch in enumerate(plan.epochs):
@@ -561,10 +564,10 @@ def verify_coalesced_boundaries(
         if b and kind is not _PDL:
             for source in (STAGE_DISPATCH, STAGE_BLIT):
                 if b.src_stages & source:
-                    history[source, stage, False] = i
-                    if b.device_visibility:
-                        history[source, stage, True] = i
-        snapshots.append(history.copy())
+                    for slot in b.slots or (None,):
+                        history[source, stage, False, slot].append(i)
+                        if b.device_visibility:
+                            history[source, stage, True, slot].append(i)
         pairs = owners.step(replace(epoch, pre_barrier=kind))
         if epoch.concurrent:
             launches = [(op.op_id, [(tape.backing[s], lo, hi, mode, tag)
@@ -605,7 +608,9 @@ def verify_coalesced_boundaries(
                 if tape.entry[b] == a + 1 and (witness := cuts.get(a + 1)):
                     if src not in witness.predecessors or witness.slots and s not in witness.slots:
                         raise ValueError("missing immediate predecessor or backing slot")
-                if snapshots[tape.entry[b]].get((x, y, device), -1) > a:
+                # A compatible global or slot cut must fall in (source, entry].
+                if any(bisect_left(times, a + 1) < bisect_left(times, tape.entry[b] + 1)
+                       for times in (history[x, y, device, None], history[x, y, device, s])):
                     continue
                 if programmatic.get(b) == src and a == b - 1 and sw and not dw:
                     used.add(b)

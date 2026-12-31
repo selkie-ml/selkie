@@ -138,6 +138,8 @@ def emit_cuda_sm89_coop_barrier_cu(desc: CudaIslandDescriptor) -> tuple[str, Coo
     ok, reason = validate_cuda_island(desc)
     if not ok or desc.tier != 3 or desc.arch != "sm89":
         raise ValueError(reason if not ok else "expected cooperative sm89 Tier 3")
+    if desc.device_barriers < 1:
+        raise ValueError("cooperative grid barrier requires at least one device barrier")
     grid, block = _dims(desc.grid), _dims(desc.threads)
     spec = CooperativeLaunchSpec(desc.name, grid, block, desc.dynamic_smem_bytes,
                                  "cuOccupancyMaxActiveBlocksPerMultiprocessor",

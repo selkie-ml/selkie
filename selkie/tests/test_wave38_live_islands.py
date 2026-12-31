@@ -103,6 +103,8 @@ def test_cuda_cooperative_launch_and_probe_limits():
     assert "atomicExch" not in source
     with pytest.raises(ValueError):
         cu.emit_cuda_sm89_coop_barrier_cu(CUDA)
+    with pytest.raises(ValueError, match="device barrier"):
+        cu.emit_cuda_sm89_coop_barrier_cu(replace(COOP, device_barriers=0))
     with pytest.raises(ValueError):
         cu.emit_cuda_tier1_cu(COOP)
 
