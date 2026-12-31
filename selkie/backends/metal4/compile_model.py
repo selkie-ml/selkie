@@ -22,7 +22,7 @@ from ...lower.execution_plan import (
     BarrierKind, BufferSlot, EpochStep, FillNode, StorageClass,
     build_execution_plan, verify_execution_plan,
 )
-from ...lower.fusion import FusedGraph, fuse_model
+from ...lower.fusion import FusedGraph, fuse_model, verify_fused_graph
 from ...model_sim import _deployment_shape
 from ...numeric import swar_e4m3fn_pack
 from ...numpy_ref import unpack_nvfp4_down_aligned, unpack_nvfp4_interleaved_gu
@@ -518,7 +518,7 @@ def _group_launches(ctx, spans):
     return proposed
 
 
-def _emit(ctx, registry):
+def _emit(ctx, registry, record_region=None):
     t = ctx.tape
     if not ctx.certified:
         stacked = {op.inputs[0]: emitters.stacked_join_stride(ctx, op)
@@ -533,12 +533,15 @@ def _emit(ctx, registry):
         if ctx.kind == "target_commit" and region.ops[-1].op is not OpKind.TreeVerifyCommit:
             continue
         start = len(t.ops)
-        for op, entry in registry.resolve_region(region, ctx):
+        resolved = registry.resolve_region(region, ctx)
+        for op, entry in resolved:
             first = len(t.ops)
             entry.emitter(op, ctx)
             if entry.supports_icb:
                 for _, kid, *_ in t.ops[first:]:
                     t.artifacts[kid] = replace(t.artifacts[kid], support_icb=True)
+        if record_region is not None:
+            record_region(ctx, region, resolved, start, len(t.ops))
         if len(region.ops) == 1:
             spans[region.ops[0].op_id] = range(start, len(t.ops))
     model = ctx.graph.model
@@ -608,7 +611,8 @@ def compile_model_metal4(spec, overlay=None, *, weights=None, mode="direct_m4", 
                          ext=None, pipelined=True, custom_registry=None, prefusion=None,
                          cost_guided=False, allow_sibling_fusion=None, cost_profile=None,
                          proof_carrying_verify=False, schedule_dag_opt: bool = False,
-                         eliminate_war_aliases: bool = True) -> CompiledMetal4Model:
+                         eliminate_war_aliases: bool = True, fused_graph=None,
+                         record_region=None) -> CompiledMetal4Model:
     """Materialize all bucket descriptors without loading Metal or allocating device memory."""
     require(mode in ("direct_m4", "hybrid_icb4"), "invalid Metal mode")
     if overlay is not None:
@@ -623,10 +627,15 @@ def compile_model_metal4(spec, overlay=None, *, weights=None, mode="direct_m4", 
     registry = emitters.DEFAULT_REGISTRY if registry is None else registry
     profile = profile_or_hw or reference_hw_knowledge("m5_ultra_80c")
     report = lower_overlay_to_target(spec, overlay or DeploymentOverlay(), profile, ctx=length, registry=custom_registry)
-    require(report.execution_plan is not None, "a Metal target is required")
+    require(report.backend in ("metal4_nax", "metal3_simdgroup"), "a Metal target is required")
     if overlay and overlay.batch:
         spec = _deployment_shape(spec, overlay.batch.max_streams, overlay.batch.verify_width_per_stream)
-    graph = fuse_model(spec, overlay, enabled_rules=enabled_rules, disabled_rules=disabled_rules,
+    if fused_graph is not None:
+        verify_fused_graph(fused_graph, proof_carrying=True, registry=custom_registry)
+        require(fused_graph.model == spec and fused_graph.overlay == overlay
+                and fused_graph.ar_inplace == ar_inplace and fused_graph.pack_state_slabs == pack_state_slabs,
+                "incompatible Metal region partition")
+    graph = fused_graph or fuse_model(spec, overlay, enabled_rules=enabled_rules, disabled_rules=disabled_rules,
                        ar_inplace=ar_inplace, pack_state_slabs=pack_state_slabs,
                        profile_or_hw=profile, registry=custom_registry, prefusion=prefusion,
                        cost_guided=cost_guided, allow_sibling_fusion=allow_sibling_fusion,
@@ -659,7 +668,7 @@ def compile_model_metal4(spec, overlay=None, *, weights=None, mode="direct_m4", 
         tape_cls = emitters.TapeView if certified else kernels.Tape
         tape = tape_cls(layout, width, "ar" if effective == "target_ar" else "verify")
         ctx = EmitContext(graph, layout, tape, effective, certified, tensors, states, debug_logits, profile, custom_registry)
-        proposed[id(ctx)] = _emit(ctx, registry)
+        proposed[id(ctx)] = _emit(ctx, registry, record_region)
         contexts.append((kind, ctx))
     if certified and not pack_state_slabs:
         _unstack_native(layout, states, contexts)

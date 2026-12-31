@@ -1,0 +1,69 @@
+"""Link the canonical CUDA launch descriptors and generated one-warp ABI."""
+from dataclasses import replace
+
+from ...contracts import require
+from ...lower.dsl import lower_overlay_to_target
+from ...lower.plan import kernel_launch_geometry, verify_cuda_geometry
+from ...lower.region_lowering import (
+    Dispatch, capabilities_for, decoder_guard, emit_graph, gpu_dispatch,
+)
+from ...ops import OpKind
+from .emit import emit_dense_bf16_kernel
+
+
+def _dense(region, context, stages):
+    """Keep the MMA accumulator FP32 through split-K and round at the SSA edge."""
+    op, = region.ops
+    require(decoder_guard(context.physical.model, op), "unsupported dense epilogue")
+    first = stages[0]
+    m, n, k = first.kernel_shape
+    source = emit_dense_bf16_kernel(first.arch, m, n, k, split_k=first.split_k)
+    result = []
+    reads = op.inputs + op.weights
+    for stage in stages:
+        require((stage.grid, stage.threads, stage.shared_bytes) == kernel_launch_geometry(
+            stage.kernel_name, stage.kernel_shape, split_k=stage.split_k), "CUDA ABI mismatch")
+        tmp = "$acc." + stage.op_id
+        result.append(Dispatch(stage.kernel_name, source, reads, (tmp,), stage.grid, stage.threads,
+                               stage.shared_bytes, stage, ((tmp, 4*m*n*stage.split_k),)))
+        reads = (tmp,)
+    cast = f"""#include <cuda_bf16.h>
+extern "C" __global__ void selkie_round_bf16(const float *x, __nv_bfloat16 *y) {{
+    for (int i=threadIdx.x;i<{n};i+=32) {{
+        int j=blockIdx.x*{n}+i;
+        y[j]=__float2bfloat16_rn(x[j]);
+    }}
+}}
+"""
+    result.append(Dispatch("selkie_round_bf16", cast, reads, (op.outputs[0].name,),
+                           (m, 1, 1), (32, 1, 1)))
+    return tuple(result)
+
+
+def _emit(region, context, capability):
+    op = region.ops[0]
+    stages = context.report.cuda_launches[op.op_id]
+    if capability.emitter_key == "native:op:Linear":
+        return _dense(region, context, stages)
+    dispatch = gpu_dispatch(region, context, hip=False)
+    if not stages[0].kernel_shape:
+        stage, = stages
+        require(stage.threads == dispatch.threads == (32, 1, 1) and stage.grid == dispatch.grid
+                and not stage.shared_bytes, "invalid CUDA row ABI")
+        dispatch = replace(dispatch, native=replace(stage, kernel_name=dispatch.entry_name))
+    elif op.op is OpKind.GQAAttention:
+        # Canonical flash takes contiguous [B,L,KV,D]. A tree needs explicit
+        # ancestry and separate pending planes, so emit the masked implementation.
+        require(not stages[0].policy.attention, "unsupported CUDA attention tile")
+    verify_cuda_geometry(dispatch.grid, dispatch.threads, dispatch.local_bytes, context.profile)
+    return (dispatch,)
+
+
+class CudaAdapter:
+    backend = "cuda_cute"
+
+    def realize(self, graph, profile, overlay):
+        require(profile.warp_size == 32 and not overlay.sync_contracts, "unsupported CUDA sync or warp")
+        report = lower_overlay_to_target(graph.model, overlay, profile, ctx=graph.model.max_len)
+        caps = capabilities_for(profile, ("fanout_linear",), ("op:Linear",))
+        return emit_graph(graph, report, profile, _emit, caps, report)
