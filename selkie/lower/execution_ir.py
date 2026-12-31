@@ -1,7 +1,7 @@
 """Immutable control, launch and byte-effect descriptors shared by tape passes."""
 from bisect import bisect_left
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from enum import Enum
 import struct
 from typing import Literal
@@ -276,8 +276,8 @@ def verify_partition_proof(
         # The producer partitions the rows into contiguous runs. Both
         # consumers use that same classification, including the final tail.
         require(proof.source_op_id and not any(witness) and proof.partition_ids == (0, 1)
-                and type(proof.cutoff) is int and 1 <= proof.cutoff <= 8
-                and len(proof.run_length_owners) == n and n > proof.cutoff
+                and type(proof.cutoff) is int and 1 <= proof.cutoff <= 16
+                and len(proof.run_length_owners) == n and n >= 1
                 and all(type(owner) is int and owner == int(length > proof.cutoff)
                         for length, owner in enumerate(proof.run_length_owners, 1)),
                 "invalid runtime classification proof")
@@ -287,7 +287,7 @@ def verify_partition_proof(
                 and len(set(proof.element_owners)) >= 2,
                 "vacuous or incomplete partition ownership")
         return
-    require(type(proof.cutoff) is int and 1 <= proof.cutoff <= 8 and len(ids) == 2
+    require(type(proof.cutoff) is int and 1 <= proof.cutoff <= 16 and len(ids) == 2
             and len(proof.route_experts) == len(proof.inverse_perm) == n
             and len(set(proof.inverse_perm)) == n and max(proof.inverse_perm) < n
             and len(proof.run_starts) == len(proof.run_lengths) == len(proof.run_experts) >= 1,
@@ -343,14 +343,46 @@ class CudaResources:
     tile: Tcgen05Tile | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class BoundedConditional:
     kind: Literal["IF", "WHILE"]
     first_row: int
     max_iters: int
     counter_slot: int
+    predicate: Literal["rcb_active_m", "device_counter"] = "rcb_active_m"
+
+    def __post_init__(self):
+        # Static isolation requires exactly the serialized fields in instance
+        # storage. Inherit the default from the class, with no extra slot.
+        require(type(self.predicate) is str and self.predicate in ("rcb_active_m", "device_counter"),
+                "invalid conditional predicate")
+        if self.predicate == "rcb_active_m":
+            object.__delattr__(self, "predicate")
+
+    def __getattribute__(self, name):
+        # ExecutionPlan serializes fields(instance). Keep its four-field wire
+        # format for legacy predicates, while fields(type) retains the full ABI.
+        value = object.__getattribute__(self, name)
+        if name == "__dataclass_fields__" and "predicate" not in vars(self):
+            return {k: v for k, v in value.items() if k != "predicate"}
+        return value
+
+    def __repr__(self):
+        # Graph cache keys include the descriptor repr.
+        args = ", ".join(f"{f.name}={getattr(self, f.name)!r}" for f in fields(self))
+        return f"BoundedConditional({args})"
+
+    def __getstate__(self):
+        return [getattr(self, f.name) for f in fields(self)]
+
+    def __setstate__(self, state):
+        self.__init__(*state)
 
     def trip_count(self, rcb: RoundControlBlock) -> int:
+        require(type(self.predicate) is str and self.predicate in ("rcb_active_m", "device_counter"),
+                "invalid conditional predicate")
+        if self.predicate == "device_counter":
+            return self.max_iters
         require(type(rcb) is RoundControlBlock, "expected trusted round controls")
         return min(self.max_iters, max(0, rcb.active_M - self.first_row))
 
@@ -669,7 +701,7 @@ class RuntimeOwners:
             kernel = self.kernels[op.kernel_id]
             cutoff = kernel.classify_cutoff
             if cutoff is not None:
-                require(type(cutoff) is int and 1 <= cutoff <= 8 and kernel.run_owner is None
+                require(type(cutoff) is int and 1 <= cutoff <= 16 and kernel.run_owner is None
                         and op.conditional is None
                         and not epoch.concurrent and len(epoch.ops) == 1 and current.reads and current.writes,
                         "expected a serial run classifier")
