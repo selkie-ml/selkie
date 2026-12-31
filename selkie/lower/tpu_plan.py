@@ -5,14 +5,16 @@ from math import ceil, prod
 from .._schedule import Schedule
 from ..algebra.layout import check_memory_bounds, tpu_dense_vmem_bytes
 from ..contracts import require
+from ..codegen import schedule_program
 from ..dsl import _tensor_bytes as _bytes
-from ..ir import LastTileWins
+from ..ir import LastTileWins, TensorSpec
 from ..model_sim import weight_nbytes
 from ..ops import OpKind
 from ..sim import SelkieSim, TpuStage
 from ..verifier import verify_static_isolation
 from ..verifier_core import _verification_scope
 from .hw_solver import _visit_dependencies
+from .glue import build_glue_plan
 from .physical_ir import LaunchPolicy, PhysicalPlan, encoder_windows, verify_launch_policies
 from .tpu_ir import TpuExecutionPlan, TpuKernelLaunch
 from .tpu_schedule import TpuSchedule, load_tpu_v1
@@ -75,7 +77,7 @@ def _groups(ops, policies):
                     and all(uses[n] == consumer.inputs.count(n) for n in names)
                     and dict(consumer.attrs)["codec"] == "w8a8"
                     and dict(op.attrs)["partial_monoid"] == "max_abs_bits"
-                    and op.outputs[0].shape[-1] <= 8192):
+                    and max(t.shape[-1] for t in op.outputs) <= 8192):
                 yield op, consumer
                 i += 2
                 continue
@@ -83,7 +85,15 @@ def _groups(ops, policies):
         i += 1
 
 
-def _describe(model, group, choice, profile, weights, tensors, states, policy):
+def live_group_outputs(group, uses):
+    """Include escaping intermediate results, even when also consumed locally."""
+    local = Counter(key for op in group for key in op.inputs)
+    return tuple(t for op in group for t in op.outputs
+                 if not local[t.name] or uses[t.name] > local[t.name])
+
+
+def _describe(model, group, choice, profile, weights, tensors, states, policy, *,
+              outputs=None, selection=None):
     """Price the declared maximum prefix and a distinct-expert upper bound."""
     caps = profile.tpu
     op = group[-1]
@@ -96,15 +106,17 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy):
     buffers = 2 if choice.double_buffer_x else 1
     phases = ("tpu_pipeline",)
     reduction = "two_stage" if choice.split_k > 1 else "ordered"
-    internal = {t.name for node in group[:-1] for t in node.outputs}
-    read = sum(_bytes(tensors[n]) for node in group for n in node.inputs
-               if n in tensors and n not in internal)
-    write = sum(map(_bytes, op.outputs))
-    parameters = [weights[name] for name in op.weights]
+    if outputs is None:
+        outputs = live_group_outputs(group, Counter(k for o in model.ops for k in o.inputs))
+    produced = {t.name for node in group for t in node.outputs}
+    inputs = {n for node in group for n in node.inputs if n in tensors} - produced
+    read = sum(_bytes(tensors[n]) for n in inputs)
+    write = sum(map(_bytes, outputs))
+    parameters = [weights[name] for name in dict.fromkeys(w for node in group for w in node.weights)]
     weight_bytes = sum(weight_nbytes(weights[w.tied_to] if w.tied_to else w)
                        for w in parameters if w.placement == "device")
-    read += sum(states[n].nbytes for n in op.state_reads)
-    for name in op.state_writes:
+    read += sum(states[n].nbytes for n in {s for node in group for s in node.state_reads})
+    for name in {s for node in group for s in node.state_writes}:
         slot = states[name]
         if slot.commit_rule in ("append", "ring_wrap"):
             capacity = slot.shape[2 if slot.kind.startswith("kv") else 1]
@@ -120,7 +132,19 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy):
     basis = ""
     accum = "float32"
     vpu = write // 2
-    if kind == "Linear":
+    if selection:
+        program, = selection.programs
+        physical = schedule_program(program, profile.key.arch.removeprefix("tpu_"))
+        family = selection.candidate.family
+        tm, buffers = physical.target.tile[0], 1
+        grid = (ceil(rows / tm),)
+        blocks = tuple((tm, ceil(prod(t.shape[2:]) / 128) * 128) for t in outputs)
+        live = physical.vmem_bytes
+        reduction = "vmem_fuse"
+        phases = tuple(node.op.value for node in group)
+        if "position" in physical.values:
+            read += 4 * rows
+    elif kind == "Linear":
         n = sum(attrs["segments"])
         k = parameters[0].shape[-1] if parameters else tensors[op.inputs[0]].shape[-1]
         # A wide hidden bus can apply the same projection to each stream.
@@ -262,7 +286,7 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy):
         phases = (family,)
     elif kind == "DeferredCarrier":
         family = "deferred_carrier"
-        width = ceil(op.outputs[0].shape[-1]/128)*128
+        width = sum(ceil(t.shape[-1]/128)*128 for t in outputs)
         if tm*(7*width + 512) < caps.mosaic_limit_bytes:
             live = tm*(7*width + 512)
             reduction = "vmem_fuse"
@@ -289,7 +313,8 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy):
 
 
 @_verification_scope
-def lower_tpu_execution_plan(model, profile, choices=(), *, policies=None, registry=None) -> TpuExecutionPlan:
+def lower_tpu_execution_plan(model, profile, choices=(), *, policies=None, registry=None,
+                             glue=False) -> TpuExecutionPlan:
     portable = lower_tpu_model(model, profile, choices, registry=registry)
     weights = {w.name: w for pack in model.weight_packs for w in pack.weights}
     tensors = {t.name: t for op in model.ops for t in op.outputs}
@@ -301,36 +326,64 @@ def lower_tpu_execution_plan(model, profile, choices=(), *, policies=None, regis
     else:
         verify_launch_policies(model, policies, has_pdl=False)
     launch_ids, launches, stages = {}, [], []
-    predecessors = _visit_dependencies(model.ops, states)
-    op_launches = []
+    ops = model.ops
+    predecessors = {op.op_id: tuple(ops[p].op_id for p in deps)
+                    for op, deps in zip(ops, _visit_dependencies(ops, states), strict=True)}
+    selections = {}
+    if glue:
+        plan = build_glue_plan(model)
+        by_id = {op.op_id: op for op in ops}
+        require(all(p == LaunchPolicy() for p in policies.values()), "glue requires default policies")
+        ops = tuple(by_id[k] for k in plan.op_ids)
+        selections = {s.candidate.op_ids[0]: s for s in plan.selections}
+
+    def groups():
+        pending = iter(_groups(ops, policies))
+        for group in pending:
+            selection = selections.get(group[0].op_id)
+            if selection:
+                ids = selection.candidate.op_ids
+                group += tuple(node for _ in ids[1:] for node in next(pending))
+                require(tuple(o.op_id for o in group) == ids, "overlapping TPU groups")
+            yield group, selection
     host_bytes = 0
     # Keep each SSA result in HBM through its last use, including any
     # deferred commit. Internal edges in a fused group stay in VMEM.
     uses = Counter(name for op in model.ops for name in op.inputs)
     live = peak_scratch = sum(slot.nbytes for slot in states.values() if slot.lifetime == "round_temp")
-    for group in _groups(model.ops, policies):
+    for group, selection in groups():
         choice = schedules[group[-1].op_id]
         policy = policies[group[-1].op_id]
+        outputs = live_group_outputs(group, uses)
+        if selection:
+            # Explicit stores are live even when this is the last skip connection.
+            bindings = dict(selection.candidate.bindings)
+            exported = {t.name: t for t in outputs}
+            for key in selection.programs[0].outputs:
+                if key == "rrms_f32":
+                    name = group[0].op_id + ".rrms_f32"
+                    exported[name] = TensorSpec(name, "f32", (model.max_batch, model.max_verify_m, 1))
+                else:
+                    name = bindings[key]
+                    exported[name] = tensors[name]
+            outputs = tuple(exported.values())
         stage, schedule, grid, semantics, host, extra = _describe(
-            model, group, choice, profile, weights, tensors, states, policy)
+            model, group, choice, profile, weights, tensors, states, policy,
+            outputs=outputs, selection=selection)
         require(sim.check_tpu_guardrails(stage).passed, f"G5_TPU failed for {stage.family}")
         # Translate SSA and aliased state hazards together. An edge inside
         # a fused group is local to the program, never a launch dependency.
-        deps = set()
-        for node in group:
-            deps.update(op_launches[p] for p in next(predecessors))
-            op_launches.append(len(launches))
-        deps.discard(len(launches))
-        op = group[-1]
-        live += sum(map(_bytes, op.outputs))
+        ids = tuple(op.op_id for op in group)
+        deps = {launch_ids[p] for node in group for p in predecessors[node.op_id] if p not in ids}
+        live += sum(map(_bytes, outputs))
         peak_scratch = max(peak_scratch, live + extra)
-        internal = {t.name for node in group[:-1] for t in node.outputs}
+        internal = {t.name for node in group for t in node.outputs}
         for node in group:
             for name in node.inputs:
                 uses[name] -= 1
                 if not uses[name] and name in tensors and name not in internal:
                     live -= _bytes(tensors[name])
-        live -= sum(_bytes(t) for t in op.outputs if not uses[t.name])
+        live -= sum(_bytes(t) for t in outputs if not uses[t.name])
         for edge in policy.waits:
             require(edge.kind in ("barrier_device", "barrier_war")
                     and all(name in launch_ids for name in edge.producers),
@@ -338,16 +391,17 @@ def lower_tpu_execution_plan(model, profile, choices=(), *, policies=None, regis
             deps.update(launch_ids[name] for name in edge.producers)
         for op in group:
             launch_ids[op.op_id] = len(launches)
-        ids = tuple(op.op_id for op in group)
-        layouts = tuple((weights[k].codec, weights[k].scale_dtype) for op in group for k in op.weights)
+        layouts = tuple((weights[k].codec, weights[k].scale_dtype)
+                        for k in dict.fromkeys(w for op in group for w in op.weights))
         budget = dict(group[-1].attrs)["budget"] if stage.family == "sparse_indexer_attn" else None
         launches.append(TpuKernelLaunch(stage.family, ids, grid, semantics, schedule,
                                         stage.vmem_live_bytes, tuple(sorted(deps)), group[-1].order,
-                                        policy, layouts, budget=budget))
+                                        policy, layouts, budget=budget,
+                                        live_outputs=tuple((t.name, _bytes(t)) for t in outputs)))
         stages.append(stage)
         host_bytes += host
     peak = max(s.vmem_live_bytes for s in stages)
-    plan = TpuExecutionPlan(portable, tuple(launches), tuple(stages), peak, host_bytes, peak_scratch)
+    plan = TpuExecutionPlan(portable, tuple(launches), tuple(stages), peak, host_bytes, peak_scratch, glue)
     # Preflight rate coverage once, before any per-round host overlap query.
     sim.prepare_tpu_stages(plan.stages)
     return plan
@@ -359,7 +413,8 @@ def verify_tpu_execution_plan(plan, profile, *, registry=None):
     policies = {name: launch.policy for launch in plan.launches for name in launch.op_ids}
     require(policies.keys() == {op.op_id for op in plan.portable.model.ops}
             and plan == lower_tpu_execution_plan(plan.portable.model, profile,
-                                                 plan.portable.choices, policies=policies, registry=registry),
+                                                 plan.portable.choices, policies=policies, registry=registry,
+                                                 glue=plan.glue),
             "noncanonical TPU execution plan")
     # Check source effects independently of the forward dependency builder.
     # Each access must precede the next overwrite. Each write must also

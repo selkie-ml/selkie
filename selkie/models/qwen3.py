@@ -1,7 +1,9 @@
 """Qwen3 grouped attention and normalized sparse feedforward layers."""
 
 from ..ir import ModelSpec
-from .llama import _Decoder
+from .llama import _Decoder, rope_spec_for_model as rope_spec_for_model
+
+DEFAULT_ROPE_LAYOUT = "neox"
 
 
 def _moe(g, x, experts, top_k, f, *, norm="softmax", codec=None):
@@ -26,7 +28,8 @@ def qwen3_30b_a3b(*, max_batch=1, max_len=4096, max_verify_m=8, layers=48, d_mod
     for i in range(layers):
         with g.layer(i):
             y = g.norm("attention_norm", x, d_model)
-            y = g.gqa(y, n_heads, kv_heads, head_dim, 1_000_000., 1., qk_norm=True)
+            y = g.gqa(y, n_heads, kv_heads, head_dim, 1_000_000., 1., qk_norm=True,
+                      layout=DEFAULT_ROPE_LAYOUT)
             x = g.act("residual", "add", d_model, x, y)
             y = _moe(g, g.norm("mlp_norm", x, d_model), experts, top_k, expert_dim)
             x = g.act("out", "add", d_model, x, y)

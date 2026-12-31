@@ -13,6 +13,7 @@ import re
 from types import MappingProxyType
 
 from ..algebra.layout import check_memory_bounds, prove_vector
+from ..rope import compute_inv_freq_f32, compute_rope_mscale_f32
 
 
 @dataclass(frozen=True)
@@ -242,10 +243,15 @@ def schedule_program(program, target):
     target = _target(target)
     values = program.validate()
     d, ops = dict(program.dims), program.ops
+    tiled = program.row_schedule == "register_row"
+    heads = program.row_schedule == "head_local"
+    budget = 16384 if tiled else target.single_tg_budget
     deps = [program.dependencies(n) for n in ops]
     producers, bindings, first, last = {}, {}, {}, {}
     levels, stores, splits, runs = [], [], {}, []
     threads = min(128, target.max_threads // target.wave_size * target.wave_size)
+    if heads and threads != 128:
+        raise ValueError("head schedule needs four 32-lane groups")
     requested = {n.reduction_stage.threads_per_group for n in ops
                  if _kind(n) == "RowOrBlockReduce" and n.reduction_stage}
     if requested:
@@ -269,10 +275,10 @@ def schedule_program(program, target):
             # One scale covers the flattened row, including all outer blocks.
             axes = values[n.src].axes[1:]
             extent = prod(d[a] for a in axes)
-            if extent > target.single_tg_budget:
+            if extent > budget:
                 splits[i] = program.reduction_type(
                     mode="split_2pass", split_axis=axes[-1],
-                    split_factor=ceil(extent / target.single_tg_budget),
+                    split_factor=ceil(extent / budget),
                     threads_per_group=threads, merge_op="max")
         if _kind(n) != "RowOrBlockReduce":
             continue
@@ -281,9 +287,9 @@ def schedule_program(program, target):
             continue
         extent = d[n.axis]
         spec = n.reduction_stage
-        budget = min(target.single_tg_budget, 64) if n.op == "topk" and extent >= 128 else target.single_tg_budget
-        if extent > budget or (spec and spec.mode == "split_2pass"):
-            factor = max(ceil(extent / budget), spec.split_factor if spec else 1)
+        limit = min(budget, 64) if n.op == "topk" and extent >= 128 else budget
+        if extent > limit or (spec and spec.mode == "split_2pass"):
+            factor = max(ceil(extent / limit), spec.split_factor if spec else 1)
             if not 2 <= factor <= extent:
                 raise ValueError("invalid reduction split factor")
             merge = {"topk": "topk_merge", "argmax": "max", "max": "max",
@@ -292,6 +298,10 @@ def schedule_program(program, target):
                 split_factor=factor, threads_per_group=threads, merge_op=merge)
     live = [tuple(k for k in first if first[k] <= i <= last[k]) for i in range(len(ops))]
     regs = 16 + max(map(len, live)) + 2 * vector
+    if (heads or tiled) and (splits or runs):
+        raise ValueError("local row schedule cannot split")
+    if tiled:
+        regs += ceil(d["d"] / threads)
     pallas = target.backend == "pallas"
     if pallas and (type(target.vmem_limit_bytes) is not int or target.vmem_limit_bytes <= 0):
         raise ValueError("Pallas VMEM limit exceeded or missing")
@@ -339,7 +349,9 @@ def schedule_program(program, target):
         nonlocal vmem, regs
         sid = len(stages)
         shared = 4 * (rankings[dispatch.histogram].experts + 1) if dispatch.histogram else 0
-        if not pallas:
+        if not pallas and tiled:
+            shared = 4 * (threads // 32)
+        elif not pallas and not heads:
             for j in ids:
                 if j == dispatch.partial:
                     continue
@@ -358,6 +370,8 @@ def schedule_program(program, target):
         if pallas or vmem:
             target.check_vmem(vmem)
         grid_y = spec.split_factor if kind == "split_partials" else 1
+        if heads and not pallas:
+            grid_y = ceil((d["h"] + 2 * d["k"]) / 4)
         grid_x = 1 if dispatch.histogram else d["m"]
         stage = program.stage_type(stage_id=sid, name=f"stage_{sid}", kind=kind,
             op_ids=tuple(sorted(ids)), grid_dims=(grid_x, grid_y, 1), block_dims=(threads, 1, 1),
@@ -585,12 +599,13 @@ class _CEmitter:
     def begin(self, line):
         self.put(line + " {")
         self.depth += 1
-        self.cache = {}
+        self.scopes.append(self.cache)
+        self.cache = self.cache.copy()
 
     def end(self):
         self.depth -= 1
         self.put("}")
-        self.cache = {}
+        self.cache = self.scopes.pop()
 
     def temp(self, value, typ="float"):
         var = "v" + str(len(self.lines))
@@ -702,7 +717,7 @@ class _CEmitter:
             x = self.codec(n, ctx)
         else:
             x = self.expression(n, ctx)
-            if n.dtype != "f32" and n.op != "cast":
+            if n.dtype != "f32" and n.op not in ("cast", "pack_e4m3"):
                 x = f"float({self.types[n.dtype]}({x}))"
         result = self.temp(x, typ)
         self.cache[tag] = result
@@ -718,17 +733,35 @@ class _CEmitter:
         if op == "rope":
             a = self.v[n.out].axes[-1]
             j = ctx[a]
+            h = n.width // 2
+            neox = n.rope_spec and n.rope_spec.layout == "neox"
+            second = f"({j} >= {h})" if neox else f"({j} & 1)"
+            partner = f"({second} ? {j} - {h} : {j} + {h})" if neox else f"({j} ^ 1)"
+            freq = f"({j} % {h})" if neox else f"({j} / 2)"
             u = self.expr(args[0], ctx)
             rot = self.temp(u)
             self.begin(f"if ({j} < {n.width})")
-            mate = self.expr(args[0], {**ctx, a: f"({j} ^ 1)"})
+            mate = self.expr(args[0], {**ctx, a: partner})
+
             def angle(x):
                 if not isinstance(x, str):
                     return _literal(x)
-                return self.expr(x, {**ctx, self.v[x].axes[-1]: f"({j} / 2)"})
-            cosine, sine = map(angle, args[1:])
+                return self.expr(x, {**ctx, self.v[x].axes[-1]: freq})
+
+            if len(args) == 2:
+                spec = n.rope_spec
+                sections = spec.mrope_sections
+                section = " + ".join(f"({freq} >= {sum(sections[:i])})"
+                                     for i in range(1, len(sections))) or "0"
+                pos = self.expr(args[1], dict(ctx, s=f"({section})"))
+                phase = self.temp(f"float({pos}) * inv_{n.out}[{freq}]")
+                scale = _literal(compute_rope_mscale_f32(spec))
+                prefix = "precise::" if self.metal else ""
+                cosine, sine = (self.temp(f"{scale} * {prefix}{fn}{f}({phase})") for fn in ("cos", "sin"))
+            else:
+                cosine, sine = map(angle, args[1:])
             # Keep the input SSA value immutable even for chained rotary expressions.
-            self.put(f"{rot} = {u} * {cosine} + (({j} & 1) ? {mate} : -{mate}) * {sine};")
+            self.put(f"{rot} = {u} * {cosine} + ({second} ? {mate} : -{mate}) * {sine};")
             self.end()
             return rot
         xs = [self.expr(k, ctx) for k in args]
@@ -736,6 +769,8 @@ class _CEmitter:
             if isinstance(key, str) and self.v[key].dtype not in ("f32", "bf16", "f16"):
                 xs[i] = f"float({xs[i]})"
         x = xs[0]
+        if op == "pack_e4m3":
+            return f"encode_mxfp8({x})"
         operator = {"mul": "*", "scale": "*", "add": "+", "bias_add": "+",
                     "sub": "-", "div": "/", "cmp": ">"}.get(op)
         if operator:
@@ -1112,14 +1147,162 @@ class _CEmitter:
         self.put(f"{name}[{addr}] = {x};")
         self.end()
 
+    def head_local(self, group):
+        """A logical warp owns one complete head, also on 64-lane hardware."""
+        self.put(f"int slot = int({group}.y) * 4 + tid / 32;")
+        self.put("int l = tid % 32;")
+        width = self.d["d"]
+        start = 0
+        for i, axis in zip(self.dispatch.stores, "hkk", strict=True):
+            store = self.ops[i]
+            stop = start + self.d[axis]
+            self.begin(f"if (slot >= {start} && slot < {stop})")
+            self.put(f"int head = slot - {start};")
+            ctx = {"m": "row", axis: "head", "d": "j"}
+            # Follow just this output's dependencies. K and V share an axis.
+            pending = [store.src]
+            seen = set()
+            while pending:
+                key = pending.pop()
+                if key in seen:
+                    continue
+                seen.add(key)
+                node = self.nodes[key]
+                pending.extend(self.s.program.dependencies(node))
+                if _kind(node) != "RowOrBlockReduce":
+                    continue
+                total = self.temp("0.0f")
+                self.begin(f"for (int j = l; j < {width}; j += 32)")
+                x = self.expr(node.src, ctx)
+                self.put(f"{total} += {x} * {x};")
+                self.end()
+                if self.w == 32:
+                    self.put(f"{total} = wave_sum({total});")
+                else:
+                    for delta in (16, 8, 4, 2, 1):
+                        self.put(f"{total} += __shfl_xor({total}, {delta}, 32);")
+                self.cache[key, ("row", "head")] = total
+            row = "row"
+            if store.index:
+                row = self.expr(store.index, ctx)
+                self.put(f"if ({row} < 0 || {row} >= {self.d['c']}) return;")
+            self.begin(f"for (int j = l; j < {width}; j += 32)")
+            x = self.expr(store.src, ctx)
+            addr = f"({row} * {self.d[axis]} + head) * {width} + j"
+            self.put(f"b_{store.tensor.name}[{addr}] = {self.types[store.tensor.dtype]}({x});")
+            self.end()
+            self.end()
+            start = stop
+
+    def register_row(self):
+        """Carry a BF16-fenced FP32 lane tile through both scalar reductions."""
+        reduce, = (n for n in self.ops if _kind(n) == "RowOrBlockReduce")
+        quant = next((n for n in self.ops if _kind(n) == "QuantDequant"), None)
+        d = self.d["d"]
+        size = ceil(d / self.threads)
+        storage = "threadgroup" if self.metal else "__shared__"
+        self.put(f"{storage} float leaders[{self.threads // 32}];")
+        self.put(f"float tile[{size}];")
+        self.put("float total = 0.0f;")
+        ctx = {"m": "row", "d": "j"}
+
+        wide = self.s.vector_width == 4 and d % (4 * self.threads) == 0
+
+        def loop(step=1):
+            self.put("#if defined(__CUDACC__) || defined(__HIPCC__) || defined(__METAL_VERSION__)")
+            self.put("#pragma unroll")
+            self.put("#endif")
+            self.begin(f"for (int t = 0; t < {size}; t += {step})")
+            if wide:
+                self.put(f"int j = 4 * tid + (t / 4) * {4 * self.threads} + t % 4;")
+            else:
+                self.put(f"int j = tid + t * {self.threads};")
+            if d % self.threads:
+                self.put(f"if (j >= {d}) continue;")
+
+        def fold(op):
+            self.put(f"total = wave_{op}(total);")
+            self.put(f"if (tid % {self.w} == 0) leaders[tid / {self.w}] = total;")
+            self.put(self.sync)
+            self.put(f"total = tid % {self.w} < {self.waves} ? leaders[tid % {self.w}] : 0.0f;")
+            self.put(f"total = wave_{op}(total);")
+
+        loop(4 if wide else 1)
+        if wide:
+            # Seed the expression cache with all four components of each
+            # aligned load. Arithmetic still follows the SSA rounding fences.
+            pending = [reduce.src]
+            seen = set()
+            while pending:
+                key = pending.pop()
+                if key in seen:
+                    continue
+                seen.add(key)
+                n = self.nodes[key]
+                pending.extend(self.s.program.dependencies(n))
+                axes = self.v[key].axes
+                if _kind(n) == "Load" and axes.endswith("d"):
+                    vec = self.vector(key, ctx, "d", True)
+                    for i, field in enumerate("xyzw"):
+                        coords = dict(ctx, d=f"(j + {i})")
+                        self.cache[key, tuple(coords[a] for a in axes)] = f"{vec}.{field}"
+        for i in range(4 if wide else 1):
+            x = self.expr(reduce.src, dict(ctx, d=f"(j + {i})") if wide else ctx)
+            self.put(f"tile[t + {i}] = {x};")
+            self.put(f"total += {x} * {x};")
+        self.end()
+        fold("sum")
+        self.cache[reduce.out, ("row",)] = self.temp("total")
+        if quant:
+            self.put(self.sync)
+            self.put("total = 0.0f;")
+        for i in self.dispatch.stores:
+            st = self.ops[i]
+            if st.tensor.axes == "m" and (not quant or st.src != quant.scale):
+                val = self.expr(st.src, ctx)
+                self.put(f"if (tid == 0) b_{st.tensor.name}[row] = {val};")
+        loop()
+        self.cache[reduce.src, ("row", "j")] = "tile[t]"
+        for i in self.dispatch.stores:
+            st = self.ops[i]
+            if st.tensor.axes == "md" and (not quant or st.src != quant.out):
+                val = self.expr(st.src, ctx)
+                self.put(f"b_{st.tensor.name}[row * {d} + j] = {self.types[st.tensor.dtype]}({val});")
+        if quant:
+            val = self.expr(quant.src, ctx)
+            self.put(f"tile[t] = {val};")
+            self.put(f"total = fmax{self.f}(total, fabs{self.f}({val}));")
+        self.end()
+        if quant:
+            fold("max")
+            scale = self.temp("total / 127.0f")
+            self.cache[quant.scale, ("row",)] = scale
+            for i in self.dispatch.stores:
+                st = self.ops[i]
+                if st.src == quant.scale:
+                    self.put(f"if (tid == 0) b_{st.tensor.name}[row] = {scale};")
+                if st.src == quant.out:
+                    loop()
+                    self.cache[quant.src, ("row", "j")] = "tile[t]"
+                    val = self.expr(st.src, ctx)
+                    self.put(f"b_{st.tensor.name}[row * {d} + j] = {self.types['i8']}({val});")
+                    self.end()
+
     def kernel(self, name, stage, dispatch):
         self.stage, self.dispatch = stage, dispatch
         self.threads = stage.block_dims[0]
         self.waves = self.threads // self.w
         self.lines, self.depth, self.slots, self.cache, self.scans = [], 1, {}, {}, {}
+        self.scopes = []
         group = "tg" if self.metal else "blockIdx"
         self.put(f"int row = int({group}.x);")
         self.put(f"if (active_M > {self.d['m']}u || row >= int(active_M)) return;")
+        if self.s.program.row_schedule == "head_local":
+            self.head_local(group)
+            return self.function(name)
+        if self.s.program.row_schedule == "register_row":
+            self.register_row()
+            return self.function(name)
         if dispatch.histogram:
             self.histogram(dispatch.histogram)
             return self.function(name)
@@ -1211,7 +1394,13 @@ class _CEmitter:
     def emit(self, header):
         entries = tuple(f"{self.s.program.name}_{stage.name}" for stage in self.s.stages)
         kernels = [self.kernel(*args) for args in zip(entries, self.s.stages, self.s.dispatches)]
-        source = "\n\n".join([header, _helpers(self.t), *kernels]) + "\n"
+        tables = []
+        for n in self.ops:
+            if getattr(n, "op", "") == "rope" and len(n.args) == 2:
+                storage = "constant" if self.metal else "static __device__ __constant__"
+                freq = ", ".join(map(_literal, compute_inv_freq_f32(n.rope_spec)))
+                tables.append(f"{storage} float inv_{n.out}[] = {{{freq}}};")
+        source = "\n\n".join([header, _helpers(self.t), *tables, *kernels]) + "\n"
         return make_kernel(self.s, source, entries, dict(
             bindings=tuple(self.signature), workspace=self.s.workspace,
             exported_buffers=self.s.exported_buffers,

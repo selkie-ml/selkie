@@ -9,6 +9,14 @@ from types import MappingProxyType
 from typing import Literal
 
 from .contracts import OrderPolicy
+from .rope import rope_spec_from_op
+
+
+def rope_spec_from_node(node, *, default_layout=None):
+    """Decode companion metadata without extending the verified attribute ABI."""
+    if node.op is not OpKind.PositionalEncode:
+        raise ValueError("expected PositionalEncode")
+    return rope_spec_from_op(node, default_layout=default_layout)
 
 
 @dataclass(frozen=True)
