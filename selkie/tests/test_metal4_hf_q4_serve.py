@@ -68,9 +68,9 @@ def _check_source(source, *, nax):
     if nax:
         assert "#include<metal_tensor>" in compact
         assert "#include<MetalPerformancePrimitives/MetalPerformancePrimitives.h>" in compact
-        assert "static_assert(sizeof(t)<=16384" in compact
+        assert "static_assert(sizeof(t)<=24576" in compact
     assert "@" not in code
-    assert not re.search(r"\bhalf(?:2|3|4|8|16)?\b", code)
+    assert "simdgroup_matrix<half" not in code or "simdgroup_matrix<float" in code
     assert re.search(r"as_type\s*<float>\s*\([^;]*<<\s*16", code)
     fits = re.search(r"\w*fits\w*\s*\([^{};]*\)\s*\{([^{}]*)\}", code)
     assert fits
@@ -181,8 +181,7 @@ def _check_dispatches(c, kernels, plans, ids):
         "lm_head": (c.hidden_size, c.vocab_size),
     }
     flash = c.head_dim == 128 and c.num_attention_heads == 4*c.num_key_value_heads
-    geometry = {"decode_b1": (1, 32), "decode_b4": (4, 16 if flash else 8),
-                "decode_b16": (16, 8 if flash else 4),
+    geometry = {"decode_b1": (1, 32), "decode_b4": (4, 8), "decode_b16": (16, 4),
                 "prefill_c64": (64, 1)}
     for (name, _), plan in plans.items():
         rows, splits = geometry[name]
@@ -200,9 +199,11 @@ def _check_dispatches(c, kernels, plans, ids):
             return selected
 
         layers = c.num_hidden_layers
-        launches("hf_gqa_split_", f"hf_gqa_split_{splits}", layers,
-                 (c.num_key_value_heads, rows//4 if flash and prefill else rows, splits),
-                 32 if flash and not prefill and rows > 1 else 128)
+        matrix = prefill and flash
+        suffix = "_nax" if matrix and "hf_gqa_split_1_nax" in kernels else ""
+        launches("hf_gqa_split_", f"hf_gqa_split_{splits}{suffix}", layers,
+                 (c.num_attention_heads if matrix else c.num_key_value_heads,
+                  rows//16 if matrix else rows, splits), 128)
         launches("hf_gqa_merge_", f"hf_gqa_merge_{splits}", 0 if prefill else layers,
                  (c.num_attention_heads, rows, 1), 128 if splits == 32 and c.head_dim == 128 else 32)
         aligned = c.hidden_size in (1024, 2048, 3072, 4096)
@@ -231,8 +232,8 @@ def _check_dispatches(c, kernels, plans, ids):
             panel = 64 if wide or nax_dec or simd else 16 if head and m == 1 else 8 if m == 1 and (gate or n > 6144) else 4
             prefix = f"hf_{kind}_"
             sk = 1
-            if nax_dec and not head and k % 256 == 0:
-                sk = (1 if n >= 10240 else 2) if gate else (2 if n >= 6144 else 4)
+            if (nax_dec or simd) and not head and k % 256 == 0:
+                sk = 2 if gate else 4
             planes = 2 if gate and (sk > 1 or (m > 1 and not (wide or simd or nax))) else 1
             grid = (math.ceil(n / panel), math.ceil(m / tile), sk * planes)
             variant = ("wide_nax" if nax_wide else "wide_simd" if wide
@@ -360,7 +361,7 @@ def test_metal_synthetic_layer(nax):
         pytest.skip("NAX unavailable")
     layout = _Program(weights.config, 16, 128, 128, nax)
     with engine.open_episode() as ep:
-        for bucket, rows in ((1, 1), (4, 3), (4, 4), (16, 5), (16, 16), (128, 64), (128, 101)):
+        for bucket, rows in ((1, 1), (4, 3), (4, 4), (16, 5), (16, 16), (128, 18), (128, 64), (128, 101)):
             if bucket == 128:
                 result = ep.prefill([1]*rows, start_pos=0, capture_logits=True)
             else:
@@ -398,8 +399,18 @@ def test_metal_synthetic_layer(nax):
         scores = query @ keys.T / np.sqrt(128.)
         causal = np.arange(112) <= np.arange(13, 112)[:, None, None]
         scores = np.where(causal, scores, -np.inf)
-        p = np.exp(scores - scores.max(-1, keepdims=True))
-        expected = (p / p.sum(-1, keepdims=True)) @ values
+        # Only the numerator uses narrowed block probabilities.
+        peak, mass, num = -np.inf, 0., 0.
+        for start in range(0, 112, 32):
+            s = scores[..., start:start+32]
+            m = np.maximum(peak, s.max(-1, keepdims=True))
+            decay = np.exp(peak-m)
+            p = np.exp(s-m)
+            mass = mass*decay + p.sum(-1, keepdims=True)
+            narrow = bf16_fence_np(p.astype("f4")) if nax else p.astype("f2").astype("f4")
+            num = num*decay + narrow @ values[start:start+32]
+            peak = m
+        expected = num/mass
         actual = read("attention", 99*512).reshape(expected.shape)
         np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=.005)
         # The first stream now spans every split. The others include empty
@@ -499,9 +510,11 @@ def test_qwen3_8b_layout_and_offsets(nax, monkeypatch):
     kernels, plans, ids = build_hf_q4_program_spec(c, use_nax=nax)
     _check_program(c, kernels, plans, ids)
     assert not any("wide_red" in k for k in kernels)
-    assert ("hf_gate_up_nax" in kernels) == nax
+    assert ("hf_gate_up_sk2_nax" in kernels) == nax
     assert ("hf_gate_up_m16_simd" in kernels) != nax
-    assert "BLOCK = 16" in kernels["hf_gqa_split_1"]["source"]
+    source = kernels["hf_gqa_split_1_nax" if nax else "hf_gqa_split_1"]["source"]
+    assert "fast::exp2" in source and "b+=32" in source
+    assert "t += SPLITS*4" in kernels["hf_gqa_split_4"]["source"]
     source = next(iter(kernels.values()))["source"]
     table = re.search(r"inv_freq\[D/2\] = \{([^}]+)\}", source)[1]
     freqs = np.array([float(v.strip().removesuffix("f")) for v in table.split(",")])
