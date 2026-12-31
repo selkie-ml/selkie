@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Literal
 
 from ._schedule import Schedule
+from .algebraic_proof import EliminationPolicy, RewriteCertificate, verify_certificate_integrity
 from .contracts import OrderPolicy, require
 
 
@@ -361,3 +362,45 @@ def load_v4(profile, model_name="sparse_moe_decode") -> ScheduleTable:
 
 def enumerate_schedules(profile, model_name="sparse_moe_decode"):
     return load_v4(profile, model_name).choices
+
+
+def _mla_geometry(*dims):
+    require(all(type(n) is int and n > 0 for n in dims), "expected positive MLA dimensions")
+
+
+def mla_flop_crossover(S: int, dc: int, dn: int, dv: int) -> float:
+    """Number of queries at which expansion from a shared latent cache breaks even."""
+    _mla_geometry(S, dc, dn, dv)
+    projection = dc * (dn + dv)
+    denominator = projection + S * (2 * dc - dn - dv)
+    return S * projection / denominator if denominator > 0 else float("inf")
+
+
+def mla_hbm_ratio(dc: int, dn: int, dv: int, dr: int, num_heads: int) -> float:
+    _mla_geometry(dc, dn, dv, dr, num_heads)
+    return (num_heads * (dn + dv) + dr) / (dc + dr)
+
+
+def select_mla_schedule(S: int, q: int, dc: int, dn: int, dv: int, dr: int, num_heads: int,
+                        *, cache: str = "latent", shared_prefix_streams: int = 1) -> str:
+    """FLOP preference only. A target can separately price already expanded caches."""
+    _mla_geometry(S, q, dc, dn, dv, dr, num_heads, shared_prefix_streams)
+    require(cache in ("latent", "both", "expanded"), "unknown MLA cache layout")
+    if cache != "latent":
+        return "expanded"
+    return "absorb" if shared_prefix_streams * q <= mla_flop_crossover(S, dc, dn, dv) else "expand_latent"
+
+
+def select_elimination(candidates: tuple[RewriteCertificate, ...], *, allow_bounded: bool = False,
+                       max_kl_mbpb: float = 0.1, max_ulp: int = 2) -> tuple[RewriteCertificate, ...]:
+    policy = EliminationPolicy(allow_bounded, max_kl_mbpb, max_ulp)
+    accepted = []
+    for cert in candidates:
+        try:
+            verify_certificate_integrity(cert)
+        except ValueError:
+            continue
+        if policy.admits(cert):
+            accepted.append(cert)
+    return tuple(sorted(accepted, key=lambda c: (
+        c.tier != "exact", -c.flops_eliminated, -c.io_bytes_eliminated, c.rule, c.source_ids)))

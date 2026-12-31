@@ -17,9 +17,16 @@ def _dense(region, context, stages):
     require(decoder_guard(context.physical.model, op), "unsupported dense epilogue")
     first = stages[0]
     m, n, k = first.kernel_shape
+    reads = op.inputs + op.weights
+    if len(stages) == 1 and first.split_k == 1 and n % 8 == 0:
+        require((first.grid, first.threads, first.shared_bytes) == kernel_launch_geometry(
+            "dense", first.kernel_shape), "CUDA ABI mismatch")
+        source = emit_dense_bf16_kernel(first.arch, m, n, k, fanout=(n,))
+        name = "selkie_dense_bf16_fanout"
+        return (Dispatch(name, source, reads, (op.outputs[0].name,), first.grid, first.threads,
+                         first.shared_bytes, replace(first, kernel_name=name), tile=(16, 8, 16)),)
     source = emit_dense_bf16_kernel(first.arch, m, n, k, split_k=first.split_k)
     result = []
-    reads = op.inputs + op.weights
     for stage in stages:
         require((stage.grid, stage.threads, stage.shared_bytes) == kernel_launch_geometry(
             stage.kernel_name, stage.kernel_shape, split_k=stage.split_k), "CUDA ABI mismatch")
@@ -51,7 +58,7 @@ def _emit(region, context, capability):
         launches = [context.report.cuda_launches[o.op_id] for o in region.ops]
         m, _, k = stages[0].kernel_shape
         widths = tuple(group[0].kernel_shape[1] for group in launches)
-        if (any(len(group) != 1 or group[0].kernel_shape != (m, n, k) or n % 8
+        if (any(len(group) != 1 or group[0].split_k != 1 or group[0].kernel_shape != (m, n, k) or n % 8
                 for group, n in zip(launches, widths))
                 or not all(decoder_guard(context.physical.model, o) and o.inputs == op.inputs
                            for o in region.ops)

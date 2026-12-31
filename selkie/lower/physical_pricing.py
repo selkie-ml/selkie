@@ -5,11 +5,8 @@ from math import ceil, fsum, isfinite, prod
 from ..hw_knowledge import harmonic_cache_hit_rate
 from ..ir import DTYPE_BYTES
 from ..ops import OpKind
-
-
-def _counts(*values, minimum=0):
-    if any(type(x) is not int or x < minimum for x in values):
-        raise ValueError("invalid physical extent")
+from .io_floor import (IOAccess, IOAccounting, _counts, account_io, compute_io_floor,
+                       dram_cut_fast_memory_bytes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,23 +33,6 @@ class FusionWorkload:
     def capacity_rows(self):
         # An omitted capacity never under-reserves the actual launch.
         return self.batch * max(self.active_m, self.capacity_m)
-
-
-@dataclass(frozen=True, slots=True)
-class IOAccounting:
-    fast_memory_bytes: int
-    compulsory_read_bytes: int
-    compulsory_write_bytes: int
-    materialized_read_bytes: int
-    materialized_write_bytes: int
-    io_floor_bytes: int | None = None
-    floor_model: str | None = None
-
-    def __post_init__(self):
-        _counts(self.fast_memory_bytes, self.compulsory_read_bytes, self.compulsory_write_bytes,
-                self.materialized_read_bytes, self.materialized_write_bytes)
-        if self.io_floor_bytes is not None:
-            _counts(self.io_floor_bytes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,8 +208,14 @@ def kernel_schedule(ops, outputs, weight_cost, workload, profile, input_row_byte
         kernels = (replace(fp, dram_write_bytes=0),
                    KernelFootprint(grid[0] * grid[1], threads, 0, 0, 0, fp.dram_write_bytes, 0,
                                    rows * columns * (split - 1), False, name="split_k_reduce"))
-    io = IOAccounting(profile.tg_mem_bytes, fp.dram_read_bytes, fp.dram_write_bytes,
-                      fp.dram_read_bytes + partials, fp.dram_write_bytes + partials)
+    fast_mem = dram_cut_fast_memory_bytes(profile, tier="dram")
+    ports = (IOAccess("external_read", 0, 0, fp.dram_read_bytes, "read"),
+             IOAccess("external_write", 0, 0, fp.dram_write_bytes, "write"))
+    floor = compute_io_floor(ports, fast_memory_bytes=fast_mem, tier="dram",
+                             floor_model="compulsory:v1", certified=False)
+    io = account_io(floor, fast_memory_bytes=fast_mem,
+                    materialized_read_bytes=fp.dram_read_bytes + partials,
+                    materialized_write_bytes=fp.dram_write_bytes + partials, comparable=True)
     peak = (workload.capacity_rows if workload else 1) * (partial_row + output)
     return ScheduleFootprint(tuple(o.op_id for o in ops), tm, tn, tk, split, grid, issued,
                              kernels, partials, peak, option("kernel_class", "generic"), io)

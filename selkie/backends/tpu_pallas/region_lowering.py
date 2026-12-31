@@ -5,6 +5,7 @@ from math import prod
 
 from ...algebra.layout import check_memory_bounds
 from ...contracts import require
+from ...lower.decode_work import AttentionWork, folded_attention_work
 from ...lower.dsl import lower_overlay_to_target
 from ...lower.region_lowering import Dispatch, capabilities_for, commit_groups, decoder_guard, emit_graph
 from ...lower.tpu_plan import verify_tpu_execution_plan
@@ -165,6 +166,8 @@ def _emit(region, ctx, cap, by_op):
     arch = schedule_arch(ctx.profile)
     memory = first.vmem_bytes
     attrs = dict(region.ops[0].attrs)
+    attention = AttentionWork()
+    s = first.schedule
     if first.family == "dense":
         if len(stages) > 1:
             if (len(stages) != 3 or stages[1].schedule != first.schedule or stages[1].grid != first.grid
@@ -175,6 +178,9 @@ def _emit(region, ctx, cap, by_op):
         fn = dense_bf16
     elif first.family == "flash_attn_fp8_kv":
         require(attrs["HD"] in (128, 256) and first.policy.attention is None, "unsupported TPU flash ABI")
+        attention = folded_attention_work(
+            batch=model.max_batch, m=model.max_verify_m, heads=attrs["H"], kv=attrs["KV"],
+            length=model.max_len, tile=load_tpu_v1(arch).mxu_dim, tile_q=s.tile_m, tile_kv=s.tile_k)
         fn = flash_attn_fp8_kv
     else:
         require(first.family == region.ops[0].op.value, "unsupported TPU family")
@@ -187,9 +193,9 @@ def _emit(region, ctx, cap, by_op):
     inputs = region.ops[0].inputs if len(stages) == 1 else region.inputs
     reads = inputs + region.weights + region.state_reads
     writes = tuple(t.name for t in region.outputs) + region.state_writes
-    s = first.schedule
     dispatch = Dispatch(fn.__name__, getsource(_ancestry) + getsource(fn), reads, writes,
                         (prod(first.grid), 1, 1), (1, 1, 1), memory, program,
+                        attention=attention,
                         tile=(s.tile_m, s.tile_n, s.tile_k) if fn is dense_bf16 else None)
     if first.family != "TreeVerifyCommit":
         return (dispatch,)

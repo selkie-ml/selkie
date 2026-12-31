@@ -4,19 +4,20 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from math import isfinite, prod
 from types import MappingProxyType
 from typing import Literal, Protocol
 
-from ..contracts import OrderPolicy, require
+from ..contracts import OrderPolicy, WorkDomain, require
 from ..dsl import DeploymentOverlay, ExecutionMode, _tensor_bytes
 from ..ir import AccessMode
 from ..model_sim import resolve_profile, weight_nbytes
 from ..ops import OpKind
 from ..schedule import schedule_arch, schedule_backend
 from ..target import cuda_resource_arch
+from .decode_work import AttentionWork, decoder_operand_bytes, region_io_floor
 from .execution_ir import (
     BarrierKind, BufferBinding, BufferSlot, CudaResources, EpochStep, GridPolicy,
     KernelArtifactRef, LaunchNode, MAX_DATA_BINDINGS, StorageClass, expand_binding_effects,
@@ -24,6 +25,7 @@ from .execution_ir import (
 from .execution_plan import ExecutionPlan, build_execution_plan, verify_execution_plan
 from .fusion import FusedOp, verify_fused_graph
 from .fusion_cost import KernelFootprint, estimate_kernel_body_us, load_fusion_cost_profile
+from .io_floor import IOAccounting, account_io, dram_cut_fast_memory_bytes
 from .prefusion import _hash
 
 
@@ -54,6 +56,8 @@ class WorkProvenance:
     issued_flops: int
     materialized_edges: tuple[str, ...]
     certificate_id: str | None = None
+    io_accounting: IOAccounting | None = None
+    work_domain: WorkDomain | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,13 +106,16 @@ class Dispatch:
     workspace: tuple[tuple[str, int], ...] = ()
     tile: tuple[int, int, int] | None = None
     reduction_flops: int = 0
+    attention: AttentionWork = field(default=AttentionWork(), kw_only=True)
+    uses_matrix: bool = field(default=True, kw_only=True)
 
     @property
     def source_key(self):
         if isinstance(self.native, KernelArtifactRef):
             return self.native.source_key
         return sha256(repr((self.entry_name, self.source, self.grid, self.threads, self.local_bytes,
-                            self.reads, self.writes, self.native)).encode()).hexdigest()
+                            self.reads, self.writes, self.native, self.tile, self.reduction_flops,
+                            self.attention, self.uses_matrix)).encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,22 +233,31 @@ def realize_graph(graph, adapter: BackendAdapter, *, profile, overlay=None,
     return replace(result, coverage=CoverageReport(expected, actual, ()))
 
 
-def _footprint(op, slots, flops, dispatch, *, lookup_bytes=0, commit_rows=None):
+def _footprint(op, slots, flops, dispatch, *, lookup_bytes=0, commit_rows=None,
+               binding_extents: Mapping[tuple[str, int], int] | None = None):
     read = write = 0
     for b in op.bindings:
         slot = slots[b.slot_id]
-        for lo, hi, mode, _ in expand_binding_effects(slot, b):
+        extent = None
+        if binding_extents and not (b.nbytes or b.spans):
+            extent = binding_extents.get((op.op_id, b.arg_index))
+        if extent is None:
+            effects = expand_binding_effects(slot, b)
+        else:
+            require(0 <= b.byte_offset < slot.nbytes and extent >= 0, "invalid pricing extent")
+            effects = ((b.byte_offset, min(slot.nbytes, b.byte_offset + extent), b.access, None),)
+        for lo, hi, mode, _ in effects:
             size = hi - lo
             if lookup_bytes and slot.storage is StorageClass.WEIGHT_RO:
                 size = min(size, lookup_bytes)
             if commit_rows and slot.storage is StorageClass.EPISODE_RW and mode is AccessMode.WRITE:
                 rows, capacity = commit_rows
-                size = min(size, slot.nbytes * rows // capacity)
+                size = min(size, (size if extent is not None else slot.nbytes) * rows // capacity)
             if mode is not AccessMode.WRITE:
                 read += size
             if mode is not AccessMode.READ:
                 write += size
-    matrix = bool(flops) and not dispatch.entry_name.startswith(("selkie_hip_", "selkie_cuda_"))
+    matrix = bool(flops) and dispatch.uses_matrix
     return KernelFootprint(prod(op.grid), prod(op.threads), dispatch.local_bytes, 0,
                            read, write, 0, flops + dispatch.reduction_flops, matrix, name=op.kernel_id)
 
@@ -269,14 +285,14 @@ def _work(region, weights, dispatch, max_len):
             span = min(max_len, attrs["window"] or max_len)
             terms = prod(o.outputs[0].shape) * span
             logical += 4 * terms
-            # The scalar GPU loop recomputes the QK dot for each value channel.
-            scalar = dispatch.entry_name.startswith(("selkie_cuda_", "selkie_hip_"))
-            issued += (2 * (attrs["HD"] + 1) if scalar else 4) * terms
+            issued += dispatch.attention.issued_flops(terms, attrs["HD"])
     return shape, issued_shape, logical, issued
 
 
 def region_record(region, profile, slots, epochs, refs, keys, kind, reason=None, *,
-                  weights, artifacts, max_len, materialized=(), layout="row_major", children=()):
+                  weights, artifacts, max_len, materialized=(), layout="row_major", children=(),
+                  operand_bytes: Mapping[str, int] | None = None,
+                  binding_extents: Mapping[tuple[str, int], int] | None = None):
     launches = tuple(op for e in epochs for op in e.ops if isinstance(op, LaunchNode))
     require(launches, f"empty realization: {region.fused_id}")
     outputs = tuple(t.name for t in region.outputs)
@@ -294,6 +310,7 @@ def region_record(region, profile, slots, epochs, refs, keys, kind, reason=None,
         lookup = _tensor_bytes(region.outputs[0]) if region.ops[0].op is OpKind.EmbeddingLookup else 0
         commit = region.ops[0].op is OpKind.TreeVerifyCommit
         fps = tuple(_footprint(op, slots, issued if i == 0 else 0, dispatches[i],
+                               binding_extents=binding_extents,
                                lookup_bytes=lookup, commit_rows=(shape[-1], max_len) if commit else None)
                     for i, op in enumerate(launches))
         prices = load_fusion_cost_profile(profile)
@@ -301,8 +318,21 @@ def region_record(region, profile, slots, epochs, refs, keys, kind, reason=None,
         require(isfinite(cost), "infeasible kernel resource footprint")
     used = {b.slot_id for op in launches for b in op.bindings}
     scratch = tuple(slots[i] for i in sorted(used) if slots[i].storage is StorageClass.SCRATCH_TEMP)
+    fast = dram_cut_fast_memory_bytes(profile)
+    if operand_bytes is None:
+        operand_bytes = {s.name: s.nbytes for s in slots}
+    floor = region_io_floor(region, weights, operand_bytes, max_len, fast)
+    # Region-local estimates cannot prove DRAM residency across launches.
+    io = account_io(floor, fast_memory_bytes=fast, comparable=False,
+                    materialized_read_bytes=sum(fp.dram_read_bytes for fp in fps),
+                    materialized_write_bytes=sum(fp.dram_write_bytes for fp in fps))
+    domain = None
+    first = region.ops[0]
+    if len(region.ops) == 1 and first.op is OpKind.Linear and len(outputs) == 1 and first.weights:
+        domain = WorkDomain(prod(shape), prod(issued_shape), prod(issued_shape), 0, 0,
+                            weights[first.weights[0]].shape[-1], region.order is OrderPolicy.EXACT)
     work = WorkProvenance(members, shape, issued_shape, logical, sum(fp.flops for fp in fps),
-                          tuple(materialized))
+                          tuple(materialized), io_accounting=io, work_domain=domain)
     return RegionLowering(region.fused_id, members, schedule_backend(profile), schedule_arch(profile),
                           kind, keys, tuple(refs[op.kernel_id] for op in launches), epochs, scratch,
                           region.inputs, outputs, tuple((n, layout) for n in region.inputs + outputs),
@@ -386,6 +416,7 @@ class RegionContext(TapeBuilder):
     def __init__(self, report, profile, emit):
         super().__init__(report.physical_plan, profile)
         self.report, self.emit = report, emit
+        self.operand_bytes = decoder_operand_bytes(self.physical.model)
 
     def fork(self):
         trial = copy(self)
@@ -464,7 +495,8 @@ def _resolve(region, context, capabilities):
     edges = tuple(t.name for o in region.ops for t in o.outputs if t.name in context.ids)
     return region_record(region, context.profile, context.slots, tuple(context.epochs[start:]),
                          context.refs, keys, kind, reason, weights=context.weights, materialized=edges,
-                         artifacts=context.artifacts, max_len=context.physical.model.max_len, children=children)
+                         artifacts=context.artifacts, max_len=context.physical.model.max_len, children=children,
+                         operand_bytes=context.operand_bytes)
 
 
 def emit_graph(graph, report, profile, emit, capabilities, native_payload, overlay):
@@ -532,29 +564,53 @@ def _projection_body(region, weights):
     return "".join(parts)
 
 
-def _attention_body(a, length):
+def _attention_body(a, length, *, warp_size=32, hip=False):
     h, kv, d = a["H"], a["KV"], a["HD"]
+    require(warp_size in (32, 64) and d > 0, "invalid warp size or attention head dimension")
+    broadcast = "__shfl(" if hip else "__shfl_sync(0xffffffffu, "
     return f"""
     if (row>=a5[0] || a3[0]<0 || a3[0]>{length}) return;
     const int head=blockIdx.y, base=(row*{h}+head)*{d}, kvhead=head/{h//kv};
-    for (int i=lane; i<{d}; i+=blockDim.x) {{
-        float peak=-INFINITY, mass=0, acc=0;
-        for (int t=0; t<=a3[0]+row; ++t) {{
-            int p=t-a3[0];
-            if (p>=0) {{
-                int u=row;
-                while (u>p && a4[u]<u) u=a4[u];
-                if (u!=p) continue;
-            }}
-            const int idx=((p<0?t:p)*{kv}+kvhead)*{d};
-            const bf *key=(p<0?a6:a1)+idx, *value=(p<0?a6+{length*kv*d}:a2)+idx;
+    constexpr int warp={warp_size}, channels=({d}+warp-1)/warp;
+    float peak=-INFINITY, mass=0, acc[channels]={{}};
+    for (int t=0; t<=a3[0]+row; ++t) {{
+        int p=t-a3[0];
+        if (p>=0) {{
+            int u=row;
+            while (u>p && a4[u]<u) u=a4[u];
+            if (u!=p) continue;
+        }}
+        const size_t idx=(size_t(p<0?t:p)*{kv}+kvhead)*{d};
+        const bf *key=(p<0?a6:a1)+idx, *value=(p<0?a6+{length*kv*d}:a2)+idx;
+        // Preserve the ordered FP32 dot, sharing one score across all value channels.
+        float score=0;
+        if (!lane) {{
             float dot=0;
             for (int z=0; z<{d}; ++z) dot=fmaf(float(a0[base+z]),float(key[z]),dot);
-            float score=dot*rsqrtf({d}.0f), next=fmaxf(peak,score);
-            float x=expf(peak-next), y=expf(score-next);
-            mass=mass*x+y; acc=acc*x+y*float(value[i]); peak=next;
+            score=dot*rsqrtf({d}.0f);
         }}
-        a7[base+i]=bf(acc/mass);
+        score={broadcast}score, 0);
+        if (score==-INFINITY) continue;
+        float x=0, y=0;
+        if (!lane) {{
+            float next=fmaxf(peak,score);
+            x=peak==next ? 1.f : expf(peak-next);
+            y=score==next ? 1.f : expf(score-next);
+            peak=next;
+        }}
+        x={broadcast}x, 0);
+        y={broadcast}y, 0);
+        mass=mass*x+y;
+        #pragma unroll
+        for (int j=0; j<channels; ++j) {{
+            int i=lane+j*warp;
+            if (i<{d}) acc[j]=acc[j]*x+y*float(value[i]);
+        }}
+    }}
+    #pragma unroll
+    for (int j=0; j<channels; ++j) {{
+        int i=lane+j*warp;
+        if (i<{d}) a7[base+i]=bf(mass==0.f ? 0.f : acc[j]/mass);
     }}"""
 
 
@@ -600,6 +656,7 @@ def gpu_dispatch(region, context, *, hip, bindings=None):
     writes = tuple(t.name for t in region.outputs) + region.state_writes
     n = op.outputs[0].shape[-1]
     grid = (model.max_verify_m, 1, 1)
+    warp_size = 64 if hip else 32
     if kind is OpKind.Linear:
         require(all(o.inputs == op.inputs for o in region.ops) and
                 tuple(t for o in region.ops for t in o.outputs) == region.outputs
@@ -645,7 +702,7 @@ def gpu_dispatch(region, context, *, hip, bindings=None):
     }}"""
     elif kind is OpKind.GQAAttention:
         grid = (model.max_verify_m, a["H"], 1)
-        body = _attention_body(a, model.max_len)
+        body = _attention_body(a, model.max_len, warp_size=warp_size, hip=hip)
     elif kind is OpKind.StochasticSelect:
         body = f"""if (lane) return;
     int best=0;
@@ -668,13 +725,15 @@ def gpu_dispatch(region, context, *, hip, bindings=None):
         args.append(("const " if i < len(reads) else "") + f"{scalar} *a{i}")
     source = f"""{header}
 #include <math.h>
+#include <stddef.h>
 extern "C" __global__ void {entry}({', '.join(args)}) {{
     const int row=blockIdx.x, lane=threadIdx.x;
     {body}
 }}
 """
     cls = HipLaunch if hip else Dispatch
-    return cls(entry, source, reads, writes, grid, (64 if hip else 32, 1, 1))
+    return cls(entry, source, reads, writes, grid, (warp_size, 1, 1),
+               attention=AttentionWork(shared_scores=True), uses_matrix=False)
 
 
 def hip_deployment(physical, profile=None):

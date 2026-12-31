@@ -17,6 +17,8 @@ from secrets import compare_digest, token_bytes
 import numpy as np
 
 from ..algebra.fidelity import Fidelity, FidelityTier, dot_error_bound
+from ..algebraic_proof import EliminationPolicy
+from ..scan_accounting import ScanAccountingReport, contiguous_runs
 from ..autodiff import TrainingOp, _matmul_flops
 from ..contracts import VerificationError, require
 from ..dsl import (
@@ -34,7 +36,7 @@ from ..target import SYNTHETIC_M5U_PROFILE
 from ..verifier_core import _verification_scope
 from ..verifier import (
     _build_algebraic_index, certify_algebraic_exposure, verify_algebraic_rewrite_local,
-    verify_causal_slice_soundness, verify_storage_tail,
+    verify_causal_slice_soundness, verify_scan_credit_receipt, verify_storage_tail,
 )
 from .checkpointing import prune_dead_checkpoint_saves, solve_remat
 from .causal_slice import TemplateQuotient, _slice_quotient, quotient_model_for_templates
@@ -56,42 +58,7 @@ def aligned(n, a=64):
 
 
 def runs(mask):
-    """Yield maximal half-open runs in a row word in linear time without bignum loops."""
-    require(type(mask) is int and mask >= 0, "row word")
-    if not mask:
-        return
-    data = mask.to_bytes((mask.bit_length() + 7) // 8, "little")
-    full = 0xffffffffffffffff
-    run_lo = None
-    run_hi = 0
-    for offset in range(0, len(data), 8):
-        word = int.from_bytes(data[offset:offset + 8], "little")
-        base = offset << 3
-        if not word:
-            if run_lo is not None:
-                yield run_lo, run_hi
-                run_lo = None
-            continue
-        if word == full:
-            if run_lo is None:
-                run_lo = base
-            run_hi = base + 64
-            continue
-        while word:
-            lo = (word & -word).bit_length() - 1
-            end = (word | (word - 1)) + 1
-            hi = (end & -end).bit_length() - 1
-            word &= -(end & -end)
-            start = base + lo
-            stop = base + hi
-            if run_lo is not None and start == run_hi:
-                run_hi = stop
-            else:
-                if run_lo is not None:
-                    yield run_lo, run_hi
-                run_lo, run_hi = start, stop
-    if run_lo is not None:
-        yield run_lo, run_hi
+    yield from contiguous_runs(mask)
 
 
 def segment_cover(widths, masks):
@@ -507,6 +474,28 @@ def compute_causal_ledger(spec: ModelSpec, sliced_plan: CausalSlicePlan) -> Cost
             flops = _matmul_flops(op, index.shapes, b, count)
         cost += Cost(flops, weight_traffic_bytes=reads)
     return cost
+
+
+DEFAULT_ON_EXACT_ELIM_RULES = EliminationPolicy().default_on_exact_rules
+
+
+def verify_exact_elimination_policy(policy=None) -> EliminationPolicy:
+    policy = EliminationPolicy() if policy is None else policy
+    require(type(policy) is EliminationPolicy and
+            set(policy.default_on_exact_rules) <= set(DEFAULT_ON_EXACT_ELIM_RULES),
+            "only exact diagonal and inverse pairs may be enabled by default")
+    return policy
+
+
+def expose_scan_accounting(spec, sliced_plan, cert) -> ScanAccountingReport:
+    return verify_scan_credit_receipt(spec, sliced_plan, cert)
+
+
+def summarize_scan_credits(spec, sliced_plan, cert) -> dict:
+    report = expose_scan_accounting(spec, sliced_plan, cert)
+    return dict(flops_saved=report.total_flops_saved, row_stream_weight_bytes=report.total_row_stream_bytes,
+                channel_first_scan_bytes=report.total_channel_first_scan_bytes,
+                cohort_union_bytes=report.total_cohort_union_bytes)
 
 
 def summarize_algebraic_credits(credits, groups: int = 1):

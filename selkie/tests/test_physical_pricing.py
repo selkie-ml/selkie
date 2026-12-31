@@ -106,7 +106,15 @@ def test_geometry_and_accounting(model):
     assert fp.intermediate_bytes == 34 * 4096 * 4 * 2
     assert fp.peak_live_bytes == 128 * 4096 * (2 + 4 * 2)
     io = fp.io_accounting
-    assert isinstance(io, IOAccounting) and io.io_floor_bytes is io.floor_model is None
+    assert isinstance(io, IOAccounting)
+    assert io.floor_model == "compulsory:v1"
+    assert io.io_floor_bytes == 117_727_744
+    assert io.actual_io_bytes == io.materialized_read_bytes + io.materialized_write_bytes
+    assert io.excess_io_bytes == 2 * fp.intermediate_bytes == 2_228_224
+    assert io.excess_io_ratio == pytest.approx(2_228_224 / 117_727_744)
+    assert io.actual_over_floor == pytest.approx(1 + 2_228_224 / 117_727_744)
+    assert io.floor_underflow_reason is None
+    assert io.fast_memory_bytes == P.l2_bytes + P.n_cores * P.tg_mem_bytes
     assert io.compulsory_read_bytes == main.dram_read_bytes
     assert io.compulsory_write_bytes == reduction.dram_write_bytes
     assert io.materialized_read_bytes - io.compulsory_read_bytes == fp.intermediate_bytes
@@ -195,3 +203,5 @@ def test_distinct_moe_banks():
     for batch, banks in ((1, 2), (10, 20), (33, 64)):
         fp = physical_footprint(r, FusionWorkload(batch=batch), None, P)
         assert fp.io_accounting.compulsory_read_bytes == banks * 98304
+        assert fp.io_accounting.io_floor_bytes is not None
+        assert fp.io_accounting.floor_model == "compulsory:v1"
