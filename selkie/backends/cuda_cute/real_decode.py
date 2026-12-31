@@ -856,7 +856,8 @@ def _prepare_q4(spec, weights, m, capability):
             name = op.weights[0]
             w = weights.get(name, ())
             if name not in embeddings and len(w) == 3 and w[0].ndim == 2:
-                n, half_k = w[0].shape
+                n = w[0].shape[0]
+                half_k = w[0].nbytes // n
                 if n % 4 == 0 and half_k % 128 == 0:
                     weights[name] = pack_panel(w)
         if expert and op.op.value == "GroupedMoE" and m*a["K"] <= 64:
@@ -864,7 +865,7 @@ def _prepare_q4(spec, weights, m, capability):
             if any(len(weights.get(name, ())) != 3 for name in (gate,down)):
                 continue
             f = a["f"]
-            d = weights[gate][0].numel() // (a["E"]*f)
+            d = weights[gate][0].nbytes // (a["E"]*f)
             if d % 256 == f % 256 == 0:
                 weights[gate] = sm103_kernels.pack_expert_lanes(weights[gate],2*f,d)
                 weights[down] = sm103_kernels.pack_expert_lanes(weights[down],d,f)
