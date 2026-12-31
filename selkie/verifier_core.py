@@ -1,8 +1,10 @@
 """Static checks on the closed logical language, independent of backend code."""
 
 from collections import Counter
+from contextvars import ContextVar
 from dataclasses import fields, is_dataclass
 from enum import Enum
+from functools import wraps
 from itertools import accumulate
 from math import isfinite, prod
 import re
@@ -94,7 +96,7 @@ def _mro_slots(cls):
     return names
 
 
-def _check_pure_descriptor(obj, _seen=None):
+def _check_pure_descriptor(obj, _seen=None, _snapshot=None):
     """Recursively prove no bound arrays, handles, or undeclared slots/attributes exist."""
     if _seen is None:
         _seen = set()
@@ -105,7 +107,7 @@ def _check_pure_descriptor(obj, _seen=None):
         return
     if type(obj) is tuple:
         for item in obj:
-            _check_pure_descriptor(item, _seen)
+            _check_pure_descriptor(item, _seen, _snapshot)
         return
     oid = id(obj)
     if oid in _seen:
@@ -118,6 +120,8 @@ def _check_pure_descriptor(obj, _seen=None):
                 and all(value is cls if key == "__objclass__" else _scalar(value)
                         for key, value in vars(obj).items()),
                 f"non-canonical enum or undeclared attributes on {cls.__name__}")
+        if _snapshot is not None:
+            _snapshot.dictionaries.append((obj, tuple(vars(obj).items())))
         return
     require(is_dataclass(obj) and not isinstance(obj, type) and obj.__dataclass_params__.frozen
             and (cls is View or cls.__module__ in _ALLOWED_DESCRIPTOR_MODULES),
@@ -130,9 +134,14 @@ def _check_pure_descriptor(obj, _seen=None):
         extra = set(vars(obj).keys()) - declared_set
         require(not extra and len(vars(obj)) == len(declared),
                 f"undeclared attributes on {cls.__name__}: {sorted(extra)}")
+        if _snapshot is not None:
+            _snapshot.dictionaries.append((obj, tuple(vars(obj).items())))
     for name in declared:
         require(hasattr(obj, name), f"missing field on {cls.__name__}: {name}")
-        _check_pure_descriptor(getattr(obj, name), _seen)
+        value = getattr(obj, name)
+        if _snapshot is not None:
+            _snapshot.fields.append((obj, name, value))
+        _check_pure_descriptor(value, _seen, _snapshot)
 
 
 def _weights(packs):
@@ -792,11 +801,11 @@ def _register_default_registry(registry):
     _default_registry = registry
 
 
-def _verify(spec, registry, policy):
+def _verify(spec, registry, policy, *, _snapshot=None):
     require(type(spec) is ModelSpec and type(spec.name) is str and spec.name and type(spec.schema_version) is int
             and spec.schema_version in (1, 2) and all(map(_positive, (spec.max_batch, spec.max_len,
             spec.max_verify_m, spec.d_model, spec.vocab))) and spec.max_verify_m <= 8, "invalid model bounds")
-    _check_pure_descriptor(spec)
+    _check_pure_descriptor(spec, _snapshot=_snapshot)
     require(spec.eos_token_id is None or (type(spec.eos_token_id) is int
             and 0 <= spec.eos_token_id < spec.vocab), "invalid EOS token")
     require(type(spec.contract) in (PrefixInvariant, CanonicalTarget, DraftKLNeutral), "unknown prefix contract")
@@ -920,12 +929,72 @@ def _verify(spec, registry, policy):
     return bindings
 
 
+_logical_verification = ContextVar("logical_verification", default=None)
+
+
+class _DescriptorSnapshot:
+    """Guard even against bypassing frozen records via object.__setattr__."""
+
+    def __init__(self):
+        self.fields = []
+        self.dictionaries = []
+
+    def unchanged(self):
+        # Tuple contents and primitive leaves are immutable. Comparing field
+        # identities catches even equal-looking substitutions such as 1 -> True.
+        for obj, name, value in self.fields:
+            if getattr(obj, name) is not value:
+                return False
+        for obj, items in self.dictionaries:
+            current = vars(obj)
+            if len(current) != len(items) or any(current[k] is not v for k, v in items):
+                return False
+        return True
+
+
+def _verification_scope(compile_fn):
+    """Share one successful logical proof through nested synchronous lowering calls."""
+    @wraps(compile_fn)
+    def scoped(*args, **kwargs):
+        if _logical_verification.get():
+            return compile_fn(*args, **kwargs)
+        # Emptying the holder also expires any copied context.
+        facts = [{}]
+        token = _logical_verification.set(facts)
+        try:
+            return compile_fn(*args, **kwargs)
+        finally:
+            facts.clear()
+            _logical_verification.reset(token)
+    return scoped
+
+
 def derive_commit_bindings(spec: ModelSpec, *, registry=None, policy=None) -> tuple[CommitBinding, ...]:
     """Validate the graph and derive the canonical binding for each committed slot."""
     try:
         policy = StaticIsolationPolicy() if policy is None else policy
         require(type(policy) is StaticIsolationPolicy, "invalid isolation policy")
-        return _verify(spec, registry, policy)
+        facts = _logical_verification.get()
+        if not facts:
+            return _verify(spec, registry, policy)
+        # Only a successfully verified, recursively frozen graph can enter
+        # the cache. Retain both objects, so identities cannot be recycled.
+        # ModelRegistry updates return new registries. Arbitrary custom hooks
+        # may also depend on mutable state and must always run independently.
+        catalog = _default_registry if registry is None else registry
+        key = (id(spec), id(catalog), policy.allowed_custom_ops)
+        cache = facts[0]
+        if key in cache:
+            _, _, snapshot, bindings = cache[key]
+            if snapshot.unchanged():
+                return bindings
+            del cache[key]
+        snapshot = _DescriptorSnapshot()
+        bindings = _verify(spec, registry, policy, _snapshot=snapshot)
+        if not any(op.op is OpKind.CustomOp for op in spec.ops):
+            _check_pure_descriptor(bindings, _snapshot=snapshot)
+            cache[key] = (spec, catalog, snapshot, bindings)
+        return bindings
     except VerificationError:
         raise
     except (AttributeError, TypeError, ValueError, KeyError, IndexError, OverflowError) as exc:

@@ -73,6 +73,7 @@ class FusedOp:
     attrs: tuple[tuple[str, Param], ...] = ()
     visit_id: int | None = None
     order: OrderPolicy = OrderPolicy.ORDERED
+    weight_cost: tuple[int, float] = (0, 0.)  # decode-row bytes and FLOPs
 
 
 @dataclass(frozen=True, slots=True)
@@ -546,7 +547,7 @@ def _region(g, pattern, match):
                    packs, g.bindings if commit else (), tuple(sorted(match.attrs.items())),
                    g.visits.get(nodes[0].op_id),
                    OrderPolicy.ORDERED if any(o.order is OrderPolicy.ORDERED for o in nodes)
-                   else OrderPolicy.EXACT)
+                   else OrderPolicy.EXACT, _weight_cost(g, nodes))
 
 
 _CLUSTERS = frozenset(("read_norm_quant", "post_qkv", "router_topk", "merge_quant",
@@ -748,6 +749,22 @@ def _weight_nbytes(w) -> int:
     return prod(w.shape) * _SCALAR_BYTES.get(w.codec, 2)
 
 
+def _weight_cost(g, ops):
+    """Use the actual pack, including scales and only the routed expert matrices."""
+    reads, flops = 0, 0.
+    for op in ops:
+        attrs = g.attrs[op.op_id]
+        for name in op.weights:
+            w = g.weights[name]
+            if op.op is OpKind.EmbeddingLookup:
+                reads += ceil(_weight_nbytes(w) / w.shape[0])
+                continue
+            share = attrs["K"] / attrs["E"] if op.op is OpKind.GroupedMoE and len(w.shape) == 3 else 1
+            reads += ceil(_weight_nbytes(w) * share)
+            flops += 2 * prod(w.shape) * share
+    return reads, flops
+
+
 def estimate_model_cache_pressure(spec, profile_or_hw, *, external_cache_pressure_bytes=None,
                                   include_cold_weight_pressure=True) -> CachePressureReport:
     """Measure full-model multi-layer outer-cache pressure from hardware tables only."""
@@ -937,26 +954,20 @@ class _Pricing:
         reads = sum(self.row_bytes(self.tensors[x]) for x in inputs if x in self.tensors)
         writes = sum(self.row_bytes(t) for t in outputs)
         flops = sum(4 * prod(t.shape[2:]) for o in ops for t in o.outputs)
+        weight_bytes, weight_flops = _weight_cost(self.g, ops)
+        reads += weight_bytes
+        flops += weight_flops
+        threads = min(4 * p.wave_size, p.max_threads_per_group)
         scratch = replicated = 0
         for i, o in enumerate(ops):
-            attrs = self.g.attrs[o.op_id]
-            for name in o.weights:
-                w = self.g.weights[name]
-                if o.op is OpKind.EmbeddingLookup:
-                    reads += ceil(_weight_nbytes(w) / w.shape[0])
-                    continue
-                # An expert bank streams only the selected matrices.
-                share = attrs["K"] / attrs["E"] if o.op is OpKind.GroupedMoE and len(w.shape) == 3 else 1
-                reads += ceil(_weight_nbytes(w) * share)
-                flops += 2 * prod(w.shape) * share
             if o.op is OpKind.RMSNorm:
-                # Retain merged rows across the FP32 reduction. A norm
-                # feeding a tiled projection is recomputed by each tile.
-                scratch = 4 * (4 + (o.outputs[0].shape[-1] if i else 0))
+                # One FP32 partial per wave. Conservatively retain a merged
+                # row until a backend proves a register-only implementation.
+                live = ceil(threads / p.wave_size) + (o.outputs[0].shape[-1] if i else 0)
+                scratch = max(scratch, 4 * live)
                 if linear:
                     replicated = self.row_bytes(o.outputs[0])
         # Scalar host/array-engine projections have no GPU register file.
-        threads = min(4 * p.wave_size, p.max_threads_per_group)
         registers = (32 if linear else 16) if p.wave_size > 1 else 0
         return cost.KernelFootprint(grid, threads, scratch, registers,
                                     reads, writes, 0, flops, bool(linear),

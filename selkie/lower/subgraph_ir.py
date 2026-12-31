@@ -496,6 +496,19 @@ class SubgraphProgram:
     reduction_type: ClassVar = ReductionStage
     dependencies: ClassVar = staticmethod(inputs)
 
+    def expert_bound(self, src):
+        """Only an SSA selection index proves a bounded expert domain.
+
+        A loaded i32 tensor has no such guarantee, regardless of its name
+        or the dimensions of other tensors in the program.
+        """
+        for op in self.ops:
+            if isinstance(op, RowOrBlockReduce) and (
+                    (op.op == "topk" and op.indices == src)
+                    or (op.op == "argmax" and op.out == src)):
+                return dict(self.dims)[op.axis]
+        return None
+
     def __post_init__(self):
         dims = _pairs(self.dims)
         ops = tuple(self.ops)
@@ -532,7 +545,7 @@ class SubgraphProgram:
         for s in self.stages:
             if not isinstance(s, StageSpec) or s.barrier_guarded is not True:
                 raise ValueError("dynamic rows require a uniform barrier guard")
-            if (s.stage_id in seen or s.kind not in ("fused", "split_partials", "split_merge",
+            if (s.stage_id in seen or s.kind not in ("fused", "split_partials", "split_merge", "histogram",
                                                      "topk_select", "scatter_runs")
                     or not _ints(s.stage_id, s.shared_bytes, s.vmem_bytes, s.register_estimate,
                                                 minimum=0)

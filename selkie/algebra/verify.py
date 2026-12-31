@@ -194,7 +194,7 @@ def _timeline_writes(node: TimelineNode) -> tuple[SlotSlice, ...]:
 
 
 def _line_overlaps(ranges: Iterable[tuple[int, int, int, str]], sizes: tuple[int, ...]):
-    """Yield line-sharing pairs except read/read and atomic-write/atomic-write.
+    """Skip peers within reads, atomic writes or one proven write chain per slot.
 
     With ranges ordered by byte start, they share some line exactly when
     the later start rounds down below the earlier end for at least one size.
@@ -207,7 +207,7 @@ def _line_overlaps(ranges: Iterable[tuple[int, int, int, str]], sizes: tuple[int
         events.append((slot, end, False, i, kind))
     # Atomic writes still conflict with ordinary reads and writes. Keep
     # them separate so a large reduction never enumerates its own peers.
-    groups = {kind: OrderedDict() for kind in ("write", "atomic", "read")}
+    groups = {kind: OrderedDict() for kind in ("write", "ordered", "atomic", "read")}
     for _, _, entering, i, kind in sorted(events):
         active = groups[kind]
         if not entering:
@@ -403,11 +403,22 @@ def _coherence_violations(
     if any(n.partition_proofs or n.slot_partitions or n.write_partitions for n in order):
         proofs = _timeline_partition_proofs(timeline, nodes, order, bits, device_visible, max(sizes), errors)
     accesses = []
+    kinds = []
+    last_ordered = {}
     for node in order:
         for i, write in enumerate(_timeline_writes(node)):
             atomic = node.write_atomicity[i] if node.write_atomicity else node.is_atomic
             part = node.write_partitions[i] if node.write_partitions else None
             accesses.append((node, write, atomic, part))
+            # Ancestor reachability is transitive. Only extend the chain
+            # across validated edges and never include concurrent siblings.
+            prev = last_ordered.get(write.slot_id)
+            if (not atomic and not node.is_concurrent_epoch
+                    and (prev is None or prev == node.op_id or ancestors[node.op_id] & bits[prev])):
+                last_ordered[write.slot_id] = node.op_id
+                kinds.append("ordered")
+            else:
+                kinds.append("atomic" if atomic else "write")
     n_writes = len(accesses)
     for node in order:
         # Preserve an explicit read that aliases an identical write. A lifted
@@ -418,9 +429,8 @@ def _coherence_violations(
     # Keep only diagnostics, not all overlapping pairs. A stable sort restores
     # launch and binding order, including visibility before race for one pair.
     issues = []
-    ranges = ((s.slot_id, s.offset, s.offset + s.nbytes,
-               "read" if i >= n_writes else "atomic" if atomic else "write")
-              for i, (_, s, atomic, _) in enumerate(accesses))
+    ranges = ((s.slot_id, s.offset, s.offset + s.nbytes, "read" if i >= n_writes else kinds[i])
+              for i, (_, s, _, _) in enumerate(accesses))
     for i, j in _line_overlaps(ranges, sizes):
         node, slot, atomic, part = accesses[i]
         writer, write, writer_atomic, writer_part = accesses[j]

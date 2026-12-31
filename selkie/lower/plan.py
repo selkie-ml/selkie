@@ -8,6 +8,7 @@ from ..ir import block_scale_dtype
 from ..ops import OpKind
 from ..schedule import NVIDIA_ARCHES, load_nvidia_table, schedule_arch, schedule_backend
 from ..verifier import build_episode_storage_plan, verify_static_isolation
+from ..verifier_core import _verification_scope
 from .counters import BACKING_WORDS, CounterAllocator, paired_qkv_arrivals, verify_paired_qkv
 from .execution_plan import RCB_SIZE
 from .physical_ir import LaunchPolicy, PhysicalPlan, encoder_windows, verify_launch_policies
@@ -367,6 +368,7 @@ def auto_fuse_cuda_model(spec, *, profile=None, overlay=None, prefusion=None, co
         programs=programs, target=target, **kwargs)
 
 
+@_verification_scope
 def lower(model, profile=None, choices=(), *, flash_splits=16, registry=None) -> PhysicalPlan:
     """Use one schedule per logical op. The default is a serial unsplit launch."""
     if profile is not None and profile.tpu is not None:
@@ -397,6 +399,7 @@ def lower(model, profile=None, choices=(), *, flash_splits=16, registry=None) ->
     return plan
 
 
+@_verification_scope
 def verify_plan(plan: PhysicalPlan, profile=None, *, registry=None):
     require(type(plan) is PhysicalPlan, "expected physical plan")
     proof = verify_static_isolation(plan.model, plan, registry=registry)

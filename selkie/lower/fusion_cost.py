@@ -313,8 +313,9 @@ def check_residency_cliff(base_fp: KernelFootprint, fused_fp: KernelFootprint,
     elif profile.sku.lower().startswith(("m5", "apple10")) and (
             base_fp.tg_mem_bytes <= 16384 < fused_fp.tg_mem_bytes):
         reason = "threadgroup memory exceeds 16384 bytes"
-    elif fused.active_tgs_per_core < base.active_tgs_per_core:
-        reason = f"{fused.limited_by} reduced resident groups per core"
+    elif (fused.active_tgs_per_core < base.active_tgs_per_core
+          and fused.occupancy_fraction < base.occupancy_fraction):
+        reason = f"{fused.limited_by} reduced effective occupancy"
     return ResidencyCliffCheck(bool(reason), reason, bool(reason), base, fused)
 
 
@@ -360,7 +361,9 @@ def delta_fuse_us(body_u_us: float, body_v_us: float, body_fused_us: float,
     drain = fences.get(fence_kind, 0.) if sole_fence else 0.
     baseline = body_u_us + body_v_us + p.issue_us + drain + _roundtrip_us(mid_bytes, p)
     delta = body_fused_us - baseline
-    threshold = max(.5, .03 * baseline, noise_us) if use_gate else 0.
+    # The unchanged projection can dominate both alternatives. Apply
+    # the noise floor to the net saving after cancelling that common work.
+    threshold = max(.5, noise_us) if use_gate else 0.
     return FusionCostDelta(baseline, body_fused_us, delta, -delta, threshold, -delta > threshold)
 
 

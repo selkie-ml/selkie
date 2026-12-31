@@ -133,6 +133,31 @@ class _Dispatch:
     partial: int | None = None
     merge: tuple = ()
     stores: tuple = ()
+    histogram: str = ""
+
+
+_ROUTE_TILE = 128
+
+
+@dataclass(frozen=True)
+class _Ranking:
+    routes: int
+    experts: int
+    buffer: str
+
+    @property
+    def tiles(self):
+        return ceil(self.routes / _ROUTE_TILE)
+
+    @property
+    def histogram_bytes(self):
+        return 4 * self.tiles * self.experts
+
+    @property
+    def scratch_bytes(self):
+        # Histogram and inclusive ends, stable local offsets and two
+        # expert vectors. Keep a separate lane for the no-winner sentinel.
+        return 4 * ((2 * self.tiles + 2) * (self.experts + 1) + self.tiles * _ROUTE_TILE)
 
 
 @dataclass(frozen=True)
@@ -153,6 +178,8 @@ class SubgraphSchedule:
     dispatches: tuple
     workspace: dict
     exported_buffers: dict
+    rankings: dict
+    ranking_bytes: int
 
 
 def _vmem(d, bindings, values, live, batch, outputs):
@@ -269,10 +296,29 @@ def schedule_program(program, target):
     if pallas and (type(target.vmem_limit_bytes) is not int or target.vmem_limit_bytes <= 0):
         raise ValueError("Pallas VMEM limit exceeded or missing")
     batch = ceil(d["m"] / 8) * 8 if runs else 8
+    rankings = {}
+    ranking_bytes = 0
+    for i in runs:
+        n = ops[i]
+        routes = (batch if pallas else d["m"]) * d[n.axis]
+        if routes > 2**31 - 1:
+            raise ValueError("padded route count exceeds signed int32")
+        experts = program.expert_bound(n.src)
+        scratch = 4 * routes ** 2
+        if experts and routes > _ROUTE_TILE:
+            rank = _Ranking(routes, experts, _aux(values, n.src, "histogram"))
+            if ((rank.tiles + 2) * (experts + 1) <= 2**31 - 1
+                    and rank.tiles * _ROUTE_TILE <= 2**31 - 1
+                    and rank.scratch_bytes < scratch
+                    and (pallas or 4 * (experts + 1) <= target.max_tg_mem_bytes)):
+                rankings[n.src] = rank
+                scratch = rank.scratch_bytes
+        if pallas:
+            ranking_bytes = max(ranking_bytes, scratch)
     vmem = _vmem(d, bindings.values(), values, live, batch, program.outputs) if pallas else 0
     if pallas:
         vmem += 4 * batch * 128 * sum(bool(ops[j].index) for j in stores)
-        vmem += 4 * max(((batch * d[ops[i].axis]) ** 2 for i in runs), default=0)
+        vmem += ranking_bytes
     stages, dispatches, workspace = [], [], {}
     external, partials, exported = set(), {}, {}
 
@@ -292,7 +338,7 @@ def schedule_program(program, target):
     def append(kind, ids, spec, dispatch):
         nonlocal vmem, regs
         sid = len(stages)
-        shared = 0
+        shared = 4 * (rankings[dispatch.histogram].experts + 1) if dispatch.histogram else 0
         if not pallas:
             for j in ids:
                 if j == dispatch.partial:
@@ -312,8 +358,9 @@ def schedule_program(program, target):
         if pallas or vmem:
             target.check_vmem(vmem)
         grid_y = spec.split_factor if kind == "split_partials" else 1
+        grid_x = 1 if dispatch.histogram else d["m"]
         stage = program.stage_type(stage_id=sid, name=f"stage_{sid}", kind=kind,
-            op_ids=tuple(sorted(ids)), grid_dims=(d["m"], grid_y, 1), block_dims=(threads, 1, 1),
+            op_ids=tuple(sorted(ids)), grid_dims=(grid_x, grid_y, 1), block_dims=(threads, 1, 1),
             vector_width=vector, shared_bytes=shared, vmem_bytes=vmem, barrier_guarded=True,
             reduction_stage=spec, register_estimate=regs)
         stages.append(stage)
@@ -379,6 +426,11 @@ def schedule_program(program, target):
             reserve(k)
         external.update(run_keys)
     if after:
+        if not pallas:
+            for key, rank in rankings.items():
+                workspace[rank.buffer] = ("i32", (rank.tiles + 2) * (rank.experts + 1))
+                append("histogram", (), program.reduction_type(threads_per_group=threads),
+                       _Dispatch(imports=(key,), histogram=key))
         ids = closure(k for j in after for k in deps[j]) | set(after)
         append("scatter_runs", ids, program.reduction_type(threads_per_group=threads),
                _Dispatch((), tuple(sorted(external)), None, tuple(partials), tuple(after)))
@@ -392,7 +444,7 @@ def schedule_program(program, target):
     return SubgraphSchedule(program, target, d, values, tuple(bindings.values()),
                             {k: (first[k], last[k]) for k in first}, tuple(levels), vector,
                             tuple(stages), max(s.shared_bytes for s in stages),
-                            vmem, regs, key, tuple(dispatches), workspace, exported)
+                            vmem, regs, key, tuple(dispatches), workspace, exported, rankings, ranking_bytes)
 
 
 def make_kernel(s, source, entry_points, metadata):
@@ -780,6 +832,36 @@ class _CEmitter:
         self.end()
         self.end()
 
+    def histogram(self, src):
+        """One group owns the scan. Each thread accumulates disjoint bins."""
+        plan = self.s.rankings[src]
+        bins = plan.experts + 1
+        width = plan.routes // self.d["m"]
+        keys = "work_" + self.s.exported_buffers[src]
+        buf = "work_" + plan.buffer
+        storage = "threadgroup" if self.metal else "__shared__"
+        self.put(f"{storage} int totals[{bins}];")
+        self.begin(f"for (int e = tid; e < {bins}; e += {self.threads})")
+        self.put("int count = 0;")
+        self.begin(f"for (int t = 0; t < {plan.tiles}; ++t)")
+        self.put(f"{buf}[t * {bins} + e] = count;")
+        self.begin(f"for (int i = t * {_ROUTE_TILE}; i < (t + 1) * {_ROUTE_TILE} "
+                   f"&& i < int(active_M) * {width}; ++i)")
+        self.put(f"count += ({keys}[i] == e);")
+        self.end()
+        self.end()
+        self.put("totals[e] = count;")
+        self.put(f"{buf}[{plan.tiles * bins} + e] = count;")
+        self.end()
+        self.put(self.sync)
+        self.begin("if (tid == 0)")
+        self.put("int start = 0;")
+        self.begin(f"for (int e = 0; e < {bins}; ++e)")
+        self.put(f"{buf}[{(plan.tiles + 1) * bins} + e] = start;")
+        self.put("start += totals[e];")
+        self.end()
+        self.end()
+
     def scan(self, n, partial=False):
         axes = self.v[n.out].axes
         width = self.d[n.axis]
@@ -788,21 +870,33 @@ class _CEmitter:
             self.put(f"int pos = row * {width} + j;")
             buf = self.s.exported_buffers[n.src]
             self.put(f"int key = work_{buf}[pos];")
-            if n.out in self.slots:
-                self.put("int rank = 0;")
-            if n.run_start in self.slots:
-                self.put("int start = 0;")
-            if n.run_length in self.slots:
-                self.put("int count = 0;")
-            self.begin(f"for (int i = 0; i < int(active_M) * {width}; ++i)")
-            self.put(f"int other = work_{buf}[i];")
-            if n.out in self.slots:
-                self.put("rank += (other < key || (other == key && i < pos));")
-            if n.run_start in self.slots:
-                self.put("start += (other < key);")
-            if n.run_length in self.slots:
-                self.put("count += (other == key);")
-            self.end()
+            plan = self.s.rankings.get(n.src)
+            if plan:
+                bins = plan.experts + 1
+                hist = "work_" + plan.buffer
+                if n.run_length in self.slots:
+                    self.put(f"int count = {hist}[{plan.tiles * bins} + key];")
+                if n.run_start in self.slots or n.out in self.slots:
+                    self.put(f"int start = {hist}[{(plan.tiles + 1) * bins} + key];")
+                if n.out in self.slots:
+                    self.put(f"int tile = pos / {_ROUTE_TILE};")
+                    self.put(f"int rank = start + {hist}[tile * {bins} + key];")
+                    self.begin(f"for (int i = tile * {_ROUTE_TILE}; i < pos; ++i)")
+                    self.put(f"rank += (work_{buf}[i] == key);")
+                    self.end()
+            else:
+                for key, var in ((n.out, "rank"), (n.run_start, "start"), (n.run_length, "count")):
+                    if key in self.slots:
+                        self.put(f"int {var} = 0;")
+                self.begin(f"for (int i = 0; i < int(active_M) * {width}; ++i)")
+                self.put(f"int other = work_{buf}[i];")
+                if n.out in self.slots:
+                    self.put("rank += (other < key || (other == key && i < pos));")
+                if n.run_start in self.slots:
+                    self.put("start += (other < key);")
+                if n.run_length in self.slots:
+                    self.put("count += (other == key);")
+                self.end()
             for key, var in ((n.out, "rank"), (n.run_start, "start"), (n.run_length, "count")):
                 if key in self.slots:
                     self.put(f"{self.local(key, 'j')} = {var};")
@@ -1026,6 +1120,9 @@ class _CEmitter:
         group = "tg" if self.metal else "blockIdx"
         self.put(f"int row = int({group}.x);")
         self.put(f"if (active_M > {self.d['m']}u || row >= int(active_M)) return;")
+        if dispatch.histogram:
+            self.histogram(dispatch.histogram)
+            return self.function(name)
         if dispatch.partial is not None:
             self.put(f"int part = int({group}.y);")
         ids = stage.op_ids

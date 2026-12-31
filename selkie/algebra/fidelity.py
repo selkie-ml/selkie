@@ -459,6 +459,118 @@ def _typing_codes(node: StochasticNode, nodes: dict[str, StochasticNode], *,
     return tuple(dict.fromkeys(errors))
 
 
+def _ordered_stores(order):
+    """Last writer per byte. A uniform subtree needs just one assignment."""
+    bounds = defaultdict(set)
+    for node in order:
+        for span in node.state_writes:
+            bounds[span.slot_id].update((span.offset, span.offset + span.nbytes))
+    # Only write boundaries matter. Full replacements always hit the root.
+    edges = {slot: sorted(points) for slot, points in bounds.items()}
+    trees = {slot: {1: None} for slot in edges}
+
+    def visit(tree, points, index, lo, hi, start, end, writer, found):
+        if points[hi] <= start or end <= points[lo]:
+            return
+        if writer is not None and start <= points[lo] and points[hi] <= end:
+            tree[index] = writer
+            return
+        if index in tree:
+            if writer is None:
+                if tree[index] is not None:
+                    found.add(tree[index])
+                return
+            tree[2 * index] = tree[2 * index + 1] = tree.pop(index)
+        mid = (lo + hi) // 2
+        visit(tree, points, 2 * index, lo, mid, start, end, writer, found)
+        visit(tree, points, 2 * index + 1, mid, hi, start, end, writer, found)
+
+    def reaching(node, read):
+        points = edges.get(read.slot_id)
+        if not points:
+            return ()
+        found = set()
+        visit(trees[read.slot_id], points, 1, 0, len(points) - 1,
+              read.offset, read.offset + read.nbytes, None, found)
+        return (name for _, name in sorted(found))
+
+    # Store source ordinals even if visits are processed in a different
+    # order. Parent order is part of the diagnostic and descriptor contract.
+    ordinal = {n.node_id: i for i, n in enumerate(order)}
+
+    def publish(node):
+        for j, span in enumerate(node.state_writes):
+            points = edges[span.slot_id]
+            visit(trees[span.slot_id], points, 1, 0, len(points) - 1,
+                  span.offset, span.offset + span.nbytes, ((ordinal[node.node_id], j), node.node_id), None)
+
+    return reaching, publish
+
+
+def _ambiguous_stores(order):
+    """Sweep byte intervals with bit sets of active and shadowed writes.
+
+    Explicit reverse edges can make the combined visit/ancestry relation
+    non-transitive. Even a shadowed store may therefore shadow another.
+    """
+    bits = {n.node_id: 1 << i for i, n in enumerate(order)}
+    ancestors = {}
+    writers = defaultdict(list)
+    for node in order:
+        prior = 0
+        for parent in node.parents:
+            prior |= bits[parent] | ancestors[parent]
+        ancestors[node.node_id] = prior
+        for span in node.state_writes:
+            writers[span.slot_id].append((node, span.offset, span.offset + span.nbytes))
+
+    def before(a, b):
+        return (bits[a.node_id] & ancestors[b.node_id]
+                or (a.visit_id < b.visit_id and not bits[b.node_id] & ancestors[a.node_id]))
+
+    # Cache one dominance mask per write, never per (reader, writer) pair.
+    masks = {}
+
+    def reaching(node, read):
+        stores = writers[read.slot_id]
+        events = []
+        start, end = read.offset, read.offset + read.nbytes
+        for i, (writer, lo, hi) in enumerate(stores):
+            if writer is node or hi <= start or end <= lo or before(node, writer):
+                continue
+            hidden = 0
+            if before(writer, node):
+                key = (read.slot_id, writer.node_id)
+                if key not in masks:
+                    masks[key] = sum(1 << j for j, (other, _, _) in enumerate(stores)
+                                     if before(other, writer))
+                hidden = masks[key]
+            events.append((max(start, lo), i, hidden))
+            events.append((min(end, hi), i, 0))
+        # Range union tree keeps the OR of all active shadow masks in
+        # O(log W) updates per boundary, including overlapping partial writes.
+        size = len(stores)
+        tree = [0] * (2 * size)
+        active = result = 0
+        previous = start
+        for pos, i, hidden in sorted(events):
+            if previous < pos:
+                result |= active & ~tree[1]
+                previous = pos
+            active ^= 1 << i
+            k = size + i
+            tree[k] = hidden
+            while k > 1:
+                k //= 2
+                tree[k] = tree[2 * k] | tree[2 * k + 1]
+        while result:
+            bit = result & -result
+            yield stores[bit.bit_length() - 1][0].node_id
+            result ^= bit
+
+    return reaching
+
+
 @dataclass(frozen=True, slots=True)
 class StochasticTransitionDAG:
     """A finite graph with one shared approximation budget across its outputs."""
@@ -491,41 +603,27 @@ class StochasticTransitionDAG:
             return
         nodes = {node.node_id: node for node in self.nodes}
 
-        ancestors: dict[str, set[str]] = {}
-        writers = defaultdict(list)
-        for node in order:
-            prior = set(node.parents)
-            for parent in node.parents:
-                prior.update(ancestors[parent])
-            ancestors[node.node_id] = prior
-            for span in node.state_writes:
-                writers[span.slot_id].append((node, span.offset, span.offset + span.nbytes))
-
-        def before(a: StochasticNode, b: StochasticNode) -> bool:
-            return (a.node_id in ancestors[b.node_id]
-                    or (a.visit_id < b.visit_id and b.node_id not in ancestors[a.node_id]))
-
-        for node in order:
+        # A monotone chain needs no sorting. Within a visit require an
+        # explicit edge between consecutive nodes to prove total order.
+        ordered = all(a.visit_id < b.visit_id or
+                      (a.visit_id == b.visit_id and a.node_id in b.parents)
+                      for a, b in zip(order, order[1:]))
+        sweep = order
+        if not ordered and len({n.visit_id for n in order}) == len(order):
+            # A topological traversal can emit unrelated later visits first.
+            ordered = all(nodes[p].visit_id < n.visit_id for n in order for p in n.parents)
+            if ordered:
+                sweep = sorted(order, key=lambda n: n.visit_id)
+        if ordered:
+            reaching, publish = _ordered_stores(order)
+        else:
+            reaching = _ambiguous_stores(order)
+        for node in sweep:
             parents = dict.fromkeys(node.parents)
             for read in node.state_reads:
-                start, end = read.offset, read.offset + read.nbytes
-                possible = [(writer, lo, hi) for writer, lo, hi in writers[read.slot_id]
-                            if writer is not node and not before(node, writer) and lo < end and start < hi]
-                for writer, lo, hi in possible:
-                    if writer.node_id in parents:
-                        continue
-                    # Remove only bytes provably overwritten between this
-                    # writer and the reader. Unordered stores may both reach it.
-                    gaps = [(max(start, lo), min(end, hi))]
-                    for other, left, right in possible:
-                        if not (before(writer, other) and before(other, node)):
-                            continue
-                        gaps = [(a, b) for x, y in gaps
-                                for a, b in ((x, min(y, left)), (max(x, right), y)) if a < b]
-                        if not gaps:
-                            break
-                    if gaps:
-                        parents[writer.node_id] = None
+                parents.update(dict.fromkeys(reaching(node, read)))
+            if ordered:
+                publish(node)
             if tuple(parents) != node.parents:
                 nodes[node.node_id] = replace(node, parents=tuple(parents))
         object.__setattr__(self, "nodes", tuple(nodes.values()))

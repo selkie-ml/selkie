@@ -8,7 +8,7 @@ from math import prod
 from textwrap import indent
 
 from .common import (
-    PALLAS_TPU_V6E, _view_coords, _xor_address, make_kernel, schedule_program, shape_of, strides,
+    PALLAS_TPU_V6E, _ROUTE_TILE, _view_coords, _xor_address, make_kernel, schedule_program, shape_of, strides,
 )
 
 
@@ -90,6 +90,54 @@ def stable_rank(x, active, spans):
     if spans:
         return count(precedes), count(ids < ids[:, None]), count(ids == ids[:, None])
     return count(precedes)
+"""
+
+_TILED_RANK = """
+def tiled_rank(x, active, spans, experts, tile):
+    # The selection sentinel sorts after all valid keys. Never use its
+    # original int32 value as an index. Inactive lanes update no bin.
+    valid = jnp.broadcast_to(active[:, None], x.shape)
+    keys = jnp.where(valid, jnp.minimum(x, experts), -1).reshape(-1)
+    ids = jnp.pad(keys, (0, -keys.size % tile), constant_values=-1).reshape(-1, tile)
+    bins = jnp.arange(experts, dtype=jnp.int32)
+    # Keep the sentinel separate so a 128-wide histogram stays one tile wide.
+    state = (jnp.zeros((ids.shape[0], experts), dtype=jnp.int32),
+             jnp.zeros(ids.shape[0], dtype=jnp.int32))
+
+    def step(state, lane):
+        counts, missing = state
+        match = lane[:, None] == bins
+        earlier = jnp.sum(jnp.where(match, counts, 0), axis=1, dtype=jnp.int32)
+        absent = lane == experts
+        updated = counts + match.astype(jnp.int32), missing + absent.astype(jnp.int32)
+        return updated, jnp.where(absent, missing, earlier)
+
+    # Scan one lane of every tile at a time. No route-by-route matrix.
+    if getattr(jnp, 'bfloat16', jnp.float32) != jnp.float32:
+        from jax import lax
+        state, offsets = lax.scan(step, state, ids.T)
+    else:
+        local = []
+        for lane in ids.T:
+            state, earlier = step(state, lane)
+            local.append(earlier)
+        offsets = jnp.stack(local)
+    hist, missing = state
+    ends = jnp.cumsum(hist, axis=0, dtype=jnp.int32)
+    missing_ends = jnp.cumsum(missing, dtype=jnp.int32)
+    counts = ends[-1]
+    starts = jnp.cumsum(counts, dtype=jnp.int32) - counts
+    t = jnp.arange(keys.size, dtype=jnp.int32) // tile
+    e = jnp.clip(keys, 0, experts - 1)
+    absent = keys == experts
+    before = jnp.where(absent, missing_ends[t] - missing[t], ends[t, e] - hist[t, e])
+    start = jnp.where(absent, jnp.sum(counts, dtype=jnp.int32), starts[e])
+    rank = start + before + offsets.T.reshape(-1)[:keys.size]
+    def result(a):
+        return jnp.where(valid, a.reshape(x.shape), 0)
+    if spans:
+        return result(rank), result(start), result(jnp.where(absent, missing_ends[-1], counts[e]))
+    return result(rank)
 """
 
 _NIBBLES = """
@@ -426,6 +474,9 @@ class _Emitter:
         index = src.index(n.axis)
         op, x = n.op, _ref(n.src)
         if op == "expert_runs":
+            plan = self.s.rankings.get(n.src)
+            if plan:
+                return f"tiled_rank({x}, valid, {bool(n.run_start)}, {plan.experts}, {_ROUTE_TILE})"
             return f"stable_rank({x}, valid, {bool(n.run_start)})"
         x = self.compute(n.src)
         if op == "prefix_scan":
@@ -535,7 +586,10 @@ class _Emitter:
             helpers.append(_SPLIT)
         if self.kinds & {"topk", "argmax"}:
             helpers.append(_TOPK)
-        if "expert_runs" in self.kinds:
+        if self.s.rankings:
+            helpers.append(_TILED_RANK)
+        if any(getattr(n, "op", "") == "expert_runs" and n.src not in self.s.rankings
+               for n in self.ops):
             helpers.append(_RANK)
         if set(_PACKED) & dtypes:
             helpers.append(_NIBBLES)
@@ -578,5 +632,6 @@ def emit_pallas(program, target=PALLAS_TPU_V6E):
                     padded_m=emitter.padded_m, padded_k=padded_k,
                     num_tiles=(emitter.padded_m // emitter.tile_m) * (padded_k // emitter.tile_k),
                     unpad_bounds=emitter.bounds, block_shapes=emitter.blocks,
+                    ranking_bytes=s.ranking_bytes,
                     vmem_bytes=s.vmem_bytes, vmem_limit_bytes=s.target.vmem_limit_bytes)
     return make_kernel(s, source, entry_points=(name,), metadata=metadata)

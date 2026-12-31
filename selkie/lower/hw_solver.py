@@ -841,14 +841,14 @@ def _padding(sp, law, a, k):
     return next(i * vec for i in range(1, slots + 1) if gcd(stride + i, slots) == 1)
 
 
-def _candidate(hw, profile, q, a, rejected, split):
+def _candidate(hw, profile, q, a, rejected, split, panel_width=64):
     e, sync, mem = hw.execution, hw.sync, hw.memory
     sp, cache = mem.scratchpad(), mem.outer_cache()
     dma = _uses_dma(hw)
     single = _spill_sensitive(e)
     qm, qn, qk = _tile_quanta(a)
     m = _round_up(min(q.M, 64), qm)
-    n = _round_up(min(q.N, 64), qn)
+    n = _round_up(min(q.N, panel_width), qn)
     law, k, pad, live, cap = _staging(hw, q, a, dma, single, m, n, qk)
     if dma and sp is not None and law.mode == "vmem_dma_double_buf":
         # Prefer overlap, then the longest aligned K step and widest N panel.
@@ -928,8 +928,20 @@ def solve_hardware_plan(profile_or_hw: TargetProfile | HardwareKnowledge,
         splits = [s for s in query.split_k_candidates if _legal_split(hw.execution, query, a, s)]
         if not splits:
             failures.add("G5_SPLIT_K_LEGAL")
-        for split in splits:
-            plan = _candidate(hw, profile, query, a, rejected, split)
+        # Try to fill the machine without partials first. DMA already
+        # searches aligned panels inside its staging budget.
+        qm, qn, _ = _tile_quanta(a)
+        grid = ceil(query.M / _round_up(min(query.M, 64), qm)) * ceil(query.N / _round_up(64, qn))
+        widths = [64]
+        # Narrow tiles replicate input traffic and reduce column reuse.
+        # Search full panels only at severe underfill. The occupancy model
+        # counts a short tail as a whole group, overstating its benefit.
+        if 1 in splits and not _uses_dma(hw) and 4 * grid <= hw.execution.cores:
+            widths.extend(n for n in (32, 16, 8) if n < query.N and n % qn == 0 and query.N % n == 0)
+        candidates = [(1, n) for n in widths] if 1 in splits else []
+        candidates.extend((s, 64) for s in splits if s != 1)
+        for split, width in candidates:
+            plan = _candidate(hw, profile, query, a, rejected, split, width)
             failed = [name for name, ok in plan.guardrails if not ok]
             if failed:
                 failures.update(failed)
