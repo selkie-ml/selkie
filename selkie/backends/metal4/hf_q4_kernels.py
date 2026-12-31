@@ -1152,7 +1152,7 @@ kernel void {name}(
         simd = not self.use_nax and panel == 64
         if wide:
             panel = 64
-            tile = 128 if nax and self.rows > 64 else 64
+            tile = 64
         groups = 1 if head else (self.rows + tile - 1)//tile
         split_k = 1
         if (nax or simd) and not wide and not head and k % 256 == 0:
