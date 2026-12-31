@@ -838,6 +838,50 @@ def emit_flash_decoding_kernel(arch: str, h: int, kv: int, hd: int, *, splits: i
     return _source(arch, pdl_overlap, _flash("bf16" if kv_codec == "bf16" else "fp8", o_gate, dims))
 
 
+def emit_flash_singletons(arch, h, kv):
+    """Empty prefix, BF16 KV, D=128. Grid (H,M), M <= split count."""
+    _check(arch, False, h, kv)
+    verify_cuda_flash(h, kv, 128, "bf16")
+    return _source(arch, False, f"constexpr int H={h}, KV={kv};\n" + r"""
+extern "C" __global__ void selkie_flash_singletons(const float* q,
+        const __nv_bfloat16* k, const __nv_bfloat16* v, float* out) {
+    int lane = threadIdx.x, head = blockIdx.x, row = blockIdx.y;
+    int dst = (row*H+head)*128 + 4*lane;
+    float query[4], num[4]={};
+    #pragma unroll
+    for (int j=0;j<4;++j) query[j]=q[dst+j];
+    const float neg_inf = __uint_as_float(0xff800000u);
+    float peak=neg_inf, mass=0.f;
+    // For L<=S the nonempty partitions in ascending split order are
+    // exactly tokens 0..L-1. Keep the singleton and merge fences separate.
+    for (int t=0;t<=row;++t) {
+        int src = (t*KV+head/(H/KV))*128 + 4*lane;
+        float dot=0.f;
+        #pragma unroll
+        for (int j=0;j<4;++j) dot=fmaf(query[j],float(k[src+j]),dot);
+        float score=selkie_warp_sum(dot)*rsqrtf(128.f);
+        float single=fmax_nan(neg_inf,score);
+        float alpha=flash_weight(neg_inf,single), p=flash_weight(score,single);
+        float weight=0.f*alpha+p;
+        if (weight==0.f) continue;
+        float next=fmax_nan(peak,single);
+        float a=flash_weight(peak,next), b=flash_weight(single,next);
+        // Match the split merge on Ada. Round the incoming product first,
+        // then fuse the running accumulator's rescale with the addition.
+        mass=fmaf(mass,a,__fmul_rn(weight,b));
+        #pragma unroll
+        for (int j=0;j<4;++j) {
+            float part=fmaf(p,float(v[src+j]),0.f*alpha);
+            num[j]=fmaf(num[j],a,__fmul_rn(part,b));
+        }
+        peak=next;
+    }
+    #pragma unroll
+    for (int j=0;j<4;++j) out[dst+j]=mass==0.f ? 0.f : num[j]/mass;
+}
+""")
+
+
 _QWEN_DELTA = r"""
 // One block of 32 per value row, per batch. State [B,Hv,Dv,Dk].
 // Candidate inputs and journal are token-major [B,M,heads,channels].

@@ -1,0 +1,1019 @@
+"""Single-sequence CUDA inference. All mutable device state belongs to an episode."""
+from __future__ import annotations
+
+from contextlib import ExitStack
+import ctypes as ct
+from dataclasses import dataclass
+import json
+import math
+import mmap
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+from threading import RLock
+
+import numpy as np
+
+from selkie.pack import pack_q4_g64
+
+
+@dataclass(frozen=True)
+class _Decoder:
+    layers: int
+    heads: int
+    kv_heads: int
+    head_dim: int
+    eps: float
+    theta: float
+    scaling: float | tuple[float, ...]
+    shapes: dict[str, tuple[int, ...]]
+    width: int
+    ffn: int
+    group_size: int = 0
+
+
+def _unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate checkpoint JSON key")
+    return obj
+
+
+def _float32(a: np.ndarray) -> np.ndarray:
+    if a.dtype == np.uint16:
+        return (a.astype(np.uint32) << 16).view(np.float32)
+    return a.astype(np.float32, copy=False)
+
+
+def _cast(a: np.ndarray, bf16: bool) -> np.ndarray:
+    dtype = np.uint16 if bf16 else np.float16
+    if a.dtype == dtype:
+        return a
+    x = _float32(a)
+    if not bf16:
+        return x.astype(np.float16)
+    bits = x.view(np.uint32)
+    # Round to nearest even and keep NaNs distinct from infinity.
+    rounded = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
+    rounded[np.isnan(x)] = 0x7fc0
+    return rounded
+
+
+def _pack_panel(a: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Four adjacent output rows per uint4, with one FP16 scale/bias pair per group."""
+    n, k = a.shape
+    if n % 4 or k % 64:
+        raise ValueError("Q4 panels require N divisible by 4 and K divisible by 64")
+    codes, scale, bias = pack_q4_g64(_float32(a))
+    pairs = np.stack((scale, bias), -1).view(np.uint32)
+    return tuple(x.reshape(n // 4, 4, -1).transpose(0, 2, 1).copy() for x in (codes, pairs))
+
+
+# AutoAWQ GEMM stores even columns first. Index by logical output column.
+_AWQ_SHIFTS = (0, 4, 1, 5, 2, 6, 3, 7)
+
+
+def _dequant_awq(qweight: np.ndarray, qzeros: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """Host reference in [K, N] order."""
+    def unpack(words):
+        codes = (words.view(np.uint32)[..., None] >> (4 * np.array(_AWQ_SHIFTS))) & 15
+        return codes.reshape(len(words), -1).astype(np.float32)
+
+    q = unpack(qweight).reshape(len(scales), -1, scales.shape[1])
+    return ((q - unpack(qzeros)[:, None]) * _float32(scales)[:, None]).reshape(len(qweight), -1)
+
+
+def _shards(path: Path, shapes: dict):
+    """Validate all headers and file boundaries before allocating any device weights."""
+    index = path / "model.safetensors.index.json"
+    if index.exists():
+        index_data = json.loads(index.read_bytes(), object_pairs_hook=_unique)
+        files = index_data.get("weight_map") if isinstance(index_data, dict) else None
+        if (not isinstance(files, dict) or files.keys() != shapes.keys()
+                or not all(isinstance(name, str) for name in files.values())):
+            raise ValueError("weight index does not match config.json")
+        names = sorted(set(files.values()))
+    else:
+        files = None
+        names = [p.name for p in path.glob("*.safetensors")]
+        if len(names) != 1:
+            raise ValueError("provide a single .safetensors file or model.safetensors.index.json")
+    types = {"BF16": np.uint16, "F16": np.float16, "F32": np.float32, "I32": np.int32}
+    seen, shards = set(), {}
+    for name in names:
+        shard = path / name
+        if (Path(name).name != name or "\\" in name or not name.endswith(".safetensors")
+                or shard.resolve().parent != path.resolve()):
+            raise ValueError("invalid safetensors shard name")
+        with shard.open("rb") as f:
+            length = os.fstat(f.fileno()).st_size
+            size = int.from_bytes(f.read(8), "little")
+            if not 2 <= size <= min(100_000_000, length - 8):
+                raise ValueError(f"invalid safetensors header length in {name}")
+            header = json.loads(f.read(size), object_pairs_hook=_unique)
+        if not isinstance(header, dict):
+            raise ValueError(f"invalid safetensors header in {name}")
+        metadata = header.pop("__metadata__", {})
+        if not isinstance(metadata, dict) or not all(isinstance(v, str) for v in metadata.values()):
+            raise ValueError(f"invalid safetensors metadata in {name}")
+        for key, info in header.items():
+            if (not isinstance(info, dict) or not isinstance(info.get("dtype"), str)
+                    or not isinstance(info.get("shape"), list)
+                    or not isinstance(info.get("data_offsets"), list) or len(info["data_offsets"]) != 2
+                    or not all(type(i) is int for i in info["data_offsets"])):
+                raise ValueError(f"invalid safetensors entry {key} in {name}")
+        entries = shards[shard] = []
+        offset = 0
+        for key, info in sorted(header.items(), key=lambda item: item[1]["data_offsets"]):
+            start, end = info["data_offsets"]
+            dtype = types.get(info["dtype"])
+            if (key not in shapes or key in seen or (files is not None and files[key] != name)
+                    or dtype is None or (dtype == np.int32) != key.endswith((".qweight", ".qzeros"))
+                    or (key.endswith(".scales") and dtype == np.float32)
+                    or not all(type(i) is int for i in info["shape"]) or tuple(info["shape"]) != shapes[key]
+                    or start != offset
+                    or end - start != np.dtype(dtype).itemsize * math.prod(shapes[key])
+                    or end + size + 8 > length):
+                raise ValueError(f"unsupported or invalid safetensors entry {key} in {name}")
+            entries.append((key, dtype, 8 + size + start))
+            offset = end
+            seen.add(key)
+        if offset + size + 8 != length:
+            raise ValueError(f"unexpected trailing data in {name}")
+    if shapes.keys() - seen:
+        raise ValueError(f"checkpoint is missing {min(shapes.keys() - seen)}")
+    return shards
+
+
+def _awq_panel(n: int, k: int) -> bool:
+    return n % 4 == 0 and k % 8 == 0
+
+
+def _upload_awq(driver, cfg: _Decoder, key: str, a: np.ndarray) -> int:
+    """Repack each component independently, including when split across shards."""
+    prefix, kind = key.rsplit(".", 1)
+    k, words = cfg.shapes[prefix + ".qweight"]
+    n = words * 8
+    if not _awq_panel(n, k):
+        return driver.upload(a)
+    mode = ("qweight", "qzeros", "scales").index(kind)
+    cols = k // 8 if mode == 0 else k // cfg.group_size
+    count = (n // 4) * cols
+    dst = driver.alloc(count * (16, 4, 8)[mode], driver.stack)
+    with ExitStack() as staging:
+        src = driver.upload(a, staging)
+        driver.launch("repack_awq", _ceil(count, 256), 256, (src, dst), (n, cols, mode))
+        driver.sync()
+    return dst
+
+
+def load_weights(driver, path: Path, cfg: _Decoder, bf16: bool, q4: bool) -> dict[str, int]:
+    weights = {}
+    shards = _shards(path, cfg.shapes)
+    if cfg.group_size:
+        driver.load_kernels(cfg, bf16)
+    for shard, entries in shards.items():
+        with shard.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            for key, dtype, offset in entries:
+                a = np.ndarray(cfg.shapes[key], dtype=dtype, buffer=data, offset=offset)
+                if cfg.group_size and key.endswith((".qweight", ".qzeros", ".scales")):
+                    weights[key] = _upload_awq(driver, cfg, key, a if dtype == np.int32 else _cast(a, bf16))
+                elif q4 and key.endswith("_proj.weight"):
+                    codes, pairs = _pack_panel(a)
+                    weights[key] = driver.upload(codes)
+                    weights[key + ".pairs"] = driver.upload(pairs)
+                    del codes, pairs
+                else:
+                    weights[key] = driver.upload(a if dtype == np.int32 else _cast(a, bf16))
+                del a
+    weights.setdefault("lm_head.weight", weights["model.embed_tokens.weight"])
+    freq = cfg.theta ** (-np.arange(0, cfg.head_dim, 2, dtype=np.float32) / cfg.head_dim)
+    if isinstance(cfg.scaling, tuple):
+        factor, low, high, context = cfg.scaling
+        blend = np.clip((context * freq / (2 * math.pi) - low) / (high - low), 0, 1)
+        freq *= blend + (1 - blend) / factor
+    weights["freq"] = driver.upload(freq.astype(np.float32))
+    return weights
+
+
+_P, _Z, _ref = ct.c_void_p, ct.c_size_t, ct.byref
+
+
+def _library(*names: str) -> ct.CDLL:
+    for name in names:
+        try:
+            return ct.CDLL(name)
+        except OSError:
+            pass
+    raise OSError(f"cannot load {names[0]}")
+
+
+def _check(fn, *args):
+    status = fn(*args)
+    if status:
+        raise RuntimeError(f"{fn.__name__} returned {status}")
+
+
+def _compile(source: str, major: int, minor: int) -> bytes:
+    """Compile in memory when possible. No host executable or shared object is built."""
+    cc = major * 10 + minor
+    targets = [f"sm_{cc}a" if cc in (100, 103) else f"sm_{cc}"]
+    if major == 10:
+        targets.append("sm_100")
+    targets.append(f"compute_{min(cc, 89)}")
+    root = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda"))
+    try:
+        rtc = _library("libnvrtc.so.13", str(root / "lib64/libnvrtc.so.13"), "libnvrtc.so.12")
+    except OSError:
+        rtc = None
+    errors = []
+    for target in targets:
+        ptx = target.startswith("compute")
+        if rtc:
+            prog = _P()
+            _check(rtc.nvrtcCreateProgram, _ref(prog), source.encode(), b"serve.cu", 0, None, None)
+            try:
+                opts = (ct.c_char_p * 3)(b"--std=c++17", f"-I{root}/include".encode(),
+                                         f"--gpu-architecture={target}".encode())
+                if not rtc.nvrtcCompileProgram(prog, len(opts), opts):
+                    kind = "PTX" if ptx else "CUBIN"
+                    size = _Z()
+                    _check(getattr(rtc, f"nvrtcGet{kind}Size"), prog, _ref(size))
+                    buf = ct.create_string_buffer(size.value)
+                    _check(getattr(rtc, f"nvrtcGet{kind}"), prog, buf)
+                    return buf.raw
+                size = _Z()
+                _check(rtc.nvrtcGetProgramLogSize, prog, _ref(size))
+                log = ct.create_string_buffer(size.value)
+                _check(rtc.nvrtcGetProgramLog, prog, log)
+                errors.append(log.value.decode(errors="replace"))
+            finally:
+                _check(rtc.nvrtcDestroyProgram, _ref(prog))
+        nvcc = shutil.which("nvcc") or root / "bin/nvcc"
+        if Path(nvcc).is_file():
+            with tempfile.TemporaryDirectory() as tmp:
+                src, out = Path(tmp, "serve.cu"), Path(tmp, "serve.ptx" if ptx else "serve.cubin")
+                src.write_text(source)
+                result = subprocess.run([nvcc, "-ptx" if ptx else "-cubin", "-O3", "-std=c++17",
+                                         f"-arch={target}", src, "-o", out], capture_output=True, text=True,
+                                        env=dict(os.environ, TMPDIR=tmp))
+                if not result.returncode:
+                    return out.read_bytes()
+                errors.append(result.stderr)
+    raise RuntimeError("CUDA compilation failed: " + ("\n".join(errors) or "install nvcc or NVRTC"))
+
+
+class _Blas:
+    """Column-major Y[N,T] = W[K,N]^T X[K,T], with FP32 accumulation."""
+    def __init__(self, stack: ExitStack, bf16: bool):
+        self.lib = lib = _library("libcublasLt.so.13", "/usr/local/cuda/lib64/libcublasLt.so.13",
+                                  "libcublasLt.so.12")
+        self.stack, self.dtype = stack, 14 if bf16 else 2
+        self.handle, self.desc = _P(), _P()
+        _check(lib.cublasLtCreate, _ref(self.handle))
+        stack.callback(_check, lib.cublasLtDestroy, self.handle)
+        _check(lib.cublasLtMatmulDescCreate, _ref(self.desc), 68, 0)  # COMPUTE_32F, R_32F
+        stack.callback(_check, lib.cublasLtMatmulDescDestroy, self.desc)
+        _check(lib.cublasLtMatmulDescSetAttribute, self.desc, 3, _ref(ct.c_int(1)), _Z(4))
+        self.layouts = {}
+
+    def layout(self, rows, cols):
+        if (rows, cols) not in self.layouts:
+            layout = _P()
+            _check(self.lib.cublasLtMatrixLayoutCreate, _ref(layout), self.dtype, _Z(rows), _Z(cols), _Z(rows))
+            self.stack.callback(_check, self.lib.cublasLtMatrixLayoutDestroy, layout)
+            self.layouts[rows, cols] = layout
+        return self.layouts[rows, cols]
+
+    def gemm(self, stream, w, x, y, t, n, k) -> bool:
+        a, b, c = self.layout(k, n), self.layout(k, t), self.layout(n, t)
+        status = self.lib.cublasLtMatmul(self.handle, self.desc, _ref(ct.c_float(1)), _P(w), a, _P(x), b,
+                                        _ref(ct.c_float(0)), _P(y), c, _P(y), c, None, None, _Z(0), stream)
+        if status in (7, 8, 15):  # unsupported layout, architecture or algorithm
+            return False
+        if status:
+            raise RuntimeError(f"cublasLtMatmul returned {status}")
+        return True
+
+
+class Driver:
+    """One retained primary context and nonblocking stream per loaded model."""
+    def __init__(self, stack: ExitStack):
+        # Keep a stable owner for layouts created lazily after the adapter takes
+        # ownership of the outer stack with pop_all().
+        self.stack = stack = stack.enter_context(ExitStack())
+        self.lock = RLock()
+        self.lib = lib = _library("libcuda.so.1", "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+                                  "/usr/lib64-nvidia/libcuda.so.1", "libcuda.so")
+        _check(lib.cuInit, 0)
+        device = ct.c_int()
+        _check(lib.cuDeviceGet, _ref(device), 0)
+        self.ctx, self.stream = _P(), _P()
+        _check(lib.cuDevicePrimaryCtxRetain, _ref(self.ctx), device)
+        stack.callback(_check, lib.cuDevicePrimaryCtxRelease_v2, device)
+        self.bind()
+        _check(lib.cuStreamCreate, _ref(self.stream), 1)
+        stack.callback(_check, lib.cuStreamDestroy_v2, self.stream)
+
+        def attr(index):
+            value = ct.c_int()
+            _check(lib.cuDeviceGetAttribute, _ref(value), index, device)
+            return value.value
+
+        self.compute_major, self.compute_minor, self.sm_count = map(attr, (75, 76, 16))
+        self.free_mem, self.total_mem = self.memory()
+        self.functions = {}
+
+    def memory(self) -> tuple[int, int]:
+        free, total = _Z(), _Z()
+        _check(self.lib.cuMemGetInfo_v2, _ref(free), _ref(total))
+        return free.value, total.value
+
+    def bind(self):
+        _check(self.lib.cuCtxSetCurrent, self.ctx)
+
+    def load_kernels(self, cfg: _Decoder, bf16: bool):
+        src = _source(cfg.head_dim, bf16, cfg.group_size or 128)
+        binary = _compile(src, self.compute_major, self.compute_minor)
+        module = _P()
+        _check(self.lib.cuModuleLoadData, _ref(module), binary)
+        self.stack.callback(_check, self.lib.cuModuleUnload, module)
+        for name in _KERNELS:
+            fn = _P()
+            _check(self.lib.cuModuleGetFunction, _ref(fn), module, name.encode())
+            self.functions[name] = fn
+
+    def prepare(self, cfg: _Decoder, bf16: bool):
+        # Pageable uploads can return as soon as the driver has staged the bytes.
+        _check(self.lib.cuStreamSynchronize, None)
+        if not self.functions:
+            self.load_kernels(cfg, bf16)
+        try:
+            self.blas = _Blas(self.stack, bf16)
+        except (OSError, AttributeError, RuntimeError):
+            self.blas = None
+
+    def alloc(self, size: int, owner: ExitStack) -> int:
+        p = _P()
+        _check(self.lib.cuMemAlloc_v2, _ref(p), _Z(size))
+        owner.callback(_check, self.lib.cuMemFree_v2, p)
+        return p.value
+
+    def upload(self, a: np.ndarray, staging: ExitStack | None = None) -> int:
+        assert a.flags.c_contiguous
+        p = self.alloc(a.nbytes, staging if staging is not None else self.stack)
+        _check(self.lib.cuMemcpyHtoD_v2, _P(p), _P(a.ctypes.data), _Z(a.nbytes))
+        if staging is not None:
+            # The repack kernel runs on a nonblocking stream.
+            _check(self.lib.cuStreamSynchronize, None)
+        return p
+
+    def pinned(self, size: int, owner: ExitStack) -> int:
+        p = _P()
+        _check(self.lib.cuMemHostAlloc, _ref(p), _Z(size), 0)
+        owner.callback(_check, self.lib.cuMemFreeHost, p)
+        return p.value
+
+    def write(self, dst: int, src: int, size: int):
+        _check(self.lib.cuMemcpyHtoDAsync_v2, _P(dst), _P(src), _Z(size), self.stream)
+
+    def read(self, dst: int, src: int, size: int):
+        _check(self.lib.cuMemcpyDtoHAsync_v2, _P(dst), _P(src), _Z(size), self.stream)
+        self.sync()
+
+    def sync(self):
+        _check(self.lib.cuStreamSynchronize, self.stream)
+
+    def wipe(self, p: int, size: int):
+        _check(self.lib.cuMemsetD32Async, _P(p), 0, _Z(size // 4), self.stream)
+        self.sync()
+
+    def launch(self, name: str, blocks: int, threads: int, pointers: tuple, dims: tuple = ()):
+        args = [_P(p) for p in pointers] + [ct.c_float(v) if isinstance(v, float) else ct.c_int(v) for v in dims]
+        params = (_P * len(args))(*(ct.addressof(x) for x in args))
+        _check(self.lib.cuLaunchKernel, self.functions[name], blocks, 1, 1, threads, 1, 1, 0,
+               self.stream, params, None)
+
+    def capture(self, record, owner: ExitStack):
+        lib, graph, executable = self.lib, _P(), _P()
+        _check(lib.cuStreamBeginCapture_v2, self.stream, 1)
+        try:
+            try:
+                record()
+            finally:
+                _check(lib.cuStreamEndCapture, self.stream, _ref(graph))
+            instantiate = getattr(lib, "cuGraphInstantiateWithFlags", None) or lib.cuGraphInstantiate
+            _check(instantiate, _ref(executable), graph, ct.c_uint64(0))
+            owner.callback(_check, lib.cuGraphExecDestroy, executable)
+        finally:
+            if graph:
+                _check(lib.cuGraphDestroy, graph)
+        return executable
+
+    def replay(self, graph):
+        _check(self.lib.cuGraphLaunch, graph, self.stream)
+
+    def event(self, owner: ExitStack):
+        event = _P()
+        _check(self.lib.cuEventCreate, _ref(event), 0)
+        owner.callback(_check, self.lib.cuEventDestroy_v2, event)
+        _check(self.lib.cuEventRecord, event, self.stream)
+        return event
+
+    def elapsed_ms(self, start, end) -> float:
+        ms = ct.c_float()
+        _check(self.lib.cuEventSynchronize, end)
+        elapsed = getattr(self.lib, "cuEventElapsedTime_v2", None) or self.lib.cuEventElapsedTime
+        _check(elapsed, _ref(ms), start, end)
+        return ms.value
+
+
+_KERNELS = ("embed_lookup", "rmsnorm", "angles", "rope_kv_append", "attention", "merge",
+            "swiglu", "add_residual", "bias_add", "gemv", "gemm", "awq_gemv", "panel_gemv",
+            "expand_awq", "expand_panel", "argmax", "repack_awq", "awq_panel_gemv", "expand_awq_panel")
+
+_POINTWISE = r"""
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+using B = STORAGE;
+constexpr int LANES=32;
+__device__ float warp_sum(float v) {
+    #pragma unroll
+    for(int i=16;i;i/=2) v+=__shfl_xor_sync(0xffffffff,v,i);
+    return v;
+}
+__device__ int tid() { return blockIdx.x*blockDim.x+threadIdx.x; }
+
+extern "C" __global__ void embed_lookup(const B* w, const int* ids, B* x, int count, int d) {
+    int i=tid();
+    if(i<count) x[i]=w[size_t(ids[i/d])*d+i%d];
+}
+
+extern "C" __global__ void rmsnorm(const B* x, const B* w, B* y, int d, float eps) {
+    __shared__ float partial[8];
+    int t=threadIdx.x, base=blockIdx.x*d;
+    float sum=0;
+    for(int j=t;j<d;j+=256) {
+        float a=float(x[base+j]);
+        sum=fmaf(a,a,sum);
+    }
+    sum=warp_sum(sum);
+    if(!(t&31)) partial[t/32]=sum;
+    __syncthreads();
+    if(t<32) {
+        float var=warp_sum(t<8 ? partial[t] : 0.f);
+        if(!t) partial[0]=rsqrtf(var/d+eps);
+    }
+    __syncthreads();
+    for(int j=t;j<d;j+=256) y[base+j]=B(float(x[base+j])*partial[0]*float(w[j]));
+}
+
+extern "C" __global__ void angles(const float* freq, const int* slot, float2* table, int count) {
+    int i=tid();
+    if(i<count) {
+        float phase=float(slot[1]+i/(D/2))*freq[i%(D/2)];
+        sincosf(phase,&table[i].y,&table[i].x);
+    }
+}
+
+extern "C" __global__ void rope_kv_append(B* q, const B* k, const B* v, B* keys, B* values,
+        const float2* table, const int* slot, int T, int H, int KV, int cap) {
+    int i=tid(), r=i/((H+KV)*(D/2)), h=i/(D/2)%(H+KV), j=i%(D/2);
+    if(r>=T) return;
+    bool key=h>=H;
+    int src=key ? (r*KV+h-H)*D+j : (r*H+h)*D+j;
+    int dst=key ? ((h-H)*cap+slot[1]+r)*D+j : src;
+    const B* x=key ? k : q;
+    B* y=key ? keys : q;
+    float2 cs=table[r*(D/2)+j];
+    float a=float(x[src]), b=float(x[src+D/2]);
+    y[dst]=B(__fsub_rn(__fmul_rn(a,cs.x),__fmul_rn(b,cs.y)));
+    y[dst+D/2]=B(__fadd_rn(__fmul_rn(a,cs.y),__fmul_rn(b,cs.x)));
+    if(key) {
+        values[dst]=v[src];
+        values[dst+D/2]=v[src+D/2];
+    }
+}
+
+extern "C" __global__ void swiglu(B* gate, const B* up, int count) {
+    int i=tid();
+    if(i<count) {
+        float g=float(gate[i]);
+        gate[i]=B((g/(1.f+expf(-g)))*float(up[i]));
+    }
+}
+extern "C" __global__ void add_residual(B* x, const B* y, const B* bias, int count, int d) {
+    int i=tid();
+    if(i<count) x[i]=B(float(x[i])+(float(y[i])+(bias ? float(bias[i%d]) : 0.f)));
+}
+extern "C" __global__ void bias_add(B* y, const B* bias, int count, int d) {
+    int i=tid();
+    if(i<count) y[i]=B(float(y[i])+float(bias[i%d]));
+}
+extern "C" __global__ void argmax(const float* x, int* out, int n) {
+    __shared__ int idx[256];
+    int t=threadIdx.x, best=0;
+    for(int i=t;i<n;i+=256)
+        if(x[i]>x[best]) best=i;
+    idx[t]=best;
+    __syncthreads();
+    for(int step=128;step;step/=2) {
+        if(t<step) {
+            int a=idx[t], b=idx[t+step];
+            if(x[b]>x[a] || (x[b]==x[a] && b<a)) idx[t]=b;
+        }
+        __syncthreads();
+    }
+    if(!t) *out=idx[0];
+}
+"""
+
+# One warp owns one query and a contiguous interval of tokens. A causal
+# prefill writes directly to [T,H,D]. Decode writes ordered FP32 partials.
+_ATTENTION = r"""
+constexpr int ITEMS=(D+LANES-1)/LANES;
+extern "C" __global__ void attention(const B* q, const B* keys, const B* values,
+        const int* slot, B* out, float* parts, int T, int H, int KV, int cap, int splits) {
+    int warp=tid()/LANES, lane=tid()%LANES;
+    int h=warp%H, row=splits ? 0 : warp/H;
+    int begin=0, end=row+1;
+    if(splits) {
+        int len=slot[1]+1, s=warp/H, active=min(len,splits);
+        if(s>=active) return;
+        begin=int((long long)s*len/active);
+        end=int((long long)(s+1)*len/active);
+    } else if(row>=T) return;
+    int base=(row*H+h)*D, offset=(h/(H/KV))*cap*D;
+    float query[ITEMS]={}, num[ITEMS]={};
+    #pragma unroll
+    for(int j=0;j<ITEMS;++j) {
+        int c=lane+j*LANES;
+        if(c<D) query[j]=float(q[base+c]);
+    }
+    float peak=-3.402823466e38f, mass=0.f;
+    for(int t=begin;t<end;++t) {
+        int src=offset+t*D;
+        float dot=0.f;
+        #pragma unroll
+        for(int j=0;j<ITEMS;++j) {
+            int c=lane+j*LANES;
+            if(c<D) dot=fmaf(query[j],float(keys[src+c]),dot);
+        }
+        float score=warp_sum(dot)*rsqrtf(float(D));
+        float next=fmaxf(peak,score);
+        float a=expf(__fsub_rn(peak,next)), b=expf(__fsub_rn(score,next));
+        mass=__fadd_rn(__fmul_rn(mass,a),b);
+        #pragma unroll
+        for(int j=0;j<ITEMS;++j) {
+            int c=lane+j*LANES;
+            if(c<D) num[j]=fmaf(num[j],a,__fmul_rn(float(values[src+c]),b));
+        }
+        peak=next;
+    }
+    if(splits && !lane) {
+        parts[warp*(D+2)+D]=peak;
+        parts[warp*(D+2)+D+1]=mass;
+    }
+    #pragma unroll
+    for(int j=0;j<ITEMS;++j) {
+        int c=lane+j*LANES;
+        if(c<D) {
+            if(splits) parts[warp*(D+2)+c]=num[j];
+            else out[base+c]=B(num[j]/mass);
+        }
+    }
+}
+
+extern "C" __global__ void merge(const float* parts, const int* slot, B* out, int H, int splits) {
+    int h=tid()/LANES, lane=tid()%LANES;
+    if(h>=H) return;
+    float peak=-3.402823466e38f, mass=0.f, num[ITEMS]={};
+    for(int s=0;s<min(slot[1]+1,splits);++s) {
+        const float* p=parts+(s*H+h)*(D+2);
+        float next=fmaxf(peak,p[D]);
+        float a=expf(__fsub_rn(peak,next)), b=expf(__fsub_rn(p[D],next));
+        // Round the incoming product before fusing the running rescale.
+        mass=fmaf(mass,a,__fmul_rn(p[D+1],b));
+        #pragma unroll
+        for(int j=0;j<ITEMS;++j) {
+            int c=lane+j*LANES;
+            if(c<D) num[j]=fmaf(num[j],a,__fmul_rn(p[c],b));
+        }
+        peak=next;
+    }
+    #pragma unroll
+    for(int j=0;j<ITEMS;++j) {
+        int c=lane+j*LANES;
+        if(c<D) out[h*D+c]=B(num[j]/mass);
+    }
+}
+"""
+
+_Q4_UNPACK = r"""
+// In [2^23, 2^24) the FP32 spacing is one. Subtracting two biased
+// mantissas recovers q-z exactly, including for the unsigned Q4 case z=0.
+__device__ __forceinline__ float q4_digit(unsigned word, unsigned zero=0) {
+    unsigned bits;
+    asm("lop3.b32 %0,%1,%2,0x4b000000,0xea;" : "=r"(bits) : "r"(word), "r"(15u));
+    return __uint_as_float(bits)-__uint_as_float(0x4b000000u|zero);
+}
+"""
+
+_AWQ_PANEL = r"""
+// One thread copies four adjacent output channels. Only the input words
+// use the even/odd column permutation. Scales are copied bit for bit.
+extern "C" __global__ void repack_awq(const unsigned* src, void* dst, int N, int cols, int mode) {
+    int i=tid(), p=i/cols, j=i%cols;
+    if(p>=N/4) return;
+    if(mode==2) {
+        ((uint2*)dst)[i]=((const uint2*)src)[j*(N/4)+p];
+        return;
+    }
+    constexpr int shifts[8]={AWQ_SHIFTS};
+    if(mode==1) {
+        unsigned z=src[j*(N/8)+p/2], bytes=0;
+        #pragma unroll
+        for(int r=0;r<4;++r)
+            bytes|=((z>>(4*shifts[(p%2)*4+r]))&15u)<<(8*r);
+        ((unsigned*)dst)[i]=bytes;
+        return;
+    }
+    unsigned words[4]={};
+    #pragma unroll
+    for(int c=0;c<8;++c) {
+        unsigned q=src[(8*j+c)*(N/8)+p/2];
+        #pragma unroll
+        for(int r=0;r<4;++r)
+            words[r]|=((q>>(4*shifts[(p%2)*4+r]))&15u)<<(4*c);
+    }
+    ((uint4*)dst)[i]=make_uint4(words[0],words[1],words[2],words[3]);
+}
+
+struct AwqMeta { unsigned zero; uint2 scale; };
+__device__ __forceinline__ AwqMeta awq_meta(const unsigned* zeros, const uint2* scales, int pos) {
+    int g=pos/AWQ_GROUP;
+    return {zeros[g],scales[g]};
+}
+
+__device__ __forceinline__ float awq_value(unsigned word, int c, int r, AwqMeta meta) {
+    unsigned z=(meta.zero>>(8*r))&15u;
+    float s=float(((const B*)&meta.scale)[r]);
+    return q4_digit(word>>(4*c),z)*s;
+}
+
+extern "C" __global__ void awq_panel_gemv(const uint4* x, const uint4* w,
+        const unsigned* zeros, const uint2* scales, B* y, int N, int K) {
+    int p=tid()/32, lane=tid()%32;
+    if(p>=N/4) return;
+    float sums[4]={};
+    // For G=128 the two half-warps each broadcast one metadata tuple.
+    // Larger whole-warp groups reuse that tuple across all their words.
+    constexpr int step=AWQ_GROUP%256==0 ? AWQ_GROUP/8 : 32;
+    for(int base=0;base<K/8;base+=step) {
+        int j=base+lane;
+        if(j>=K/8) break;
+        AwqMeta meta=awq_meta(zeros,scales,p*K+8*j);
+        #pragma unroll 2
+        for(int u=0;u<step;u+=32) {
+            uint4 words=w[p*(K/8)+j+u], a=x[j+u];
+            #pragma unroll
+            for(int c=0;c<8;++c) {
+                if constexpr(AWQ_GROUP%8!=0) meta=awq_meta(zeros,scales,p*K+8*j+c);
+                float v=float(((B*)&a)[c]);
+                #pragma unroll
+                for(int r=0;r<4;++r)
+                    sums[r]=fmaf(v,awq_value(((unsigned*)&words)[r],c,r,meta),sums[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for(int r=0;r<4;++r) {
+        float v=warp_sum(sums[r]);
+        if(!lane) y[4*p+r]=B(v);
+    }
+}
+
+extern "C" __global__ void expand_awq_panel(const uint4* w, const unsigned* zeros,
+        const uint2* scales, uint4* out, int N, int K) {
+    int i=tid(), cols=K/8, p=i/cols, j=i%cols;
+    if(p>=N/4) return;
+    uint4 words=w[i];
+    AwqMeta meta=awq_meta(zeros,scales,8*i);
+    #pragma unroll
+    for(int r=0;r<4;++r) {
+        uint4 row;
+        #pragma unroll
+        for(int c=0;c<8;++c) {
+            if constexpr(AWQ_GROUP%8!=0) meta=awq_meta(zeros,scales,8*i+c);
+            ((B*)&row)[c]=B(awq_value(((unsigned*)&words)[r],c,r,meta));
+        }
+        out[(4*p+r)*cols+j]=row;
+    }
+}
+"""
+
+_LINEAR = r"""
+extern "C" __global__ void gemv(const B* x, const B* w, B* y, float* logits, int N, int K) {
+    int n=tid()/32, lane=tid()%32;
+    if(n>=N) return;
+    w+=size_t(n)*K;
+    float sum=0;
+    if(K%8==0) {
+        for(int j=lane;j<K/8;j+=32) {
+            uint4 a=((const uint4*)x)[j], b=((const uint4*)w)[j];
+            #pragma unroll
+            for(int c=0;c<8;++c)
+                sum=fmaf(float(((B*)&a)[c]),float(((B*)&b)[c]),sum);
+        }
+    } else {
+        for(int j=lane;j<K;j+=32) sum=fmaf(float(x[j]),float(w[j]),sum);
+    }
+    sum=warp_sum(sum);
+    if(!lane) {
+        if(logits) logits[n]=sum;
+        else y[n]=B(sum);
+    }
+}
+
+extern "C" __global__ void gemm(const B* x, const B* w, B* y, int T, int N, int K) {
+    __shared__ float a[16][16], b[16][17];
+    int r=threadIdx.x/16, c=threadIdx.x%16, tiles=(N+15)/16;
+    int m=blockIdx.x/tiles*16+r, n0=blockIdx.x%tiles*16;
+    float sum=0;
+    for(int k=0;k<K;k+=16) {
+        a[r][c]=(m<T && k+c<K) ? float(x[m*K+k+c]) : 0.f;
+        b[r][c]=(n0+r<N && k+c<K) ? float(w[(n0+r)*K+k+c]) : 0.f;
+        __syncthreads();
+        #pragma unroll
+        for(int i=0;i<16;++i) sum=fmaf(a[r][i],b[c][i],sum);
+        __syncthreads();
+    }
+    if(m<T && n0+c<N) y[m*N+n0+c]=B(sum);
+}
+
+__device__ float awq(unsigned q, unsigned z, float scale, int c) {
+    constexpr int shifts[8]={AWQ_SHIFTS};
+    int s=4*shifts[c];
+    return (int((q>>s)&15)-int((z>>s)&15))*scale;
+}
+
+// A CTA processes four adjacent packed words across 32 K lanes.
+extern "C" __global__ void awq_gemv(const B* x, const unsigned* w, const unsigned* zeros,
+        const B* scales, B* y, int N, int K, int G) {
+    __shared__ float tmp[32][32];
+    int t=threadIdx.x, lane=t/4, col=(t%4)*8, n=blockIdx.x*32+col;
+    float sums[8]={};
+    if(n<N) {
+        for(int k=lane;k<K;k+=32) {
+            unsigned q=w[k*(N/8)+n/8], z=zeros[(k/G)*(N/8)+n/8];
+            float a=float(x[k]);
+            #pragma unroll
+            for(int c=0;c<8;++c) {
+                float v=awq(q,z,float(scales[k/G*N+n+c]),c);
+                sums[c]=fmaf(a,v,sums[c]);
+            }
+        }
+    }
+    #pragma unroll
+    for(int c=0;c<8;++c) tmp[lane][col+c]=sums[c];
+    __syncthreads();
+    float v=0;
+    for(int r=t/32;r<32;r+=4) v+=tmp[r][t%32];
+    __syncthreads();
+    tmp[t/32][t%32]=v;
+    __syncthreads();
+    if(t<32 && blockIdx.x*32+t<N)
+        y[blockIdx.x*32+t]=B((tmp[0][t]+tmp[1][t])+(tmp[2][t]+tmp[3][t]));
+}
+
+extern "C" __global__ void expand_awq(const unsigned* w, const unsigned* zeros,
+        const B* scales, B* out, int N, int K, int G) {
+    // Transpose 32x32 so both the packed input and dense output are coalesced.
+    __shared__ float tile[32][33];
+    int t=threadIdx.x, col=t%32, row=t/32, tiles=(N+31)/32;
+    int n=blockIdx.x%tiles*32, k=blockIdx.x/tiles*32;
+    for(int i=row;i<32;i+=8) {
+        if(n+col<N && k+i<K) {
+            int j=(k+i)/G*N+n+col;
+            tile[i][col]=awq(w[((k+i)*N+n+col)/8],zeros[j/8],float(scales[j]),col%8);
+        }
+    }
+    __syncthreads();
+    for(int i=row;i<32;i+=8)
+        if(n+i<N && k+col<K) out[(n+i)*K+k+col]=B(tile[col][i]);
+}
+
+__device__ float panel_value(unsigned w, unsigned pair, int c) {
+    float2 sb=__half22float2(*((__half2*)&pair));
+    return fmaf(q4_digit(w>>(4*c)),sb.x,sb.y);
+}
+
+extern "C" __global__ void panel_gemv(const B* x, const uint4* w, const uint4* pairs,
+        B* y, int N, int K) {
+    int p=tid()/32, lane=tid()%32;
+    if(p>=N/4) return;
+    float sums[4]={};
+    for(int j=lane;j<K/8;j+=32) {
+        uint4 words=w[p*(K/8)+j], meta=pairs[p*(K/64)+j/8], a=((const uint4*)x)[j];
+        #pragma unroll
+        for(int r=0;r<4;++r) {
+            #pragma unroll
+            for(int c=0;c<8;++c) {
+                float val=panel_value(((unsigned*)&words)[r],((unsigned*)&meta)[r],c);
+                sums[r]=fmaf(float(((B*)&a)[c]),val,sums[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for(int r=0;r<4;++r) {
+        float v=warp_sum(sums[r]);
+        if(!lane) y[4*p+r]=B(v);
+    }
+}
+
+extern "C" __global__ void expand_panel(const unsigned* w, const unsigned* pairs, B* out, int N, int K) {
+    int i=tid(), n=i/K, k=i%K;
+    if(n>=N) return;
+    unsigned word=w[(n/4*(K/8)+k/8)*4+n%4], pair=pairs[(n/4*(K/64)+k/64)*4+n%4];
+    out[i]=B(panel_value(word,pair,k%8));
+}
+"""
+
+
+def _source(dim: int, bf16: bool, group_size: int = 128) -> str:
+    src = (f"constexpr int D={dim}, AWQ_GROUP={group_size};\n"
+           + _POINTWISE + _ATTENTION + _Q4_UNPACK + _AWQ_PANEL + _LINEAR)
+    return src.replace("STORAGE", "__nv_bfloat16" if bf16 else "__half").replace(
+        "AWQ_SHIFTS", ",".join(map(str, _AWQ_SHIFTS)))
+
+
+def _ceil(n: int, block: int) -> int:
+    return (n + block - 1) // block
+
+
+def _attention(driver, q, keys, values, slot, out, parts, length, heads, kv_heads, capacity, splits):
+    if not (heads > 0 and kv_heads > 0 and heads % kv_heads == 0 and 0 < length <= capacity):
+        raise ValueError("invalid grouped attention dimensions")
+    if splits and length != 1:
+        raise ValueError("split attention requires single-token decode")
+    driver.launch("attention", _ceil(heads * (splits or length), 4), 128,
+                  (q, keys, values, slot, out, parts), (length, heads, kv_heads, capacity, splits))
+    if splits:
+        driver.launch("merge", _ceil(heads, 4), 128, (parts, slot, out), (heads, splits))
+
+
+class Episode:
+    """One aligned arena, including KV, all graph arguments and the prefill workspace."""
+    def __init__(self, driver: Driver, cfg: _Decoder, weights: dict[str, int], capacity: int,
+                 prompt_len: int, vocab: int):
+        if not 0 < prompt_len <= capacity:
+            raise ValueError("invalid KV cache range")
+        self.driver, self.cfg, self.weights = driver, cfg, weights
+        self.capacity, self.prompt_len, self.vocab = capacity, prompt_len, vocab
+        self.graph = None
+        self.closed = False
+        self.splits = min(capacity, max(16, min(128, _ceil(capacity, 64))))
+        t, d, f = prompt_len, cfg.width, cfg.ffn
+        q, kv = cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim
+        self.stride = 2 * capacity * kv
+        self.q4 = "model.layers.0.self_attn.q_proj.weight.pairs" in weights
+        expanded = 2 * d * max(q, f) if t > 1 and (cfg.group_size or self.q4) else 0
+        sizes = dict(slot=8, ids=t*4, angles=t*cfg.head_dim*4, cache=cfg.layers*2*self.stride,
+                     x=t*d*2, norm=t*d*2, q=t*q*2, k=t*kv*2, v=t*kv*2, context=t*q*2,
+                     gate=t*f*2, up=t*f*2, parts=4*self.splits*cfg.heads*(cfg.head_dim+2),
+                     logits=vocab*4, token=4, expanded=expanded)
+        self.size = sum(_ceil(size, 256)*256 for size in sizes.values())
+        self.host_size = max(8 + t*4, vocab*4)
+        with ExitStack() as stack:
+            self.base = p = driver.alloc(self.size, stack)
+            self.host = driver.pinned(self.host_size, stack)
+            self.buf = {}
+            for name, size in sizes.items():
+                self.buf[name] = p
+                p += _ceil(size, 256)*256
+            stack.callback(ct.memset, self.host, 0, self.host_size)
+            stack.callback(driver.wipe, self.base, self.size)
+            self.owner = stack.pop_all()
+
+    def close(self):
+        with self.driver.lock:
+            if not self.closed:
+                self.driver.bind()
+                self.closed = True
+                self.owner.close()
+
+    def _linear(self, name: str, x: int, y: int, t: int, n: int, k: int, *, residual=False):
+        w, d, b = self.weights, self.driver, self.buf
+        key = name + ".weight"
+        bias = w.get(name + ".bias")
+        if self.cfg.group_size:
+            packed = (w[name+".qweight"], w[name+".qzeros"], w[name+".scales"])
+            dims = (n, k, self.cfg.group_size)
+            if _awq_panel(n, k):
+                if t == 1:
+                    warps = 2 if n <= 2048 else 4
+                    d.launch("awq_panel_gemv", _ceil(n, 4*warps), 32*warps, (x, *packed, y), (n, k))
+                else:
+                    matrix = b["expanded"]
+                    d.launch("expand_awq_panel", _ceil(n*k//32, 128), 128, (*packed, matrix), (n, k))
+            elif t == 1:
+                d.launch("awq_gemv", _ceil(n, 32), 128, (x, *packed, y), dims)
+            else:
+                matrix = b["expanded"]
+                d.launch("expand_awq", _ceil(n, 32)*_ceil(k, 32), 256, (*packed, matrix), dims)
+        elif self.q4:
+            packed = (w[key], w[key+".pairs"])
+            if t == 1:
+                d.launch("panel_gemv", _ceil(n, 16), 128, (x, *packed, y), (n, k))
+            else:
+                matrix = b["expanded"]
+                d.launch("expand_panel", _ceil(n*k, 256), 256, (*packed, matrix), (n, k))
+        else:
+            matrix = w[key]
+            if t == 1:
+                d.launch("gemv", _ceil(n, 4), 128, (x, matrix, y, None), (n, k))
+        if t > 1 and not (d.blas and min(n, k) >= 32 and d.blas.gemm(d.stream, matrix, x, y, t, n, k)):
+            d.launch("gemm", _ceil(t, 16)*_ceil(n, 16), 256, (x, matrix, y), (t, n, k))
+        if residual:
+            d.launch("add_residual", _ceil(t*n, 256), 256, (b["x"], y, bias), (t*n, n))
+        elif bias:
+            d.launch("bias_add", _ceil(t*n, 256), 256, (y, bias), (t*n, n))
+
+    def _run(self, t: int, cancel=None) -> bool:
+        c, w, b = self.cfg, self.weights, self.buf
+        op = self.driver.launch
+        h, kv, dim, d, f = c.heads, c.kv_heads, c.head_dim, c.width, c.ffn
+        x, y = b["x"], b["norm"]
+
+        def norm(src, dst, name, rows=t, width=d):
+            op("rmsnorm", rows, 256, (src, w[name+".weight"], dst), (width, c.eps))
+
+        op("embed_lookup", _ceil(t*d, 256), 256,
+           (w["model.embed_tokens.weight"], b["slot" if t == 1 else "ids"], x), (t*d, d))
+        op("angles", _ceil(t*dim//2, 256), 256, (w["freq"], b["slot"], b["angles"]), (t*dim//2,))
+        for i in range(c.layers):
+            if cancel is not None and cancel.is_set():
+                return False
+            layer = f"model.layers.{i}."
+            attn, mlp = layer+"self_attn.", layer+"mlp."
+            norm(x, y, layer+"input_layernorm")
+            for p, heads in (("q", h), ("k", kv), ("v", kv)):
+                self._linear(attn+p+"_proj", y, b[p], t, heads*dim, d)
+                if attn+p+"_norm.weight" in w:
+                    norm(b[p], b[p], attn+p+"_norm", t*heads, dim)
+            keys = b["cache"] + 2*i*self.stride
+            values = keys + self.stride
+            op("rope_kv_append", _ceil(t*(h+kv)*dim//2, 256), 256,
+               (b["q"], b["k"], b["v"], keys, values, b["angles"], b["slot"]),
+               (t, h, kv, self.capacity))
+            _attention(self.driver, b["q"], keys, values, b["slot"], b["context"], b["parts"],
+                       t, h, kv, self.capacity, self.splits if t == 1 else 0)
+            self._linear(attn+"o_proj", b["context"], y, t, d, h*dim, residual=True)
+            norm(x, y, layer+"post_attention_layernorm")
+            for p in ("gate", "up"):
+                self._linear(mlp+p+"_proj", y, b[p], t, f, d)
+            op("swiglu", _ceil(t*f, 256), 256, (b["gate"], b["up"]), (t*f,))
+            self._linear(mlp+"down_proj", b["gate"], y, t, d, f, residual=True)
+        norm(x + (t-1)*d*2, y, "model.norm", 1)
+        op("gemv", _ceil(self.vocab, 4), 128, (y, w["lm_head.weight"], None, b["logits"]), (self.vocab, d))
+        op("argmax", 1, 256, (b["logits"], b["token"]), (self.vocab,))
+        return True
+
+    def forward(self, ids, start: int, cancel=None, *, eager=False, greedy=False) -> np.ndarray | int | None:
+        t = len(ids)
+        if not 0 <= start < start + t <= self.capacity:
+            raise ValueError("invalid KV cache range")
+        if start and t != 1:
+            raise ValueError("non-zero KV cache offset requires single-token decode")
+        if t > self.prompt_len:
+            raise ValueError("invalid KV cache range")
+        if any(not isinstance(i, (int, np.integer)) or not 0 <= i < self.vocab for i in ids):
+            raise ValueError("token outside the checkpoint vocabulary")
+        d, b = self.driver, self.buf
+        with d.lock:
+            if self.closed:
+                raise RuntimeError("episode is closed")
+            d.bind()
+            if cancel is not None and cancel.is_set():
+                return None
+            if t == 1 and not eager and self.graph is None:
+                self.graph = d.capture(lambda: self._run(1), self.owner)
+            slot = (ct.c_int32 * 2).from_address(self.host)
+            slot[0], slot[1] = int(ids[0]), start
+            d.write(b["slot"], self.host, 8)
+            if t > 1:
+                dst = self.host + 8
+                np.ctypeslib.as_array((ct.c_int32*t).from_address(dst))[:] = ids
+                d.write(b["ids"], dst, t*4)
+            if t == 1 and not eager:
+                d.replay(self.graph)
+            elif not self._run(t, cancel):
+                return None
+            if greedy:
+                d.read(self.host, b["token"], 4)
+                return ct.c_int32.from_address(self.host).value
+            d.read(self.host, b["logits"], self.vocab*4)
+            return np.ctypeslib.as_array((ct.c_float*self.vocab).from_address(self.host)).copy()

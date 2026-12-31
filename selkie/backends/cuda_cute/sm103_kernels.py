@@ -744,15 +744,23 @@ __device__ __forceinline__ float q4_digit(unsigned byte, unsigned mask) {
 """
 
 
-def panel_source(rows, ilp=2, hint="plain"):
-    """Four columns per warp. Requires 32-byte aligned X and K divisible by 256*ilp."""
+def panel_source(rows, ilp=2, hint="plain", *, arch="sm103"):
+    """K divisible by 256*ilp. X alignment is 16 bytes on Ada, 32 on SM103."""
     from . import emit
 
-    if rows not in range(1, 9) or ilp not in (1, 2, 4):
+    if arch not in ("sm89", "sm103") or rows not in range(1, 9) or ilp not in (1, 2, 4):
         raise ValueError("invalid panel tile")
     cache = {"plain": "", "cs": ".cs", "evict": ".L1::evict_first"}[hint]
+    activation = "a.lo=x[0]; a.hi=x[1];"
+    if arch == "sm103" and rows < 4:
+        activation = r"""
+        asm("ld.global.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+            : "=f"(a.lo.x), "=f"(a.lo.y), "=f"(a.lo.z), "=f"(a.lo.w),
+              "=f"(a.hi.x), "=f"(a.hi.y), "=f"(a.hi.z), "=f"(a.hi.w)
+            : "l"(x));
+"""
     return emit._source(
-        "sm103",
+        arch,
         False,
         f"constexpr int R={rows}, I={ilp};\n"
         + _Q4_UNPACK
@@ -760,16 +768,7 @@ def panel_source(rows, ilp=2, hint="plain"):
 struct Q4Activation { float4 lo, hi; };
 __device__ __forceinline__ Q4Activation q4_activation(const float4* x) {
     Q4Activation a;
-    // At four or more rows, two independently scheduled loads keep fewer
-    // activation registers live through the unrolled FFMA chains.
-    if constexpr (R<4) {
-        asm("ld.global.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
-            : "=f"(a.lo.x), "=f"(a.lo.y), "=f"(a.lo.z), "=f"(a.lo.w),
-              "=f"(a.hi.x), "=f"(a.hi.y), "=f"(a.hi.z), "=f"(a.hi.w)
-            : "l"(x));
-    } else {
-        a.lo=x[0]; a.hi=x[1];
-    }
+    @activation
     return a;
 }
 extern "C" __global__ void selkie_q4_panel(const float4* __restrict__ x,
@@ -830,7 +829,7 @@ extern "C" __global__ void selkie_q4_panel(const float4* __restrict__ x,
         if(!lane) reinterpret_cast<float4*>(out)[size_t(m+r)*(N/4)+panel]=y;
     }
 }
-""".replace("@cache", cache),
+""".replace("@cache", cache).replace("@activation", activation),
     )
 
 
@@ -1206,8 +1205,32 @@ extern "C" __global__ void selkie_q4_dense(const float4* __restrict__ x,
     )
 
 
+def pack_expert_lanes(weights, rows, k):
+    """Permute swizzled codes and SfAtom halves without decoding or requantizing."""
+    import torch
+
+    codes, scales, biases = weights
+    if (min(rows,k) <= 0 or rows % 128 or k % 256 or codes.dtype != torch.uint8
+            or scales.dtype != torch.float16 or biases.dtype != torch.float16
+            or scales.shape != biases.shape or scales.numel()*32 != codes.numel()
+            or codes.numel() % (rows*k//2)):
+        raise ValueError("expected whole expert Q4 panels")
+    experts = codes.numel() // (rows*k//2)
+    # Undo the 1 KiB XOR in units of 16 bytes. In each 64-weight group
+    # lane j needs bytes 4*i+j for i=0..7, in pairs for four MMAs.
+    i = torch.arange(64, device=codes.device)
+    plain = codes.reshape(-1,64,16).index_select(1, i ^ (i >> 3))
+    lanes = plain.view(experts,rows//8,8,k//256,2,2,8,4)
+    lanes = lanes.permute(0,1,3,4,2,7,5,6).contiguous()
+    # [expert, eight columns, K tile, affine group, column, scale/bias]
+    pairs = torch.stack((scales,biases), -1).view(experts,rows//128,k//256,32,4,4,2)
+    pairs = pairs.permute(0,1,4,3,2,5,6).reshape(experts,rows//8,8,k//256,4,2)
+    return lanes, pairs.permute(0,1,3,4,2,5).contiguous()
+
+
 def q4_expert_source(
-    experts, top_k, d, f, gate_cap, up_cap, *, lanes=0, hint="plain", columns=8
+    experts, top_k, d, f, gate_cap, up_cap, *, lanes=0, hint="plain", columns=8,
+    lane_packed=False
 ):
     """Compact at most 64 routes to 8-row expert tiles, then project and reduce.
 
@@ -1223,11 +1246,44 @@ def q4_expert_source(
         raise ValueError("unsupported expert Q4 lane count or load hint")
     if columns not in (8, 16) or (lanes and columns != 8):
         raise ValueError("invalid expert warp width")
+    if lane_packed and (lanes or columns != 8):
+        raise ValueError("lane packing requires eight-column MMA")
+    if lane_packed:
+        fetch = """
+        #pragma unroll
+        for (int p=0;p<Banks;++p) {
+            size_t tile=((size_t(e)*Rows+col+p*N)/8)*(K/256)+base/256;
+            codes_k[0][p]=q4_load(codes, tile*64+lane);
+            codes_k[1][p]=q4_load(codes, tile*64+32+lane);
+            meta[p]=tile*32+g;
+        }"""
+        affine = "reinterpret_cast<const unsigned*>(sc)[meta[p]+8*(2*h+group)]"
+        fragment = """
+                        unsigned u=group ? (s<2 ? v[p].z : v[p].w) : (s<2 ? v[p].x : v[p].y);
+                        int byte=2*(s%2);
+                        unsigned b[2]={q4_weight_pair(u,byte,scale[p],bias[p]),
+                                       q4_weight_pair(u,byte+1,scale[p],bias[p])};"""
+    else:
+        fetch = """
+        #pragma unroll
+        for (int p=0;p<Banks;++p) {
+            int n=col+g+(p/Per)*8+(p%Per)*N;
+            meta[p]=q4_meta<Rows,K>(sc,bi,e,n,base,lane);
+            size_t idx=(size_t(e)*Rows+n)*(K/32)+base/32+j;
+            codes_k[0][p]=q4_load(codes,idx);
+            codes_k[1][p]=q4_load(codes,idx+4);
+        }"""
+        affine = "__shfl_sync(0xffffffff,meta[p],2*h+group,4)"
+        fragment = """
+                        unsigned u=__shfl_sync(0xffffffff,s%2 ? v[p].z : v[p].x,2*group+s/2,4);
+                        unsigned w=__shfl_sync(0xffffffff,s%2 ? v[p].w : v[p].y,2*group+s/2,4);
+                        unsigned b[2]={q4_weight_pair(u,j,scale[p],bias[p]),
+                                       q4_weight_pair(w,j,scale[p],bias[p])};"""
     cache = {"plain": "", "cs": ".cs", "evict": ".L1::evict_first"}[hint]
     return emit._source(
         "sm103",
         False,
-        f"""
+        (f"""
 constexpr int Experts={experts}, TopK={top_k}, D={d}, F={f};
 constexpr float GateCap={float(gate_cap)}f, UpCap={float(up_cap)}f;
 #define DOT_LANES {int(lanes)}
@@ -1306,13 +1362,14 @@ __device__ __forceinline__ unsigned q4_weight_pair(unsigned word, int j, float s
     return q4_pair(fmaf(q4_digit(u,15),sc,bi), fmaf(q4_digit(u,240),sc*0.0625f,bi));
 }
 __device__ __forceinline__ uint4 q4_load(const uint4* codes, size_t i) {
-    const uint4* p=codes+(i ^ ((i>>3)&7));
+    const uint4* p=codes+@address;
     uint4 v;
     asm("ld.global@cache.v4.u32 {%0,%1,%2,%3}, [%4];"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 }
-#if DOT_LANES
+"""
+        + (r"""
 // Each lane decodes 32 weights, sharing a 64-value group's metadata with
 // its neighbour. An incomplete final panel still participates in the sum.
 template<bool Down,int N,int K>
@@ -1393,7 +1450,7 @@ __device__ __forceinline__ void q4_project(const unsigned* x, const uint4* codes
         }
     }
 }
-#else
+""" if lanes else r"""
 template<bool Down,int N,int K>
 __device__ __forceinline__ void q4_project(const unsigned* x, const uint4* codes,
         const __half* sc, const __half* bi, const int* tiles, unsigned* out) {
@@ -1411,19 +1468,10 @@ __device__ __forceinline__ void q4_project(const unsigned* x, const uint4* codes
     float acc[Banks][4]={};
     for (int base=0;base<K;base+=256) {
         unsigned meta[Banks];
-        #pragma unroll
-        for (int p=0;p<Banks;++p)
-            meta[p]=q4_meta<Rows,K>(sc,bi,e,col+g+(p/Per)*8+(p%Per)*N,base,lane);
         // Fetch both halves before the first MMA. A second eight-column
         // fragment reuses each activation vector and the same route.
         uint4 codes_k[2][Banks];
-        #pragma unroll
-        for (int p=0;p<Banks;++p) {
-            int n=col+g+(p/Per)*8+(p%Per)*N;
-            size_t idx=(size_t(e)*Rows+n)*(K/32)+base/32+j;
-            codes_k[0][p]=q4_load(codes,idx);
-            codes_k[1][p]=q4_load(codes,idx+4);
-        }
+        @fetch
         #pragma unroll
         for (int h=0;h<2;++h) {
             auto v=codes_k[h];
@@ -1434,7 +1482,7 @@ __device__ __forceinline__ void q4_project(const unsigned* x, const uint4* codes
                 float scale[Banks], bias[Banks];
                 #pragma unroll
                 for (int p=0;p<Banks;++p) {
-                    unsigned sb=__shfl_sync(0xffffffff,meta[p],2*h+group,4);
+                    unsigned sb=@affine;
                     scale[p]=float(__ushort_as_half(sb));
                     bias[p]=float(__ushort_as_half(sb>>16));
                 }
@@ -1443,10 +1491,7 @@ __device__ __forceinline__ void q4_project(const unsigned* x, const uint4* codes
                     unsigned a[4]={pairs[2*s],0,pairs[2*s+1],0};
                     #pragma unroll
                     for (int p=0;p<Banks;++p) {
-                        unsigned u=__shfl_sync(0xffffffff,s%2 ? v[p].z : v[p].x,2*group+s/2,4);
-                        unsigned w=__shfl_sync(0xffffffff,s%2 ? v[p].w : v[p].y,2*group+s/2,4);
-                        unsigned b[2]={q4_weight_pair(u,j,scale[p],bias[p]),
-                                       q4_weight_pair(w,j,scale[p],bias[p])};
+                        @fragment
                         float* c=acc[p];
                         @mma
                     }
@@ -1469,7 +1514,8 @@ __device__ __forceinline__ void q4_project(const unsigned* x, const uint4* codes
         out[size_t(r)*(N/2)+(Down ? pair : q4_activation_index(pair))]=q4_pair(y[0],y[1]);
     }
 }
-#endif
+""")
+        + r"""
 extern "C" __global__ BOUNDS void selkie_q4_gate_up(const unsigned* x, const uint4* codes,
         const __half* sc, const __half* bi, const int* tiles, unsigned* mid) {
     q4_project<false,F,D>(x,codes,sc,bi,tiles,mid);
@@ -1490,5 +1536,7 @@ extern "C" __global__ void selkie_q4_reduce(const __nv_bfloat16* projected,
     }
     out[token*D+n]=bf16_fence(sum);
 }
-""".replace("@mma", emit._mma("sm103", "bf16")).replace("@cache", cache),
+""").replace("@mma", emit._mma("sm103", "bf16")).replace("@cache", cache)
+        .replace("@address", "i" if lane_packed else "(i ^ ((i>>3)&7))")
+        .replace("@fetch", fetch).replace("@affine", affine).replace("@fragment", fragment),
     )
