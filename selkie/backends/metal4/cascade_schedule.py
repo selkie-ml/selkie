@@ -167,7 +167,12 @@ def choose_attention_strategy(
         else:
             # Penalize grids leaving GPU cores idle (e.g. 64 CTAs on 80 cores).
             tile_us = tile_compute_us * max(1.0, cores / grid)
-        return compute(grid, pre_tiles * tile_us / splits)
+        # In a single wave the slowest split sets latency. Charge only
+        # actual tiles to aggregate work, including a fractional last wave.
+        latency, work = compute(grid, pre_tiles * tile_us / splits)
+        if grid <= cores:
+            latency = _ceildiv(pre_tiles, splits) * tile_us
+        return latency, work
 
     for q in macros:
         pre_grid = KV_heads * _ceildiv(rows * group, q)
@@ -180,7 +185,11 @@ def choose_attention_strategy(
                     continue
                 p_comp, _ = prefix_compute(q, pre_grid * p, p)
                 p1_cost = max(p_comp, pre_dram) + plane_us * p
-                p2_cost = max(merge_us, v_comp_fused, priv_dram) + (plane_us + merge_split_us) * p
+                # cascade_suffix completes accumulate64 before starting the
+                # fold. A single wave cannot pipeline these across CTAs.
+                scan = max(v_comp_fused, priv_dram)
+                body = scan + merge_us if stream_grid <= cores else max(scan, merge_us)
+                p2_cost = body + (plane_us + merge_split_us) * p
                 fused_cost = p1_cost + p2_cost + 2 * launch_us + barrier_us
                 candidates.append((f"cascade_fused_q{q}_p{p}", fused_cost, q, p, 0))
         for p in prefixes:

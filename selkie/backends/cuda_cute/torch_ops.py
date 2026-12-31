@@ -1,29 +1,39 @@
 """Optional PyTorch primitives for masked partitions and tiled cross entropy."""
-import torch
 
 
-class Partition(torch.autograd.Function):
-    """Return probabilities and log mass, saving only P for both adjoints."""
+def __getattr__(name):
+    if name != "Partition":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-    @staticmethod
-    def forward(ctx,scores,mask):
-        masked = scores.masked_fill(~mask,-torch.inf)
-        peak = masked.amax(-1,True)
-        live = peak!=-torch.inf
-        exp = masked.sub_(peak.masked_fill(~live,0.)).exp_()
-        mass = exp.sum(-1,True).masked_fill_(~live,1.)
-        prob = exp.div_(mass)
-        ctx.save_for_backward(prob)
-        return prob,(peak+mass.log()).squeeze(-1)
+    import torch
 
-    @staticmethod
-    def backward(ctx,dp,dl):
-        prob, = ctx.saved_tensors
-        grad = torch.ops.aten._softmax_backward_data(dp,prob,-1,prob.dtype)
-        return grad.addcmul_(prob,dl.unsqueeze(-1)),None
+    class Partition(torch.autograd.Function):
+        """Return probabilities and log mass, saving only P for both adjoints."""
+
+        @staticmethod
+        def forward(ctx,scores,mask):
+            masked = scores.masked_fill(~mask,-torch.inf)
+            peak = masked.amax(-1,True)
+            live = peak!=-torch.inf
+            exp = masked.sub_(peak.masked_fill(~live,0.)).exp_()
+            mass = exp.sum(-1,True).masked_fill_(~live,1.)
+            prob = exp.div_(mass)
+            ctx.save_for_backward(prob)
+            return prob,(peak+mass.log()).squeeze(-1)
+
+        @staticmethod
+        def backward(ctx,dp,dl):
+            prob, = ctx.saved_tensors
+            grad = torch.ops.aten._softmax_backward_data(dp,prob,-1,prob.dtype)
+            return grad.addcmul_(prob,dl.unsqueeze(-1)),None
+
+    globals()["Partition"] = Partition
+    return Partition
 
 
 def tiled_ce(linear,tile,tile_vjp=None,launch=None):
+    import torch
+
     class CE(torch.autograd.Function):
         @staticmethod
         def forward(ctx,x,w,bias,labels):

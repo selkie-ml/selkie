@@ -69,28 +69,36 @@ class _Host:
     runner: Callable | None
     read_text: Callable
     glob_paths: Callable
+    errors: dict[str, str] = field(default_factory=dict)
 
     def run(self, *args):
         if not self.runner:
             return ""
+        operation = f"run.{Path(args[0]).name if args else 'cmd'}"
         try:
             output = self.runner(list(args))
             if isinstance(output, subprocess.CompletedProcess):
-                output = output.stdout if output.returncode == 0 else ""
+                if output.returncode:
+                    self.errors[operation] = f"returncode:{output.returncode}"
+                    return ""
+                output = output.stdout
             return output.strip() if isinstance(output, str) else ""
-        except Exception:
+        except Exception as exc:
+            self.errors[operation] = type(exc).__name__
             return ""
 
-    def read(self, path):
+    def read(self, path, *, label=None):
         try:
             return self.read_text(path).strip()
-        except Exception:
+        except Exception as exc:
+            self.errors[f"read.{label or path}"] = type(exc).__name__
             return ""
 
     def paths(self, pattern):
         try:
             return sorted(self.glob_paths(pattern))
-        except Exception:
+        except Exception as exc:
+            self.errors[f"glob.{pattern}"] = type(exc).__name__
             return []
 
     def sysctl(self, key):
@@ -161,10 +169,10 @@ def _amd(host):
     properties = {}
     node_name = ""
     for path in host.paths("/sys/class/kfd/kfd/topology/nodes/*/properties"):
-        node = dict(re.findall(r"(?m)^(\w+)[ \t]+(\S+)", host.read(path)))
+        node = dict(re.findall(r"(?m)^(\w+)[ \t]+(\S+)", host.read(path, label="kfd.properties")))
         if _number(node.get("simd_count", "")) or _number(node.get("gfx_target_version", "")):
             properties = node
-            node_name = host.read(str(Path(path).with_name("name")))
+            node_name = host.read(str(Path(path).with_name("name")), label="kfd.name")
             break
     source = "amd-smi"
     output = host.run(source, "static", "--json")
@@ -321,7 +329,7 @@ def detect_hardware(prefer_platform=None, allow_subprocess=True, *, runner=None,
                      os.environ if environ is None else environ,
                      (runner or _command) if allow_subprocess else None,
                      read_text or (lambda path: Path(path).read_text(errors="replace")),
-                     glob_paths or glob)
+                     glob_paths or glob, errors=errors)
         for key in ([prefer_platform] if prefer_platform else _PROBES):
             if key not in _PROBES:
                 continue
@@ -332,6 +340,8 @@ def detect_hardware(prefer_platform=None, allow_subprocess=True, *, runner=None,
                 try:
                     result = _finalize(fn(), key, vendor, source)
                     if result:
+                        if errors:
+                            result = replace(result, diagnostics={**result.diagnostics, "errors": dict(errors)})
                         return result
                 except Exception as exc:
                     errors[f"{key}.{source}"] = type(exc).__name__

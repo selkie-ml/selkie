@@ -10,33 +10,13 @@ from tempfile import NamedTemporaryFile
 from typing import Protocol, runtime_checkable
 
 from selkie.target import (DeviceKey, HARDWARE_PROFILES, JoinDelta, ProbeMeasurement,
-                           SYNTHETIC_M5U_PROFILE, TargetProfile)
+                           SYNTHETIC_M5U_PROFILE, TargetProfile, detect_cache_knee)
 
 
 @runtime_checkable
 class ProbeDriver(Protocol):
     def device_key(self) -> DeviceKey: ...
     def probe(self) -> tuple[TargetProfile, tuple[ProbeMeasurement, ...]]: ...
-
-
-def detect_cache_knee(sweep, intervals=None) -> int | None:
-    """Return the last hot footprint before a sustained drop, or no estimate."""
-    samples = tuple(sweep)
-    bands = tuple(intervals) if intervals is not None else tuple((v, v) for _, v in samples)
-    last = 0
-    for (size, rate), (lo, hi) in zip(samples, bands, strict=True):
-        if size <= last or not 0 < lo <= rate <= hi or not isfinite(rate):
-            raise ValueError("invalid bandwidth sweep")
-        last = size
-    # Require two points on the cold plateau. A single noisy dip is inconclusive.
-    candidates = []
-    for i in range(len(samples) - 2):
-        size, hot = samples[i]
-        drop = 1 - max(samples[i+1][1], samples[i+2][1]) / hot
-        if (drop >= .1 - 1e-12 and max(hi for _, hi in bands[i+1:]) < bands[i][0]
-                and all(rate <= .9 * hot for _, rate in samples[i+1:])):
-            candidates.append((drop, size))
-    return max(candidates)[1] if candidates else None
 
 
 def join_delta(family, fanin, domains, partial_bytes, reducers, Q, X, C, A, J, H0):
