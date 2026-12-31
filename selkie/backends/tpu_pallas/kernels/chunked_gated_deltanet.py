@@ -1,4 +1,6 @@
 """Gated DeltaNet with normalized pre-repeat queries/keys and [Dv,Dk] state."""
+from functools import partial
+
 import jax
 from jax import lax
 import jax.numpy as jnp
@@ -12,13 +14,24 @@ _C, _D = 64, 128
 _FP = jnp.float32
 
 
-def _mm(a, b):
+def _mm(a, b, *, bf16=False):
+    if bf16:
+        return jnp.matmul(a.astype(jnp.bfloat16), b.astype(jnp.bfloat16),
+                          precision=lax.Precision.DEFAULT, preferred_element_type=_FP)
     return jnp.matmul(a, b, precision=lax.Precision.HIGHEST)
 
 
-@jax.jit
-def _prepare_wy(q, k, v, log_decay, beta):
+@partial(jax.jit, static_argnames=("bf16", "check_nonfinite"))
+def _prepare_wy(q, k, v, log_decay, beta, *, bf16=False, check_nonfinite=True):
     """Compile the independent triangular solves outside the resident scan."""
+    if check_nonfinite:
+        # Blocked triangular solves may multiply a future NaN by a structural
+        # zero. Reinsert poison after solving, per value channel. -inf resets.
+        bad = (~jnp.isfinite(k).all(-1, keepdims=True) | ~jnp.isfinite(beta)
+               | jnp.isnan(log_decay) | jnp.isposinf(log_decay))
+        invalid = bad | ~jnp.isfinite(v)
+        k, beta, log_decay = (jnp.where(bad, 0., x) for x in (k, beta, log_decay))
+        v = jnp.where(invalid, 0., v)
     prefix = jnp.cumsum(log_decay, axis=-2)
     gain = jnp.exp(prefix)
     i, j = jnp.arange(_C)[:, None], jnp.arange(_C)[None, :]
@@ -26,14 +39,16 @@ def _prepare_wy(q, k, v, log_decay, beta):
     # (-inf)-(-inf) in later rows, nor erase small decays after a large one.
     intervals = jnp.cumsum(jnp.where(i > j, log_decay, 0.), axis=-2)
     decay = jnp.exp(jnp.where(i >= j, intervals, -jnp.inf))
-    lower = jnp.tril(beta * decay * _mm(k, k.mT), -1)
+    lower = jnp.tril(beta * decay * _mm(k, k.mT, bf16=bf16), -1)
     rhs = beta * jnp.concatenate((v, gain*k), axis=-1)
     solved = lax.linalg.triangular_solve(lower, rhs, left_side=True, lower=True, unit_diagonal=True)
     u, w = jnp.split(solved, [v.shape[-1]], axis=-1)
+    if check_nonfinite:
+        u = jnp.where(invalid, jnp.nan, u)
     end_k = k * decay[..., -1:, :].mT
     if q is None:
         return u, w, end_k, gain[..., -1:, :]
-    qk = jnp.where(i >= j, decay * _mm(q, k.mT), 0.)
+    qk = jnp.where(i >= j, decay * _mm(q, k.mT, bf16=bf16), 0.)
     return u, w, gain*q, qk, end_k, gain[..., -1:, :]
 
 
@@ -53,13 +68,53 @@ def _pad(x, rows, cols=_D):
     return jnp.pad(x, [(0, 0)]*(x.ndim-2) + [(0, rows-x.shape[-2]), (0, cols-x.shape[-1])])
 
 
+def _outputs(s, innovation, q0, qk, mm, check_nonfinite):
+    base = mm(q0, s.mT)
+    if not check_nonfinite:
+        return base + mm(qk, innovation)
+    # A structural zero cannot suppress a future NaN in a dense dot.
+    # Every integer through 64 is exactly representable in BF16.
+    finite = jnp.isfinite(innovation)
+    rows = jnp.arange(_C)
+    causal = rows[:, None] >= rows[None, :]
+    invalid = _mm(causal, ~finite, bf16=True) > 0.
+    update = mm(qk, jnp.where(finite, innovation, 0.))
+    return jnp.where(invalid, jnp.nan, base + update)
+
+
+def _scan_wy(state, terms, gain, m, mm, check_nonfinite):
+    def step(s, panels):
+        u, w, *queries, end_k, end_gain = panels
+        innovation = u - mm(w, s.mT)
+        final = end_gain*s + mm(innovation.mT, end_k)
+        y = _outputs(s, innovation, *queries, mm, check_nonfinite) if queries else None
+        return final, y
+
+    final, y = lax.scan(step, state, tuple(jnp.moveaxis(x, 2, 0) for x in (*terms, gain)))
+    if y is not None:
+        b, hv, dv, _ = state.shape
+        y = y.transpose(1, 0, 3, 2, 4).reshape(b, -1, hv, dv)[:, :m]
+    return y, final
+
+
 def chunked_gated_deltanet(state, q, k, v, log_decay, beta, *, arch="v6e", interpret=False,
-                           final_state_only: bool = False):
+                           final_state_only: bool = False, variant="wy_fp32_highest",
+                           check_nonfinite=True):
     """Return [B,M,Hv,Dv] output and final state for a causal prefill.
 
     With static final_state_only=True, only the query shape is checked and
-    the result is (None, final).
+    the result is (None, final). wy_xla_scan and wy_xla_scan_bf16 support
+    reverse mode. wy_bf16_mxu uses BF16 operands and FP32 accumulation.
+    wy_pallas_pipelined also narrows the DMA panels used only as dot inputs.
+    Disable check_nonfinite only for guaranteed finite inputs and intermediates.
     """
+    if variant not in ("wy_fp32_highest", "wy_bf16_mxu", "wy_pallas_pipelined",
+                       "wy_xla_scan", "wy_xla_scan_bf16"):
+        raise ValueError("unknown WY variant")
+    if type(check_nonfinite) is not bool:
+        raise ValueError("check_nonfinite must be a static boolean")
+    bf16 = variant not in ("wy_fp32_highest", "wy_xla_scan")
+    mm = partial(_mm, bf16=bf16)
     if type(final_state_only) is not bool:
         raise ValueError("final_state_only must be a static boolean")
     if final_state_only:
@@ -84,8 +139,12 @@ def chunked_gated_deltanet(state, q, k, v, log_decay, beta, *, arch="v6e", inter
     inputs = (jnp.repeat(split(k), hv//hk, axis=1), split(v),
               split(log_decay[..., None]), split(beta[..., None]))
     queries = None if final_state_only else jnp.repeat(split(q), hv//hk, axis=1)
-    *terms, gain = _prepare_wy(queries, *inputs)
-    panels = tuple(_pad(x, _C) for x in terms)
+    *terms, gain = _prepare_wy(queries, *inputs, bf16=bf16, check_nonfinite=check_nonfinite)
+    if variant.startswith("wy_xla_scan"):
+        return _scan_wy(state, terms, gain, m, mm, check_nonfinite)
+    narrow = variant == "wy_pallas_pipelined"
+    panels = tuple(_pad(x.astype(jnp.bfloat16) if narrow and i else x, _C)
+                   for i, x in enumerate(terms))
     gain = jnp.broadcast_to(gain, (b, hv, chunks, 8, _D))
 
     def advance(initial, u, w, end_k, end_gain, final, working):
@@ -96,8 +155,8 @@ def chunked_gated_deltanet(state, q, k, v, log_decay, beta, *, arch="v6e", inter
             working[...] = initial[...]
 
         s = working[...]
-        innovation = u[...] - _mm(w[...], s.T)
-        working[...] = end_gain[...][:1, :1]*s + _mm(innovation.T, end_k[...])
+        innovation = u[...] - mm(w[...], s.T)
+        working[...] = end_gain[...][:1, :1]*s + mm(innovation.T, end_k[...])
 
         @pl.when(p == chunks-1)
         def publish():
@@ -110,20 +169,7 @@ def chunked_gated_deltanet(state, q, k, v, log_decay, beta, *, arch="v6e", inter
 
     def kernel(initial, u, w, q0, qk, end_k, end_gain, y, final, working):
         s, innovation = advance(initial, u, w, end_k, end_gain, final, working)
-        # A zero upper triangle cannot mask a NaN in the right operand of
-        # a dense dot. Propagate nonfinite innovations only along causal edges.
-        finite = jnp.isfinite(innovation)
-        rows = jnp.arange(_C)
-        causal = rows[:, None] >= rows[None, :]
-        # Every integer 0.._C (64) is exact in bfloat16, so 1-pass BF16 MXU dot
-        # is bit-exact for causal nonfinite propagation without 3-pass FP32 HIGHEST.
-        invalid = lax.dot_general(
-            causal.astype(jnp.bfloat16), (~finite).astype(jnp.bfloat16),
-            (((1,), (0,)), ((), ())),
-            precision=lax.Precision.DEFAULT, preferred_element_type=_FP,
-        ) > 0.
-        update = _mm(qk[...][:, :_C], jnp.where(finite, innovation, 0.))
-        y[...] = jnp.where(invalid, jnp.nan, _mm(q0[...], s.T) + update)
+        y[...] = _outputs(s, innovation, q0[...], qk[...][:, :_C], mm, check_nonfinite)
 
     def index(i, block, h, p):
         return i, block*group+h, p, 0, 0
@@ -156,6 +202,14 @@ def chunked_gated_deltanet(state, q, k, v, log_decay, beta, *, arch="v6e", inter
     return y.transpose(0, 2, 1, 3), final[:, :, :dv, :dk]
 
 
+def chunked_gated_deltanet_with_bwd(state, q, k, v, log_decay, beta, *, arch="v6e",
+                                    final_state_only=False, check_nonfinite=True):
+    """Differentiable FP32 WY prefill. Apply jax.value_and_grad to the desired loss."""
+    return chunked_gated_deltanet(state, q, k, v, log_decay, beta, arch=arch,
+                                  variant="wy_xla_scan", final_state_only=final_state_only,
+                                  check_nonfinite=check_nonfinite)
+
+
 def _short_panel(x):
     if x.ndim == 3:
         x = jnp.broadcast_to(x[..., None], (*x.shape, _D))
@@ -184,6 +238,49 @@ def _ancestry(m, parents):
 
 def _rank_one(s, gamma, key, u):
     return gamma*s + u.T*key
+
+
+def gated_deltanet_decode(state, q, k, v, log_decay, beta, *, variant="xla",
+                          bf16_state=False, arch="v6e", interpret=False):
+    """Single committed token, same layout as prefill. BF16 storage rounds
+    incoming and outgoing state only. Reductions and output remain FP32.
+    """
+    state, q, k, v, log_decay, beta = _inputs(state, q, k, v, log_decay, beta, arch)
+    if q.shape[1] != 1 or variant not in ("xla", "pallas"):
+        raise ValueError("expected one token and xla or pallas decode")
+    b, hv, dv, dk = state.shape
+    repeat = hv // q.shape[2]
+    dtype = jnp.bfloat16 if bf16_state else _FP
+    state = state.astype(dtype)
+    gamma = jnp.exp(log_decay)
+    if variant == "xla":
+        query, key = (jnp.repeat(x[:, 0], repeat, axis=1) for x in (q, k))
+        prior = state.astype(_FP) * gamma[:, 0, :, None, None]
+        pred = jnp.sum(prior * key[..., None, :], axis=-1)
+        u = beta[:, 0, :, None] * (v[:, 0] - pred)
+        final = prior + u[..., None] * key[..., None, :]
+        y = jnp.sum(final * query[..., None, :], axis=-1)
+        return y[:, None], final.astype(dtype)
+
+    def kernel(initial, query, keys, values, decay, strength, output, final):
+        prior = initial[...].astype(_FP) * decay[...][:1, :1]
+        key = keys[...][:1]
+        pred = jnp.sum(prior * key, axis=-1, keepdims=True)
+        u = strength[...][:1, :1] * (values[...][:1].T - pred)
+        updated = prior + u * key
+        final[...] = updated.astype(dtype)
+        y = jnp.sum(updated * query[...][:1], axis=-1, keepdims=True)
+        output[...] = jnp.broadcast_to(y.T, (8, _D))
+
+    spec, panel, key = _short_specs(repeat)
+    y, final = pl.pallas_call(
+        kernel, name="gated_deltanet_decode", grid=(b, hv), interpret=interpret,
+        in_specs=(spec, key, key, panel, panel, panel), out_specs=(panel, spec),
+        out_shape=(jax.ShapeDtypeStruct((b, hv, 8, _D), _FP),
+                   jax.ShapeDtypeStruct((b, hv, _D, _D), dtype)),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel")),
+    )(_pad(state, _D), *map(_short_panel, (q, k, v, gamma, beta)))
+    return y[:, :, :1, :dv].transpose(0, 2, 1, 3), final[:, :, :dv, :dk]
 
 
 def verify_delta(state, q, k, v, log_decay, beta, *, parents=None, active_m=None,

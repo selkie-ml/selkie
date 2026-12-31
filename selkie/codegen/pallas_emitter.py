@@ -22,6 +22,11 @@ _PACKED = ("nvfp4", "q4_g64")
 _BASE = """
 if pl is None:
     from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    call_options = dict(interpret=interpret,
+                        compiler_params=pltpu.CompilerParams(dimension_semantics=('parallel',)))
+else:
+    call_options = dict(interpret=True) if interpret else {}
 if jnp is None:
     import jax.numpy as jnp
 if getattr(jnp, 'bfloat16', jnp.float32) != jnp.float32:
@@ -494,14 +499,21 @@ class _Emitter:
             else:
                 c, s = map(angle, n.args[1:])
             neox = spec and spec.layout == "neox"
-            a, b = (f":{h}", f"{h}:{w}") if neox else (f":{w}:2", f"1:{w}:2")
-            self.body.extend([f"left = {x}[..., {a}]", f"right = {x}[..., {b}]",
-                              f"ra = left * {c} - right * {s}", f"rb = right * {c} + left * {s}"])
             if neox:
-                return f"jnp.concatenate((ra, rb, {x}[..., {w}:]), axis=-1)"
-            shape = self.shape(axes[:-1]) + (w,)
-            return (f"jnp.concatenate((jnp.stack((ra, rb), axis=-1).reshape({shape}), "
-                    f"{x}[..., {w}:]), axis=-1)")
+                self.body.extend([f"left = {x}[..., :{h}]", f"right = {x}[..., {h}:{w}]"])
+                rotated = "jnp.concatenate((ra, rb), axis=-1)"
+            else:
+                # Mosaic vector slices require unit strides.
+                pairs = self.shape(axes[:-1]) + (h, 2)
+                self.body.extend([f"lanes = {x}[..., :{w}].reshape({pairs})",
+                                  "left, right = lanes[..., 0], lanes[..., 1]"])
+                shape = self.shape(axes[:-1]) + (w,)
+                rotated = f"jnp.stack((ra, rb), axis=-1).reshape({shape})"
+            self.body.extend([f"ra = left * {c} - right * {s}", f"rb = right * {c} + left * {s}"])
+            # A full rotation has no tail. Mosaic rejects zero-width slices.
+            if w == self.d[axes[-1]]:
+                return rotated
+            return f"jnp.concatenate(({rotated}, {x}[..., {w}:]), axis=-1)"
         if op == "pack_e4m3":
             x = self.compute(n.args[0])
             return f"nearest(jnp.abs({x}), 3, 7, 126) | (jnp.signbit({x}).astype(jnp.uint8) << 7)"
@@ -665,10 +677,10 @@ class _Emitter:
                  f"call = pl.pallas_call(kernel, grid=({self.padded_m // self.rows},),",
                  f"    in_specs=({', '.join(self.ins)},),",
                  f"    out_specs=({', '.join(self.outs)},),",
-                 f"    out_shape=({', '.join(self.shapes)},))",
+                 f"    out_shape=({', '.join(self.shapes)},), **call_options)",
                  f"{', '.join(outputs)}, = call({', '.join(self.args)})",
                  "return {" + results + "}"]
-        return f"def {name}(inputs, active_m=None, *, pl=None, jnp=None):\n" + indent("\n".join(lines), "    ") + "\n"
+        return f"def {name}(inputs, active_m=None, *, pl=None, jnp=None, interpret=False):\n" + indent("\n".join(lines), "    ") + "\n"
 
 
 def emit_pallas(program, target=PALLAS_TPU_V6E):
