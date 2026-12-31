@@ -1,16 +1,8 @@
 <p align="center">
   <img src="site/assets/og-card.png" alt="Selkie — Compile & serve models across Metal 4, CUDA, ROCm, and TPU" width="840">
 </p>
-<p align="center">
-  <a href="https://selkie-ml.org">selkie-ml.org</a> ·
-  <a href="https://selkie-ml.org/benchmarks.html">Benchmarks</a> ·
-  <a href="https://github.com/selkie-ml/selkie">GitHub</a> ·
-  <a href="LICENSE">Apache-2.0</a>
-</p>
 
-# Selkie
-
-Selkie compiles model graphs to native accelerator kernels so they run fast across platforms.
+**Selkie compiles model graphs to native accelerator kernels so they run fast across platforms.**
 
 <p align="center">
   <img src="site/assets/charts/bench_inferencex_pareto.png" alt="4-bit Qwen3-8B Pareto Frontier across MI300X, B300 MIG, M5 Ultra, and L4" width="840">
