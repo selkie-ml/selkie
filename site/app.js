@@ -280,11 +280,11 @@ async function loadBenchmarks() {
     const plates = Array.from(gallery.querySelectorAll('.chart-plate'));
     const options = [
       ['all', 'All'],
-      ['pareto', 'Pareto'],
       ['amd', 'MI300X'],
-      ['apple', 'M5 Ultra'],
       ['blackwell', 'B300 MIG'],
       ['ada', 'L4'],
+      ['apple', 'M5 Ultra'],
+      ['tpu', 'TPU v6e'],
     ];
     choices(filters, options, 'all', id => {
       plates.forEach(plate => {
@@ -293,6 +293,7 @@ async function loadBenchmarks() {
       });
     });
     filters.hidden = false;
+    window.addEventListener('hashchange', checkPendingFlash);
 
     for (const btn of document.querySelectorAll('[data-open-receipt]')) {
       btn.addEventListener('click', () => {
@@ -456,6 +457,17 @@ function buildLocalFallbackIndex() {
   const nodes = document.querySelectorAll('main section[id], main article[id], main dt[id], main h3[id]');
   const entries = [];
   for (const node of nodes) {
+    if (node.matches('.pareto-card')) {
+      const title = node.querySelector('h2').textContent;
+      const models = Array.from(node.querySelectorAll('[role="tab"]'), tab => tab.textContent);
+      const url = currentPage + '#' + node.querySelector('.anchor-pin:not(#pareto)').id;
+      entries.push({
+        id: url, page: currentPage, url, title, kind: 'benchmark',
+        section: pageTitle + ' › Pareto › ' + title,
+        text: [title, node.querySelector('.spec').textContent, ...models].join(' · '),
+      });
+      continue;
+    }
     const heading = node.matches('h3, dt')
       ? node
       : node.querySelector('h1, h2, h3');

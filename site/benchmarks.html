@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmarks · selkie</title>
-  <meta name="description" content="Verified silicon receipts from AMD MI300X, Apple M5 Ultra, NVIDIA Blackwell Ultra and NVIDIA L4.">
+  <meta name="description" content="Verified silicon receipts from AMD MI300X, NVIDIA B300 MIG, NVIDIA L4, Apple M5 Ultra and Google TPU v6e.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Selkie">
   <meta property="og:url" content="https://selkie-ml.org/benchmarks.html">
   <meta property="og:title" content="Benchmarks · selkie">
-  <meta property="og:description" content="Verified silicon receipts from AMD MI300X, Apple M5 Ultra, NVIDIA Blackwell Ultra and NVIDIA L4.">
+  <meta property="og:description" content="Verified silicon receipts from AMD MI300X, NVIDIA B300 MIG, NVIDIA L4, Apple M5 Ultra and Google TPU v6e.">
   <meta property="og:image" content="https://selkie-ml.org/assets/og-card.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
@@ -21,10 +21,16 @@
   <link rel="icon" sizes="180x180" type="image/png" href="assets/favicon-180.png">
   <link rel="icon" sizes="192x192" type="image/png" href="assets/favicon-192.png">
   <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400..700&amp;family=JetBrains+Mono:wght@400..600&amp;family=Newsreader:ital,opsz,wght@0,6..72,400..550;1,6..72,400..450&amp;display=swap">
+  <script>
+    if (location.protocol !== 'file:') {
+      const fonts = document.createElement('link');
+      fonts.rel = 'stylesheet';
+      fonts.href = 'https://fonts.googleapis.com/css2?family=Inter:wght@400..700&family=JetBrains+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..550;1,6..72,400..450&display=swap';
+      document.head.append(fonts);
+    }
+  </script>
   <link rel="stylesheet" href="styles.css">
+  <script src="pareto.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body class="benchmarks">
@@ -54,7 +60,7 @@
     <div class="bench-head-copy">
       <p class="eyebrow">Silicon receipts</p>
       <h1>Benchmarks</h1>
-      <p class="dek">Verified throughput, Pareto curves, and numerical checks across MI300X, M5 Ultra, B300 MIG &amp; L4 — <a class="inline-data-link" href="data/benchmarks.json"><code>data/benchmarks.json</code> <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a></p>
+      <p class="dek">Throughput and interactivity on MI300X, B300 MIG, L4, M5 Ultra &amp; TPU v6e · <a class="inline-data-link" href="data/benchmarks.json">JSON data <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a></p>
     </div>
     <div class="filters bench-filters" role="group" aria-label="Filter by platform" hidden></div>
   </div>
@@ -63,25 +69,59 @@
   <p id="chart-status" role="status"></p>
 
   <div class="chart-gallery" id="chart-gallery">
-    <figure class="chart-plate chart-hero" id="pareto" data-platform="all pareto amd">
+    <noscript><a class="chart-frame" href="assets/charts/bench_inferencex_pareto.png"><img src="assets/charts/bench_inferencex_pareto.png" width="1200" height="540" alt="AMD MI300X · 4-bit Qwen3-8B Pareto frontier"></a></noscript>
+    <section class="chart-plate pareto-card" id="pareto-amd" data-platform="all pareto amd" aria-labelledby="title-amd">
+      <span id="pareto" class="anchor-pin" aria-hidden="true"></span>
       <span id="amd" class="anchor-pin" aria-hidden="true"></span>
-      <a class="chart-frame" href="assets/charts/bench_inferencex_pareto.png" target="_blank" rel="noopener" aria-label="Open full-resolution AMD MI300X 4-bit Qwen3-8B Pareto Frontier PNG in a new tab">
-        <img src="assets/charts/bench_inferencex_pareto.png" width="1200" height="540" fetchpriority="high" alt="AMD MI300X · 4-bit Qwen3-8B Pareto Frontier (Selkie vs SGLang vs vLLM)">
-      </a>
-      <figcaption class="plate-bar">
-        <div class="plate-meta">
-          <span class="plate-num">FIG 01</span>
-          <span class="plate-caption"><strong>AMD MI300X · 4-bit Qwen3-8B Pareto Frontier</strong> (Selkie vs SGLang vs vLLM) — Interactivity vs. Throughput (1k / 1k).</span>
-        </div>
-        <div class="plate-actions">
-          <button type="button" class="plate-link-btn" data-open-receipt="amd">MI300X receipts</button>
-          <a href="data/benchmarks.json">JSON data</a>
-          <a href="assets/charts/bench_inferencex_pareto.png" target="_blank" rel="noopener">Full-res PNG <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
-        </div>
-      </figcaption>
-    </figure>
+      <header class="pareto-head">
+        <span class="plate-num">FIG 01A</span>
+        <h2 id="title-amd">AMD MI300X</h2>
+        <span class="spec">gfx942 · 4,525 GB/s HBM3</span>
+        <div class="plate-actions"><button type="button" class="plate-link-btn" data-open-receipt="amd">Raw receipts</button></div>
+      </header>
+    </section>
 
-    <figure class="chart-plate" id="apple" data-platform="all apple">
+    <section class="chart-plate pareto-card" id="pareto-blackwell" data-platform="all pareto blackwell" aria-labelledby="title-blackwell">
+      <span id="blackwell" class="anchor-pin" aria-hidden="true"></span>
+      <header class="pareto-head">
+        <span class="plate-num">FIG 01B</span>
+        <h2 id="title-blackwell">NVIDIA B300 MIG</h2>
+        <span class="spec">sm_103a MIG 1g.34gb · 917 GB/s theoretical</span>
+        <div class="plate-actions"><button type="button" class="plate-link-btn" data-open-receipt="blackwell">Raw receipts</button></div>
+      </header>
+    </section>
+
+    <section class="chart-plate pareto-card" id="pareto-ada" data-platform="all pareto ada" aria-labelledby="title-ada">
+      <span id="ada" class="anchor-pin" aria-hidden="true"></span>
+      <header class="pareto-head">
+        <span class="plate-num">FIG 01C</span>
+        <h2 id="title-ada">NVIDIA L4</h2>
+        <span class="spec">sm_89 · 300 GB/s</span>
+        <div class="plate-actions"><button type="button" class="plate-link-btn" data-open-receipt="ada">Raw receipts</button></div>
+      </header>
+    </section>
+
+    <section class="chart-plate pareto-card" id="pareto-apple" data-platform="all pareto apple" aria-labelledby="title-apple">
+      <span id="apple" class="anchor-pin" aria-hidden="true"></span>
+      <header class="pareto-head">
+        <span class="plate-num">FIG 01D</span>
+        <h2 id="title-apple">Apple M5 Ultra</h2>
+        <span class="spec">Apple10 · Metal 4 / NAX · 1,018 GB/s</span>
+        <div class="plate-actions"><button type="button" class="plate-link-btn" data-open-receipt="apple">Raw receipts</button></div>
+      </header>
+    </section>
+
+    <section class="chart-plate pareto-card" id="pareto-tpu" data-platform="all pareto tpu" aria-labelledby="title-tpu">
+      <span id="tpu" class="anchor-pin" aria-hidden="true"></span>
+      <header class="pareto-head">
+        <span class="plate-num">FIG 01E</span>
+        <h2 id="title-tpu">Google TPU v6e</h2>
+        <span class="spec">Trillium v6e · 1,600 GB/s HBM3E (1,451 GB/s meas.)</span>
+        <div class="plate-actions"><a href="data/benchmarks.json">JSON data</a></div>
+      </header>
+    </section>
+
+    <figure class="chart-plate" id="apple-bandwidth" data-platform="all apple">
       <a class="chart-frame" href="assets/charts/bench_m5_ultra.png" target="_blank" rel="noopener" aria-label="Open full-resolution Apple M5 Ultra benchmark PNG in a new tab">
         <img src="assets/charts/bench_m5_ultra.png" width="1200" height="580" loading="lazy" alt="Apple M5 Ultra single-stream bandwidth saturation, Inkling-2-Mini decode, and whole-SoC unison speedups">
       </a>
@@ -97,8 +137,7 @@
       </figcaption>
     </figure>
 
-    <figure class="chart-plate" id="blackwell" data-platform="all amd blackwell ada">
-      <span id="ada" class="anchor-pin" aria-hidden="true"></span>
+    <figure class="chart-plate" id="cross-silicon" data-platform="all amd blackwell ada">
       <a class="chart-frame" href="assets/charts/bench_multiplatform_kernels.png" target="_blank" rel="noopener" aria-label="Open full-resolution cross-silicon kernel gains PNG in a new tab">
         <img src="assets/charts/bench_multiplatform_kernels.png" width="1200" height="540" loading="lazy" alt="Cross-silicon kernel, quantization, and automatic fusion gains on AMD MI300X, NVIDIA B300 MIG sm_103a, and NVIDIA Ada L4 sm_89">
       </a>
@@ -132,7 +171,7 @@
   <details class="receipt-drawer" id="raw-receipts">
     <summary class="receipt-summary">
       <span class="receipt-summary-title">Raw Silicon Receipts &amp; Parity Tables</span>
-      <span class="receipt-summary-meta">4 platforms · 11 verified tables · <code>data/benchmarks.json</code></span>
+      <span class="receipt-summary-meta">4 hardware profiles · 13 verified tables · <code>data/benchmarks.json</code></span>
       <svg class="icon i-chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
     </summary>
     <div class="receipt-drawer-body">
@@ -143,12 +182,20 @@
             <span class="spec">gfx942 · 4,525 GB/s HBM3</span>
           </div>
           <div class="tables">
+            <table><caption>InferenceX 1k/1k · Qwen3-8B Q4 (matched 4-bit, BF16 KV &amp; lm_head)</caption>
+              <tbody>
+                <tr><th scope="row">c=1</th><td>285.9 tok/s (285.9/u) · 2.87× SGLang 1.0 (99.7) · 3.21× vLLM 0.32.1 (89.0)</td></tr>
+                <tr><th scope="row">c=4</th><td>725.1 tok/s (181.3/u) · 1.83× SGLang 1.0 (396.7) · 2.07× vLLM 0.32.1 (350.1)</td></tr>
+                <tr><th scope="row">c=16</th><td>2,107.8 tok/s (131.7/u) · 1.51× SGLang 1.0 (1,397.1) · 1.69× vLLM 0.32.1 (1,250.8)</td></tr>
+                <tr><th scope="row">c=64</th><td>3,977.2 tok/s (62.1/u) · 1.13× SGLang 1.0 (3,508.7) · 1.20× vLLM 0.32.1 (3,315.0)</td></tr>
+              </tbody>
+            </table>
             <table><caption>Real weights · rocm_hip vs vLLM 0.32.1</caption>
               <thead><tr><th>Model</th><th>Selkie</th><th>vLLM 0.32.1</th><th>Ratio</th></tr></thead>
               <tbody>
                 <tr><th scope="row">Llama-3-8B Q4</th><td>242.0 tok/s</td><td>215.8 tok/s</td><td>1.12×</td></tr>
                 <tr><th scope="row">Qwen3-8B Q4</th><td>227.3 tok/s</td><td>220.4 tok/s</td><td>1.03×</td></tr>
-                <tr><th scope="row">Qwen3-30B-A3B B=4</th><td>385.1 tok/s</td><td>240.8 tok/s</td><td>1.60×</td></tr>
+                <tr><th scope="row">Qwen3-30B-A3B B=4</th><td>699.9 tok/s</td><td>240.8 tok/s</td><td>2.91×</td></tr>
               </tbody>
             </table>
             <table><caption>4096³ pingpong_gemm</caption>
@@ -266,5 +313,543 @@
       <span>Static zero-build monograph</span>
     </div>
   </footer>
+<script id="pareto-data" type="application/json">
+[
+    {
+      "id": "amd",
+      "hardware": "AMD MI300X",
+      "spec": "gfx942 · 4,525 GB/s HBM3",
+      "tabs": [
+        {
+          "label": "Qwen3-8B (4-bit)",
+          "badge": "Matched 4-bit · 1k/1k (BF16 KV & lm_head)",
+          "precision": "Certified Q4",
+          "detail": "b126e0f · BF16 KV & lm_head",
+          "comparison": "sweep",
+          "series": [
+            {
+              "source": "selkie_mi300x_qwen3_8b_q4",
+              "engine": "Selkie Pure-HIP",
+              "precision": "Q4",
+              "style": "selkie",
+              "points": [
+                {"c": 1, "x": 285.86, "y": 285.86, "ms": 3.498, "ttft_ms": 64.19, "gbs": 1518.2},
+                {"c": 4, "x": 181.26, "y": 725.05, "ms": 5.517, "ttft_ms": 179.73, "gbs": 1049.0},
+                {"c": 16, "x": 131.74, "y": 2107.76, "ms": 7.591, "ttft_ms": 640.04, "gbs": 1013.3},
+                {"c": 64, "x": 62.14, "y": 3977.19, "ms": 16.092, "ttft_ms": 2636.36, "gbs": 951.5}
+              ]
+            },
+            {
+              "source": "infx.mi300x_sg_qwen3_8b_awq",
+              "engine": "SGLang 1.0.0",
+              "precision": "AWQ",
+              "style": "sky",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 100.21, "y": 99.75, "ms": null},
+                {"c": 4, "x": 100.94, "y": 396.7, "ms": null},
+                {"c": 16, "x": 90.49, "y": 1397.05, "ms": null},
+                {"c": 64, "x": 59.14, "y": 3508.74, "ms": null}
+              ]
+            },
+            {
+              "source": "infx.mi300x_vl_qwen3_8b_awq",
+              "engine": "vLLM 0.32.1",
+              "precision": "AWQ",
+              "style": "coral",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 89.3, "y": 88.97, "ms": null},
+                {"c": 4, "x": 88.66, "y": 350.09, "ms": null},
+                {"c": 16, "x": 81.57, "y": 1250.81, "ms": null},
+                {"c": 64, "x": 55.61, "y": 3314.97, "ms": null}
+              ]
+            }
+          ]
+        },
+        {
+          "label": "Qwen3-30B-A3B (MoE 4-bit)",
+          "badge": "4-bit MoE · Selkie B=4 (p512) vs vLLM (1k/1k)",
+          "precision": "Q4 · B=4",
+          "detail": "Single p512 measurement",
+          "comparison": "p512",
+          "caution": true,
+          "series": [
+            {
+              "source": "selkie_mi300x_qwen3_30b_a3b_q4_b4_p512",
+              "engine": "Selkie Pure-HIP",
+              "precision": "Q4",
+              "style": "selkie",
+              "context": "p512",
+              "points": [
+                {"c": 4, "x": 174.98, "y": 699.92, "ms": 5.715, "vllm_p512_tok_s": 240.82, "speedup_vs_vllm_p512": 2.91}
+              ]
+            },
+            {
+              "source": "infx.mi300x_vl_qwen3_30b_a3b_gptq_int4",
+              "engine": "vLLM 0.32.1",
+              "precision": "GPTQ-Int4",
+              "style": "coral",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 91.14, "y": 90.6, "ms": null},
+                {"c": 4, "x": 79.48, "y": 308.42, "ms": null},
+                {"c": 16, "x": 60.03, "y": 932.15, "ms": null},
+                {"c": 64, "x": 37.61, "y": 2251.52, "ms": null}
+              ]
+            },
+            {
+              "source": "infx.mi300x_vl_qwen3_30b_a3b_w4a16",
+              "engine": "vLLM 0.32.1",
+              "precision": "W4A16",
+              "style": "amber",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 67.94, "y": 67.57, "ms": null},
+                {"c": 4, "x": 59.76, "y": 233.19, "ms": null},
+                {"c": 16, "x": 48.07, "y": 753.5, "ms": null},
+                {"c": 64, "x": 37.16, "y": 2221.94, "ms": null}
+              ]
+            }
+          ]
+        },
+        {
+          "label": "Llama-3-8B",
+          "badge": "Mixed precision · Selkie Q4 B=1 (p512) vs BF16 baselines (1k/1k)",
+          "precision": "16/16 exact",
+          "detail": "Selkie Q4 vs v1",
+          "comparison": "mixed",
+          "caution": true,
+          "series": [
+            {
+              "source": "selkie_mi300x_llama3_8b_q4_b1_p512",
+              "engine": "Selkie Pure-HIP",
+              "precision": "Q4",
+              "style": "selkie",
+              "context": "p512",
+              "points": [
+                {"c": 1, "x": 316.81, "y": 316.81, "ttft_ms": 47.07, "matches_vs_v1": 16}
+              ]
+            },
+            {
+              "source": "infx.mi300x_sg_llama3_8b",
+              "engine": "SGLang 1.0.0",
+              "precision": "BF16",
+              "style": "sky",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 166.43, "y": 164.77, "ms": null},
+                {"c": 4, "x": 157.78, "y": 612.77, "ms": null},
+                {"c": 16, "x": 135.28, "y": 2041.7, "ms": null},
+                {"c": 64, "x": 80.57, "y": 4581.13, "ms": null}
+              ]
+            },
+            {
+              "source": "infx.mi300x_vl_llama3_8b",
+              "engine": "vLLM 0.32.1",
+              "precision": "BF16",
+              "style": "coral",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 210.71, "y": 208.29, "ms": null},
+                {"c": 4, "x": 166.94, "y": 651.38, "ms": null},
+                {"c": 16, "x": 139.01, "y": 2101.27, "ms": null},
+                {"c": 64, "x": 80.88, "y": 4631.6, "ms": null}
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blackwell",
+      "hardware": "NVIDIA B300 MIG",
+      "spec": "sm_103a MIG 1g.34gb · 917 GB/s theoretical",
+      "tabs": [
+        {
+          "label": "Qwen3-8B (4-bit)",
+          "badge": "Matched 4-bit AWQ · Selkie CUDA Graph vs HTTP 1k/1k",
+          "precision": "AWQ · Parity passed",
+          "detail": "KL 0.0035–0.0062 mbits",
+          "series": [
+            {
+              "source": "selkie_b300_qwen3_8b_awq",
+              "engine": "Selkie Pure-CUDA",
+              "precision": "AWQ",
+              "style": "selkie",
+              "points": [
+                {"c": 1, "x": 121.83, "y": 121.83, "ms": 8.208, "roof_pct": 73.8, "parity_ok": true, "kl_mbits": 0.0062, "mode": "h2_w"},
+                {"c": 4, "x": 65.94, "y": 263.78, "ms": 15.164, "roof_pct": 39.9, "parity_ok": true, "kl_mbits": 0.0035, "mode": "mma"},
+                {"c": 16, "x": 53.53, "y": 856.45, "ms": 18.682, "roof_pct": 32.4, "parity_ok": true, "kl_mbits": 0.0035, "mode": "mma"},
+                {"c": 64, "x": 18.59, "y": 1189.57, "ms": 53.801, "roof_pct": 11.3, "parity_ok": true, "kl_mbits": 0.0035, "mode": "mma"}
+              ]
+            },
+            {
+              "source": "infx.b300_sg_qwen3_8b_awq",
+              "engine": "SGLang",
+              "precision": "AWQ",
+              "style": "sky",
+              "context": "1k/1k HTTP",
+              "points": [
+                {"c": 1, "x": 90.84, "y": 88.46, "ms": null},
+                {"c": 4, "x": 83.06, "y": 305.97, "ms": null},
+                {"c": 16, "x": 54.22, "y": 747.19, "ms": null},
+                {"c": 64, "x": 20.09, "y": 902.67, "ms": null}
+              ]
+            },
+            {
+              "source": "infx.b300_vl_qwen3_8b_awq",
+              "engine": "vLLM",
+              "precision": "AWQ",
+              "style": "coral",
+              "context": "1k/1k HTTP",
+              "points": [
+                {"c": 1, "x": 87.85, "y": 85.6, "ms": null},
+                {"c": 4, "x": 80.69, "y": 296.79, "ms": null},
+                {"c": 16, "x": 50.94, "y": 738.88, "ms": null},
+                {"c": 64, "x": 20.56, "y": 1081.98, "ms": null}
+              ]
+            }
+          ]
+        },
+        {
+          "label": "Llama-3-8B (BF16)",
+          "badge": "Matched BF16 · Selkie CUDA Graph vs HTTP 1k/1k",
+          "precision": "BF16 · Parity passed",
+          "detail": "93.7% of roof at B=1",
+          "series": [
+            {
+              "source": "selkie_b300_llama3_8b_bf16",
+              "engine": "Selkie Pure-CUDA",
+              "precision": "BF16",
+              "style": "selkie",
+              "points": [
+                {"c": 1, "x": 49.97, "y": 49.97, "ms": 20.011, "roof_pct": 93.7, "parity_ok": true, "kl_mbits": 0.0769, "mode": null},
+                {"c": 4, "x": 49.12, "y": 196.46, "ms": 20.36, "roof_pct": 92.1, "parity_ok": true, "kl_mbits": 0.1002, "mode": null},
+                {"c": 16, "x": 46.71, "y": 747.32, "ms": 21.41, "roof_pct": 87.5, "parity_ok": true, "kl_mbits": 0.1002, "mode": null}
+              ]
+            },
+            {
+              "source": "infx.b300_sg_llama3_8b_bf16",
+              "engine": "SGLang",
+              "precision": "BF16",
+              "style": "sky",
+              "context": "1k/1k HTTP",
+              "points": [
+                {"c": 1, "x": 52.56, "y": 52.31, "ms": null},
+                {"c": 4, "x": 49.53, "y": 195.67, "ms": null},
+                {"c": 16, "x": 41.31, "y": 639.44, "ms": null},
+                {"c": 64, "x": 31.64, "y": 969.55, "ms": null}
+              ]
+            },
+            {
+              "source": "infx.b300_vl_llama3_8b_bf16",
+              "engine": "vLLM",
+              "precision": "BF16",
+              "style": "coral",
+              "context": "1k/1k HTTP",
+              "points": [
+                {"c": 1, "x": 49.18, "y": 48.96, "ms": null},
+                {"c": 4, "x": 45.09, "y": 178.0, "ms": null},
+                {"c": 16, "x": 38.51, "y": 603.53, "ms": null},
+                {"c": 64, "x": 25.69, "y": 1032.73, "ms": null}
+              ]
+            }
+          ]
+        },
+        {
+          "label": "Qwen3-30B-A3B (MoE 4-bit)",
+          "badge": "Baselines only · Selkie sweep incoming",
+          "precision": "4-bit MoE",
+          "detail": "GPTQ-Int4 & 2507-AWQ",
+          "series": [
+            {
+              "source": "infx.b300_sg_qwen3_30b_a3b_gptq_int4",
+              "engine": "SGLang",
+              "precision": "GPTQ-Int4",
+              "style": "sky",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 152.43, "y": 148.19, "ms": null},
+                {"c": 4, "x": 93.15, "y": 358.54, "ms": null},
+                {"c": 16, "x": 49.32, "y": 732.57, "ms": null},
+                {"c": 64, "x": 27.44, "y": 915.68, "ms": null}
+              ]
+            },
+            {
+              "source": "infx.b300_vl_qwen3_30b_a3b_gptq_int4",
+              "engine": "vLLM",
+              "precision": "GPTQ-Int4",
+              "style": "coral",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 157.82, "y": 153.07, "ms": null},
+                {"c": 4, "x": 96.96, "y": 370.71, "ms": null},
+                {"c": 16, "x": 48.99, "y": 724.0, "ms": null},
+                {"c": 64, "x": 19.28, "y": 1012.93, "ms": null}
+              ]
+            },
+            {
+              "source": "infx.b300_vl_qwen3_30b_a3b_2507_awq",
+              "engine": "vLLM",
+              "precision": "2507-AWQ",
+              "style": "amber",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 155.18, "y": 150.64, "ms": null},
+                {"c": 4, "x": 93.44, "y": 350.04, "ms": null},
+                {"c": 16, "x": 50.61, "y": 742.02, "ms": null},
+                {"c": 64, "x": 19.01, "y": 1007.76, "ms": null}
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ada",
+      "hardware": "NVIDIA L4",
+      "spec": "sm_89 · 300 GB/s",
+      "tabs": [
+        {
+          "label": "Qwen3-8B (4-bit)",
+          "badge": "Matched 4-bit AWQ · Selkie CUDA Graph vs HTTP 1k/1k",
+          "precision": "AWQ · Parity passed",
+          "detail": "KL 0.0053–0.0056 mbits",
+          "series": [
+            {
+              "source": "selkie_l4_qwen3_8b_awq",
+              "engine": "Selkie Pure-CUDA",
+              "precision": "AWQ",
+              "style": "selkie",
+              "points": [
+                {"c": 1, "x": 45.14, "y": 45.14, "ms": 22.153, "roof_pct": 73.0, "parity_ok": true, "kl_mbits": 0.0053, "mode": "h2_w"},
+                {"c": 4, "x": 43.15, "y": 172.58, "ms": 23.177, "roof_pct": 69.8, "parity_ok": true, "kl_mbits": 0.0056, "mode": "mma"},
+                {"c": 16, "x": 39.18, "y": 626.86, "ms": 25.524, "roof_pct": 63.4, "parity_ok": true, "kl_mbits": 0.0056, "mode": "mma"},
+                {"c": 64, "x": 18.79, "y": 1202.5, "ms": 53.222, "roof_pct": 30.4, "parity_ok": true, "kl_mbits": 0.0056, "mode": "mma"}
+              ]
+            },
+            {
+              "source": "infx.l4_sg_qwen3_8b_awq",
+              "engine": "SGLang 1.0.1",
+              "precision": "AWQ",
+              "style": "sky",
+              "context": "1k/1k HTTP",
+              "points": [
+                {"c": 1, "x": 46.87, "y": 46.27, "ms": null},
+                {"c": 4, "x": 41.26, "y": 156.96, "ms": null},
+                {"c": 16, "x": 26.19, "y": 387.69, "ms": null},
+                {"c": 64, "x": 13.86, "y": 499.65, "ms": null}
+              ]
+            },
+            {
+              "source": "infx.l4_vl_qwen3_8b_awq",
+              "engine": "vLLM 0.36.0",
+              "precision": "AWQ",
+              "style": "coral",
+              "context": "1k/1k HTTP",
+              "points": [
+                {"c": 1, "x": 45.75, "y": 45.17, "ms": null},
+                {"c": 4, "x": 40.26, "y": 154.55, "ms": null},
+                {"c": 16, "x": 24.79, "y": 376.63, "ms": null}
+              ]
+            }
+          ]
+        },
+        {
+          "label": "Qwen3-30B-A3B (MoE 4-bit)",
+          "badge": "Baselines only · Selkie sweep incoming",
+          "precision": "4-bit MoE",
+          "detail": "2507-AWQ",
+          "series": [
+            {
+              "source": "infx.l4_sg_qwen3_30b_a3b_awq",
+              "engine": "SGLang 1.0.1",
+              "precision": "2507-AWQ",
+              "style": "sky",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 91.41, "y": 90.15, "ms": null},
+                {"c": 4, "x": 49.76, "y": 193.18, "ms": null},
+                {"c": 16, "x": 28.6, "y": 438.88, "ms": null},
+                {"c": 32, "x": 26.25, "y": 402.4, "ms": null}
+              ]
+            },
+            {
+              "source": "infx.l4_vl_qwen3_30b_a3b_awq",
+              "engine": "vLLM 0.36.0",
+              "precision": "2507-AWQ",
+              "style": "coral",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 88.14, "y": 86.95, "ms": null},
+                {"c": 4, "x": 47.81, "y": 186.15, "ms": null},
+                {"c": 16, "x": 27.94, "y": 375.13, "ms": null},
+                {"c": 32, "x": 25.59, "y": 415.84, "ms": null}
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "apple",
+      "hardware": "Apple M5 Ultra",
+      "spec": "Apple10 · Metal 4 / NAX · 1,018 GB/s",
+      "tabs": [
+        {
+          "label": "Qwen3-8B (4-bit)",
+          "badge": "Matched 4-bit · 1k prefix",
+          "precision": "16/16 exact greedy",
+          "detail": "Q4 · KL 0.1938 mbits",
+          "series": [
+            {
+              "source": "m5u_qwen3_8b_4bit.selkie",
+              "engine": "Selkie Metal 4",
+              "precision": "Q4",
+              "style": "selkie",
+              "parity_exact": "16/16",
+              "kl_mbits": 0.1938,
+              "points": [
+                {"c": 1, "x": 161.87, "y": 161.87, "ms": 6.178, "gbs": 715.0},
+                {"c": 4, "x": 104.31, "y": 417.25, "ms": 9.587, "gbs": 511.0},
+                {"c": 16, "x": 80.41, "y": 1286.56, "ms": 12.436, "gbs": 548.7}
+              ]
+            },
+            {
+              "source": "m5u_qwen3_8b_4bit.mlx_lm",
+              "engine": "mlx_lm",
+              "precision": "4-bit",
+              "style": "sky",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 162.85, "y": 157.63, "ms": 6.141},
+                {"c": 4, "x": 123.89, "y": 404.34, "ms": 8.066},
+                {"c": 16, "x": 84.65, "y": 1056.59, "ms": 11.808}
+              ]
+            },
+            {
+              "source": "m5u_qwen3_8b_4bit.llama_cpp",
+              "engine": "llama.cpp",
+              "precision": "Q4_K_M",
+              "style": "coral",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 140.45, "y": 135.95, "ms": 7.127},
+                {"c": 4, "x": 91.24, "y": 341.55, "ms": 10.98},
+                {"c": 16, "x": 40.17, "y": 575.11, "ms": 25.46}
+              ]
+            }
+          ]
+        },
+        {
+          "label": "Qwen3-30B-A3B (MoE 4-bit)",
+          "badge": "Baselines only · Selkie sweep incoming",
+          "precision": "4-bit MoE",
+          "detail": "4-bit & Q4_K_M",
+          "series": [
+            {
+              "source": "m5u_qwen3_30b_a3b_4bit_baselines.mlx_lm",
+              "engine": "mlx_lm",
+              "precision": "4-bit",
+              "style": "sky",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 137.29, "y": 134.94, "ms": null},
+                {"c": 4, "x": 93.85, "y": 362.56, "ms": null},
+                {"c": 16, "x": 47.19, "y": 707.43, "ms": null}
+              ]
+            },
+            {
+              "source": "m5u_qwen3_30b_a3b_4bit_baselines.llama_cpp",
+              "engine": "llama.cpp",
+              "precision": "Q4_K_M",
+              "style": "coral",
+              "context": "1k/1k",
+              "points": [
+                {"c": 1, "x": 172.62, "y": 167.14, "ms": null},
+                {"c": 4, "x": 92.32, "y": 330.69, "ms": null},
+                {"c": 16, "x": 36.41, "y": 526.25, "ms": null}
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tpu",
+      "hardware": "Google TPU v6e",
+      "spec": "Trillium v6e · 1,600 GB/s HBM3E (1,451 GB/s meas.)",
+      "tabs": [
+        {
+          "label": "Llama-3-8B (W8A8)",
+          "badge": "32L Shape Decode Benchmark · synthetic weights",
+          "precision": "Parity passed",
+          "detail": "vs scan · 71–72% of HBM copy",
+          "caution": true,
+          "series": [
+            {
+              "source": "tpu_v6e_llama3_8b_32l.w8a8_fast_unrolled",
+              "engine": "Selkie unrolled decode",
+              "precision": "W8A8",
+              "style": "selkie",
+              "points": [
+                {"c": 1, "x": 152.34, "y": 152.34, "ms": 6.564, "hbm_pct": 71.9, "rel_l2": 0.0964, "parity": true},
+                {"c": 4, "x": 144.61, "y": 578.43, "ms": 6.915, "hbm_pct": 72.1, "rel_l2": 0.1061, "parity": true},
+                {"c": 16, "x": 118.08, "y": 1889.26, "ms": 8.469, "hbm_pct": 71.5, "rel_l2": 0.1052, "parity": true},
+                {"c": 64, "x": 68.86, "y": 4407.17, "ms": 14.522, "hbm_pct": 71.1, "rel_l2": 0.1054, "parity": true}
+              ]
+            },
+            {
+              "source": "tpu_v6e_llama3_8b_32l.w8a8_pass3",
+              "engine": "Selkie scan baseline",
+              "precision": "W8A8",
+              "style": "sky",
+              "points": [
+                {"c": 1, "x": 75.91, "y": 75.91, "ms": 13.174, "hbm_pct": 35.8, "rel_l2": null, "parity": null},
+                {"c": 4, "x": 67.74, "y": 270.94, "ms": 14.763, "hbm_pct": 33.8, "rel_l2": null, "parity": null},
+                {"c": 16, "x": 36.84, "y": 589.39, "ms": 27.147, "hbm_pct": 22.3, "rel_l2": null, "parity": null},
+                {"c": 64, "x": 9.75, "y": 624.2, "ms": 102.531, "hbm_pct": 10.1, "rel_l2": null, "parity": null}
+              ]
+            }
+          ]
+        },
+        {
+          "label": "Llama-3-8B (Q4)",
+          "badge": "32L Shape Decode Benchmark · parity=False (rel_l2≤0.0019)",
+          "precision": "Parity failed",
+          "detail": "Synthetic weights · Q4",
+          "caution": true,
+          "series": [
+            {
+              "source": "tpu_v6e_llama3_8b_32l.q4_w4a16_factored_q_fast",
+              "engine": "Selkie factored decode",
+              "precision": "Q4 W4A16",
+              "style": "selkie",
+              "points": [
+                {"c": 1, "x": 140.42, "y": 140.42, "ms": 7.122, "hbm_pct": 37.8, "rel_l2": 0.0019, "parity": false},
+                {"c": 4, "x": 138.52, "y": 554.08, "ms": 7.219, "hbm_pct": 41.0, "rel_l2": 0.0018, "parity": false},
+                {"c": 16, "x": 109.82, "y": 1757.19, "ms": 9.105, "hbm_pct": 44.2, "rel_l2": 0.0018, "parity": false},
+                {"c": 64, "x": 53.53, "y": 3425.94, "ms": 18.681, "hbm_pct": 44.4, "rel_l2": 0.0018, "parity": false}
+              ]
+            },
+            {
+              "source": "tpu_v6e_llama3_8b_32l.q4_legacy",
+              "engine": "Selkie legacy baseline",
+              "precision": "Q4",
+              "style": "sky",
+              "points": [
+                {"c": 1, "x": 88.3, "y": 88.3, "ms": 11.326, "hbm_pct": 23.8, "rel_l2": null, "parity": null},
+                {"c": 4, "x": 86.68, "y": 346.73, "ms": 11.536, "hbm_pct": 25.7, "rel_l2": null, "parity": null},
+                {"c": 16, "x": 77.62, "y": 1241.99, "ms": 12.883, "hbm_pct": 31.3, "rel_l2": null, "parity": null},
+                {"c": 64, "x": 55.14, "y": 3529.17, "ms": 18.135, "hbm_pct": 45.8, "rel_l2": null, "parity": null}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+</script>
 </body>
 </html>
