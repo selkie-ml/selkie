@@ -802,6 +802,14 @@ _NAX_PRIME = """
         auto next_packet = words[group*PACKETS+tid%PACKETS];
         ushort next_scale = scales[group], next_bias = biases[group];
 """
+_NAX_UNPACK = """\
+            #pragma unroll
+            for (uint j = 0; j < WORDS; ++j) {
+                uint w = packet[j];
+                w4[tid*WORDS*2+2*j] = bfloat4(fma(nibbles(w), s, b));
+                w4[tid*WORDS*2+2*j+1] = bfloat4(fma(nibbles(w >> 16), s, b));
+            }
+"""
 _NAX_Q4 = """
             auto packet = next_packet;
             float4 s = float4(bf16_to_f32(next_scale));
@@ -812,13 +820,7 @@ _NAX_Q4 = """
                 next_scale = scales[group];
                 next_bias = biases[group];
             }
-            #pragma unroll
-            for (uint j = 0; j < WORDS; ++j) {
-                uint w = packet[j];
-                w4[tid*WORDS*2+2*j] = bfloat4(fma(nibbles(w), s, b));
-                w4[tid*WORDS*2+2*j+1] = bfloat4(fma(nibbles(w >> 16), s, b));
-            }
-"""
+""" + _NAX_UNPACK
 _NAX_DENSE = """
             #pragma unroll
             for (uint i = tid; i < 64*16; i += SG*32)
@@ -922,7 +924,7 @@ def _nax_projection(kind, k, n, quantized, split_k=1, *, rows=16, fused_residual
     else:
         residual = "y[dst] = f32_to_bf16(bf16_to_f32(y[dst]) + v);" if fused_residual else _RESIDUAL
         store = {"qkv": "y[dst] = f32_to_bf16(v);", "gate_up": _NAX_GATE_MEM if rows >= 64 else _NAX_GATE,
-                 "lm_head": _NAX_HEAD}.get(kind, residual)
+                 "lm_head": _NAX_HEAD, "router": "y[dst] = v;"}.get(kind, residual)
     # An odd number of K groups can end and restart on the same buffer.
     sync = barrier if planes == 2 and k % 128 else ""
     saved = "auto saved = op.template get_destination_cooperative_tensor<MatX,MatW,float>();"
@@ -1304,6 +1306,10 @@ def _panel_width(kind, tile, k, n, use_nax=False, quantized=True):
 
 class _Program:
     """Use the same argument list for shader declarations and native bindings."""
+
+    # Shared with the sparse projection emitter.
+    nax_unpack = _NAX_UNPACK
+    nax_projection = staticmethod(_nax_projection)
 
     def __init__(self, c, batch, capacity, chunk, use_nax=False, *, bursts=False, moe_dispatch="auto",
                  grouped_min_rows=None):

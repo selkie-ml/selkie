@@ -78,27 +78,48 @@ def test_full_tapes(nax, monkeypatch):
     monkeypatch.setenv("SELKIE_METAL_LANG_VERSION", "4.1" if nax else "4.0")
     monkeypatch.delenv("SELKIE_METAL_DISABLE_NAX", raising=False)
     kernels, plans, ids = build_hf_q4_program_spec(
-        _moe(), max_batch=64, prefill_chunk=1024, bursts=True, grouped_min_rows=1024, use_nax=nax)
+        _moe(), max_batch=64, prefill_chunk=1024, bursts=True, grouped_min_rows=4, use_nax=nax)
     assert ("hf_gqa_split_1_nax" in kernels) == nax
+    moe_nax = {k for k in kernels if k.startswith("hf_moe_") and k.endswith("_nax")}
+    expected_nax = {"hf_moe_router_nax"} | {
+        f"hf_moe_{kind}_grouped_tm{tm}_nax" for kind in ("gate_up", "down") for tm in (16, 32)}
+    assert moe_nax == (expected_nax if nax else set())
+    assert all(("matmul2d" in spec["source"]) == k.endswith("_nax") for k, spec in kernels.items())
     for src in {k["source"] for k in kernels.values()}:
         assert "@" not in src and src.count("{") == src.count("}")
-        assert nax or "matmul2d" not in src
+    assert ("decode_b1_grouped", 1) not in plans
+    tiles = {"decode_b4": 4, "decode_b16": 16, "decode_b32": 16, "decode_b64": 16, "prefill_c1024": 32}
+    assert all((plan+"_grouped", 1) in plans for plan in tiles)
     for (name, width), plan in plans.items():
         assert width == 1 and plan["slots"][ids["rcb"]]["nbytes"] == 256
         assert set(plan["wipe_slots"]) == {s["slot_id"] for s in plan["slots"] if s["storage"]}
         for key in ("burst_seed", "burst_state", "burst_result", "burst_stops", "indirect_grids",
                     "tile_routes", "tile_desc", "route_hist", "kv_k", "kv_v"):
             assert ids[key] in plan["wipe_slots"] and plan["slots"][ids[key]]["nbytes"] % 128 == 0
+        assert plan["slots"][ids["tile_desc"]]["nbytes"] >= (1024*8//4+128)*8
+        assert plan["slots"][ids["tile_routes"]]["nbytes"] >= (1024*8+128*(32 if nax else 4))*4
+        tm = tiles.get(name.removesuffix("_grouped")) if nax else 4
+        panel = 64 if tm != 4 else 4
         indirect, producers = 0, set()
         for epoch in plan["epochs"]:
             op, = epoch["ops"]
+            kernel = op["kernel_id"]
             assert len(op["bindings"]) <= 30
+            if kernel.startswith("hf_moe_router_"):
+                assert kernel == ("hf_moe_router_nax" if nax and name.startswith("prefill") else "hf_moe_router_q4")
+            if name == "decode_b1" and kernel.startswith(("hf_moe_gate_up_", "hf_moe_down_")):
+                assert kernel.endswith("_gather_q4")
             if "indirect_grid" in op:
+                kind, n = ("down", 2048) if indirect % 2 else ("gate_up", 768)
+                assert kernel == f"hf_moe_{kind}_grouped_tm{tm}" + ("_nax" if tm != 4 else "")
+                assert op["grid"][0] == n//panel
+                assert op["threads"] == (256 if tm != 4 else 128, 1, 1)
                 ref = op["indirect_grid"]
                 assert epoch["pre_barrier"] == 2 and ref["producer_op_id"] in producers
                 assert ref["slot_id"] == ids["indirect_grids"] and ref["byte_offset"] == indirect % 2 * 12
                 indirect += 1
-            if op["kernel_id"] == "hf_moe_grids":
+            if kernel.startswith("hf_moe_grids"):
+                assert kernel == "hf_moe_grids" + (f"_tm{tm}" if tm != 4 else "")
                 producers.add(op["op_id"])
         assert indirect == (96 if name.endswith("_grouped") else 0)
     assert select_dispatch("auto", 0, 64) == select_dispatch("auto", 1) == select_dispatch("auto", 3) == "gather"
@@ -313,6 +334,10 @@ class _ProbeProgram(_Program):
     def plan(self, rows, splits, **kwargs):
         super().plan(rows, splits, **kwargs)
         if not self.prefill:
+            if rows == 4:
+                self.epochs = []
+                emit_moe(self, "model.layers.0.mlp.", "grouped_indirect")
+                self.save_plan("grouped_decode")
             return
         for mode in ("gather", "grouped_indirect"):
             self.epochs = []
@@ -333,9 +358,11 @@ class _ProbeProgram(_Program):
         self.save_plan("zero")
 
 
-def _probe_spec(nax):
+def _probe_spec(nax, wide=False):
     c = _moe(num_hidden_layers=1, hidden_size=128, intermediate_size=256, moe_intermediate_size=64,
              num_attention_heads=8, num_key_value_heads=1, vocab_size=128)
+    if wide:
+        c = replace(c, hidden_size=256, moe_intermediate_size=256)
     p = _ProbeProgram(c, 4, 272, 64, nax, bursts=True)
     kernels, plans, ids = p.build()
     return p, kernels, plans, ids
@@ -384,9 +411,20 @@ def _probe_weights(c):
             if dtype == "U32":
                 a[:] = np.arange(1, 129, dtype=np.uint32)[:, None, None] % 16 * 0x11111111
             elif name.endswith("scales"):
-                a[:] = _bf16(1/256)
+                a[:] = _bf16(1/512 if key == "experts_up" else 1/256)
             else:
                 a[:] = _bf16(-1/512)
+            if c.hidden_size == 256:
+                if dtype == "U32":
+                    a[:] ^= (np.arange(32, dtype=np.uint32) * 0x1234567)
+                elif name.endswith("scales"):
+                    a[:] = _bf16(np.arange(1, 5)/1024)
+                else:
+                    a[:] = _bf16(np.arange(4)/2048)
+        elif key == "router" and name.endswith("biases"):
+            # Positive rows select 0..7, negative rows select 120..127.
+            a[8:, 1] = _bf16(-1/128)
+            a[120:, 1] = _bf16(-2/128)
         elif key == "norms":
             a[:] = _bf16(1.)
     return HFQ4Weights(c, buffers, None)
@@ -436,9 +474,10 @@ def test_four_shard_upload(tmp_path):
         assert all(bindings[ids[k]][1] == "shared" for k in ("burst_seed", "burst_stops", "burst_result"))
 
 
-def run_metal_smoke(ext, nax):
-    p, kernels, plans, ids = _probe_spec(nax)
-    _grid_rejections(ext, kernels, plans)
+def run_metal_smoke(ext, nax, wide=False):
+    p, kernels, plans, ids = _probe_spec(nax, wide)
+    if not wide:
+        _grid_rejections(ext, kernels, plans)
     engine = HFQ4Metal4Engine(_probe_weights(p.c), ext=ext, max_batch=4, max_seq_len=272,
                               prefill_chunk=64, use_nax=nax, shared_kv=True, grouped_min_rows=None)
     # Keep the production KV writer and substitute only B=4's final argmax.
@@ -463,6 +502,23 @@ def run_metal_smoke(ext, nax):
         def run(name, ctrl):
             write("ctrl", ctrl.pack(64))
             ext.submit(handle, 1, ep._rcb, plan_kind=name)
+
+        if wide:
+            rows = 61
+            ctrl = HFQ4Ctrl(seq_len=rows, pos=tuple(range(rows)), max_len=272)
+            x = (1 + np.arange(rows*256) % 31)/128
+            write("normalized", _bf16(x).tobytes())
+            outputs = []
+            for mode in ("gather", "grouped_indirect"):
+                for name in ("expert_hidden", "expert_out"):
+                    write(name, bytes(rows*8*256*2))
+                write("hidden", bytes(rows*256*2))
+                run(mode, ctrl)
+                bits = read("hidden", rows*256, "<u2").astype(np.uint32)
+                outputs.append((bits << 16).view(np.float32))
+            assert np.isfinite(outputs[0]).all() and outputs[0].any()
+            np.testing.assert_allclose(outputs[1], outputs[0], atol=1e-6, rtol=.01)
+            return
 
         for grid in ((0, 0, 0), (0, 5, 1), (2, 1, 0), (3, 2, 1)):
             write("out", bytes(4))
@@ -503,26 +559,60 @@ def run_metal_smoke(ext, nax):
         ctrl = HFQ4Ctrl(tokens=(0,)*rows, pos=tuple(range(rows)), seq_len=rows, max_len=272)
         x = np.arange(1, rows+1, dtype=np.float32)[:, None]/64
         write("normalized", _bf16(np.repeat(x, 128, axis=1)).tobytes())
-        w = np.arange(1, 9, dtype=np.float32)/256-1/512
-        g = _round(x*128*w)
-        mid = _round(g/(1+np.exp(-g))*g)
-        expected = _round(_round(mid*64*w).mean(axis=1))
+
+        def reference(values, experts):
+            q = ((experts+1) % 16).astype(np.float32)
+            w = q/256-1/512
+            g = _round(values*128*w)
+            u = _round(values*128*(q/512-1/512))
+            mid = _round(g/(1+np.exp(-g))*u)
+            return _round(_round(mid*64*w).mean(axis=1))
+
+        expected = reference(x, np.arange(8))
         for mode in ("gather", "grouped_indirect"):
             write("hidden", bytes(rows*128*2))
             run(mode, ctrl)
+            logits = read("router_logits", rows*128, "<f4").reshape(rows, 128)
+            np.testing.assert_array_equal(logits[:, [0, 8, 127]], x*np.array([0, -.5, -1]))
             np.testing.assert_array_equal(read("topk_ids", rows*8), np.tile(np.arange(8), rows))
-            np.testing.assert_array_equal(read("topk_weights", rows*8, "<f4"), np.full(rows*8, 1/8))
+            # Summing eight equal softmax probabilities can round in FP32.
+            np.testing.assert_allclose(read("topk_weights", rows*8, "<f4"), 1/8, rtol=3e-7)
             out = (read("hidden", rows*128, "<u2").astype(np.uint32) << 16).view(np.float32)
             np.testing.assert_allclose(out, np.repeat(expected, 128), atol=1e-6, rtol=.01)
-        np.testing.assert_array_equal(read("indirect_grids", 6), [16, 128, 1, 32, 128, 1])
+        grids = [1, 16, 1, 2, 16, 1] if nax else [16, 128, 1, 32, 128, 1]
+        np.testing.assert_array_equal(read("indirect_grids", 6), grids)
         np.testing.assert_array_equal(read("route_counts", 128), [rows]*8 + [0]*120)
-        np.testing.assert_array_equal(read("tile_routes", 512).reshape(8, 64)[:, :rows],
+        tm = 32 if nax else 4
+        desc = read("tile_desc", grids[1]*2).reshape(8, -1, 2)
+        np.testing.assert_array_equal(desc[:, :, 0], np.repeat(np.arange(8)[:, None], 64//tm, axis=1))
+        np.testing.assert_array_equal(desc[:, :, 1], np.tile([tm]*(64//tm-1)+[rows % tm], (8, 1)))
+        routes = read("tile_routes", grids[1]*tm).reshape(8, -1)
+        np.testing.assert_array_equal(routes[:, :rows],
                                       np.arange(rows*8).reshape(rows, 8).T)
+
+        # Partial, non-uniform decode tiles. A stopped leading row must
+        # neither enter the histogram nor overwrite its residual.
+        x = np.array([[1], [.5], [-.25], [.75]], np.float32)
+        write("normalized", _bf16(np.repeat(x, 128, axis=1)).tobytes())
+        write("hidden", _bf16(np.repeat([[7], [0], [0], [0]], 128, axis=1)).tobytes())
+        ctrl = HFQ4Ctrl(batch_size=4, active_batch=4, max_len=272, flags=4)
+        write("ctrl", ctrl.pack(64) + np.array([1]+[0]*63, "<u4").tobytes())
+        ext.submit(handle, 1, ep._rcb, plan_kind="grouped_decode")
+        winners = np.arange(8) + np.array([[0], [120], [0]])
+        np.testing.assert_array_equal(read("topk_ids", 32).reshape(4, 8)[1:], winners)
+        np.testing.assert_array_equal(read("route_counts", 128), [2]*8+[0]*112+[1]*8)
+        tm = 4
+        routes = read("tile_routes", 16*tm).reshape(16, tm)
+        np.testing.assert_array_equal(routes[:8, :2], np.arange(8)[:, None]+[8, 24])
+        np.testing.assert_array_equal(routes[8:, 0], np.arange(16, 24))
+        expected = np.r_[7, reference(x[1:], winners)]
+        out = (read("hidden", 4*128, "<u2").astype(np.uint32) << 16).view(np.float32)
+        np.testing.assert_allclose(out, np.repeat(expected, 128), atol=1e-6, rtol=.01)
     assert ep.wipe_receipt["verify_zero_status"] == 0
 
 
-@pytest.mark.parametrize("version", ["4.0", "4.1"])
-def test_synthetic_metal(version, monkeypatch):
+@pytest.mark.parametrize("version,wide", [("4.0", False), ("4.1", False), ("4.1", True)])
+def test_synthetic_metal(version, wide, monkeypatch):
     if sys.platform != "darwin":
         pytest.skip("requires Metal 4")
     from selkie.backends.metal4.build_ext import load_metal4_ext
@@ -531,4 +621,4 @@ def test_synthetic_metal(version, monkeypatch):
     ext = load_metal4_ext()
     if not ext.device_info()["supports_metal4"]:
         pytest.skip("no Metal 4 device exposed")
-    run_metal_smoke(ext, version == "4.1")
+    run_metal_smoke(ext, version == "4.1", wide)
