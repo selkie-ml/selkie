@@ -1,9 +1,12 @@
 """Local dense Hugging Face decoders for CUDA. No device imports at discovery."""
 from __future__ import annotations
 
+from contextlib import closing
+from contextvars import ContextVar
 from dataclasses import dataclass
 import json
 import math
+import os
 from pathlib import Path
 
 from selkie.serve.engine import BackendChecks, LogitsEngine
@@ -197,15 +200,33 @@ def _prefill_sdpa(torch, query, keys, values, end: int):
     return ops.scaled_dot_product_attention(query[None], k_rep[None], v_rep[None], is_causal=True)
 
 
+_generation = ContextVar("cuda_generation", default=None)
+
+
 class _CudaEngine(LogitsEngine):
     def __init__(self, tokenizer, model_path, torch, decoder, weights, **options):
         super().__init__(tokenizer, model_path, backend="cuda_cute", **options)
         self._torch = torch
         self._decoder = decoder
         self._weights = weights
+        self._rope_mode = os.getenv("SELKIE_CUDA_ROPE", "fused")
+        self._bound_kv = os.getenv("SELKIE_CUDA_BOUND_KV", "1") != "0"
+
+    def generate(self, request, cancel_event=None):
+        # The parent resolves BOS/EOS and opens the episode on first next().
+        # Never leave a binding installed across a yield to another request.
+        with closing(super().generate(request, cancel_event)) as events:
+            token = _generation.set((self, request.max_tokens))
+            try:
+                first = next(events, None)
+            finally:
+                _generation.reset(token)
+            if first is not None:
+                yield first
+                yield from events
 
     def _forward(self, ids, start, cache, cancel_event):
-        from .real_decode import rope
+        from .real_decode import _angles, rotate_append
 
         end = start + len(ids)
         if not 0 <= start < end <= cache.shape[-2]:
@@ -215,6 +236,8 @@ class _CudaEngine(LogitsEngine):
         torch, cfg, weights = self._torch, self._decoder, self._weights
         ops = torch.nn.functional
         pos = torch.arange(start, end, device=cache.device)
+        angles = (None if self._rope_mode == "baseline" else
+                  _angles(pos, cfg.head_dim, cfg.theta, cfg.scaling))
         embed = weights["model.embed_tokens.weight"]
         if any(not 0 <= token < len(embed) for token in ids):
             raise ValueError("token outside the checkpoint vocabulary")
@@ -238,13 +261,9 @@ class _CudaEngine(LogitsEngine):
                        for p in ("q", "k", "v"))
             if attn + "q_norm.weight" in weights:
                 q, k = norm(q, attn + "q_norm"), norm(k, attn + "k_norm")
-            # The certificate's attention starts at position zero. Use its
-            # rotation with absolute positions and append to this request's KV.
-            q, k = (rope(z, pos, cfg.head_dim, cfg.theta, cfg.scaling).to(x.dtype)
-                    for z in (q, k))
             keys, values = cache[i]
-            keys[:, start:end].copy_(k.transpose(0, 1))
-            values[:, start:end].copy_(v.transpose(0, 1))
+            q = rotate_append(q, k, v, keys, values, start, pos, cfg.theta, cfg.scaling,
+                              angles, fused=self._rope_mode == "fused")
             query = q.transpose(0, 1)
             if start == 0:
                 context = _prefill_sdpa(torch, query, keys, values, end)
@@ -262,12 +281,22 @@ class _CudaEngine(LogitsEngine):
         logits = linear(norm(x[-1], "model.norm"), "lm_head")
         return logits[:self.info.vocab_size].float().cpu().numpy()
 
-    def _logits(self, prompt_ids, cancel_event):
+    def _logits(self, prompt_ids, cancel_event, max_new_tokens=None):
         if cancel_event.is_set():
             return
+        capacity = self.info.max_model_len
+        context = _generation.get()
+        if max_new_tokens is None and context is not None and context[0] is self:
+            max_new_tokens = context[1]
+        if max_new_tokens is not None:
+            limit = min(max_new_tokens, capacity - len(prompt_ids))
+            if limit <= 0:
+                return
+            if self._bound_kv:
+                capacity = min(capacity, len(prompt_ids) + limit)
         cfg = self._decoder
         embed = self._weights["model.embed_tokens.weight"]
-        cache = embed.new_empty((cfg.layers, 2, cfg.kv_heads, self.info.max_model_len, cfg.head_dim))
+        cache = embed.new_empty((cfg.layers, 2, cfg.kv_heads, capacity, cfg.head_dim))
         try:
             ids, start = prompt_ids, 0
             while not cancel_event.is_set():

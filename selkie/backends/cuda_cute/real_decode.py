@@ -7,7 +7,9 @@ No logits or selections are fed into a subsequent round.
 import ctypes as ct
 from functools import lru_cache
 import math
+import os
 import statistics
+import subprocess
 from threading import Lock
 from time import perf_counter
 from types import SimpleNamespace
@@ -265,6 +267,11 @@ def prepare_panels(spec,weights,m):
     return prepared
 
 
+@lru_cache(maxsize=8)
+def _ada_panel(rows, ilp):
+    return compile_kernels(panel_source(rows,ilp,arch="sm89"), ("selkie_q4_panel",), arch="sm89")
+
+
 @lru_cache(maxsize=24)
 def _panel(rows,kind,ilp,hint,cols,split):
     mma = kind=='tf32x2'
@@ -404,6 +411,16 @@ def linear(x,w,codec):
         rows = min(8,m)
         if m%rows:
             raise ValueError("invalid packed Q4 activation")
+        if x.is_cuda and torch.cuda.get_device_capability(x.device)==(8,9):
+            if mma or k%256 or x.dtype != torch.float32:
+                raise ValueError("Ada requires a stream panel and FP32 activations")
+            # Two warps gave the lowest L4 median for the double-load panel.
+            ilp, warps = (2, 2) if k%512==0 else (1, 4)
+            y = x.new_empty(m,n)
+            grid = ((n+4*warps-1)//(4*warps),m//rows)
+            _ada_panel(rows,ilp)("selkie_q4_panel",grid,32*warps,
+                                 x.clone() if x.data_ptr()%16 else x,*w,y,n,k)
+            return y
         if x.data_ptr()%32:
             x = x.clone()
         kind,ilp,hint,cols,warps,splits = panel_plan(rows,n,k)
@@ -472,10 +489,10 @@ def _angles(pos,d,theta,scale):
     return phase.cos(),phase.sin()
 
 
-def rope(x,pos,d,theta,scale=1,cache=None):
+def rope(x,pos,d,theta,scale=1,cache=None,*,angles=None):
     import torch
     if cache is not None and x.is_contiguous() and x.dtype==torch.float32:
-        key = (pos.data_ptr(),len(pos),d,theta,scale)
+        key = (pos,len(pos),d,theta,scale)
         if key not in cache:
             cache[key] = _angles(pos,d,theta,scale)
         y = torch.empty_like(x)
@@ -483,9 +500,78 @@ def rope(x,pos,d,theta,scale=1,cache=None):
         launch = compile_kernels(POINTWISE,('rotate_pairs','gated_silu'))
         launch('rotate_pairs',((width+127)//128,len(pos)),128,x,*cache[key],y,width,x.shape[2],d//2)
         return y
-    cs,sn = _angles(pos,d,theta,scale)
+    cs,sn = _angles(pos,d,theta,scale) if angles is None else angles
     lo,hi = x[...,:d//2],x[...,d//2:d]
     return torch.cat((lo*cs-hi*sn,lo*sn+hi*cs,x[...,d:]),-1)
+
+
+def rotate_append_source(bf16):
+    """Round every product and sum to FP32, then narrow once at the store."""
+    scalar = "__nv_bfloat16" if bf16 else "__half"
+    return r"""
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+using T = @scalar;
+extern "C" __global__ void rotate_append(const T* q, const T* k, const T* v,
+        const float* cs, const float* sn, T* out, T* keys, T* values,
+        int H, int KV, int D, int length, int start, int count) {
+    size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    int half_d = D/2;
+    size_t row = i/half_d, token = row/(H+KV);
+    if (token >= count) return;
+    int h = row%(H+KV), j = i%half_d;
+    bool query = h < H;
+    size_t src = (query ? token*H+h : token*KV+(h-H))*D+j;
+    size_t dst = query ? src : (size_t(h-H)*length+start+token)*D+j;
+    const T* x = query ? q : k;
+    T* y = query ? out : keys;
+    float a = float(x[src]), b = float(x[src+half_d]);
+    float c = cs[token*half_d+j], s = sn[token*half_d+j];
+    y[dst] = T(__fsub_rn(__fmul_rn(a,c), __fmul_rn(b,s)));
+    y[dst+half_d] = T(__fadd_rn(__fmul_rn(a,s), __fmul_rn(b,c)));
+    if (!query) {
+        values[dst] = v[src];
+        values[dst+half_d] = v[src+half_d];
+    }
+}
+""".replace("@scalar", scalar)
+
+
+@lru_cache(maxsize=8)
+def _rotation_kernel(arch, bf16):
+    try:
+        return compile_kernels(rotate_append_source(bf16), ("rotate_append",), arch=arch)
+    except (OSError, RuntimeError, subprocess.CalledProcessError):
+        # Eager serving also supports installs with only a PyTorch wheel.
+        return None
+
+
+def rotate_append(q, k, v, keys, values, start, pos, theta, scale, angles, *, fused=True):
+    import torch
+    m, h, d = q.shape
+    kv, length, _ = keys.shape
+    end = start + m
+    if (not 0 <= start < end <= length or d % 2 or len(pos) != m
+            or k.shape != (m,kv,d) or v.shape != k.shape
+            or keys.shape != (kv,length,d) or values.shape != keys.shape):
+        raise ValueError("invalid rotary append geometry")
+    if (fused and angles is not None and q.is_cuda and q.dtype in (torch.bfloat16,torch.float16)
+            and all(t.is_contiguous() and t.device == q.device and t.dtype == q.dtype
+                    for t in (q,k,v,keys,values))
+            and all(t.is_contiguous() and t.device == q.device and t.dtype == torch.float32
+                    and t.shape == (m,1,d//2) for t in angles)):
+        with torch.cuda.device(q.device):
+            major, minor = torch.cuda.get_device_capability(q.device)
+            launch = _rotation_kernel(f"sm{major}{minor}", q.dtype == torch.bfloat16)
+            if launch is not None:
+                out = torch.empty_like(q)
+                launch("rotate_append", (m*(h+kv)*(d//2)+127)//128, 128,
+                       q,k,v,*angles,out,keys,values,h,kv,d,length,start,m)
+                return out
+    q,k = (rope(x,pos,d,theta,scale,angles=angles).to(q.dtype) for x in (q,k))
+    keys[:,start:end].copy_(k.transpose(0,1))
+    values[:,start:end].copy_(v.transpose(0,1))
+    return q
 
 
 @lru_cache(maxsize=8)
@@ -494,20 +580,28 @@ def grouped_source(e,k,d,f,codec,g,u):
 
 
 @lru_cache(maxsize=8)
-def _expert_q4(e,k,d,f,g,u,hint):
+def _expert_q4(e,k,d,f,g,u,hint,lane_packed):
     names = tuple('selkie_q4_'+s for s in ('compact','gate_up','down','reduce'))
-    return compile_kernels(q4_expert_source(e,k,d,f,g,u,hint=hint),names),names
+    options = {"lane_packed": True} if lane_packed else {}
+    src = q4_expert_source(e,k,d,f,g,u,hint=hint,**options)
+    return compile_kernels(src,names,arch="sm103"),names
 
 
 def grouped(x,ids,scores,w,a):
     import torch
     m,d = x.shape
     k,f,codec = a['K'],a['f'],a['codec']
+    lane_packed = codec=='q4_g64' and len(w[0])==2
+    if lane_packed and x.data_ptr()%16:
+        x = x.clone()
     if (codec=='q4_g64' and 1<=m<=8 and m*k<=64 and d%256==f%256==0 and x.is_cuda
             and torch.cuda.get_device_capability(x.device)==(10,3)
             and x.data_ptr()%16==w[0][0].data_ptr()%16==w[1][0].data_ptr()%16==0):
         hint,warps = expert_config(m,f)
-        launch,names = _expert_q4(a['E'],k,d,f,a['gate_cap'],a['up_cap'],hint)
+        launch,names = _expert_q4(a['E'],k,d,f,a['gate_cap'],a['up_cap'],hint,lane_packed)
+        if lane_packed:
+            # The scale pointer holds interleaved half2. No separate bias array.
+            w = [(*bank,None) for bank in w]
         tiles = ids.new_empty((m*k,9))
         packed = x.new_empty((m,d),dtype=torch.bfloat16)
         mid = x.new_empty((m*k,f),dtype=torch.bfloat16)
@@ -518,6 +612,8 @@ def grouped(x,ids,scores,w,a):
         launch(names[2],(d//(8*warps),m*k),32*warps,mid,*w[1],tiles,projected)
         launch(names[3],(d//128,m),128,projected,scores.contiguous(),out)
         return out
+    if lane_packed:
+        raise ValueError("packed expert weights require the SM103 MMA path")
     source = grouped_source(a['E'],k,d,f,codec,a['gate_cap'],a['up_cap'])
     names = tuple('selkie_grouped_moe_'+s for s in ('gate_up','down','reduce'))
     launch = compile_kernels(source,names)
@@ -586,11 +682,27 @@ def flash_source(h=32,kv=8,d=128):
     return emit.emit_flash_decoding_kernel(DEFAULT_ARCH,h,kv,d,kv_codec='bf16')
 
 
-def attention(xs,a,state):
+@lru_cache(maxsize=16)
+def _singleton_source(arch,h,kv):
+    return emit.emit_flash_singletons(arch,h,kv)
+
+
+def attention(xs,a,state,*,singletons=True):
     import torch
     q,k,v = xs[:3]
     m,h,kv,d = len(q),a['H'],a['KV'],a['HD']
     if a['kv_codec']=='bf16':
+        if (singletons and os.getenv("SELKIE_CUDA_SINGLETONS", "1") != "0"
+                and 1 <= m <= 4 and d == 128 and q.dtype == torch.float32
+                and k.dtype == v.dtype == torch.bfloat16 and q.is_cuda
+                and q.numel() == m*h*d and k.numel() == v.numel() == m*kv*d
+                and all(t.is_contiguous() and t.device == q.device for t in (q,k,v))):
+            arch = "sm%d%d" % torch.cuda.get_device_capability(q.device)
+            name = "selkie_flash_singletons"
+            launch = compile_kernels(_singleton_source(arch,h,kv),(name,),arch=arch)
+            out = torch.empty_like(q)
+            launch(name,(h,m),32,q,k,v,out)
+            return out
         names = ('selkie_flash_decode','selkie_flash_merge')
         launch = compile_kernels(flash_source(h,kv,d),names)
         partial = q.new_empty(h,16,d+2)
@@ -725,10 +837,44 @@ def decode(spec,weights,state):
     raise ValueError("missing logits")
 
 
+def _prepare_q4(spec, weights, m, capability):
+    """Choose the immutable ABI before capture. Never repack on replay."""
+    from . import sm103_kernels
+    ada = (capability == (8,9) and 1 <= m <= 4
+           and os.getenv("SELKIE_CUDA_ADA_PANEL", "1") != "0")
+    # Paired builds also stage this caller with a pinned, older kernel module.
+    expert = (capability == (10,3) and 1 <= m <= 8 and hasattr(sm103_kernels, "pack_expert_lanes")
+              and os.getenv("SELKIE_CUDA_EXPERT_LANES", "1") != "0")
+    if not (ada or expert):
+        return
+    embeddings = {name for op in spec.ops if op.op.value == "EmbeddingLookup" for name in op.weights}
+    for op in spec.ops:
+        a = dict(op.attrs)
+        if a.get("codec") != "q4_g64":
+            continue
+        if ada and op.op.value == "Linear":
+            name = op.weights[0]
+            w = weights.get(name, ())
+            if name not in embeddings and len(w) == 3 and w[0].ndim == 2:
+                n, half_k = w[0].shape
+                if n % 4 == 0 and half_k % 128 == 0:
+                    weights[name] = pack_panel(w)
+        if expert and op.op.value == "GroupedMoE" and m*a["K"] <= 64:
+            gate, down = op.weights[:2]
+            if any(len(weights.get(name, ())) != 3 for name in (gate,down)):
+                continue
+            f = a["f"]
+            d = weights[gate][0].numel() // (a["E"]*f)
+            if d % 256 == f % 256 == 0:
+                weights[gate] = sm103_kernels.pack_expert_lanes(weights[gate],2*f,d)
+                weights[down] = sm103_kernels.pack_expert_lanes(weights[down],d,f)
+
+
 def prepare(spec,m,dense_fp8=False):
     import torch
     rng = np.random.default_rng(42)
     weights = {w.name:_weights(w,rng,dense_fp8) for p in spec.weight_packs for w in p.weights if w.placement=='device'}
+    _prepare_q4(spec, weights, m, torch.cuda.get_device_capability())
     pos = torch.arange(m,device='cuda')
     state = dict(tokens=pos+123,dense_fp8=dense_fp8,parents=(pos-1).int(),active=pos.new_full((1,),m,dtype=torch.int32),
                  pos=pos,hist=pos.new_zeros(2),channels=torch.arange(128,device='cuda'),
