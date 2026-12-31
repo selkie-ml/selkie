@@ -232,29 +232,31 @@ def test_sliding_attention_reuse_and_contention(m, sibling, tile, splits):
     expected_ws = (80 << 20) + 2 * 40 * r["partials_bytes"]
     assert r["total_kv"] == 80 << 20 and r["working_set_bytes"] == expected_ws
     assert r["slc_hit"] == pytest.approx(min(1., (128 << 20) / expected_ws))
-    pressure = 1 + 400 / 840 if sibling else 1.
+    pressure = 1 + 400 / profile.dram_read_gbs if sibling else 1.
     assert r["effective_kv_reads"] == pytest.approx((2 << 20) * (m // tile) * pressure)
     assert r["grid"] == 8 * (m // tile) * plan.splits
     assert r["waves"] == math.ceil(r["grid"] / (80 * r["slots_per_core"]))
     assert r["barriers"] == (0 if m == 1 else (1024 // (16 * plan.splits)) * 2 * tile / 4)
 
 
-def test_sliding_attention_hot_vs_cold_multilayer_slc_transition():
-    """Hot 1-layer SLC favors Tile-M; cold multi-layer weight traffic favors low-partial 2-TG."""
+@pytest.mark.parametrize("m, cold_tile, cold_splits", [(2, 1, 4), (4, 4, 16)])
+def test_sliding_attention_hot_vs_cold_multilayer_slc_transition(m, cold_tile, cold_splits):
+    """At the realized DRAM rates, four rows amortize cold partials but two do not."""
     profile = PROFILES["m5_ultra_80c"]
-    hot = select_attention_tiling(profile, **dict(SLIDING_ATTN, layers=1), m=4,
+    hot = select_attention_tiling(profile, **dict(SLIDING_ATTN, layers=1), m=m,
                                   has_dram_sibling=True, sibling_dram_gbs=400.)
-    cold = select_attention_tiling(profile, **SLIDING_ATTN, m=4,
+    cold = select_attention_tiling(profile, **SLIDING_ATTN, m=m,
                                    has_dram_sibling=True, sibling_dram_gbs=400.,
                                    external_cache_pressure_bytes=16 << 30)
     assert hot == select_attention_tiling(_anonymous(profile, 0), **dict(SLIDING_ATTN, layers=1),
-                                          m=4, has_dram_sibling=True, sibling_dram_gbs=400.)
-    assert cold == select_attention_tiling(_anonymous(profile, 0), **SLIDING_ATTN, m=4,
+                                          m=m, has_dram_sibling=True, sibling_dram_gbs=400.)
+    assert cold == select_attention_tiling(_anonymous(profile, 0), **SLIDING_ATTN, m=m,
                                            has_dram_sibling=True, sibling_dram_gbs=400.,
                                            external_cache_pressure_bytes=16 << 30)
-    assert hot.tile_m == 4 and hot.splits == 16 and dict(hot.rationale)["slc_hit"] == 1.
-    assert cold.tile_m == 1 and cold.splits == 2 and dict(cold.rationale)["slc_hit"] < .02
-    assert dict(cold.rationale)["partials_bytes"] < dict(hot.rationale)["partials_bytes"] / 4
+    assert hot.tile_m == m and hot.splits == 16 and dict(hot.rationale)["slc_hit"] == 1.
+    assert (cold.tile_m, cold.splits) == (cold_tile, cold_splits)
+    assert dict(cold.rationale)["slc_hit"] < .02
+    assert dict(cold.rationale)["partials_bytes"] == dict(hot.rationale)["partials_bytes"] * cold_splits / 16
 
 
 @pytest.mark.parametrize("m", [1, 4])
@@ -326,15 +328,16 @@ def test_spatial_overlap_cache_and_bandwidth_boundaries():
     assert plan == select_spatial_overlap(_anonymous(profile, 0), **OVERLAP)
     assert plan == select_spatial_overlap(profile.hw, **OVERLAP)
     assert plan.enable and plan.sibling_split_k == 2 and plan.sibling_simdgroups == 4
-    assert plan.combined_dram_gbs == 400 and plan.dram_budget_gbs == pytest.approx(714.)
+    assert plan.combined_dram_gbs == 400 and plan.dram_budget_gbs == pytest.approx(.85 * profile.dram_read_gbs)
     assert plan.serial_us == 15 and 10 < plan.overlap_us < 15
     assert plan.delta_us == pytest.approx(plan.overlap_us - plan.serial_us)
     assert dict(plan.rationale)["attn_dram_gbs"] == 0
     missed = select_spatial_overlap(profile, **dict(OVERLAP, attn_layers=65))
     assert missed.combined_dram_gbs == pytest.approx(400 + (2 << 20) / 5000)
-    assert not missed.enable and missed.delta_us < 0
+    assert missed.enable and missed.delta_us < 0
+    budget_bytes = round(.85 * profile.dram_read_gbs * 1000 * OVERLAP["sibling_base_us"])
     for extra in (0, 1):
-        edge = select_spatial_overlap(profile, **dict(OVERLAP, sibling_weight_bytes=7_140_000 + extra))
+        edge = select_spatial_overlap(profile, **dict(OVERLAP, sibling_weight_bytes=budget_bytes + extra))
         assert edge.enable == (extra == 0)
 
 

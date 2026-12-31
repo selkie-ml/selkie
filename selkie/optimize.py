@@ -573,7 +573,7 @@ def _arch_notes(profile, codec, width, layout, staging):
     return tuple(notes)
 
 
-def _general_shortlist(plans, top_k):
+def _general_shortlist(plans, top_k, *, runner_width=None):
     scores = [(c.gpu_ms_per_tok, c.peak_ram_bytes, c.numeric_tier) for c in plans]
     frontier = pareto_front(scores)
     selected = [0]
@@ -584,12 +584,26 @@ def _general_shortlist(plans, top_k):
     def diversity(i):
         return min(sum(a != b for a, b in zip(vectors[i], vectors[j])) for j in selected)
 
-    for pool in (frontier, sorted(range(len(plans)), key=scores.__getitem__)):
+    ranked = sorted(range(len(plans)), key=scores.__getitem__)
+    for pool in (frontier, ranked):
         remaining = [i for i in pool if i not in selected]
         while remaining and len(selected) < top_k:
             i = remaining[0] if len(selected) == 1 else max(remaining, key=diversity)
             selected.append(i)
             remaining.remove(i)
+    if runner_width is not None:
+        # Concurrent predictions can dominate the frontier but cannot be
+        # submitted. Keep a serial alternative in case verification rejects
+        # the incumbent. Physical admission still checks both plans below.
+        serial = [i for i in ranked if plans[i].speculative_m == runner_width
+                  and plans[i].codec == plans[i].kv_codec == "model_default"
+                  and not plans[i].concurrent_pairs]
+        needed = 2 - len(set(selected).intersection(serial))
+        if needed > 0:
+            spare = [i for i in serial if i not in selected][:needed]
+            slots = (j for j in range(len(selected) - 1, 0, -1) if selected[j] not in serial)
+            for j, i in zip(slots, spare):
+                selected[j] = i
     return tuple(plans[i] for i in selected), tuple(plans[i] for i in frontier)
 
 
@@ -621,7 +635,7 @@ def _general_launches(profile, laws, schedules, speculative_ms, budget, loop):
 
 
 def _search_general(spec, token, profile, cap, tier, top_k, m, ctx, accepted, codecs, speculative_ms,
-                    *, serial_only=False):
+                    *, serial_only=False, for_runner=False):
     try:
         name = canonical_model_name(spec.name)
     except ValueError:
@@ -697,7 +711,7 @@ def _search_general(spec, token, profile, cap, tier, top_k, m, ctx, accepted, co
                 ))
     if not plans:
         raise ValueError("No legal schedule within the RAM and device limits")
-    return _general_shortlist(plans, top_k)
+    return _general_shortlist(plans, top_k, runner_width=spec.max_verify_m if for_runner else None)
 
 
 def optimize(model_spec, target="auto", *, max_ram_bytes: int | None = None,
@@ -779,7 +793,7 @@ def optimize(model_spec, target="auto", *, max_ram_bytes: int | None = None,
         candidates, frontier = _search_general(
             model_spec, token, profile, cap, tier, top_k, m, ctx, accepted,
             tuple(dict.fromkeys(codecs)), tuple(dict.fromkeys(speculative_ms)),
-            serial_only=serial_graphs,
+            serial_only=serial_graphs, for_runner=runner is not None,
         )
     after_search = perf_counter()
     # A candidate can occur in both lists. Verify each distinct plan this call.
