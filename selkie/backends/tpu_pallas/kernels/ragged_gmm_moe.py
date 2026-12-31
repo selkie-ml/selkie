@@ -67,8 +67,10 @@ def _routes(ids, experts, rows):
     starts = jnp.cumsum(counts) - counts
     sizes = (counts + rows-1) // rows
     ends = jnp.cumsum(sizes)
-    # At most one partially filled tile per nonempty expert.
-    tiles = min(flat.size, (flat.size + rows-1)//rows + experts-1)
+    # Each expert's first tile needs one route. Every subsequent tile
+    # needs another full tile's worth of routes.
+    first = min(flat.size, experts)
+    tiles = first + (flat.size - first)//rows
     active = jnp.searchsorted(ends, jnp.arange(tiles), side="right")
     offsets = (ends - sizes)*rows
     sorted_ids = flat[order]
@@ -302,14 +304,16 @@ def _project(x, weights, active, rows, t, codec, mode, interpret, *, pipeline_dm
 def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a16",
                    down=None, shared=None, arch="v6e", interpret=False,
                    max_chunk_rows=None, pipeline_dma=True, q4_decode=None, k_chunk=128,
-                   layer_idx=None):
+                   layer_idx=None, tile_m=None):
     """Route [M,K] rows to [E,N,K] weights, returning weighted [M,N].
 
     Pass pack_moe_weights_tpu output to run the persistent BF16 pipeline
     with its stored codec, architecture and optional down projection. Raw
     weights follow numpy_ref and accept a separate down projection.
-    max_chunk_rows controls packed route reuse (None selects 128 only when
-    average routes per expert exceed 64, avoiding small-batch scratch overhead).
+    tile_m selects 8, 16 or 64 rows for raw segmented projections.
+    max_chunk_rows controls packed route reuse (8, 16, 64 or 128). None
+    selects 128 only when average routes per expert exceed 64. Multitile
+    pairs always process eight rows at a time.
     pipeline_dma selects the overlapping K loop for raw projections.
     None or "auto" selects w4a16_factored_q for BF16-exact v6e coarse
     multitile banks and legacy elsewhere. Packed Q4 supports legacy,
@@ -328,6 +332,9 @@ def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a1
     layer_idx addresses coarse [layers*experts, ...] panel banks directly.
     Keep logical gu_shape and dn_shape per layer so routing stays local.
     """
+    if tile_m is not None and (type(tile_m) is not int or tile_m not in (8, 16, 64)
+                               or isinstance(weights, PackedTpuMoeWeights)):
+        raise ValueError("tile_m requires raw weights and 8, 16 or 64 rows")
     if isinstance(weights, PackedTpuMoeWeights):
         if down is not None or mode != "w4a16":
             raise ValueError("packed weights include down and require w4a16 execution")
@@ -348,11 +355,12 @@ def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a1
     if not safe.size:
         ordered = jnp.zeros((0, n if down is None else k), jnp.float32)
     else:
-        rows = 8 if safe.size <= 64 else t//4
+        rows = tile_m or (8 if safe.size <= 64 else t//4)
         active, positions = _routes(safe, e, rows)
         indices = jnp.arange(safe.size) // safe.shape[1]
         x = jnp.asarray(x, jnp.bfloat16 if mode == "w4a16" else jnp.float32)
-        routed = jnp.zeros((rows*active.size, k), x.dtype).at[positions].set(x[indices])
+        routed = jnp.zeros((rows*active.size, k), x.dtype).at[positions].set(
+            x[indices], unique_indices=True)
         values = _project(routed, weights, active, rows, t, codec, mode, interpret, pipeline_dma=pipeline_dma)
         if down is not None:
             gate, up = jnp.split(values.astype(jnp.bfloat16).astype(jnp.float32), 2, axis=1)
@@ -718,8 +726,8 @@ def ragged_dot_moe(x, gate_up, ids, probabilities, *, down=None, shared=None,
 
 def _packed_routes(safe, experts, max_chunk_rows=128, *, microtiles=False):
     """Split stable expert runs without changing the padding or inverse permutation."""
-    if type(max_chunk_rows) is not int or max_chunk_rows not in (64, 128):
-        raise ValueError("max_chunk_rows must be 64 or 128")
+    if type(max_chunk_rows) is not int or max_chunk_rows not in (8, 16, 64, 128):
+        raise ValueError("max_chunk_rows must be 8, 16, 64 or 128")
     cap = 8 if microtiles else max_chunk_rows
     flat = safe.ravel()
     r = flat.size
@@ -728,7 +736,8 @@ def _packed_routes(safe, experts, max_chunk_rows=128, *, microtiles=False):
     chunks = (counts + cap - 1) // cap
     ends = jnp.cumsum(chunks)
     num_chunks = ends[-1:]
-    indices = jnp.arange(max(1, min(r, (r-1)//cap + experts)), dtype=jnp.int32)
+    first = min(r, experts)
+    indices = jnp.arange(max(1, first + (r-first)//cap), dtype=jnp.int32)
     chunk_e = jnp.minimum(jnp.searchsorted(ends, indices, side="right"), experts-1)
     offsets = indices - (ends - chunks)[chunk_e]
     raw = jnp.minimum(cap, counts[chunk_e] - offsets*cap)
@@ -738,7 +747,7 @@ def _packed_routes(safe, experts, max_chunk_rows=128, *, microtiles=False):
     prefix = (jnp.cumsum(padded) - padded) - (jnp.cumsum(counts) - counts)
     spots = prefix[flat[order]] + jnp.arange(r, dtype=jnp.int32)
     positions = jnp.zeros_like(order).at[order].set(spots, unique_indices=True)
-    return num_chunks, chunk_e, starts, lengths, positions, _round_up(r+7*min(r, experts), 8)
+    return num_chunks, chunk_e, starts, lengths, positions, (first + (r-first)//8)*8
 
 
 def _decode_panel_meta(buf, slot, bk, codec, gain, q4_decode="legacy"):
@@ -1778,8 +1787,8 @@ def _project_fused_vmem_resident_tpu(x, e_probs, selected, active_e, num_active,
 def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_rows=None, *,
                 q4_decode=None, k_chunk=128, layer_idx=None):
     if max_chunk_rows is not None and (
-            type(max_chunk_rows) is not int or max_chunk_rows not in (64, 128)):
-        raise ValueError("max_chunk_rows must be None, 64, or 128")
+            type(max_chunk_rows) is not int or max_chunk_rows not in (8, 16, 64, 128)):
+        raise ValueError("max_chunk_rows must be None, 8, 16, 64 or 128")
     e, n, k = weights.gu_shape
     bank_size = e
     if layer_idx is not None:
@@ -1860,7 +1869,7 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
     if weights.fused_panels is not None:
         m_in = x.shape[0]
         buffers = resident_moe_buffers(m_in, e, k, weights.tile_n, weights.tile_k, weights.codec)
-        if buffers:
+        if buffers and max_chunk_rows not in (8, 16):
             m_pad = buffers[0][0]
             tok_idx = jnp.repeat(jnp.arange(m_in, dtype=jnp.int32), safe.shape[1])
             e_probs = jnp.zeros((e, m_pad), jnp.float32).at[safe.ravel(), tok_idx].add(
@@ -1885,8 +1894,10 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
         max_chunk_rows = 128 if safe.size > 64 * e else 64
     if safe.size <= 64 or _packed_vmem_bytes(
             weights.codec, bk, bn, max_input, 128, fused) >= limit:
-        max_chunk_rows = 64
-    if _packed_vmem_bytes(weights.codec, bk, bn, max_input, max_chunk_rows, fused) >= limit:
+        max_chunk_rows = min(max_chunk_rows, 64)
+    # The generic projection allocates whole 32-row accumulator fragments.
+    fragment_rows = max(max_chunk_rows, 32)
+    if _packed_vmem_bytes(weights.codec, bk, bn, max_input, fragment_rows, fused) >= limit:
         raise ValueError("packed projection exceeds VMEM limit")
     routes = _packed_routes(safe, e, max_chunk_rows)
     positions, r_pad = routes[-2:]
@@ -1894,7 +1905,7 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
     rows = jnp.asarray(x, jnp.bfloat16)[indices]
 
     def project(lhs, panels, gains):
-        return _project_packed_tpu(lhs, panels, gains, routes, weights, interpret, max_chunk_rows,
+        return _project_packed_tpu(lhs, panels, gains, routes, weights, interpret, fragment_rows,
                                    q4_decode=q4_decode, k_chunk=k_chunk)
 
     if weights.fused_panels is not None:

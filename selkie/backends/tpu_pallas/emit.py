@@ -42,6 +42,32 @@ def emit_pallas_subgraph(program, target=None):
     return emit_pallas(program, "pallas" if target is None else target)
 
 
+def rms_rope_swiglu_quant_program(m, d):
+    """Row-wise RMSNorm, adjacent-pair RoPE, gated up projection and INT8 quantization."""
+    from ...lower.subgraph_ir import (
+        Elementwise, Load, QuantDequant, RowOrBlockReduce, Store, SubgraphProgram, Tensor,
+    )
+
+    if m < 1 or d < 2 or d % 2:
+        raise ValueError("expected positive rows and a positive even rotary width")
+    return SubgraphProgram(name="rms_rope_swiglu_quant", dims=dict(m=m, d=d, p=d//2), ops=(
+        Load("x", Tensor("x", "md")), Load("gain", Tensor("gain", "d")),
+        Load("cos", Tensor("cos", "mp")), Load("sin", Tensor("sin", "mp")),
+        Load("up", Tensor("up", "md")),
+        RowOrBlockReduce("ss", "sum_sq", "x", "d"),
+        Elementwise("var", "affine", ("ss", 1./d, 1e-6)),
+        Elementwise("inv", "rsqrt", ("var",)),
+        Elementwise("unit", "mul", ("x", "inv")),
+        Elementwise("norm", "mul", ("unit", "gain")),
+        Elementwise("rot", "rope", ("norm", "cos", "sin"), width=d),
+        Elementwise("gate", "silu", ("rot",)),
+        Elementwise("hidden", "mul", ("gate", "up")),
+        QuantDequant("code", "hidden", "i8", "scale"),
+        Store(Tensor("packed", "md", "i8"), "code"),
+        Store(Tensor("scales", "m"), "scale"),
+    ))
+
+
 def _bind(options, verified):
     for key in options.keys() & verified.keys():
         value = verified[key]

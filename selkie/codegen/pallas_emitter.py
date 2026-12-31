@@ -19,6 +19,11 @@ _PACKED = ("nvfp4", "q4_g64")
 _BASE = """
 if pl is None:
     from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    call_options = dict(interpret=interpret,
+                        compiler_params=pltpu.CompilerParams(dimension_semantics=('parallel',)))
+else:
+    call_options = dict(interpret=True) if interpret else {}
 if jnp is None:
     import jax.numpy as jnp
 if getattr(jnp, 'bfloat16', jnp.float32) != jnp.float32:
@@ -316,11 +321,17 @@ class _Emitter:
             def angle(key):
                 return self.align(key, axes[:-1] + self.v[key].axes[-1]) if isinstance(key, str) else _ref(key)
 
-            self.body.extend([f"even = {x}[..., :{w}:2]", f"odd = {x}[..., 1:{w}:2]",
+            # Mosaic vector slices require unit strides.
+            pairs = self.shape(axes[:-1]) + (w // 2, 2)
+            self.body.extend([f"lanes = {x}[..., :{w}].reshape({pairs})",
+                              "even, odd = lanes[..., 0], lanes[..., 1]",
                               f"pair = jnp.stack((even * {angle(cos)} - odd * {angle(sin)}, "
                               f"odd * {angle(cos)} + even * {angle(sin)}), axis=-1)"])
-            return (f"jnp.concatenate((pair.reshape({self.shape(axes[:-1]) + (w,)}), "
-                    f"{x}[..., {w}:]), axis=-1)")
+            rotated = f"pair.reshape({self.shape(axes[:-1]) + (w,)})"
+            # Mosaic cannot represent the zero-width tail of a full rotation.
+            if w == self.d[axes[-1]]:
+                return rotated
+            return f"jnp.concatenate(({rotated}, {x}[..., {w}:]), axis=-1)"
         args = [self.align(k, axes) for k in n.args]
         x = args[0]
         if op == "cast":
@@ -472,10 +483,10 @@ class _Emitter:
                  f"call = pl.pallas_call(kernel, grid=({self.padded_m // self.rows},),",
                  f"    in_specs=({', '.join(self.ins)},),",
                  f"    out_specs=({', '.join(self.outs)},),",
-                 f"    out_shape=({', '.join(self.shapes)},))",
+                 f"    out_shape=({', '.join(self.shapes)},), **call_options)",
                  f"{', '.join(outputs)}, = call({', '.join(self.args)})",
                  "return {" + results + "}"]
-        return f"def {name}(inputs, active_m=None, *, pl=None, jnp=None):\n" + indent("\n".join(lines), "    ") + "\n"
+        return f"def {name}(inputs, active_m=None, *, pl=None, jnp=None, interpret=False):\n" + indent("\n".join(lines), "    ") + "\n"
 
 
 def emit_pallas(program, target=PALLAS_TPU_V6E):
