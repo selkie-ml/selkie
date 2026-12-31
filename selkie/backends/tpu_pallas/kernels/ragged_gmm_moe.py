@@ -8,6 +8,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from ....segmented_work import capacity_tiles, plan_segmented_work, raw_tiles
 from .primitives import swar_e4m3fn_decode_jax, tile_size
 from .w8a8_dense import _int_dot, quantize_int8
 
@@ -65,8 +66,7 @@ def _routes(ids, experts, rows):
     starts = jnp.cumsum(counts) - counts
     sizes = (counts + rows-1) // rows
     ends = jnp.cumsum(sizes)
-    # At most one partially filled tile per nonempty expert.
-    tiles = min(flat.size, (flat.size + rows-1)//rows + experts-1)
+    tiles = capacity_tiles(flat.size, experts, rows)
     active = jnp.searchsorted(ends, jnp.arange(tiles), side="right")
     offsets = (ends - sizes)*rows
     sorted_ids = flat[order]
@@ -240,7 +240,7 @@ def _project(x, weights, active, rows, t, codec, mode, interpret):
 
 
 def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a16",
-                   down=None, shared=None, arch="v6e", interpret=False):
+                   down=None, shared=None, arch="v6e", interpret=False, tile_m: int | None = None):
     """Route [M,K] rows to [E,N,K] weights, returning weighted [M,N].
 
     Pass pack_moe_weights_tpu output to run the persistent BF16 pipeline
@@ -261,10 +261,14 @@ def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a1
         raise ValueError("invalid expert or route dimensions")
     if down is not None and (n % 2 or (down if codec == "bf16" else down[0]).shape[:2] != (e, k)):
         raise ValueError("expected matching gate/up and down expert projections")
+    supported = raw_tiles(t)
+    if tile_m is not None and (type(tile_m) is not int or tile_m not in supported):
+        raise ValueError("unsupported raw MoE tile_m")
     if not safe.size:
         ordered = jnp.zeros((0, n if down is None else k), jnp.float32)
     else:
-        rows = 8 if safe.size <= 64 else t//4
+        rows = tile_m if tile_m is not None else plan_segmented_work(
+            safe.size, e, safe.shape[1], supported_tiles=supported).tile_m
         active, positions = _routes(safe, e, rows)
         indices = jnp.arange(safe.size) // safe.shape[1]
         x = jnp.asarray(x, jnp.bfloat16 if mode == "w4a16" else jnp.float32)
