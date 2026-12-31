@@ -106,7 +106,7 @@ def _bf16_dot(a, b):
     )
 
 
-def _project(x, weights, active, rows, t, codec, mode, interpret):
+def _project(x, weights, active, rows, t, codec, mode, interpret, *, pipeline_dma=True):
     nv = codec == "nvfp4"
     packed = codec != "bf16"
     integer = mode == "w4a8"
@@ -169,6 +169,101 @@ def _project(x, weights, active, rows, t, codec, mode, interpret):
             operands.append(jnp.broadcast_to(sx[:, None], (m, 128)))
             specs.append(pl.BlockSpec((rows, 128), lambda i, j, p, ids: (i, 0)))
 
+    def accumulate(total, activations, tile, s_all=None, e_all=None):
+        if not packed:
+            return total + _bf16_dot(activations, tile)
+        codes = _unpack(tile, nv, integer)
+        if not nv:
+            def affine(x):
+                return fp16_u16_to_fp32_jax(x) if x.dtype == jnp.uint16 else x.astype(jnp.float32)
+
+            s_all, e_all = affine(s_all), affine(e_all)
+        if not integer:
+            # Apply all group scales before a single full-width BF16 MXU dot.
+            values = codes.reshape(groups, group, t)
+            s = s_all[:groups, :]
+            if nv:
+                scale = swar_e4m3fn_decode_jax(s) * e_all[:1, :1]
+                decoded = values * scale[:, None, :]
+            else:
+                decoded = values*s[:, None, :] + e_all[:groups, None, :]
+            rhs = decoded.reshape(t, t).astype(jnp.bfloat16)
+            return total + _bf16_dot(activations, rhs)
+        for g in range(groups):
+            s = s_all[g:g+1, :]
+            if nv:
+                s = swar_e4m3fn_decode_jax(s) * e_all[:1, :1] * .5
+            else:
+                b = e_all[g:g+1, :]
+            w = codes[g*group:(g+1)*group, :]
+            lhs = activations[:, g*group:(g+1)*group]
+            dot = _int_dot(lhs, w.astype(jnp.int8))
+            if nv:
+                value = dot.astype(jnp.float32) * s
+            else:
+                row_sum = jnp.sum(lhs, axis=1, keepdims=True, dtype=jnp.int32)
+                value = dot.astype(jnp.float32) * s + row_sum*b
+            total = total + value
+        return total
+
+    if pipeline_dma:
+        # With K inside the program, stream the activation and group metadata
+        # too. Only the per-expert gain and activation scale are K-invariant.
+        streams = 2 + int(packed) + int(packed and not nv)
+        specs = [pl.BlockSpec(memory_space=pl.ANY)] * streams
+        if nv:
+            specs.append(pl.BlockSpec((None, 8, 128),
+                                      lambda i, j, ids: (jnp.minimum(ids[i], e-1), 0, 0)))
+        if integer:
+            specs.append(pl.BlockSpec((rows, 128), lambda i, j, ids: (i, 0)))
+        dma = pltpu.SemaphoreType.DMA
+        buffers = (pltpu.VMEM((2, rows, t), x.dtype), pltpu.VMEM((2, panel, t), w.dtype),
+                   *(pltpu.VMEM((2, pad, t), v.dtype) for v in operands[2:streams]))
+        scratch = (*buffers, *(dma((2,)) for _ in buffers), pltpu.VMEM((rows, t), jnp.float32))
+
+        def pipelined(ids, *refs):
+            i, j = pl.program_id(0), pl.program_id(1)
+            expert_id = ids[i]
+            inputs = refs[:len(operands)]
+            out, *work = refs[len(operands):]
+            tiles, sems, acc = work[:streams], work[streams:-1], work[-1]
+            acc[...] = jnp.zeros((rows, t), jnp.float32)
+
+            @pl.when(expert_id < e)
+            def compute():
+                def transfer(p, wait):
+                    slot = p & 1
+                    for idx in range(streams):
+                        src = (inputs[0].at[pl.ds(i * rows, rows), pl.ds(p * t, t)] if idx == 0
+                               else inputs[idx].at[expert_id, j, p])
+                        op = pltpu.make_async_copy(src, tiles[idx].at[slot], sems[idx].at[slot])
+                        op.wait() if wait else op.start()
+
+                transfer(jnp.int32(0), False)
+
+                def step(p, _):
+                    @pl.when(p + 1 < kt)
+                    def prefetch():
+                        transfer(p + 1, False)
+
+                    transfer(p, True)
+                    slot = p & 1
+                    meta = (tiles[2][slot], inputs[3][...] if nv else tiles[3][slot]) if packed else ()
+                    acc[...] = accumulate(acc[...], tiles[0][slot], tiles[1][slot], *meta)
+
+                lax.fori_loop(0, kt, step, None)
+
+            out[...] = acc[...] * inputs[-1][...][:, :1] if integer else acc[...]
+
+        grid = pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1, grid=(active.size, nt), in_specs=tuple(specs),
+            out_specs=pl.BlockSpec((rows, t), lambda i, j, ids: (i, j)), scratch_shapes=scratch)
+        return pl.pallas_call(
+            pipelined, name="ragged_gmm_moe_pipelined", grid_spec=grid, interpret=interpret,
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel")),
+            out_shape=jax.ShapeDtypeStruct((m, npad), jnp.float32),
+        )(active, *operands)[:, :n]
+
     scratch = (pltpu.VMEM((panel, t), w.dtype), pltpu.SemaphoreType.DMA,
                pltpu.VMEM((rows, t), jnp.float32))
 
@@ -186,45 +281,8 @@ def _project(x, weights, active, rows, t, codec, mode, interpret):
             copy = pltpu.make_async_copy(source.at[expert_id, j, p], tile, sem)
             copy.start()
             copy.wait()
-            if not packed:
-                acc[...] += _bf16_dot(a[...], tile[...])
-                return
-            codes = _unpack(tile[...], nv, integer)
-            s_all, e_all = refs[0][...], refs[1][...]
-            if not nv:
-                def affine(x):
-                    return fp16_u16_to_fp32_jax(x) if x.dtype == jnp.uint16 else x.astype(jnp.float32)
-
-                s_all, e_all = affine(s_all), affine(e_all)
-            if not integer:
-                # Apply all group scales before a single full-width BF16 MXU dot.
-                values = codes.reshape(groups, group, t)
-                s = s_all[:groups, :]
-                if nv:
-                    scale = swar_e4m3fn_decode_jax(s) * e_all[:1, :1]
-                    decoded = values * scale[:, None, :]
-                else:
-                    decoded = values*s[:, None, :] + e_all[:groups, None, :]
-                rhs = decoded.reshape(t, t).astype(jnp.bfloat16)
-                acc[...] += _bf16_dot(a[...], rhs)
-                return
-            activations, total = a[...], acc[...]
-            for g in range(groups):
-                s = s_all[g:g+1, :]
-                if nv:
-                    s = swar_e4m3fn_decode_jax(s) * e_all[:1, :1] * .5
-                else:
-                    b = e_all[g:g+1, :]
-                w = codes[g*group:(g+1)*group, :]
-                lhs = activations[:, g*group:(g+1)*group]
-                dot = _int_dot(lhs, w.astype(jnp.int8))
-                if nv:
-                    value = dot.astype(jnp.float32) * s
-                else:
-                    row_sum = jnp.sum(lhs, axis=1, keepdims=True, dtype=jnp.int32)
-                    value = dot.astype(jnp.float32) * s + row_sum*b
-                total = total + value
-            acc[...] = total
+            meta = (refs[0][...], refs[1][...]) if packed else ()
+            acc[...] = accumulate(acc[...], a[...], tile[...], *meta)
 
         @pl.when(p == kt-1)
         def publish():
@@ -242,17 +300,21 @@ def _project(x, weights, active, rows, t, codec, mode, interpret):
 
 
 def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a16",
-                   down=None, shared=None, arch="v6e", interpret=False):
+                   down=None, shared=None, arch="v6e", interpret=False,
+                   max_chunk_rows=None, pipeline_dma=True):
     """Route [M,K] rows to [E,N,K] weights, returning weighted [M,N].
 
     Pass pack_moe_weights_tpu output to run the persistent BF16 pipeline
     with its stored codec, architecture and optional down projection. Raw
     weights follow numpy_ref and accept a separate down projection.
+    max_chunk_rows controls packed route reuse (None selects 128 only when
+    average routes per expert exceed 64, avoiding small-batch scratch overhead).
+    pipeline_dma selects the overlapping K loop for raw projections.
     """
     if isinstance(weights, PackedTpuMoeWeights):
         if down is not None or mode != "w4a16":
             raise ValueError("packed weights include down and require w4a16 execution")
-        return _packed_moe(x, weights, ids, probabilities, shared, interpret)
+        return _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_rows)
     t = tile_size(arch)
     if codec not in ("q4_g64", "nvfp4", "bf16") or mode not in ("w4a8", "w4a16"):
         raise ValueError("unsupported expert codec or contraction")
@@ -271,11 +333,11 @@ def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a1
         indices = jnp.arange(safe.size) // safe.shape[1]
         x = jnp.asarray(x, jnp.bfloat16 if mode == "w4a16" else jnp.float32)
         routed = jnp.zeros((rows*active.size, k), x.dtype).at[positions].set(x[indices])
-        values = _project(routed, weights, active, rows, t, codec, mode, interpret)
+        values = _project(routed, weights, active, rows, t, codec, mode, interpret, pipeline_dma=pipeline_dma)
         if down is not None:
             gate, up = jnp.split(values.astype(jnp.bfloat16).astype(jnp.float32), 2, axis=1)
             hidden = (jax.nn.silu(gate) * up).astype(jnp.bfloat16)
-            values = _project(hidden, down, active, rows, t, codec, mode, interpret)
+            values = _project(hidden, down, active, rows, t, codec, mode, interpret, pipeline_dma=pipeline_dma)
             values = values.astype(jnp.bfloat16).astype(jnp.float32)
         ordered = values[positions]
     return _mix(ordered, probabilities, valid, shared, round_output=down is not None)
@@ -379,6 +441,13 @@ def _fill_panels(dest, weight, codec, bk, split=False):
                     metadata[:, :byte.shape[1]] |= byte.astype(np.uint32) << (8*i)
 
 
+def _packed_vmem_bytes(codec, bk, bn, d_pad, rows, fused):
+    """Persistent scratch excluding scalar metadata, semaphores and compiler spills."""
+    weights = 2 * packed_panel_rows(codec, bk) * bn * (2 if codec == "bf16" else 4)
+    # Ping-pong BF16 input/output, FP32 accumulator, optional BF16 hidden.
+    return weights + rows * (4 * d_pad + 4 * bn + 4 * bn + (2 * bk if fused else 0))
+
+
 def pack_moe_weights_tpu(gu, down=None, *, codec="q4_g64", arch="v5e",
                          tile_n=None, tile_k=None):
     """Pack once before device_put. Abstract inputs describe the same layout."""
@@ -395,18 +464,11 @@ def pack_moe_weights_tpu(gu, down=None, *, codec="q4_g64", arch="v5e",
     nd = _round_up(k, bn)//bn
     fused = dn_shape is not None and nt == 1 and bn >= 256 and n//2 <= bk
     rows = packed_panel_rows(codec, bk)
-    itemsize = 2 if codec == "bf16" else 4
     d_pad = kt * bk
     # Unfused projections reuse the scratch layout at different input widths.
     max_input = max(d_pad, _round_up(n//2, bk)) if dn_shape and not fused else d_pad
     vmem_limit = (16 if arch == "v5e" else 32) << 20
-    est_scratch = (
-        2 * 2 * 32 * max_input * 2
-        + 2 * rows * bn * itemsize
-        + 2 * 32 * bn * 4
-        + 2 * 32 * bk * 2
-        + 2 * 2 * 32 * bn * 2
-    )
+    est_scratch = _packed_vmem_bytes(codec, bk, bn, max_input, 64, fused)
     if fused and (buffers := resident_moe_buffers(64, e, k, bn, bk, codec)):
         # At most 64 tokens use the resident path. Its input, routing table,
         # double-buffered weights and FP32 output coexist in VMEM.
@@ -530,19 +592,22 @@ def ragged_dot_moe(x, gate_up, ids, probabilities, *, down=None, shared=None,
     return _mix(ordered, probabilities, valid, shared, down is not None)
 
 
-def _packed_routes(safe, experts):
-    """Group by expert, split at 64 rows, pad only the final chunk to eight."""
+def _packed_routes(safe, experts, max_chunk_rows=128):
+    """Split stable expert runs without changing the padding or inverse permutation."""
+    if type(max_chunk_rows) is not int or max_chunk_rows not in (64, 128):
+        raise ValueError("max_chunk_rows must be 64 or 128")
+    cap = max_chunk_rows
     flat = safe.ravel()
     r = flat.size
     order = jnp.argsort(flat, stable=True)
     counts = jnp.bincount(flat, length=experts).astype(jnp.int32)
-    chunks = (counts + 63) // 64
+    chunks = (counts + cap - 1) // cap
     ends = jnp.cumsum(chunks)
     num_chunks = ends[-1:]
-    indices = jnp.arange(max(1, min(r, (r-1)//64 + experts)), dtype=jnp.int32)
+    indices = jnp.arange(max(1, min(r, (r-1)//cap + experts)), dtype=jnp.int32)
     chunk_e = jnp.minimum(jnp.searchsorted(ends, indices, side="right"), experts-1)
     offsets = indices - (ends - chunks)[chunk_e]
-    raw = jnp.minimum(64, counts[chunk_e] - offsets*64)
+    raw = jnp.minimum(cap, counts[chunk_e] - offsets*cap)
     lengths = jnp.where(indices < num_chunks[0], (raw+7)//8*8, 0)
     starts = jnp.cumsum(lengths) - lengths
     padded = (counts+7)//8*8
@@ -837,7 +902,7 @@ def _project_fused_unrolled_tpu(x, panels, gains, routes, weights, interpret):
     return out.reshape(r_pad, nt * bn)
 
 
-def _project_packed_tpu(x, panels, gains, routes, weights, interpret):
+def _project_packed_tpu(x, panels, gains, routes, weights, interpret, max_chunk_rows):
     """One persistent Mosaic program, including all routed chunks and tiles."""
     num_chunks, chunk_e, starts, lengths, _, r_pad = routes
     bk, bn = weights.tile_k, weights.tile_n
@@ -850,21 +915,23 @@ def _project_packed_tpu(x, panels, gains, routes, weights, interpret):
     r_pad_8 = r_pad // 8
     bf = jnp.bfloat16
     starts_8 = lax.div(starts, jnp.int32(8))
-    x = jnp.pad(x.astype(bf), ((0, 64), (0, d_pad-x.shape[1])))
-    x = x.reshape(r_pad_8 + 8, 8, d_tiles, 128).swapaxes(1, 2)
+    # Only the last live fragment can over-read, by at most 24 rows.
+    x = jnp.pad(x.astype(bf), ((0, 32), (0, d_pad-x.shape[1])))
+    x = x.reshape(r_pad_8 + 4, 8, d_tiles, 128).swapaxes(1, 2)
+    fragments = max_chunk_rows // 32
     vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
     scratch = (
-        vmem((2, 4, d_tiles, 8, 128), bf), vmem((2, 4, d_tiles, 8, 128), bf),
+        vmem((2, fragments, 4, d_tiles, 8, 128), bf),
         vmem((2, *panels.shape[-2:]), panels.dtype),
-        vmem((32, bn), jnp.float32), vmem((32, bn), jnp.float32),
-        vmem((32, bk), bf), vmem((32, bk), bf),
-        vmem((2, 4, 8, bn), bf), vmem((2, 4, 8, bn), bf),
-        dma((2,)), dma((2,)), dma((2,)), dma((2, 3)), dma((2, 3)),
+        vmem((fragments, 32, bn), jnp.float32),
+        vmem((2, fragments, 4, 8, bn), bf),
+        dma((2,)), dma((2, fragments)), dma((2, fragments, 3)),
     )
+    if fused:
+        scratch += (vmem((fragments, 32, bk), bf),)
 
     def kernel(count, experts, start_8, length, scale, src, weights_ref, dest,
-               x_lo, x_hi, w_buf, acc_lo, acc_hi, h_lo, h_hi, y_lo, y_hi,
-               w_sem, x_sem_lo, x_sem_hi, y_sem_lo, y_sem_hi):
+               x_buf, w_buf, acc, y_buf, w_sem, x_sem, y_sem, *hidden):
         steps = jnp.int32(kt + nt if fused else kt * nt)
         k_count = jnp.int32(kt)
         total = count[0] * steps
@@ -876,38 +943,29 @@ def _project_packed_tpu(x, panels, gains, routes, weights, interpret):
             return pltpu.make_async_copy(panel, w_buf.at[slot], w_sem.at[slot])
 
         def copy_x(c, slot, wait):
-            def transfer(buf, sem, row_8):
-                op = pltpu.make_async_copy(src.at[pl.ds(row_8, 4)], buf.at[slot], sem.at[slot])
-                op.wait() if wait else op.start()
-
-            transfer(x_lo, x_sem_lo, start_8[c])
-
-            @pl.when(length[c] > 32)
-            def upper():
-                transfer(x_hi, x_sem_hi, start_8[c] + 4)
+            for f in range(fragments):
+                @pl.when(length[c] > f * 32)
+                def transfer():
+                    op = pltpu.make_async_copy(src.at[pl.ds(start_8[c] + 4*f, 4)],
+                                               x_buf.at[slot, f], x_sem.at[slot, f])
+                    op.wait() if wait else op.start()
 
         def copy_y(slot, row_8, size, n, wait):
-            # Each 32-row half has 0, 8, 16, 24 or 32 live rows. Decompose
-            # 24 into 16+8, using leading-axis 8-row units for exact (8,128) alignment.
-            def transfer(buf, sem, base_8, rows):
+            # Decompose the final partial fragment into aligned 16/8-row DMAs.
+            for f in range(fragments):
+                rows = jnp.clip(size - 32*f, 0, 32)
                 for i, block in enumerate((32, 16, 8)):
-                    if block > r_pad:
+                    if 32*f + block > r_pad:
                         continue
                     b8 = block // 8
 
                     @pl.when((rows & block) != 0)
                     def piece():
-                        off_8 = lax.div(rows & ~(2*block-1), jnp.int32(8))
-                        a = buf.at[slot, pl.ds(off_8, b8)]
-                        b = dest.at[n, pl.ds(base_8 + off_8, b8)]
-                        op = pltpu.make_async_copy(a, b, sem.at[slot, jnp.int32(i)])
+                        off = lax.div(rows & ~(2*block-1), jnp.int32(8))
+                        a = y_buf.at[slot, f, pl.ds(off, b8)]
+                        b = dest.at[n, pl.ds(row_8 + 4*f + off, b8)]
+                        op = pltpu.make_async_copy(a, b, y_sem.at[slot, f, i])
                         op.wait() if wait else op.start()
-
-            transfer(y_lo, y_sem_lo, row_8, jnp.minimum(size, 32))
-
-            @pl.when(size > 32)
-            def upper():
-                transfer(y_hi, y_sem_hi, row_8 + 4, size - 32)
 
         @pl.when(total > 0)
         def prologue():
@@ -935,11 +993,13 @@ def _project_packed_tpu(x, panels, gains, routes, weights, interpret):
                 copy_x(c, x_slot, True)
 
             reset = ((u == 0) | (u >= kt)) if fused else (p == 0)
-            a_lo = lax.cond(reset, lambda: jnp.zeros((32, bn), jnp.float32), lambda: acc_lo[...])
-
-            @pl.when(reset & (m_len > 32))
-            def clear_hi():
-                acc_hi[...] = jnp.zeros((32, bn), jnp.float32)
+            # The first fragment always exists. Keep its partial sum in
+            # registers through the K slices even on single-fragment runs.
+            first = lax.cond(reset, lambda: jnp.zeros((32, bn), jnp.float32), lambda: acc[0])
+            for f in range(1, fragments):
+                @pl.when(reset & (m_len > 32*f))
+                def clear():
+                    acc[f] = jnp.zeros((32, bn), jnp.float32)
 
             gain = None
             if weights.codec == "nvfp4":
@@ -950,37 +1010,32 @@ def _project_packed_tpu(x, panels, gains, routes, weights, interpret):
             for ks in range(k_tiles):
                 rhs = _decode_rhs(w_buf, slot, ks, weights.codec, decoded_meta)
 
-                def product(a, h):
+                # Decode once, then consume that RHS in every live fragment
+                # before moving to the next 128-wide K slice.
+                def product(f):
                     def from_x():
-                        return a[x_slot, :, p * k_tiles + ks, :, :].reshape(32, 128)
+                        return x_buf[x_slot, f, :, p*k_tiles + ks, :, :].reshape(32, 128)
                     lhs = lax.cond(
-                        u < kt, from_x, lambda: h[:, ks*128:(ks+1)*128]
+                        u < kt, from_x, lambda: hidden[0][f, :, ks*128:(ks+1)*128]
                     ) if fused else from_x()
                     return _bf16_dot(lhs, rhs)
 
-                a_lo = a_lo + product(x_lo, h_lo)
+                first = first + product(0)
+                for f in range(1, fragments):
+                    @pl.when(m_len > 32*f)
+                    def dot():
+                        acc[f] = acc[f] + product(f)
 
-                @pl.when(m_len > 32)
-                def upper_dot():
-                    acc_hi[...] = acc_hi[...] + product(x_hi, h_hi)
-
-            acc_lo[...] = a_lo
-
+            acc[0] = first
             if fused:
-                @pl.when(u == kt-1)
-                def swiglu():
-                    def hidden(acc_val):
-                        gate, up = jnp.split(acc_val, 2, axis=1)
+                for f in range(fragments):
+                    @pl.when((u == kt-1) & (m_len > 32*f))
+                    def swiglu():
+                        gate, up = jnp.split(acc[f], 2, axis=1)
                         h = (jax.nn.silu(gate) * up).astype(bf)
                         if bk > bn//2:
                             h = jnp.pad(h, ((0, 0), (0, bk - bn//2)))
-                        return h[:, :bk]
-
-                    h_lo[...] = hidden(a_lo)
-
-                    @pl.when(m_len > 32)
-                    def upper():
-                        h_hi[...] = hidden(acc_hi[...])
+                        hidden[0][f] = h[:, :bk]
 
             def publish(state):
                 parity, a, b = state
@@ -990,15 +1045,12 @@ def _project_packed_tpu(x, panels, gains, routes, weights, interpret):
                 def retire():
                     copy_y(parity, *old[1:], True)
 
-                out_lo = a_lo.astype(bf)
-                for r4 in range(4):
-                    y_lo[parity, r4] = out_lo[r4*8:(r4+1)*8, :]
-
-                @pl.when(m_len > 32)
-                def upper():
-                    out_hi = acc_hi[...].astype(bf)
-                    for r4 in range(4):
-                        y_hi[parity, r4] = out_hi[r4*8:(r4+1)*8, :]
+                for f in range(fragments):
+                    @pl.when(m_len > 32*f)
+                    def stage():
+                        value = acc[f].astype(bf)
+                        for r4 in range(4):
+                            y_buf[parity, f, r4] = value[r4*8:(r4+1)*8, :]
 
                 n = u-kt if fused else lax.div(u, k_count)
                 copy_y(parity, start_8[c], m_len, n, False)
@@ -1159,7 +1211,10 @@ def _project_fused_vmem_resident_tpu(x, e_probs, selected, active_e, num_active,
     return out[:m_in, :k_in]
 
 
-def _packed_moe(x, weights, ids, probabilities, shared, interpret):
+def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_rows=None):
+    if max_chunk_rows is not None and (
+            type(max_chunk_rows) is not int or max_chunk_rows not in (64, 128)):
+        raise ValueError("max_chunk_rows must be None, 64, or 128")
     e, n, k = weights.gu_shape
     full = weights.dn_shape is not None
     bn, bk = weights.tile_n, weights.tile_k
@@ -1194,17 +1249,30 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret):
                 weights.fused_gains, weights, interpret)
             result = jnp.where(jnp.all(valid, axis=1, keepdims=True), result, jnp.nan)
             return result if shared is None else result + shared
-    routes = _packed_routes(safe, e)
+    fused = weights.fused_panels is not None
+    max_input = max(kt * bk, _round_up(n//2, bk)) if full and not fused else kt * bk
+    limit = (16 if weights.arch == "v5e" else 32) << 20
+    # Both projections share the route table. Use the wider input for admission.
+    if max_chunk_rows is None:
+        # Auto-select 128 only when average routes/expert > 64 (avoids -2.9%
+        # scratch/branch overhead measured on uniform <=64-route batches on v6e).
+        max_chunk_rows = 128 if safe.size > 64 * e else 64
+    if safe.size <= 64 or _packed_vmem_bytes(
+            weights.codec, bk, bn, max_input, 128, fused) >= limit:
+        max_chunk_rows = 64
+    if _packed_vmem_bytes(weights.codec, bk, bn, max_input, max_chunk_rows, fused) >= limit:
+        raise ValueError("packed projection exceeds VMEM limit")
+    routes = _packed_routes(safe, e, max_chunk_rows)
     positions, r_pad = routes[-2:]
     indices = jnp.arange(safe.size) // safe.shape[1]
     rows = jnp.asarray(x, jnp.bfloat16)[indices]
 
     def project(lhs, panels, gains):
-        return _project_packed_tpu(lhs, panels, gains, routes, weights, interpret)
+        return _project_packed_tpu(lhs, panels, gains, routes, weights, interpret, max_chunk_rows)
 
     if weights.fused_panels is not None:
         d_pad = kt * bk
-        if (kt + nd) % 2 == 0 and (nd % 2 == 0 or nd == 1):
+        if max_chunk_rows == 64 and (kt + nd) % 2 == 0 and (nd % 2 == 0 or nd == 1):
             # Single padded allocation directly matching the unrolled kernel (zero extra pad/transpose).
             routed_pad = jnp.zeros((r_pad + 64, d_pad), rows.dtype)
             if k == d_pad:

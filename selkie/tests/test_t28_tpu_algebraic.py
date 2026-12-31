@@ -180,10 +180,10 @@ def test_compact_ranking_static_runtime_lengths(arch):
     binding = ep.IndexBudgetBinding(Rule.INDEX_BUDGET.value, "q", "index", 5120,
                                     8, 3, 5, False, 0b11111000)
     fn = emit_algebraic(binding, arch=arch, prefix=prefix)
-    _export(fn, args, arch, 4)
+    _export(fn, args, arch, 3)
     graph = jax.make_jaxpr(fn)(*args).jaxpr
     gather, = (e for body in _bodies(graph) for e in body.eqns if e.primitive.name == "pallas_call"
-               and e.params["name"] == "sparse_kv_gather")
+               and e.params["name"] == "sparse_gathered_attn")
     assert gather.params["grid_mapping"].grid[1] == binding.active_rows
     run = jax.jit(emit_algebraic(binding, prefix=prefix, arch=arch, interpret=True))
     baseline = jax.jit(partial(sparse_indexer_attn, budget=8, arch=arch, interpret=True))

@@ -9,8 +9,8 @@ import numpy as np
 from ....contracts import require
 from ....dsl import AlgebraicRuleId
 from ....lower.execution_plan import IndexBudgetBinding, resolve_index_budget_window
-from .flash_attn_fp8_kv import default_kv_tile, flash_attn_fp8_kv
-from .primitives import tile_size
+from .flash_attn_fp8_kv import _reset, _update, default_kv_tile, flash_attn_fp8_kv
+from .primitives import swar_e4m3fn_decode_jax, tile_size
 
 
 def sparse_indexer_scores(index_q, index_k, lengths, *, arch="v6e", interpret=False):
@@ -111,6 +111,92 @@ def _gather(source, ids, interpret):
     return tuple(x.reshape(b * m, slots * 4, kv, d) for x in jnp.split(pairs, 2, axis=3))
 
 
+def _sparse_panels(ids, count, bk):
+    """Keep address clipping independent of visibility, including panel padding."""
+    tokens = jnp.pad(ids, ((0, 0), (0, 0), (0, -ids.shape[-1] % bk)), constant_values=-1)
+    blocks = jnp.clip(tokens[..., ::4] // 4, 0, count - 1)
+    valid = (tokens >= 0) & (tokens < 4 * count)
+    return blocks, valid.reshape(*ids.shape[:2], -1, bk)
+
+
+def _sparse_gathered_attn(query, source, ids, arch, interpret):
+    """Each query group owns its ordered Flash traversal and two indirect DMA panels."""
+    b, kv, count, _, d = source.shape
+    _, m, heads, _ = query.shape
+    if (not kv or not heads or heads % kv
+            or source.dtype not in (jnp.uint8, jnp.bfloat16, jnp.float32)):
+        raise ValueError("invalid grouped attention layout or cache dtype")
+    group = heads // kv
+    bq = min((group + 7) // 8 * 8, tile_size(arch) // 2,
+             64 if source.dtype == jnp.float32 else 128)
+    bk = default_kv_tile(arch, source.dtype, ids.shape[-1])
+    blocks, valid = _sparse_panels(ids, count, bk)
+    panels, units = valid.shape[2], bk // 4
+    q = query.reshape(b, m, kv, group, d)
+    q = jnp.pad(q, ((0, 0), (0, 0), (0, 0), (0, -group % bq), (0, 0)))
+    mask = jnp.broadcast_to(valid[..., None, :], (b, m, panels, 8, bk)).astype(jnp.int32)
+
+    def kernel(selected, q_ref, cache, visible, out, maximum, mass, numerator, buf, sem):
+        i, r, h = (pl.program_id(axis) for axis in range(3))
+
+        def transfer(t, wait):
+            # One byte-counting semaphore per panel. Retire every descriptor
+            # before reading any of the panel, irrespective of completion order.
+            slot = t & 1
+
+            def block(u, _):
+                index = selected[i, r, t * units + u]
+                op = pltpu.make_async_copy(cache.at[i, h, index], buf.at[slot, u], sem.at[slot])
+                op.wait() if wait else op.start()
+
+            lax.fori_loop(0, units, block, None)
+
+        transfer(jnp.int32(0), False)
+        _reset(maximum, mass, numerator)
+
+        def visit(t, _):
+            transfer(t, True)
+
+            @pl.when(t + 1 < panels)
+            def prefetch():
+                transfer(t + 1, False)
+
+            pairs = buf[t & 1].reshape(units // 2, 2, 8, d)
+            # Widen before slicing four sublanes, and join adjacent blocks
+            # before flattening. Both reshapes preserve whole 8-row tiles.
+            fp8 = source.dtype == jnp.uint8
+            pairs = swar_e4m3fn_decode_jax(pairs) if fp8 else pairs.astype(jnp.float32)
+
+            def plane(start):
+                a, b = (pairs[:, side, start:start+4, :] for side in (0, 1))
+                return jnp.concatenate((a, b), axis=1).reshape(bk, d)
+
+            keys, values = plane(0), plane(4)
+            if fp8:
+                keys, values = keys * (1. / 16), values * (1. / 32)
+            _update(q_ref, keys, values, visible[t, :, :][:1] != 0, maximum, mass, numerator)
+
+        lax.fori_loop(0, panels, visit, None)
+        total = mass[...][:, :1]
+        out[...] = numerator[...] / jnp.where(total == 0., 1., total)
+
+    spec = pl.BlockSpec((None, None, None, bq, d), lambda i, r, h, g, sel: (i, r, h, g, 0))
+    stat = pltpu.VMEM((bq, 128), jnp.float32)
+    grid = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1, grid=(b, m, kv, q.shape[3] // bq),
+        in_specs=(spec, pl.BlockSpec(memory_space=pl.ANY),
+                  pl.BlockSpec((None, None, panels, 8, bk), lambda i, r, h, g, sel: (i, r, 0, 0, 0))),
+        out_specs=spec,
+        scratch_shapes=(stat, stat, pltpu.VMEM((bq, d), jnp.float32),
+                        pltpu.VMEM((2, units, 8, d), source.dtype), pltpu.SemaphoreType.DMA((2,))))
+    result = pl.pallas_call(
+        kernel, grid_spec=grid, name="sparse_gathered_attn", interpret=interpret,
+        out_shape=jax.ShapeDtypeStruct(q.shape, jnp.float32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",) * 4),
+    )(blocks, q, source, mask)
+    return result[:, :, :, :group].reshape(query.shape)
+
+
 def validate_index_budget(binding):
     require(isinstance(binding, IndexBudgetBinding)
             and binding.rule_id == AlgebraicRuleId.INDEX_BUDGET.value, "invalid index binding")
@@ -148,13 +234,15 @@ def _index_window(binding, budget, prefix, t):
 
 
 def sparse_indexer_attn(q_and_gate, k, v, index_q, index_k, lengths, *,
-                        budget=None, prefix=None, index_budget=None, arch="v6e", interpret=False):
+                        budget=None, prefix=None, index_budget=None, arch="v6e", interpret=False,
+                        fuse_gather=True):
     """Attend over a packed prefix per query and return (gated output, token IDs).
 
     Q and K are post-norm, post-RoPE. The caller supplies rotary pooled index
     keys and contiguous KV paths. Each query head has its own [Q,gate] pair.
     Pass a prepacked cache [B,KV,blocks,8,256] as k and v=None to gather
     only selected blocks without repacking the full context on each call.
+    Set fuse_gather=False to materialize the selected KV planes for comparison.
 
     A static prefix enables compact ranking and is required for a nonempty
     IndexBudgetBinding because demand may start after the dense cutoff. Only the
@@ -258,6 +346,8 @@ def sparse_indexer_attn(q_and_gate, k, v, index_q, index_k, lengths, *,
                                ik[:, :s // 4], 0.)
             scores = sparse_indexer_scores(iq, ik, visible, arch=arch, interpret=interpret)
             ids = select_token_ids(scores, visible, budget=budget)
+            if fuse_gather:
+                return _sparse_gathered_attn(query, source, ids, arch, interpret), ids
             keys, values = _gather(source, ids, interpret)
             out = flash_attn_fp8_kv(query.reshape(b*active, 1, -1, d), keys, values,
                                     ids.reshape(b*active, 1, -1) >= 0, arch=arch, interpret=interpret)

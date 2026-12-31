@@ -561,7 +561,7 @@ def _rotate(x):
     return (y.reshape(-1, 128) * jnp.asarray(sign / math.sqrt(128), x.dtype)).reshape(x.shape)
 
 
-def _rotary(x, pos, d, theta=10000., scaling=1., interleaved=False):
+def _rotary(x, pos, d, theta=10000., scaling=1., interleaved=False, *, inverse=False):
     import jax.numpy as jnp
 
     freq = theta ** (-jnp.arange(0, d, 2) / d)
@@ -573,9 +573,12 @@ def _rotary(x, pos, d, theta=10000., scaling=1., interleaved=False):
         freq /= scaling
     phase = pos[..., None, None] * freq
     c, s = jnp.cos(phase), jnp.sin(phase)
+    if inverse:
+        s = -s
     if interleaved:
-        u, v = x[..., ::2], x[..., 1::2]
-        return jnp.stack((u*c - v*s, u*s + v*c), -1).reshape(x.shape)
+        u, v = x[..., :d:2], x[..., 1:d:2]
+        y = jnp.stack((u*c - v*s, u*s + v*c), -1).reshape(*x.shape[:-1], d)
+        return jnp.concatenate((y, x[..., d:]), -1)
     u, v = x[..., :d//2], x[..., d//2:d]
     return jnp.concatenate((u*c - v*s, u*s + v*c, x[..., d:]), -1)
 
@@ -717,7 +720,225 @@ def _training_arrays(*args):
     return tuple(jnp.asarray(a, dtype) for a in args)
 
 
-def rms_projection_vjp(x, norm_w, proj_w, *, eps=1e-6, interpret=True):
+def _softcap_slope(z, limit):
+    import jax.numpy as jnp
+
+    if not limit:
+        return z, 1.
+    u = jnp.tanh(z / limit)
+    return limit * u, 1 - u * u
+
+
+def fused_swiglu_bwd(gate, up, dh, *, gate_cap=0., up_cap=0.):
+    """Differentiate cap(gate) * sigmoid(gate) * cap(up) without a saved activation."""
+    import jax
+
+    gate, up, dh = _training_arrays(gate, up, dh)
+    sig = jax.nn.sigmoid(gate)
+    a, da = _softcap_slope(gate, gate_cap)
+    b, db = _softcap_slope(up, up_cap)
+    return dh * b * sig * (da + a * (1 - sig)), dh * a * sig * db
+
+
+def _swiglu_bwd_pallas(gate, up, dh, *, gate_cap=0., up_cap=0., interpret=False):
+    """Optional aligned two-output epilogue for standalone large SwiGLU panels."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+
+    if (gate.ndim != 2 or gate.shape != up.shape or up.shape != dh.shape
+            or gate.shape[0] % 32 or gate.shape[1] % 256
+            or jnp.result_type(gate, up, dh) == jnp.float64):
+        return fused_swiglu_bwd(gate, up, dh, gate_cap=gate_cap, up_cap=up_cap)
+
+    def kernel(a, b, g, da, db):
+        da[...], db[...] = fused_swiglu_bwd(a[...], b[...], g[...],
+                                           gate_cap=gate_cap, up_cap=up_cap)
+
+    spec = pl.BlockSpec((32, 256), lambda i, j: (i, j))
+    output = jax.ShapeDtypeStruct(gate.shape, jnp.float32)
+    return pl.pallas_call(kernel, grid=(gate.shape[0] // 32, gate.shape[1] // 256),
+                          in_specs=(spec,) * 3, out_specs=(spec, spec),
+                          out_shape=(output, output), interpret=interpret)(gate, up, dh)
+
+
+def _rms_stats(rows, eps):
+    import jax
+    import jax.numpy as jnp
+
+    inv = jax.lax.rsqrt(jnp.mean(rows * rows, -1, keepdims=True) + eps)
+    return rows * inv, inv
+
+
+def fused_rmsnorm_residual_bwd(x, norm_w, dy, *, d_residual=None, eps=1e-6):
+    """Recompute the normalization after widening the input, including the square."""
+    import jax.numpy as jnp
+
+    x, norm_w, dy = _training_arrays(x, norm_w, dy)
+    if (x.ndim < 1 or norm_w.shape != x.shape[-1:] or dy.shape != x.shape or eps <= 0
+            or (d_residual is not None and d_residual.shape != x.shape)):
+        raise ValueError("invalid RMSNorm gradient shape or epsilon")
+    unit, inv = _rms_stats(x, eps)
+    du = dy * norm_w
+    dx = (du - unit * jnp.mean(du * unit, axis=-1, keepdims=True)) * inv
+    if d_residual is not None:
+        dx = dx + d_residual
+    return dx, jnp.sum(dy * unit, axis=tuple(range(x.ndim - 1)))
+
+
+def fused_rope_bwd(dy, pos, head_dim=None, *, theta=10000., scaling=1., interleaved=False):
+    """Transpose a fixed-angle rotation without saving the primal or trig tables."""
+    dy, = _training_arrays(dy)
+    d = dy.shape[-1] if head_dim is None else head_dim
+    if not 0 < d <= dy.shape[-1] or d % 2:
+        raise ValueError("expected an even rotary dimension within the head")
+    return _rotary(dy, pos, d, theta, scaling, interleaved, inverse=True)
+
+
+def can_fuse_tpu_dual_gemm(m, k, n, *, dtype_bytes=2, tile_m=256, tile_k=256, tile_n=256,
+                           vmem_budget_bytes=16 << 20, arch="v6e", split_k=1,
+                           allow_unverified=False):
+    """Cost one K-column owner. Only the dW slab grows with problem size.
+
+    Live Trillium v6e paired ABBA (Pass 2) falsified the shared-dY Pallas
+    dual-GEMM across 512..4096 shapes (0.197x-0.924x vs XLA separate GEMMs),
+    so default admission returns eligible=False unless allow_unverified=True.
+    """
+    tm, tk, tn = tile_m, tile_k, tile_n
+    if any(type(v) is not int or v <= 0 for v in (tm, tk, tn, split_k, dtype_bytes)):
+        raise ValueError("expected positive integer tiles, split count and operand width")
+    # Count useful work against the full MXU blocks occupied by every tile,
+    # including ragged problem edges and tiles smaller than one MXU.
+    padded = math.prod(math.ceil(size / tile) * math.ceil(tile / 256) * 256
+                       for size, tile in ((m, tm), (k, tk), (n, tn)))
+    fill = m * n * k / padded if min(m, n, k) > 0 else 0.
+    inputs = 2 * dtype_bytes * (tm * tn + tm * tk + tn * tk)
+    live = inputs + 4 * (tm + n) * tk
+    # Hypothetical dW partials would each be written and reread. Never emit them.
+    partial = 0 if split_k == 1 else 2 * split_k * n * k * 4
+    reason = "eligible"
+    if arch not in ("v6e", "tpu_v6e", "tpu_v6e_1"):
+        reason = "unsupported architecture"
+    elif split_k != 1 or partial:
+        reason = "split_k would require partials"
+    elif live > vmem_budget_bytes:
+        reason = "VMEM budget exceeded"
+    elif fill < 1.:
+        reason = "incomplete MXU tiles"
+    elif dtype_bytes not in (2, 4):
+        reason = "unsupported operand width"
+    geometry_eligible = reason == "eligible"
+    if geometry_eligible and not allow_unverified:
+        reason = "xla_separate_faster_on_v6e"
+    return dict(eligible=reason == "eligible", geometry_eligible=geometry_eligible,
+                reason=reason, split_k=split_k,
+                partial_rw_bytes=partial, live_vmem_bytes=live, mxu_fill_ratio=fill)
+
+
+def fused_linear_dx_dw_pallas(dy, x, w, *, tile_m=256, tile_k=256, tile_n=256,
+                              vmem_budget_bytes=16 << 20, arch="v6e", interpret=False,
+                              split_k=1, allow_unverified=False):
+    """Backward of X @ W.T. One program per K tile owns both complete reductions.
+
+    Default calls fall back to separate XLA GEMMs because Pass 2 measured the
+    Pallas dual-GEMM at 0.197x-0.924x on live Trillium v6e. Pass
+    allow_unverified=True to invoke the Pallas path directly.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+
+    dy, x, w = map(jnp.asarray, (dy, x, w))
+    if (x.ndim != 2 or w.ndim != 2 or x.shape[1] != w.shape[1]
+            or dy.shape != (x.shape[0], w.shape[0])):
+        raise ValueError("expected dY[M,N], X[M,K], W[N,K]")
+    m, k = x.shape
+    n = w.shape[0]
+    tm, tk, tn = tile_m, tile_k, tile_n
+    if not (dy.dtype == x.dtype == w.dtype == jnp.bfloat16):
+        dy, x, w = _training_arrays(dy, x, w)
+    plan = can_fuse_tpu_dual_gemm(m, k, n, dtype_bytes=x.dtype.itemsize, arch=arch, split_k=split_k,
+                                  tile_m=tm, tile_k=tk, tile_n=tn, vmem_budget_bytes=vmem_budget_bytes,
+                                  allow_unverified=allow_unverified)
+    precision = lax.Precision.DEFAULT if x.dtype == jnp.bfloat16 else lax.Precision.HIGHEST
+    acc_dtype = jnp.result_type(x.dtype, jnp.float32)
+
+    def dot(a, b):
+        return jnp.dot(a, b, precision=precision, preferred_element_type=acc_dtype)
+
+    if not plan["eligible"]:
+        return dot(dy, w), dot(dy.T, x)
+
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    mt, nt = m // tm, n // tn
+
+    def kernel(g, a, b, dx, dw, gb, ab, bb, dx_acc, dw_acc, gs, xs, ws, out_sem):
+        col = pl.ds(pl.program_id(0) * tk, tk)
+
+        def copy_x(i):
+            return pltpu.make_async_copy(a.at[pl.ds(i * tm, tm), col], ab.at[i & 1], xs.at[i & 1])
+
+        def panel(t, wait):
+            i, j = lax.div(t, jnp.int32(nt)), lax.rem(t, jnp.int32(nt))
+            slot = t & 1
+            rows = pl.ds(j * tn, tn)
+            for op in (pltpu.make_async_copy(g.at[pl.ds(i * tm, tm), rows], gb.at[slot], gs.at[slot]),
+                       pltpu.make_async_copy(b.at[rows, col], bb.at[slot], ws.at[slot])):
+                op.wait() if wait else op.start()
+
+        copy_x(jnp.int32(0)).start()
+        panel(jnp.int32(0), False)
+
+        def row(i, _):
+            @pl.when(i + 1 < mt)
+            def prefetch_x():
+                copy_x(i + 1).start()
+
+            copy_x(i).wait()
+            dx_acc[...] = jnp.zeros((tm, tk), jnp.float32)
+
+            def visit(j, _):
+                t = i * nt + j
+
+                @pl.when(t + 1 < mt * nt)
+                def prefetch():
+                    panel(t + 1, False)
+
+                panel(t, True)
+                grad = gb[t & 1]
+                dx_acc[...] = dx_acc[...] + dot(grad, bb[t & 1])
+                rows = pl.ds(j * tn, tn)
+                old = lax.cond(i == 0, lambda: jnp.zeros((tn, tk), jnp.float32),
+                               lambda: dw_acc[rows, :])
+                dw_acc[rows, :] = old + dot(grad.T, ab[i & 1])
+
+            lax.fori_loop(0, nt, visit, None)
+            store = pltpu.make_async_copy(dx_acc, dx.at[pl.ds(i * tm, tm), col], out_sem)
+            store.start()
+            store.wait()
+
+        lax.fori_loop(0, mt, row, None)
+        store = pltpu.make_async_copy(dw_acc, dw.at[:, col], out_sem)
+        store.start()
+        store.wait()
+
+    vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
+    hbm = pl.BlockSpec(memory_space=pl.ANY)
+    scratch = (vmem((2, tm, tn), x.dtype), vmem((2, tm, tk), x.dtype), vmem((2, tn, tk), x.dtype),
+               vmem((tm, tk), jnp.float32), vmem((n, tk), jnp.float32),
+               dma((2,)), dma((2,)), dma((2,)), dma)
+    return pl.pallas_call(
+        kernel, name="linear_dx_dw", grid=(k // tk,), interpret=interpret,
+        in_specs=(hbm,) * 3, out_specs=(hbm,) * 2, scratch_shapes=scratch,
+        out_shape=(jax.ShapeDtypeStruct(x.shape, jnp.float32), jax.ShapeDtypeStruct(w.shape, jnp.float32)),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",),
+                                              vmem_limit_bytes=vmem_budget_bytes),
+    )(dy, x, w)
+
+
+def rms_projection_vjp(x, norm_w, proj_w, *, eps=1e-6, interpret=True, fused_epilogue=True):
     """Apply RMSNorm and a shared, output-major linear projection."""
     import jax
     import jax.numpy as jnp
@@ -728,11 +949,16 @@ def rms_projection_vjp(x, norm_w, proj_w, *, eps=1e-6, interpret=True):
         raise ValueError("invalid normalization or projection shape")
 
     def forward(rows, scale, weight):
-        inv = jax.lax.rsqrt(jnp.mean(rows * rows, -1, keepdims=True) + eps)
-        unit = rows * inv
-        return (unit * scale) @ weight.T, (unit, inv, scale, weight)
+        unit, inv = _rms_stats(rows, eps)
+        saved = (rows, scale, weight) if fused_epilogue else (unit, inv, scale, weight)
+        return (unit * scale) @ weight.T, saved
 
     def backward(saved, dy):
+        if fused_epilogue:
+            rows, scale, weight = saved
+            dx, ds = fused_rmsnorm_residual_bwd(rows, scale, dy @ weight, eps=eps)
+            unit, _ = _rms_stats(rows, eps)
+            return dx, ds, dy.T @ (unit * scale)
         unit, inv, scale, weight = saved
         dh = dy @ weight
         du = dh * scale
@@ -750,7 +976,8 @@ def rms_projection_vjp(x, norm_w, proj_w, *, eps=1e-6, interpret=True):
     return result.reshape(*x.shape[:-1], proj_w.shape[0])
 
 
-def _routed_swiglu_vjp(x, gate_up, down, ids, gates, *, interpret=True, gate_cap=0., up_cap=0.):
+def _routed_swiglu_vjp(x, gate_up, down, ids, gates, *, interpret=True, gate_cap=0., up_cap=0.,
+                       fused_epilogue=True):
     """Grouped projections on stable expert runs. Never gather a weight bank per row."""
     import jax
     import jax.numpy as jnp
@@ -768,16 +995,10 @@ def _routed_swiglu_vjp(x, gate_up, down, ids, gates, *, interpret=True, gate_cap
     def weight_grad(dy, activation, counts):
         return lax.ragged_dot_general(dy, activation, counts, dims)
 
-    def cap(z, limit):
-        if not limit:
-            return z, 1.
-        u = jnp.tanh(z / limit)
-        return limit * u, 1 - u * u
-
     def forward(x, w, wd, g, rows, counts):
         pair = lax.ragged_dot(x[rows], w.mT, counts)
         a, b = jnp.split(pair, 2, axis=-1)
-        hidden = cap(a, gate_cap)[0] * jax.nn.sigmoid(a) * cap(b, up_cap)[0]
+        hidden = _softcap_slope(a, gate_cap)[0] * jax.nn.sigmoid(a) * _softcap_slope(b, up_cap)[0]
         y = lax.ragged_dot(g * hidden, wd.mT, counts)
         out = jnp.zeros_like(x).at[rows].add(y)
         return out, (x, w, wd, g, rows, counts, None if top_k <= 2 else pair)
@@ -786,18 +1007,22 @@ def _routed_swiglu_vjp(x, gate_up, down, ids, gates, *, interpret=True, gate_cap
         x, w, wd, g, rows, counts, pair = saved
         if pair is None:
             pair = lax.ragged_dot(x[rows], w.mT, counts)
-        a, b = jnp.split(pair, 2, axis=-1)
-        sig = jax.nn.sigmoid(a)
-        a, slope_a = cap(a, gate_cap)
-        b, slope_b = cap(b, up_cap)
+        gate, up = jnp.split(pair, 2, axis=-1)
+        sig = jax.nn.sigmoid(gate)
+        a, slope_a = _softcap_slope(gate, gate_cap)
+        b, slope_b = _softcap_slope(up, up_cap)
         hidden = a * sig * b
         u = lax.ragged_dot(dy[rows], wd, counts)
         dg = jnp.sum(u * hidden, axis=-1, keepdims=True)
         ddown = weight_grad(dy[rows], g * hidden, counts)
         dh = g * u
-        da = _training_panel("swiglu_vjp", lambda a, b, s, dh, ds: dh * b * s * (ds + a * (1 - s)),
-                             a, b, sig, dh, slope_a, interpret=interpret)
-        dpair = jnp.concatenate((da, dh * a * sig * slope_b), axis=-1)
+        if fused_epilogue:
+            da, db = fused_swiglu_bwd(gate, up, dh, gate_cap=gate_cap, up_cap=up_cap)
+        else:
+            da = _training_panel("swiglu_vjp", lambda a, b, s, dh, ds: dh * b * s * (ds + a * (1 - s)),
+                                 a, b, sig, dh, slope_a, interpret=interpret)
+            db = dh * a * sig * slope_b
+        dpair = jnp.concatenate((da, db), axis=-1)
         dx = jnp.zeros_like(x).at[rows].add(lax.ragged_dot(dpair, w, counts))
         return dx, weight_grad(dpair, x[rows], counts), ddown, dg, None, None
 

@@ -147,7 +147,8 @@ def test_qwen_q4_opt_in_packing_and_layout_validation():
     jax = NS(tree_util=NS(register_pytree_node_class=lambda cls: cls),
              ShapeDtypeStruct=type(None), core=NS(Tracer=type(None)))
     moe = declarations("kernels/ragged_gmm_moe", "PackedTpuMoeWeights", "_weight_shape", "_round_up",
-                       "_fill_panels", "pack_moe_weights_tpu", "_packed_moe", "_validate_routes", "_mix",
+                       "_fill_panels", "_packed_vmem_bytes", "pack_moe_weights_tpu", "_packed_moe",
+                       "_validate_routes", "_mix",
                        dataclass=dataclass, jax=jax, tile_size=lambda arch: load_tpu_v1(arch).mxu_dim,
                        moe_panel_tiles=moe_panel_tiles, packed_panel_rows=packed_panel_rows)
 
