@@ -13,6 +13,7 @@ import re
 from tempfile import NamedTemporaryFile
 import time
 
+from .async_pipeline import AsyncPipelinePlan, pipeline_digest, validate_pipeline
 from .contraction_ir import (
     CodecKind, ContractionFamily, ContractionSchedule, ContractionSpec, EpilogueKind, FP8Format,
 )
@@ -73,8 +74,8 @@ def _dequant_costs() -> dict[CodecKind, CodecDequantCost]:
         CodecKind.BF16: CodecDequantCost(0, 0, 16, 0, 0, 1),
         CodecKind.FP16: CodecDequantCost(0, 0, 16, 0, 0, 1),
         CodecKind.FP8: CodecDequantCost(2, 1, 8, 4, 0, 32),
-        CodecKind.Q4_G64: CodecDequantCost(4, 2, 4, 4, 4, 64),
-        CodecKind.AWQ_U4: CodecDequantCost(5, 2, 4, 4, 1, 64),
+        CodecKind.Q4_G64: CodecDequantCost(4, 2, 4, 2, 2, 64),
+        CodecKind.AWQ_U4: CodecDequantCost(5, 2, 4, 2, 1, 64),
         CodecKind.NVFP4: CodecDequantCost(6, 3, 4, 1, 0, 16),
     }
 
@@ -94,6 +95,9 @@ class TargetResourceDescriptor:
     min_regs: int = 8
     max_regs: int = 255
     sram_cap_bytes: int
+    sram_pool_bytes: int | None = None
+    reserved_sram_bytes: int = 0
+    l2_bytes: int = 0
     sram_quantum: int = 256
     max_tgs_core: int = 16
     max_waves_core: int
@@ -124,7 +128,7 @@ def _efficiency(limit: int) -> dict[int, float]:
 
 # Offline model inputs. The discrete GPU tables and the integrated and TPU
 # reference profiles supply aggregate GB/s and TOP/s (converted to per-core
-# rates here). Scale the SM103 partition to 40/160 cores. Missing clock,
+# rates here). Scale the SM103 partition to 18/148 cores. Missing clock,
 # overlap, bandwidth and instruction costs are model assumptions.
 # The logical TPU wave represents a vector of lanes sharing one VMEM pool.
 _GFX_TAG = "gfx942_pass4_q4_tg8"
@@ -147,13 +151,15 @@ _TARGETS = (
         default_toolchain_id="cuda-sm89-v1"),
     *(TargetResourceDescriptor(
         name=f"b300_{partition}_sm103", arch="sm103", full_vs_mig=partition,
-        active_cores=cores, sram_cap_bytes=cap, max_waves_core=64, max_waves_simd=16,
-        max_tgs_core=32, clock_ghz=2.1, dram_gbs=6800*cores/160, l2_gbs=17000*cores/160,
-        lds_gbs=32000*cores/160, valu_tops_core=.5, matrix_tops_core=1575/160,
+        active_cores=cores, sram_cap_bytes=232448, max_waves_core=64, max_waves_simd=16,
+        sram_pool_bytes=233472, reserved_sram_bytes=1024,
+        l2_bytes=15_859_712 if partition == "mig" else 128 << 20,
+        max_tgs_core=32, clock_ghz=2.1, dram_gbs=6800*cores/148, l2_gbs=17000*cores/148,
+        lds_gbs=32000*cores/148, valu_tops_core=.5, matrix_tops_core=1575/148,
         bar_us=.03, issue_us=.61 if partition == "mig" else .2,
         wave_bw_table=_efficiency(16), eligible_families=(_VEC, _MMA, _NAX),
         default_toolchain_id="cuda-sm103-v1")
-      for partition, cores, cap in (("mig", 40, 102400), ("full", 160, 232448))),
+      for partition, cores in (("mig", 18), ("full", 148))),
     TargetResourceDescriptor(
         name="m5_ultra_apple10", arch="apple10", active_cores=80, max_regs=128,
         sram_cap_bytes=16384, max_waves_core=32, max_waves_simd=8,
@@ -272,12 +278,18 @@ class ScheduleCandidate:
     implementation_id: str = ""
     compiler_report: CompilerResourceReport | None = None
     numerics_id: str = _STRICT_ID
+    atom_digest: str = ""
+    pipeline_plan: AsyncPipelinePlan | None = None
     schedule_id: str = field(init=False)
 
     def __post_init__(self):
         data = dict(asdict(self.schedule), variant_tag=self.variant_tag,
                     implementation_id=self.implementation_id, is_approximate=self.is_approximate,
                     numerics_id=self.numerics_id)
+        if self.atom_digest:
+            data["atom_digest"] = self.atom_digest
+        if self.pipeline_plan is not None:
+            data["pipeline_digest"] = pipeline_digest(self.pipeline_plan)
         object.__setattr__(self, "schedule_id", _digest(data))
 
     @property
@@ -322,7 +334,10 @@ def compute_residency(schedule: ContractionSchedule, target: TargetResourceDescr
     per_simd = _ceil(schedule.waves_tg, target.simds_core)
     groups = min(waves // per_simd, target.max_tgs_core, target.max_waves_core // schedule.waves_tg)
     if lds_bytes:
-        groups = min(groups, target.sram_cap_bytes // _align(lds_bytes, target.sram_quantum))
+        pool = target.sram_pool_bytes or target.sram_cap_bytes
+        groups = min(groups, pool // _align(lds_bytes, target.sram_quantum))
+        if lds_bytes > target.sram_cap_bytes:
+            groups = 0
     if schedule.waves_tg * target.wave_size > target.max_threads_tg or regs_per_thread > target.max_regs:
         groups = 0
     return Residency(rounded, groups, groups * per_simd, source)
@@ -383,8 +398,11 @@ def _rhs_work(spec: ContractionSpec, target: TargetResourceDescriptor,
             continue
         cost = target.dequant_costs[layout.codec]
         groups = _ceil(depth, layout.group_size or cost.group_size)
-        scale = 1 if layout.scale_dtype == "e8m0" else cost.scale_bytes
-        size += columns * (_ceil(depth * cost.code_bits, 8) + groups * (scale + cost.zero_bytes))
+        scale = {"f32": 4, "f16": 2, "bf16": 2, "e8m0": 1}.get(layout.scale_dtype, cost.scale_bytes)
+        zero = cost.zero_bytes
+        if layout.codec == CodecKind.Q4_G64:
+            zero = 0 if layout.zero_mode == "scale_only" else scale
+        size += columns * (_ceil(depth * cost.code_bits, 8) + groups * (scale + zero))
         cycles += columns * (depth * cost.elem_cycles + groups * cost.group_cycles)
     return size, cycles
 
@@ -407,7 +425,31 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
     regs = report.regs if report else estimate_registers(s, spec, target)
     lds = report.lds_bytes if report else _align(staged, target.sram_quantum)
     overflow = max(0, regs - target.max_regs)
-    reason = check_compiler_report(report, target)[1] if report else ""
+    reason = ""
+    plan = candidate.pipeline_plan
+    if plan is not None:
+        numerics_id = numerics_id or spec.digest()
+        try:
+            validate_pipeline(plan)
+            if plan.spec_digest and plan.spec_digest != numerics_id:
+                raise ValueError("pipeline contraction mismatch")
+            if (plan.target != target.arch or plan.partition not in ("na", target.full_vs_mig)
+                    or plan.cta_mnk != (s.bm, s.bn, s.bk)):
+                raise ValueError("pipeline target or tile mismatch")
+            if plan.atom_digest and candidate.atom_digest and plan.atom_digest != candidate.atom_digest:
+                raise ValueError("pipeline atom mismatch")
+            if target.is_tpu or target.arch == "sm89":
+                target = replace(target, sram_cap_bytes=plan.configured_bytes)
+        except ValueError as exc:
+            reason = str(exc)
+        # Compiler feedback can raise the allocation, never erase staged storage.
+        lds = max(plan.total_sram_bytes, report.lds_bytes if report else 0)
+        if report:
+            report = replace(report, lds_bytes=lds)
+        if target.is_tpu and lds >= target.sram_cap_bytes and not reason:
+            reason = "lds_exceeds_sram_cap"
+    if report and not reason:
+        reason = check_compiler_report(report, target)[1]
     if not reason:
         if strict and not candidate.strict_ulp_safe:
             reason = "strict_ulp_required"
@@ -424,6 +466,8 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
     resident = occupancy.resident_tgs_core
     if not resident and not reason:
         reason = "zero_residency"
+    if plan is not None and resident < plan.min_occ and not reason:
+        reason = "below_min_occ"
     common = dict(
         schedule_id=candidate.schedule_id, numerics_id=numerics_id or spec.digest(), schedule=s, candidate=candidate,
         feasible=not reason, reject_reason=reason, regs_per_thread=regs,
@@ -481,11 +525,13 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
 def estimate_schedule_cost(spec: ContractionSpec, schedule: ContractionSchedule,
                            target: TargetResourceDescriptor, *,
                            compiler_report: CompilerResourceReport | None = None,
+                           pipeline_plan: AsyncPipelinePlan | None = None, atom_digest: str = "",
                            variant_tag: str = "default", is_approximate: bool = False,
                            strict_ulp_safe: bool = True, strict_ulp: bool | None = None
                            ) -> ScheduleCostEstimate:
     spec.validate_schedule(schedule)
     candidate = ScheduleCandidate(schedule, compiler_report=compiler_report, variant_tag=variant_tag,
+                                  pipeline_plan=pipeline_plan, atom_digest=atom_digest,
                                   is_approximate=is_approximate or not strict_ulp_safe)
     return _estimate(spec, candidate, target, is_strict_ulp(spec, strict_ulp=strict_ulp))
 
@@ -607,9 +653,13 @@ def m_bucket(m: int) -> int:
 
 def build_cache_key(spec: ContractionSpec, target: TargetResourceDescriptor, *,
                     split_policy: str = "default_1248", toolchain_id: str | None = None,
+                    atom_digest: str = "", pipeline_digest: str = "",
                     strict_ulp: bool | None = None) -> tuple[str, dict[str, object]]:
     fmt = spec.rhs_layout.fp8_format
     payload = dict(numerics_id=spec.digest(), arch=target.arch, active_cores=target.active_cores,
+                   lhs_dtype=spec.lhs_dtype, out_dtype=spec.epilogue.out_dtype,
+                   rhs_up_codec=spec.rhs_up_layout.codec.value if spec.rhs_up_layout else None,
+                   atom_digest=atom_digest, pipeline_digest=pipeline_digest,
                    full_vs_mig=target.full_vs_mig, codec=spec.rhs_layout.codec.value,
                    fp8_format=fmt.value if fmt else None, m_bucket=m_bucket(spec.m),
                    n=spec.n, k=spec.k, epilogue=spec.epilogue.kind.value,
@@ -831,8 +881,15 @@ def _restore(record: dict, spec: ContractionSpec, target: TargetResourceDescript
         receipt = TimingReceipt(**data)
         schedule = ContractionSchedule(**record["schedule"])
         spec.validate_schedule(schedule)
+        current = None
+        if candidates is not None:
+            current = next((c for c in candidates if c.schedule_id == receipt.schedule_id), None)
+            if current is None:
+                return None
         candidate = ScheduleCandidate(
             schedule, is_approximate=record["is_approximate"], numerics_id=record["numerics_id"],
+            atom_digest=current.atom_digest if current else "",
+            pipeline_plan=current.pipeline_plan if current else None,
             variant_tag=record["variant_tag"], implementation_id=record["implementation_id"],
             compiler_report=receipt.compiler_report)
         key = candidate.schedule_id
@@ -843,12 +900,8 @@ def _restore(record: dict, spec: ContractionSpec, target: TargetResourceDescript
                 or receipt.launches != 1 + (schedule.split_k > 1)
                 or receipt.replays != len(receipt.samples_ns)):
             return None
-        if candidates is not None:
-            current = next((c for c in candidates if c.schedule_id == key), None)
-            if current is None:
-                return None
-            if current.compiler_report is not None:
-                candidate = current
+        if current is not None and current.compiler_report is not None:
+            candidate = current
         if reports and key in reports:
             candidate = replace(candidate, compiler_report=reports[key])
         # A different compiled kernel needs a fresh measurement, even if
@@ -860,6 +913,14 @@ def _restore(record: dict, spec: ContractionSpec, target: TargetResourceDescript
             return winner, receipt
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return None
+
+
+def _search_digest(values: Iterable[str]) -> str:
+    """Keep single-identity requests addressable through build_cache_key."""
+    unique = sorted(set(values))
+    if not unique:
+        return ""
+    return unique[0] if len(unique) == 1 else _digest(dict(identities=unique))
 
 
 def autotune_contraction(spec: ContractionSpec, target: TargetResourceDescriptor, *,
@@ -878,12 +939,15 @@ def autotune_contraction(spec: ContractionSpec, target: TargetResourceDescriptor
     start = time.monotonic_ns()
     deadline = start + int(budget_ms * 1_000_000)
     strict = is_strict_ulp(spec, strict_ulp=strict_ulp)
-    key, _ = build_cache_key(spec, target, split_policy=split_policy, toolchain_id=toolchain_id,
-                             strict_ulp=strict)
     # A previous winner may still be legal while a new challenger is faster.
     # Bind coverage to the unordered search space, including resource feedback.
     if candidates is not None:
         candidates = tuple(candidates)
+    key, _ = build_cache_key(
+        spec, target, split_policy=split_policy, toolchain_id=toolchain_id, strict_ulp=strict,
+        atom_digest=_search_digest(c.atom_digest for c in candidates or ()),
+        pipeline_digest=_search_digest(pipeline_digest(c.pipeline_plan) if c.pipeline_plan else ""
+                                       for c in candidates or ()))
     search_id = _digest(dict(
         target=asdict(target),
         candidates=None if candidates is None else sorted({

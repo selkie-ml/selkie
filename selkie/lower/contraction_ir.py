@@ -44,8 +44,42 @@ _FLOAT = ("f32", "bf16", "f16", "fp16")
 _ORDERS = ("linear", "row_major", "awq_interleaved")
 _SPLITS = (1, 2, 4, 8)
 _STRICT = NumericContract(atol=0.0, rtol=0.0, ulp_limit=0)
+REPACK_EXACT_CONTRACT = NumericContract(atol=0.0, rtol=0.0, ulp_limit=0)
 _LEAF = 32
 _STACK = 10
+
+
+@dataclass(frozen=True, slots=True)
+class _FamilyArithmetic(NumericContract):
+    """Non-strict family arithmetic, distinct from the strict FP32 oracle."""
+
+    def __post_init__(self):
+        if (any(dtype not in _FLOAT for dtype in
+                (self.compute_dtype, self.acc_dtype, self.reduce_dtype))
+                or type(self.allow_fast_math) is not bool or type(self.require_strict_order) is not bool):
+            raise ValueError("invalid family arithmetic")
+        # Keep the same bounds on tolerances as the shared strict contract.
+        NumericContract(atol=self.atol, rtol=self.rtol, ulp_limit=self.ulp_limit)
+
+
+def family_numeric_contract(family: ContractionFamily | str, *, ulp_limit: int = 0,
+                            atol: float = 0.0, rtol: float = 0.0, compute_dtype: str = "f32",
+                            acc_dtype: str = "f32", reduce_dtype: str = "f32",
+                            allow_fast_math: bool = False,
+                            require_strict_order: bool = True) -> NumericContract:
+    """Declare a family's arithmetic budget under the shared numeric policy."""
+    ContractionFamily(family)
+    strict = (compute_dtype == acc_dtype == reduce_dtype == "f32"
+              and allow_fast_math is False and require_strict_order is True)
+    contract = NumericContract if strict else _FamilyArithmetic
+    return contract(compute_dtype=compute_dtype, acc_dtype=acc_dtype,
+                    reduce_dtype=reduce_dtype, allow_fast_math=allow_fast_math,
+                    require_strict_order=require_strict_order,
+                    atol=atol, rtol=rtol, ulp_limit=ulp_limit)
+
+
+def is_repack_exact(contract: NumericContract) -> bool:
+    return contract == REPACK_EXACT_CONTRACT
 
 
 def _positive(**fields):
@@ -98,8 +132,10 @@ class CodecPackLayout:
         elif codec == CodecKind.FP8:
             scale = "e8m0" if self.scale_dtype == "e8m0" else "f32"
         elif codec in (CodecKind.Q4_G64, CodecKind.AWQ_U4):
-            scale = "f32"
+            scale = self.scale_dtype if self.scale_dtype in ("f16", "bf16") else "f32"
             zero = "offset" if codec == CodecKind.Q4_G64 else "zero_point"
+            if codec == CodecKind.Q4_G64 and self.zero_mode == "scale_only":
+                zero = "scale_only"
         for key, expected in (("scale_dtype", scale), ("zero_mode", zero),
                               ("tensor_scale_dtype", tensor)):
             if getattr(self, key) is None:
@@ -258,10 +294,26 @@ def unpack_nibbles_low_first(packed: np.ndarray, k: int | None = None, *,
     return _trim(q.reshape(*data.shape[:-1], -1), k)
 
 
-def _groups(values, shape, size):
+def _decode_metadata(values, meta_dtype):
+    """Raw uint16 defaults to BF16 even under the historical FP32 contract."""
+    if meta_dtype not in ("bf16", "f16", "f32", None):
+        raise ValueError("unknown metadata dtype")
+    data = np.asarray(values)
+    if data.dtype == np.uint16:
+        if meta_dtype == "f16":
+            return data.view(np.float16).astype(np.float32)
+        return (data.astype(np.uint32) << np.uint32(16)).view(np.float32)
+    if meta_dtype == "f16" and data.dtype != np.float16:
+        raise ValueError("f16 metadata requires float16 or raw uint16")
+    if meta_dtype == "bf16" and data.dtype == np.float16:
+        raise ValueError("bf16 metadata cannot be float16")
+    return np.asarray(data, np.float32)
+
+
+def _groups(values, shape, size, meta_dtype=None):
     """Broadcast scalar or per-group metadata, including a short last group."""
     count = (shape[-1] + size - 1) // size
-    groups = np.broadcast_to(np.asarray(values, np.float32), (*shape[:-1], count))
+    groups = np.broadcast_to(_decode_metadata(values, meta_dtype), (*shape[:-1], count))
     return groups.repeat(size, axis=-1)[..., :shape[-1]]
 
 
@@ -273,7 +325,7 @@ def _integers(values, high, name):
 
 
 def decode_weights(layout: CodecPackLayout, codes, scales=None, zeros=None, tensor_scale=None,
-                   *, k: int | None = None) -> np.ndarray:
+                   *, k: int | None = None, meta_dtype: str | None = None) -> np.ndarray:
     """Decode rows to FP32. Group metadata runs along K. Tensor gain defaults to one."""
     data = np.asarray(codes)
     codec = layout.codec
@@ -304,7 +356,7 @@ def decode_weights(layout: CodecPackLayout, codes, scales=None, zeros=None, tens
         raise ValueError("packed weights require scales")
     if codec == CodecKind.NVFP4:
         s = _integers(scales, 255, "nvfp4 scales")
-        invalid = s >= 127 if layout.fp8_format == FP8Format.E4M3FN else s == 128
+        invalid = s >= 127 if layout.fp8_format == FP8Format.E4M3FN else s >= 128
         if np.any(invalid):
             raise ValueError("invalid nvfp4 scale byte")
         gain = np.asarray(1 if tensor_scale is None else tensor_scale, np.float32)
@@ -312,11 +364,17 @@ def decode_weights(layout: CodecPackLayout, codes, scales=None, zeros=None, tens
             raise ValueError("tensor_scale must be a positive finite scalar")
         scaled = decode_e4m3(s, layout.fp8_format) * gain
         return decode_e2m1(q) * _groups(scaled, q.shape, layout.group_size)
+    if meta_dtype is None:
+        meta_dtype = layout.scale_dtype
+    scale = _groups(scales, q.shape, layout.group_size, meta_dtype)
+    if layout.zero_mode == "scale_only":
+        if zeros is not None:
+            raise ValueError("unexpected bias for scale_only")
+        return q.astype(np.float32) * scale
     if zeros is None:
         raise ValueError("affine weights require zeros")
-    scale = _groups(scales, q.shape, layout.group_size)
     if codec == CodecKind.Q4_G64:
-        return q.astype(np.float32) * scale + _groups(zeros, q.shape, layout.group_size)
+        return q.astype(np.float32) * scale + _groups(zeros, q.shape, layout.group_size, meta_dtype)
     zero = _integers(zeros, 15, "awq zeros")
     return (q.astype(np.float32) - _groups(zero, q.shape, layout.group_size)) * scale
 

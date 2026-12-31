@@ -1,0 +1,285 @@
+"""Header-keyed local cache of immutable packed buffers.
+
+The normal lookup reads only the small manifest and file attributes. An
+explicit audit also hashes the stored bytes. Hold a pin while mapping a path.
+"""
+from collections import Counter
+from contextlib import contextmanager
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+from tempfile import NamedTemporaryFile
+from threading import Lock
+from time import time_ns
+from weakref import WeakValueDictionary
+
+from .weight_stream import WeightStream
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+
+_DOMAIN = b"selkie.repack_cache.v1\0"
+_LOCKS = WeakValueDictionary()
+_PINS = Counter()
+_GUARD = Lock()
+
+
+def _canonical(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def cache_key(manifest):
+    return sha256(_DOMAIN + _canonical(manifest)).hexdigest()
+
+
+def build_manifest(path, *, arch_atom_id, codec, atom_digest, schema_version=1,
+                   packer_version=1, **metadata):
+    path = Path(path).resolve()
+    stream = WeightStream(path)
+    stats = stream.shard_stats
+    if path.is_dir():
+        metadata["shards"] = stats
+    return dict(schema_version=schema_version, packer_version=packer_version,
+                realpath=str(path), file_size=sum(size for _, size, _ in stats),
+                mtime_ns=max(mtime for _, _, mtime in stats),
+                safetensors_header_sha256=stream.header_sha256,
+                arch_atom_id=arch_atom_id, codec=codec, atom_digest=atom_digest, **metadata)
+
+
+def _signature(path):
+    stat = path.stat()
+    # These survive atomic rename. ctime changes at publication.
+    return [stat.st_size, stat.st_mtime_ns, stat.st_ino]
+
+
+def _stamp(path):
+    # Implicit filesystem timestamps can tie across many successive hits.
+    now = time_ns()
+    os.utime(path, ns=(now, now))
+
+
+def _buffers(payload):
+    try:
+        view = memoryview(payload)
+    except TypeError:
+        for part in payload:
+            yield memoryview(part).cast("B")
+    else:
+        yield view.cast("B")
+
+
+def _checksum(path):
+    digest = sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(4 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class RepackCache:
+    def __init__(self, root, max_bytes=8 << 30, *, verify_payload_sha256=False, strict=False):
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("invalid cache budget")
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.max_bytes = max_bytes
+        self.verify_payload_sha256 = verify_payload_sha256
+        self.strict = strict
+        self._pins = {}
+        self.over_budget_pinned = False
+        self.cleanup()
+        self.evict_to_budget()
+
+    @contextmanager
+    def _locked(self, key, *, blocking=True):
+        if not re.fullmatch("[0-9a-f]{64}", key):
+            raise ValueError("invalid cache key")
+        path = self.root / (key + ".lock")
+        with _GUARD:
+            lock = _LOCKS.setdefault(path, Lock())
+        if not lock.acquire(blocking):
+            yield False
+            return
+        try:
+            with path.open("a+b") as f:
+                if fcntl:
+                    try:
+                        fcntl.flock(f, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+                    except BlockingIOError:
+                        yield False
+                        return
+                yield True
+        finally:
+            lock.release()
+
+    def _sync_directory(self):
+        fd = os.open(self.root, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def cleanup(self):
+        for path in self.root.glob(".tmp.*"):
+            key = path.name.split(".")[2]
+            if re.fullmatch("[0-9a-f]{64}", key):
+                with self._locked(key, blocking=False) as acquired:
+                    if acquired:
+                        path.unlink(missing_ok=True)
+            else:
+                # Writers always include their complete key before the random suffix.
+                path.unlink(missing_ok=True)
+        for path in self.root.glob("*.bin"):
+            if re.fullmatch("[0-9a-f]{64}", path.stem) and not path.with_suffix(".json").exists():
+                with self._locked(path.stem, blocking=False) as acquired:
+                    if acquired and not path.with_suffix(".json").exists() and not self._pinned(path):
+                        path.unlink(missing_ok=True)
+
+    def _read(self, key, verify, strict):
+        verify = self.verify_payload_sha256 if verify is None else verify
+        strict = self.strict if strict is None else strict
+        payload = self.root / (key + ".bin")
+        record = payload.with_suffix(".json")
+        if not record.exists():
+            return None
+        try:
+            info = json.loads(record.read_bytes())
+            if (cache_key(info["manifest"]) != key or info["signature"] != _signature(payload)
+                    or not re.fullmatch("[0-9a-f]{64}", info["sha256"])):
+                raise ValueError("stale cache entry")
+            if verify and _checksum(payload) != info["sha256"]:
+                raise ValueError("payload checksum mismatch")
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            if strict:
+                raise ValueError(f"corrupt cache entry {key}") from exc
+            return None
+        _stamp(record)
+        return payload
+
+    def lookup(self, key, *, verify_payload_sha256=None, strict=None):
+        """Return the payload path, or None on a miss."""
+        with self._locked(key):
+            return self._read(key, verify_payload_sha256, strict)
+
+    def get(self, key, *, verify_payload_sha256=None, strict=None):
+        with self._locked(key):
+            path = self._read(key, verify_payload_sha256, strict)
+            return None if path is None else path.read_bytes()
+
+    def put(self, key, manifest, payload_bytes_or_buffers):
+        if key != cache_key(manifest):
+            raise ValueError("manifest does not match cache key")
+        payload = self.root / (key + ".bin")
+        with self._locked(key):
+            if self._pinned(payload):
+                raise RuntimeError("cannot replace pinned entry")
+            temps = []
+            try:
+                digest = sha256()
+                with NamedTemporaryFile(dir=self.root, prefix=f".tmp.{key}.", delete=False) as f:
+                    temps.append(Path(f.name))
+                    for view in _buffers(payload_bytes_or_buffers):
+                        f.write(view)
+                        digest.update(view)
+                    f.flush()
+                    _stamp(temps[0])
+                    os.fsync(f)
+                info = dict(manifest=manifest, signature=_signature(temps[0]), sha256=digest.hexdigest())
+                with NamedTemporaryFile(dir=self.root, prefix=f".tmp.{key}.", delete=False) as f:
+                    temps.append(Path(f.name))
+                    f.write(_canonical(info))
+                    f.flush()
+                    _stamp(temps[1])
+                    os.fsync(f)
+                os.replace(temps[0], payload)
+                os.replace(temps[1], payload.with_suffix(".json"))
+                self._sync_directory()
+            finally:
+                for tmp in temps:
+                    tmp.unlink(missing_ok=True)
+        self.evict_to_budget()
+        return payload
+
+    @staticmethod
+    def _pinned(path):
+        if _PINS[path]:
+            return True
+        if fcntl and path.exists():
+            with path.open("rb") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+        return False
+
+    @contextmanager
+    def pin(self, key):
+        with self._locked(key):
+            path = self._read(key, None, None)
+            if path is None:
+                raise KeyError(key)
+            handle = path.open("rb")
+            try:
+                if fcntl:
+                    fcntl.flock(handle, fcntl.LOCK_SH)
+            except OSError:
+                handle.close()
+                raise
+            self._pins.setdefault(key, []).append(handle)
+            _PINS[path] += 1
+        try:
+            yield path
+        finally:
+            self.unpin(key)
+
+    def unpin(self, key):
+        with self._locked(key):
+            handles = self._pins[key]
+            handles.pop().close()
+            if not handles:
+                del self._pins[key]
+            path = self.root / (key + ".bin")
+            _PINS[path] -= 1
+            if not _PINS[path]:
+                del _PINS[path]
+        self.evict_to_budget()
+
+    def _index(self):
+        for path in self.root.glob("*.json"):
+            if not re.fullmatch("[0-9a-f]{64}", path.stem):
+                continue
+            try:
+                yield path.stat().st_mtime_ns, path.stem, path.with_suffix(".bin").stat().st_size
+            except FileNotFoundError:
+                continue
+
+    def evict_to_budget(self):
+        entries = sorted(self._index())
+        total = sum(size for _, _, size in entries)
+        for stamp, key, size in entries:
+            if total <= self.max_bytes:
+                break
+            with self._locked(key, blocking=False) as acquired:
+                if not acquired:
+                    continue
+                record = self.root / (key + ".json")
+                payload = record.with_suffix(".bin")
+                if not record.exists():
+                    total -= size
+                    continue
+                if record.stat().st_mtime_ns != stamp or self._pinned(payload):
+                    continue
+                record.unlink()
+                payload.unlink(missing_ok=True)
+                total -= size
+        self.over_budget_pinned = total > self.max_bytes
+
+    def stats(self):
+        entries = list(self._index())
+        return dict(entries=len(entries), total_bytes=sum(size for _, _, size in entries),
+                    max_bytes=self.max_bytes, over_budget_pinned=self.over_budget_pinned)

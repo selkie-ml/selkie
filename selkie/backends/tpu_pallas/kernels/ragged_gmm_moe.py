@@ -8,7 +8,9 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from ....lower.tpu_schedule import resolve_vmem_limit
 from .primitives import swar_e4m3fn_decode_jax, tile_size
+from .repack_q4 import _checked_f16_bits
 from .w8a8_dense import _int_dot, quantize_int8
 
 
@@ -295,15 +297,21 @@ class PackedTpuMoeWeights:
     gu_gains: object = None
     dn_gains: object = None
     fused_gains: object = None
+    vmem_limit_bytes: int | None = None
 
     def tree_flatten(self):
         leaves = (self.gu_panels, self.dn_panels, self.fused_panels,
                   self.gu_gains, self.dn_gains, self.fused_gains)
-        return leaves, (self.codec, self.arch, self.tile_n, self.tile_k, self.gu_shape, self.dn_shape)
+        return leaves, (self.codec, self.arch, self.tile_n, self.tile_k, self.gu_shape, self.dn_shape,
+                        self.vmem_limit_bytes)
 
     @classmethod
     def tree_unflatten(cls, metadata, leaves):
-        return cls(*metadata, *leaves)
+        return cls(*metadata[:6], *leaves, *metadata[6:])
+
+
+def _weights_vmem_limit(weights):
+    return resolve_vmem_limit(weights.arch, weights.vmem_limit_bytes)
 
 
 def _round_up(n, tile):
@@ -326,14 +334,14 @@ def _weight_shape(weight, codec):
         else:
             if extra.shape != scale.shape:
                 raise ValueError("expected affine bias per group")
-            if scale.dtype != np.float16 or extra.dtype != np.float16:
-                raise ValueError("TPU packed q4_g64 requires float16 scales and biases")
+            if any(a.dtype not in (np.float16, np.float32) for a in (scale, extra)):
+                raise ValueError("TPU packed q4_g64 requires float16 or float32 scales and biases")
     if min(e, n, k) <= 0:
         raise ValueError("empty expert weight dimension")
     return e, n, k
 
 
-def _fill_panels(dest, weight, codec, bk, split=False):
+def _fill_panels(dest, weight, codec, bk, split=False, *, allow_lossy_meta=False):
     """Pack on the host, limiting temporary arrays to one tile across experts."""
     _, nt, kt, _, bn = dest.shape
     bf = codec == "bf16"
@@ -367,8 +375,8 @@ def _fill_panels(dest, weight, codec, bk, split=False):
             metadata = panel[:, bk//8:]
             if codec == "q4_g64":
                 idx = (slice(None), src, slice(p*(bk//64), (p+1)*(bk//64)))
-                lo = scale[idx].astype(np.float16).view(np.uint16).astype(np.uint32)
-                hi = bias[idx].astype(np.float16).view(np.uint16).astype(np.uint32)
+                lo = _checked_f16_bits(scale[idx], allow_lossy=allow_lossy_meta)
+                hi = _checked_f16_bits(bias[idx], allow_lossy=allow_lossy_meta)
                 metadata[:, :lo.shape[-1]] = (lo | (hi << 16)).swapaxes(1, 2)
             else:
                 scales = scale[:, src, p*(bk//16):(p+1)*(bk//16)]
@@ -378,7 +386,8 @@ def _fill_panels(dest, weight, codec, bk, split=False):
 
 
 def pack_moe_weights_tpu(gu, down=None, *, codec="q4_g64", arch="v5e",
-                         tile_n=None, tile_k=None):
+                         tile_n=None, tile_k=None, vmem_limit_bytes: int | None = None,
+                         allow_lossy_meta: bool = False):
     """Pack once before device_put. Abstract inputs describe the same layout."""
     tile_size(arch)
     if codec not in ("q4_g64", "nvfp4", "bf16"):
@@ -402,13 +411,13 @@ def pack_moe_weights_tpu(gu, down=None, *, codec="q4_g64", arch="v5e",
     d_pad = kt * bk
     # Unfused projections reuse the scratch layout at different input widths.
     max_input = max(d_pad, _round_up(n//2, bk)) if dn_shape and not fused else d_pad
-    vmem_limit = (16 if arch == "v5e" else 32) << 20
+    vmem_limit = resolve_vmem_limit(arch, vmem_limit_bytes)
     est_scratch = (
         2 * 2 * 32 * max_input * 2
         + 2 * rows * bn * itemsize
         + 2 * 32 * bn * 4
         + 2 * 32 * bk * 2
-        + 2 * 2 * 32 * bn * 2
+        + 2 * 2 * 32 * bn * (4 if dn_shape else 2)
     )
     if fused and e <= 64 and d_pad <= 4096 and (kt + nd) % 2 == 0:
         # At most 64 tokens use the resident path. Its input, routing table,
@@ -440,18 +449,20 @@ def pack_moe_weights_tpu(gu, down=None, *, codec="q4_g64", arch="v5e",
     if fused:
         panels = allocate(e, kt+nd)
         if not abstract:
-            _fill_panels(panels[:, None, :kt], gu, codec, bk, True)
-            _fill_panels(panels[:, kt:, None], down, codec, bk)
-        return PackedTpuMoeWeights(*metadata, fused_panels=panels, fused_gains=gains(gu, down))
+            _fill_panels(panels[:, None, :kt], gu, codec, bk, True, allow_lossy_meta=allow_lossy_meta)
+            _fill_panels(panels[:, kt:, None], down, codec, bk, allow_lossy_meta=allow_lossy_meta)
+        return PackedTpuMoeWeights(*metadata, fused_panels=panels, fused_gains=gains(gu, down),
+                                   vmem_limit_bytes=vmem_limit_bytes)
 
     a = allocate(e, nt, kt)
     b = None if down is None else allocate(e, nd, _round_up(n//2, bk)//bk)
     if not abstract:
-        _fill_panels(a, gu, codec, bk)
+        _fill_panels(a, gu, codec, bk, allow_lossy_meta=allow_lossy_meta)
         if down is not None:
-            _fill_panels(b, down, codec, bk)
+            _fill_panels(b, down, codec, bk, allow_lossy_meta=allow_lossy_meta)
     return PackedTpuMoeWeights(*metadata, gu_panels=a, dn_panels=b, gu_gains=gains(gu),
-                               dn_gains=None if down is None else gains(down))
+                               dn_gains=None if down is None else gains(down),
+                               vmem_limit_bytes=vmem_limit_bytes)
 
 
 def select_tpu_moe_dispatch(codec, *, prepacked=False, fused_swiglu=False,
@@ -616,7 +627,7 @@ def _project_fused_unrolled_tpu(x, panels, gains, routes, weights, interpret):
     scratch = (
         vmem((2, 4, 8, d_pad), bf), vmem((2, 4, 8, d_pad), bf),
         vmem((2, *panels.shape[-2:]), panels.dtype),
-        vmem((2, 4, 8, bn), bf), vmem((2, 4, 8, bn), bf),
+        vmem((2, 4, 8, bn), jnp.float32), vmem((2, 4, 8, bn), jnp.float32),
         dma((2,)), dma((2,)), dma((2,)), dma((2, 3)), dma((2, 3)),
     )
 
@@ -668,9 +679,8 @@ def _project_fused_unrolled_tpu(x, panels, gains, routes, weights, interpret):
                 copy_y_half(y_hi, y_sem_hi, slot, row_8 + 4, size - 32, ni, wait)
 
         def store_half(buf, slot, mat32):
-            mat_bf = mat32.astype(bf)
             for r4 in range(4):
-                buf[slot, r4] = mat_bf[r4 * 8:(r4 + 1) * 8, :]
+                buf[slot, r4] = mat32[r4 * 8:(r4 + 1) * 8, :]
 
         def compute_swiglu(acc_val):
             gate, up = jnp.split(acc_val, 2, axis=1)
@@ -833,10 +843,10 @@ def _project_fused_unrolled_tpu(x, panels, gains, routes, weights, interpret):
         num_scalar_prefetch=5, grid=(1,), in_specs=(hbm, hbm),
         out_specs=hbm, scratch_shapes=scratch)
     params = pltpu.CompilerParams(dimension_semantics=("arbitrary",),
-                                  vmem_limit_bytes=(16 if weights.arch == "v5e" else 32) << 20)
+                                  vmem_limit_bytes=_weights_vmem_limit(weights))
     out = pl.pallas_call(
         kernel, name="packed_moe_swiglu_unrolled",
-        out_shape=jax.ShapeDtypeStruct((r_pad_8, 8, nt * bn), bf), grid_spec=grid,
+        out_shape=jax.ShapeDtypeStruct((r_pad_8, 8, nt * bn), jnp.float32), grid_spec=grid,
         interpret=interpret, compiler_params=params,
     )(num_chunks, chunk_e, starts_8, lengths, gains, x_hbm, panels)
     return out.reshape(r_pad, nt * bn)
@@ -847,6 +857,9 @@ def _project_packed_tpu(x, panels, gains, routes, weights, interpret):
     num_chunks, chunk_e, starts, lengths, _, r_pad = routes
     bk, bn = weights.tile_k, weights.tile_n
     fused = panels.ndim == 4
+    # A standalone projection has a BF16 output contract. With a down projection
+    # the only intermediate BF16 fence is after SwiGLU, before the next MXU dot.
+    out_dtype = jnp.float32 if weights.dn_shape is not None else jnp.bfloat16
     kt = _round_up(x.shape[1], bk)//bk
     nt = panels.shape[1] - kt if fused else panels.shape[1]
     d_pad = kt * bk
@@ -863,7 +876,7 @@ def _project_packed_tpu(x, panels, gains, routes, weights, interpret):
         vmem((2, *panels.shape[-2:]), panels.dtype),
         vmem((32, bn), jnp.float32), vmem((32, bn), jnp.float32),
         vmem((32, bk), bf), vmem((32, bk), bf),
-        vmem((2, 4, 8, bn), bf), vmem((2, 4, 8, bn), bf),
+        vmem((2, 4, 8, bn), out_dtype), vmem((2, 4, 8, bn), out_dtype),
         dma((2,)), dma((2,)), dma((2,)), dma((2, 3)), dma((2, 3)),
     )
 
@@ -995,13 +1008,13 @@ def _project_packed_tpu(x, panels, gains, routes, weights, interpret):
                 def retire():
                     copy_y(parity, *old[1:], True)
 
-                out_lo = a_lo.astype(bf)
+                out_lo = a_lo.astype(out_dtype)
                 for r4 in range(4):
                     y_lo[parity, r4] = out_lo[r4*8:(r4+1)*8, :]
 
                 @pl.when(m_len > 32)
                 def upper():
-                    out_hi = acc_hi[...].astype(bf)
+                    out_hi = acc_hi[...].astype(out_dtype)
                     for r4 in range(4):
                         y_hi[parity, r4] = out_hi[r4*8:(r4+1)*8, :]
 
@@ -1027,10 +1040,10 @@ def _project_packed_tpu(x, panels, gains, routes, weights, interpret):
         num_scalar_prefetch=5, grid=(1,), in_specs=(hbm, hbm),
         out_specs=hbm, scratch_shapes=scratch)
     params = pltpu.CompilerParams(dimension_semantics=("arbitrary",),
-                                  vmem_limit_bytes=(16 if weights.arch == "v5e" else 32) << 20)
+                                  vmem_limit_bytes=_weights_vmem_limit(weights))
     out = pl.pallas_call(
         kernel, name="packed_moe_swiglu" if fused else "packed_moe_projection",
-        out_shape=jax.ShapeDtypeStruct((nt, r_pad_8, 8, bn), bf), grid_spec=grid,
+        out_shape=jax.ShapeDtypeStruct((nt, r_pad_8, 8, bn), out_dtype), grid_spec=grid,
         interpret=interpret, compiler_params=params,
     )(num_chunks, chunk_e, starts_8, lengths, gains, x, panels)
     return out.transpose(1, 2, 0, 3).reshape(r_pad, nt * bn)
@@ -1155,7 +1168,7 @@ def _project_fused_vmem_resident_tpu(x, e_probs, selected, active_e, num_active,
         num_scalar_prefetch=3, grid=(1,), in_specs=(hbm, hbm, hbm),
         out_specs=hbm, scratch_shapes=scratch)
     params = pltpu.CompilerParams(dimension_semantics=("arbitrary",),
-                                  vmem_limit_bytes=(16 if weights.arch == "v5e" else 32) << 20)
+                                  vmem_limit_bytes=_weights_vmem_limit(weights))
     out = pl.pallas_call(
         kernel, name="packed_moe_swiglu_vmem",
         out_shape=jax.ShapeDtypeStruct((m_pad, nt * bn), jnp.float32), grid_spec=grid,
