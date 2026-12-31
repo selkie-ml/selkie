@@ -95,7 +95,7 @@ def _int_dot(a, w):
     )
 
 
-def _split_dot(a, w, rows, split_k, interpret):
+def _split_dot(a, w, rows, split_k, interpret, compiler_options):
     """Each split owns one plane of partial sums and reduces K in VMEM."""
     if w.ndim == 4:
         nt, kt, tk, tn = w.shape
@@ -123,7 +123,7 @@ def _split_dot(a, w, rows, split_k, interpret):
         out_shape=jax.ShapeDtypeStruct((split_k, a.shape[0], nt*tn), jnp.int32),
         scratch_shapes=(pltpu.VMEM((rows, tn), jnp.int32),), interpret=interpret,
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel", "parallel", "parallel", "arbitrary")),
+            dimension_semantics=("parallel", "parallel", "parallel", "arbitrary"), **compiler_options),
     )(a, w)
     return jnp.sum(partials, axis=0, dtype=jnp.int32)
 
@@ -135,7 +135,8 @@ def resolve_w8a8_tiles(m, n, k, *, fused=False, arch="v6e", tile_m=None, tile_n=
                           scaled=fused)
 
 
-def _resolve_tiles(m, n, k, fused, arch, tile_m, tile_n, tile_k, split_k, vmem_budget, *, scaled):
+def _resolve_tiles(m, n, k, fused, arch, tile_m, tile_n, tile_k, split_k, vmem_budget, *,
+                   scaled, compiler_options=None):
     t = tile_size(arch)
     if any(type(v) is not int or v < 1 for v in (m, n, k)) or k*128**2 >= 2**31:
         raise ValueError("invalid INT8 projection shape or accumulator range")
@@ -177,6 +178,9 @@ def _resolve_tiles(m, n, k, fused, arch, tile_m, tile_n, tile_k, split_k, vmem_b
         rows = t // 2
     actual = tpu_dense_vmem_bytes(rows, tn, tk, k, split_k, scaled=scaled, fused=fused)
     check_memory_bounds(actual, configured=table.max_vmem_limit_bytes, reservation=vmem_budget)
+    if compiler_options is not None and actual >= table.default_vmem_limit_bytes:
+        compiler_options["vmem_limit_bytes"] = min(table.max_vmem_limit_bytes,
+                                                    max(32 << 20, actual + (4 << 20)))
     return rows, tn, tk
 
 
@@ -212,16 +216,144 @@ def pack_w8a8_weight(weight, *, arch="v6e", tile_n=None, tile_k=None, split_k=1,
     return PackedW8A8Weight(data, n, k, arch, tn, tk, split_k)
 
 
+def _persistent_projection(x, weight, scale, *, arch, interpret, tile_m, tile_n, tile_k,
+                           vmem_budget, out_dtype, swiglu):
+    """One M owner, with a single quantization and a continuous ping-pong DMA stream."""
+    m, k = x.shape
+    if not jnp.issubdtype(x.dtype, jnp.floating):
+        raise ValueError("persistent projection requires floating rows")
+    if out_dtype not in (jnp.float32, jnp.bfloat16):
+        raise ValueError("expected FP32 or BF16 output")
+    packed = isinstance(weight, PackedW8A8Weight)
+    if packed:
+        if (weight.arch != arch or weight.split_k != 1 or weight.k != k
+                or tile_n is not None and tile_n != weight.tile_n
+                or tile_k is not None and tile_k != weight.tile_k):
+            raise ValueError("packed weight arch, split_k, K or tile mismatch")
+        n, tile_n, tile_k = weight.n, weight.tile_n, weight.tile_k
+    else:
+        n, kw = weight.shape
+        if kw != k or weight.dtype != jnp.int8:
+            raise ValueError("expected signed [N,K] codes")
+    if scale is None or scale.shape != (n,) or swiglu and n % 2:
+        raise ValueError("expected matching projections and one scale per output row")
+    rows, tn, tk = resolve_w8a8_tiles(m, n, k, fused=True, arch=arch, tile_m=tile_m,
+                                     tile_n=tile_n, tile_k=tile_k, vmem_budget=vmem_budget)
+    halves = 2 if swiglu else 1
+    width = n // halves
+    nt, kt = _panel_grid(width, k, tn, tk, 1)
+    mp, npad, kp = m + (-m % rows), nt * tn, kt * tk
+    # BlockSpec owns a complete output stripe and all its scales. Budget
+    # both compiler buffers, the two manual panels, carrier and live sums.
+    table = load_tpu_v1(arch)
+    output_bytes = 2 if out_dtype == jnp.bfloat16 else 4
+    live = (2 * (4*rows*kp + 8*halves*npad*4 + output_bytes*rows*npad + tk*tn)
+            + rows * (kp + 4*128 + 4*halves*tn))
+    check_memory_bounds(live, configured=table.max_vmem_limit_bytes, reservation=vmem_budget)
+    limit = table.default_vmem_limit_bytes
+    if live >= limit:
+        limit = min(table.max_vmem_limit_bytes, max(32 << 20, live + (4 << 20)))
+    if packed:
+        panels = weight.data
+        if (swiglu and width != npad or panels.dtype != jnp.int8
+                or panels.shape != (halves*nt, kt, tk, tn)):
+            raise ValueError("invalid packed panels or unaligned packed gate/up boundary")
+    else:
+        # Pad the two projections independently so each DMA is contiguous.
+        panels = jnp.concatenate([_pack_panels(part, nt, kt, tk, tn)
+                                  for part in jnp.split(weight, halves)], axis=0)
+    a = jnp.pad(jnp.asarray(x, jnp.float32), ((0, mp-m), (0, kp-k)))
+    sw = jnp.pad(jnp.asarray(scale, jnp.float32).reshape(halves, width),
+                 ((0, 0), (0, npad-width))).reshape(-1)
+
+    def kernel(src, weights, scales, out, codes, sx, buf, sem):
+        def copy(index, slot):
+            return pltpu.make_async_copy(weights.at[jnp.int32(index)], buf.at[slot], sem.at[slot])
+
+        zero = jnp.int32(0)
+        copy(zero, zero).start()
+        q, s = quantize_int8(src[...])
+        codes[...] = q
+        sx[...] = jnp.broadcast_to(s[:, None], (rows, 128))
+
+        def project(j, next_j, sequence):
+            def contract(p, acc):
+                slot = (sequence*kt + p) & 1
+                last = p == kt-1
+
+                @pl.when(~last | (next_j < halves*nt))
+                def prefetch():
+                    index = jnp.where(last, next_j*kt, j*kt + p+1)
+                    copy(index, slot ^ 1).start()
+
+                copy(j*kt + p, slot).wait()
+                return acc + _int_dot(codes[:, pl.ds(p*tk, tk)], buf[slot])
+
+            acc = lax.fori_loop(0, kt, contract, jnp.zeros((rows, tn), jnp.int32))
+            weight_scale = scales[:, pl.ds(j*tn, tn)][:1, :]
+            return acc.astype(jnp.float32) * (sx[...][:, :1] * weight_scale)
+
+        def emit(j, _):
+            if swiglu:
+                gate = project(j, j+nt, 2*j)
+                up = project(j+nt, jnp.where(j == nt-1, 2*nt, j+1), 2*j+1)
+                value = jax.nn.silu(gate) * up
+            else:
+                value = project(j, j+1, j)
+            out[:, pl.ds(j*tn, tn)] = value.astype(out_dtype)
+
+        lax.fori_loop(0, nt, emit, None)
+
+    grid = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=0, grid=(mp // rows,),
+        in_specs=(pl.BlockSpec((rows, kp), lambda i: (i, 0)),
+                  pl.BlockSpec(memory_space=pl.ANY),
+                  pl.BlockSpec((8, halves*npad), lambda i: (0, 0))),
+        out_specs=pl.BlockSpec((rows, npad), lambda i: (i, 0)),
+        scratch_shapes=(pltpu.VMEM((rows, kp), jnp.int8), pltpu.VMEM((rows, 128), jnp.float32),
+                        pltpu.VMEM((2, tk, tn), jnp.int8), pltpu.SemaphoreType.DMA((2,))))
+    result = pl.pallas_call(
+        kernel, name="w8a8_gate_up_silu" if swiglu else "w8a8_dense_persistent",
+        grid_spec=grid, out_shape=jax.ShapeDtypeStruct((mp, npad), out_dtype),
+        interpret=interpret, compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",), vmem_limit_bytes=limit),
+    )(a, panels.reshape(-1, tk, tn), jnp.broadcast_to(sw, (8, halves*npad)))
+    return result[:m, :width]
+
+
+def w8a8_gate_up_silu(x, gate_up_w, gate_up_scale, *, arch="v6e", interpret=False,
+                      persistent=True, out_dtype=jnp.float32, tile_m=None, tile_n=None,
+                      tile_k=None, vmem_budget=None, split_k=1):
+    """Project concatenated [gate; up] INT8 [2F,K] with [2F] scales to [M,F].
+
+    Raw halves are padded independently. Prepacked weights require F divisible
+    by tile_n. Both dots use one row carrier and only the SwiGLU result leaves VMEM.
+    """
+    if not persistent or type(split_k) is not int or split_k != 1:
+        raise ValueError("fused gate/up requires persistent=True and split_k=1")
+    return _persistent_projection(x, gate_up_w, gate_up_scale, arch=arch, interpret=interpret,
+                                  tile_m=tile_m, tile_n=tile_n, tile_k=tile_k,
+                                  vmem_budget=vmem_budget, out_dtype=out_dtype, swiglu=True)
+
+
 def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interpret=False,
                tile_m=None, tile_n=None, tile_k=None, split_k=1, vmem_budget=None,
-               reuse_carrier=None):
+               reuse_carrier=None, persistent=False, out_dtype=jnp.float32):
     """Compute x[M,K] @ weight[N,K].T, optionally rescaled into FP32.
 
     Weights can be raw codes or PackedW8A8Weight with matching arch and split_k.
     Signed codes without scales return the exact INT32 accumulator. Passing
     floating activations and per-output weight scales quantizes each full
     row before the dot. With one split this runs inside the same launch.
+    Persistent execution requires floating rows, one split and carrier reuse.
+    Scaled results can optionally be written directly in BF16.
     """
+    if persistent:
+        if type(split_k) is not int or split_k != 1 or x_scale is not None or reuse_carrier is False:
+            raise ValueError("persistent requires split_k=1, floating rows and carrier reuse")
+        return _persistent_projection(x, weight, weight_scale, arch=arch, interpret=interpret,
+                                      tile_m=tile_m, tile_n=tile_n, tile_k=tile_k,
+                                      vmem_budget=vmem_budget, out_dtype=out_dtype, swiglu=False)
     m, k = x.shape
     packed = isinstance(weight, PackedW8A8Weight)
     if packed:
@@ -246,10 +378,13 @@ def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interp
     if not fused and (x_scale is None) != (weight_scale is None):
         raise ValueError("signed codes need both scales or neither")
     scaled = weight_scale is not None
+    if out_dtype != jnp.float32 and (not scaled or out_dtype != jnp.bfloat16):
+        raise ValueError("expected FP32 or scaled BF16 output")
     if scaled and (weight_scale.shape != (n,) or not fused and x_scale.shape != (m,)):
         raise ValueError("expected one scale per input and weight row")
+    compiler_options = {}
     rows, tn, tk = _resolve_tiles(m, n, k, fused, arch, tile_m, tile_n, tile_k, split_k,
-                                  vmem_budget, scaled=scaled)
+                                  vmem_budget, scaled=scaled, compiler_options=compiler_options)
     nt, kt = _panel_grid(n, k, tn, tk, split_k)
     mp, npad, kp = m + (-m % rows), nt * tn, kt * tk
     if packed:
@@ -264,11 +399,11 @@ def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interp
     a = jnp.pad(jnp.asarray(x, jnp.float32 if fused and split_k == 1 else jnp.int8),
                 ((0, mp-m), (0, kp-k)))
     if split_k > 1:
-        result = _split_dot(a, w, rows, split_k, interpret)[:m, :n]
+        result = _split_dot(a, w, rows, split_k, interpret, compiler_options)[:m, :n]
         if scaled:
             sx = jnp.asarray(x_scale, jnp.float32)[:, None]
             sw = jnp.asarray(weight_scale, jnp.float32)
-            return result.astype(jnp.float32) * (sx * sw)
+            return (result.astype(jnp.float32) * (sx * sw)).astype(out_dtype)
         return result
     operands = [a, w]
     specs = [
@@ -315,17 +450,19 @@ def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interp
         def publish():
             if scaled:
                 sx_ref = carrier[1] if fused else metadata[1]
-                out[...] = acc[...].astype(jnp.float32) * (sx_ref[...][:, :1] * metadata[0][...][:1, :])
+                value = acc[...].astype(jnp.float32) * (sx_ref[...][:, :1] * metadata[0][...][:1, :])
+                out[...] = value.astype(out_dtype)
             else:
                 out[...] = acc[...]
 
     result = pl.pallas_call(
         kernel, name="w8a8_dense", grid=(mp // rows, nt, kt), in_specs=tuple(specs),
         out_specs=pl.BlockSpec((rows, tn), lambda i, j, p: (i, j)),
-        out_shape=jax.ShapeDtypeStruct((mp, npad), jnp.float32 if scaled else jnp.int32),
+        out_shape=jax.ShapeDtypeStruct((mp, npad), out_dtype if scaled else jnp.int32),
         scratch_shapes=tuple(scratch), interpret=interpret,
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel", "arbitrary" if reuse else "parallel", "arbitrary")),
+            dimension_semantics=("parallel", "arbitrary" if reuse else "parallel", "arbitrary"),
+            **compiler_options),
     )(*operands)
     return result[:m, :n]
 
