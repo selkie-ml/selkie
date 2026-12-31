@@ -342,7 +342,9 @@ class LogitsEngine:
             return
         _validate_sampling(request.temperature, request.top_p, request.top_k)
         greedy = request.temperature == 0 or request.top_k == 1
-        step = getattr(self, "step_greedy_token", None) if greedy else None
+        burst = getattr(self, "_greedy_stream", None) if greedy and not request.stop_strings else None
+        use_burst = callable(burst)
+        step = getattr(self, "step_greedy_token", None) if greedy and not use_burst else None
         on_device = callable(step)
         stops = set(request.stop_token_ids)
         if not request.ignore_eos:
@@ -355,21 +357,26 @@ class LogitsEngine:
         rng = None if greedy else np.random.default_rng(seed)
         start = time.perf_counter()
         token = None
-        begin = step if on_device else self._logits
-        with closing(begin(prompt, cancel)) as episode:
+        if use_burst:
+            stream = burst(prompt, max_tokens=limit, stop_token_ids=tuple(stops), cancel_event=cancel)
+        elif on_device:
+            stream = step(prompt, cancel)
+        else:
+            stream = self._logits(prompt, cancel)
+        with closing(stream) as episode:
             for number in range(1, limit + 1):
                 if cancel.is_set():
                     return
                 try:
-                    result = episode.send(token)
+                    result = next(episode) if use_burst else episode.send(token)
                 except StopIteration as exc:
                     if cancel.is_set():
                         return
-                    raise EngineError("Decoder ended without a token" if on_device
+                    raise EngineError("Decoder ended without a token" if (use_burst or on_device)
                                       else "Decoder ended without logits") from exc
                 if cancel.is_set():
                     return
-                if on_device:
+                if use_burst or on_device:
                     if type(result) is not int or not 0 <= result < self.info.vocab_size:
                         raise EngineError("Decoder returned an invalid greedy token")
                     token = result

@@ -5,6 +5,7 @@
 #include <Python.h>
 #include "../selkie_rt/rt_engine_vtable.h"
 #include "mil_wipe.h"
+#include "program_info.h"
 #include "perf_stats.h"
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
@@ -208,6 +209,9 @@ struct AneProgram : std::enable_shared_from_this<AneProgram> {
     id model, rawModel;
     NSDictionary *loadOptions;
     NSString *dir;
+    std::string identifier, digest;
+    uint64_t salt = 0, compileNs = 0;
+    struct stat staged{};
     bool loaded = false;
     int users = 0;
     size_t tempFilesWiped = 0;
@@ -222,7 +226,7 @@ struct AneProgram : std::enable_shared_from_this<AneProgram> {
         // Whitespace makes identical twin descriptors process/instance local.
         // Each program must own its staging directory exclusively.
         NSMutableString *source = [mil mutableCopy];
-        uint64_t salt = (uint64_t(getpid()) << 32) | nextSequence();
+        salt = (uint64_t(getpid()) << 32) | nextSequence();
         // Separate this extension's salt space from ane_runtime in the same PID.
         [source appendString:@"\n\t"];
         for (int i = 0; i < 64; ++i) [source appendString:(salt >> i & 1) ? @" " : @"\t"];
@@ -231,8 +235,8 @@ struct AneProgram : std::enable_shared_from_this<AneProgram> {
         id desc = [a.descriptor modelWithMILText:text weights:weights optionsPlist:nil];
         model = [a.model inMemoryModelWithDescriptor:desc];
         NSString *hex = [model hexStringIdentifier];
-        if (!model || !hex.length || ![hex isEqualToString:hex.lastPathComponent] ||
-            [hex isEqualToString:@"."] || [hex isEqualToString:@".."])
+        if (!model || !hex.length || !selkie_ane::validIdentifier(hex.UTF8String)
+            || ![hex isEqualToString:hex.lastPathComponent])
             throw runtime_error("invalid ANE descriptor");
         // Apple's ANE daemon rejects verifyBundleAtPath outside NSTemporaryDirectory()
         // (DARWIN_USER_TEMP_DIR), so do not follow an overridden TMPDIR here.
@@ -250,6 +254,9 @@ struct AneProgram : std::enable_shared_from_this<AneProgram> {
         NSDictionary *mode = @{NSFilePosixPermissions: @0700};
         if (![fm createDirectoryAtPath:path withIntermediateDirectories:NO attributes:mode error:&err])
             throw runtime_error(errorText("create model directory", err));
+        identifier = hex.UTF8String;
+        if (lstat(path.fileSystemRepresentation, &staged) || !S_ISDIR(staged.st_mode)
+            || staged.st_uid != getuid()) throw runtime_error("invalid staging identity");
         dir = path;
         NSString *wdir = [dir stringByAppendingPathComponent:@"weights"];
         if (![fm createDirectoryAtPath:wdir withIntermediateDirectories:NO attributes:mode error:&err] ||
@@ -287,7 +294,8 @@ struct AneProgram : std::enable_shared_from_this<AneProgram> {
         if (dir) {
             size_t files = 0;
             const char *path = dir.UTF8String;
-            wipeStatus = path ? wipeDirectoryContentsAndRemove(path, &files, &tempBytesWiped) : EINVAL;
+            wipeStatus = path ? wipeDirectoryContentsAndRemove(
+                path, &files, &tempBytesWiped, &staged, AT_FDCWD, true) : EINVAL;
             tempFilesWiped += files;
             std::lock_guard state(g_state_mu);
             totalTempFilesWiped += files;
@@ -309,7 +317,9 @@ struct AneProgram : std::enable_shared_from_this<AneProgram> {
             [model purgeCompiledModel];
             size_t extraFiles = 0;
             const char *path = dir.UTF8String;
-            int tailStatus = path ? wipeDirectoryContentsAndRemove(path, &extraFiles, &tempBytesWiped) : EINVAL;
+            int tailStatus = path ? wipeDirectoryContentsAndRemove(
+                path, &extraFiles, &tempBytesWiped, &staged, AT_FDCWD, true) : EINVAL;
+            if (tailStatus == ENOENT) tailStatus = 0;
             tempFilesWiped += extraFiles;
             std::lock_guard state(g_state_mu);
             totalTempFilesWiped += extraFiles;
@@ -505,6 +515,27 @@ struct Flight {
     }
 };
 
+// Lanes may read the same writable buffer or overlapping views. Pin each
+// exporter until the final input copy and scrub submitted inputs on unwind.
+struct InputView {
+    Py_buffer view{};
+    bool scrub = false;
+    InputView() = default;
+    InputView(const InputView &) = delete;
+    InputView &operator=(const InputView &) = delete;
+
+    bool wipe() noexcept {
+        if (!scrub) return true;
+        if (memset_s(view.buf, view.len, 0, view.len) != 0) return false;
+        scrub = false;
+        return true;
+    }
+    ~InputView() {
+        if (!wipe()) quarantine();
+        if (view.obj) PyBuffer_Release(&view);
+    }
+};
+
 struct Slot {
     Surface input, output, perfSurface;
     std::unique_ptr<PerfRequest> perf;
@@ -525,9 +556,23 @@ struct Slot {
         event.create(dev, singleShot);
     }
 
-    void submit(AneProgram &program, dispatch_queue_t queue, PyObject *x, bool direct) {
-        if (!PyBytes_Check(x)) throw runtime_error("expected FP16 bytes");
-        submit_raw(program, queue, PyBytes_AS_STRING(x), PyBytes_GET_SIZE(x), direct);
+    void submit(AneProgram &program, dispatch_queue_t queue, PyObject *x, bool direct, bool scrub,
+                InputView &source) {
+        if (PyBytes_Check(x)) {
+            submit_raw(program, queue, PyBytes_AS_STRING(x), PyBytes_GET_SIZE(x), direct);
+            return;
+        }
+        auto &view = source.view;
+        if (PyObject_GetBuffer(x, &view, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS | PyBUF_FORMAT))
+            throw runtime_error("expected writable contiguous FP16 storage");
+        bool raw = view.itemsize == 1 && view.ndim == 1 && !strcmp(view.format, "B");
+        bool fp16 = view.itemsize == 2 && (!strcmp(view.format, "e") || !strcmp(view.format, "=e"))
+            && view.ndim == 4 && view.shape[0] == 1 && view.shape[1] == program.input.channels
+            && view.shape[2] == 1 && view.shape[3] == program.input.spatial;
+        if ((!raw && !fp16) || !view.buf || uintptr_t(view.buf) % 2 || size_t(view.len) != input.count)
+            throw runtime_error("invalid packed FP16 buffer");
+        source.scrub = scrub;
+        submit_raw(program, queue, view.buf, view.len, direct);
     }
 
     void submit_raw(AneProgram &program, dispatch_queue_t queue, const void *bytes,
@@ -1067,8 +1112,11 @@ PyObject *compileProgram(PyObject *args, PyObject *kwargs) {
     Program p(new AneProgram, AneProgram::dispose);
     p->input = Shape::parse(input);
     p->output = Shape::parse(output);
+    p->digest = selkie_ane::logicalDigest(mil, blob, size);
+    auto start = Clock::now();
     p->compile([NSString stringWithUTF8String:mil], [NSData dataWithBytes:blob length:size],
                PerfConfig::parseMask(mask), mode);
+    p->compileNs = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
     auto holder = std::make_unique<Program>(p);
     auto capsule = PyCapsule_New(holder.get(), progName, [](PyObject *obj) {
         if (modulePid != getpid()) return;
@@ -1080,11 +1128,18 @@ PyObject *compileProgram(PyObject *args, PyObject *kwargs) {
     return capsule;
 }
 
+PyObject *programInfo(PyObject *obj) {
+    auto p = program(obj);
+    return selkie_ane::programInfo(*p);
+}
+
 PyObject *unloadProgram(PyObject *obj) {
     auto p = program(obj);
     { GilRelease release; p->unload_nogil(); }
     auto failed = snapshot().failed;
-    return Py_BuildValue("{s:n,s:n,s:i,s:O}",
+    return Py_BuildValue("{s:s,s:n,s:[],s:i,s:n,s:n,s:i,s:O}",
+        "hexStringIdentifier", p->identifier.c_str(), "wiped_bytes", p->tempBytesWiped,
+        "cleanup_errors", "ane_temp_dirs_remaining", int(p->dir != nil),
         "temp_files_wiped", p->tempFilesWiped, "temp_bytes_wiped", p->tempBytesWiped,
         "temp_wipe_status", p->tempWipeStatus, "quarantined", failed ? Py_True : Py_False);
 }
@@ -1195,7 +1250,9 @@ PyObject *armSingleShot(PyObject *args) {
     Slot *target = b.slots[lane * b.depth].get();
     b.armed = target;
     try {
-        target->submit(*b.lanes[lane], b.queues[lane], x, false);
+        InputView source;
+        target->submit(*b.lanes[lane], b.queues[lane], x, false, b.scrub, source);
+        if (!source.wipe()) throw runtime_error("failed input scrub");
         target->flight->prearm();
     } catch (...) {
         if (!target->active) b.disarm();
@@ -1255,6 +1312,7 @@ PyObject *runAutonomousBurst(PyObject *args, PyObject *kwargs) {
     if (!ys) return nullptr;
     Outputs pending;
     pending.items.reserve(count);
+    vector<InputView> sources(count);
     // Reap in input order with up to depth independent flights on each lane.
     auto slot = [&](Py_ssize_t i) -> Slot & {
         return *b.slots[(i % lanes) * b.depth + (i / lanes) % depth];
@@ -1271,9 +1329,12 @@ PyObject *runAutonomousBurst(PyObject *args, PyObject *kwargs) {
         @autoreleasepool {
             if (i - head == depth * lanes) consume(head++);
             int lane = i % lanes;
-            slot(i).submit(*b.lanes[lane], b.queues[lane], PyTuple_GET_ITEM(xs.get(), i), true);
+            slot(i).submit(*b.lanes[lane], b.queues[lane], PyTuple_GET_ITEM(xs.get(), i), true, b.scrub,
+                           sources[i]);
         }
     }
+    for (auto &source : sources)
+        if (!source.wipe()) throw runtime_error("failed input scrub");
     while (head < count) consume(head++);
     // Exactly one GPU-visible publication, after both lanes have joined.
     b.terminal.signaledValue = ++b.burstValue;
@@ -1651,6 +1712,7 @@ template<auto Fn>
 PyObject *call(PyObject *self, PyObject *args) { return guard<Fn>(self, args); }
 
 PyMethodDef engineMethods[] = {
+    {"program_info", call<programInfo>, METH_O, nullptr},
     {"probe_perf_stats_support", call<probePerfStatsSupport>, METH_NOARGS, nullptr},
     {"last_perf_stats", call<lastPerfStats>, METH_O, nullptr},
     {"export_engine_vtable", (PyCFunction)(void(*)(void))guard<exportEngineVtable>,

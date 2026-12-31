@@ -2,13 +2,41 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 import os
 import struct
 
 FLAG_CAPTURE_LOGITS = 1
 FLAG_SKIP_HEAD = 2
-_CTRL = struct.Struct("<64i64I8I")
+MAX_PREFILL_CHUNK = 1024
+DECODE_BUCKETS = ((1, 32), (4, 8), (16, 4), (32, 4), (64, 4))
+MAX_BATCH = DECODE_BUCKETS[-1][0]
+BURST_SEED = struct.Struct("<10I88x")
+BURST_STATE = struct.Struct("<4I112x")
+BURST_RESULT = struct.Struct("<4I16I48x")
+MAX_STOPS = 256
+
+
+def burst_flash_splits(positions, k, capacity):
+    """Number of logical 256-token pages spanned, including the final iteration."""
+    return (min(capacity, max(positions) + k) + 255) // 256
+
+
+def decode_buckets(batch):
+    """Include the smallest bucket covering batch, even for partial capacities."""
+    for width, splits in DECODE_BUCKETS:
+        yield width, splits
+        if batch <= width:
+            break
+
+
+@lru_cache(maxsize=32)
+def _control_layout(chunk, used=None):
+    width = max(64, chunk)
+    used = width if used is None else used
+    pad = (width - used) * 4
+    return struct.Struct(f"<{used}i{pad}x{used}I{pad}x8I")
 
 
 @dataclass(frozen=True)
@@ -31,10 +59,20 @@ class HFQ4Config:
     embed_quantized: bool
     lm_head_quantized: bool
     rope_scaling: dict | None = None
+    num_experts: int = 0
+    num_experts_per_tok: int = 0
+    moe_intermediate_size: int = 0
+    norm_topk_prob: bool = False
+    shared_expert: bool = False
+    eos_token_ids: tuple[int, ...] = ()
 
     def __post_init__(self):
-        if self.model_type not in ("qwen3", "qwen2", "llama") or self.has_qk_norm != (self.model_type == "qwen3"):
+        if (self.model_type not in ("qwen3", "qwen3_moe", "qwen2", "llama")
+                or self.has_qk_norm != self.model_type.startswith("qwen3")):
             raise ValueError("Expected Qwen3 with QK norm or Qwen2/Llama without QK norm")
+        if self.model_type == "qwen3_moe":
+            from .hf_q4_moe import validate_moe
+            validate_moe(self)
         if (self.bits, self.group_size) != (4, 64):
             raise ValueError("Expected 4-bit affine weights with group size 64")
         dims = (self.vocab_size, self.hidden_size, self.intermediate_size, self.num_hidden_layers,
@@ -79,24 +117,34 @@ class HFQ4Ctrl:
     seq_len: int = 1
     flags: int = 0
     max_len: int = 2048
+    valid_vocab: int = 0
 
     def __post_init__(self):
-        for field in ("tokens", "pos"):
-            values = tuple(getattr(self, field))
-            if len(values) > 64:
-                raise ValueError(f"At most 64 {field} per submit")
-            object.__setattr__(self, field, values + (0,) * (64 - len(values)))
+        tokens, pos = tuple(self.tokens), tuple(self.pos)
+        width = max(64, len(tokens), len(pos))
+        if width > MAX_PREFILL_CHUNK:
+            raise ValueError("Too many rows for one submit")
+        for field, values in (("tokens", tokens), ("pos", pos)):
+            object.__setattr__(self, field, values + (0,) * (width - len(values)))
 
-    def pack(self):
-        return _CTRL.pack(*self.tokens, *self.pos, self.batch_size, self.active_batch,
-                          self.batch_idx, self.start_pos, self.seq_len, self.flags, self.max_len, 0)
+    def pack(self, chunk=None):
+        width = len(self.tokens) if chunk is None else max(64, chunk)
+        if not len(self.tokens) <= width <= MAX_PREFILL_CHUNK:
+            raise ValueError("Invalid control capacity")
+        # The packer clears unused tail bytes directly, even for B=1 decode.
+        layout = _control_layout(width, len(self.tokens))
+        return layout.pack(*self.tokens, *self.pos, self.batch_size, self.active_batch,
+                           self.batch_idx, self.start_pos, self.seq_len, self.flags, self.max_len, self.valid_vocab)
 
     @classmethod
-    def unpack(cls, data):
-        if len(data) != _CTRL.size:
-            raise ValueError("Expected 544 bytes for HFQ4Ctrl")
-        words = _CTRL.unpack(data)
-        return cls(words[:64], words[64:128], *words[128:-1])
+    def unpack(cls, data, *, bursts=False):
+        if bursts:
+            data = data[:-MAX_BATCH*4]  # trailing device-owned row latches
+        width, remainder = divmod(len(data) - 32, 8)
+        if remainder or not 64 <= width <= MAX_PREFILL_CHUNK:
+            raise ValueError("Invalid HFQ4Ctrl size")
+        words = _control_layout(width).unpack(data)
+        return cls(words[:width], words[width:2*width], *words[2*width:])
 
 
 def _align(n):
@@ -144,8 +192,13 @@ def weight_layout(c):
         matrix("qkv", h, [(attn + "q_proj", c.q_dim), (attn + "k_proj", c.kv_dim),
                           (attn + "v_proj", c.kv_dim)])
         matrix("o_proj", c.q_dim, [(attn + "o_proj", h)])
-        matrix("gate_up", h, [(mlp + "gate_proj", f), (mlp + "up_proj", f)])
-        matrix("down_proj", f, [(mlp + "down_proj", h)])
+        if c.model_type == "qwen3_moe":
+            from .hf_q4_moe import expert_layout
+            matrix("router", h, [(mlp + "gate", c.num_experts)])
+            expert_layout(c, mlp, plane)
+        else:
+            matrix("gate_up", h, [(mlp + "gate_proj", f), (mlp + "up_proj", f)])
+            matrix("down_proj", f, [(mlp + "down_proj", h)])
     return sizes, tensors
 
 
@@ -174,12 +227,13 @@ struct alignas(128) RoundControlBlock {
     uint _pad[20];
 };
 struct HFQ4Ctrl {
-    int tokens[64];
-    uint pos[64];
-    uint batch_size, active_batch, batch_idx, start_pos, seq_len, flags, max_len, _pad;
+    int tokens[@ROWS];
+    uint pos[@ROWS];
+    uint batch_size, active_batch, batch_idx, start_pos, seq_len, flags, max_len, valid_vocab;
+    @LATCHES
 };
 static_assert(sizeof(RoundControlBlock) == 256, "round ABI");
-static_assert(sizeof(HFQ4Ctrl) == 544, "affine Q4 ABI");
+static_assert(sizeof(HFQ4Ctrl) == @BYTES, "affine Q4 ABI");
 
 inline float bf16_to_f32(ushort x) { return as_type<float>(uint(x) << 16); }
 inline float4 unpack4(ushort4 x) { return as_type<float4>(uint4(x) << 16); }
@@ -195,7 +249,8 @@ inline float4 nibbles(uint w) {
     return float4((uint4(w) >> uint4(0,4,8,12)) & 15u);
 }
 // An even-width head always consists of whole, naturally aligned packets.
-constant constexpr uint PACK = D % 4 == 0 ? 4 : 2, WIDTH_KV = D / PACK;
+constant constexpr uint PACK = D % 4 == 0 ? 4 : 2;
+[[maybe_unused]] constant constexpr uint WIDTH_KV = D / PACK;
 using AttnBF = vec<ushort, PACK>;
 using AttnF = vec<float, PACK>;
 using AttnU = vec<uint, PACK>;
@@ -207,15 +262,83 @@ inline AttnBF pack_attn(AttnF x) {
 inline uint batch_for(constant HFQ4Ctrl &c, uint row) {
     return c.batch_idx + (c.seq_len == 1 ? row : 0u);
 }
+inline bool active_row(constant HFQ4Ctrl &c, uint row) {
+    return @ACTIVE;
+}
+inline float candidate(constant HFQ4Ctrl &c, uint col, float v) {
+    if (col >= (c.valid_vocab ? c.valid_vocab : VOCAB)) return -INFINITY;
+    // Positive infinity wins every panel and propagates to the final reduction.
+    return isfinite(v) ? v : INFINITY;
+}
 inline bool fits(constant HFQ4Ctrl &c, uint row, uint batch_cap, uint kv_cap) {
     uint batch = batch_for(c, row);
-    return row < 64 && c.active_batch > 0 && c.active_batch <= c.batch_size
+    return row < @ROWS && c.active_batch > 0 && c.active_batch <= c.batch_size
         && c.batch_idx < batch_cap && c.active_batch <= batch_cap - c.batch_idx
         && batch < batch_cap && c.max_len <= kv_cap && c.pos[row] < c.max_len
         && uint(c.tokens[row]) < VOCAB;
 }
 """
 
+
+_BURST = """
+struct alignas(128) BurstSeed {
+    uint token, pos, rows, width, steps, limit, stops, eos_start, valid_vocab, capacity;
+};
+struct alignas(128) BurstState { uint token, pos, count, reason; };
+struct alignas(128) BurstResult { uint token, pos, count, reason, ids[16]; };
+static_assert(sizeof(BurstSeed)==128 && sizeof(BurstState)==128 && sizeof(BurstResult)==128);
+"""
+
+_INIT = """
+    if (tid >= seed->rows || tid >= BATCH) return;
+    if (tid == 0) {
+        ctrl->active_batch = seed->rows;
+        ctrl->batch_size = seed->width;
+        ctrl->max_len = seed->capacity;
+        ctrl->batch_idx = ctrl->start_pos = 0;
+        ctrl->seq_len = 1;
+        ctrl->flags = 4;
+        ctrl->valid_vocab = seed->valid_vocab;
+    }
+    uint pos=seed[tid].pos, token=seed[tid].token;
+    uint reason = !seed->limit ? 3u : pos >= CAP ? 4u : 0u;
+    state[tid].token = result[tid].token = token;
+    state[tid].pos = result[tid].pos = pos;
+    state[tid].count = result[tid].count = 0;
+    state[tid].reason = result[tid].reason = reason;
+    ctrl->done[tid] = reason;
+    ctrl->tokens[tid] = int(token);
+    ctrl->pos[tid] = pos;
+"""
+
+_ADVANCE = """
+    if (tid >= seed->rows || tid >= BATCH) return;
+    device BurstState &s = state[tid];
+    if (s.reason || s.count >= min(16u, seed->steps)) return;
+    uint token = uint(prediction[tid]);
+    if (token >= seed->valid_vocab) {
+        s.reason = 5;
+    } else {
+        result[tid].ids[s.count++] = token;
+        s.token = token;
+        ++s.pos;
+        for (uint i=0; i<min(seed->stops,256u); ++i) {
+            if (token == stops[i]) {
+                s.reason = i < seed->eos_start ? 1u : 2u;
+                break;
+            }
+        }
+        if (!s.reason && s.count >= seed->limit) s.reason = 3;
+        if (!s.reason && s.pos >= CAP) s.reason = 4;
+    }
+    result[tid].token = s.token;
+    result[tid].pos = s.pos;
+    result[tid].count = s.count;
+    result[tid].reason = s.reason;
+    ctrl->done[tid] = s.reason;
+    ctrl->tokens[tid] = int(s.token);
+    ctrl->pos[tid] = s.pos;
+"""
 
 _EMBED_Q4 = """
     uint t = c.tokens[row];
@@ -282,7 +405,7 @@ _RESIDUAL_ROW = """
         #pragma unroll
         for (uint s = 0; s < SK; ++s)
             v += sk_in[s*rows*(H/4)+dst];
-        ushort4 value = pack4_bf16(unpack4(hidden[dst]) + v);
+        ushort4 value = pack4_bf16(unpack4(hidden[dst]) + unpack4(pack4_bf16(v)));
 """
 
 def _rotary(c):
@@ -331,20 +454,20 @@ def _rotary(c):
 """
 
 
-# Each SIMD group streams every fourth key in a split. For paired prefill,
-# share each KV packet across the queries of two adjacent causal rows.
+# Single-row fallback and B=1. Each SIMD group streams every fourth key.
 _ATTENTION = """
-    constexpr uint G = NQ/NK, HEADS = TILE*G;
-    uint first = tg.x*G;
+    constexpr uint HEADS = NQ/NK;
+    uint first = tg.x*HEADS;
     uint base = (batch_for(c,row)*NK + tg.x)*CAP*WIDTH_KV;
-    uint other = TILE == 2 && row+1 < rows && fits(c,row+1,BATCH,CAP) ? row+1 : row;
-    uint last = max(c.pos[row], c.pos[other]);
+    // Fixed interleaved SIMD stripes visit every page. Mask the tail against
+    // this row's current position even when the burst spans another page.
+    uint last = (c.flags & 4u) ? min(c.pos[row], rcb.flash_splits*256u-1u) : c.pos[row];
     AttnF q[HEADS][V], acc[HEADS][V] = {};
     float m[HEADS], mass[HEADS] = {};
     #pragma unroll
     for (uint g = 0; g < HEADS; ++g) {
         m[g] = -INFINITY;
-        uint src = ((g < G ? row : other)*NQ + first+g%G)*WIDTH_KV;
+        uint src = (row*NQ + first+g)*WIDTH_KV;
         #pragma unroll
         for (uint i = 0; i < V; ++i) {
             uint d = lane+32*i;
@@ -362,7 +485,6 @@ _ATTENTION = """
         }
         #pragma unroll
         for (uint g = 0; g < HEADS; ++g) {
-            if (TILE == 2 && t > c.pos[g < G ? row : other]) continue;
             float dotp = 0;
             #pragma unroll
             for (uint i = 0; i < V; ++i) dotp += dot(q[g][i], k[i]);
@@ -398,8 +520,8 @@ _ATTENTION = """
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint g = start+sg;
-        if (sg >= STAGE || g >= HEADS || (g >= G && other == row)) continue;
-        uint qi = (g < G ? row : other)*NQ + first+g%G;
+        if (sg >= STAGE || g >= HEADS) continue;
+        uint qi = row*NQ + first+g;
         constexpr uint COUNT = 4;
         threadgroup const float2 *stats = stream_stats + sg*COUNT;
         threadgroup const AttnF *parts = stream_num + sg*COUNT*WIDTH_KV;
@@ -407,6 +529,193 @@ _ATTENTION = """
         @OUTPUT
     }
 """
+
+
+# Each group owns 16 rows of one query head. Their absolute positions
+# need not be sorted. Every SIMD group computes the same loop bound.
+_FLASH = """
+    using F = @TYPE;
+    struct Tile {
+        alignas(16) F q[2048], kv[4096], p[512];
+        float s[512];
+        @EXTRA
+    };
+    threadgroup Tile t;
+    static_assert(sizeof(t) <= @LIMIT && D == 128 && (NQ == NK*4 || NQ == NK*8));
+    uint live=min(16u,rows-row);
+    uint last=min(CAP-1,simd_max(lane<live ? c.pos[row+lane] : 0u));
+    uint base=(c.batch_idx*NK+tg.x/(NQ/NK))*CAP*32;
+    auto q=reinterpret_cast<threadgroup vec<F,4>*>(t.q);
+    auto kv=reinterpret_cast<threadgroup vec<F,4>*>(t.kv);
+    float peak[4]={}, mass[4]={};
+    #pragma unroll
+    for(uint i=tid;i<512;i+=128) {
+        uint src=((row+i/32)*NQ+tg.x)*32+lane;
+        q[i]=i/32<live ? vec<F,4>(unpack4(query[src])) : vec<F,4>(0);
+    }
+    @INIT
+    for(uint b=0;b<=last;b+=32) {
+        @SCORE
+        @SYNC
+        for(uint i=tid;i<1024;i+=128)
+            kv[i]=b+i/32<=last ? vec<F,4>(unpack4(values[base+b*32+i])) : vec<F,4>(0);
+        #pragma unroll
+        for(uint j=0;j<4;j++) {
+            uint r=sg+4*j, i=r*32+lane;
+            bool valid=r<live && b+lane<=c.pos[row+r];
+            // Scale in FP32 to avoid a second quantization of Q.
+            float s=valid ? t.s[i]*(1.44269504089f*rsqrt(128.f)) : -INFINITY;
+            float m=simd_max(s);
+            if(mass[j]>0) m=max(m,peak[j]);
+            if(r>=live) m=0.f;
+            float a=mass[j]>0 ? fast::exp2(peak[j]-m) : 0.f;
+            float w=valid ? fast::exp2(s-m) : 0.f;
+            t.p[i]=F(w);
+            peak[j]=m;
+            mass[j]=mass[j]*a+simd_sum(w);
+            @RESCALE
+        }
+        @SYNC
+        @PV
+    }
+    @FINISH
+"""
+_FLASH_KEYS = """
+        for(uint i=tid;i<1024;i+=128)
+            kv[i]=b+i/32<=last ? vec<F,4>(unpack4(keys[base+b*32+i])) : vec<F,4>(0);
+        @SYNC
+"""
+_FLASH_ADD = """
+        @SYNC
+        for(uint j=0;j<4;j++) o[j]+=out4[tid+128*j];
+        @SYNC
+"""
+_FLASH_WRITE = """
+    for(uint j=0;j<4;j++) {
+        uint r=sg+4*j;
+        if(r<live) y[((row+r)*NQ+tg.x)*32+lane]=pack4_bf16(@NUM/mass[j]);
+    }
+"""
+_FLASH_NAX = """
+    struct Tile {
+        alignas(16) bfloat q[16*128], p[16*64];
+        float s[16*64], decay[16];
+    };
+    threadgroup Tile t;
+    static_assert(sizeof(t)<=16384 && D==128 && (NQ==4*NK || NQ==8*NK));
+    uint live=min(16u,rows-row);
+    uint last=min(CAP-1,simd_max(lane<live ? c.pos[row+lane] : 0u));
+    uint base=(c.batch_idx*NK+tg.x/(NQ/NK))*CAP*32;
+    auto q=reinterpret_cast<threadgroup bfloat4*>(t.q);
+    for(uint i=tid;i<512;i+=256)
+        q[i]=i/32<live ? as_type<bfloat4>(query[((row+i/32)*NQ+tg.x)*32+lane]) : bfloat4(0);
+
+    constexpr auto qk=matmul2d_descriptor(16,64,128,false,true,false);
+    // Both PV operands use the same bounded inner dimension on the last block.
+    constexpr auto update=matmul2d_descriptor(16,128,dynamic_length_v<int>,false,false,false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qk,execution_simdgroups<8>> op;
+    matmul2d<update,execution_simdgroups<8>> pv;
+    auto qt=tensor(t.q,dextents<int,2>{128,16},array<int,2>{1,128});
+    auto st=tensor(t.s,dextents<int,2>{64,16},array<int,2>{1,64});
+    auto kd=const_cast<device bfloat*>(reinterpret_cast<device const bfloat*>(keys+base));
+    auto vd=const_cast<device bfloat*>(reinterpret_cast<device const bfloat*>(values+base));
+    using P=decltype(tensor(t.p,dextents<int,2>{64,16},array<int,2>{1,64}));
+    using V=decltype(tensor(vd,dextents<int,2>{128,64},array<int,2>{1,128}));
+    auto acc=pv.get_destination_cooperative_tensor<P,V,float>();
+    #pragma unroll
+    for(int i=0;i<acc.get_capacity();++i) if(acc.is_valid_element(i)) acc[i]=0.f;
+    float peak[2]={}, mass[2]={};
+    @SYNC
+    for(uint b=0;b<=last;b+=64) {
+        int len=int(min(64u,last+1-b));
+        auto kt=tensor(kd+b*128,dextents<int,2>{128,len},array<int,2>{1,128});
+        op.run(qt,kt,st);
+        @SYNC
+        #pragma unroll
+        for(uint j=0;j<2;++j) {
+            uint r=sg+8*j, i=r*64+lane;
+            uint end=r<live ? min(last,c.pos[row+r])+1 : 0u;
+            bool lo=b+lane<end, hi=b+lane+32<end;
+            constexpr float scale=1.44269504089f*0.08838834764831845f;
+            float x=lo ? t.s[i]*scale : -INFINITY;
+            float z=hi ? t.s[i+32]*scale : -INFINITY;
+            float m=simd_max(max(x,z));
+            if(mass[j]>0) m=max(m,peak[j]);
+            if(r>=live) m=0.f;
+            float a=mass[j]>0 ? fast::exp2(peak[j]-m) : 0.f;
+            float u=lo ? fast::exp2(x-m) : 0.f;
+            float v=hi ? fast::exp2(z-m) : 0.f;
+            t.p[i]=bfloat(u);
+            t.p[i+32]=bfloat(v);
+            peak[j]=m;
+            mass[j]=mass[j]*a+simd_sum(u+v);
+            if(lane==0) t.decay[r]=a;
+        }
+        @SYNC
+        #pragma unroll
+        for(int i=0;i<acc.get_capacity();++i) if(acc.is_valid_element(i))
+            acc[i]*=t.decay[acc.get_multidimensional_index(i)[1]];
+        auto pt=tensor(t.p,dextents<int,2>{len,16},array<int,2>{1,64});
+        auto vt=tensor(vd+b*128,dextents<int,2>{128,len},array<int,2>{1,128});
+        pv.run(pt,vt,acc);
+    }
+    @SYNC
+    if(lane==0) for(uint j=0;j<2;++j)
+        t.decay[sg+8*j]=mass[j]>0.f ? 1.f/mass[j] : 0.f;
+    @SYNC
+    auto dst=reinterpret_cast<device ushort*>(y);
+    #pragma unroll
+    for(int i=0;i<acc.get_capacity();++i) if(acc.is_valid_element(i)) {
+        auto idx=acc.get_multidimensional_index(i);
+        uint r=idx[1];
+        if(r<live && row+r<rows)
+            dst[((row+r)*NQ+tg.x)*128+idx[0]]=f32_to_bf16(acc[i]*t.decay[r]);
+    }
+"""
+_FLASH_SIMD = """
+        {
+            constexpr uint N=@N, K=@K;
+            uint r=sg/2*8, col=sg%2*(N/2);
+            simdgroup_matrix<float,8,8> acc[N/16];
+            for(uint j=0;j<N/16;j++)
+                acc[j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+            for(uint k=0;k<K;k+=8) {
+                simdgroup_matrix<half,8,8> x,w;
+                simdgroup_load(x,@X+r*K+k,K);
+                #pragma unroll
+                for(uint j=0;j<N/16;j++) {
+                    uint n=col+j*8;
+                    simdgroup_load(w,t.kv+@W);
+                    simdgroup_multiply_accumulate(acc[j],x,w,acc[j]);
+                }
+            }
+            @SYNC
+            for(uint j=0;j<N/16;j++)
+                simdgroup_store(acc[j],@Y+r*N+col+j*8,N);
+        }
+"""
+
+
+def _flash_attention(nax):
+    if nax:
+        return _FLASH_NAX.replace("@SYNC", "threadgroup_barrier(mem_flags::mem_threadgroup);")
+
+    def mm(n,k,x,w,y):
+        return (_FLASH_SIMD.replace("@N",str(n)).replace("@K",str(k))
+                .replace("@X",x).replace("@W",w).replace("@Y",y))
+
+    init = "auto out4=reinterpret_cast<threadgroup float4*>(t.kv);\n    float4 o[4]={};"
+    score = _FLASH_KEYS + mm(32,128,"t.q","n*K+k,K,ulong2(0),true","t.s")
+    pv = mm(128,32,"t.p","k*N+n,N","reinterpret_cast<threadgroup float*>(out4)") + _FLASH_ADD
+    rescale, finish = "o[j]*=a;", _FLASH_WRITE.replace("@NUM", "o[j]")
+    return (_FLASH.replace("@TYPE","half").replace("@EXTRA","").replace("@LIMIT","16384")
+            .replace("@INIT",init).replace("@RESCALE",rescale).replace("@FINISH",finish)
+            .replace("@SCORE",score).replace("@PV",pv)
+            .replace("@SYNC","threadgroup_barrier(mem_flags::mem_threadgroup);"))
+
+
+
 _REDUCE_ATTN = """
     static_assert(COUNT <= 32);
     float2 state = lane < COUNT ? stats[lane] : float2(-INFINITY, 0);
@@ -481,53 +790,55 @@ _NAX_HEADER = """
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
-struct Q4Tile {
-    alignas(16) bfloat xs[16*64], ws[64*64];
+struct Q4WeightTiles {
+    alignas(16) bfloat ws[2*64*64];
 };
-struct Q4OutputTile {
-    Q4Tile inputs;
-    alignas(16) float f[16*64];
-};
-static_assert(sizeof(Q4Tile) == 10240 && sizeof(Q4OutputTile) == 14336);
+static_assert(sizeof(Q4WeightTiles) == 16384);
 """
 
 _NAX_PRIME = """
-        ulong group = ulong(col0+plane*N+tid/4)*(K/64) + k_start/64;
-        uint2 next_packet = words[group*4+tid%4];
+        constexpr uint PACKETS = SG/2, WORDS = 8/PACKETS;
+        ulong group = ulong(col0+plane*N+tid/PACKETS)*(K/64) + k_start/64;
+        auto next_packet = words[group*PACKETS+tid%PACKETS];
         ushort next_scale = scales[group], next_bias = biases[group];
 """
+_NAX_UNPACK = """\
+            #pragma unroll
+            for (uint j = 0; j < WORDS; ++j) {
+                uint w = packet[j];
+                w4[tid*WORDS*2+2*j] = bfloat4(fma(nibbles(w), s, b));
+                w4[tid*WORDS*2+2*j+1] = bfloat4(fma(nibbles(w >> 16), s, b));
+            }
+"""
 _NAX_Q4 = """
-            uint2 packet = next_packet;
+            auto packet = next_packet;
             float4 s = float4(bf16_to_f32(next_scale));
             float4 b = float4(bf16_to_f32(next_bias));
             if (k0+64 < k_end) {
                 ++group;
-                next_packet = words[group*4+tid%4];
+                next_packet = words[group*PACKETS+tid%PACKETS];
                 next_scale = scales[group];
                 next_bias = biases[group];
             }
-            #pragma unroll
-            for (uint j = 0; j < 2; ++j) {
-                uint w = packet[j];
-                w4[tid*4+2*j] = bfloat4(fma(nibbles(w), s, b));
-                w4[tid*4+2*j+1] = bfloat4(fma(nibbles(w >> 16), s, b));
-            }
-"""
+""" + _NAX_UNPACK
 _NAX_DENSE = """
             #pragma unroll
-            for (uint i = tid; i < 64*16; i += 256)
+            for (uint i = tid; i < 64*16; i += SG*32)
                 w4[i] = as_type<bfloat4>(words[ulong(col0+i/16)*(K/4)+k0/4+i%16]);
 """
 _NAX_BODY = """
-    static_assert(sizeof(t) <= 16384);
+    static_assert(sizeof(t) <= 24576);
     static_assert(K%64 == 0 && N%64 == 0);
-    uint col0 = tg.x*64, live = min(16u, rows-row);
-    constexpr auto desc = matmul2d_descriptor(16, 64, dynamic_length_v<int>, false, true, false,
+    uint col0 = tg.x*64, live = min(M, rows-row);
+    constexpr auto desc = matmul2d_descriptor(M, 64, 64, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<8>> op;
-    using MatX = decltype(tensor(xs, dextents<int,2>{64,16}, array<int,2>{1,64}));
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    threadgroup bfloat *ws = t.ws;
+    auto xs = const_cast<device bfloat*>(
+        reinterpret_cast<device const bfloat*>(x) + ulong(row)*K);
+    using MatX = decltype(tensor(xs, dextents<int,2>{64,int(live)}, array<int,2>{1,K}));
     using MatW = decltype(tensor(ws, dextents<int,2>{64,64}, array<int,2>{1,64}));
-    threadgroup bfloat4 *w4 = reinterpret_cast<threadgroup bfloat4 *>(ws);
+    @SAVED
     for (uint plane = tg.z/SK; plane < tg.z/SK+PLANES; ++plane) {
         @PRIME
         auto acc = op.template get_destination_cooperative_tensor<MatX,MatW,float>();
@@ -535,20 +846,20 @@ _NAX_BODY = """
         for (int j = 0; j < acc.get_capacity(); ++j)
             if (acc.is_valid_element(j)) acc[j] = 0.f;
         for (uint k0 = k_start; k0 < k_end; k0 += 64) {
-            reinterpret_cast<threadgroup bfloat4 *>(xs)[tid] = tid/16 < live
-                ? as_type<bfloat4>(x[(row+tid/16)*(K/4)+k0/4+tid%16]) : bfloat4(0);
+            auto tile = ws + ((k0/64)&1)*4096;
+            auto w4 = reinterpret_cast<threadgroup bfloat4 *>(tile);
             @WEIGHTS
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            auto lx = tensor(xs, dextents<int,2>{64,16}, array<int,2>{1,64});
-            auto rw = tensor(ws, dextents<int,2>{64,64}, array<int,2>{1,64});
+            auto lx = tensor(xs+k0, dextents<int,2>{64,int(live)}, array<int,2>{1,K});
+            auto rw = tensor(tile, dextents<int,2>{64,64}, array<int,2>{1,64});
             op.run(lx, rw, acc);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        @EPILOGUE
         #pragma unroll
         for (int j = 0; j < acc.get_capacity(); ++j) if (acc.is_valid_element(j)) {
             auto idx = acc.get_multidimensional_index(j);
             uint col = col0+idx[0], r = idx[1];
-            if (r < live && col < N) {
+            if (r < live && col < N && active_row(c,row+r)) {
                 uint dst = (row+r)*N+col;
                 float v = acc[j];
                 @STORE
@@ -558,151 +869,212 @@ _NAX_BODY = """
     }
 """
 _NAX_GATE = """
-                if (plane == 0) t.f[r*64+idx[0]] = v;
+                if (plane == 0) saved[j] = v;
                 else {
-                    float g = bf16_to_f32(f32_to_bf16(t.f[r*64+idx[0]]));
+                    float g = bf16_to_f32(f32_to_bf16(saved[j]));
+                    float u = bf16_to_f32(f32_to_bf16(v));
+                    y[dst] = f32_to_bf16((g / (1.0f + fast::exp(-g))) * u);
+                }
+"""
+_NAX_GATE_MEM = """
+                if (plane == 0) y[dst] = f32_to_bf16(v);
+                else {
+                    float g = bf16_to_f32(y[dst]);
                     float u = bf16_to_f32(f32_to_bf16(v));
                     y[dst] = f32_to_bf16((g / (1.0f + fast::exp(-g))) * u);
                 }
 """
 _NAX_HEAD = """
-                t.f[r*64+idx[0]] = v;
+                f[r*64+idx[0]] = candidate(c,col,v);
                 if (c.flags & 1u) logits[dst] = v;
 """
+_NAX_HEAD_STAGE = """
+        // Retire the last weight tile before reusing its storage for scores.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        static_assert(M*64*sizeof(float) <= sizeof(t.ws));
+        auto f = reinterpret_cast<threadgroup float *>(t.ws);
+"""
 _NAX_REDUCE = """
-    for (uint r = sg; r < live; r += 8) {
-        float a = t.f[r*64+lane], b = t.f[r*64+lane+32];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto scores = reinterpret_cast<threadgroup float *>(t.ws);
+    for (uint r = sg; r < live; r += SG) {
+        if (!active_row(c,row+r)) continue;
+        float a = scores[r*64+lane], b = scores[r*64+lane+32];
         float peak = simd_max(max(a,b));
         uint id = simd_min(a == peak ? lane : (b == peak ? lane+32 : 64u));
         if (lane == 0)
-            candidates[r*(N/64)+tg.x] = uint2(as_type<uint>(peak), col0+id);
+            candidates[(row+r)*(N/64)+tg.x] = uint2(as_type<uint>(peak), col0+id);
     }
 """
 
 
-def _nax_projection(kind, k, n, quantized, split_k=1):
+def _nax_projection(kind, k, n, quantized, split_k=1, *, rows=16, fused_residual=False):
     gate, head = kind == "gate_up", kind == "lm_head"
-    tile, inputs = ("Q4OutputTile", "t.inputs") if (gate and split_k == 1) or head else ("Q4Tile", "t")
+    barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);"
     planes = 2 if gate and split_k == 1 else 1
     prefix = f"""
-    constexpr uint K = {k}, N = {n}, PLANES = {planes}, SK = {split_k};
-    threadgroup {tile} t;
-    threadgroup bfloat *xs = {inputs}.xs, *ws = {inputs}.ws;
+    constexpr uint K = {k}, N = {n}, PLANES = {planes}, SK = {split_k}, M = {rows};
+    constexpr uint SG = {4 if rows == 64 else 8};
+    threadgroup Q4WeightTiles t;
     uint k_start = SK > 1 ? (tg.z % SK) * (K / SK) : 0u;
     uint k_end = SK > 1 ? k_start + (K / SK) : K;
 """
     if split_k > 1:
         store = "sk_out[ulong(tg.z) * rows * N + dst] = v;"
     else:
-        store = {"qkv": "y[dst] = f32_to_bf16(v);", "gate_up": _NAX_GATE,
-                 "lm_head": _NAX_HEAD}.get(kind, _RESIDUAL)
-    sync = "threadgroup_barrier(mem_flags::mem_threadgroup);" if (gate and split_k == 1) or head else ""
+        residual = "y[dst] = f32_to_bf16(bf16_to_f32(y[dst]) + v);" if fused_residual else _RESIDUAL
+        store = {"qkv": "y[dst] = f32_to_bf16(v);", "gate_up": _NAX_GATE_MEM if rows >= 64 else _NAX_GATE,
+                 "lm_head": _NAX_HEAD, "router": "y[dst] = v;"}.get(kind, residual)
+    # An odd number of K groups can end and restart on the same buffer.
+    sync = barrier if planes == 2 and k % 128 else ""
+    saved = "auto saved = op.template get_destination_cooperative_tensor<MatX,MatW,float>();"
     body = (_NAX_BODY.replace("@PRIME", _NAX_PRIME if quantized else "")
+            .replace("@EPILOGUE", _NAX_HEAD_STAGE if head else "")
             .replace("@WEIGHTS", _NAX_Q4 if quantized else _NAX_DENSE)
+            .replace("@SAVED", saved if (planes == 2 and rows < 64) else "")
             .replace("@STORE", store).replace("@SYNC", sync))
     return prefix + body + (_NAX_REDUCE if head else "")
 
-# A 64-channel affine group feeds two alternating 32-channel MPP tiles.
-# The barrier before each run also retires reads of the opposite tile, so
-# the next load can reuse that tile without a second barrier.
-_PREFILL_BODY = """
-    static_assert(K%64 == 0 && N%64 == 0);
-    struct Tile {
-        alignas(16) bfloat xs[64*32], ws[64*32];
-    };
-    threadgroup Tile t[2];
-    static_assert(sizeof(t) <= 16384);
-    uint live = min(64u, rows-row), col0 = tg.x*64;
-    uint r = tid/4, part = tid%4;
-    ulong group0 = ulong(plane*N+col0+r)*(K/64);
-    constexpr auto desc = matmul2d_descriptor(64, 64, dynamic_length_v<int>, false, true, false,
-                                              matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<8>> op;
-    using Mat = decltype(tensor(t[0].xs, dextents<int,2>{32,64}, array<int,2>{1,32}));
-    auto acc = op.template get_destination_cooperative_tensor<Mat,Mat,float>();
-    #pragma unroll
-    for (int j = 0; j < acc.get_capacity(); ++j)
-        if (acc.is_valid_element(j)) acc[j] = 0.f;
-    for (uint k0 = start; k0 < end; k0 += 64) {
-        ulong group = group0 + k0/64;
-        float4 s = float4(bf16_to_f32(scales[group]));
-        float4 b = float4(bf16_to_f32(biases[group]));
-        #pragma unroll
-        for (uint h = 0; h < 2; ++h) {
-            uint w = words[group*8 + h*4 + part];
-            uint src = (row+r)*(K/4) + k0/4 + h*8 + 2*part;
-            auto x4 = reinterpret_cast<threadgroup bfloat4 *>(t[h].xs);
-            auto w4 = reinterpret_cast<threadgroup bfloat4 *>(t[h].ws);
-            x4[2*tid] = r < live ? as_type<bfloat4>(x[src]) : bfloat4(0);
-            x4[2*tid+1] = r < live ? as_type<bfloat4>(x[src+1]) : bfloat4(0);
-            w4[2*tid] = bfloat4(fma(nibbles(w), s, b));
-            w4[2*tid+1] = bfloat4(fma(nibbles(w >> 16), s, b));
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            auto lx = tensor(t[h].xs, dextents<int,2>{32,64}, array<int,2>{1,32});
-            auto rw = tensor(t[h].ws, dextents<int,2>{32,64}, array<int,2>{1,32});
-            op.run(lx, rw, acc);
-        }
-    }
-    #pragma unroll
-    for (int j = 0; j < acc.get_capacity(); ++j) if (acc.is_valid_element(j)) {
-        auto idx = acc.get_multidimensional_index(j);
-        if (uint(idx[1]) < live) {
-            sk_out[(tg.z*rows+row+idx[1])*N+col0+idx[0]] = acc[j];
-        }
-    }
-"""
-
-
-_SIMD_PREFILL = """
+# Each half-buffer stores [row block, K block, 8, 8]. Loads of both
+# operands therefore use an 8-half pitch, including the transposed operand.
+# M=64: 8 FP32 accumulator matrices per SIMD group. M=16: 4 per group.
+_SIMD_TILE = """
+    using Input = simdgroup_matrix<half, 8, 8>;
     using Mat = simdgroup_matrix<float, 8, 8>;
-    struct Tile { alignas(16) float xs[1024], ws[1024], out[1024]; };
-    threadgroup Tile t;
-    static_assert(sizeof(t) <= 16384);
-    uint r = tid/4, part = tid%4, col0 = tg.x*32;
-    uint i = sg/2*16, j = sg%2*16;
-    uint live = min(32u, rows-row);
-    Mat acc[2][2];
-    for (uint m=0; m<2; ++m)
-        for (uint n=0; n<2; ++n)
-            acc[m][n] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
-    for (uint k0=start; k0<end; k0+=32) {
-        ulong group = ulong(plane*N+col0+r)*(K/64)+k0/64;
-        float4 s = float4(bf16_to_f32(scales[group]));
-        float4 b = float4(bf16_to_f32(biases[group]));
-        uint w = words[group*8+(k0%64)/8+part];
-        uint src = (row+r)*(K/4)+k0/4+part*2;
-        auto xs = reinterpret_cast<threadgroup float4 *>(t.xs);
-        auto ws = reinterpret_cast<threadgroup float4 *>(t.ws);
-        xs[2*tid] = r < live ? unpack4(x[src]) : float4(0);
-        xs[2*tid+1] = r < live ? unpack4(x[src+1]) : float4(0);
-        ws[2*tid] = unpack4(pack4_bf16(fma(nibbles(w),s,b)));
-        ws[2*tid+1] = unpack4(pack4_bf16(fma(nibbles(w>>16),s,b)));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint THREADS = M == 16 ? 128 : 256;
+    constexpr uint COLS = M == 16 ? 2 : 4;
+    constexpr uint BK = 32, WORDS = 256/THREADS;
+    threadgroup float4 tile[(M+64)*BK*2/8];
+    threadgroup float *t = reinterpret_cast<threadgroup float *>(tile);
+    static_assert(sizeof(tile) <= 16384 && sizeof(tile) >= M*64*sizeof(float));
+    uint col0 = tg.x*64, live = min(M, rows-row);
+    uint i = sg/(8/COLS)*16, j = sg%(8/COLS)*8*COLS;
+    uint start = (tg.z%SK)*(K/SK), end = start+K/SK;
+    @SAVED
+    for (uint plane=tg.z/SK; plane<tg.z/SK+PLANES; ++plane) {
+        Mat acc[2][COLS];
         #pragma unroll
-        for (uint z=0; z<32; z+=8) {
-            Mat ax[2], bw[2];
+        for (uint m=0; m<2; ++m)
+            for (uint n=0; n<COLS; ++n)
+                acc[m][n] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+        // Each SIMD group fetches four words for each of eight output
+        // columns. Reuse the affine pair across both halves of each group.
+        uint packet[WORDS];
+        ushort scale[WORDS], bias[WORDS];
+        uint col = lane/4, word = lane%4;
+        ulong base = ulong(plane*N+col0+sg*8+col)*(K/64);
+        #pragma unroll
+        for (uint w=0; w<WORDS; ++w) {
+            ulong g = base + w*(THREADS/4)*(K/64) + start/64;
+            packet[w] = words[g*8+word];
+            scale[w] = scales[g];
+            bias[w] = biases[g];
+        }
+        for (uint k0=start; k0<end; k0+=64) {
             #pragma unroll
             for (uint h=0; h<2; ++h) {
-                simdgroup_load(ax[h], t.xs+(i+8*h)*32+z, 32);
-                simdgroup_load(bw[h], t.ws+(j+8*h)*32+z, 32, ulong2(0), true);
+                auto xs = reinterpret_cast<threadgroup half *>(tile)+h*(M+64)*BK;
+                auto ws = xs+M*BK;
+                #pragma unroll
+                for (uint d=tid; d<M*8; d+=THREADS) {
+                    // Read eight adjacent packets per row, scatter into 8x8 blocks.
+                    uint r = d/8, k = d%8;
+                    uint src = (row+r)*(K/4)+k0/4+h*8+k;
+                    uint dst = (r/8)*64 + (k/2)*16 + (r%8)*2 + k%2;
+                    reinterpret_cast<threadgroup half4 *>(xs)[dst] =
+                        r < live ? half4(unpack4(x[src])) : half4(0);
+                }
+                #pragma unroll
+                for (uint w=0; w<WORDS; ++w) {
+                    uint q = packet[w];
+                    float4 s = float4(bf16_to_f32(scale[w])), b = float4(bf16_to_f32(bias[w]));
+                    ulong g = base + w*(THREADS/4)*(K/64) + k0/64;
+                    if (h == 0) {
+                        packet[w] = words[g*8+4+word];
+                    } else if (k0+64 < end) {
+                        packet[w] = words[(g+1)*8+word];
+                        scale[w] = scales[g+1];
+                        bias[w] = biases[g+1];
+                    }
+                    uint block = sg + w*(THREADS/32);
+                    auto dst = reinterpret_cast<threadgroup half4 *>(ws) + block*64 + word*16 + col*2;
+                    float4 lo = fma(nibbles(q),s,b), hi = fma(nibbles(q>>16),s,b);
+                    dst[0] = half4(M == 16 ? lo : unpack4(pack4_bf16(lo)));
+                    dst[1] = half4(M == 16 ? hi : unpack4(pack4_bf16(hi)));
+                }
+                // Publishing this half also retires reads of the other half.
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint z=0; z<BK/8; ++z) {
+                    Input ax[2], bw[COLS];
+                    #pragma unroll
+                    for (uint m=0; m<2; ++m)
+                        simdgroup_load(ax[m], xs+(i+8*m)*BK+z*64, 8);
+                    #pragma unroll
+                    for (uint n=0; n<COLS; ++n)
+                        simdgroup_load(bw[n], ws+(j+8*n)*BK+z*64, 8, ulong2(0), true);
+                    #pragma unroll
+                    for (uint m=0; m<2; ++m)
+                        for (uint n=0; n<COLS; ++n)
+                            simdgroup_multiply_accumulate(acc[m][n],ax[m],bw[n],acc[m][n]);
+                }
             }
-            #pragma unroll
-            for (uint m=0; m<2; ++m)
-                for (uint n=0; n<2; ++n)
-                    simdgroup_multiply_accumulate(acc[m][n],ax[m],bw[n],acc[m][n]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for (uint m=0; m<2; ++m)
-        for (uint n=0; n<2; ++n)
-            simdgroup_store(acc[m][n], t.out+(i+8*m)*32+j+8*n, 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint d=tid; d<live*8; d+=128) {
-        uint dst = (tg.z*rows+row+d/8)*(N/4)+col0/4+d%8;
-        reinterpret_cast<device float4 *>(sk_out)[dst] =
-            reinterpret_cast<threadgroup float4 *>(t.out)[d];
+        for (uint m=0; m<2; ++m)
+            for (uint n=0; n<COLS; ++n)
+                simdgroup_store(acc[m][n], t+(i+8*m)*64+j+8*n, 64);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        @OUTPUT
+        if (PLANES == 2) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 """
+_SIMD_WRITE = """
+        #pragma unroll
+        for (uint d=tid; d<M*16; d+=THREADS) {
+            if (d/16 >= live || !active_row(c,row+d/16)) continue;
+            uint dst = (row+d/16)*(N/4)+col0/4+d%16;
+            float4 v = tile[d];
+            @STORE
+        }
+"""
+_SIMD_HEAD = """
+        for (uint r=sg; r<live; r+=4) {
+            if (!active_row(c,row+r)) continue;
+            float a=t[r*64+lane], b=t[r*64+lane+32];
+            if (c.flags & 1u) {
+                logits[(row+r)*N+col0+lane] = a;
+                logits[(row+r)*N+col0+lane+32] = b;
+            }
+            a=candidate(c,col0+lane,a);
+            b=candidate(c,col0+lane+32,b);
+            float peak=simd_max(max(a,b));
+            uint id=simd_min(a==peak ? lane : (b==peak ? lane+32 : 64u));
+            if (lane==0) candidates[(row+r)*(N/64)+tg.x] = uint2(as_type<uint>(peak),col0+id);
+        }
+"""
+
+
+def _simd_projection(kind, k, n, tile, fused_residual, sk):
+    gate = kind == "gate_up" and sk == 1
+    prefix = f"    constexpr uint K = {k}, N = {n}, M = {tile}, SK = {sk}, PLANES = {2 if gate else 1};\n"
+    saved = "ushort4 saved[M*16/THREADS];" if gate else ""
+    if sk > 1:
+        store = "reinterpret_cast<device float4 *>(sk_out)[tg.z*rows*(N/4)+dst] = v;"
+    elif gate:
+        store = """
+            if (plane == 0) saved[d/THREADS] = pack4_bf16(v);
+            else {
+                float4 g = unpack4(saved[d/THREADS]), u = unpack4(pack4_bf16(v));
+                y[dst] = pack4_bf16((g / (1.0f + fast::exp(-g))) * u);
+            }"""
+    elif kind == "qkv":
+        store = "y[dst] = pack4_bf16(v);"
+    else:
+        value = "v" if fused_residual else "unpack4(pack4_bf16(v))"
+        store = f"y[dst] = pack4_bf16(unpack4(y[dst]) + {value});"
+    output = _SIMD_HEAD if kind == "lm_head" else _SIMD_WRITE.replace("@STORE", store)
+    return prefix + _SIMD_TILE.replace("@SAVED", saved).replace("@OUTPUT", output)
 
 _RESIDUAL = "y[dst] = f32_to_bf16(bf16_to_f32(y[dst]) + bf16_to_f32(f32_to_bf16(v)));"
 
@@ -754,7 +1126,10 @@ _Q4_DOT = """
             scale[o] = bf16_to_f32(scales[group]);
             bias[o] = bf16_to_f32(biases[group]);
         }
-        #pragma unroll
+@DOT
+    }
+"""
+_Q4_DOT_ROWS = """        #pragma unroll
         for (uint r = 0; r < TILE; ++r) {
             if (r >= live) continue;
             float4 sx = float4(0);
@@ -775,9 +1150,40 @@ _Q4_DOT = """
             #pragma unroll
             for (uint o=0; o<OUT; ++o)
                 acc[o][r] += fma(scale[o],qx[o],bias[o]*sum);
+        }"""
+# Keep the larger accumulator set local to M=4. Decode each weight word
+# once for all live rows, preserving the per-row packet summation order.
+_Q4_DOT_M4 = """        float4 sx[TILE] = {};
+        float qx[OUT][TILE] = {};
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            if (K%32 && k+8*j >= K) break;
+            float4 lo[OUT], hi[OUT];
+            #pragma unroll
+            for (uint o = 0; o < OUT; ++o) {
+                uint w = packet[o][j];
+                lo[o] = nibbles(w);
+                hi[o] = nibbles(w>>16);
+            }
+            #pragma unroll
+            for (uint r = 0; r < TILE; ++r) {
+                if (r >= live) continue;
+                uint a = (row+r)*(K/4) + k/4 + j*2;
+                float4 x0 = unpack4(x[a]), x1 = unpack4(x[a+1]);
+                sx[r] += x0+x1;
+                #pragma unroll
+                for (uint o = 0; o < OUT; ++o)
+                    qx[o][r] += dot(x0,lo[o]) + dot(x1,hi[o]);
+            }
         }
-    }
-"""
+        #pragma unroll
+        for (uint r = 0; r < TILE; ++r) {
+            if (r >= live) continue;
+            float sum = dot(sx[r],float4(1));
+            #pragma unroll
+            for (uint o = 0; o < OUT; ++o)
+                acc[o][r] += fma(scale[o],qx[o][r],bias[o]*sum);
+        }"""
 _TAIL_PACKET = """
             #pragma unroll
             for (uint j = 0; j < 4; ++j)
@@ -805,20 +1211,20 @@ _HEAD = """
         uint col = col0+o;
         #pragma unroll
         for (uint r = 0; r < TILE; ++r) {
-            if (r >= live) continue;
+            if (r >= live || !active_row(c,row+r)) continue;
             float v = simd_sum(acc[o][r]);
             if (lane == 0) {
-                scores[r*PANEL+sg*R+o] = col < N ? v : -INFINITY;
-                if ((c.flags & 1u) && col < N) logits[r*N+col] = v;
+                scores[r*PANEL+sg*R+o] = candidate(c,col,v);
+                if ((c.flags & 1u) && col < N) logits[(row+r)*N+col] = v;
             }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < live) {
+    if (tid < live && active_row(c,row+tid)) {
         uint best = 0;
         for (uint j = 1; j < PANEL; ++j)
             if (scores[tid*PANEL+j] > scores[tid*PANEL+best]) best = j;
-        candidates[tid*PANELS+tg.x] = uint2(as_type<uint>(scores[tid*PANEL+best]), tg.x*PANEL+best);
+        candidates[(row+tid)*PANELS+tg.x] = uint2(as_type<uint>(scores[tid*PANEL+best]), tg.x*PANEL+best);
     }
 """
 _ARGMAX = """
@@ -845,24 +1251,25 @@ _ARGMAX = """
     if (sg == 0) {
         peak = simd_max(lane < 8 ? scores[lane] : -INFINITY);
         chosen = simd_min(lane < 8 && scores[lane] == peak ? ids[lane] : VOCAB);
-        if (lane == 0) result[row] = int(chosen);
+        if (lane == 0) result[row] = isfinite(peak) ? int(chosen) : -1;
     }
 """
 
 
-def _projection(kind, k, n, tile, quantized, outputs):
-    gate = kind == "gate_up" and tile == 1
+def _projection(kind, k, n, tile, quantized, outputs, *, fuse_gate):
     body = f"""
-    constexpr uint K = {k}, N = {n}, TILE = {tile}, R = {outputs}, OUT = {outputs*(2 if gate else 1)};
+    constexpr uint K = {k}, N = {n}, TILE = {tile}, R = {outputs}, OUT = {outputs*(2 if fuse_gate else 1)};
     uint live = TILE == 1 ? 1u : min(TILE, rows-row);
     uint col0 = (tg.x*4+sg)*R;
     float acc[OUT][TILE] = {{}};
 """
     load = _TAIL_PACKET if k % 32 else "packet[o] = words[wrow*(K/32)+k/32];"
-    body += _Q4_DOT.replace("@LOAD_PACKET", load) if quantized else _DENSE_DOT
+    dot = _Q4_DOT_M4 if tile == 4 else _Q4_DOT_ROWS
+    body += _Q4_DOT.replace("@LOAD_PACKET", load).replace("@DOT", dot) if quantized else _DENSE_DOT
     if kind == "lm_head":
-        return body + _HEAD
-    if gate:
+        # The shared M=1 kernel consumes the last prefill row but returns one prediction.
+        return body + ("    row = 0;\n" if tile == 1 else "") + _HEAD
+    if fuse_gate:
         epilogue = """
             float u = bf16_to_f32(f32_to_bf16(simd_sum(acc[R+o][r])));
             float g = bf16_to_f32(f32_to_bf16(v));
@@ -877,7 +1284,7 @@ def _projection(kind, k, n, tile, quantized, outputs):
         if (N%(4*R) && col0+o >= N) continue;
         #pragma unroll
         for (uint r = 0; r < TILE; ++r) {
-            if (r >= live) continue;
+            if (r >= live || !active_row(c,row+r)) continue;
             uint dst = (row+r)*N + col0+o;
             float v = simd_sum(acc[o][r]);
             """ + epilogue + """
@@ -886,19 +1293,29 @@ def _projection(kind, k, n, tile, quantized, outputs):
 """
 
 
-def _panel_width(kind, tile, k, n, use_nax=False):
-    if use_nax and tile in (4, 16) and k % 64 == n % 64 == 0:
+def _panel_width(kind, tile, k, n, use_nax=False, quantized=True):
+    if k % 64 == n % 64 == 0 and ((use_nax and tile in (4, 16, 32, 64))
+                                  or (quantized and tile in (16, 32, 64))):
         return 64
     if tile == 1:
         return 16 if kind == "lm_head" else 8 if kind == "gate_up" or n > 6144 else 4
+    if tile == 4:
+        return 16 if kind == "lm_head" else 8
     return 4
 
 
 class _Program:
     """Use the same argument list for shader declarations and native bindings."""
 
-    def __init__(self, c, batch, capacity, chunk, use_nax=False):
+    # Shared with the sparse projection emitter.
+    nax_unpack = _NAX_UNPACK
+    nax_projection = staticmethod(_nax_projection)
+
+    def __init__(self, c, batch, capacity, chunk, use_nax=False, *, bursts=False, moe_dispatch="auto",
+                 grouped_min_rows=None):
         self.use_nax = use_nax
+        self.bursts, self.moe_dispatch = bursts, moe_dispatch
+        self.grouped_min_rows = grouped_min_rows
         self.c = c
         self.batch, self.capacity, self.chunk = batch, capacity, chunk
         self.kernels, self.sources, self.plans = {}, {}, {}
@@ -909,7 +1326,8 @@ class _Program:
         for key, (family, offset, _, _) in tensors.items():
             self.locations[key] = (self.ids[family], offset)
         self.slot("rcb", 4, 256)
-        self.slot("ctrl", 4, _CTRL.size)
+        self.ctrl_size = _control_layout(chunk).size + (MAX_BATCH*4 if bursts else 0)
+        self.slot("ctrl", 4, self.ctrl_size)
         self.slot("out", 4, batch*4)
         self.slot("logits", 1, batch*c.vocab_size*4)
         self.layer_stride = _align(batch*capacity*c.kv_dim*2)
@@ -917,7 +1335,11 @@ class _Program:
             self.slot(name, 1, self.layer_stride*c.num_hidden_layers)
 
         rows = max(batch, chunk)
-        panels = [_panel_width("lm_head", width, c.hidden_size, c.vocab_size, self.use_nax)
+        if c.model_type == "qwen3_moe":
+            from .hf_q4_moe_kernels import allocate_routes
+            allocate_routes(self, rows)
+        panels = [_panel_width("lm_head", width, c.hidden_size, c.vocab_size,
+                               self.use_nax, c.lm_head_quantized)
                   for width, _ in self.decodes()]
         scratch = {
             "hidden": rows*c.hidden_size*2,
@@ -925,7 +1347,7 @@ class _Program:
             "qkv": rows*(c.q_dim+2*c.kv_dim)*2,
             "query": rows*c.q_dim*2,
             "attention": rows*c.q_dim*2,
-            "mlp": rows*c.intermediate_size*2,
+            "mlp": 0 if c.model_type == "qwen3_moe" else rows*c.intermediate_size*2,
             "partial": max(min(batch, width)*splits for width, splits in self.decodes())
                        * c.num_attention_heads*(c.head_dim+2)*4,
             "candidates": max(min(batch, width)*((c.vocab_size+p-1)//p)
@@ -934,6 +1356,10 @@ class _Program:
             "nax_sk": 0,
         }
         self.slot("scratch", 2, sum(map(_align, scratch.values())))
+        if bursts:
+            for key, abi in (("seed", BURST_SEED), ("state", BURST_STATE), ("result", BURST_RESULT)):
+                self.slot("burst_"+key, 2 if key == "state" else 4, abi.size*batch)
+            self.slot("burst_stops", 4, MAX_STOPS*4)
         offset = 0
         for name, size in scratch.items():
             self.locations[name] = (self.ids["scratch"], offset)
@@ -947,9 +1373,14 @@ class _Program:
                                wipe_on_exit=bool(storage)))
 
     def decodes(self):
-        return [(1, 32)] + ([(4, 8)] if self.batch > 1 else []) + ([(16, 4)] if self.batch > 4 else [])
+        return list(decode_buckets(self.batch))
 
-    def emit(self, name, grid, threads, args, body, row="tg.y", *, head=False):
+    @property
+    def flash(self):
+        return self.c.head_dim == 128 and self.c.num_attention_heads // self.c.num_key_value_heads in (4, 8)
+
+    def emit(self, name, grid, threads, args, body, row="tg.y", *, head=False,
+             tiled=False, control=False, indirect=None):
         signature, bindings = [], []
         for i, (var, dtype, key) in enumerate(args):
             # A leading * denotes a writable device pointer, including in-place residuals.
@@ -960,12 +1391,22 @@ class _Program:
             bindings.append(dict(arg_index=i, slot_id=sid, byte_offset=off,
                                  access="write" if write else "read"))
         i = len(args)
-        signature.append(f"constant HFQ4Ctrl &c [[buffer({i})]]")
-        bindings.append(dict(arg_index=i, slot_id=self.ids["ctrl"], byte_offset=0, access="read"))
+        ctrl = "device HFQ4Ctrl *ctrl" if control else "constant HFQ4Ctrl &c"
+        signature.append(f"{ctrl} [[buffer({i})]]")
+        bindings.append(dict(arg_index=i, slot_id=self.ids["ctrl"], byte_offset=0,
+                             access="write" if control else "read"))
         if name not in self.kernels:
             self.kernels[name] = dict(name=name, threads=(threads, 1, 1))
             params = ",\n    ".join(signature)
             guard = "if (c.flags & 2u) return;\n    " if head else ""
+            if not control:
+                guard += "uint rows = max(c.active_batch, c.seq_len);\n    "
+            if row is not None:
+                # A tile can have a stopped leading row and live neighbours.
+                check = "" if tiled else " || !active_row(c,row) || !fits(c, row, BATCH, CAP)"
+                guard += f"""uint row = {row};
+    if (row >= rows{check} || c.seq_len > CHUNK
+        || !c.seq_len || (c.seq_len > 1 && c.active_batch != 1)) return;"""
             self.sources[name] = f"""
 kernel void {name}(
     {params},
@@ -974,17 +1415,17 @@ kernel void {name}(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {{
-    {guard}uint rows = max(c.active_batch, c.seq_len);
-    uint row = {row};
-    if (row >= rows || !fits(c, row, BATCH, CAP) || c.seq_len > CHUNK
-        || !c.seq_len || (c.seq_len > 1 && c.active_batch != 1)) return;
+    {guard}
 {body}
 }}
 """
         op = dict(kind="launch", op_id=f"{len(self.epochs)}_{name}", kernel_id=name,
                   threads=(threads, 1, 1), grid=grid, bindings=bindings, uses_rcb=True,
                   tg_mem_bytes=0, tg_mem_index=0)
+        if indirect is not None:
+            op.update(grid_policy="indirect_threadgroups", indirect_grid=indirect)
         self.epochs.append(dict(pre_barrier=2 if self.epochs else 0, ops=[op]))
+        return op["op_id"]
 
     @staticmethod
     def matrix(key, quantized, packet="uint4"):
@@ -1002,47 +1443,59 @@ kernel void {name}(
         head, gate = kind == "lm_head", kind == "gate_up"
         tile = 1 if head and self.prefill else self.tile
         wide = self.prefill and not head and k % 64 == n % 64 == 0
-        nax_wide = wide and self.use_nax
-        panel = _panel_width(kind, tile, k, n, self.use_nax)
-        nax = nax_wide or (self.use_nax and not self.prefill and panel == 64)
+        panel = _panel_width(kind, tile, k, n, self.use_nax, quantized)
+        nax = self.use_nax and (wide or (not self.prefill and panel == 64))
+        simd = not self.use_nax and panel == 64
         if wide:
-            panel = tile = 64 if nax_wide else 32
-        groups = 1 if head else (self.rows + tile - 1)//tile
+            panel = 64
+            tile = 128 if nax and self.rows >= 128 else 64
+        elif nax:
+            # B=4 and B=16 share a descriptor. Larger buckets use one
+            # full-width row tile, including the vocabulary projection.
+            tile = max(16, tile)
+        else:
+            tile = min(tile, 16)
+        groups = 1 if head and self.prefill else (self.rows + tile - 1)//tile
         split_k = 1
-        if (wide or (nax and not head)) and k % 256 == 0:
+        if (nax or simd) and not self.prefill and not head and k % 256 == 0:
             split_k = 2 if gate else 4
-        planes = 2 if gate and (wide or split_k > 1 or tile > 1) else 1
-        packet = "uint" if wide or k % 32 else "uint2" if nax else "uint4"
+        fuse_gate = gate and split_k == 1 and (tile == 1 or nax or simd)
+        planes = 2 if gate and not fuse_gate else 1
+        reduce = split_k > 1 or planes == 2
+        packet = "uint" if simd or k % 32 else "uint2" if nax and tile != 64 else "uint4"
         args = [("x", "ushort4", src)] + self.matrix(key, quantized, packet)
         if head:
             args.extend([("logits", "*float", "logits"), ("candidates", "*uint2", "candidates")])
-        elif wide or split_k > 1 or planes == 2:
+        elif reduce:
             args.append(("sk_out", "*float", "nax_sk"))
         else:
-            args.append(("y", "*ushort", dst))
+            args.append(("y", "*ushort4" if simd else "*ushort", dst))
         prefix = f"hf_{kind}_"
-        name = prefix + ("wide_nax" if nax_wide else "wide_simd" if wide
+        name = prefix + ("wide_nax" if wide and nax else "wide_simd" if wide else "m16_simd" if simd
+                         else f"m{tile}_nax" if nax and tile > 16
                          else f"sk{split_k}_nax" if split_k > 1 else "nax" if nax else f"m{tile}")
         body = ""
         if name not in self.kernels:
-            if wide:
-                body = f"""
-    constexpr uint K = {k}, N = {n}, SK = {split_k};
-    uint plane = tg.z/SK, start = (tg.z%SK)*(K/SK), end = start + K/SK;
-""" + (_PREFILL_BODY if nax_wide else _SIMD_PREFILL)
+            fused_residual = self.row_norm and self.c.model_type != "qwen3_moe"
+            if simd:
+                body = _simd_projection(kind, k, n, tile, fused_residual, split_k)
             elif nax:
-                body = _nax_projection(kind, k, n, quantized, split_k)
+                body = _nax_projection(kind, k, n, quantized, split_k,
+                                       rows=tile, fused_residual=fused_residual and self.prefill)
             else:
-                body = _projection(kind, k, n, tile, quantized, panel//4)
-        row = "c.seq_len-1" if head else f"tg.y*{tile}"
+                body = _projection(kind, k, n, tile, quantized, panel//4, fuse_gate=fuse_gate)
+        # M=1 is shared with prefill (c.seq_len is always one on decode).
+        row = "c.seq_len-1" if head and tile == 1 else f"tg.y*{tile}"
         panels = (n+panel-1)//panel
-        self.emit(name, (panels, groups, planes*split_k), 256 if nax else 128, args, body, row, head=head)
-        if wide or split_k > 1 or planes == 2:
+        threads = (128 if tile == 64 else 256) if nax else (256 if wide else 128)
+        self.emit(name, (panels, groups, planes*split_k), threads,
+                  args, body, row, head=head, tiled=tile > 1 and not self.prefill)
+        if reduce:
             sid, offset = self.locations["nax_sk"]
             stride = 4*(self.chunk if self.prefill else min(self.rows, self.batch))
             end = offset + planes*split_k*stride*n
             self.slots[sid]["nbytes"] = max(self.slots[sid]["nbytes"], _align(end))
-            rname = prefix + ("wide_red" if wide else f"sk{split_k}_red")
+            rname = prefix + f"sk{split_k}_red"
             read = [("sk_in", "float4", "nax_sk")]
             if self.row_norm and kind in ("o_proj", "down_proj"):
                 body = f"    constexpr uint SK = {split_k};\n" + _ROW_NORM.replace("@HIDDEN", _RESIDUAL_ROW)
@@ -1050,6 +1503,8 @@ kernel void {name}(
             else:
                 self.emit(rname, ((n+1023)//1024, self.rows, 1), 256, read + [("y", "*ushort4", dst)],
                           _reduce_projection(kind, n, split_k))
+        elif self.row_norm and kind in ("o_proj", "down_proj"):
+            self.norm(norm, final=norm == "model.norm")
         if head:
             self.emit(f"hf_argmax_{panel}", (1, 1 if self.prefill else self.rows, 1), 256,
                       [("candidates", "uint2", "candidates"), ("result", "*int", "out")],
@@ -1087,12 +1542,20 @@ kernel void {name}(
         args = [("query", "AttnBF", "query"), ("keys", "AttnBF", "kv_k"), ("values", "AttnBF", "kv_v")]
         output = ("y", "*AttnBF", "attention")
         args.append(output if self.prefill else ("partial", "*float2", "partial"))
-        tile = 2 if self.prefill and c.head_dim == 128 and heads == 4*c.num_key_value_heads else 1
         constants = f"    constexpr uint SPLITS = {splits}, V = (WIDTH_KV+31)/32;\n"
-        body = _ATTENTION.replace("@REDUCE", _REDUCE_ATTN).replace("@OUTPUT", _FINISH if self.prefill else _PARTIAL)
-        grid = (c.num_key_value_heads, (self.rows+tile-1)//tile, splits)
-        self.emit(f"hf_gqa_split_{splits}", grid, 128, args,
-                  constants + f"    constexpr uint TILE = {tile};\n" + body, row=f"tg.y*{tile}")
+        flash = self.flash and self.prefill
+        tile = 16 if flash else 1
+        if flash:
+            constants = ""
+            body = _flash_attention(self.use_nax)
+        else:
+            body = (_ATTENTION.replace("@REDUCE", _REDUCE_ATTN)
+                    .replace("@OUTPUT", _FINISH if self.prefill else _PARTIAL))
+        grid = (heads if flash else c.num_key_value_heads, (self.rows+tile-1)//tile, splits)
+        flash_nax = flash and self.use_nax
+        suffix = "_nax" if flash_nax else ""
+        self.emit(f"hf_gqa_split_{splits}{suffix}", grid, 256 if flash_nax else 128, args,
+                  constants + body, row=f"tg.y*{tile}")
         if not self.prefill:
             wide = splits == 32 and c.head_dim == 128
             reduce = _MERGE_WIDE if wide else _REDUCE_ATTN + _FINISH
@@ -1101,13 +1564,20 @@ kernel void {name}(
         self.project("o_proj", attn+"o_proj", "attention", "hidden", c.q_dim, c.hidden_size, norm=after)
         if not self.row_norm:
             self.norm(after)
+        if c.model_type == "qwen3_moe":
+            from .hf_q4_moe_kernels import emit_moe
+            emit_moe(self, mlp, self.dispatch)
+            if self.row_norm:
+                self.norm(following, final=following == "model.norm")
+            return
         self.project("gate_up", mlp+"gate_proj", "normalized", "mlp", c.hidden_size, c.intermediate_size,
                      norm=after)
         self.project("down_proj", mlp+"down_proj", "mlp", "hidden", c.intermediate_size, c.hidden_size,
                      norm=following)
 
-    def plan(self, rows, splits, *, prefill=False):
+    def plan(self, rows, splits, *, prefill=False, dispatch="gather", suffix=""):
         self.epochs = []
+        self.dispatch = dispatch
         self.rows, self.prefill, self.tile = rows, prefill, 16 if prefill else rows
         c = self.c
         aligned = c.hidden_size % 1024 == 0 and c.hidden_size <= 4096
@@ -1132,6 +1602,9 @@ kernel void {name}(
         head = "model.embed_tokens" if c.tie_word_embeddings else "lm_head"
         self.project("lm_head", head, "normalized", None, c.hidden_size, c.vocab_size, c.lm_head_quantized)
         name = f"prefill_c{rows}" if prefill else f"decode_b{rows}"
+        self.save_plan(name + suffix)
+
+    def save_plan(self, name):
         self.plans[name, 1] = dict(
             bucket_m=1, slots=self.slots, rcb_slot=self.ids["rcb"], out_slot=self.ids["out"],
             wipe_slots=[s["slot_id"] for s in self.slots if s["storage"]], epochs=self.epochs,
@@ -1139,21 +1612,43 @@ kernel void {name}(
 
     def build(self):
         c = self.c
+        if self.bursts:
+            for name, body in (("init", _INIT), ("advance", _ADVANCE)):
+                self.epochs = []
+                args = [("seed", "BurstSeed", "burst_seed"), ("state", "*BurstState", "burst_state"),
+                        ("result", "*BurstResult", "burst_result")]
+                if name == "advance":
+                    args += [("prediction", "int", "out"), ("stops", "uint", "burst_stops")]
+                self.emit("hf_q4_burst_"+name, (1, 1, 1), 64, args, body, None, control=True)
+                self.save_plan("burst_"+name)
+        grouped = self.moe_dispatch == "grouped_indirect" and c.model_type == "qwen3_moe"
+        dispatch = "grouped_indirect" if grouped else "gather"
         for width, splits in self.decodes():
-            self.plan(width, splits)
-        self.plan(self.chunk, 1, prefill=True)
+            self.plan(width, splits, dispatch=dispatch)
+            if (self.moe_dispatch == "auto" and c.model_type == "qwen3_moe"
+                    and self.grouped_min_rows is not None and width >= self.grouped_min_rows):
+                self.plan(width, splits, dispatch="grouped_indirect", suffix="_grouped")
+        self.plan(self.chunk, 1, prefill=True, dispatch=dispatch)
+        if (self.moe_dispatch == "auto" and c.model_type == "qwen3_moe"
+                and self.grouped_min_rows is not None and self.chunk >= self.grouped_min_rows):
+            self.plan(self.chunk, 1, prefill=True, dispatch="grouped_indirect", suffix="_grouped")
         freqs = ", ".join(_rope_frequency(c, i) for i in range(c.head_dim//2))
         stage = min(4, c.num_attention_heads//c.num_key_value_heads, 16384//(16*(c.head_dim+2)))
         constants = f"""
-constant constexpr uint H = {c.hidden_size}, D = {c.head_dim};
-constant constexpr uint Q = {c.q_dim}, KV = {c.kv_dim}, NQ = {c.num_attention_heads}, NK = {c.num_key_value_heads};
+constant constexpr uint D = {c.head_dim}, VOCAB = {c.vocab_size};
 constant constexpr uint BATCH = {self.batch}, CAP = {self.capacity}, CHUNK = {self.chunk};
-constant constexpr uint VOCAB = {c.vocab_size}, STAGE = {stage};
-constant constexpr float EPS = {c.rms_norm_eps:.10e}f;
-constant float inv_freq[D/2] = {{{freqs}}};
+[[maybe_unused]] constant constexpr uint NQ = {c.num_attention_heads}, NK = {c.num_key_value_heads};
+[[maybe_unused]] constant constexpr uint H = {c.hidden_size}, STAGE = {stage};
+[[maybe_unused]] constant constexpr float EPS = {c.rms_norm_eps:.10e}f;
+[[maybe_unused]] constant float inv_freq[D/2] = {{{freqs}}};
 """
         # Cache one library per family and isolate the tensor headers from SIMD kernels.
-        header = _HEADER.replace("@CONSTANTS", constants)
+        header = (_HEADER.replace("@CONSTANTS", constants).replace("@ROWS", str(max(64, self.chunk)))
+                  .replace("@BYTES", str(self.ctrl_size))
+                  .replace("@LATCHES", "uint done[64];" if self.bursts else "")
+                  .replace("@ACTIVE", "!(c.flags & 4u) || !c.done[row]" if self.bursts else "true"))
+        if self.bursts:
+            header += _BURST
         for nax in (False, True):
             names = [name for name in self.sources if name.endswith("_nax") == nax]
             source = header + (_NAX_HEADER if nax else "") + "".join(self.sources[name] for name in names)
@@ -1169,10 +1664,11 @@ def supports_nax(device_info: dict | None = None) -> bool:
 
 
 def build_hf_q4_program_spec(config, *, max_batch=16, max_seq_len=2048, prefill_chunk=64,
-                             use_nax: bool | None = None):
+                             use_nax: bool | None = None, bursts=False, moe_dispatch="auto",
+                             grouped_min_rows=None):
     """Build direct Metal plans with one runner lane and independent Q4 row controls."""
     if not (all(type(n) is int for n in (max_batch, max_seq_len, prefill_chunk))
-            and 1 <= max_batch <= 16 and 1 <= prefill_chunk <= 64
+            and 1 <= max_batch <= MAX_BATCH and 1 <= prefill_chunk <= MAX_PREFILL_CHUNK
             and 1 <= max_seq_len <= min(config.max_position_embeddings, 1 << 29)):
         raise ValueError("Invalid batch, prefill chunk or sequence capacity")
     if 4*(config.head_dim+2)*4 > 16384 or max_batch*max_seq_len*config.kv_dim >= 2**32:
@@ -1183,4 +1679,5 @@ def build_hf_q4_program_spec(config, *, max_batch=16, max_seq_len=2048, prefill_
             use_nax = supports_nax(load_metal4_ext().device_info())
         except (RuntimeError, OSError):
             use_nax = False
-    return _Program(config, max_batch, max_seq_len, prefill_chunk, bool(use_nax and supports_nax())).build()
+    return _Program(config, max_batch, max_seq_len, prefill_chunk, bool(use_nax and supports_nax()),
+                    bursts=bursts, moe_dispatch=moe_dispatch, grouped_min_rows=grouped_min_rows).build()

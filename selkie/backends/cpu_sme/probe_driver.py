@@ -115,7 +115,7 @@ class CpuSmeProbeDriver:
     """Probe the live extension, identifying portable and streaming runs separately."""
 
     def __init__(self, workers=None):
-        self.runner = CpuSmeRunner(workers=workers)
+        self.runner = CpuSmeRunner(workers=workers, fast_only=False)
         self.receipt = None
         info = device_info()
         self.native = sme2_available()

@@ -13,7 +13,9 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Literal, get_args
 
 from selkie.algebra.fidelity import SlotSlice
-from selkie.algebra.resource_fabric import MemoryTier, ResourceFabricGraph, Scope
+from selkie.algebra.resource_fabric import (
+    M5U_DUAL_ANE_SPEEDUP, MemoryTier, ResourceFabricGraph, Scope, iosurface_us,
+)
 from selkie.algebra.ring import RingProtocol, verify_ring_credits
 
 if TYPE_CHECKING:
@@ -75,16 +77,30 @@ class TimelineNode:
     slot_partitions: tuple[tuple[str, int] | None, ...] = ()
     write_partitions: tuple[tuple[str, int] | None, ...] = ()
     partition_proofs: tuple[object, ...] = ()
+    exec_regime: str = "other"
+    shape_bucket: int = 0
+    workers: int = 0
+    program_id: str = ""
+    spatial_width: int = 0
+    weight_dtype: str = ""
+    workload_class: str = ""
+    payload_bytes: int | None = None
 
     def __post_init__(self) -> None:
         for name in ("op_id", "engine_id", "lane_id", "queue_id", "cb_id"):
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name} must be a nonempty string")
-        for name in ("visit_id", "epoch_id", "dram_bytes", "sram_bytes", "barriers_count", "round_id"):
+        for name in ("visit_id", "epoch_id", "dram_bytes", "sram_bytes", "barriers_count", "round_id",
+                     "shape_bucket", "workers", "spatial_width"):
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
+        if self.payload_bytes is not None and (type(self.payload_bytes) is not int or self.payload_bytes < 0):
+            raise ValueError("invalid payload_bytes")
+        if not all(isinstance(s, str) for s in (self.exec_regime, self.program_id, self.weight_dtype,
+                                                self.workload_class)):
+            raise ValueError("invalid workload metadata")
         for name in ("is_spin_pool", "uses_pdl", "is_blit", "is_atomic", "cross_tg_write",
                      "is_persistent_write", "wipes_on_exit", "is_concurrent_epoch", "is_fence"):
             if not isinstance(getattr(self, name), bool):
@@ -442,25 +458,89 @@ class _Transfers:
         self.partials[kept:] = [delta]
 
 
+_ClockKey = tuple[str, str, int, bool]  # port, victim class, calibrated shape, compute-only
+
+
+@dataclass(slots=True)
+class _Contenders:
+    cpu: int = 0
+    chain_lanes: int = 0
+    programs: dict[str, dict[str, str]] = field(default_factory=dict)
+    dual: set[str] = field(default_factory=set)
+    cpu_classes: dict[str, int] = field(default_factory=dict)
+    chain_classes: dict[str, int] = field(default_factory=dict)
+
+    def change(self, node: TimelineNode, kind: str, workers: int, sign: int) -> None:
+        if kind == "pool":
+            self.cpu += sign * workers
+            classes, default = self.cpu_classes, "cpu_super"
+        elif kind == "chain":
+            self.chain_lanes += sign
+            classes, default = self.chain_classes, "fp16_ane"
+        else:
+            return
+        regime = node.workload_class or node.exec_regime
+        if regime == "other":
+            regime = default
+        classes[regime] = classes.get(regime, 0) + sign
+        if not classes[regime]:
+            del classes[regime]
+
+
+def _progress_rates(fabric, engines, contenders, use_active_cap, use_engine_caps):
+    """One virtual clock per rate class, one water-fill coordinate per port.
+
+    A visit's normalized progress is elapsed solo-equivalent time / solo.
+    The heap stores deadlines in solo µs, so rate changes never re-key visits.
+    The number of clocks is bounded by hardware and calibration, independent
+    of the number of queued visits.
+    """
+    ports = {}
+    demands = {}
+    factors = {}
+    for key, group in engines.items():
+        port, regime, shape, compute = key
+        beta = 1.
+        if regime and fabric.calibration:
+            # Mixed classes have no exact single-contender calibration.
+            cpu, chain = contenders.cpu_classes, contenders.chain_classes
+            beta = fabric.calibration.beta_arb(
+                regime, contenders.cpu, contenders.chain_lanes, shape_bucket=shape,
+                cpu_class=next(iter(cpu)) if len(cpu) == 1 else "",
+                ane_class=next(iter(chain)) if len(chain) == 1 else "",
+            )
+        if len(contenders.programs.get(port, ())) == 2:
+            speedup = fabric.calibration.dual_ane_speedup if fabric.calibration else M5U_DUAL_ANE_SPEEDUP
+            beta = 2. / speedup
+        factors[key] = beta
+        if not compute:
+            ports[port] = group
+            demands.setdefault(port, []).append(math.fsum(group.partials) / beta)
+    totals = {p: math.fsum(ds) for p, ds in demands.items()}
+    _, rates = fabric.bus.water_fill(
+        tuple(min(totals[p], s.cap) for p, s in ports.items()),
+        retentions=tuple(s.retention for s in ports.values()),
+        engine_caps_gbs=tuple(s.cap for s in ports.values()) if use_engine_caps else None,
+        use_active_cap=use_active_cap,
+    )
+    # Share each port in proportion to effective demand d/beta. Dividing
+    # that allocation by the original d gives the solo clock speed.
+    shares = {p: rate / totals[p] for p, rate in zip(ports, rates, strict=True)}
+    for key, beta in factors.items():
+        yield key, (1. if key[3] else shares[key[0]]) / beta
+
+
 def _advance_transfers(
-    fabric: ResourceFabricGraph, engines: dict[str, _Transfers],
+    fabric: ResourceFabricGraph, engines: dict[_ClockKey, _Transfers], contenders: _Contenders,
     now: float, next_time: float, finishes: list[tuple[float, int, _Service]],
     use_active_cap: bool, use_engine_caps: bool,
 ) -> float:
     """Advance all engine clocks and return the first event's absolute time."""
-    demands = tuple(math.fsum(s.partials) for s in engines.values())
-    _, rates = fabric.bus.water_fill(
-        tuple(min(d, s.cap) for d, s in zip(demands, engines.values(), strict=True)),
-        retentions=tuple(s.retention for s in engines.values()),
-        engine_caps_gbs=tuple(s.cap for s in engines.values()) if use_engine_caps else None,
-        use_active_cap=use_active_cap,
-    )
     external_delay = next_time - now
     earliest = external_delay
     steps = []
-    for key, rate, demand in zip(engines, rates, demands, strict=True):
+    for key, speed in _progress_rates(fabric, engines, contenders, use_active_cap, use_engine_caps):
         engine = engines[key]
-        speed = rate / demand
         if not speed:
             # A positive share below float range must wait for the next
             # allocation. Its clock and outstanding demand stay unchanged.
@@ -490,8 +570,10 @@ def _advance_transfers(
             deadline, ticket, demand, service = heappop(deadlines)
             engine.clock = deadline
             engine.change_demand(-demand)
-            compute_end = service.start + service.node.solo_compute_us
-            heappush(finishes, (max(next_time, compute_end), ticket, service))
+            # The deadline covers both compute and bytes. Retain the original
+            # absolute lower bound when a release rounds onto a completion.
+            floor = service.start + service.node.solo_compute_us
+            heappush(finishes, (max(next_time, floor), ticket, service))
             if deadlines:
                 delay = (deadlines[0][0] - start) / speed
         if not deadlines:
@@ -582,7 +664,30 @@ def evaluate_timeline(
     main_cap = fabric.main_tier().read_gbs
     history: _WeightHistory = {}
     completed: set[str] = set()
-    transfers: dict[str, _Transfers] = {}
+    transfers: dict[_ClockKey, _Transfers] = {}
+    contenders = _Contenders()
+    calibration = fabric.calibration
+    if calibration and not (calibration.alpha_ane or any(v for _, v in calibration.alpha_cpu)
+                            or any(p.beta_arb != 1. for p in calibration.arbitration_profiles)):
+        calibration = None
+    shapes = set()
+    regimes = set()
+    if calibration:
+        regimes.update(dict(calibration.alpha_cpu))
+        for profile in calibration.arbitration_profiles:
+            regimes.add(profile.victim_class)
+            shapes.add((profile.victim_class, profile.shape_bucket))
+    # Preserve queue/lane exclusivity in addition to firmware program locks.
+    blocked: dict[tuple[str, str], list[tuple[float, int, _Lane]]] = {}
+
+    def wake_blocked(port, lock):
+        waiters = blocked.get((port, lock))
+        while waiters:
+            event = heappop(waiters)
+            if scheduled.get(event[2]) == event:
+                heappush(wakeups, event)
+                break
+
     finishes: list[tuple[float, int, _Service]] = []
     total = reused = missed = 0
     now = 0.0
@@ -596,10 +701,23 @@ def evaluate_timeline(
                 continue
             if when > now:
                 break
-            heappop(wakeups)
-            del scheduled[lane]
+            event = heappop(wakeups)
             queue = waiting[lane][1]
-            node = order[heappop(queue)[1]]
+            node = order[queue[0][1]]
+            engine = fabric.engine(node.engine_id)
+            salted = engine.kind == "chain" and node.program_id.strip()
+            if salted:
+                programs = contenders.programs.setdefault(node.engine_id, {})
+                if node.program_id in programs or len(programs) == 2:
+                    lock = node.program_id if node.program_id in programs else ""
+                    heappush(blocked.setdefault((node.engine_id, lock), []), event)
+                    if len(programs) < 2:
+                        # Another program may be eligible for the spare lane.
+                        wake_blocked(node.engine_id, "")
+                    continue
+                programs[node.program_id] = node.op_id
+            del scheduled[lane]
+            heappop(queue)
             if not queue:
                 del waiting[lane]
             owner = node.engine_id if private else None
@@ -612,27 +730,46 @@ def evaluate_timeline(
             reused += hits
             missed += misses
             traffic = node.dram_bytes - hits
-            engine = fabric.engine(node.engine_id)
             cap = engine.peak_read_gbs or main_cap
-            transfer_us = traffic / (1000 * cap)
+            workers = node.workers or engine.instances * engine.cores_each
+            peak = cap
+            if calibration:
+                contenders.change(node, engine.kind, workers, 1)
+            if engine.kind == "pool":
+                limit = engine.max_homogeneous_cores
+                if node.is_spin_pool and limit and workers >= limit:
+                    if fabric.calibration and fabric.calibration.spin_curve:
+                        peak = min(cap, fabric.calibration.spin_gbs(workers))
+                    elif workers > limit:
+                        peak *= .25
+            regime = ""
+            shape = -1  # Unprofiled shapes must never match an explicit bucket zero.
+            if calibration and engine.kind == "gpu":
+                regime = node.workload_class or node.exec_regime
+                if regime not in regimes:
+                    regime = "other"
+                if (regime, node.shape_bucket) in shapes:
+                    shape = node.shape_bucket
+            transfer_us = traffic / (1000 * peak)
             solo = max(node.solo_compute_us, transfer_us)
             barrier = node.barriers_count * max(0.0, engine.issue_us + engine.serial_drain_us)
             barrier_total += barrier
             service = _Service(node, now, solo, barrier)
             ticket = next(tickets)
-            if traffic:
-                duration = max(1e-9, solo)
+            if traffic or (solo and (regime or salted)):
+                duration = max(1e-9, solo) if traffic else solo
                 # Inverting a rounded transfer time can exceed the peak and
                 # move a completion past a simultaneous reader release.
-                demand = cap if duration == transfer_us else traffic / duration / 1000
-                if not running and not scheduled:
+                demand = peak if duration == transfer_us else traffic / duration / 1000
+                if traffic and not running and not scheduled:
                     # No other lane can start until this visit releases it.
                     rate = min(demand, cap, fabric.bus.cap_gbs)
                     heappush(finishes, (_solo_finish(service, traffic, rate), ticket, service))
                 else:
-                    if node.engine_id not in transfers:
-                        transfers[node.engine_id] = _Transfers(cap, engine.retention)
-                    active = transfers[node.engine_id]
+                    key = node.engine_id, regime, shape, not traffic
+                    if key not in transfers:
+                        transfers[key] = _Transfers(cap, engine.retention)
+                    active = transfers[key]
                     active.change_demand(demand)
                     heappush(active.deadlines, (active.clock + duration, ticket, demand, service))
             else:
@@ -643,16 +780,34 @@ def evaluate_timeline(
         if finishes:
             next_time = min(next_time, finishes[0][0])
         if transfers:
-            next_time = _advance_transfers(fabric, transfers, now, next_time, finishes,
+            next_time = _advance_transfers(fabric, transfers, contenders, now, next_time, finishes,
                                            use_active_cap, use_engine_caps)
+        if next_time > now:
+            for programs in contenders.programs.values():
+                if len(programs) == 2:
+                    contenders.dual.update(programs.values())
         now = next_time
         while finishes and finishes[0][0] <= now:
             _, _, service = heappop(finishes)
-            lane = _lane(service.node)
+            node = service.node
+            lane = _lane(node)
             running.remove(lane)
-            op = service.node.op_id
+            op = node.op_id
+            engine = fabric.engine(node.engine_id)
+            if calibration:
+                contenders.change(node, engine.kind, node.workers or engine.instances * engine.cores_each, -1)
+            if engine.kind == "chain" and node.program_id.strip():
+                del contenders.programs[node.engine_id][node.program_id]
+                wake_blocked(node.engine_id, node.program_id)
+                wake_blocked(node.engine_id, "")
             completed.add(op)
             finish[lane] = now + service.barrier
+            if op in contenders.dual:
+                # One copy on the lane's drain path. Explicit zero denotes
+                # resident surfaces. Otherwise DRAM bytes are the default payload.
+                payload = node.dram_bytes if node.payload_bytes is None else node.payload_bytes
+                if node.payload_bytes != 0:
+                    finish[lane] += iosurface_us(payload)
             if lane in waiting:
                 schedule(lane)
             if service.solo:

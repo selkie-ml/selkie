@@ -91,8 +91,22 @@ constexpr bool neon = false;
 #endif
 
 PyObject *info(PyObject *module, PyObject *) {
+    struct Stats {
+        int active, errors;
+        bool wide, fast;
+        uint64_t dispatches, barrier;
+    };
+    auto stats = with_submission_lock(module, [](Pools &p) {
+        auto &pool = p.last();
+        return Stats{pool.active(), pool.qos_errors(), p.wide_allocated(), p.using_fast(),
+                     pool.dispatches(), pool.barrier_ns()};
+    });
     auto boolean = [](bool b) { return b ? Py_True : Py_False; };
-    return Py_BuildValue("{s:i,s:i,s:O,s:O,s:i,s:i,s:i,s:O,s:O,s:O,s:O,s:i}",
+    return Py_BuildValue("{s:i,s:O,s:s,s:i,s:K,s:K,s:i,s:i,s:i,s:O,s:O,s:i,s:i,s:i,s:O,s:O,s:O,s:O,s:i}",
+        "actual_workers", stats.active, "wide_pool_allocated", boolean(stats.wide),
+        "qos", !neon ? "portable" : stats.fast ? "USER_INTERACTIVE" : "DEFAULT",
+        "qos_errors", stats.errors, "wake_generations", (unsigned long long)stats.dispatches,
+        "last_barrier_ns", (unsigned long long)stats.barrier, "spin_budget_ns", 500000,
         "ncpu", cpu_count(), "svl_bytes", svl, "has_sme2", boolean(svl == 64),
         "has_neon", boolean(neon), "max_spin_workers", worker_cap(),
         "fast_tier_workers", std::min(12, worker_cap()),
@@ -139,9 +153,10 @@ PyObject *invalid(const char *message) {
 PyObject *worker_count(PyObject *, PyObject *args) {
     Py_ssize_t bytes;
     int workers;
-    if (!PyArg_ParseTuple(args, "ni", &bytes, &workers)) return nullptr;
+    int fast_only = 0;
+    if (!PyArg_ParseTuple(args, "ni|p", &bytes, &workers, &fast_only)) return nullptr;
     if (bytes < 0 || workers < 0) return invalid("invalid worker request");
-    return PyLong_FromLong(std::min(worker_cap(), target_workers(bytes, workers)));
+    return PyLong_FromLong(std::min(worker_cap(), target_workers(bytes, workers, fast_only)));
 }
 struct View {
     Py_buffer v{};
@@ -172,9 +187,9 @@ struct View {
     }
 };
 
-void launch(PyObject *module, size_t bytes, int workers, Task task, void *ctx) {
+void launch(PyObject *module, size_t bytes, int workers, Task task, void *ctx, bool fast_only) {
     submit(module, [&](Pools &p) {
-        const int count = target_workers(bytes, workers);
+        const int count = target_workers(bytes, workers, fast_only);
         p.select(count).dispatch(task, ctx, count);
     });
 }
@@ -217,7 +232,8 @@ void pack_panels(void *context, int tid, int workers) noexcept {
 PyObject *pack(PyObject *module, PyObject *args) {
     int kind, transpose, workers;
     PyObject *s, *d;
-    if (!PyArg_ParseTuple(args, "iOOpi", &kind, &s, &d, &transpose, &workers)) return nullptr;
+    int fast_only = 0;
+    if (!PyArg_ParseTuple(args, "iOOpi|p", &kind, &s, &d, &transpose, &workers, &fast_only)) return nullptr;
     View src, dst;
     const bool bf = kind == 0 || kind == 3;
     if (kind < 0 || kind >= 5 || workers < 0 || !src.get(s, bf ? "Hf" : formats[kind], 2) ||
@@ -229,7 +245,7 @@ PyObject *pack(PyObject *module, PyObject *args) {
     Pack job{src, dst, bool(transpose), int(step)};
     Task fn = bf && src.v.itemsize == 4 ? pack_panels<uint16_t, true> :
               kind == 1 ? pack_panels<float> : kind == 2 ? pack_panels<int8_t> : pack_panels<uint16_t>;
-    launch(module, src.v.len + dst.v.len, workers, fn, &job);
+    launch(module, src.v.len + dst.v.len, workers, fn, &job, fast_only);
     Py_RETURN_NONE;
 }
 
@@ -317,7 +333,8 @@ PyObject *gemm(PyObject *module, PyObject *args) {
     int kind, workers;
     Py_ssize_t k;
     PyObject *left, *right, *dest;
-    if (!PyArg_ParseTuple(args, "iOOOni", &kind, &left, &right, &dest, &k, &workers)) return nullptr;
+    int fast_only = 0;
+    if (!PyArg_ParseTuple(args, "iOOOni|p", &kind, &left, &right, &dest, &k, &workers, &fast_only)) return nullptr;
     if (kind < 0 || kind >= 5 || k <= 0 || workers < 0 || (kind == 2 && k >= 131072))
         return invalid("invalid GEMM or possible int32 overflow");
     View a, b, out;
@@ -329,7 +346,7 @@ PyObject *gemm(PyObject *module, PyObject *args) {
         a[3] != step || b[3] != step) return invalid("invalid packed GEMM operands");
     Gemm job{kind, a.v.buf, b.v.buf, out.v.buf, out[0], out[1], size_t(k)};
     const size_t a_bytes = a.v.len, b_bytes = b.v.len;
-    const int count = target_workers(a_bytes + b_bytes + out.v.len, workers);
+    const int count = target_workers(a_bytes + b_bytes + out.v.len, workers, fast_only);
     submit(module, [&](Pools &p) {
         Task fn = gemm_kernel(kind, job.a, a_bytes, job.b, b_bytes, &p, count);
         p.select(count).dispatch(fn, &job, count);
@@ -377,7 +394,7 @@ struct CpuEpisode {
         if (!closed) {
             closed = true;
             external = !from_runtime;
-            pools->clear_tiles();
+            pools->clear_tiles(count <= 12);
             int erase_rc = 0;
             for (auto buf : {&a, &b, &out, &ref}) {
                 if (!buf->data) continue;
@@ -568,13 +585,13 @@ PyObject *resolve_vtable(PyObject *, PyObject *link) {
 
 PyObject *export_gemm_vtable(PyObject *module, PyObject *args, PyObject *kwargs) {
     static const char *names[] = {"kind", "a_packed", "b_packed", "k", "workers",
-                                  "engine_id", "ref_out", "m", "n", nullptr};
+                                  "engine_id", "ref_out", "m", "n", "fast_only", nullptr};
     PyObject *type, *left, *right, *ref = Py_None, *rows = nullptr, *cols = nullptr;
     Py_ssize_t k;
     const char *engine = "cpu";
-    int workers = 0;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OOOn|isOOO", const_cast<char **>(names),
-            &type, &left, &right, &k, &workers, &engine, &ref, &rows, &cols)) return nullptr;
+    int workers = 0, fast_only = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OOOn|isOOOp", const_cast<char **>(names),
+            &type, &left, &right, &k, &workers, &engine, &ref, &rows, &cols, &fast_only)) return nullptr;
     Py_ssize_t m = rows ? PyLong_AsSsize_t(rows) : 0;
     Py_ssize_t n = cols ? PyLong_AsSsize_t(cols) : 0;
     if ((rows && m <= 0) || (cols && n <= 0)) return invalid("invalid GEMM dimensions");
@@ -626,10 +643,11 @@ PyObject *export_gemm_vtable(PyObject *module, PyObject *args, PyObject *kwargs)
     x->b.allocate(b.v.len);
     x->out.allocate(m*n*4);
     if (ref != Py_None) x->ref.allocate(reference.v.len);
-    x->count = target_workers(x->a.bytes + x->b.bytes + x->out.bytes, workers);
+    x->count = target_workers(x->a.bytes + x->b.bytes + x->out.bytes, workers, fast_only);
     {
         std::lock_guard guard(x->pools->submit);
         if (!x->active()) throw std::runtime_error("CPU runtime quarantined");
+        x->pools->select(x->count);
         std::memcpy(x->a.data, a.v.buf, x->a.bytes);
         std::memcpy(x->b.data, b.v.buf, x->b.bytes);
         std::memset(x->out.data, 0, x->out.bytes);
@@ -703,13 +721,14 @@ PyObject *close_vtable(PyObject *, PyObject *cap) {
 PyObject *moe(PyObject *module, PyObject *args) {
     int kind, workers;
     PyObject *px, *pi, *pc, *ps, *pe, *pq, *po;
-    if (!PyArg_ParseTuple(args, "iOOOOOOOi", &kind, &px, &pi, &pc, &ps, &pe, &pq, &po, &workers))
+    int fast_only = 0;
+    if (!PyArg_ParseTuple(args, "iOOOOOOOi|p", &kind, &px, &pi, &pc, &ps, &pe, &pq, &po, &workers, &fast_only))
         return nullptr;
     View x, ids, codes, scales, extra, sx, out;
     const bool i8 = kind == 2;
     if (kind < 0 || kind > 2 || workers < 0 || !x.get(px, i8 ? "b" : "f", 2) ||
         !ids.get(pi, "i", 2) || !codes.get(pc, i8 ? "b" : "I", 3) ||
-        !scales.get(ps, i8 ? "f" : kind ? "B" : "ef", i8 ? 2 : 3) ||
+        !scales.get(ps, i8 ? "f" : kind ? "B" : "efH", i8 ? 2 : 3) ||
         !out.get(po, "f", 3, true)) return invalid("invalid routed operands");
     size_t m = x[0], k = x[1], n = codes[1], e = codes[0], top = ids[1];
     if (ids[0] != m || out[0] != m || out[1] != top || out[2] != n ||
@@ -717,22 +736,41 @@ PyObject *moe(PyObject *module, PyObject *args) {
         (i8 && (k >= 131072 || !sx.get(pq, "f", 1) || sx[0] != m || pe != Py_None)) ||
         (!i8 && (k % (kind ? 16 : 64) || scales[2] != k/(kind ? 16 : 64))) ||
         (kind == 1 && (!extra.get(pe, "f", 1) || extra[0] != e)) ||
-        (!kind && pe != Py_None && (!extra.get(pe, "ef", 3) || extra[0] != e ||
+        (!kind && pe != Py_None && (!extra.get(pe, "efH", 3) || extra[0] != e ||
                                     extra[1] != n || extra[2] != k/64)))
         return invalid("invalid routed dimensions or possible int32 overflow");
     for (auto src : {&x, &ids, &codes, &scales, &extra, &sx})
         if (out.overlaps(*src)) return invalid("aliased output");
     for (size_t i = 0; i < m * top; ++i)
         if (size_t(ids.ptr<int32_t>()[i]) >= e) return invalid("invalid expert index");
+    if (!kind) {
+        auto finite = [](const View &v) {
+            if (!v.v.obj) return true;
+            const auto fmt = v.v.format[0];
+            const auto mask = fmt == 'H' ? 0x7f80u : fmt == 'e' ? 0x7c00u : 0x7f800000u;
+            const auto size = size_t(v.v.len / v.v.itemsize);
+            for (size_t j = 0; j < size; ++j) {
+                auto bits = fmt == 'f' ? std::bit_cast<uint32_t>(v.ptr<float>()[j]) : v.ptr<uint16_t>()[j];
+                if ((bits & mask) == mask) return false;
+            }
+            return true;
+        };
+        bool valid;
+        {
+            ReleaseGil release;
+            valid = finite(scales) && finite(extra);
+        }
+        if (!valid) return invalid("nonfinite Q4 affine parameter");
+    }
     Moe job{kind, x.v.buf, ids.ptr<int32_t>(), codes.v.buf, scales.v.buf, extra.v.buf,
             sx.ptr<float>(), out.ptr<float>(), m, top, n, k,
-            scales.v.itemsize == 2, extra.v.itemsize == 2, e};
+            scales.v.format[0], extra.v.obj ? extra.v.format[0] : char(0), e};
 #ifdef SELKIE_NEON
     Task fn = neon_moe;
 #else
     Task fn = portable_moe;
 #endif
-    launch(module, x.v.len + size_t(codes.v.len / e) * m * top + out.v.len, workers, fn, &job);
+    launch(module, x.v.len + size_t(codes.v.len / e) * m * top + out.v.len, workers, fn, &job, fast_only);
     if (job.invalid_id.load()) return invalid("invalid expert index");
     Py_RETURN_NONE;
 }
@@ -742,8 +780,9 @@ PyObject *vector_op(PyObject *module, PyObject *args) {
     Py_ssize_t group;
     float p, q;
     PyObject *px, *pw, *pa, *po;
-    if (!PyArg_ParseTuple(args, "iOOOOnffpi", &kind, &px, &pw, &pa, &po, &group,
-                          &p, &q, &bf, &workers)) return nullptr;
+    int fast_only = 0;
+    if (!PyArg_ParseTuple(args, "iOOOOnffpi|p", &kind, &px, &pw, &pa, &po, &group,
+                          &p, &q, &bf, &workers, &fast_only)) return nullptr;
     View x, weight, aux, out;
     if (kind < 0 || kind > 2 || workers < 0 || !x.get(px, "f", 2) ||
         !out.get(po, "f", 2, true) || x[0] != out[0] || x[1] != out[1] ||
@@ -764,14 +803,15 @@ PyObject *vector_op(PyObject *module, PyObject *args) {
 #else
     Task fn = portable_vector;
 #endif
-    launch(module, x.v.len + weight.v.len + aux.v.len + out.v.len, workers, fn, &job);
+    launch(module, x.v.len + weight.v.len + aux.v.len + out.v.len, workers, fn, &job, fast_only);
     Py_RETURN_NONE;
 }
 
 PyObject *wipe(PyObject *module, PyObject *args) {
     PyObject *slabs;
     int fault;
-    if (!PyArg_ParseTuple(args, "O!p", &PyTuple_Type, &slabs, &fault)) return nullptr;
+    int fast_only = 0;
+    if (!PyArg_ParseTuple(args, "O!p|p", &PyTuple_Type, &slabs, &fault, &fast_only)) return nullptr;
     const size_t count = PyTuple_GET_SIZE(slabs);
     std::vector<View> pinned(count);
     std::vector<View *> writable;
@@ -787,7 +827,7 @@ PyObject *wipe(PyObject *module, PyObject *args) {
     int erase_rc = 0;
     // Cleanup remains available to other live episodes after quarantine.
     with_submission_lock(module, [&](Pools &p) {
-        p.clear_tiles();
+        p.clear_tiles(fast_only);
         for (auto s : writable) erase_rc |= secure_erase(s->v.buf, s->v.len);
         if (fault && !writable.empty() && writable.back()->v.buf) {
             auto last = writable.back();
@@ -809,16 +849,16 @@ PyObject *wipe(PyObject *module, PyObject *args) {
 
 void noop(void *, int, int) noexcept {}
 PyObject *barrier(PyObject *module, PyObject *args) {
-    int repeats, wide;
-    if (!PyArg_ParseTuple(args, "ip", &repeats, &wide)) return nullptr;
-    if (repeats <= 0 || repeats > 100000) return invalid("invalid repetition count");
+    int repeats, wide, workers = 0;
+    if (!PyArg_ParseTuple(args, "ip|i", &repeats, &wide, &workers)) return nullptr;
+    if (workers < 0 || repeats <= 0 || repeats > 100000) return invalid("invalid repetition count");
     std::vector<uint64_t> samples(repeats);
     submit(module, [&](Pools &p) {
         auto &pool = p.select(wide ? max_workers : 12);
-        pool.dispatch(noop, nullptr);
+        pool.dispatch(noop, nullptr, workers);
         for (auto &sample : samples) {
             const auto start = timestamp_ns();
-            pool.dispatch(noop, nullptr);
+            pool.dispatch(noop, nullptr, workers);
             sample = timestamp_ns() - start;
         }
     });
@@ -849,12 +889,13 @@ void sweep(void *ctx, int tid, int workers) noexcept {
 PyObject *memory(PyObject *module, PyObject *args) {
     PyObject *src, *dst;
     int mode, workers;
-    if (!PyArg_ParseTuple(args, "OOii", &src, &dst, &mode, &workers)) return nullptr;
+    int fast_only = 0;
+    if (!PyArg_ParseTuple(args, "OOii|p", &src, &dst, &mode, &workers, &fast_only)) return nullptr;
     View a, b;
     if (workers < 0 || mode < 0 || mode > 2 || !a.get(src, "B", 1) || !b.get(dst, "B", 1, true) ||
         a[0] != b[0] || b.overlaps(a)) return invalid("invalid sweep storage");
     Sweep job{a.ptr<uint8_t>(), b.ptr<uint8_t>(), a[0], mode};
-    launch(module, a[0], workers, sweep, &job);
+    launch(module, a[0], workers, sweep, &job, fast_only);
     uint64_t total = 0;
     for (auto sum : job.sums) total += sum;
     return PyLong_FromUnsignedLongLong(total);

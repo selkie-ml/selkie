@@ -49,6 +49,31 @@ class _MetalEngine(LogitsEngine):
 
 
 class _HFQ4MetalEngine(_MetalEngine):
+    def _greedy_stream(self, prompt_ids, *, max_tokens, stop_token_ids, cancel_event):
+        with self._native.open_episode(max_batch=1, max_len=self.info.max_model_len) as episode:
+            first = episode.prefill(prompt_ids, valid_vocab_size=self.info.vocab_size, cancel_event=cancel_event)
+            if first is None or cancel_event.is_set():
+                return
+            token = int(first.argmax[0])
+            if not 0 <= token < self.info.vocab_size:
+                raise ValueError("invalid prefill prediction or nonfinite logits")
+            yield token
+            remaining = max_tokens - 1
+            while remaining and token not in stop_token_ids and not cancel_event.is_set():
+                # LogitsEngine already merged tokenizer EOS according to ignore_eos.
+                result = episode.step_decode_burst(token, k=min(8, remaining), max_new_tokens=remaining,
+                                                   valid_vocab_size=self.info.vocab_size,
+                                                   stop_token_ids=stop_token_ids, ignore_eos=True)
+                if result.status != "ok":
+                    raise ValueError("nonfinite burst logits")
+                if not result.produced_counts[0]:
+                    return
+                for token in result.token_ids:
+                    if cancel_event.is_set():
+                        return
+                    yield token
+                    remaining -= 1
+
     def _logits(self, prompt_ids, cancel_event):
         if cancel_event.is_set():
             return
@@ -85,7 +110,7 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
     from .hf_q4_engine import is_hf_q4_checkpoint
 
     with checks.require("cannot read the model layout in config.json", "a qwen4* or affine Q4 checkpoint",
-                        "Use a Qwen4 or affine 4-bit (group size 64) Qwen3/Qwen2/Llama checkpoint."):
+                        "Use a Qwen4 or affine 4-bit (group size 64) Qwen3/MoE/Qwen2/Llama checkpoint."):
         config = raw.get("text_config", raw)
         family = config.get("model_type", raw.get("model_type"))
         hf_q4 = is_hf_q4_checkpoint(raw)

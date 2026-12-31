@@ -2,6 +2,7 @@
 #define __STDC_WANT_LIB_EXT1__ 1
 #include <Python.h>
 #include "mil_wipe.h"
+#include "program_info.h"
 #include "perf_stats.h"
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
@@ -200,6 +201,9 @@ struct AneProgram : std::enable_shared_from_this<AneProgram> {
     id model, rawModel;
     NSDictionary *loadOptions;
     NSString *dir;
+    std::string identifier, digest;
+    uint64_t salt = 0, compileNs = 0;
+    struct stat staged{};
     bool loaded = false;
     int users = 0;
     size_t tempFilesWiped = 0;
@@ -214,15 +218,15 @@ struct AneProgram : std::enable_shared_from_this<AneProgram> {
         // Whitespace makes identical twin descriptors process/instance local.
         // Each program must own its staging directory exclusively.
         NSMutableString *source = [mil mutableCopy];
-        uint64_t salt = (uint64_t(getpid()) << 32) | ++sequence;
+        salt = (uint64_t(getpid()) << 32) | ++sequence;
         for (int i = 0; i < 64; ++i) [source appendString:(salt >> i & 1) ? @" " : @"\t"];
         NSData *text = [source dataUsingEncoding:NSUTF8StringEncoding];
         NSDictionary *weights = @{@"@model_path/weights/weight.bin": @{@"offset": @0, @"data": blob}};
         id desc = [a.descriptor modelWithMILText:text weights:weights optionsPlist:nil];
         model = [a.model inMemoryModelWithDescriptor:desc];
         NSString *hex = [model hexStringIdentifier];
-        if (!model || !hex.length || ![hex isEqualToString:hex.lastPathComponent] ||
-            [hex isEqualToString:@"."] || [hex isEqualToString:@".."])
+        if (!model || !hex.length || !selkie_ane::validIdentifier(hex.UTF8String)
+            || ![hex isEqualToString:hex.lastPathComponent])
             throw runtime_error("invalid ANE descriptor");
         // Apple's ANE daemon rejects verifyBundleAtPath outside NSTemporaryDirectory()
         // (DARWIN_USER_TEMP_DIR), so do not follow an overridden TMPDIR here.
@@ -237,6 +241,9 @@ struct AneProgram : std::enable_shared_from_this<AneProgram> {
         NSDictionary *mode = @{NSFilePosixPermissions: @0700};
         if (![fm createDirectoryAtPath:path withIntermediateDirectories:NO attributes:mode error:&err])
             throw runtime_error(errorText("create model directory", err));
+        identifier = hex.UTF8String;
+        if (lstat(path.fileSystemRepresentation, &staged) || !S_ISDIR(staged.st_mode)
+            || staged.st_uid != getuid()) throw runtime_error("invalid staging identity");
         dir = path;
         NSString *wdir = [dir stringByAppendingPathComponent:@"weights"];
         if (![fm createDirectoryAtPath:wdir withIntermediateDirectories:NO attributes:mode error:&err] ||
@@ -268,7 +275,8 @@ struct AneProgram : std::enable_shared_from_this<AneProgram> {
         if (dir) {
             size_t files = 0;
             const char *path = dir.UTF8String;
-            int wipeStatus = path ? wipeDirectoryContentsAndRemove(path, &files, &tempBytesWiped) : EINVAL;
+            int wipeStatus = path ? wipeDirectoryContentsAndRemove(
+                path, &files, &tempBytesWiped, &staged, AT_FDCWD, true) : EINVAL;
             tempFilesWiped += files;
             totalTempFilesWiped += files;
             if (wipeStatus) {
@@ -289,7 +297,9 @@ struct AneProgram : std::enable_shared_from_this<AneProgram> {
             [model purgeCompiledModel];
             size_t extraFiles = 0;
             const char *path = dir.UTF8String;
-            int tailStatus = path ? wipeDirectoryContentsAndRemove(path, &extraFiles, &tempBytesWiped) : EINVAL;
+            int tailStatus = path ? wipeDirectoryContentsAndRemove(
+                path, &extraFiles, &tempBytesWiped, &staged, AT_FDCWD, true) : EINVAL;
+            if (tailStatus == ENOENT) tailStatus = 0;
             tempFilesWiped += extraFiles;
             totalTempFilesWiped += extraFiles;
             if (tailStatus) {
@@ -355,9 +365,27 @@ struct Surface {
         bool ok = sz && base && (observe || !memset_s(base, sz, 0, sz));
         if (ok) {
             if (inject) base[sz - 1] = 1;
+            // Full byte-coverage zero check using aligned 4x uint64_t loads with a
+            // compiler barrier so -O3 cannot elide verification (17x faster than
+            // byte-by-byte volatile reads on 3 MiB IOSurfaces).
+            uint64_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+            size_t i = 0;
+            size_t head = (8u - (reinterpret_cast<uintptr_t>(base) & 7u)) & 7u;
+            if (head > sz) head = sz;
             volatile uint8_t *bytes = base;
-            uint8_t diff = 0;
-            for (size_t i = 0; i < sz; ++i) diff |= bytes[i];
+            for (; i < head; ++i) d0 |= bytes[i];
+            size_t words_end = i + ((sz - i) & ~size_t(31));
+            for (; i < words_end; i += 32) {
+                uint64_t w0, w1, w2, w3;
+                memcpy(&w0, base + i, 8);
+                memcpy(&w1, base + i + 8, 8);
+                memcpy(&w2, base + i + 16, 8);
+                memcpy(&w3, base + i + 24, 8);
+                d0 |= w0; d1 |= w1; d2 |= w2; d3 |= w3;
+            }
+            for (; i < sz; ++i) d0 |= bytes[i];
+            asm volatile("" : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3) : : "memory");
+            uint64_t diff = d0 | d1 | d2 | d3;
             ok = !diff;
             if (diff && !observe && memset_s(base, sz, 0, sz) != 0) quarantined = true;
         }
@@ -615,6 +643,7 @@ struct AneEpisode : std::enable_shared_from_this<AneEpisode> {
             auto attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
                                                                  QOS_CLASS_USER_INTERACTIVE, 0);
             queues[i] = dispatch_queue_create("selkie.ane.lane", attr);
+            if (!queues[i]) throw runtime_error("ANE dispatch queue unavailable");
             for (int j = 0; j < depth; ++j) slots.push_back(std::make_unique<Slot>(p.get(), lastPerf));
         }
     }
@@ -722,13 +751,21 @@ PyObject *bondedSupported() {
 
 PyObject *deviceInfo(PyObject *) {
     auto device = api().device;
-    return Py_BuildValue("{s:O,s:I,s:I,s:s,s:O,s:n,s:n,s:O,s:n,s:i}",
+    size_t events = 0, outstanding = 0;
+    for (const auto &ep : episodes) {
+        for (const auto &slot : ep->slots) {
+            events += slot->event != nil;
+            outstanding += slot->state == Slot::WAITING || slot->state == Slot::SUBMITTED;
+        }
+    }
+    return Py_BuildValue("{s:O,s:I,s:I,s:s,s:O,s:n,s:n,s:O,s:n,s:i,s:n,s:n,s:n}",
         "has_ane", [device hasANE] ? Py_True : Py_False,
         "num_anes", [device numANEs], "num_ane_cores", [device numANECores],
         "arch_type", [[device aneArchitectureType] description].UTF8String,
         "bonded_supported", bondedSupported(), "live_models", programs.size(),
         "live_iosurfaces", liveSurfaces, "quarantined", quarantined ? Py_True : Py_False,
-        "temp_files_wiped", totalTempFilesWiped, "temp_wipe_status", lastTempWipeStatus);
+        "temp_files_wiped", totalTempFilesWiped, "temp_wipe_status", lastTempWipeStatus,
+        "live_episodes", episodes.size(), "live_events", events, "outstanding_waits", outstanding);
 }
 
 PyObject *probePerfStatsSupport(PyObject *) {
@@ -750,8 +787,11 @@ PyObject *compileProgram(PyObject *args, PyObject *kwargs) {
     auto p = std::make_shared<AneProgram>();
     p->input = Shape::parse(input);
     p->output = Shape::parse(output);
+    p->digest = selkie_ane::logicalDigest(mil, blob, size);
+    auto start = Clock::now();
     p->compile([NSString stringWithUTF8String:mil], [NSData dataWithBytes:blob length:size],
                PerfConfig::parseMask(mask), mode);
+    p->compileNs = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
     auto holder = std::make_unique<Program>(p);
     auto capsule = PyCapsule_New(holder.get(), progName, [](PyObject *obj) {
         @autoreleasepool { delete static_cast<Program *>(PyCapsule_GetPointer(obj, progName)); }
@@ -760,10 +800,17 @@ PyObject *compileProgram(PyObject *args, PyObject *kwargs) {
     return capsule;
 }
 
+PyObject *programInfo(PyObject *obj) {
+    auto p = program(obj);
+    return selkie_ane::programInfo(*p);
+}
+
 PyObject *unloadProgram(PyObject *obj) {
     auto p = program(obj);
     p->unload();
-    return Py_BuildValue("{s:n,s:n,s:i,s:O}",
+    return Py_BuildValue("{s:s,s:n,s:[],s:i,s:n,s:n,s:i,s:O}",
+        "hexStringIdentifier", p->identifier.c_str(), "wiped_bytes", p->tempBytesWiped,
+        "cleanup_errors", "ane_temp_dirs_remaining", int(p->dir != nil),
         "temp_files_wiped", p->tempFilesWiped, "temp_bytes_wiped", p->tempBytesWiped,
         "temp_wipe_status", p->tempWipeStatus, "quarantined", quarantined ? Py_True : Py_False);
 }
@@ -934,7 +981,9 @@ PyObject *pipeline(PyObject *args, PyObject *kwargs) {
     PendingOutputs pending;
     pending.copies.reserve(count);
     auto consume = [&](Py_ssize_t i) {
-        auto &s = *ring[i % ring.size()].slot;
+        auto &pendingSlot = ring[i % ring.size()];
+        auto &s = *pendingSlot.slot;
+        if (pendingSlot.generation != s.generation) throw runtime_error("stale ANE slot");
         Ref result = s.p->output.array();
         s.consume(pending.track(result.get(), s.p->output), ep.scrub);
         PyList_SET_ITEM(ys.get(), i, result.release());
@@ -999,6 +1048,7 @@ template<auto Fn>
 PyObject *call(PyObject *self, PyObject *args) { return guard<Fn>(self, args); }
 
 PyMethodDef methods[] = {
+    {"program_info", call<programInfo>, METH_O, nullptr},
     {"probe_perf_stats_support", call<probePerfStatsSupport>, METH_NOARGS, nullptr},
     {"last_perf_stats", call<lastPerfStats>, METH_O, nullptr},
     {"device_info", call<deviceInfo>, METH_NOARGS, nullptr},

@@ -17,7 +17,7 @@ from selkie import numpy_ref
 from selkie.backends.metal4 import build_ext, qwen4_plan, serve_adapter
 from selkie.backends.metal4.hf_q4_engine import HFQ4Metal4Engine, load_hf_q4_weights
 from selkie.backends.metal4.hf_q4_kernels import (
-    _Program,
+    _Program, _RESIDUAL_ROW,
     FLAG_CAPTURE_LOGITS, FLAG_SKIP_HEAD, HFQ4Config, HFQ4Ctrl, build_hf_q4_program_spec, weight_layout,
 )
 from selkie.lower.execution_plan import RoundControlBlock
@@ -54,6 +54,10 @@ def _dimensions(dims):
     assert len(dims) == 3 and all(type(x) is int and x > 0 for x in dims)
 
 
+def _kernel_body(kernels, key):
+    return kernels[key]["source"].split(f"kernel void {key}(", 1)[1].split("kernel void", 1)[0]
+
+
 def _check_source(source, *, nax):
     code = re.sub(r"//[^\n]*|/\*.*?\*/", "", source, flags=re.S)
     depth = 0
@@ -68,9 +72,9 @@ def _check_source(source, *, nax):
     if nax:
         assert "#include<metal_tensor>" in compact
         assert "#include<MetalPerformancePrimitives/MetalPerformancePrimitives.h>" in compact
-        assert "static_assert(sizeof(t)<=16384" in compact
+        assert "static_assert(sizeof(t)<=24576" in compact
     assert "@" not in code
-    assert not re.search(r"\bhalf(?:2|3|4|8|16)?\b", code)
+    assert "simdgroup_matrix<half" not in code or "simdgroup_matrix<float" in code
     assert re.search(r"as_type\s*<float>\s*\([^;]*<<\s*16", code)
     fits = re.search(r"\w*fits\w*\s*\([^{};]*\)\s*\{([^{}]*)\}", code)
     assert fits
@@ -113,6 +117,61 @@ def test_program_spec(family, batch):
     _check_program(c, kernels, plans, ids)
 
 
+def test_split_k_row_rounds_before_residual():
+    assert "pack4_bf16(unpack4(hidden[dst]) + unpack4(pack4_bf16(v)))" in _RESIDUAL_ROW
+    assert "unpack4(hidden[dst]) + v" not in _RESIDUAL_ROW
+    v = np.array([1.001953125], np.float32)
+    assert bf16_fence_np(-1 + bf16_fence_np(v))[0] == 0
+    assert bf16_fence_np(-1 + v)[0] != 0
+
+
+@pytest.mark.parametrize("batch", [32, 64])
+@pytest.mark.parametrize("nax", [False, True])
+@pytest.mark.parametrize("vocab", [128, 131])
+def test_program_spec_b32_b64(batch, nax, vocab, monkeypatch):
+    monkeypatch.delenv("SELKIE_METAL_DISABLE_NAX", raising=False)
+    monkeypatch.delenv("SELKIE_METAL_LANG_VERSION", raising=False)
+    c = replace(_config("qwen3"), hidden_size=1024, intermediate_size=1536,
+                num_attention_heads=4, head_dim=128, vocab_size=vocab)
+    kernels, plans, ids = build_hf_q4_program_spec(c, max_batch=batch, max_seq_len=128, use_nax=nax)
+    _check_program(c, kernels, plans, ids)
+    assert set(plans) == {("prefill_c64", 1)} | {
+        (f"decode_b{b}", 1) for b in (1, 4, 16, 32, 64) if b <= batch}
+    for b in (32, 64):
+        if b > batch:
+            continue
+        plan = plans[f"decode_b{b}", 1]
+        ops = [e["ops"][0] for e in plan["epochs"]]
+        head, = [op for op in ops if op["kernel_id"].startswith("hf_lm_head_")]
+        tile = b if nax and vocab % 64 == 0 else 16
+        assert head["grid"][1] == math.ceil(b / tile)
+        body = _kernel_body(kernels, head["kernel_id"])
+        assert f"uint row = tg.y*{tile};" in body
+        if vocab == 131:
+            assert "candidates[(row+tid)*PANELS+tg.x]" in body
+            assert "logits[(row+r)*N+col]" in body
+        else:
+            assert "candidates[(row+r)*(N/64)+tg.x]" in body
+            if nax:
+                assert "uint dst = (row+r)*N+col;" in body and "logits[dst]" in body
+                assert "Q4WeightTiles" in body and "xs+k0" in body and "dynamic_length" not in body
+                assert "reinterpret_cast<threadgroup float *>(t.ws)" in body
+                assert body.count("threadgroup_barrier") == 3
+                assert f"M = {b};" in body and f"SG = {4 if b == 64 else 8};" in body
+                assert "M*64*sizeof(float) <= sizeof(t.ws)" in body and "r += SG" in body
+            else:
+                assert "logits[(row+r)*N+col0+lane]" in body
+        if nax:
+            for kind in ("qkv", "gate_up", "down_proj", "o_proj"):
+                key = f"hf_{kind}_m{b}_nax"
+                assert f"M = {b};" in _kernel_body(kernels, key)
+        assert "hf_gqa_split_1_decode" not in kernels
+        assert any(op["kernel_id"] == "hf_gqa_split_4" for op in ops)
+        assert any(op["kernel_id"] == "hf_gqa_merge_4" for op in ops)
+    one = _kernel_body(kernels, "hf_lm_head_m1")
+    assert "uint row = c.seq_len-1;" in one and "row = 0;" in one
+
+
 def _check_program(c, kernels, plans, ids):
     for source in {k["source"] for k in kernels.values()}:
         _check_source(source, nax=any(k["name"].endswith("_nax") and k["source"] == source
@@ -125,7 +184,7 @@ def _check_program(c, kernels, plans, ids):
         args, = re.findall(pattern, k["source"])
         signatures[key] = sorted(map(int, re.findall(r"\bbuffer\s*\(\s*(\d+)\s*\)", args)))
         assert signatures[key]
-        body = k["source"].split("kernel void " + k["name"] + "(", 1)[1].split("kernel void", 1)[0]
+        body = _kernel_body(kernels, key)
         assert ("op.run(" in body) == k["name"].endswith("_nax")
         final = k["name"].startswith(("hf_lm_head_", "hf_argmax_", "hf_final_norm"))
         assert ("if (c.flags & 2u) return;" in body) == final
@@ -180,11 +239,12 @@ def _check_dispatches(c, kernels, plans, ids):
         "down_proj": (c.intermediate_size, c.hidden_size),
         "lm_head": (c.hidden_size, c.vocab_size),
     }
+    flash = c.head_dim == 128 and c.num_attention_heads == 4*c.num_key_value_heads
     geometry = {"decode_b1": (1, 32), "decode_b4": (4, 8), "decode_b16": (16, 4),
-                "prefill_c64": (64, 1)}
+                "decode_b32": (32, 4), "decode_b64": (64, 4), "prefill_c64": (64, 1)}
     for (name, _), plan in plans.items():
         rows, splits = geometry[name]
-        prefill = splits == 1
+        prefill = name.startswith("prefill")
         ops = [op for e in plan["epochs"] for op in e["ops"]]
 
         def launches(prefix, expected, count, grid, threads=None):
@@ -198,10 +258,12 @@ def _check_dispatches(c, kernels, plans, ids):
             return selected
 
         layers = c.num_hidden_layers
-        paired = prefill and c.head_dim == 128 and c.num_attention_heads == 4*c.num_key_value_heads
-        launches("hf_gqa_split_", f"hf_gqa_split_{splits}", layers,
-                 (c.num_key_value_heads, rows//2 if paired else rows, splits), 128)
-        launches("hf_gqa_merge_", f"hf_gqa_merge_{splits}", 0 if prefill else layers,
+        matrix = prefill and flash
+        suffix = "_nax" if matrix and "hf_gqa_split_1_nax" in kernels else ""
+        launches("hf_gqa_split_", f"hf_gqa_split_{splits}{suffix}", layers,
+                 (c.num_attention_heads if matrix else c.num_key_value_heads,
+                  rows//16 if matrix else rows, splits), 256 if suffix == "_nax" else 128)
+        launches("hf_gqa_merge_", f"hf_gqa_merge_{splits}", 0 if splits == 1 else layers,
                  (c.num_attention_heads, rows, 1), 128 if splits == 32 and c.head_dim == 128 else 32)
         aligned = c.hidden_size in (1024, 2048, 3072, 4096)
         nax_mode = any(key.endswith("_nax") for key in kernels)
@@ -210,8 +272,11 @@ def _check_dispatches(c, kernels, plans, ids):
             or (nax_mode and not prefill and rows > 1 and aligned
                 and c.hidden_size % 64 == 0 and c.q_dim % 256 == c.intermediate_size % 256 == 0)
         )
-        launches("hf_final_norm", "hf_final_norm", 0 if fused else 1, (1, 1 if prefill else rows, 1))
-        launches("hf_rmsnorm", "hf_rmsnorm", 0 if fused else 2*layers, (1, rows, 1))
+        fused_split = fused and not prefill
+        launches("hf_final_norm", "hf_final_norm", 0 if fused_split else 1,
+                 (1, 1 if prefill else rows, 1))
+        norms = 0 if fused_split else 2*layers - 1 if fused else 2*layers
+        launches("hf_rmsnorm", "hf_rmsnorm", norms, (1, rows, 1))
         launches("hf_embed", "hf_embed_norm" if fused else "hf_embed", 1, (1, rows, 1))
         size = plan["slots"][ids["scratch"]]["nbytes"]
         for kind, (k, n) in projections.items():
@@ -219,20 +284,27 @@ def _check_dispatches(c, kernels, plans, ids):
             m = 1 if head and prefill else rows
             wide = prefill and not head and k % 64 == n % 64 == 0
             nax_wide = wide and f"hf_{kind}_wide_nax" in kernels
-            nax_dec = nax_mode and not prefill and m in (4, 16) and k % 64 == n % 64 == 0
+            nax_dec = nax_mode and not prefill and m in (4, 16, 32, 64) and k % 64 == n % 64 == 0
             nax = nax_wide or nax_dec
-            tile = 64 if nax_wide else 32 if wide else 16 if nax_dec else min(m, 16)
-            panel = tile if wide else 64 if nax_dec else 16 if head and m == 1 else 8 if m == 1 and (gate or n > 6144) else 4
+            simd = (not nax_mode and not prefill and m >= 16 and k % 64 == n % 64 == 0
+                    and (not head or c.lm_head_quantized))
+            large_nax = nax_dec and m >= 32
+            tile = 64 if wide else m if large_nax else 16 if nax_dec else min(m, 16)
+            panel = (64 if wide or nax_dec or simd else 16 if head and m in (1, 4)
+                     else 8 if m == 4 or (m == 1 and (gate or n > 6144)) else 4)
             prefix = f"hf_{kind}_"
-            sk = (2 if gate else 4) if (wide or (nax_dec and not head)) and k % 256 == 0 else 1
-            planes = 2 if gate and (wide or sk > 1 or m > 1) else 1
+            sk = 1
+            if (nax_dec or simd) and not head and k % 256 == 0:
+                sk = 2 if gate else 4
+            planes = 2 if gate and (sk > 1 or (m > 1 and not (wide or simd or nax))) else 1
             grid = (math.ceil(n / panel), math.ceil(m / tile), sk * planes)
             variant = ("wide_nax" if nax_wide else "wide_simd" if wide
-                       else f"sk{sk}_nax" if sk > 1 else "nax" if nax_dec else f"m{tile}")
+                       else f"m{m}_nax" if large_nax
+                       else "m16_simd" if simd else f"sk{sk}_nax" if sk > 1 else "nax" if nax_dec else f"m{tile}")
             selected = launches(prefix + variant, prefix + variant, 1 if head else layers,
-                                grid, 256 if nax else 128)
-            if wide or sk > 1 or planes == 2:
-                red = prefix + ("wide_red" if wide else f"sk{sk}_red")
+                                grid, 256 if (nax_dec and tile != 64) or (wide and not nax) else 128)
+            if sk > 1 or planes == 2:
+                red = prefix + f"sk{sk}_red"
                 x = 1 if fused and kind in ("o_proj", "down_proj") else math.ceil(n / 1024)
                 reductions = launches(red, red, layers, (x, m, 1), 256)
                 for main, reduce in zip(selected, reductions):
@@ -247,13 +319,13 @@ def _check_dispatches(c, kernels, plans, ids):
                 assert start == _scratch_offset(argmax, ids, "read")
                 assert argmax["threads"] == (256, 1, 1)
                 assert start + m * grid[0] * 8 <= size
-                if not prefill:
+                if splits > 1:
                     partial = next(op for op in ops if op["kernel_id"].startswith("hf_gqa_split_"))
                     required = rows * c.num_attention_heads * splits * (c.head_dim+2) * 4
                     assert _scratch_offset(partial, ids, "write") + required <= start
 
 
-@pytest.mark.parametrize("batch,chunk", [(2, 13), (5, 37), (16, 64)])
+@pytest.mark.parametrize("batch,chunk", [(2, 13), (5, 37), (16, 64), (17, 5), (33, 13)])
 def test_fused_norm_bindings_and_partial_capacity(batch, chunk):
     c = replace(_config("llama"), hidden_size=1024, intermediate_size=1536,
                 num_attention_heads=4, head_dim=128)
@@ -298,6 +370,118 @@ def test_partial_input_groups():
     _check_program(c, kernels, plans, ids)
 
 
+@pytest.mark.parametrize("hidden,ffn", [(1024, 1536), (192, 320), (1024, 8192), (1024, 8448)])
+def test_pipeline_plans(hidden, ffn, monkeypatch):
+    monkeypatch.delenv("SELKIE_METAL_DISABLE_NAX", raising=False)
+    monkeypatch.delenv("SELKIE_METAL_LANG_VERSION", raising=False)
+    c = replace(_config("qwen3"), hidden_size=hidden, intermediate_size=ffn,
+                num_hidden_layers=1, num_attention_heads=4, head_dim=128)
+    spec = _Program(c, 16, 113, 37, True)
+    kernels, plans, ids = spec.build()
+    def ops(name):
+        return [e["ops"][0] for e in plans[name, 1]["epochs"]]
+
+    assert "hf_qkv_m1" in kernels and "hf_qkv_m4" not in kernels
+    for kind in ("qkv", "gate_up", "o_proj", "down_proj"):
+        for plan in ("decode_b4", "decode_b16", "prefill_c37"):
+            main, = [op for op in ops(plan) if op["kernel_id"].startswith(f"hf_{kind}_")
+                     and op["kernel_id"].endswith("_nax")]
+            body = spec.sources[main["kernel_id"]]
+            assert "Q4WeightTiles" in body and "dynamic_length" not in body
+            assert "int(live)" in body and "xs+k0" in body
+            wide = plan == "prefill_c37"
+            assert main["threads"] == ((128 if wide else 256), 1, 1)
+            assert ("uint4 *words" if wide else "uint2 *words") in body
+            if kind == "down_proj" and not wide:
+                assert main["grid"][2] == {320: 1}.get(ffn, 4)
+            # A gate plane with an odd number of K groups reuses the last tile.
+            assert body.count("threadgroup_barrier") == 1 + (kind == "gate_up" and hidden == 192)
+    flash = spec.sources["hf_gqa_split_1_nax"]
+    assert kernels["hf_gqa_split_1_nax"]["threads"] == (256, 1, 1)
+    assert "t.kv" not in flash and "b+=64" in flash and "execution_simdgroups<8>" in flash
+    assert "simd_max(lane<live" in flash and "last+1-b" in flash
+    assert all("@" not in k["source"] for k in kernels.values())
+
+
+@pytest.mark.parametrize("nax,hidden", [(False, 1024), (True, 72)])
+def test_pipeline_fallbacks(nax, hidden, monkeypatch):
+    monkeypatch.delenv("SELKIE_METAL_DISABLE_NAX", raising=False)
+    monkeypatch.delenv("SELKIE_METAL_LANG_VERSION", raising=False)
+    c = replace(_config("llama", tied=True), hidden_size=hidden,
+                intermediate_size=40 if nax else 1536, num_attention_heads=4,
+                head_dim=18 if nax else 128, vocab_size=131)
+    opts = dict(max_seq_len=128, prefill_chunk=33, use_nax=nax)
+    kernels, _, _ = build_hf_q4_program_spec(c, **opts)
+    assert not any(name.endswith("_nax") for name in kernels)
+
+
+def test_portable_simd_pipeline():
+    c = replace(_config("qwen3"), hidden_size=4096, intermediate_size=12288, vocab_size=151936,
+                num_hidden_layers=1, num_attention_heads=32, num_key_value_heads=8, head_dim=128)
+    spec = _Program(c, 64, 113, 1024, False)
+    kernels, plans, _ = spec.build()
+    assert all("matmul2d" not in k["source"] and "metal_tensor" not in k["source"] for k in kernels.values())
+    for suffix in ("wide_simd", "m16_simd"):
+        shader = spec.sources[f"hf_gate_up_{suffix}"]
+        loop = shader.split("for (uint k0=", 1)[1].split("simdgroup_store", 1)[0]
+        assert "BK = 32" in shader and "sizeof(tile) <= 16384" in shader
+        assert loop.count("threadgroup_barrier") == 2  # One per step, then one before aliasing.
+        assert "M == 16 ? lo : unpack4(pack4_bf16(lo))" in loop and "8, ulong2(0), true" in loop
+    flash = spec.sources["hf_gqa_split_1"]
+    loop = flash.split("for(uint b=0;b<=last;b+=32)", 1)[1]
+    assert "o[j]*=a;" in loop and "o[j]+=out4[tid+128*j]" in loop
+    assert "thread_elements()" not in flash
+    assert "min(CAP-1,simd_max(lane<live" in flash and "b+lane<=c.pos[row+r]" in loop
+    ops = {op["kernel_id"]: op for e in plans["decode_b4", 1]["epochs"] for op in e["ops"]}
+    for kind, n in (("lm_head", c.vocab_size), ("qkv", 6144), ("gate_up", 12288),
+                    ("down_proj", 4096), ("o_proj", 4096)):
+        panel = 16 if kind == "lm_head" else 8
+        key = f"hf_{kind}_m4"
+        assert ops[key]["grid"] == (n//panel, 1, 2 if kind == "gate_up" else 1)
+        body = spec.sources[key]
+        assert body.index("lo[o] = nibbles(w)") < body.index("for (uint r = 0; r < TILE; ++r)")
+        assert body.count("nibbles(") == 2
+    assert "dot(x0,nibbles(w))" in spec.sources["hf_lm_head_m1"]
+
+
+@pytest.mark.parametrize("m,threads,live", [(16, 128, 13), (64, 256, 61)])
+def test_portable_simd_tile_indexing(m, threads, live):
+    rng = np.random.default_rng(32)
+    x = bf16_fence_np(rng.standard_normal((live, 192), dtype=np.float32))
+    words = rng.integers(0, 2**32, (128, 24), dtype=np.uint32)
+    s, b = bf16_fence_np(rng.standard_normal((2, 128, 3), dtype=np.float32)/32)
+    weights = unpack_q4_g64(words, s, b).astype("f2").astype("f4")
+    # Simulate two K groups after a nonzero split offset and column offset.
+    acc = np.zeros((m, 64), "f4")
+    d = np.arange(m*8)
+    r, k = divmod(d, 8)
+    dst = (r//8)*64 + (k//2)*16 + (r%8)*2 + k%2
+    # Eight rows of BK=32 occupy 256 halves, or 64 half4 packets.
+    np.testing.assert_array_equal(np.sort(dst), d)
+    sg, lane = divmod(np.arange(threads), 32)
+    col, word = divmod(lane, 4)
+    for k0 in (64, 128):
+        for h in (0, 1):
+            xs = np.zeros((m*8, 4), "f2")
+            src = k0//4+h*8+k
+            xs[dst[r < live]] = x.reshape(live, -1, 4)[r[r < live], src[r < live]]
+            ws = np.empty((256, 8), "f2")
+            for w in range(256//threads):
+                block = sg+w*(threads//32)
+                n = 64+block*8+col
+                packet = words[n, k0//8+4*h+word]
+                codes = (packet[:, None] >> np.arange(0, 32, 4, dtype=np.uint32)) & 15
+                # One row of eight codes fills two consecutive half4 packets.
+                off = block*64+word*16+col*2
+                ws[off//2] = codes.astype("f4")*s[n, k0//64, None]+b[n, k0//64, None]
+            a = xs.reshape(m//8, 4, 8, 8).astype("f4")
+            weights_tile = ws.reshape(8, 4, 8, 8).astype("f4")
+            for z in range(4):
+                acc += a[:, z].reshape(m, 8) @ weights_tile[:, z].reshape(64, 8).T
+    np.testing.assert_allclose(acc[:live], x[:, 64:] @ weights[64:, 64:].T, atol=1e-5)
+    np.testing.assert_array_equal(acc[live:], 0)
+
+
 def _synthetic_layer():
     """One layer with exactly representable affine weights in both dot paths."""
     c = replace(_config("qwen3"), hidden_size=1024, intermediate_size=1024, num_hidden_layers=1,
@@ -340,17 +524,30 @@ def _repeated_token_reference(dense):
             "normalized": norm(x), "logits": dense["lm_head.weight"] @ norm(x)}
 
 
-def test_metal_synthetic_layer():
+@pytest.mark.parametrize("nax", [False, True])
+def test_metal_synthetic_layer(nax):
     if not build_ext.metal4_ext_available():
         pytest.skip("Metal 4 device unavailable")
     ext = build_ext.load_metal4_ext()
     weights, dense = _synthetic_layer()
     ref = _repeated_token_reference(dense)
-    engine = HFQ4Metal4Engine(weights, ext=ext, max_seq_len=128)
-    layout = _Program(weights.config, 16, 128, 64)
+    engine = HFQ4Metal4Engine(weights, ext=ext, max_batch=64, max_seq_len=113, prefill_chunk=128, use_nax=nax)
+    if nax and not engine.use_nax:
+        pytest.skip("NAX unavailable")
+    layout = _Program(weights.config, 64, 113, 128, nax)
+    for counter_set in ext.device_counter_sets():
+        assert isinstance(counter_set["name"], str)
+        assert all(isinstance(name, str) for name in counter_set["counters"])
+    pipelines = engine.pipeline_info()
+    assert pipelines["hf_lm_head_m1"]["threads"] == [128, 1, 1]
+    for pipeline in pipelines.values():
+        assert 0 <= pipeline["static_tg_bytes"] <= 16384
+        assert pipeline["thread_execution_width"] == 32
+        assert pipeline["max_total_threads_per_tg"] >= math.prod(pipeline["threads"])
     with engine.open_episode() as ep:
-        for bucket, rows in ((1, 1), (4, 3), (4, 4), (16, 5), (16, 16), (64, 64), (64, 37)):
-            if bucket == 64:
+        for bucket, rows in ((1, 1), (4, 3), (4, 4), (16, 5), (16, 16),
+                             (32, 17), (32, 32), (64, 33), (64, 64), (128, 18), (128, 64), (128, 101)):
+            if bucket == 128:
                 result = ep.prefill([1]*rows, start_pos=0, capture_logits=True)
             else:
                 result = ep.step_decode([1]*rows, positions=[0]*rows, bucket=bucket)
@@ -361,7 +558,7 @@ def test_metal_synthetic_layer():
                     actual = result.logits
                 else:
                     slot, offset = layout.locations[name]
-                    count = 1 if name == "normalized" and bucket == 64 else rows
+                    count = 1 if name == "normalized" and bucket == 128 else rows
                     if count != rows:
                         offset += (rows-1)*expected.size*2
                     raw = ext.read_slot_range(ep._live(), slot, offset, count*expected.size*2)
@@ -371,10 +568,68 @@ def test_metal_synthetic_layer():
                 error = np.max(np.abs(actual - expected))
                 cosine = (actual @ expected) / (np.linalg.norm(actual, axis=1) * np.linalg.norm(expected))
                 assert error < 0.04 and cosine.min() > 0.9998, (bucket, rows, name, error, cosine.min())
+
+        # Validate the causal mask and partial panels with nonconstant values
+        # and a prefix already in KV. Compare against the actual rounded Q/K/V.
+        def read(key, count):
+            slot, offset = layout.locations[key]
+            data = ext.read_slot_range(ep._live(), slot, offset, count*2)
+            return (np.frombuffer(data, "<u2").astype(np.uint32) << 16).view("f4")
+
+        ep.prefill(range(13), start_pos=0)
+        ep.prefill(range(13, 112))
+        query = read("query", 99*512).reshape(99, 4, 128)
+        keys = read("kv_k", 112*128).reshape(112, 128)
+        values = read("kv_v", 112*128).reshape(112, 128)
+        scores = query @ keys.T / np.sqrt(128.)
+        causal = np.arange(112) <= np.arange(13, 112)[:, None, None]
+        scores = np.where(causal, scores, -np.inf)
+        # Only the numerator uses narrowed block probabilities.
+        peak, mass, num = -np.inf, 0., 0.
+        block = 64 if nax else 32
+        for start in range(0, 112, block):
+            s = scores[..., start:start+block]
+            m = np.maximum(peak, s.max(-1, keepdims=True))
+            decay = np.exp(peak-m)
+            p = np.exp(s-m)
+            mass = mass*decay + p.sum(-1, keepdims=True)
+            narrow = bf16_fence_np(p.astype("f4")) if nax else p.astype("f2").astype("f4")
+            num = num*decay + narrow @ values[start:start+block]
+            peak = m
+        expected = num/mass
+        actual = read("attention", 99*512).reshape(expected.shape)
+        np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=.005)
+        # Revisit populated locations out of order. The first tile ends at
+        # position 27 but its first query must still include key 111.
+        order = np.r_[98, :34]
+        positions = tuple(map(int, order+13))
+        ep._submit("prefill_c128", HFQ4Ctrl(tokens=positions, pos=positions, seq_len=len(order),
+                                           max_len=113, flags=FLAG_SKIP_HEAD))
+        actual = read("attention", len(order)*512).reshape(len(order), 4, 128)
+        np.testing.assert_allclose(actual, expected[order], atol=1e-4, rtol=.005)
+        # The first stream now spans every split. The others include empty
+        # splits, so both paths must merge zero-mass states correctly.
+        saved = list(ep._positions)
+        for batch in (4, 16, 32, 64):
+            ep._positions[:] = saved
+            lengths = np.asarray(ep._positions[:batch]) + 1
+            result = ep.step_decode(range(batch))
+            assert np.isfinite(result.logits).all()
+            np.testing.assert_array_equal(result.argmax, result.logits.argmax(axis=1))
+            query = read("query", batch*512).reshape(batch, 4, 128)
+            keys = read("kv_k", batch*113*128).reshape(batch, 113, 128)
+            values = read("kv_v", batch*113*128).reshape(batch, 113, 128)
+            actual = read("attention", batch*512).reshape(query.shape)
+            for b, length in enumerate(lengths):
+                scores = query[b] @ keys[b, :length].T / np.sqrt(128.)
+                p = np.exp(scores - scores.max(-1, keepdims=True))
+                expected = (p / p.sum(-1, keepdims=True)) @ values[b, :length]
+                np.testing.assert_allclose(actual[b], expected, atol=1e-4, rtol=.005)
     assert ep.wipe_receipt["wipe_verified"] and ep.wipe_receipt["residency_detached"]
 
 
-@pytest.mark.parametrize("rows,sk", [(1, 1), (3, 4), (4, 2), (5, 2), (16, 4), (37, 1), (64, 1)])
+@pytest.mark.parametrize("rows,sk", [(1, 1), (3, 1), (4, 1), (3, 4), (4, 2),
+                                     (5, 2), (16, 4), (37, 1), (64, 1)])
 def test_projection_tiles_against_fp32(rows, sk):
     # Exercise one output tile at a nonzero offset in each gate plane.
     rng = np.random.default_rng(17)
@@ -382,20 +637,22 @@ def test_projection_tiles_against_fp32(rows, sk):
     words = rng.integers(0, 2**32, (256, 32), np.uint32)
     scales, biases = bf16_fence_np(rng.standard_normal((2, 256, 4), dtype=np.float32)/32)
     weights = unpack_q4_g64(words, scales, biases)
-    if rows > 1:
+    direct = rows <= 4 and sk == 1
+    if not direct:
         weights = bf16_fence_np(weights)
     expected = x @ weights.T
     tid = np.arange(256)
     for plane in range(2):
         start = 64+128*plane
         dst = np.zeros((rows, 64), np.float32)
-        if rows == 1:
+        if direct:
             # Each lane owns a 32-channel half-group.
             codes = (words[start:start+64, :, None] >> np.arange(0, 32, 4, dtype=np.uint32)) & 15
-            qx = codes.astype(np.float32).reshape(64, 8, 32) * x.reshape(8, 32)
+            packets = x.reshape(rows, 1, 8, 32)
+            qx = codes.astype(np.float32).reshape(64, 8, 32) * packets
             s = scales[start:start+64].repeat(2, axis=1)
             b = biases[start:start+64].repeat(2, axis=1)
-            dst[0] = (s*qx.sum(2) + b*x.reshape(8, 32).sum(1)).sum(1)
+            dst[:] = (s*qx.sum(-1) + b*packets.sum(-1)).sum(-1)
         elif rows <= 16:
             partials = np.stack([a @ b.T for a, b in zip(np.split(x, sk, axis=1),
                                                         np.split(weights[start:start+64], sk, axis=1))])
@@ -414,40 +671,53 @@ def test_projection_tiles_against_fp32(rows, sk):
         np.testing.assert_allclose(dst, ref, rtol=1e-5, atol=1e-4)
 
 
-def test_nax_q4_tile_indexing():
-    # Reconstruct the 256 lanes' two-word loads for each plane and K tile.
+@pytest.mark.parametrize("groups", [2, 3, 4])
+@pytest.mark.parametrize("packets", [2, 4])
+def test_nax_q4_tile_indexing(groups, packets):
+    # Two uint4 or four uint2 loads cover a 64-channel row.
     # Check a partial row tile, including a nonzero output column offset.
     rng = np.random.default_rng(16)
-    x = bf16_fence_np(rng.standard_normal((9, 128), dtype=np.float32))
-    words = rng.integers(0, 2**32, (256, 16), dtype=np.uint32)
-    scales, biases = bf16_fence_np(rng.standard_normal((2, 256, 2), dtype=np.float32))
+    x = bf16_fence_np(rng.standard_normal((9, 64*groups), dtype=np.float32))
+    words = rng.integers(0, 2**32, (256, 8*groups), dtype=np.uint32)
+    scales, biases = bf16_fence_np(rng.standard_normal((2, 256, groups), dtype=np.float32))
     dense = bf16_fence_np(unpack_q4_g64(words, scales, biases))
-    tid = np.arange(256)
+    tid = np.arange(64*packets)
+    ws = np.empty((2, 64, 64), np.float32)
     for plane in range(2):
         col = 64 + plane*128
         acc = np.zeros((16, 64), dtype=np.float32)
-        for k in (0, 64):
-            group = (col+tid//4)*2 + k//64
-            packet = words.reshape(-1, 2)[group*4 + tid%4]
+        for k in range(0, 64*groups, 64):
+            group = (col+tid//packets)*groups + k//64
+            packet = words.reshape(-1, 8//packets)[group*packets + tid%packets]
             codes = ((packet[..., None] >> np.arange(0, 32, 4, dtype=np.uint32)) & 15)
-            tile = codes.reshape(256, 16).astype(np.float32) * scales.ravel()[group, None]
+            tile = codes.reshape(len(tid), -1).astype(np.float32) * scales.ravel()[group, None]
             tile += biases.ravel()[group, None]
-            ws = bf16_fence_np(tile).reshape(64, 64)
+            ws[(k//64)&1] = bf16_fence_np(tile).reshape(64, 64)
             xs = np.zeros((16, 64), dtype=np.float32)
             xs[:len(x)] = x[:, k:k+64]
-            acc += xs @ ws.T
+            acc += xs @ ws[(k//64)&1].T
         np.testing.assert_allclose(acc[:9], x @ dense[col:col+64].T, rtol=1e-5, atol=1e-4)
         np.testing.assert_allclose(acc[9:], 0., atol=1e-5)
 
 
-def test_qwen3_8b_layout_and_offsets():
+@pytest.mark.parametrize("nax", [False, True])
+def test_qwen3_8b_layout_and_offsets(nax, monkeypatch):
+    if nax:
+        monkeypatch.delenv("SELKIE_METAL_DISABLE_NAX", raising=False)
+        monkeypatch.delenv("SELKIE_METAL_LANG_VERSION", raising=False)
     c = replace(_config("qwen3"), hidden_size=4096, intermediate_size=12288, head_dim=128,
                 num_hidden_layers=36, num_attention_heads=32, num_key_value_heads=8,
                 vocab_size=151936, max_position_embeddings=40960, rope_theta=1e6)
     sizes, tensors = weight_layout(c)
     assert len(tensors) == 907 and len(sizes) == 7
-    kernels, plans, ids = build_hf_q4_program_spec(c)
+    kernels, plans, ids = build_hf_q4_program_spec(c, use_nax=nax)
     _check_program(c, kernels, plans, ids)
+    assert not any("wide_red" in k for k in kernels)
+    assert ("hf_gate_up_sk2_nax" in kernels) == nax
+    assert ("hf_gate_up_m16_simd" in kernels) != nax
+    source = kernels["hf_gqa_split_1_nax" if nax else "hf_gqa_split_1"]["source"]
+    assert "fast::exp2" in source and ("b+=64" if nax else "b+=32") in source
+    assert "t += SPLITS*4" in kernels["hf_gqa_split_4"]["source"]
     source = next(iter(kernels.values()))["source"]
     table = re.search(r"inv_freq\[D/2\] = \{([^}]+)\}", source)[1]
     freqs = np.array([float(v.strip().removesuffix("f")) for v in table.split(",")])
@@ -588,8 +858,8 @@ class _Metal:
 
     def compile_program(self, kernels, buckets, mode="direct_m4"):
         assert mode == "direct_m4" and kernels
-        batch = 16 if ("decode_b16", 1) in buckets else 1
-        _, _, ids = build_hf_q4_program_spec(self.config, max_batch=batch, max_seq_len=128)
+        batch = max(int(k[8:]) for k, _ in buckets if k.startswith("decode_b"))
+        _, _, ids = build_hf_q4_program_spec(self.config, max_batch=batch, max_seq_len=128, use_nax=False)
         return SimpleNamespace(plans=buckets, ids=ids)
 
     def open_episode(self, program, bindings):
@@ -646,6 +916,65 @@ class _Metal:
                        allocation_count=0)
         self.receipts.append(receipt)
         return receipt
+
+
+@pytest.mark.parametrize("chunk", [64, 128, 256, 1024, None])
+def test_long_prefill_control(chunk):
+    c = replace(_config("qwen3"), max_position_embeddings=2048)
+    sizes, _ = weight_layout(c)
+    weights = SimpleNamespace(config=c, buffers={k: np.zeros(n, np.uint8) for k, n in sizes.items()})
+    ext = _Metal(c)
+    engine = HFQ4Metal4Engine(weights, ext=ext, prefill_chunk=chunk)
+    width = chunk or 1024
+    with engine.open_episode() as ep:
+        ep.prefill([i%128 for i in range(1031)])
+        assert len(ext.calls) == math.ceil(1031/width)
+        for i, (name, ctrl) in enumerate(ext.calls):
+            assert name == f"prefill_c{width}"
+            assert ctrl.pos[:ctrl.seq_len] == tuple(range(i*width, i*width+ctrl.seq_len))
+            assert ctrl.tokens[:ctrl.seq_len] == tuple(j%128 for j in ctrl.pos[:ctrl.seq_len])
+            assert ctrl.flags == (FLAG_SKIP_HEAD if i+1 < len(ext.calls) else 0)
+        ep.step_ar(1)
+        assert ext.calls[-1][1].pos == (1031,) + (0,)*(width-1)
+
+
+def test_large_decode_and_pipeline_cache(tmp_path):
+    c, _ = _checkpoint(tmp_path, "qwen3")
+    ext = _Metal(c)
+    ext.compile_program = Mock(wraps=ext.compile_program)
+    weights = load_hf_q4_weights(tmp_path, ext=ext)
+    with pytest.raises(ValueError, match="max_batch"):
+        HFQ4Metal4Engine(weights, ext=ext, max_batch=65)
+    with pytest.raises(ValueError, match="batch"):
+        build_hf_q4_program_spec(c, max_batch=65, max_seq_len=128)
+    engine = HFQ4Metal4Engine(weights, ext=ext, max_batch=64, max_seq_len=128, prefill_chunk=5)
+    assert engine.pipeline_info() == {}
+    ext.compile_program.assert_not_called()
+    info = {"hf_lm_head_m16_simd": dict(static_tg_bytes=10240, thread_execution_width=32,
+                                       max_total_threads_per_tg=1024, threads=[128, 1, 1])}
+    ext.program_pipeline_info = Mock(return_value=info)
+    assert engine.pipeline_info() == info
+    with engine.open_episode() as ep:
+        ext.program_pipeline_info.assert_called_once_with(ep._live().program)
+        for rows, width in [(1, 1), (2, 4), (5, 16), (17, 32), (32, 32), (33, 64), (64, 64)]:
+            result = ep.step_decode(range(rows))
+            name, ctrl = ext.calls[-1]
+            assert (name, ctrl.batch_size, ctrl.active_batch) == (f"decode_b{width}", width, rows)
+            assert ctrl.tokens[:rows] == tuple(range(rows))
+            np.testing.assert_array_equal(result.logits.argmax(1), result.argmax)
+        ep.step_decode(range(17), bucket=64)
+        assert ext.calls[-1][0] == "decode_b64"
+        for bucket in (16, 24, 65):
+            with pytest.raises(ValueError, match="bucket"):
+                ep.step_decode(range(17), bucket=bucket)
+    assert ext.compile_program.call_count == 1
+    with engine.open_episode(max_batch=17, max_len=64) as ep:
+        ep.step_decode(range(17), bucket=32)
+        with pytest.raises(ValueError, match="bucket"):
+            ep.step_decode(range(17), bucket=64)
+        assert engine.pipeline_info(max_batch=17, max_len=64) == info
+        ext.program_pipeline_info.assert_called_with(ep._live().program)
+    assert ext.compile_program.call_count == 2
 
 
 def test_episode(tmp_path):
