@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from .engine import GenerationRequest, ServeEngine
+from .engine import BackendUnavailableError, GenerationRequest, ServeEngine
 
 _MAX_BODY = 16 << 20
 _ROUTES = {"/health": "GET", "/v1/models": "GET", "/v1/chat/completions": "POST",
@@ -315,6 +315,13 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._json(200, dict(meta, choices=choices, usage=usage))
 
+    def _send_error(self, status, envelope):
+        if self.streaming:
+            self._sse(envelope)
+            self._sse(None)
+        else:
+            self._json(status, envelope)
+
     def _handle(self):
         self.cancel = threading.Event()
         self.streaming = False
@@ -322,7 +329,17 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 self._route()
             except _RequestError as exc:
-                self._json(exc.status, exc.envelope())
+                self._send_error(exc.status, exc.envelope())
+            except ValueError as exc:
+                self._send_error(400, _RequestError(str(exc)).envelope())
+            except BackendUnavailableError as exc:
+                error = dict(message=str(exc), type="backend_unavailable", param=None,
+                             code="backend_unavailable")
+                for key in ("hint", "backend", "requirement"):
+                    value = getattr(exc, key)
+                    if value is not None:
+                        error[key] = value
+                self._send_error(503, {"error": error})
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 raise
             except Exception as exc:
@@ -331,12 +348,7 @@ class _Handler(BaseHTTPRequestHandler):
                     detail = detail[:1021] + "..."
                 message = (f"Generation failed: {detail}"
                            if detail else f"Generation failed ({type(exc).__name__})")
-                error = _RequestError(message, status=500).envelope()
-                if self.streaming:
-                    self._sse(error)
-                    self._sse(None)
-                else:
-                    self._json(500, error)
+                self._send_error(500, _RequestError(message, status=500).envelope())
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.cancel.set()
 

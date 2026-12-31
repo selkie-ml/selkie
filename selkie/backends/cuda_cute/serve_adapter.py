@@ -6,8 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from selkie.serve.engine import BackendUnavailableError, LogitsEngine
-from selkie.serve.tokenizer import load_tokenizer
+from selkie.serve.engine import BackendChecks, LogitsEngine
 
 
 def _unique(pairs):
@@ -236,34 +235,45 @@ class _CudaEngine(LogitsEngine):
 def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
                         served_model_name=None, tokenizer=None):
     """Load immutable local weights once. Each generator owns a distinct KV cache."""
+    checks = BackendChecks("cuda_cute", "CUDA")
     if quant not in ("auto", "bf16", "fp16"):
-        raise BackendUnavailableError("CUDA serving requires dense weights and --quant auto, bf16 or fp16")
-    try:
+        raise checks.error(f"does not support --quant {quant}", "--quant auto, bf16 or fp16",
+                           "Use --quant auto with a dense floating-point checkpoint.")
+    install = "Run `uv pip install 'selkie-ml[cuda]'` and select a CUDA-enabled PyTorch wheel."
+    with checks.require("cannot load PyTorch", "CUDA-enabled PyTorch (torch)", install):
         import torch
-    except (ImportError, OSError, RuntimeError) as exc:
-        raise BackendUnavailableError("install a CUDA-enabled PyTorch build for CUDA serving") from exc
-    try:
-        if not torch.version.cuda or not torch.cuda.is_available():
-            raise BackendUnavailableError("CUDA serving requires an NVIDIA GPU, driver and CUDA-enabled PyTorch")
-        path = Path(model_path)
-        config = json.loads((path / "config.json").read_bytes(), object_pairs_hook=_unique)
+
+        if not torch.version.cuda:
+            build = "ROCm" if getattr(torch.version, "hip", None) else "CPU-only"
+            raise checks.error(f"unavailable with {build} PyTorch", "a CUDA-enabled PyTorch build", install)
+    checks.detected += f", PyTorch CUDA {torch.version.cuda}"
+    with checks.require("device unavailable", "an NVIDIA GPU with a working CUDA driver",
+                        "Run `nvidia-smi` and check the NVIDIA driver and GPU access in Linux or WSL2."):
+        if not torch.cuda.is_available():
+            raise RuntimeError("torch.cuda.is_available() returned False")
+    path = Path(model_path)
+    config = checks.config(path, object_pairs_hook=_unique)
+    with checks.require(
+        f"cannot use config.json with model_type={config.get('model_type')!r}, "
+        f"architectures={config.get('architectures')!r}",
+        "a dense floating-point llama, qwen2 or qwen3 checkpoint with SiLU, full attention and full RoPE",
+        "Select a supported dense causal LM without quantization or sliding-window attention.",
+    ):
         decoder = _layout(config)
-        limit = config.get("max_position_embeddings", max_model_len)
-        if not 1 <= max_model_len <= limit:
-            raise ValueError(f"max_model_len must be between 1 and {limit}")
-        if quant == "auto":
-            quant = "bf16" if torch.cuda.is_bf16_supported() else "fp16"
-        if quant == "bf16" and not torch.cuda.is_bf16_supported():
-            raise ValueError("GPU does not support BF16, use --quant fp16")
+        checks.model_len(max_model_len, config.get("max_position_embeddings"))
+    if quant != "fp16":
+        with checks.require("cannot use BF16", "a GPU with BF16 support", "Use --quant fp16."):
+            bf16 = torch.cuda.is_bf16_supported()
+            if quant == "bf16" and not bf16:
+                raise ValueError("GPU does not support BF16")
+            quant = "bf16" if bf16 else "fp16"
+    if tokenizer is None:
+        tokenizer = checks.tokenizer(path)
+    checks.vocabulary(tokenizer, config["vocab_size"])
+    with checks.require(f"cannot load weights from {path}",
+                        "one .safetensors file or model.safetensors.index.json and all listed shards",
+                        "Check the shard names, tensor shapes and floating-point weights against config.json."):
         dtype = torch.bfloat16 if quant == "bf16" else torch.float16
-        if tokenizer is None:
-            tokenizer = load_tokenizer(model_path)
-        if not 0 < tokenizer.vocab_size <= config["vocab_size"]:
-            raise ValueError("tokenizer vocabulary does not fit the checkpoint embeddings")
         weights = _weights(torch, path, decoder.shapes, dtype, "cuda")
         return _CudaEngine(tokenizer, model_path, torch, decoder, weights, quant=quant,
                            max_model_len=max_model_len, served_model_name=served_model_name)
-    except BackendUnavailableError:
-        raise
-    except Exception as exc:
-        raise BackendUnavailableError(f"cannot load CUDA model from {model_path}: {exc}") from exc

@@ -818,6 +818,7 @@ def _hw_detect(args):
 
 def main(argv: list[str] | None = None, *, registry=None) -> int:
     from .numcheck.command import register_subparser
+    from .serve.engine import BackendUnavailableError
 
     argv = sys.argv[1:] if argv is None else argv
     json_errors = "--json" in argv
@@ -931,6 +932,12 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.run(args) or 0
+    except BackendUnavailableError as error:
+        if args.json:
+            _json({"error": error.to_dict()})
+        else:
+            print(f"{parser.prog} {args.command} failed — {error.format_user_message()}", file=sys.stderr)
+        return 1
     except (ValueError, TypeError, KeyError, PermissionError, OSError, ImportError,
             RuntimeError, OverflowError, ET.ParseError, json.JSONDecodeError) as error:
         if args.json:

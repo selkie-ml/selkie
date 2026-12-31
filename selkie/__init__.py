@@ -53,9 +53,56 @@ _NUMCHECK_BACKENDS = ("cuda", "cuda_cute", "tpu", "tpu_pallas", "metal4", "metal
                       "cpu_sme", "apple_ane")
 
 
+def _probe_backend_blocker(name, device):
+    """Explain failed discovery without importing SDKs or initializing devices."""
+    from importlib.util import find_spec
+    from pathlib import Path
+    import platform
+    from shutil import which
+
+    def installed(package):
+        try:
+            return find_spec(package) is not None
+        except (ImportError, OSError, ValueError):
+            return False
+
+    missing = []
+    if name == "metal4":
+        if platform.system() != "Darwin" or platform.machine() != "arm64":
+            return "requires Apple Silicon and macOS 26+"
+        major = platform.mac_ver()[0].partition(".")[0]
+        if not major.isdigit() or int(major) < 26:
+            missing.append("macOS 26+")
+        if not which("xcrun"):
+            missing.append("Xcode tools (xcrun)")
+        if not installed("mlx"):
+            missing.append("the mlx package")
+    elif name == "cuda_cute":
+        if not installed("torch"):
+            missing.append("CUDA-enabled PyTorch (torch)")
+        if not which("nvidia-smi"):
+            missing.append("nvidia-smi on PATH")
+        elif device.platform != "nvidia_cuda":
+            missing.append("an NVIDIA GPU visible to nvidia-smi")
+    elif name == "rocm_hip":
+        if platform.system() != "Linux":
+            return "requires Linux and a gfx942 GPU"
+        for path in ("/dev/kfd", "/usr/bin/hipcc"):
+            if not Path(path).exists():
+                missing.append(path)
+        if device.platform == "amd_rocm" and device.arch and device.arch.split(":")[0] != "gfx942":
+            missing.append(f"gfx942 GPU (found {device.arch})")
+    if missing:
+        return "requires " + ", ".join(missing)
+    return "device detection failed, check the GPU and driver"
+
+
 def _resolve_serve_engine(model, *, backend="auto", quant="auto", max_model_len=4096,
                           served_model_name=None, trust_model_dir=True, **kwargs):
     """Keep SDK imports behind explicit selection of a single local backend."""
+    from pathlib import Path
+    import platform
+
     from .serve.engine import BackendUnavailableError, EchoServeEngine
 
     if type(max_model_len) is not int or max_model_len <= 0:
@@ -63,28 +110,62 @@ def _resolve_serve_engine(model, *, backend="auto", quant="auto", max_model_len=
     options = dict(max_model_len=max_model_len, served_model_name=served_model_name)
     if backend == "echo":
         return EchoServeEngine(model, **options, **kwargs)
+    if backend not in ("auto", "metal4", "rocm_hip", "cuda_cute"):
+        raise BackendUnavailableError(
+            f"Unknown serving backend {backend!r}", backend=backend,
+            requirement="supported backend name (auto, metal4, cuda_cute, rocm_hip, or echo)",
+            hint="Use --backend auto, --backend metal4, --backend cuda_cute, --backend rocm_hip, "
+                 "or --backend echo for CPU smoke testing.")
+    if not trust_model_dir:
+        raise BackendUnavailableError(
+            "Only trusted local model directories are supported", backend=backend,
+            requirement="a trusted local model directory",
+            hint="Select a checkpoint you trust or use --backend echo without weights.")
+    detected = f"{platform.system()} {platform.machine()}"
+    directory = Path(model)
+    if not directory.is_dir():
+        reason = "is not a directory" if directory.exists() else "does not exist"
+        raise BackendUnavailableError(
+            f"Model path {model} {reason}. Use --backend echo for testing.", backend=backend,
+            detected=detected, requirement=f"local model directory at {model}",
+            hint="Pass a local Hugging Face checkpoint directory containing config.json, tokenizer.json, "
+                 "and safetensors weights, or run `selkie serve demo --backend echo` to smoke-test "
+                 "the OpenAI endpoint without weights.")
     if backend == "auto":
         from .hw_detect import detect_hardware
 
         device = detect_hardware()
+        name = getattr(device, "raw_name", "")
+        if name and name != platform.machine():
+            detected += f", {name}"
+        if device.platform:
+            detected += f", {device.platform}"
         backend = {"apple_silicon": "metal4", "amd_rocm": "rocm_hip",
                    "nvidia_cuda": "cuda_cute"}.get(device.platform)
         if backend is None or device.detection_failed:
             raise BackendUnavailableError(
-                "No supported accelerator detected. Check the driver or select "
-                "--backend metal4, --backend rocm_hip, --backend cuda_cute, "
-                "or --backend echo for testing.")
-    if backend not in ("metal4", "rocm_hip", "cuda_cute"):
-        raise BackendUnavailableError(f"Unknown serving backend {backend!r}")
-    if not trust_model_dir:
-        raise BackendUnavailableError("Only trusted local model directories are supported")
+                "No supported accelerator detected. Use --backend echo for CPU smoke testing.",
+                backend="auto", detected=detected,
+                requirement="a supported local serving accelerator (metal4, cuda_cute, or rocm_hip)",
+                details=[f"{name}: {_probe_backend_blocker(name, device)}"
+                         for name in ("metal4", "cuda_cute", "rocm_hip")],
+                hint="Run `selkie hw-detect` and `selkie doctor`.\n"
+                     "  Test without weights with `selkie serve demo --backend echo`.\n"
+                     "  Install the extra for your GPU with one of these commands\n"
+                     "    pip install 'selkie-ml[metal]'\n"
+                     "    pip install 'selkie-ml[cuda]'\n"
+                     "    pip install 'selkie-ml[rocm]'")
     try:
         adapter = import_module(f".backends.{backend}.serve_adapter", __name__)
         return adapter.create_serve_engine(model, quant=quant, **options, **kwargs)
     except BackendUnavailableError:
         raise
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
-        raise BackendUnavailableError(f"{backend} unavailable — {exc}") from exc
+        raise BackendUnavailableError(
+            f"Could not start {backend}", backend=backend, detected=detected,
+            requirement=f"working {backend} runtime and compatible local checkpoint",
+            details=(" ".join(str(exc).split())[:512],),
+            hint="Run `selkie hw-detect` and `selkie doctor`, then check the checkpoint files.") from exc
 
 
 def _dispatch_numcheck_backend(backend, *, args, names, output, repro_text=None):

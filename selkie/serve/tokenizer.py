@@ -415,6 +415,11 @@ def load_tokenizer(model_dir: str | Path) -> Tokenizer:
         path = root / filename
         if optional and not path.exists():
             return {}
+        if not optional and not path.is_file():
+            raise FileNotFoundError(
+                f"Missing {path}. A local Hugging Face checkpoint needs config.json, tokenizer.json "
+                "and safetensors weights. tokenizer_config.json is optional. "
+                "Use --backend echo to skip loading weights and tokenizers.")
         doc = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(doc, dict):
             raise ValueError(f"Expected an object in {path}")

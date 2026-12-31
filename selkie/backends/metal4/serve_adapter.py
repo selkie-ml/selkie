@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-import json
+import importlib.util
 import platform
 import sys
 from pathlib import Path
 
-from selkie.serve.engine import BackendUnavailableError, LogitsEngine
-from selkie.serve.tokenizer import load_tokenizer
+from selkie.serve.engine import BackendChecks, LogitsEngine
+
+
+def _host():
+    host = f"{platform.system()} {platform.machine()}"
+    if sys.platform == "darwin" and (version := platform.mac_ver()[0]):
+        host += f", macOS {version}"
+    return host
 
 
 class _MetalEngine(LogitsEngine):
@@ -45,40 +51,56 @@ class _MetalEngine(LogitsEngine):
 def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
                         served_model_name=None, tokenizer=None):
     """Load indexed Qwen4 weights and use the native autoregressive path."""
+    checks = BackendChecks("metal4", "Metal 4", _host())
     codec = {"auto": "q4_g64", "q4": "q4_g64"}.get(quant, quant)
     if codec not in ("bf16", "q4_g64"):
-        raise BackendUnavailableError("Metal 4 supports auto, bf16, q4 or q4_g64")
+        raise checks.error(f"does not support --quant {quant}", "--quant auto, bf16, q4 or q4_g64",
+                           "Use --quant auto for Q4 or --quant bf16.")
     if sys.platform != "darwin" or platform.machine() != "arm64":
-        raise BackendUnavailableError(
-            "Metal 4 requires Apple Silicon (darwin/arm64), macOS 26+ and the Xcode SDK")
-    try:
+        raise checks.error(
+            "requires Apple Silicon", "macOS 26+ on Apple Silicon (darwin/arm64) with Xcode",
+            "Use --backend cuda_cute on NVIDIA Linux, --backend rocm_hip on AMD MI300X Linux, "
+            "or `selkie serve demo --backend echo` for CPU testing.")
+    directory = Path(model_path)
+    raw = checks.config(directory)
+    with checks.require("cannot read the model layout in config.json", "a qwen4* checkpoint",
+                        "Use a Qwen4 checkpoint with a valid text configuration."):
+        config = raw.get("text_config", raw)
+        family = config.get("model_type", raw.get("model_type"))
+        if not isinstance(family, str) or not family.startswith("qwen4"):
+            raise checks.error(f"found model_type={family!r} in config.json", "a qwen4* checkpoint",
+                               "Select a Qwen4 model directory.")
+        limit = min(4096, config.get("max_len", 4096), config.get("max_position_embeddings", 4096))
+        checks.model_len(max_model_len, limit)
+    index = directory / "model.safetensors.index.json"
+    if not index.is_file():
+        raise checks.error(f"cannot find {index}", index.name,
+                           "Restore the Qwen4 safetensors index and all matching text shards.")
+    install = "Run `uv pip install 'selkie-ml[metal]'`."
+    with checks.require("cannot find MLX", "mlx", install):
+        if importlib.util.find_spec("mlx") is None:
+            raise ModuleNotFoundError("Missing mlx")
+    with checks.require("extension unavailable", "a working Metal 4 device and native extension",
+                        "Use macOS 26+ with Metal 4 and run `xcode-select --install`. "
+                        "For shader version errors, run `export SELKIE_METAL_LANG_VERSION=4.0` and retry."):
         from .build_ext import load_metal4_ext
         from .qwen4_plan import Qwen4NativeMetal4Engine, load_qwen4_native_weights
 
-        directory = Path(model_path)
-        raw = json.loads((directory / "config.json").read_text())
-        config = raw.get("text_config", raw)
-        family = config.get("model_type", raw.get("model_type"))
-        if family and not family.startswith("qwen4"):
-            raise ValueError(f"unsupported model type {family}")
-        if not (directory / "model.safetensors.index.json").is_file():
-            raise ValueError("missing model.safetensors.index.json")
-        limit = min(4096, config.get("max_len", 4096), config.get("max_position_embeddings", 4096))
-        if not 1 <= max_model_len <= limit:
-            raise ValueError(f"max_model_len must be between 1 and {limit}")
         ext = load_metal4_ext()
-        if not ext.device_info()["supports_metal4"] or ext.is_quarantined():
-            raise RuntimeError("Metal 4 device unavailable or quarantined")
-        if tokenizer is None:
-            tokenizer = load_tokenizer(directory)
+        if not ext.device_info()["supports_metal4"]:
+            raise RuntimeError("Device does not support Metal 4")
+        if ext.is_quarantined():
+            raise RuntimeError("Metal 4 device is quarantined")
+    if tokenizer is None:
+        tokenizer = checks.tokenizer(directory)
+    # The weight reader otherwise treats a broken MLX install as a NumPy fallback.
+    with checks.require("cannot load MLX", "mlx.core", install):
+        importlib.import_module("mlx.core")
+    with checks.require(f"cannot load Qwen4 weights from {directory}",
+                        "model.safetensors.index.json and matching safetensors shards",
+                        "Check that all Qwen4 text shards listed in the index are present and intact."):
         weights = load_qwen4_native_weights(directory, ext=ext, codec=codec)
-        if tokenizer.vocab_size > weights.config.vocab:
-            raise ValueError("tokenizer vocabulary exceeds the checkpoint embeddings")
+        checks.vocabulary(tokenizer, weights.config.vocab)
         native = Qwen4NativeMetal4Engine(weights, ext=ext)
         return _MetalEngine(tokenizer, model_path, native, quant=codec,
                             max_model_len=max_model_len, served_model_name=served_model_name)
-    except Exception as exc:
-        raise BackendUnavailableError(
-            f"Cannot load Metal 4 model (requires the native Metal 4 extension built with Xcode "
-            f"on macOS 26+ and indexed local Qwen4 weights): {exc}"
-        ) from exc

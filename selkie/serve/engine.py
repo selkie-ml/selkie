@@ -1,17 +1,19 @@
 """One generation loop for local autoregressive decoders and the test backend."""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+import json
 import math
 from pathlib import Path
+import platform
 import threading
 import time
 from typing import Generator, Iterator, Protocol, Sequence
 
 import numpy as np
 
-from .tokenizer import EchoTokenizer, StreamDecoder, Tokenizer
+from .tokenizer import EchoTokenizer, StreamDecoder, Tokenizer, load_tokenizer
 
 
 class EngineError(RuntimeError):
@@ -20,6 +22,93 @@ class EngineError(RuntimeError):
 
 class BackendUnavailableError(EngineError):
     """Hardware, runtime or checkpoint is unavailable or unsupported."""
+
+    def __init__(self, message: str, *, backend: str | None = None, requirement: str | None = None,
+                 hint: str | None = None, detected: str | None = None, details: Sequence[str] = ()):
+        super().__init__(message)
+        self.backend = backend
+        self.requirement = requirement
+        self.hint = hint
+        self.detected = detected
+        self.details = tuple(line for line in details if line.strip())
+
+    def format_user_message(self) -> str:
+        lines = [str(self)]
+        for label, value in (("Backend", self.backend), ("Detected", self.detected),
+                             ("Requirement", self.requirement)):
+            if value:
+                lines.append(f"{label}: {value}")
+        if self.details:
+            lines.append("Details:")
+            lines.extend(f"  - {line}" for line in self.details)
+        if self.hint:
+            lines.append(f"Hint: {self.hint}")
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict:
+        return dict(message=str(self), type="backend_unavailable", backend=self.backend,
+                    requirement=self.requirement, detected=self.detected, hint=self.hint,
+                    details=list(self.details))
+
+
+class BackendChecks:
+    """Attach backend and host context to failures during local model loading."""
+
+    def __init__(self, backend, label, detected=None):
+        self.backend = backend
+        self.label = label
+        self.detected = detected or f"{platform.system()} {platform.machine()}"
+
+    def error(self, message, requirement, hint, *, details=()):
+        return BackendUnavailableError(f"{self.label} {message}", backend=self.backend,
+                                       requirement=requirement, detected=self.detected,
+                                       hint=hint, details=details)
+
+    @contextmanager
+    def require(self, message, requirement, hint):
+        try:
+            yield
+        except BackendUnavailableError:
+            raise
+        except Exception as exc:
+            detail = " ".join(str(exc).split())[:512]
+            raise self.error(message, requirement, hint, details=(detail,)) from exc
+
+    def config(self, directory, **options):
+        path = directory / "config.json"
+        with self.require(f"cannot read {path}", "config.json",
+                          "Use a local Hugging Face checkpoint with a valid config.json."):
+            config = json.loads(path.read_bytes(), **options)
+            if not isinstance(config, dict):
+                raise ValueError("Expected a JSON object")
+            return config
+
+    def tokenizer(self, directory):
+        path = directory / "tokenizer.json"
+        hint = "Restore the matching tokenizer.json in the checkpoint directory."
+        try:
+            return load_tokenizer(directory)
+        except FileNotFoundError as exc:
+            raise self.error(f"cannot find {path}", "tokenizer.json", hint) from exc
+        except (ValueError, OSError) as exc:
+            raise self.error(f"cannot load {path}", "tokenizer.json", hint, details=(str(exc),)) from exc
+
+    def vocabulary(self, tokenizer, size):
+        if not 0 < tokenizer.vocab_size <= size:
+            raise self.error("tokenizer vocabulary does not fit the checkpoint embeddings",
+                             "matching tokenizer.json", "Use the tokenizer from the same checkpoint.")
+
+    def model_len(self, length, limit):
+        if type(length) is not int or length < 1:
+            raise self.error(f"cannot use --max-model-len {length}", "a positive integer max_model_len",
+                             "Pass a positive integer to --max-model-len.")
+        if limit is None:
+            return
+        if type(limit) is not int or limit < 1:
+            raise ValueError("Expected a positive integer context limit in config.json")
+        if length > limit:
+            raise self.error(f"cannot use --max-model-len {length}", f"max_model_len between 1 and {limit}",
+                             f"Use --max-model-len {limit} or a smaller positive integer.")
 
 
 @dataclass(frozen=True)

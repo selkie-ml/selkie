@@ -2,22 +2,20 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 
-from selkie.serve.engine import BackendUnavailableError, LogitsEngine
-from selkie.serve.tokenizer import load_tokenizer
+from selkie.serve.engine import BackendChecks, LogitsEngine
 
 
-def _checkpoint_shape(directory, max_model_len):
+def _checkpoint_shape(directory, max_model_len, checks=None):
     from .real_model import MODELS
 
-    path = directory / "config.json"
-    config = json.loads(path.read_text()) if path.is_file() else {}
+    checks = checks or BackendChecks("rocm_hip", "ROCm HIP")
+    config = checks.config(directory)
     matches = []
     for name, shape in MODELS.items():
         family = "qwen3_moe" if shape.experts else "qwen3" if shape.qk_norm else "llama"
@@ -43,12 +41,21 @@ def _checkpoint_shape(directory, max_model_len):
         if directory.name in (name, shape.folder) or config.get("architectures") or fields.keys() & config.keys():
             matches.append(shape)
     if len(matches) != 1 or config.get("rope_scaling") or config.get("use_sliding_window"):
-        raise ValueError(f"expected an unscaled BF16 checkpoint for one of {', '.join(MODELS)}")
+        raise ValueError(f"Unsupported checkpoint in config.json with model_type={config.get('model_type')!r}, "
+                         f"architectures={config.get('architectures')!r}, hidden_size={config.get('hidden_size')!r}")
     # The prefill grid uses one y block per prompt token.
     limit = min(65535, config.get("max_position_embeddings", 40960 if matches[0].qk_norm else 8192))
-    if not 1 <= max_model_len <= limit:
-        raise ValueError(f"max_model_len must be between 1 and {limit}")
+    checks.model_len(max_model_len, limit)
     return matches[0]
+
+
+def _check_driver_paths(checks):
+    if not Path("/usr/bin/hipcc").exists():
+        raise checks.error("compiler missing", "/usr/bin/hipcc",
+                           "Install the ROCm toolkit with hipcc at /usr/bin/hipcc.")
+    if not Path("/dev/kfd").exists():
+        raise checks.error("kernel device missing", "/dev/kfd",
+                           "Load the AMD kernel driver and check video and render group permissions.")
 
 
 class _HipEngine(LogitsEngine):
@@ -93,35 +100,52 @@ class _HipEngine(LogitsEngine):
 def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
                         served_model_name=None, tokenizer=None):
     """Load BF16 safetensors once, optionally packing projections to group-64 Q4."""
+    checks = BackendChecks("rocm_hip", "ROCm HIP")
     codec = {"auto": "bf16", "q4": "q4_g64"}.get(quant, quant)
     if codec not in ("bf16", "q4_g64"):
-        raise BackendUnavailableError("ROCm HIP supports auto, bf16, q4 or q4_g64")
+        raise checks.error(f"does not support --quant {quant}", "--quant auto, bf16, q4 or q4_g64",
+                           "Use --quant auto for BF16 or --quant q4 for group-64 Q4.")
     if sys.platform != "linux":
-        raise BackendUnavailableError("ROCm HIP requires Linux, a gfx942 GPU and /usr/bin/hipcc")
-    try:
-        from .real_model import LiveHipGraphDriver, SafetensorsShardReader, Weights, _storage
+        raise checks.error(
+            "requires Linux", "Linux with an AMD gfx942 GPU",
+            "Use --backend metal4 on Apple Silicon, --backend cuda_cute on NVIDIA Linux, "
+            "or `selkie serve demo --backend echo` for CPU testing.")
+    directory = Path(model_path)
+    if not directory.is_dir():
+        raise checks.error(f"cannot open {directory}", "a local model directory",
+                           "Pass a Hugging Face checkpoint directory with config.json and BF16 weights.")
+    with checks.require("cannot load the runtime", "ROCm HIP runtime", "Install the ROCm toolkit."):
+        from .real_model import MODELS, LiveHipGraphDriver, SafetensorsShardReader, Weights, _storage
 
-        directory = Path(model_path)
-        if not directory.is_dir():
-            raise ValueError("expected a local BF16 safetensors model directory")
-        shape = _checkpoint_shape(directory, max_model_len)
-        with ExitStack() as resources:
-            with SafetensorsShardReader(directory) as reader:
-                if tokenizer is None:
-                    tokenizer = load_tokenizer(directory)
-                if tokenizer.vocab_size > shape.vocab:
-                    raise ValueError("tokenizer vocabulary exceeds the checkpoint embeddings")
-                driver = resources.enter_context(LiveHipGraphDriver())
-                arch = driver.info()["gcnArchName"]
+    with checks.require("cannot use the checkpoint layout in config.json",
+                        f"llama, qwen3 or qwen3_moe with one of these shapes: {', '.join(MODELS)}",
+                        "Select an unscaled BF16 checkpoint with full attention."):
+        shape = _checkpoint_shape(directory, max_model_len, checks)
+    with ExitStack() as resources, checks.require(
+        f"cannot load weights from {directory}",
+        "one BF16 .safetensors file or model.safetensors.index.json and all listed shards",
+        "Check the BF16 weights and shard index against config.json.",
+    ):
+        with SafetensorsShardReader(directory) as reader:
+            if tokenizer is None:
+                tokenizer = checks.tokenizer(directory)
+            checks.vocabulary(tokenizer, shape.vocab)
+            with checks.require("cannot initialize the GPU", "ROCm toolkit and a working AMD driver",
+                                "Check /usr/bin/hipcc and /dev/kfd access for the video and render groups."):
+                _check_driver_paths(checks)
+                try:
+                    driver = resources.enter_context(LiveHipGraphDriver())
+                    arch = driver.info()["gcnArchName"]
+                except (OSError, RuntimeError):
+                    _check_driver_paths(checks)
+                    raise
+                checks.detected += f", gcnArchName={arch}"
                 if arch.split(":")[0] != "gfx942":
-                    raise ValueError(f"expected gfx942, found {arch}")
-                receipt = {}
-                alloc, _ = resources.enter_context(_storage(driver, receipt))
-                weights = Weights(driver, alloc, reader, shape, codec, 0, receipt)
-            return _HipEngine(tokenizer, model_path, driver, weights, resources,
-                              quant=codec, max_model_len=max_model_len,
-                              served_model_name=served_model_name)
-    except Exception as exc:
-        raise BackendUnavailableError(
-            f"Cannot load ROCm HIP model (requires gfx942, /usr/bin/hipcc and local BF16 weights): {exc}"
-        ) from exc
+                    raise checks.error(f"found GPU {arch}", "a gfx942 GPU",
+                                       "Select an AMD MI300X (gfx942) device.")
+            receipt = {}
+            alloc, _ = resources.enter_context(_storage(driver, receipt))
+            weights = Weights(driver, alloc, reader, shape, codec, 0, receipt)
+        return _HipEngine(tokenizer, model_path, driver, weights, resources,
+                          quant=codec, max_model_len=max_model_len,
+                          served_model_name=served_model_name)

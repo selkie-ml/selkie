@@ -1,12 +1,18 @@
 """Local serving contracts. No checkpoint downloads or accelerator required."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from http.client import HTTPConnection
+import importlib.util
 import json
 import os
+from pathlib import Path
+import platform
+import shutil
 import socket
+import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -107,8 +113,11 @@ def test_templates():
 
 
 def test_tokenizer_errors(tmp_path):
-    with pytest.raises(FileNotFoundError, match="tokenizer.json"):
+    with pytest.raises(FileNotFoundError, match="tokenizer.json") as missing:
         load_tokenizer(tmp_path)
+    for term in (str(tmp_path / "tokenizer.json"), "config.json", "safetensors",
+                 "tokenizer_config.json", "--backend echo"):
+        assert term in str(missing.value)
     for text in ("{", "[]", "{}", '{"model":{"type":"BPE","vocab":[]}}'):
         (tmp_path / "tokenizer.json").write_text(text)
         with pytest.raises(ValueError, match="Malformed tokenizer"):
@@ -221,7 +230,9 @@ class _Client:
             if status == 405:
                 assert "OPTIONS" in resp.headers["Allow"]
             obj = json.loads(raw)
-            if status >= 400:
+            if status == 503:
+                assert {"message", "type", "param", "code"} <= obj["error"].keys()
+            elif status >= 400:
                 assert set(obj["error"]) == {"message", "type", "param", "code"}
             return obj
         finally:
@@ -404,6 +415,40 @@ def test_disconnect():
         assert finished.wait(3) and engine.cancel.is_set()
 
 
+def test_backend_error():
+    plain = BackendUnavailableError("msg")
+    assert isinstance(plain, RuntimeError) and plain.args == ("msg",)
+    assert str(plain) == plain.format_user_message() == "msg"
+    assert plain.to_dict() == dict(message="msg", type="backend_unavailable", backend=None,
+                                   requirement=None, detected=None, hint=None, details=[])
+    error = BackendUnavailableError("No GPU", backend="auto", detected="Linux", requirement="GPU",
+                                    hint="Check the driver", details=["one", "", "  ", "two"])
+    assert str(error) == "No GPU" and error.details == ("one", "two")
+    assert error.format_user_message().splitlines() == [
+        "No GPU", "Backend: auto", "Detected: Linux", "Requirement: GPU",
+        "Details:", "  - one", "  - two", "Hint: Check the driver"]
+    assert "Traceback" not in error.format_user_message()
+    assert json.loads(json.dumps(error.to_dict())) == dict(
+        message="No GPU", type="backend_unavailable", backend="auto", detected="Linux",
+        requirement="GPU", hint="Check the driver", details=["one", "two"])
+
+
+def test_cli_backend_error(tmp_path, capsys):
+    args = ["serve", str(tmp_path / "missing")]
+    assert cli.main(args) == 1
+    output = capsys.readouterr()
+    assert not output.out and "Traceback" not in output.err
+    for term in ("serve failed", args[1], "Backend: auto", "Requirement:", "Hint:", "--backend echo"):
+        assert term in output.err
+    assert cli.main([*args, "--json"]) == 1
+    output = capsys.readouterr()
+    assert not output.err and "Traceback" not in output.out
+    error = json.loads(output.out)["error"]
+    assert error["type"] == "backend_unavailable" and error["backend"] == "auto"
+    assert args[1] in error["message"] and args[1] in error["requirement"]
+    assert error["detected"] and error["details"] == [] and "--backend echo" in error["hint"]
+
+
 def test_cli(monkeypatch):
     seen = {}
 
@@ -425,13 +470,91 @@ def test_cli(monkeypatch):
     (cuda, "cuda_cute", "nvidia_cuda"),
 ])
 def test_adapter_and_dispatch(adapter, name, platform, tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch", None)
     with pytest.raises(BackendUnavailableError, match="Metal 4|ROCm HIP|CUDA"):
         adapter.create_serve_engine(tmp_path)
     monkeypatch.setattr(hw_detect, "detect_hardware", lambda: hw_detect.HardwareProbeResult(platform=platform))
     monkeypatch.setattr(adapter, "create_serve_engine", lambda path, **kw: (path, kw))
     args = dict(quant="bf16", max_model_len=1024, served_model_name="served")
-    assert selkie._resolve_serve_engine("local", **args) == ("local", args)
-    assert selkie._resolve_serve_engine("local", backend=name, **args) == ("local", args)
+    assert selkie._resolve_serve_engine(tmp_path, **args) == (tmp_path, args)
+    assert selkie._resolve_serve_engine(tmp_path, backend=name, **args) == (tmp_path, args)
+
+
+def test_serve_preflight(tmp_path, monkeypatch):
+    monkeypatch.setattr(hw_detect, "detect_hardware", lambda: pytest.fail("premature discovery"))
+    path = tmp_path / "model"
+    for backend, reason in (("auto", "does not exist"), ("metal4", "not a directory")):
+        with pytest.raises(BackendUnavailableError, match="--backend echo") as caught:
+            selkie._resolve_serve_engine(path, backend=backend)
+        error = caught.value
+        assert reason in str(error) and str(path) in str(error)
+        assert error.backend == backend and error.detected
+        assert error.requirement == f"local model directory at {path}"
+        assert "selkie serve demo --backend echo" in error.hint
+        path.touch()
+    for kwargs, requirement in ((dict(backend="bad"), "supported backend name"),
+                                (dict(trust_model_dir=False), "trusted local")):
+        with pytest.raises(BackendUnavailableError) as caught:
+            selkie._resolve_serve_engine(path, **kwargs)
+        assert requirement in caught.value.requirement and caught.value.hint
+
+
+def test_auto_backend_blockers(tmp_path, monkeypatch):
+    device = hw_detect.HardwareProbeResult(platform="host_cpu", raw_name="Test CPU")
+    monkeypatch.setattr(hw_detect, "detect_hardware", lambda: device)
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda path: str(path) not in ("/dev/kfd", "/usr/bin/hipcc")
+                        and exists(path))
+    monkeypatch.setattr(selkie, "import_module", lambda *args: pytest.fail("imported adapter"))
+    with pytest.raises(BackendUnavailableError, match="--backend echo") as caught:
+        selkie._resolve_serve_engine(tmp_path)
+    error = caught.value
+    assert error.backend == "auto" and "Test CPU" in error.detected and "host_cpu" in error.detected
+    assert "accelerator" in error.requirement
+    assert [line.split(":")[0] for line in error.details] == ["metal4", "cuda_cute", "rocm_hip"]
+    for term in ("Apple Silicon", "torch", "nvidia-smi", "/dev/kfd", "/usr/bin/hipcc"):
+        assert term in " ".join(error.details)
+    for term in ("selkie hw-detect", "selkie doctor", "selkie serve demo --backend echo",
+                 "selkie-ml[metal]", "selkie-ml[cuda]", "selkie-ml[rocm]"):
+        assert term in error.hint
+
+    device = hw_detect.HardwareProbeResult(platform="amd_rocm", arch="gfx90a", detection_failed=True)
+
+    def broken_spec(name):
+        raise ValueError("missing module spec")
+
+    monkeypatch.setattr(importlib.util, "find_spec", broken_spec)
+    with pytest.raises(BackendUnavailableError) as caught:
+        selkie._resolve_serve_engine(tmp_path)
+    assert "torch" in caught.value.details[1] and "gfx90a" in caught.value.details[2]
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(platform, "mac_ver", lambda: ("15.0", (), ""))
+    blocker = selkie._probe_backend_blocker("metal4", device)
+    assert all(term in blocker for term in ("macOS 26", "xcrun", "mlx"))
+
+
+def test_auto_adapter_failure(tmp_path, monkeypatch):
+    device = hw_detect.HardwareProbeResult(platform="nvidia_cuda", raw_name="Test GPU")
+    monkeypatch.setattr(hw_detect, "detect_hardware", lambda: device)
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(cuda, "create_serve_engine", fail)
+    failure = BackendUnavailableError("Specific failure", backend="cuda_cute")
+    with pytest.raises(BackendUnavailableError) as caught:
+        selkie._resolve_serve_engine(tmp_path)
+    assert caught.value is failure
+    failure = ImportError("Missing library")
+    with pytest.raises(BackendUnavailableError) as caught:
+        selkie._resolve_serve_engine(tmp_path)
+    error = caught.value
+    assert error.backend == "cuda_cute" and "Test GPU" in error.detected
+    assert error.requirement and error.hint and "Missing library" in error.details
 
 
 def test_no_implicit_echo(monkeypatch):
@@ -464,6 +587,152 @@ def test_startup_and_close(monkeypatch, capsys):
     banner = capsys.readouterr().out
     assert "127.0.0.1:12345" in banner and "curl" in banner and "keep-private" not in banner
     assert closed == [True]
+
+
+def _adapter_error(adapter, path, *terms, **options):
+    with pytest.raises(BackendUnavailableError) as caught:
+        adapter.create_serve_engine(path, **options)
+    error = caught.value
+    assert error.backend == {metal: "metal4", cuda: "cuda_cute", hip: "rocm_hip"}[adapter]
+    assert error.detected and error.requirement and error.hint
+    message = error.format_user_message()
+    assert "Traceback" not in message
+    for term in terms:
+        assert term in message
+    return error
+
+
+@pytest.mark.parametrize("adapter,choices", [
+    (metal, ("auto", "bf16", "q4", "q4_g64")), (hip, ("auto", "bf16", "q4", "q4_g64")),
+    (cuda, ("auto", "bf16", "fp16")),
+])
+def test_unsupported_quant(adapter, choices, tmp_path):
+    _adapter_error(adapter, tmp_path, "--quant nvfp4", *choices, quant="nvfp4")
+
+
+def test_metal_requirements(tmp_path, monkeypatch):
+    from selkie.backends.metal4 import build_ext, qwen4_plan
+
+    monkeypatch.setattr(metal, "sys", SimpleNamespace(platform="linux"))
+    _adapter_error(metal, tmp_path, "Apple Silicon", "--backend cuda_cute", "--backend echo")
+    monkeypatch.setattr(metal, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(platform, "mac_ver", lambda: ("26.1", (), ""))
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    _adapter_error(metal, tmp_path, "arm64", "macOS 26.1")
+    monkeypatch.setattr(platform, "machine", lambda: "arm64")
+    _adapter_error(metal, tmp_path, str(tmp_path / "config.json"))
+    (tmp_path / "config.json").write_text("{")
+    _adapter_error(metal, tmp_path, "config.json", "line 1")
+    _write(tmp_path, "config.json", dict(model_type="llama"))
+    _adapter_error(metal, tmp_path, "llama", "qwen4*", "config.json")
+    _write(tmp_path, "config.json", dict(text_config=dict(model_type="qwen4_text")))
+    _adapter_error(metal, tmp_path, "--max-model-len 4096", max_model_len=5000)
+    _adapter_error(metal, tmp_path, "model.safetensors.index.json")
+    _write(tmp_path, "model.safetensors.index.json", {"weight_map": {"w": "model.safetensors"}})
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    _adapter_error(metal, tmp_path, "mlx", "pip install 'selkie-ml[metal]'")
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+
+    def build_failure():
+        raise RuntimeError("Compilation failed\n  version unsupported")
+
+    monkeypatch.setattr(build_ext, "load_metal4_ext", build_failure)
+    _adapter_error(metal, tmp_path, "Compilation failed version unsupported", "xcode-select --install",
+                   "macOS 26+", "SELKIE_METAL_LANG_VERSION=4.0")
+    ext = SimpleNamespace(device_info=lambda: {"supports_metal4": False})
+    monkeypatch.setattr(build_ext, "load_metal4_ext", lambda: ext)
+    _adapter_error(metal, tmp_path, "does not support Metal 4", "xcode-select --install")
+    ext.device_info = lambda: {"supports_metal4": True}
+    ext.is_quarantined = lambda: True
+    _adapter_error(metal, tmp_path, "quarantined", "SELKIE_METAL_LANG_VERSION=4.0")
+    ext.is_quarantined = lambda: False
+    assert _adapter_error(metal, tmp_path, "tokenizer.json").requirement == "tokenizer.json"
+    monkeypatch.setitem(sys.modules, "mlx.core", None)
+    _adapter_error(metal, tmp_path, "mlx.core", "pip install 'selkie-ml[metal]'", tokenizer=EchoTokenizer())
+    monkeypatch.setitem(sys.modules, "mlx.core", SimpleNamespace())
+
+    def missing_shard(path, **options):
+        raise FileNotFoundError(path / "model.safetensors")
+
+    monkeypatch.setattr(qwen4_plan, "load_qwen4_native_weights", missing_shard)
+    _adapter_error(metal, tmp_path, str(tmp_path / "model.safetensors"), "shards", tokenizer=EchoTokenizer())
+
+
+def test_cuda_requirements(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch", None)
+    _adapter_error(cuda, tmp_path, "pip install 'selkie-ml[cuda]'", "CUDA-enabled PyTorch wheel")
+    torch = SimpleNamespace(version=SimpleNamespace(cuda=None), float16=object(), float32=object(),
+                            bfloat16=object(), cuda=SimpleNamespace(is_available=lambda: False))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    _adapter_error(cuda, tmp_path, "CPU-only", "CUDA-enabled PyTorch")
+    torch.version.cuda = "12.4"
+    _adapter_error(cuda, tmp_path, "nvidia-smi", "WSL2", "NVIDIA", "12.4")
+    torch.cuda.is_available = lambda: True
+    _adapter_error(cuda, tmp_path, str(tmp_path / "config.json"))
+    (tmp_path / "config.json").write_text("{")
+    _adapter_error(cuda, tmp_path, "config.json", "line 1")
+    _write(tmp_path, "config.json", dict(model_type="unsupported"))
+    _adapter_error(cuda, tmp_path, "unsupported", "llama", "qwen2", "qwen3", "SiLU", "full RoPE")
+    config = dict(model_type="llama", num_hidden_layers=1, hidden_size=8, num_attention_heads=2,
+                  intermediate_size=16, vocab_size=512, rms_norm_eps=1e-6, max_position_embeddings=4096)
+    _write(tmp_path, "config.json", dict(config, architectures=["OtherForCausalLM"]))
+    _adapter_error(cuda, tmp_path, "OtherForCausalLM", "dense floating-point")
+    _write(tmp_path, "config.json", dict(config, use_sliding_window=True))
+    _adapter_error(cuda, tmp_path, "full attention")
+    _write(tmp_path, "config.json", config)
+    _adapter_error(cuda, tmp_path, "--max-model-len 4096", max_model_len=8192)
+    torch.cuda.is_bf16_supported = lambda: False
+    _adapter_error(cuda, tmp_path, "--quant fp16", quant="bf16")
+    assert _adapter_error(cuda, tmp_path, "tokenizer.json").requirement == "tokenizer.json"
+    _write(tmp_path, "tokenizer.json", {})
+    _adapter_error(cuda, tmp_path, "Malformed tokenizer")
+    _write(tmp_path, "tokenizer.json", dict(model=dict(type="BPE", vocab={"a": 0})))
+    _adapter_error(cuda, tmp_path, ".safetensors", "model.safetensors.index.json")
+    _write(tmp_path, "model.safetensors.index.json", {"weight_map": {}})
+    _adapter_error(cuda, tmp_path, "weight index does not match")
+
+
+def test_rocm_requirements(tmp_path, monkeypatch):
+    from selkie.backends.rocm_hip import real_model
+
+    monkeypatch.setattr(hip, "sys", SimpleNamespace(platform="darwin"))
+    _adapter_error(hip, tmp_path, "Linux", "--backend metal4", "--backend echo")
+    monkeypatch.setattr(hip, "sys", SimpleNamespace(platform="linux"))
+    _adapter_error(hip, tmp_path / "missing", "local model directory")
+    _adapter_error(hip, tmp_path, str(tmp_path / "config.json"))
+    (tmp_path / "config.json").write_text("{")
+    _adapter_error(hip, tmp_path, "config.json", "line 1")
+    _write(tmp_path, "config.json", dict(model_type="unsupported"))
+    _adapter_error(hip, tmp_path, "unsupported", "llama", "qwen3", "qwen3_moe",
+                   "Llama-3-8B", "Qwen3-8B", "Qwen3-30B-A3B")
+    _write(tmp_path, "config.json", dict(model_type="qwen3", hidden_size=32))
+    _adapter_error(hip, tmp_path, "hidden_size=32", "Qwen3-8B")
+    _write(tmp_path, "config.json", dict(model_type="qwen3"))
+    _adapter_error(hip, tmp_path, "--max-model-len", max_model_len=0)
+    _adapter_error(hip, tmp_path, ".safetensors", "model.safetensors.index.json")
+    monkeypatch.setattr(real_model, "SafetensorsShardReader", lambda path: nullcontext())
+    assert _adapter_error(hip, tmp_path, "tokenizer.json").requirement == "tokenizer.json"
+    _write(tmp_path, "tokenizer.json", dict(model=dict(type="BPE", vocab={"a": 0})))
+
+    exists = Path.exists
+    paths = {"/usr/bin/hipcc": False, "/dev/kfd": False}
+    monkeypatch.setattr(Path, "exists", lambda path: paths[str(path)] if str(path) in paths else exists(path))
+    monkeypatch.setattr(real_model, "LiveHipGraphDriver", lambda: pytest.fail("premature driver load"))
+    _adapter_error(hip, tmp_path, "/usr/bin/hipcc", "ROCm toolkit")
+    paths["/usr/bin/hipcc"] = True
+    _adapter_error(hip, tmp_path, "/dev/kfd", "kernel driver", "video", "render")
+    paths["/dev/kfd"] = True
+    driver = SimpleNamespace(info=lambda: {"gcnArchName": "gfx90a:sramecc+"})
+    monkeypatch.setattr(real_model, "LiveHipGraphDriver", lambda: nullcontext(driver))
+    error = _adapter_error(hip, tmp_path, "gfx942", "gfx90a:sramecc+")
+    assert "gcnArchName=gfx90a:sramecc+" in error.detected
+
+    def driver_failure():
+        paths["/dev/kfd"] = False
+        raise OSError("cannot open device")
+
+    monkeypatch.setattr(real_model, "LiveHipGraphDriver", driver_failure)
+    assert _adapter_error(hip, tmp_path, "kernel driver").requirement == "/dev/kfd"
 
 
 def test_metal_episodes():
@@ -526,6 +795,32 @@ def test_checkpoint_selection(tmp_path):
     _write(tmp_path, "config.json", dict(config, model_type="unsupported"))
     with pytest.raises(ValueError, match="checkpoint"):
         hip._checkpoint_shape(tmp_path, 128)
+
+
+def test_http_generation_value_error():
+    class Failing(EchoServeEngine):
+        def generate(self, request, cancel_event=None):
+            raise ValueError("Invalid prompt")
+
+    with _running(Failing("test")) as client:
+        assert client(TEXT, BODY, status=400)["error"]["type"] == "invalid_request_error"
+
+
+def test_http_backend_unavailable():
+    class Failing(EchoServeEngine):
+        def generate(self, request, cancel_event=None):
+            raise BackendUnavailableError("No GPU", backend="cuda_cute",
+                                          requirement="NVIDIA GPU", hint="Run nvidia-smi")
+
+    with _running(Failing("test")) as client:
+        response = client(TEXT, BODY, status=503)
+        assert response == {"error": dict(message="No GPU", type="backend_unavailable",
+                                         code="backend_unavailable", param=None, backend="cuda_cute",
+                                         requirement="NVIDIA GPU", hint="Run nvidia-smi")}
+        # The stream has already sent HTTP 200. _Client verifies the final [DONE].
+        assert client(TEXT, dict(BODY, stream=True)) == [response]
+        chunks = client(CHAT, dict(model="test", messages=MESSAGES, stream=True))
+        assert chunks[0]["choices"] and chunks[-1] == response
 
 
 def test_http_500_surfaces_actionable_detail():
