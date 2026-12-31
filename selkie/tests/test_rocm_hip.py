@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -59,6 +60,7 @@ def test_source_and_tar_gate(tmp_path):
         assert not stage._has_denied(text), path.name
     audit, payload = stage.build()
     assert audit["hits"] == 0
+    assert "selkie/lower/gqa_flash_decode.py" in audit["files"]
     assert all(word.lower().encode() not in payload.lower() for word in stage.DENIED)
     assert not stage._has_denied(payload.decode(errors="ignore"))
     with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
@@ -70,6 +72,7 @@ def test_source_and_tar_gate(tmp_path):
     # Import in a fresh interpreter with no access to the checkout via PYTHONPATH.
     probe = """
 import json
+from selkie.lower import gqa_flash_decode
 from selkie.models import llama3_8b, qwen3_30b_a3b, qwen4_35b_a3b, qwen4_mtp
 from selkie.backends.rocm_hip import live_cert, numcheck, counter_capture, real_model
 assert len(real_model.MODELS) == 3 and "torch" not in __import__("sys").modules
@@ -83,7 +86,10 @@ print(json.dumps([describe(f()) for f in (llama3_8b,qwen3_30b_a3b,qwen4_35b_a3b,
     from selkie.models.qwen3 import qwen3_30b_a3b
     from selkie.models.qwen4 import qwen4_35b_a3b, qwen4_mtp
 
-    result = subprocess.check_output([sys.executable, "-E", "-B", "-c", probe], cwd=tmp_path)
+    result = subprocess.check_output(
+        [sys.executable, "-E", "-B", "-c", probe], cwd=tmp_path,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
     factories = (llama3_8b, qwen3_30b_a3b, qwen4_35b_a3b, qwen4_mtp)
     for factory, (ops, bindings) in zip(factories, json.loads(result), strict=True):
         spec = factory()
@@ -1154,11 +1160,12 @@ def test_parity_prefill_is_token_zero():
     assert all(logits[i].shape == (weights.shape.vocab,) for i in real.CHECKS)
 
 
-@pytest.mark.parametrize("batch", [4, 16, 64])
+@pytest.mark.parametrize("batch", [4, 16, 48, 64])
 def test_pass5_session_storage_and_dispatch(batch, monkeypatch):
     from types import SimpleNamespace
 
     monkeypatch.delenv("GFX942_Q4_M4_MFMA", raising=False)
+    monkeypatch.delenv("GFX942_GQA_B4_T4", raising=False)
     c = real.MODELS["Qwen3-8B"]
     spans, calls = {}, []
 
@@ -1182,6 +1189,7 @@ def test_pass5_session_storage_and_dispatch(batch, monkeypatch):
     driver = SimpleNamespace(launch=lambda *args: calls.append(args))
     session = real.Session(driver, alloc, weights, batch, 1024, capacity=2048)
     assert session.capacity == 2048
+    assert session.gqa_b4_t4 and session.gqa_heads == (2 if batch == 16 else 4)
     assert spans[session.expanded] == 2 * c.d * c.vocab
     assert spans[session.cache] == 4 * c.layers * batch * 2048 * kv
     for prefill in (True, False):
@@ -1190,9 +1198,11 @@ def test_pass5_session_storage_and_dispatch(batch, monkeypatch):
         names = [name for name, *_ in calls]
         attention = "gqa_prefill_attn_bf16" if prefill else "gqa_decode_attn_bf16"
         attn = next(d for op, _, d, *_ in calls if op == attention)
-        splits = {4: 32, 16: 8, 64: 1}[batch]
+        splits = {4: 32, 16: 8, 48: 1, 64: 1}[batch]
         assert attn == [batch, 1024 if prefill else 1, 32, 8, 128, 2048, 0, 1 if prefill else splits]
-        assert (session.split_tmp is None) == (batch == 64)
+        assert (session.split_tmp is None) == (splits == 1)
+        if splits > 1:
+            assert spans[session.split_tmp] == batch * c.heads * splits * 528
         assert names.count("dequantize_q4_g64_to_bf16") == (7 if prefill else 0)
         assert names.count("bf16_matmul_bf16w") == (7 if prefill else 0)
         assert names.count("silu_mul_bf16") == int(prefill)
@@ -1207,8 +1217,9 @@ def test_pass5_session_storage_and_dispatch(batch, monkeypatch):
         assert fused[-1] == [batch, c.vocab, c.d, 2, 0, 0, 0]
         assert len(fused) == (1 if prefill or large else 3)
     short = real.Session(driver, alloc, weights, 1, 14)
-    assert short.splits == 32 and not short._use_q4_mfma(14)
-    assert real.Session(driver, alloc, weights, 1, 1024).splits == 64
+    assert (short.splits, short.gqa_heads) == (32, 4) and not short._use_q4_mfma(14)
+    long = real.Session(driver, alloc, weights, 1, 1024)
+    assert (long.splits, long.gqa_heads) == (64, 1)
     monkeypatch.setenv("GFX942_Q4_M4_MFMA", "0")
     assert not real.Session(driver, alloc, weights, 4, 14)._use_q4_mfma(4)
     weights.variant = 1
@@ -1217,6 +1228,26 @@ def test_pass5_session_storage_and_dispatch(batch, monkeypatch):
     assert [op for op, *_ in calls] == ["dequantize_q4_g64_to_bf16", "bf16_matmul_bf16w"]
     assert calls[0][1][-1] == session.expanded
     assert real.Session(driver, alloc, weights, 1, 14).capacity == 14 + real.WARMUP + real.STEPS
+
+
+def test_gqa_decode_head_groups(monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    def schedule(heads, kv):
+        shape = replace(real.MODELS["Qwen3-8B"], heads=heads, kv=kv)
+        weights = SimpleNamespace(shape=shape, variant=2, q4=False)
+        session = real.Session(None, int, weights, 4, 512)
+        return session.gqa_b4_t4, session.gqa_heads, session.splits
+
+    monkeypatch.delenv("GFX942_GQA_B4_T4", raising=False)
+    assert schedule(32, 8) == (True, 4, 32)
+    assert schedule(24, 4) == (True, 2, 32)
+    assert schedule(24, 8) == (True, 1, 22)
+    assert schedule(64, 8) == (True, 4, 32)
+    monkeypatch.setenv("GFX942_GQA_B4_T4", "0")
+    assert schedule(32, 8) == (False, 2, 32)
+    assert schedule(64, 8) == (False, 2, 16)
 
 
 @pytest.mark.parametrize("head_bf16", [False, True])
@@ -1339,7 +1370,7 @@ def test_optional_stalls_are_independent(monkeypatch, tmp_path):
 
 
 def test_q4_gfx942_private_segment(tmp_path):
-    """Check all six tiles and three layouts in compiler output without launching a GPU."""
+    """Check register spills and LDS usage in compiler output without launching a GPU."""
     import re
     import shutil
     from tempfile import TemporaryDirectory
@@ -1360,7 +1391,7 @@ def test_q4_gfx942_private_segment(tmp_path):
         descriptors = re.findall(
             r"\.amdhsa_kernel\s+(\S*(?:q4_g64_mfma_|q4_split_reduce|bf16_mfma_gemm_smallm|"
             r"q4_vec_2col|q4_vec_v2|moe_stream_v2|expertsI|gqa_prefill_attn_bf16|"
-            r"attn_split_v2|gqa_cta_split|norm_vec|silu_mul_vec|"
+            r"transformer\d+attn_(?:split|reduce)|gqa_cta_split|norm_vec|silu_mul_vec|"
             r"router_scores|router_select|dequantize_q4_g64_to_bf16_vec)\S*)\s+(.*?)\.end_amdhsa_kernel",
             output.read_text(), re.DOTALL,
         )
@@ -1369,10 +1400,12 @@ def test_q4_gfx942_private_segment(tmp_path):
     assert sum("q4_g64_mfma_dual" in name for name, _ in descriptors) == 2
     assert sum("bf16_mfma_gemm_smallm" in name for name, _ in descriptors) == 3
     assert sum("attn_split_v2" in name for name, _ in descriptors) == 3
+    for kernel in ("gqa_cta_split", "gqa_prefill_attn_bf16", "attn_reduce"):
+        assert any(kernel in name for name, _ in descriptors)
     for name, descriptor in descriptors:
         size = re.search(r"\.amdhsa_private_segment_fixed_size\s+(\d+)", descriptor)
         assert size and int(size.group(1)) == 0, (name, descriptor)
-        if "q4_g64_mfma_" in name:
+        if any(kernel in name for kernel in ("q4_g64_mfma_", "attn_", "gqa_cta_split")):
             group = re.search(r"\.amdhsa_group_segment_fixed_size\s+(\d+)", descriptor)
             assert group and int(group.group(1)) <= 32768, (name, descriptor)
 
@@ -1404,12 +1437,13 @@ def test_streamk_partitions_lds_phases_and_q4_launches(tmp_path):
                  backend / "gfx942_kernels.hip", backend / "hip_graph.cpp"], check=True,
             )
         check = Path(folder) / "check"
-        subprocess.run(
-            [compiler, "-std=c++17", "-I", folder, "-I", backend, "-x", "c++", "-", "-o", check],
-            input=_HOST_CHECK.replace("TARGET_LIST", json.dumps(kernels.PASS5_TARGETS)[1:-1]),
-            text=True, check=True,
-        )
-        subprocess.run([check], check=True)
+        for flags, expected in (([], "attn_split_v2<4>"), (["-DGFX942_GQA_B4_T4=0"], "attn_split_v2<2>")):
+            subprocess.run(
+                [compiler, "-std=c++17", *flags, "-I", folder, "-I", backend, "-x", "c++", "-", "-o", check],
+                input=_HOST_CHECK.replace("TARGET_LIST", json.dumps(kernels.PASS5_TARGETS)[1:-1]),
+                text=True, check=True,
+            )
+            subprocess.run([check, expected], check=True)
 
 
 # Record kernel selections, but type-check the entire launch expression.
@@ -1597,7 +1631,8 @@ void banks() {
     puts("LDS: 32/32 banks per modeled phase, 0 conflicts");
 }
 
-int main() {
+int main(int argc, char **argv) {
+    assert(argc==2);
     for (auto name : {TARGET_LIST}) {
         Bench bench;
         bench.variant=2;
@@ -1677,20 +1712,32 @@ int main() {
     calls.clear();
     assert(!launch("bf16_matmul_bf16w",nullptr,args,small,nullptr,2));
     assert(calls.front().find("pingpong_gemm")!=std::string::npos);
-    for(int batch : {1,4,16,64}){
-        int splits=batch==1 ? 64 : batch==4 ? 32 : batch==16 ? 8 : 1;
-        int attn[]={batch,1,32,8,128,2048,0,splits};
+    auto decode = [&](int batch, int splits, const char *kernel, int heads=32, int kv=8) {
+        int attn[]={batch,1,heads,kv,128,2048,0,splits};
         calls.clear();
+        args[5]=splits==1 ? nullptr : span;
         assert(!launch("gqa_decode_attn_bf16",nullptr,args,attn,nullptr,2));
-        assert(calls.front().find(batch==64 ? "gqa_cta_split<4, 8>" :
-               batch==1 ? "attn_split_v2<1>" : "attn_split_v2<2>")!=std::string::npos);
-        assert(calls.size()==(batch==64 ? 1 : 2));
-        if(batch==64) assert(gridDim.x==512);
-    }
-    int short_ctx[]={1,1,32,8,128,596,0,32};
-    calls.clear();
-    assert(!launch("gqa_decode_attn_bf16",nullptr,args,short_ctx,nullptr,2));
-    assert(calls.front().find("attn_split_v2<4>")!=std::string::npos);
+        assert(calls.front().find(kernel)!=std::string::npos);
+        if(splits==1){
+            assert(calls.size()==1 && gridDim.x==batch*heads/4 && blockDim.x==512);
+        } else {
+            assert(calls.size()==2 && calls.back()=="attn_reduce");
+            assert(gridDim.x==batch*heads && gridDim.y==1 && blockDim.x==64);
+        }
+        args[5]=span;
+    };
+    decode(1,64,"attn_split_v2<1>");
+    decode(1,32,"attn_split_v2<4>");
+    decode(4,32,argv[1]);
+    decode(4,64,"attn_split_v2<2>");
+    decode(16,8,"attn_split_v2<2>");
+    decode(48,2,"attn_split_v2<2>");
+    decode(48,4,"attn_split_v2<2>");
+    decode(48,1,"gqa_cta_split<4, 8>");
+    decode(64,1,"gqa_cta_split<4, 8>");
+    decode(4,32,"attn_split_v2<2>",24,4);
+    decode(4,32,"attn_split_v2<1>",24,8);
+    decode(2049,2,"attn_split_v2<2>");
     int qkv[]={16,4096,1021,4096};
     calls.clear();
     assert(!launch("q4_g64_mfma_qkv",nullptr,args,qkv,nullptr,2));
@@ -1730,9 +1777,8 @@ int main() {
 
 
 
-def test_pass5_host_math(tmp_path):
-    """Run actual kernel bodies with CPU wave shuffles and software BF16 MFMA."""
-    import os
+@pytest.fixture
+def wave_compiler(tmp_path):
     import shutil
 
     compiler = shutil.which("g++")
@@ -1747,6 +1793,168 @@ def test_pass5_host_math(tmp_path):
         header.index("template<class T> T __shfl_down"):
     ]
     (stub / "hip_runtime.h").write_text(header)
+    return [compiler, "-std=c++17", "-pthread", "-fno-strict-aliasing", "-ffp-contract=off",
+            "-I", tmp_path, "-I", backend, "-x", "c++", "-"]
+
+
+def test_gqa_cta_lds_cap(wave_compiler):
+    source = """
+#include "gfx942_kernels.hip"
+auto kernel = &transformer::gqa_cta_split<HEADS, 8>;
+"""
+    for heads in (4, 8):
+        result = subprocess.run(
+            [*wave_compiler, "-fsyntax-only", f"-DHEADS={heads}"],
+            input=source, text=True, capture_output=True,
+        )
+        if heads == 4:
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode != 0
+            assert "static assertion failed: gqa_cta_split LDS exceeds 32 KiB cap" in result.stderr
+
+
+def test_gqa_wave64_decode(tmp_path, wave_compiler):
+    """Compare actual Wave64 producers and the 528-byte reducer with the FP32 oracle."""
+    from selkie.lower.gqa_flash_decode import OnlineLSEState, flash_decode_split_fp32, merge_partials_ascending
+    from selkie.numeric import bf16_fence_np
+
+    check = tmp_path / "decode"
+    subprocess.run([*wave_compiler, "-O1", "-o", check], input=_HOST_GQA, text=True, check=True)
+
+    def bits(x):
+        return (bf16_fence_np(x).view(np.uint32) >> 16).astype(np.uint16)
+
+    rng = np.random.default_rng(44)
+    for start in (-1, 8, 9, 2, 7):
+        end = start + 1 if 0 <= start < 8 else 0
+        splits = 32 if end else 8
+        q = bf16_fence_np(rng.normal(size=(1, 1, 4, 128)))
+        k, v = bf16_fence_np(rng.normal(size=(2, 1, 8, 1, 128)))
+        k[:, end:] = v[:, end:] = np.nan
+        if not end:
+            q.fill(np.nan)
+        expected = bits(flash_decode_split_fp32(q, k, v, split_k=splits, seq_len=end))
+        if not end:
+            assert not expected.any()
+        raw = subprocess.check_output(
+            [check, "decode", str(start), str(splits)],
+            input=b"".join(bits(x).tobytes() for x in (q, k, v)), timeout=60,
+        )
+        # Both producers with and without splitting, then the eight-wave CTA.
+        actual = np.frombuffer(raw, np.uint16).reshape(5, 4, 128)
+        assert np.all((actual & 0x7f80) != 0x7f80)
+        np.testing.assert_array_equal(actual, np.broadcast_to(expected.reshape(4, 128), actual.shape))
+
+    def reduce(records):
+        raw = subprocess.check_output([check, "reduce", str(len(records))], input=records.tobytes(), timeout=30)
+        return np.frombuffer(raw, np.uint16)
+
+    def reference(records):
+        states = [OnlineLSEState(row[0], row[1], row[4:]) for row in records]
+        return merge_partials_ascending(states)[0]
+
+    records = np.zeros((9, 132), np.float32)
+    records[:, 1] = 1
+    records[:, 4:] = np.array([1, 2**-25, 0, 0, 0, 0, 0, 0, -1])[:, None]
+    canonical = reference(records)
+    assert not canonical.view(np.uint32).any()
+    np.testing.assert_array_equal(reduce(records), bits(canonical))
+
+    records = rng.normal(size=(37, 132)).astype(np.float32)
+    records[:, 1] = rng.uniform(1, 8, len(records))
+    records[:, 2:4] = 0
+    expected = bits(reference(records))
+    np.testing.assert_array_equal(reduce(records), expected)
+    # Invalid statistics must be rejected before touching the poisoned values.
+    bad = np.full((6, 132), np.nan, np.float32)
+    bad[:, :2] = [(0, np.nan), (0, np.inf), (0, -1), (-np.inf, 1), (np.inf, 1), (np.nan, 1)]
+    np.testing.assert_array_equal(reduce(np.vstack((bad, records, bad))), expected)
+
+
+_HOST_GQA = r"""
+#include "gfx942_kernels.hip"
+#include <climits>
+using namespace transformer;
+using std::vector;
+static_assert(33 * sizeof(float4) == 528);
+
+template<class T> void read_input(vector<T> &data){
+    assert(fread(data.data(),sizeof(T),data.size(),stdin)==data.size());
+}
+void output(const vector<u64> &y){
+    assert(fwrite(y.data(),sizeof(u64),y.size(),stdout)==y.size());
+}
+void reduce_heads(const vector<float4> &tmp, int heads, int splits){
+    vector<u64> y(32*heads,~u64(0));
+    for(int h=0;h<heads;++h)
+        run(64,[&]{attn_reduce(tmp.data(),y.data(),splits);},h,0,heads);
+    output(y);
+}
+int main(int argc,char **argv){
+    if(!strcmp(argv[1],"reduce")){
+        int splits=atoi(argv[2]);
+        vector<float4> tmp(33*splits);
+        read_input(tmp);
+        reduce_heads(tmp,1,splits);
+        return 0;
+    }
+    Context bounds{4,4,1,2,0,nullptr};
+    assert(bounds.position(-1)==-1 && bounds.position(1)==1 && bounds.position(3)==-1);
+    bounds.capacity=INT_MAX;
+    bounds.base=INT_MAX-1;
+    assert(bounds.position(0)==INT_MAX-1 && bounds.position(3)==-1);
+    bounds.tokens=0;
+    assert(bounds.position(0)==-1);
+    const float4 poison{NAN,NAN,NAN,NAN};
+    for(float m : {0.f,-1.f,INFINITY,NAN}) assert(normalized_pack(poison,m)==0);
+
+    int start=atoi(argv[2]), splits=atoi(argv[3]);
+    int end=start>=0 && start<8 ? start+1 : 0;
+    Context ctx{1,4,1,8,0,&start};
+    assert(ctx.position(0)==end-1);
+    vector<uint4> q(4*16), k(8*16), v(8*16);
+    read_input(q);
+    read_input(k);
+    read_input(v);
+    const float4 identity{-INFINITY,0.f,0.f,0.f};
+    const float4 zero{};
+    for(auto producer : {attn_split<4>,attn_split_v2<4>}){
+        vector<u64> y(4*32,~u64(0));
+        run(64,[&]{producer(q.data(),k.data(),v.data(),y.data(),nullptr,ctx,1);});
+        output(y);
+        vector<float4> tmp(4*splits*33,poison);
+        for(int s=0;s<splits;++s){
+            bool empty=end*s/splits==end*(s+1)/splits;
+            run(64,[&]{
+                // A null query also catches speculative reads on empty tail splits.
+                producer(empty && end ? nullptr : q.data(),k.data(),v.data(),nullptr,tmp.data(),ctx,splits);
+            },0,s,1,splits);
+            for(int h=0;h<4;++h){
+                auto src=tmp.data()+(h*splits+s)*33;
+                if(empty){
+                    assert(!memcmp(src,&identity,sizeof(float4)));
+                    for(int i=1;i<33;++i){
+                        assert(!memcmp(src+i,&zero,sizeof(float4)));
+                        src[i]=poison;
+                    }
+                } else {
+                    assert(isfinite(src[0].x) && src[0].y==1.f && !src[0].z && !src[0].w);
+                }
+            }
+        }
+        reduce_heads(tmp,4,splits);
+    }
+    vector<u64> y(4*32,~u64(0));
+    run(512,[&]{gqa_cta_split<4,8>(q.data(),k.data(),v.data(),y.data(),ctx);});
+    output(y);
+}
+"""
+
+
+def test_pass5_host_math(tmp_path, wave_compiler):
+    """Run actual kernel bodies with CPU wave shuffles and software BF16 MFMA."""
+    backend = stage.ROOT / stage.BACKEND
     source = (backend / "gfx942_kernels.hip").read_text()
     # Replace only the no-op host arm of the matrix intrinsic.
     marker = "#else\n    return c;\n#endif"
@@ -1755,9 +1963,8 @@ def test_pass5_host_math(tmp_path):
                                     "    return c;\n#endif")
     check = tmp_path / "math"
     subprocess.run(
-        [compiler, "-std=c++17", "-pthread", "-O1", "-fno-strict-aliasing", "-no-pie",
-         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-         "-I", tmp_path, "-I", backend, "-x", "c++", "-", "-o", check],
+        [*wave_compiler, "-O1", "-no-pie", "-fsanitize=address,undefined",
+         "-fno-sanitize-recover=all", "-o", check],
         input=source + _HOST_MATH, text=True, check=True,
     )
     env = os.environ.copy()
@@ -1779,15 +1986,13 @@ struct Barrier {
     ~Barrier() { pthread_barrier_destroy(&state); }
     void wait() { pthread_barrier_wait(&state); }
 };
-inline Barrier cta(256);
-inline Barrier waves[] = {Barrier(64),Barrier(64),Barrier(64),Barrier(64)};
-inline Barrier groups[] = {
-    Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16),
-    Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16),Barrier(16)
-};
-inline void __syncthreads(){cta.wait();}
+template<int N> struct FixedBarrier : Barrier { FixedBarrier():Barrier(N){} };
+inline FixedBarrier<64> waves[8];
+inline FixedBarrier<16> groups[32];
+inline Barrier cta(256), large_cta(512);
+inline void __syncthreads(){(blockDim.x==512 ? large_cta : cta).wait();}
 inline uint64_t __ballot(bool b){
-    static bool slots[256];
+    static bool slots[512];
     int i=threadIdx.x;
     slots[i]=b;
     waves[i/64].wait();
@@ -1797,9 +2002,9 @@ inline uint64_t __ballot(bool b){
     return mask;
 }
 template<class T> T __shfl(T x,int src,int width) {
-    static T slots[256];
+    static T slots[512];
     int i=threadIdx.x;
-    auto &sync=width==16 ? groups[i/16] : waves[i/64];
+    Barrier &sync=width==16 ? static_cast<Barrier&>(groups[i/16]) : waves[i/64];
     slots[i]=x;
     sync.wait();
     T y=slots[i/width*width+src];
@@ -1811,7 +2016,7 @@ template<class T> T __shfl_xor(T x,int mask,int width){
 }
 inline float unpack_one(uint64_t x,int j){return __uint_as_float(unsigned(x>>(16*j))<<16);}
 template<class V> V host_mma(uint64_t a,uint64_t b,V c) {
-    static uint64_t left[256],right[256];
+    static uint64_t left[512],right[512];
     int i=threadIdx.x, base=i/64*64, lane=i%64;
     left[i]=a; right[i]=b;
     waves[i/64].wait();
@@ -2020,8 +2225,8 @@ template<int H> void attention_math(int tokens,int past,int splits,bool prefill)
         for(int i=0;i<splits;i++) run(64,[&]{
             attn_split_v2<H>(vec(q),vec(k),vec(v),frag(y),tmp.data(),ctx,splits);
         },0,i,1,splits);
-        if(splits>1) for(int h=0;h<H;h++) for(int i=0;i<4;i++)
-            run(64,[&]{attn_reduce(tmp.data(),frag(y),splits);},i,h,4,H);
+        if(splits>1) for(int h=0;h<H;h++)
+            run(64,[&]{attn_reduce(tmp.data(),frag(y),splits);},h,0,H);
     }
     for(int row=0;row<tokens;row++) for(int h=prefill?H-1:0;h<H;h++){
         int off=(row*H+h)*128;

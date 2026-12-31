@@ -1,5 +1,9 @@
 // Included inside the gfx942 translation unit. No state persists across
 // launches except the buffers passed by the caller.
+#ifndef GFX942_GQA_B4_T4
+#define GFX942_GQA_B4_T4 1
+#endif
+
 namespace transformer {
 using bf = uint16_t;
 
@@ -76,9 +80,12 @@ struct Context {
     const int *cursor;
 
     __device__ int position(int row) const {
-        unsigned start = cursor ? *cursor : base;
+        if (tokens < 1) return -1;
+        int start = cursor ? *cursor : base;
         int offset = row % tokens;
-        return start < unsigned(capacity - offset) ? int(start) + offset : -1;
+        if (offset < 0 || start < 0 || offset >= capacity || start >= capacity - offset)
+            return -1;
+        return start + offset;
     }
     __device__ size_t slot(int row, int t, int head) const {
         return (size_t(row / tokens) * capacity + t) * kv + head;
@@ -125,6 +132,11 @@ __device__ inline float4 unpack(u32 a, u32 b) {
 __device__ inline u64 pack(float4 x, float scale) {
     return u64(mat_bf16(x.x * scale)) | (u64(mat_bf16(x.y * scale)) << 16)
          | (u64(mat_bf16(x.z * scale)) << 32) | (u64(mat_bf16(x.w * scale)) << 48);
+}
+
+__device__ inline u64 normalized_pack(float4 x, float mass) {
+    if (!(mass > 0.f) || !isfinite(mass)) return u64(0);
+    return pack(x, 1.f / mass);
 }
 
 __device__ inline uint4 bf_vector(u64 lo, u64 hi) {
@@ -177,6 +189,47 @@ __device__ inline float4 merge(float4 a, float scale) {
             group_sum<Lanes>(a.z * scale), group_sum<Lanes>(a.w * scale)};
 }
 
+// Empty groups must contribute the identity even when their payload is NaN.
+template<bool Base2>
+__device__ inline void merge_groups(float &peak, float &mass, float4 &a, float4 &b) {
+    if (!(mass > 0.f) || !isfinite(mass) || !isfinite(peak)) {
+        peak = -INFINITY;
+        mass = 0.f;
+        a = b = {};
+    }
+    float scale;
+    if constexpr (Base2) {
+        float old = peak;
+        #pragma unroll
+        for (int bit = 16; bit < 64; bit *= 2)
+            peak = fmaxf(peak, __shfl_xor(peak, bit, 64));
+        scale = mass ? exp2f(old - peak) : 0.f;
+    } else {
+        scale = group_scale<16>(peak, mass);
+    }
+    mass = group_sum<16>(mass * scale);
+    a = merge<16>(a, scale);
+    b = merge<16>(b, scale);
+}
+
+__device__ inline void finish_split(u64 *y, float4 *tmp, int head, int splits, bool active,
+                                    float peak, float mass, float4 a, float4 b) {
+    if (active) merge_groups<false>(peak, mass, a, b);
+    int lane = threadIdx.x;
+    if (lane >= 16) return;
+    if (splits == 1) {
+        auto out = y + size_t(head) * 32 + 2 * lane;
+        out[0] = normalized_pack(a, mass);
+        out[1] = normalized_pack(b, mass);
+    } else {
+        auto out = tmp + (size_t(head) * splits + blockIdx.y) * 33;
+        bool valid = mass > 0.f && isfinite(mass) && isfinite(peak);
+        if (!lane) out[0] = valid ? float4{peak, mass, 0.f, 0.f} : float4{-INFINITY, 0.f, 0.f, 0.f};
+        out[1 + 2 * lane] = valid ? a : float4{};
+        out[2 + 2 * lane] = valid ? b : float4{};
+    }
+}
+
 // Four groups of 16 lanes process four positions in parallel. Each uint4
 // fetch is reused across Heads query heads sharing a single KV head.
 template<int Heads>
@@ -185,17 +238,18 @@ __global__ void attn_split(const uint4 *q, const uint4 *kc, const uint4 *vc, u64
     int lane = threadIdx.x % 16, group = threadIdx.x / 16;
     int row = blockIdx.x * Heads, token = row / ctx.heads;
     int kv_head = (row % ctx.heads) / (ctx.heads / ctx.kv);
-    int end = ctx.position(token) + 1;
+    int pos = ctx.position(token), end = pos < 0 ? 0 : pos + 1;
     int first = size_t(end) * blockIdx.y / splits;
     int last = size_t(end) * (blockIdx.y + 1) / splits;
     float peak[Heads], mass[Heads] = {};
     float4 query[Heads][2], acc[Heads][2] = {};
     #pragma unroll
     for (int h = 0; h < Heads; ++h) {
+        peak[h] = -INFINITY;
+        if (first >= last) continue;
         uint4 x = q[size_t(row + h) * 16 + lane];
         query[h][0] = unpack(x.x, x.y);
         query[h][1] = unpack(x.z, x.w);
-        peak[h] = -INFINITY;
     }
     for (int t = first + group; t < last; t += 4) {
         size_t offset = ctx.slot(token, t, kv_head) * 16 + lane;
@@ -215,23 +269,8 @@ __global__ void attn_split(const uint4 *q, const uint4 *kc, const uint4 *vc, u64
         }
     }
     #pragma unroll
-    for (int h = 0; h < Heads; ++h) {
-        float scale = group_scale<16>(peak[h], mass[h]);
-        float sum = group_sum<16>(mass[h] * scale);
-        float4 a = merge<16>(acc[h][0], scale), b = merge<16>(acc[h][1], scale);
-        if (group == 0) {
-            if (splits == 1) {
-                auto out = y + size_t(row + h) * 32 + 2 * lane;
-                out[0] = pack(a, 1.f / sum);
-                out[1] = pack(b, 1.f / sum);
-            } else {
-                auto out = tmp + (size_t(row + h) * splits + blockIdx.y) * 33;
-                if (!lane) out[0] = {peak[h], sum, 0.f, 0.f};
-                out[1 + 2 * lane] = a;
-                out[2 + 2 * lane] = b;
-            }
-        }
-    }
+    for (int h = 0; h < Heads; ++h)
+        finish_split(y, tmp, row + h, splits, first < last, peak[h], mass[h], acc[h][0], acc[h][1]);
 }
 
 // Cooperative eight-wave GQA decode for one KV-head group (Heads query
@@ -240,21 +279,24 @@ __global__ void attn_split(const uint4 *q, const uint4 *kc, const uint4 *vc, u64
 template<int Heads, int Waves>
 __global__ void gqa_cta_split(const uint4 *q, const uint4 *kc, const uint4 *vc, u64 *y,
                               Context ctx) {
+    static_assert(Waves * Heads * (128 + 2) * sizeof(float) <= 32768,
+                  "gqa_cta_split LDS exceeds 32 KiB cap");
     constexpr float Scale = 0.08838834764831845f * 1.4426950408889634f;
     __shared__ float s_peak[Waves][Heads], s_mass[Waves][Heads];
     __shared__ float4 s_acc[Waves][Heads][2][16];
     int wave = threadIdx.x / 64, lane = threadIdx.x % 16, group = (threadIdx.x % 64) / 16;
     int row = blockIdx.x * Heads, token = row / ctx.heads;
     int kv_head = (row % ctx.heads) / (ctx.heads / ctx.kv);
-    int end = ctx.position(token) + 1;
+    int pos = ctx.position(token), end = pos < 0 ? 0 : pos + 1;
     float peak[Heads], mass[Heads] = {};
     float4 query[Heads][2], acc[Heads][2] = {};
     #pragma unroll
     for (int h = 0; h < Heads; ++h) {
+        peak[h] = -INFINITY;
+        if (!end) continue;
         uint4 x = q[size_t(row + h) * 16 + lane];
         query[h][0] = unpack(x.x, x.y);
         query[h][1] = unpack(x.z, x.w);
-        peak[h] = -INFINITY;
     }
     int t = wave * 4 + group;
     size_t stride = size_t(4 * Waves * ctx.kv) * 16;
@@ -276,20 +318,14 @@ __global__ void gqa_cta_split(const uint4 *q, const uint4 *kc, const uint4 *vc, 
     }
     #pragma unroll
     for (int h = 0; h < Heads; ++h) {
-        float old = peak[h];
-        #pragma unroll
-        for (int bit = 16; bit < 64; bit *= 2)
-            peak[h] = fmaxf(peak[h], __shfl_xor(peak[h], bit, 64));
-        float sc = mass[h] ? exp2f(old - peak[h]) : 0.f;
-        float sm = group_sum<16>(mass[h] * sc);
-        float4 a = merge<16>(acc[h][0], sc), b = merge<16>(acc[h][1], sc);
+        if (end) merge_groups<true>(peak[h], mass[h], acc[h][0], acc[h][1]);
         if (!group) {
             if (!lane) {
                 s_peak[wave][h] = peak[h];
-                s_mass[wave][h] = sm;
+                s_mass[wave][h] = mass[h];
             }
-            s_acc[wave][h][0][lane] = a;
-            s_acc[wave][h][1][lane] = b;
+            s_acc[wave][h][0][lane] = acc[h][0];
+            s_acc[wave][h][1][lane] = acc[h][1];
         }
     }
     __syncthreads();
@@ -301,17 +337,16 @@ __global__ void gqa_cta_split(const uint4 *q, const uint4 *kc, const uint4 *vc, 
             #pragma unroll
             for (int w = 0; w < Waves; ++w) {
                 float wm = s_mass[w][h];
-                if (!wm) continue;
                 float wp = s_peak[w][h];
+                if (!(wm > 0.f) || !isfinite(wm) || !isfinite(wp)) continue;
                 float np = fmaxf(p, wp), kp = exp2f(p - np), ad = exp2f(wp - np);
                 m = m * kp + wm * ad;
                 p = np;
                 a = weighted4(a, kp, s_acc[w][h][0][lane], ad);
                 b = weighted4(b, kp, s_acc[w][h][1][lane], ad);
             }
-            float inv = m > 0.f ? 1.f / m : 0.f;
-            y[size_t(row + h) * 32 + 2 * lane] = pack(a, inv);
-            y[size_t(row + h) * 32 + 2 * lane + 1] = pack(b, inv);
+            y[size_t(row + h) * 32 + 2 * lane] = normalized_pack(a, m);
+            y[size_t(row + h) * 32 + 2 * lane + 1] = normalized_pack(b, m);
         }
     }
 }
@@ -326,17 +361,18 @@ __global__ void attn_split_v2(const uint4 *q, const uint4 *kc, const uint4 *vc, 
     int lane = threadIdx.x % 16, group = threadIdx.x / 16;
     int row = blockIdx.x * Heads, token = row / ctx.heads;
     int kv_head = (row % ctx.heads) / (ctx.heads / ctx.kv);
-    int end = ctx.position(token) + 1;
+    int pos = ctx.position(token), end = pos < 0 ? 0 : pos + 1;
     int first = size_t(end) * blockIdx.y / splits;
     int last = size_t(end) * (blockIdx.y + 1) / splits;
     float peak[Heads], mass[Heads] = {};
     float4 query[Heads][2], acc[Heads][2] = {};
     #pragma unroll
     for (int h = 0; h < Heads; ++h) {
+        peak[h] = -INFINITY;
+        if (first >= last) continue;
         uint4 x = q[size_t(row+h)*16 + lane];
         query[h][0] = unpack(x.x, x.y);
         query[h][1] = unpack(x.z, x.w);
-        peak[h] = -INFINITY;
     }
     int t = first + group;
     size_t offset = ctx.slot(token, t, kv_head) * 16 + lane;
@@ -393,23 +429,8 @@ __global__ void attn_split_v2(const uint4 *q, const uint4 *kc, const uint4 *vc, 
         }
     }
     #pragma unroll
-    for (int h = 0; h < Heads; ++h) {
-        float scale = group_scale<16>(peak[h], mass[h]);
-        float sum = group_sum<16>(mass[h] * scale);
-        float4 a = merge<16>(acc[h][0], scale), b = merge<16>(acc[h][1], scale);
-        if (!group) {
-            if (splits == 1) {
-                auto out = y + size_t(row+h)*32 + 2*lane;
-                out[0] = pack(a, 1.f / sum);
-                out[1] = pack(b, 1.f / sum);
-            } else {
-                auto out = tmp + (size_t(row+h)*splits + blockIdx.y)*33;
-                if (!lane) out[0] = {peak[h], sum, 0.f, 0.f};
-                out[1 + 2*lane] = a;
-                out[2 + 2*lane] = b;
-            }
-        }
-    }
+    for (int h = 0; h < Heads; ++h)
+        finish_split(y, tmp, row + h, splits, first < last, peak[h], mass[h], acc[h][0], acc[h][1]);
 }
 
 // Four waves each own sixteen query rows. Compute K Q^T so that the
@@ -488,30 +509,40 @@ void gqa_prefill_attn_bf16(const u64 *q, const uint4 *kc, const u64 *vc, u64 *ou
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             int a = (j / 4) * 4, r = j % 4;
-            out[row*32 + (j/4)*16 + 4*part + r] = pack(
-                {acc[a][r], acc[a+1][r], acc[a+2][r], acc[a+3][r]}, 1.f/mass);
+            out[row*32 + (j/4)*16 + 4*part + r] = normalized_pack(
+                {acc[a][r], acc[a+1][r], acc[a+2][r], acc[a+3][r]}, mass);
         }
     }
 }
 
 __global__ void attn_reduce(const float4 *tmp, u64 *y, int splits) {
-    int group = threadIdx.x / 8, col = 8 * blockIdx.x + threadIdx.x % 8;
-    float peak = -INFINITY, mass = 0;
+    // Preserve the ascending FP32 combine order, including both product roundings.
+    #ifdef __clang__
+    #pragma clang fp contract(off)
+    #endif
+    int head = blockIdx.x, lane = threadIdx.x;
+    if (lane >= 32) return;
+    float peak = -INFINITY, mass = 0.f;
     float4 acc = {};
-    for (int j = group; j < splits; j += 8) {
-        auto src = tmp + (size_t(blockIdx.y) * splits + j) * 33;
+    for (int s = 0; s < splits; ++s) {
+        auto src = tmp + (size_t(head) * splits + s) * 33;
         float4 stats = src[0];
-        if (!stats.y) continue;
+        if (!(stats.y > 0.f) || !isfinite(stats.y) || !isfinite(stats.x)) continue;
+        float4 value = src[1 + lane];
+        if (!(mass > 0.f)) {
+            peak = stats.x;
+            mass = stats.y;
+            acc = value;
+            continue;
+        }
         float next = fmaxf(peak, stats.x);
         float keep = expf(peak - next), add = expf(stats.x - next);
-        acc = weighted4(acc, keep, src[1 + col], add);
+        acc = {acc.x * keep + value.x * add, acc.y * keep + value.y * add,
+               acc.z * keep + value.z * add, acc.w * keep + value.w * add};
         mass = mass * keep + stats.y * add;
         peak = next;
     }
-    float scale = group_scale<8>(peak, mass);
-    float total = group_sum<8>(mass * scale);
-    float4 value = merge<8>(acc, scale);
-    if (!group) y[size_t(blockIdx.y) * 32 + col] = pack(value, 1.f / total);
+    y[size_t(head) * 32 + lane] = normalized_pack(acc, mass);
 }
 
 struct Candidate {
@@ -818,9 +849,9 @@ int launch_attention(hipStream_t stream, void **p, Context ctx, int m, int split
         int total = m * ctx.heads, ratio = ctx.heads / ctx.kv;
         if (splits == 1 && total >= 1024 && ratio % 4 == 0) {
             RUN((gqa_cta_split<4, 8>), total / 4, 512, q, kc, vc, y, ctx);
-        } else if (m == 1 && splits <= 32 && ratio % 4 == 0) {
+        } else if ((m == 1 || (GFX942_GQA_B4_T4 && m == 4)) && splits <= 32 && ratio % 4 == 0) {
             RUN((attn_split_v2<4>), dim3(total / 4, splits), 64, q, kc, vc, y, tmp, ctx, splits);
-        } else if (m == 1 || total >= 1536 || ratio % 2) {
+        } else if (m == 1 || ratio % 2) {
             RUN((attn_split_v2<1>), dim3(total, splits), 64, q, kc, vc, y, tmp, ctx, splits);
         } else {
             RUN((attn_split_v2<2>), dim3(total / 2, splits), 64, q, kc, vc, y, tmp, ctx, splits);
@@ -833,7 +864,7 @@ int launch_attention(hipStream_t stream, void **p, Context ctx, int m, int split
         RUN((attn_split<1>), dim3(m * ctx.heads, splits), 64, q, kc, vc, y, tmp, ctx, splits);
     }
     if (splits > 1)
-        RUN(attn_reduce, dim3(4, m * ctx.heads), 64, tmp, y, splits);
+        RUN(attn_reduce, m * ctx.heads, 64, tmp, y, splits);
     return hipSuccess;
 }
 } // namespace transformer

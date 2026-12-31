@@ -418,14 +418,23 @@ class Session:
             raise ValueError("invalid batch, prefix or cache capacity")
         self.splits = 32 if prefix <= 512 else 64
         self.pad_decode = os.getenv("GFX942_Q4_M4_MFMA") != "0"
+        self.gqa_b4_t4 = os.getenv("GFX942_GQA_B4_T4") != "0"
+        ratio = c.heads // c.kv
+        self.gqa_heads = 8 if ratio == 8 else 4 if ratio % 4 == 0 else 1
+        if weights.variant == 2 and batch == 1 and self.capacity >= 256:
+            self.gqa_heads = 4 if self.splits <= 32 and ratio % 4 == 0 else 1
         if weights.variant == 2 and batch > 1:
             # Match launch_attention. Large batches fill the device with
             # independent heads and need no partial softmax buffers.
             total = batch * c.heads
-            heads = 2 if (c.heads // c.kv) % 2 == 0 else 1
+            if self.gqa_b4_t4 and batch == 4 and ratio % 4 == 0:
+                heads = 4
+            else:
+                heads = 2 if ratio % 2 == 0 else 1
             waves = total // heads
             cap = 16 if batch >= 16 else 32
             self.splits = 1 if total >= 1536 else min(cap, (2048 + waves - 1) // waves)
+            self.gqa_heads = 4 if self.splits == 1 and total >= 1024 and ratio % 4 == 0 else heads
         rows = batch * prefix
         q, kv = c.heads * c.hd, c.kv * c.hd
         self.cache_stride = 2 * batch * self.capacity * kv
