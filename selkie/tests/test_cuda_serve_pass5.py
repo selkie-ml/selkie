@@ -3,7 +3,7 @@ from contextlib import ExitStack, closing
 import ctypes as ct
 import inspect
 import json
-import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -540,7 +540,13 @@ def test_mock_engine(tmp_path, fmt):
             assert [name for name, *_ in ep.graph].count("moe_dequant_gemm") == 2
 
 
-def test_ctx_and_telemetry(tmp_path, capsys):
+def test_ctx_and_telemetry(tmp_path):
+    _blocked("from selkie.tests.test_cuda_serve_pass5 import _check_ctx_and_telemetry\n"
+             f"_check_ctx_and_telemetry({str(tmp_path)!r})")
+
+
+def _check_ctx_and_telemetry(directory):
+    tmp_path = Path(directory)
     _checkpoint(tmp_path, "gptq")
     prompts, output = tmp_path/"prompts.json", tmp_path/"report.json"
     prompts.write_text("[[1,2]]")
@@ -567,7 +573,6 @@ def test_ctx_and_telemetry(tmp_path, capsys):
 
 def test_source_and_legacy_contracts():
     _blocked("from selkie.backends.cuda_cute import pure_moe, serve_adapter")
-    assert "torch" not in sys.modules
     src = moe.source()
     assert "mma.sync.aligned.m16n8k16" in src and "0x64086408u" in src
     assert "atomicAdd" not in src and "qzeros" not in src

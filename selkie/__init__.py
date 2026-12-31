@@ -2,7 +2,7 @@
 from functools import cache
 from importlib import import_module
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from ._schedule import Schedule
 from .autodiff import (

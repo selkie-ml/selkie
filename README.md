@@ -8,12 +8,20 @@
   <img src="site/assets/charts/bench_inferencex_pareto.png" alt="AMD MI300X · 4-bit Qwen3-8B Pareto Frontier (Selkie vs SGLang vs vLLM)" width="840">
 </p>
 
-1. **Fast local LLM inference.** Run open-weight models at hardware limits on Apple Silicon, AMD MI300X, and NVIDIA GPUs via a drop-in OpenAI-compatible server (`selkie serve`) with zero extra HTTP/tokenizer dependencies and zero PyTorch runtime requirement on native Metal 4 or pure-HIP `gfx942`. Speedups come from cross-op subgraph fusion, `ByteSpan` sync/dispatch elimination, targeted quantization (NVFP4, FP8, INT8, Q4), SoC multi-engine unison, and `0.0 mBPB` KL speculative decoding.
-2. **Model training & ML engineering.** Plan memory, rematerialization, and sharding (`selkie train-sim`, `selkie sim`, `selkie optimize`); characterize silicon against a 75-SKU Bayesian catalog (`selkie hw-detect`); verify kernels via fault-guided numerical testing (`selkie numcheck`); and ship custom ops/kernels via `selkie.plugins`.
+**Serve open-weight models locally.** Selkie’s OpenAI-compatible server runs on Apple Silicon, AMD MI300X and NVIDIA GPUs. The native Metal 4, HIP and CUDA serving paths run without PyTorch.
+
+**Plan training and verify kernels.** Compare memory use, checkpointing and sharding across hardware targets. Check generated kernels against numerical references and extend the compiler with custom models and operations.
+
+### New in [v0.3.0](CHANGELOG.md#030)
+
+- **CUDA and Metal 4** both serve Qwen3-30B-A3B. CUDA supports AWQ and GPTQ weights. Metal keeps expert routing on the GPU and records multiple decode steps in one encoder.
+- **ROCm** reached 3,977.2 tok/s on MI300X with Qwen3-8B Q4 at 64 concurrent requests in InferenceX 1k/1k.
+- **TPU v6e** adds batched FP8 attention in Pallas. The 48-layer Qwen3-30B-A3B decoder reached 3,256 tok/s.
+- **The compiler** estimates minimum data movement and shares scratch memory across fused regions.
 
 ## Install
 
-Requires **Python >= 3.11**; core depends **only** on `numpy>=1.26`:
+The core package requires **Python 3.11 or newer** and **NumPy 1.26 or newer**.
 
 ```sh
 uv pip install selkie-ml
@@ -23,11 +31,11 @@ pip install selkie-ml
 uv sync && uv pip install -e .
 ```
 
-Optional extras: `selkie-ml[metal]`, `selkie-ml[cuda]`, `selkie-ml[rocm]`, `selkie-ml[tpu]`, `selkie-ml[dev]` (and `.[dev-torch]` from source).
+Optional extras include `selkie-ml[metal]`, `selkie-ml[cuda]`, `selkie-ml[rocm]`, `selkie-ml[tpu]`, `selkie-ml[dev]` and `.[dev-torch]` from source.
 
-## Quickstart: OpenAI-Compatible Inference (`selkie serve`)
+## Quickstart for OpenAI-compatible inference
 
-Shipping in `v0.1.0` alongside Selkie's verification and planning CLI, `selkie serve` exposes `/v1/chat/completions`, `/v1/completions` (SSE streaming), `/v1/models`, and `/health` with zero extra runtime packages—compatible with `curl`, the official `openai` SDK, local coding agents, and `InferenceX`:
+Start the server with a local model directory. It supports streaming at `/v1/chat/completions` and `/v1/completions`, model discovery at `/v1/models` and health checks at `/health`.
 
 ```sh
 selkie serve /path/to/model --port 8000
@@ -52,22 +60,9 @@ print(resp.choices[0].message.content)
 
 ## Native Compilation, Fusion & Verification
 
-- **Multi-backend codegen & SoC unison:** From a zero-dependency Python control plane (`numpy>=1.26` + stdlib), emits native kernels for **Apple Metal 4 / NAX** (`metal4`), **NVIDIA CUDA / CuTe / PTX (`sm_75`–`sm_103a`)** (`cuda_cute`), **AMD ROCm / HIP / MFMA (`gfx942`)** (`rocm_hip`, pure-HIP, zero PyTorch required), **Google TPU Pallas (`v5e`/`v6e`)** (`tpu_pallas`), and **Arm/Apple CPU SME/AMX + Apple ANE** (`cpu_sme`, `apple_ane`), co-scheduling GPU + CPU + Dual-ANE concurrently.
-- **Automatic fusion & `ByteSpan` scheduling:** Algebraic pre-fusion, cost-guided monotone subgraph fusion, 6-primitive multi-backend codegen (MSL/CUDA/HIP/Pallas), and `ByteSpan` DAG barrier/WAR-alias elimination.
-- **Verification & planning CLI** (also runnable via `python3 -m selkie`):
-  - `selkie hw-detect`: 75-SKU Bayesian hardware prior catalog with live OOD auto-characterization.
-  - `selkie numcheck`: Budgeted guided numerical testing (`18/18` mutants killed in `15 ms`) + reproducer shrinking.
-  - `selkie sim` / `selkie train-sim` / `selkie optimize` / `selkie profile`: Latency, HBM, remat, and sharding planning across weightless open model builders (`dspark`, `inkling_2_mini` [alias `inkling`], `llama3_8b`, `qwen3_30b_a3b`, `qwen4_35b_a3b`, `qwen4_mtp`, and synthetic fixtures via `selkie models`).
-  - `selkie doctor`: 4-layer architecture boundary, import-cycle, and contract checks.
+Selkie generates kernels for Metal 4/NAX, CUDA, ROCm/HIP and TPU Pallas. On Apple Silicon, it can schedule work across the GPU, CPU and Neural Engines together.
 
-```sh
-selkie hw-detect --probe
-selkie numcheck --tier quick
-selkie doctor
-selkie models
-selkie sim llama3_8b --target h100_sm90 --m 1 --ctx 2048
-pytest -q selkie/tests
-```
+The compiler weighs the cost of moving data against the cost of recomputing it. It fuses compatible operations and tracks which byte ranges each kernel reads and writes so it can remove unnecessary synchronization. You can simulate a model before downloading its weights and use fault-guided numerical tests to isolate kernel errors.
 
 ## Verified Silicon Benchmarks
 
@@ -79,18 +74,18 @@ pytest -q selkie/tests
   <img src="site/assets/charts/bench_multiplatform_kernels.png" alt="Cross-silicon kernel, quantization, and automatic fusion gains on AMD MI300X, NVIDIA B300 MIG, and Ada L4" width="840">
 </p>
 
-Verified receipts live in [`site/data/benchmarks.json`](site/data/benchmarks.json); live cross-engine `InferenceX` sweeps across `vLLM`, `SGLang`, `mlx_lm`, `llama.cpp`, and `Selkie` are actively updating at [selkie-ml.org/benchmarks.html](https://selkie-ml.org/benchmarks.html).
+See the [benchmark data](site/data/benchmarks.json) and [interactive comparisons](https://selkie-ml.org/benchmarks.html) for hardware, precision and workload details.
 
 ## Plugins (`selkie.plugins`)
 
-Extend Selkie via `pyproject.toml` entry points without mutating the built-in catalog:
+Use a `pyproject.toml` entry point to extend Selkie without changing the built-in catalog.
 
 ```toml
 [project.entry-points."selkie.plugins"]
 example = "example_plugin:register"
 ```
 
-Each hook receives an immutable `ModelRegistry` and returns a new one (rejecting duplicate names):
+Each hook receives an immutable `ModelRegistry` and returns a new one. The registry rejects duplicate names.
 
 ```python
 from selkie.models.llama import decoder_fixture
@@ -103,7 +98,7 @@ def register(registry):
     )
 ```
 
-Load plugins explicitly to query models, cost tables, kernel emitters (`register_kernel(name, emitter)` / `get_kernel(name)`), and CUDA certificate hooks (`register_cert_hook(name, callback)` invoked as `callback(row, graph, plan, source)`):
+Load plugins explicitly to query models, cost tables, kernel emitters and CUDA certificate hooks.
 
 ```python
 from selkie.models import build_model_spec
