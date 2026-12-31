@@ -11,7 +11,11 @@ import jax.numpy as jnp
 from jax import lax
 
 from ...lower.tpu_schedule import packed_panel_rows
-from .kernels.flash_attn_fp8_kv import PIPELINED_DECODE, encode_fp8, flash_attn_fp8_kv, flash_attn_fp8_kv_decode
+from .kernels.flash_attn_fp8_kv import (
+    DEFAULT_FAST_KV_DTYPE as DEFAULT_FAST_KV_DTYPE, FAST_KV_DTYPES, PIPELINED_DECODE,
+    _block_width, dequantize_kv, encode_kv, flash_attn_fp8_kv, flash_attn_fp8_kv_decode,
+    probability_gain, quantize_query, resolve_kv_dtype,
+)
 from .kernels.primitives import swar_e4m3fn_decode_jax
 from .kernels.ragged_gmm_moe import PackedTpuMoeWeights, q4_fused_decode, ragged_gmm_moe
 from .train_emit import _rotary
@@ -41,14 +45,15 @@ class DecodeSpec:
     def norm_widths(self):
         return (self.d_model,)*2 + (self.head_dim,)*(2 if self.qk_norm else 0)
 
-    def storage(self, batch, context, *, fp8=False):
+    def storage(self, batch, context, *, fp8=False, kv_dtype=None):
         """Logical panel bytes including metadata padding, BF16 router and FP32 norms."""
         d, f, e = self.d_model, self.intermediate, self.experts
         expert = 4*(packed_panel_rows("q4_g64", d)*2*f + packed_panel_rows("q4_g64", f)*d)
         dense = sum(4*n*packed_panel_rows("q4_g64", k) for n, k in self.projections)
         fixed = dense + 2*d*e + 4*sum(self.norm_widths)
-        kv = 2*batch*self.kv_heads*context*self.head_dim*(1 if fp8 else 2)
-        scales = 2*batch*self.kv_heads*4 if fp8 else 0
+        quantized = fp8 or (kv_dtype is not None and resolve_kv_dtype(kv_dtype) in FAST_KV_DTYPES)
+        kv = 2*batch*self.kv_heads*context*self.head_dim*(1 if quantized else 2)
+        scales = 2*batch*self.kv_heads*4 if quantized else 0
         return dict(weight_bytes=self.layers*(fixed + expert*e), fixed_bytes_per_layer=fixed,
                     expert_panel_bytes=expert if e else 0, kv_bytes_per_layer=kv,
                     kv_bytes_total=self.layers*kv, kv_scale_bytes=self.layers*scales,
@@ -94,22 +99,20 @@ def rope_token(x, pos, spec, qk):
     return rotate(q, 0).reshape(b, kv, -1, d), jnp.stack((rotate(k, 1), v.reshape(b, kv, d)))
 
 
-def append_kv(cache, layer, pos, pair, scales=None):
+def append_kv(cache, layer, pos, pair, scales=None, *, block_size=None):
     """Use calibrated scales for the current block. Never requantize prior tokens."""
     if scales is not None:
-        blocks, length = scales.shape[-2], cache.shape[-2]
-        if length % blocks:
-            raise ValueError("append requires equal-size scale blocks")
-        scale = lax.dynamic_index_in_dim(scales, pos // (length//blocks), -2, keepdims=False)
-        pair = encode_fp8(pair, scale, as_bytes=cache.dtype == jnp.uint8)
-    elif cache.dtype in (jnp.float8_e4m3fn, jnp.uint8):
+        width = _block_width(scales[0], cache.shape[-4:], block_size)
+        scale = lax.dynamic_index_in_dim(scales, pos // width, -2, keepdims=False)
+        pair = encode_kv(pair, scale, cache.dtype)
+    elif cache.dtype in FAST_KV_DTYPES:
         raise ValueError("quantized append requires calibrated scales")
     token = pair.astype(cache.dtype)[None, :, :, :, None, :]
     return lax.dynamic_update_slice(cache, token, (layer, 0, 0, 0, pos, 0))
 
 
 def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
-                     tile_kv=512, layer_idx=None):
+                     tile_kv=512, layer_idx=None, block_size=None):
     """[B,KV,G,D] GQA with a shared scalar position and inclusive causal prefix."""
     b, h, g, d = q.shape
     length = kv.shape[-2]
@@ -119,7 +122,7 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
         return flash_attn_fp8_kv_decode(
             q, k, v, pos, k_scale=ks, v_scale=vs, layer_idx=layer_idx, tile_kv=tile_kv,
             backend=backend if backend in PIPELINED_DECODE else "pallas_decode",
-            fp8_dot=backend.endswith("fp8_dot"), interpret=interpret).reshape(b, -1)
+            fp8_dot=backend.endswith("fp8_dot"), interpret=interpret, block_size=block_size).reshape(b, -1)
     folded_chunk = backend == "xla_folded_pmask_chunked"
     if layer_idx is not None and not folded_chunk:
         kv = kv[layer_idx]
@@ -127,87 +130,108 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
         mask = jnp.broadcast_to(jnp.arange(length) <= pos, (b, 1, length))
         ks, vs = (None, None) if scales is None else scales
         return flash_attn_fp8_kv(q.reshape(b, 1, h*g, d), *kv, mask, kv_heads_first=True,
-                                 k_scale=ks, v_scale=vs, fast=True, tile_kv=512,
+                                 k_scale=ks, v_scale=vs, fast=True, tile_kv=tile_kv, block_size=block_size,
                                  interpret=interpret).reshape(b, -1)
     if backend not in ("xla", "chunked", "xla_folded_bf16", "xla_folded_pmask", "xla_bf16_scores",
                        "xla_fp8_dot", "xla_fp8_dot_pmask", "xla_folded_pmask_exp2",
-                       "xla_folded_pmask_chunked", "xla_dequant_ref"):
+                       "xla_folded_pmask_chunked", "xla_dequant_ref", "xla_int8_dot_pmask"):
         raise ValueError("unknown decode attention backend")
     blocks = 1 if scales is None else scales.shape[-2]
-    if length % blocks:
-        raise ValueError("XLA decode requires equal-size scale blocks")
-    width = length // blocks
+    width = length if scales is None else _block_width(scales[0], kv.shape[-4:], block_size)
+    if blocks == 1:
+        width = length
     tile = tile_kv if (backend == "chunked" or folded_chunk) and width % tile_kv == 0 else width
     bf = jnp.bfloat16
     opts = dict(precision=lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
     complete = isinstance(pos, int) and pos == length-1
     if backend == "xla_dequant_ref":
         # Independent full-stack oracle. The caller appends the quantized
-        # token before dequantization, just as for the timed FP8 candidates.
-        from .kernels.flash_attn_fp8_kv import dequantize_fp8_kv
-        key, value = (dequantize_fp8_kv(a, scale) for a, scale in zip(kv, scales))
+        # token before dequantization, just as for the timed candidates.
+        if scales is None:
+            key, value = kv.astype(jnp.float32)
+        else:
+            key, value = (dequantize_kv(a, scale, block_size=block_size) for a, scale in zip(kv, scales))
         precision = lax.Precision.HIGHEST
         live = jnp.arange(length) <= pos
         logits = jnp.matmul(q.astype(jnp.float32), key.swapaxes(-1, -2), precision=precision) * d**-.5
         p = jax.nn.softmax(jnp.where(live, logits, -jnp.inf), axis=-1)
         out = jnp.matmul(jnp.where(live, p, 0.), jnp.where(live[:, None], value, 0.), precision=precision)
         return out.reshape(b, -1)
+    if width*blocks > length:
+        kv = jnp.pad(kv, ((0, 0),)*(kv.ndim-2) + ((0, width*blocks-length), (0, 0)))
+        pos = jnp.minimum(pos, length-1)
+        length, complete = width*blocks, False
     if backend.startswith("xla_") and not folded_chunk:
-        if blocks != 1 or scales is None:
-            raise ValueError("folded XLA decode requires per-head scales")
+        if scales is None:
+            raise ValueError("folded XLA decode requires scales")
         ks, vs = scales
-        base2 = backend in ("xla_fp8_dot_pmask", "xla_folded_pmask_exp2")
-        query = q.astype(jnp.float32) * (ks * (d**-.5 * (1.4426950408889634 if base2 else 1.)))
-        native = backend in ("xla_fp8_dot", "xla_fp8_dot_pmask")
-        if native:
+        integer = backend == "xla_int8_dot_pmask"
+        native = integer or backend in ("xla_fp8_dot", "xla_fp8_dot_pmask")
+        base2 = integer or backend in ("xla_fp8_dot_pmask", "xla_folded_pmask_exp2")
+        factor = d**-.5 * (1.4426950408889634 if base2 else 1.)
+        query = q.astype(jnp.float32) * (ks * factor if blocks == 1 else factor)
+        if integer:
+            if kv.dtype != jnp.int8:
+                raise ValueError("native INT8 dots require int8 KV")
+            opts["preferred_element_type"] = jnp.int32
+        elif native:
             if kv.dtype == jnp.uint8 and base2:
                 kv = lax.bitcast_convert_type(kv, jnp.float8_e4m3fn)
-            if kv.dtype != jnp.float8_e4m3fn:
-                raise ValueError("native FP8 dots require E4M3FN")
-            unit = jnp.maximum(jnp.abs(query).max(-1, keepdims=True), 1.e-12) / 448.
-            query = encode_fp8(query, unit)
+            if kv.dtype not in (jnp.float8_e4m3fn, jnp.float8_e5m2):
+                raise ValueError("native FP8 dots require E4M3FN or E5M2")
+        if native:
+            query, unit = quantize_query(query, kv.dtype)
             key, val = kv
         else:
             query = query.astype(bf)
             key, val = (a.astype(bf) if a.dtype != jnp.uint8 else swar_e4m3fn_decode_jax(a).astype(bf)
                         for a in kv)
         batch = ((0, 1), (0, 1))
-        logits = lax.dot_general(query, key, (((3,), (3,)), batch), **opts)
+        logits = lax.dot_general(query, key, (((3,), (3,)), batch), **opts).astype(jnp.float32)
         if native:
             logits = logits * unit
+        if blocks > 1:
+            logits = (logits.reshape(b, h, g, blocks, width) * ks[:, :, None]).reshape(logits.shape)
         if backend == "xla_bf16_scores":
             logits = logits.astype(bf)
-        live = jnp.arange(length) <= pos
-        logits = jnp.where(live, logits, -jnp.inf)
-        # A zero probability alone cannot mask a NaN. Skip rewriting V
-        # entirely for a known full cache, sanitize only NaNs otherwise.
-        pmask = "pmask" in backend
-        if not pmask:
+        if not complete:
+            # Mask both planes. A zero probability cannot suppress a NaN value.
+            live = jnp.arange(length) <= pos
+            logits = jnp.where(live, logits, -jnp.inf)
             val = jnp.where(live[:, None], val, jnp.zeros_like(val))
-        elif not complete:
-            val = jnp.where(live[:, None], val, jnp.zeros_like(val))
-        if base2:
-            p = jnp.where(live, jnp.exp2(logits-logits.max(-1, keepdims=True)), 0.)
-            gain = 448. if native else 1.
-            vs = vs / (gain*jnp.maximum(p.sum(-1, keepdims=True), 1.))
-            p = (gain*p).astype(query.dtype)
-        elif native:
-            p = jnp.exp(logits-logits.max(-1, keepdims=True))
-            vs = vs / (448.*p.sum(-1, keepdims=True))
-            p = (448.*p).astype(jnp.float8_e4m3fn)
+        scale = vs if blocks == 1 else 1.
+        if base2 or native:
+            origin = logits.max(-1, keepdims=True)
+            if not complete:
+                origin = jnp.where(origin == -jnp.inf, 0., origin)
+            p = (jnp.exp2 if base2 else jnp.exp)(logits-origin)
+            gain = probability_gain(query.dtype)
+            scale = scale / (gain*jnp.maximum(p.sum(-1, keepdims=True), 1.))
+            p = (jnp.rint(gain*p) if integer else gain*p).astype(query.dtype)
         else:
             p = jax.nn.softmax(logits, -1).astype(bf)
-            if pmask:
+            if not complete:
                 p = jnp.where(live, p, 0)
-        return (lax.dot_general(p, val, (((3,), (2,)), batch), **opts)*vs).reshape(b, -1)
+        if blocks == 1:
+            out = lax.dot_general(p, val, (((3,), (2,)), batch), **opts).astype(jnp.float32)
+        else:
+            # Keep V in its original dot dtype. Scale each block's partial
+            # numerator before reducing, using a single global softmax mass.
+            probs = p.reshape(b, h, g, blocks, width)
+            vals = val.reshape(b, h, blocks, width, d)
+            dims = (((4,), (3,)), ((0, 1, 3), (0, 1, 2)))
+            partial = lax.dot_general(probs, vals, dims, **opts).astype(jnp.float32)
+            out = (partial * vs[..., None]).sum(axis=2)
+        return (out * scale).reshape(b, -1)
 
     def load(plane):
         if plane.dtype == jnp.uint8:
             plane = swar_e4m3fn_decode_jax(plane)
         return plane.astype(bf)
 
-    if folded_chunk:
-        if blocks != 1 or scales is None:
+    fold_scales = folded_chunk and blocks == 1
+    if fold_scales:
+        if scales is None:
             raise ValueError("folded XLA decode requires per-head scales")
         q = (q.astype(jnp.float32) * (scales[0] * d**-.5)).astype(bf)
 
@@ -217,16 +241,20 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
             block = lax.dynamic_slice(kv, (layer_idx, 0, 0, 0, offset, 0), (1, 2, b, h, tile, d))[0]
         else:
             block = lax.dynamic_slice_in_dim(kv, offset, tile, axis=-2)
-        ks, vs = (1., 1.) if scales is None or folded_chunk else lax.dynamic_slice_in_dim(
+        ks, vs = (1., 1.) if scales is None or fold_scales else lax.dynamic_slice_in_dim(
             scales, offset // width, 1, axis=-2)
         s = jnp.einsum("bhgd,bhtd->bhgt", q.astype(bf), load(block[0]), **opts)
-        live = offset + jnp.arange(tile) <= pos
-        return jnp.where(live, s if folded_chunk else s * (ks * d**-.5), -jnp.inf), load(block[1]), vs, live
+        if not fold_scales:
+            s *= ks * d**-.5
+        live = None
+        if not complete:
+            live = offset + jnp.arange(tile) <= pos
+            s = jnp.where(live, s, -jnp.inf)
+        return s, load(block[1]), vs, live
 
     def contract(p, v, vs, live):
-        if not folded_chunk or not complete:
+        if not complete:
             v = jnp.where(live[:, None], v, 0)
-        if folded_chunk:
             p = jnp.where(live, p, 0.)
         return jnp.einsum("bhgt,bhtd->bhgd", p.astype(bf), v, **opts) * vs
 
@@ -238,7 +266,7 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
         peak, mass, acc = state
         s, v, vs, live = scores(i)
         origin = jnp.maximum(peak, s.max(axis=-1, keepdims=True))
-        if folded_chunk:
+        if not complete:
             origin = jnp.where(origin == -jnp.inf, 0., origin)
         factor = jnp.exp(peak - origin)
         p = jnp.exp(s - origin)
@@ -247,14 +275,14 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
     zeros = jnp.zeros((b, h, g, 1), jnp.float32)
     _, mass, acc = lax.fori_loop(0, length//tile, visit,
                                  (zeros - jnp.inf, zeros, jnp.zeros(q.shape, jnp.float32)))
-    if folded_chunk:
+    if fold_scales:
         return (acc * (scales[1]/jnp.maximum(mass, 1.))).reshape(b, -1)
-    return (acc/mass).reshape(b, -1)
+    return (acc/jnp.maximum(mass, 1.)).reshape(b, -1)
 
 
 def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256, interpret=False,
                 trace=False, mxu_prefix=0, expert_mode=None, uniform_symmetric_scale=None,
-                compact_routes=False, expert_chunk=128, fuse_qkv_norm=False):
+                compact_routes=False, expert_chunk=128, fuse_qkv_norm=False, block_size=None):
     """Build a stack over layer-major banks, with one carried [L,2,B,KV,S,D] cache.
 
     The optional trace returns per-layer residuals and selected expert IDs for
@@ -277,10 +305,10 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
         if spec.experts and (weights.experts is None or weights.experts.q4_layout != layout):
             raise ValueError("expert panels do not match decode layout")
         if (scales is None) != (cache.dtype == jnp.bfloat16):
-            raise ValueError("expected BF16 cache or scaled E4M3FN cache")
-        if scales is not None and (cache.dtype not in (jnp.float8_e4m3fn, jnp.uint8)
+            raise ValueError("expected BF16 cache or scaled one-byte cache")
+        if scales is not None and (cache.dtype not in FAST_KV_DTYPES
                                    or scales.shape[:-2] != cache.shape[:-2] or scales.shape[-1] != 1):
-            raise ValueError("invalid scaled E4M3FN cache")
+            raise ValueError("invalid scaled one-byte cache")
 
         def layer(local, state, variant, fuse):
             i = first_layer + local
@@ -298,9 +326,9 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                    stream(rms_norm(x, n1, spec.eps), banks[:1]))
             q, pair = rope_token(qkv, pos, spec, qk)
             scale = None if scales is None else scales[local]
-            cache = append_kv(cache, local, pos, pair, scale)
+            cache = append_kv(cache, local, pos, pair, scale, block_size=block_size)
             a = decode_attention(q, cache, pos, scale, backend=backend, interpret=interpret,
-                                 tile_kv=tile_kv, layer_idx=local)
+                                 tile_kv=tile_kv, layer_idx=local, block_size=block_size)
             ids = None
             if not spec.experts and fuse == 3:
                 x = stream(a, banks[1:], residual=x, norm=n2)
