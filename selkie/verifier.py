@@ -16,6 +16,11 @@ from .contracts import CanonicalTarget, DraftKLNeutral, OrderPolicy, Verificatio
 from .ir import Allocation, DTYPE_BYTES, ModelSpec, WipeSpan
 from .numeric import IEEE_F32, project_env
 from .ops import OpKind as K
+from .algebraic_proof import EliminationPolicy, verify_certificate_integrity
+from .scan_accounting import (
+    ScanAccountingReport, account_exposure_scans, build_complete_weight_shapes,
+    contiguous_runs, validate_weight_shape_map,
+)
 from .contracts import StaticIsolationPolicy, StaticIsolationProof
 from .verifier_core import (
     _INPUTS, _coverage, _check_pure_descriptor,
@@ -30,7 +35,7 @@ from .algebra.fidelity import (
     chain_error_bound, dot_error_bound, hadamard128_error_bound,
 )
 from .autodiff import (
-    LossSpec, TrainingOp, _forward_tape, build_training_graph, verify_muon_pe6_schedule,
+    LossSpec, TrainingOp, _forward_tape, _matmul_flops, build_training_graph, verify_muon_pe6_schedule,
     verify_protected_remat_plan, verify_vtiled_linear_ce_spec,
 )
 from .dsl import (
@@ -801,6 +806,73 @@ def _training_cotangent_support(tape, c, live):
     return result
 
 
+def validate_causal_shape_map(op, shapes, *, context="causal_contractions") -> dict[str, tuple[int, ...]]:
+    return validate_weight_shape_map(op, shapes, context=context)
+
+
+def causal_contractions_checked(op, masks, work, shapes, contract):
+    """Per-stream contraction cost, including all siblings at each absolute position."""
+    validate_causal_shape_map(op, shapes)
+    if not work:
+        return 0
+    if op.op is K.Linear:
+        return 2 * shapes[op.weights[0]][1] * sum(
+            m.bit_count() * t.shape[-1] for m, t in zip(masks, op.outputs, strict=True))
+    if op.op not in (K.GQAAttention, K.SparseIndexerAttention):
+        return _matmul_flops(op, shapes, 1, work.bit_count())
+    mask = masks[0] if op.op is K.SparseIndexerAttention else work
+    if contract.parents:
+        positions = []
+        for parent in contract.parents:
+            positions.append(contract.prefix if parent < 0 else positions[parent] + 1)
+        intervals = ((p, p + 1) for i, p in enumerate(positions) if mask & (1 << i))
+    else:
+        intervals = ((contract.prefix + lo, contract.prefix + hi) for lo, hi in contiguous_runs(mask))
+    return sum(_matmul_flops(op, shapes, 1, hi) - _matmul_flops(op, shapes, 1, lo)
+               for lo, hi in intervals)
+
+
+def verify_rewrite_certificate(cert, *, policy=None) -> None:
+    verify_certificate_integrity(cert)
+    if policy is None:
+        policy = EliminationPolicy()
+    require(type(policy) is EliminationPolicy and policy.admits(cert), "rewrite rejected by policy")
+
+
+@_algebraic_checks
+def verify_scan_credit_receipt(spec, sliced_plan, certificate) -> ScanAccountingReport:
+    """Replay the local proofs and independently count launches from source row intervals."""
+    deltas = verify_algebraic_exposure_soundness(spec, sliced_plan, sliced_plan.contract, certificate)
+    report = account_exposure_scans(spec, sliced_plan, certificate)
+    rows = dict(sliced_plan.certificate.rows)
+    producers = {t.name: op for op in spec.ops for t in op.outputs}
+    weights = {w.name: w for pack in spec.weight_packs for w in pack.weights}
+    scans = ((w, d) for w, d in deltas if w.rule_id in (Rule.INDEX_BUDGET, Rule.SHORTLIST_DOT))
+    for credit, (w, delta) in zip(report.credits, scans, strict=True):
+        require(credit.rule_id is w.rule_id and credit.operand == w.operand and credit.flops_saved == delta.flops
+                and credit.row_stream_weight_bytes == delta.weight_traffic_bytes,
+                "row-stream receipt mismatch")
+        runs = len(contiguous_runs(rows[w.operand]))
+        producer = producers[w.operand]
+        matrix = weights[producer.weights[0]]
+        n, k = matrix.shape
+        if w.rule_id is Rule.INDEX_BUDGET:
+            retained = len(contiguous_runs(w.dimensions[0]))
+            panel = codec_weight_nbytes((producer.outputs[0].shape[-1], k), matrix.codec, matrix.scale_dtype)
+            union = panel if retained else 0
+            saved = max(0, runs - retained) * panel
+        else:
+            static, ring, _ = w.dimensions
+            cohort = rows[w.operand].bit_count() * sliced_plan.contract.streams
+            panel = weight_spec_nbytes(matrix)
+            union = codec_weight_nbytes((min(n, static + cohort * ring), k), matrix.codec, matrix.scale_dtype)
+            saved = panel - union
+        require(credit.distinct_runs == runs and credit.panel_bytes == panel
+                and credit.cohort_union_bytes == union and credit.channel_first_scan_bytes == saved,
+                "channel-first scan mismatch")
+    return report
+
+
 class _AlgebraicIndex:
     """Index definitions, uses and protected observations once per source graph."""
 
@@ -814,7 +886,7 @@ class _AlgebraicIndex:
         self.slots = {s.name: s for s in spec.state_slots}
         self.bindings = {j.slot: j for j in spec.commit_bindings}
         self.ws = {w.name: w for p in spec.weight_packs for w in p.weights}
-        self.shapes = {k: w.shape for k, w in self.ws.items()}
+        self.shapes = build_complete_weight_shapes(spec)
         self.rows = dict(self.cert.rows)
         self.effects = dict(self.cert.effects)
         self.reads = dict(self.cert.reads)
