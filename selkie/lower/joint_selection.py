@@ -194,8 +194,10 @@ def _stage(region, p, pressure, row_bytes):
         inputs += 2 * width * columns
         flops += 2 * width * columns
     threads = min(4 * p.wave_size, p.max_threads_per_group)
+    dtype = next((o.outputs[0].dtype for o in ops if o.op is K.Linear), "bf16")
     fp = cost.KernelFootprint(grid, threads, 0, (32 if columns else 16) if p.regs_per_core else 0,
-                              inputs, size, 0, flops, bool(columns), name=region.fused_id)
+                              inputs, size, 0, flops, bool(columns), name=region.fused_id,
+                              math_dtype=dtype)
     fp = attrs.get("footprint", fp)
     base = attrs.get("base_footprint", fp)
     overrides = {k: attrs[k] for k in ("tg_mem_bytes", "regs_per_thread", "tmem_cols",
@@ -293,7 +295,8 @@ def _edge(stages, index, split, p):
                          can_fuse_sram_chain=local)
 
 
-def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pressure) -> Choice | None:
+def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pressure, *,
+                 cost_profile: cost.FusionCostProfile | None = None) -> Choice | None:
     """Choose a shared split factor for eligible regions and a sync for their reduction.
 
     Unsplit templates consider the first dependent edge. Other ordered boundaries
@@ -304,7 +307,7 @@ def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pre
     require(len(regions) <= MAX_NODES, "too many regions in template")
     if isinstance(profile, HardwareKnowledge):
         profile = resolve_profile(profile)
-    p = cost.load_fusion_cost_profile(profile)
+    p = cost_profile or cost.load_fusion_cost_profile(profile)
     hw = profile.knowledge
     rows, members, names = {}, set(), set()
     readers, writers = {}, {}
