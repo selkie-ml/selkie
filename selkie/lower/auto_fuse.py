@@ -16,6 +16,7 @@ from .dag_scheduler import DagScheduleStats, WarRelocation, reschedule_execution
 from .execution_plan import ExecutionPlan, verify_execution_plan
 from .fusion import FusedGraph, _rules
 from .prefusion import PrefusionPlan
+from .region_lowering import BackendAdapter, ExecutableResult, realize_graph
 from .template_compile import (PreparedFusion, TemplateProgram, compile_prepared_fusion,
                                prepare_fusion)
 from .subgraph_ir import Elementwise, Load, Store, SubgraphProgram, Tensor, make_numcheck_cases
@@ -34,6 +35,7 @@ class AutoFusionResult:
     backend: str
     target_spec: TargetSpec
     emission_ms: float = field(compare=False)
+    executable: ExecutableResult | None = None
 
 
 def _representative_programs(graph):
@@ -101,6 +103,7 @@ def run_auto_fusion_pipeline(
     dag_allow_reorder=True, emit_numcheck=True, numcheck_seed=0, materialize=True,
     contract=None, optimize=None, enabled_rules=None, disabled_rules=(), discover_clusters=None,
     external_cache_pressure_bytes=None, regime=None, allow_variants=None,
+    adapter: BackendAdapter | None = None,
 ) -> AutoFusionResult | TemplateProgram:
     """Emit explicit programs or a supported example from the verified graph.
 
@@ -144,7 +147,7 @@ def run_auto_fusion_pipeline(
     if not materialize:
         return graph
     prefusion = prepared.prefusion_plan
-    programs = tuple(programs) or _representative_programs(graph)
+    programs = tuple(programs) or (() if adapter is not None else _representative_programs(graph))
     for program in programs:
         if not isinstance(program, SubgraphProgram):
             raise TypeError("expected a SubgraphProgram")
@@ -163,5 +166,14 @@ def run_auto_fusion_pipeline(
             allow_reorder=dag_allow_reorder, cost_guided=dag_cost_guided, profile=profile_or_hw)
     cases = tuple(case for p in programs for case in make_numcheck_cases(
         p, seed=numcheck_seed)) if emit_numcheck else ()
+    executable = None
+    if adapter is not None:
+        profile = profile_or_hw or prepared.profile_or_hw
+        if profile is None or adapter.backend != dict(msl="metal4_nax", cuda="cuda_cute",
+                                                      hip="rocm_hip", pallas="tpu_pallas")[backend]:
+            raise ValueError("realization requires a matching adapter and profile")
+        executable = realize_graph(graph, adapter, profile=profile, overlay=overlay)
+        if execution_plan is None:
+            execution_plan = executable.execution_plan
     return AutoFusionResult(prefusion, graph, programs, kernels, execution_plan, stats, moves,
-                            cases, backend, target, emission_ms)
+                            cases, backend, target, emission_ms, executable)
