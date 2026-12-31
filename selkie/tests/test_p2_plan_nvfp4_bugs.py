@@ -273,6 +273,22 @@ def test_nvfp4_dense_scale_conventions(gain, expected):
     np.testing.assert_allclose(numpy_ref._weight(weight, "nvfp4"), np.full((2, 16), expected))
 
 
+def test_nvfp4_batched_lookup_preserves_dense_scale():
+    out = ir.TensorSpec("out", "f32", (1, 2, 16))
+    op = ir.OpNode("lookup", ir.OpKind.EmbeddingLookup, ("ids",), (out,), ("table",),
+                   attrs=(("vocab", 2), ("d", 16), ("codec", "nvfp4")))
+    got = numpy_ref.eval_op(op, {"ids": np.array([[1, 0]])}, {"table": _planes((2, 16))})
+    np.testing.assert_equal(got["out"], np.full(out.shape, 16.))
+
+
+def test_nvfp4_whole_expert_bank_defaults_to_unit_gain():
+    planes = _planes((2, 3, 16))
+    implicit = numpy_ref._weight(planes, "nvfp4")
+    explicit = numpy_ref._weight((*planes, np.ones(2, np.float32)), "nvfp4")
+    np.testing.assert_array_equal(implicit, explicit)
+    np.testing.assert_allclose(implicit, np.full((2, 3, 16), 16 / 2688))
+
+
 def test_nvfp4_experts_default_to_normalized_scale():
     weights = (_planes((2, 32, 16)), _planes((2, 16, 16)))
     args = np.ones((1, 16), np.float32), np.array([[1]]), np.ones((1, 1), np.float32)

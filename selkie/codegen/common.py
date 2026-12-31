@@ -114,6 +114,10 @@ def _kind(n):
     return type(n).__name__
 
 
+def _has_indexed_load(ops, ids):
+    return any(_kind(ops[i]) == "Load" and ops[i].index for i in ids)
+
+
 def _defs(n):
     if _kind(n) == "Store":
         return ()
@@ -135,6 +139,7 @@ class _Dispatch:
     stores: tuple = ()
     histogram: str = ""
     validation: tuple = ()
+    invalid_rows: str = ""
 
 
 _ROUTE_TILE = 128
@@ -323,6 +328,7 @@ def schedule_program(program, target):
         vmem += ranking_bytes
     stages, dispatches, workspace = [], [], {}
     external, partials, exported = set(), {}, {}
+    has_scatter = any(ops[j].index for j in stores)
 
     def closure(keys):
         pending, seen = list(keys), set()
@@ -361,6 +367,10 @@ def schedule_program(program, target):
             target.check_vmem(vmem)
         grid_y = spec.split_factor if kind == "split_partials" else 1
         grid_x = 1 if dispatch.histogram or dispatch.validation else d["m"]
+        if has_scatter and not pallas and dispatch.partial is not None and _has_indexed_load(ops, ids):
+            flag = _aux(values.keys() | workspace.keys(), ops[dispatch.partial].out, "invalid_rows")
+            workspace[flag] = ("i32", d["m"])
+            dispatch = replace(dispatch, invalid_rows=flag)
         stage = program.stage_type(stage_id=sid, name=f"stage_{sid}", kind=kind,
             op_ids=tuple(sorted(ids)), grid_dims=(grid_x, grid_y, 1), block_dims=(threads, 1, 1),
             vector_width=vector, shared_bytes=shared, vmem_bytes=vmem, barrier_guarded=True,
@@ -1147,13 +1157,15 @@ class _CEmitter:
         self.put(f"if ({j} < part * {size} / {spec.split_factor} || "
                  f"{j} >= (part + 1) * {size} / {spec.split_factor}) continue;")
 
-    def validate_scatter(self, checks):
+    def validate_scatter(self, checks, invalid_rows):
         """Write one status per domain. 0 is valid, 1 is out of bounds, 2 is a collision."""
         self.put(f"if (tid != 0 || active_M > {self.d['m']}u) return;")
         for key, capacity, status in checks:
             word = f"work_{status}[0]"
             self.put(f"{word} = 0;")
             self.begin("for (int i = 0; i < int(active_M); ++i)")
+            for flag in invalid_rows:
+                self.put(f"if (work_{flag}[i]) {{ {word} = 1; break; }}")
             slot = self.expr(key, {"m": "i"})
             self.begin(f"if ({slot} < 0 || {slot} >= {capacity})")
             self.put(f"{word} = 1;")
@@ -1208,8 +1220,9 @@ class _CEmitter:
         self.waves = self.threads // self.w
         self.lines, self.depth, self.slots, self.cache, self.scans = [], 1, {}, {}, {}
         group = "tg" if self.metal else "blockIdx"
+        invalid_rows = [p.invalid_rows for p in self.s.dispatches[:stage.stage_id] if p.invalid_rows]
         if dispatch.validation:
-            self.validate_scatter(dispatch.validation)
+            self.validate_scatter(dispatch.validation, invalid_rows)
             return self.function(name)
         self.put(f"int row = int({group}.x);")
         self.put(f"if (active_M > {self.d['m']}u || row >= int(active_M)) return;")
@@ -1222,10 +1235,16 @@ class _CEmitter:
         used = set(dispatch.exports)
         # An invalid indexed load can return before exporting a scatter
         # index. Leave an invalid slot for the validator in that case.
-        if dispatch.exports and any(_kind(self.ops[i]) == "Load" and self.ops[i].index for i in ids):
+        if dispatch.exports and (invalid_rows or _has_indexed_load(self.ops, ids)):
             for key in dispatch.exports:
                 if self.v[key].axes == "m" and self.v[key].dtype == "i32":
                     self.put(f"if (tid == 0) work_{self.s.exported_buffers[key]}[row] = -1;")
+        # Row indices are uniform across splits. One writer publishes failure
+        # on early return, so later passes never consume stale partials.
+        if dispatch.invalid_rows:
+            self.put(f"if (part == 0 && tid == 0) work_{dispatch.invalid_rows}[row] = 1;")
+        for flag in invalid_rows:
+            self.put(f"if (work_{flag}[row]) return;")
         for j in ids:
             used.update(self.s.program.dependencies(self.ops[j]))
         for i in ids:
@@ -1267,6 +1286,8 @@ class _CEmitter:
             self.write(k)
         for i in dispatch.stores:
             self.write(self.ops[i].src, self.ops[i])
+        if dispatch.invalid_rows:
+            self.put(f"if (part == 0 && tid == 0) work_{dispatch.invalid_rows}[row] = 0;")
         return self.function(name)
 
 

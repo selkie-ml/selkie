@@ -433,7 +433,13 @@ class _Emitter:
         if n.broadcast_from:
             return f"jnp.broadcast_to({self.align(t.axes, axes, x)}, {self.shape(axes)})"
         if n.index:
-            x += f"[jnp.clip(jnp.where(valid, {_ref(n.index)}, 0), 0, {self.d[t.axes[0]] - 1})]"
+            idx, limit = _ref(n.index), self.d[t.axes[0]]
+            if any(store.index for store in self.stores):
+                # Scatter exports -1 for invalid rows, including failed table lookups.
+                self.body.append(f"valid = valid & ({idx} >= 0) & ({idx} < {limit})")
+                x += f"[jnp.where(valid, {idx}, 0)]"
+            else:
+                x += f"[jnp.clip(jnp.where(valid, {idx}, 0), 0, {limit - 1})]"
         if not n.strides and not n.offset and axes == ("m" + t.axes[1:] if n.index else t.axes):
             return x
         row = int(t.axes.startswith("m") or bool(n.index))

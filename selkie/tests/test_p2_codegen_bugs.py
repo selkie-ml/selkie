@@ -45,8 +45,7 @@ def _cuda(tmp_path, program, checks=""):
     types = {"i32": ("int", np.int32), "f32": ("float", np.float32),
              "bf16": ("__nv_bfloat16", np.uint16)}
     inputs, outputs = {}, {}
-    lines = [HOST_SIM, kernel.source, "int main() {", checks, "unsigned active_M;",
-             "if (fread(&active_M, 4, 1, stdin) != 1) return 1;"]
+    lines = [HOST_SIM, kernel.source, "int main() {", checks, "unsigned active_M;"]
 
     def buffer(name, dtype, shape, read=False):
         ctype, storage = types.get(dtype, ("uint8_t", np.uint8))
@@ -59,26 +58,35 @@ def _cuda(tmp_path, program, checks=""):
             lines.append(f"memset(static_cast<void*>({name}), 0x55, sizeof({name}));")
             outputs[name] = (shape, storage)
 
-    for t in schedule_program(program, target).bindings:
-        buffer("b_" + t.name, t.dtype, _shape(t.axes, dims, t.dtype), t.name not in program.outputs)
+    # Reuse workspace across launches while poisoning destinations each time.
     for name, (dtype, size) in kernel.metadata["workspace"].items():
         buffer("work_" + name, dtype, (size,))
+    lines.append("while (fread(&active_M, 4, 1, stdin) == 1) {")
+    for t in schedule_program(program, target).bindings:
+        buffer("b_" + t.name, t.dtype, _shape(t.axes, dims, t.dtype), t.name not in program.outputs)
     for stage, entry, args in zip(kernel.stages, kernel.entry_points, kernel.metadata["bindings"], strict=True):
         assert args[-1] == "active_M"
         rows, parts, _ = stage.grid_dims
         lines.append(f"launch({rows}, {parts}, {stage.block_dims[0]}, [&]{{ {entry}({', '.join(args)}); }});")
     for name in outputs:
         lines.append(f"fwrite({name}, sizeof({name}), 1, stdout);")
-    exe = _compile(tmp_path, "\n".join([*lines, "}"]))
+    exe = _compile(tmp_path, "\n".join([*lines, "}", "}"]))
 
-    def run(data, active_m=None):
+    def frame(data, active_m):
         stream = bytearray(np.uint32(dims["m"] if active_m is None else active_m).tobytes())
         for name, dtype in inputs.items():
             x = data[name]
             if dtype == "bf16":
                 x = (x.view(np.uint32) >> 16).astype(np.uint16)
             stream.extend(x.tobytes())
+        return stream
+
+    def run(data, active_m=None, *, warmup=None):
+        stream = frame(warmup, active_m) if warmup is not None else bytearray()
+        stream.extend(frame(data, active_m))
         raw = subprocess.check_output([exe], input=stream, timeout=30)
+        if warmup is not None:
+            raw = raw[len(raw) // 2:]
         result, pos = {}, 0
         for name, (shape, storage) in outputs.items():
             x = np.frombuffer(raw, storage, np.prod(shape), offset=pos).reshape(shape)
@@ -302,6 +310,34 @@ def test_scatter_index_from_invalid_table_row(tmp_path):
     np.testing.assert_equal(got["work_" + info["exported_buffers"]["idx"]], [1, -1])
     np.testing.assert_equal(got["work_" + info["scatter_status"]["out"]], [1])
     np.testing.assert_equal(got["out"], 0x55555555)
+
+
+def test_split_argmax_scatter_rejects_invalid_table_row(tmp_path):
+    g = Recipe("indirect_split", m=2, t=2, d=4)
+    g.load("row", "m", "i32")
+    g.load("scores", "td", index="row")
+    stage = ReductionStage("split_2pass", "d", 2, threads_per_group=32, merge_op="max")
+    g.ops.append(RowOrBlockReduce("idx", "argmax", "scores", "d", reduction_stage=stage))
+    g.store("out", "d", "row", "i32", index="idx")
+    p = g.program()
+    valid = dict(row=np.array([0, 1], np.int32), scores=np.eye(2, 4, dtype=np.float32))
+    invalid = dict(valid, row=np.array([0, 2], np.int32))
+    for run in (eval_subgraph_fp64, _pallas):
+        np.testing.assert_equal(run(p, valid)["out"], [0, 1, 0, 0])
+        with pytest.raises(ValueError, match="row or gather index out of bounds"):
+            run(p, invalid)
+        np.testing.assert_equal(run(p, invalid, active_m=1)["out"], 0)
+
+    info = emit_program(p, "cuda").metadata
+    status = "work_" + info["scatter_status"]["out"]
+    cuda = _cuda(tmp_path, p)
+    assert cuda(valid)[status][0] == 0
+    got = cuda(invalid, warmup=valid)
+    np.testing.assert_equal(got["work_" + info["exported_buffers"]["idx"]], [0, -1])
+    assert got[status][0] == 1
+    np.testing.assert_equal(got["out"], 0x55555555)
+    assert cuda(invalid, active_m=1)[status][0] == 0
+    assert cuda(valid, warmup=invalid)[status][0] == 0
 
 
 def test_gather_oob_guard_and_storage_types(tmp_path):
