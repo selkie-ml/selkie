@@ -11,7 +11,10 @@ float rms_sum_squares(const float*, size_t) noexcept;
 void vector_suffix(const Vector&, size_t, size_t, float) noexcept;
 
 namespace {
-float parameter(const void* p, size_t i, bool half) {
+float parameter(const void* p, size_t i, char format) {
+    if (format == 'H')
+        return std::bit_cast<float>(uint32_t(static_cast<const uint16_t*>(p)[i]) << 16);
+    const bool half = format == 'e';
     if (!half) return static_cast<const float*>(p)[i];
     return float(std::bit_cast<__fp16>(static_cast<const uint16_t*>(p)[i]));
 }
@@ -78,8 +81,8 @@ void packed4(const Moe& m, size_t row, size_t expert, size_t n, float* out) {
                 const float scale = e4m3_table[code] * (gain / 2688.f);
                 acc[r] = q4_dot16<true>(q, inputs, scale, 0.f, acc[r]);
             } else {
-                const float scale = parameter(m.scales, z, m.half);
-                const float bias = m.extra ? parameter(m.extra, z, m.bias_half) : 0.f;
+                const float scale = parameter(m.scales, z, m.scale_format);
+                const float bias = m.extra ? parameter(m.extra, z, m.bias_format) : 0.f;
                 acc[r] = q4_dot16<false>(q, inputs, scale, bias, acc[r]);
             }
             if ((i + 16) % 256 == 0 || i + 16 == m.k) {

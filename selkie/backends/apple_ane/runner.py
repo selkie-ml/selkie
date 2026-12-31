@@ -16,6 +16,7 @@ import numpy as np
 from ..base import (BackendRunnerBase, CompiledBuckets, EpisodeBindings, RoundReceipt,
                     RoundTicket, WipeReceipt)
 from .build_ext import apple_ane_available, load_apple_ane_ext
+from .lane_manager import wipeable_inputs
 from .mil_emit import MilArtifact
 from .mil_verify import eval_mil_numpy, verify_package
 
@@ -143,11 +144,16 @@ class AppleAneEpisodeSession:
             ep = self._live(bucket_m)
             if self.compiled.mode == "cout":
                 raise ValueError("use eval_dual_sharded for split output channels")
-            x = np.frombuffer(rcb, dtype=np.float16).reshape(self._shapes[bucket_m])
+            shape = self._shapes[bucket_m]
             lane = self._sequence % 2 if self.compiled.mode in ("spatial", "replicated") else 0
             seq = self._sequence + 1
             start = perf_counter_ns()
-            native_id = self.runner.ext.submit_async(ep, lane, x)
+            if self.runner.scrub and not isinstance(rcb, bytes):
+                with wipeable_inputs((rcb,), shape) as (x,):
+                    native_id = self.runner.ext.submit_async(ep, lane, x)
+            else:
+                x = np.frombuffer(rcb, dtype=np.float16).reshape(shape)
+                native_id = self.runner.ext.submit_async(ep, lane, x)
             try:
                 encode_us = (perf_counter_ns() - start) / 1000
                 ticket = RoundTicket(seq, bucket_m, cpu_encode_us=encode_us)
@@ -334,6 +340,9 @@ class AppleAneRunner(BackendRunnerBase):
             raise ValueError("foreign ANE program")
         return handle
 
+    def program_info(self, compiled):
+        return tuple(self.ext.program_info(lane.program) for lane in self._handle(compiled).lanes)
+
     def unload(self, compiled):
         handle = self._handle(compiled)
         if handle.active:
@@ -398,6 +407,12 @@ class AppleAneRunner(BackendRunnerBase):
                 if output is not None:
                     session._discard((output,), previous, owned_count)
                 raise
+
+    def eval_wipeable_batch(self, session, inputs, *, depth=None):
+        if not self.scrub or len(session._shapes) != 1:
+            raise ValueError("expected one bucket and scrub=True")
+        with wipeable_inputs(inputs, next(iter(session._shapes.values()))) as arrays:
+            return self.eval_async_batch(session, arrays, depth=depth)
 
     def eval_async_batch(self, session, inputs, *, depth=None):
         with session._lock:

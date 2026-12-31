@@ -10,18 +10,39 @@
 #include <unistd.h>
 
 namespace selkie_ane {
+inline bool validIdentifier(const char *name) noexcept {
+    if (!name) return false;
+    bool digit = false;
+    for (; *name; ++name) {
+        if (*name == '_' && digit) digit = false;
+        else if (std::strchr("0123456789abcdefABCDEF", *name)) digit = true;
+        else return false;
+    }
+    return digit;
+}
+
 // BEGIN POSIX WIPE
+inline bool sameEntry(const struct stat &a, const struct stat &b) noexcept {
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino && b.st_uid == getuid();
+}
+
 [[nodiscard]] inline int wipeRegularFileAndUnlink(
-    const char *path, size_t *wipedFiles, size_t *wipedBytes) noexcept {
-    const int fd = ::open(path, O_RDWR | O_NOFOLLOW);
-    if (fd < 0) return errno == ENOENT ? 0 : (errno ? errno : EIO);
+    const char *path, size_t *wipedFiles, size_t *wipedBytes,
+    int parent = AT_FDCWD, const struct stat *expected = nullptr) noexcept {
+    struct stat before{};
+    if (fstatat(parent, path, &before, AT_SYMLINK_NOFOLLOW) != 0)
+        return !expected && errno == ENOENT ? 0 : errno;
+    if (!S_ISREG(before.st_mode) || before.st_nlink != 1 || before.st_uid != getuid()
+        || (expected && !sameEntry(*expected, before))) return EINVAL;
+    const int fd = openat(parent, path, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno;
     auto finish = [fd](int status) {
         if (close(fd) != 0 && !status) return errno ? errno : EIO;
         return status;
     };
     struct stat st{};
     if (fstat(fd, &st) != 0) return finish(errno ? errno : EIO);
-    if (!S_ISREG(st.st_mode)) return finish(EINVAL);
+    if (!sameEntry(before, st) || st.st_nlink != 1) return finish(EINVAL);
     uint8_t block[4096]{};
     for (off_t offset = 0; offset < st.st_size;) {
         const off_t left = st.st_size - offset;
@@ -44,28 +65,33 @@ namespace selkie_ane {
         for (size_t i = 0; i < n; ++i) diff = uint8_t(diff | block[i]);
         offset += got;
     }
-    if (int status = finish(diff ? EIO : 0)) return status;
-    if (unlink(path) != 0 && errno != ENOENT) return errno ? errno : EIO;
+    struct stat after{};
+    if (diff || fstatat(parent, path, &after, AT_SYMLINK_NOFOLLOW) ||
+        !sameEntry(st, after) || st.st_size != after.st_size || after.st_nlink != 1)
+        return finish(EIO);
+    if ((parent == AT_FDCWD ? unlink(path) : unlinkat(parent, path, 0)) != 0) return finish(errno);
+    if (int status = finish(0)) return status;
     if (wipedFiles) ++*wipedFiles;
     if (wipedBytes) *wipedBytes += size_t(st.st_size);
     return 0;
 }
 
 [[nodiscard]] inline int wipeDirectoryContentsAndRemove(
-    const char *dirPath, size_t *wipedFiles, size_t *wipedBytes) noexcept {
+    const char *dirPath, size_t *wipedFiles, size_t *wipedBytes,
+    const struct stat *expected = nullptr, int parent = AT_FDCWD, bool strict = false) noexcept {
     struct stat before{};
-    if (lstat(dirPath, &before) != 0) return errno == ENOENT ? 0 : (errno ? errno : EIO);
-    if (S_ISLNK(before.st_mode)) {
-        if (unlink(dirPath) != 0 && errno != ENOENT) return errno ? errno : EIO;
-        return 0;
-    }
-    if (!S_ISDIR(before.st_mode)) return EINVAL;
-    DIR *dir = opendir(dirPath);
-    if (!dir) return errno == ENOENT ? 0 : (errno ? errno : EIO);
+    if (fstatat(parent, dirPath, &before, AT_SYMLINK_NOFOLLOW) != 0)
+        return !expected && errno == ENOENT ? 0 : errno;
+    if (!S_ISDIR(before.st_mode) || before.st_uid != getuid() ||
+        (expected && !sameEntry(*expected, before))) return EINVAL;
+    int fd = openat(parent, dirPath, O_DIRECTORY | O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return errno;
+    DIR *dir = fdopendir(fd);
+    if (!dir) { int rc = errno; close(fd); return rc; }
     int first = 0;
     struct stat opened{};
     if (fstat(dirfd(dir), &opened) != 0) first = errno ? errno : EIO;
-    else if (before.st_dev != opened.st_dev || before.st_ino != opened.st_ino) first = EIO;
+    else if (!sameEntry(before, opened)) first = EIO;
     if (first) {
         closedir(dir);
         return first;
@@ -82,27 +108,24 @@ namespace selkie_ane {
         }
         const char *name = entry->d_name;
         if (!std::strcmp(name, ".") || !std::strcmp(name, "..")) continue;
-        char path[PATH_MAX];
-        const int len = std::snprintf(path, sizeof path, "%s/%s", dirPath, name);
-        if (len < 0 || size_t(len) >= sizeof path) {
-            record(ENAMETOOLONG);
-            continue;
-        }
         struct stat st{};
-        if (lstat(path, &st) != 0) {
-            if (errno != ENOENT) record(errno ? errno : EIO);
-        } else if (S_ISLNK(st.st_mode)) {
-            if (unlink(path) != 0 && errno != ENOENT) record(errno ? errno : EIO);
-        } else if (S_ISDIR(st.st_mode)) {
-            record(wipeDirectoryContentsAndRemove(path, wipedFiles, wipedBytes));
+        if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            record(errno);
+        } else if (S_ISLNK(st.st_mode) && !strict) {
+            if (unlinkat(fd, name, 0)) record(errno);
+        } else if (S_ISDIR(st.st_mode) && st.st_dev == opened.st_dev) {
+            record(wipeDirectoryContentsAndRemove(name, wipedFiles, wipedBytes, &st, fd, strict));
         } else if (S_ISREG(st.st_mode)) {
-            record(wipeRegularFileAndUnlink(path, wipedFiles, wipedBytes));
+            record(wipeRegularFileAndUnlink(name, wipedFiles, wipedBytes, fd, &st));
         } else {
             record(EINVAL);
         }
     }
+    struct stat after{};
+    if (fstatat(parent, dirPath, &after, AT_SYMLINK_NOFOLLOW) || !sameEntry(opened, after))
+        record(EIO);
+    if (!first && unlinkat(parent, dirPath, AT_REMOVEDIR)) record(errno);
     if (closedir(dir) != 0) record(errno ? errno : EIO);
-    if (rmdir(dirPath) != 0 && errno != ENOENT) record(errno ? errno : EIO);
     return first;
 }
 // END POSIX WIPE

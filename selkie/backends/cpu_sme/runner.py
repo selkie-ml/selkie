@@ -489,15 +489,30 @@ def _launch_spec(plan, op):
     return name, result
 
 
+def bf16_affine_to_fp32(value):
+    """Expand native-endian BF16 bits exactly, including signed zero and subnormals."""
+    bits = np.asarray(value)
+    require(bits.dtype == np.uint16 and bits.flags.aligned and bits.flags.c_contiguous,
+            "expected contiguous aligned BF16 bits")
+    require(not np.any((bits & 0x7f80) == 0x7f80), "nonfinite BF16 parameter")
+    words = bits.view(np.uint16).astype(np.uint32)
+    words <<= 16
+    return words.view(np.float32)
+
+
 class CpuSmeRunner(BackendRunnerBase):
-    def __init__(self, workers=None):
+    def __init__(self, workers=None, *, fast_only=True):
         require(workers is None or type(workers) is int and workers > 0, "invalid worker count")
-        self.workers = workers or 0
+        require(type(fast_only) is bool, "expected boolean fast_only")
+        self.fast_only = fast_only
+        self.workers = min(workers or 10, 12) if fast_only else workers or 0
         self._lock = RLock()
         _RUNNERS.add(self)
         self._episode = None
         try:
             self.ext = load_cpu_sme_ext()
+            if fast_only and self.ext is not None:
+                self.workers = self.ext.worker_count(0, self.workers, True)
         except RuntimeError:
             self.ext = None
 
@@ -509,6 +524,8 @@ class CpuSmeRunner(BackendRunnerBase):
 
     def device_info(self):
         info = self.ext.device_info() if self.ext is not None else {}
+        info["fast_only"] = self.fast_only
+        info["configured_workers"] = self.workers
         info["quarantined"] = self.quarantined
         return info
 
@@ -621,7 +638,7 @@ class CpuSmeRunner(BackendRunnerBase):
                         cap = resolve()
                         if cap is not None:
                             status |= int(not self.ext.close_vtable(cap)["clean"])
-                    status |= self.ext.wipe(slabs, session._fault)
+                    status |= self.ext.wipe(slabs, session._fault, self.fast_only)
                     if status:
                         _QUARANTINE.set()
                 slots = next(iter(session.plans.values())).wipe_slots if session.plans else ()
@@ -668,6 +685,20 @@ class CpuSmeRunner(BackendRunnerBase):
                 raise RuntimeError("no CPU episode")
             self._episode.inject_wipe_fault_for_test()
 
+    @contextmanager
+    def decode_step(self, slot=0):
+        """Reuse an episode scratch bank. Views expire at the next step in that bank."""
+        with self._lock:
+            session = self._episode
+            require(type(slot) is int and slot in (0, 1), "invalid decode bank")
+            require(session is not None and session._launch is None, "expected idle CPU episode")
+            session._check()
+            session._launch, session._cursor = ("decode", slot), 0
+            try:
+                yield session
+            finally:
+                session._launch = None
+
     def _empty(self, shape, dtype=np.float32):
         session = self._episode
         if session is None:
@@ -702,7 +733,7 @@ class CpuSmeRunner(BackendRunnerBase):
                       id(x.base) in session._static_weights)
             if static and id(dst) in session._static_panels:
                 return dst
-            self.ext.pack(idx, x, dst, transpose, self.workers)
+            self.ext.pack(idx, x, dst, transpose, self.workers, self.fast_only)
             if static:
                 dst.flags.writeable = False
                 session._static_panels.add(id(dst))
@@ -748,7 +779,7 @@ class CpuSmeRunner(BackendRunnerBase):
             left = self._pack(temps, a, idx, False, transient=True, private=True)
             right = self._pack(temps, b, idx, True, transient=True, private=True)
             cap = self.ext.export_gemm_vtable(
-                idx, left, right, k, workers, engine_id, ref_out, m, b.shape[1])
+                idx, left, right, k, workers, engine_id, ref_out, m, b.shape[1], self.fast_only)
             if self._episode is not None:
                 # A PyCapsule cannot be weakref.ref'd. The native link is
                 # invalidated by its destructor and holds no Python references.
@@ -799,7 +830,7 @@ class CpuSmeRunner(BackendRunnerBase):
                 if episode is not self._episode:
                     raise RuntimeError("expired CPU GEMM")
                 try:
-                    self.ext.gemm(idx, left, right, out, k, self.workers)
+                    self.ext.gemm(idx, left, right, out, k, self.workers, self.fast_only)
                 except BaseException:
                     out.fill(0)
                     raise
@@ -824,7 +855,7 @@ class CpuSmeRunner(BackendRunnerBase):
             left = self._pack(temps, a, idx, False, transient=True)
             right = self._pack(temps, b, idx, True, transient=True)
             out = self._empty((m, b.shape[1]), dtype)
-            self.ext.gemm(idx, left, right, out, k, self.workers)
+            self.ext.gemm(idx, left, right, out, k, self.workers, self.fast_only)
             return out
 
     def bf16_gemm(self, a, b):
@@ -857,7 +888,8 @@ class CpuSmeRunner(BackendRunnerBase):
     def _moe(self, kind, x, expert_ids, codes, scales, extra=None):
         with _temporaries() as temps:
             x, ids = temps.array(x, np.float32), temps.array(expert_ids)
-            codes, scales = temps.array(codes), temps.array(scales)
+            codes = temps.array(codes)
+            scales = temps.borrow(scales) if kind == 0 else temps.array(scales)
             require(x.ndim == ids.ndim == 2 and codes.ndim == 3 and
                     min(*x.shape, *ids.shape, *codes.shape) > 0 and x.shape[0] == ids.shape[0]
                     and ids.dtype == np.int32, "invalid routed rows or expert IDs")
@@ -874,18 +906,27 @@ class CpuSmeRunner(BackendRunnerBase):
                 require(codes.dtype == np.uint32 and width * 8 == k and k % group == 0 and
                         scales.shape == (e, n, k // group), "invalid packed expert dimensions")
                 if kind == 0:
-                    require(scales.dtype in (np.float16, np.float32), "invalid Q4 scale type")
+                    def affine(param):
+                        require(param.shape == scales.shape and param.flags.c_contiguous
+                                and param.flags.aligned and
+                                param.dtype in (np.float16, np.float32, np.uint16),
+                                "invalid Q4 affine parameter")
+                        if self.ext is None:
+                            if param.dtype == np.uint16:
+                                return temps.track(bf16_affine_to_fp32(param))
+                            require(np.isfinite(param).all(), "nonfinite Q4 affine parameter")
+                        return param
+
+                    scales = affine(scales)
                     if extra is not None:
-                        extra = temps.array(extra)
-                        require(extra.shape == scales.shape and extra.dtype in (np.float16, np.float32),
-                                "invalid Q4 bias")
+                        extra = affine(temps.borrow(extra))
                 else:
                     extra = temps.borrow(extra)
                     require(scales.dtype == np.uint8 and extra.shape in ((), (e,)), "invalid NVFP4")
                     extra = temps.array(np.broadcast_to(extra, (e,)), np.float32)
             if self.ext is not None:
                 out = self._empty((*ids.shape, n))
-                self.ext.moe(kind, x, ids, codes, scales, extra, sx, out, self.workers)
+                self.ext.moe(kind, x, ids, codes, scales, extra, sx, out, self.workers, self.fast_only)
                 return out
             out = temps.empty((*ids.shape, n))
             for expert in set(ids.flat):
@@ -927,7 +968,7 @@ class CpuSmeRunner(BackendRunnerBase):
         out = self._empty(x.shape)
         rows = x.reshape(-1, x.shape[-1])
         self.ext.vector(kind, rows, flat(weight), flat(aux), out.reshape(rows.shape),
-                        group, p, q, bf, self.workers)
+                        group, p, q, bf, self.workers, self.fast_only)
         return out
 
     @_synchronized
@@ -1023,10 +1064,10 @@ class CpuSmeRunner(BackendRunnerBase):
     def barrier_us(self, repeats=100, wide=False):
         if self.ext is None:
             raise RuntimeError("CPU worker pool unavailable")
-        return self.ext.barrier_us(repeats, wide)
+        return self.ext.barrier_us(repeats, wide and not self.fast_only, self.workers if self.fast_only else 0)
 
     @_synchronized
     def memory_sweep(self, src, dst, mode):
         if self.ext is None:
             raise RuntimeError("CPU worker pool unavailable")
-        return self.ext.memory_sweep(src, dst, ("read", "write", "copy").index(mode), self.workers)
+        return self.ext.memory_sweep(src, dst, ("read", "write", "copy").index(mode), self.workers, self.fast_only)

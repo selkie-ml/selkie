@@ -320,3 +320,10 @@ def sme2_available():
 def disassembly_check():
     """Return instruction counts from the linked SME object, if built."""
     return _load()[1].copy()
+
+
+if __name__ == "__main__":
+    extension, check = _load()
+    if check.get("reason"):
+        raise RuntimeError(check["reason"])
+    print("CPU extension built", extension.device_info())
