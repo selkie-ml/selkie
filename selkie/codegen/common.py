@@ -12,7 +12,7 @@ from math import ceil, prod
 import re
 from types import MappingProxyType
 
-from ..algebra.layout import check_memory_bounds
+from ..algebra.layout import check_memory_bounds, prove_vector
 
 
 @dataclass(frozen=True)
@@ -483,6 +483,30 @@ using wave_mask = uint{w}_t;
     return "\n".join(code)
 
 
+def _view_coords(view, coords, div):
+    """Split the leading coordinate for a padded panel prefix."""
+    if len(coords) == view.logical.rank:
+        return coords
+    row, *tail = coords
+    width = view.logical.dims[1]
+    return [f"({row} {div} {width})", f"({row} % {width})", *tail]
+
+
+def _xor_address(addr, sw, unit_shift=0):
+    """XOR in bit addresses, optionally omitting invariant low address bits."""
+    source = f"(({addr}) >> {sw.s_bits - unit_shift})"
+    if hasattr(sw, "rows"):
+        terms = []
+        for i, row in enumerate(sw.rows):
+            bits = [f"(({source} >> {j}) & 1)" for j in range(row.bit_length()) if row >> j & 1]
+            if bits:
+                terms.append(f"(({' ^ '.join(bits)}) << {i})")
+        mask = " | ".join(terms) or "0"
+    else:
+        mask = f"{source} & {(1 << sw.b) - 1}"
+    return f"(({addr}) ^ (({mask}) << {sw.m_bits - unit_shift}))"
+
+
 class _CEmitter:
     """Fuse pointwise expressions at consumers. Only reductions need row scratch."""
 
@@ -545,14 +569,40 @@ class _CEmitter:
         j = f"lds_padded_stride({index})" if self.hip else index
         return f"{prefix}_{key}[{j}]"
 
+    def _view_elem_addr(self, view, axes, ctx):
+        base, sw = view.base_layout, view.swizzle
+        wide = "ulong" if self.metal else "uint64_t"
+        coords = _view_coords(view, [f"{wide}({ctx[a]})" for a in axes], "/")
+        terms = [f"{c} * {s}" for c, n, s in zip(coords, view.logical.dims, base.stride.steps, strict=True)
+                 if s and n > 1]
+        addr = " + ".join([f"{wide}({base.offset})", *terms])
+        if sw and sw.b and (view.storage_bits - 1) >> sw.s_bits:
+            shift = base.unit_bits.bit_length() - 1
+            bits = _xor_address(f"(({addr}) << {shift})", sw)
+            addr = f"({bits} >> {shift})"
+        return addr
+
     def load(self, n, ctx, wide=False):
         axes = n.broadcast_from or self.v[n.out].axes
         if n.index:
             ctx = dict(ctx, m=self.expr(n.index, ctx))
         dtype = n.tensor.dtype
-        addr = self.offset(axes, ctx, n.strides, n.offset)
+        view = getattr(n, "view", None)
+        if view is not None:
+            addr = self._view_elem_addr(view, axes, ctx)
+        else:
+            st, indices = n.strides, ctx
+            if dtype in _PACKED and (n.strides or n.offset):
+                shape = shape_of(axes, self.d)
+                st = st or strides((*shape[:-1], shape[-1] + shape[-1] % 2))
+                # Padding each odd row can push the nibble index past INT_MAX.
+                wide = "ulong" if self.metal else "uint64_t"
+                indices = {a: f"{wide}({ctx[a]})" for a in axes}
+            addr = self.offset(axes, indices, st, n.offset)
         buf = "b_" + n.tensor.name
         if dtype in _PACKED:
+            if view is not None or n.strides or n.offset:
+                return f"unpack_pair({buf}[({addr}) >> 1], ({addr}) & 1)"
             width = self.d[axes[-1]]
             addr = f"({addr}) / {width} * {ceil(width / 2)} + ({ctx[axes[-1]]}) / 2"
             return f"unpack_pair({buf}[{addr}], {ctx[axes[-1]]})"
@@ -679,11 +729,18 @@ class _CEmitter:
 
     def vector(self, key, ctx, axis, aligned):
         n = self.nodes[key]
-        if _kind(n) == "Load" and aligned and n.tensor.dtype in ("f32", "bf16"):
+        if (_kind(n) == "Load" and aligned and n.tensor.dtype in ("f32", "bf16")
+                and key not in self.dispatch.imports):
             axes = n.broadcast_from or self.v[key].axes
-            st = n.strides or strides(shape_of(axes, self.d))
-            if (axes.endswith(axis) and st[-1] == 1 and not n.offset % 4
-                    and all(s % 4 == 0 for s in st[:-1]) and key not in self.dispatch.imports):
+            view = getattr(n, "view", None)
+            if view is not None:
+                legal = (axis in axes and len(axes) == view.logical.rank and
+                         prove_vector(view, axis=axes.index(axis), lanes=4, start_multiple=4).legal)
+            else:
+                st = n.strides or strides(shape_of(axes, self.d))
+                legal = (axes.endswith(axis) and st[-1] == 1 and not n.offset % 4
+                         and all(s % 4 == 0 for s in st[:-1]))
+            if legal:
                 return self.temp(self.load(n, ctx, wide=True), "float4")
         lanes = [self.expr(key, {**ctx, axis: f"({ctx[axis]} + {i})"}) for i in range(4)]
         fn = "float4" if self.metal else "make_float4"
@@ -956,7 +1013,9 @@ class _CEmitter:
             x = f"{self.types[store.tensor.dtype]}({x})"
         else:
             name = "work_" + self.s.exported_buffers[key]
-        self.put(f"{name}[{row} * {size} + i] = {x};")
+        view = getattr(store, "view", None)
+        addr = self._view_elem_addr(view, axes, ctx) if view is not None else f"{row} * {size} + i"
+        self.put(f"{name}[{addr}] = {x};")
         self.end()
 
     def kernel(self, name, stage, dispatch):

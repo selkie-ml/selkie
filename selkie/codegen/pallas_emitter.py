@@ -7,7 +7,9 @@ published from disjoint row tiles once the grid has completed.
 from math import prod
 from textwrap import indent
 
-from .common import PALLAS_TPU_V6E, make_kernel, schedule_program, shape_of, strides
+from .common import (
+    PALLAS_TPU_V6E, _view_coords, _xor_address, make_kernel, schedule_program, shape_of, strides,
+)
 
 
 _DTYPE = dict(f32="float32", f16="float16", i32="int32", i8="int8",
@@ -193,6 +195,33 @@ def _ref(x):
     return "v_" + x if isinstance(x, str) else f"jnp.float32({float(x)!r})"
 
 
+def _storage_shape(t, d):
+    shape = shape_of(t.axes, d)
+    if t.dtype in _PACKED:
+        shape = (*shape[:-1], shape[-1] + shape[-1] % 2)
+    return shape
+
+
+def _check_hbm(program):
+    """BlockSpecs transfer entire physical rows. Only resident data can be gathered."""
+    d = dict(program.dims)
+    for n in program.ops:
+        view = getattr(n, "view", None)
+        if not hasattr(view, "base_layout"):
+            continue
+        t, base = n.tensor, view.base_layout
+        if not t.axes.startswith("m") or set(t.axes) - d.keys():
+            continue
+        pitch = prod(_storage_shape(t, d)[1:])
+        if type(n).__name__ == "Store":
+            if (base.offset or (view.swizzle and view.swizzle.b)
+                    or base.stride.steps != strides(view.logical.dims)
+                    or prod(view.logical.dims[1:]) != pitch):
+                raise ValueError("strided HBM view unsupported in Pallas emitter; expected dense output")
+        elif (d["m"] > 1 and base.stride.steps[0] != pitch) or not view.is_row_isolated():
+            raise ValueError("strided HBM view unsupported in Pallas emitter; expected row-local input")
+
+
 class _Emitter:
     def __init__(self, schedule):
         self.s = schedule
@@ -249,6 +278,8 @@ class _Emitter:
     def inputs(self):
         self.body.extend(["row_ids = active_mask[...][:, 0]", "valid = row_ids >= 0"])
         written = {n.tensor.name for n in self.stores}
+        physical = {n.tensor.name for n in self.ops if type(n).__name__ == "Load"
+                    and (getattr(n, "view", None) is not None or n.strides or n.offset)}
         for t in self.s.bindings:
             if t.name in written:
                 continue
@@ -269,7 +300,12 @@ class _Emitter:
                 view = f"jnp.where(valid[:, None], {view}, 0)"
             view += f".reshape({logical})"
             if t.dtype in _PACKED:
-                view = f"unpack({view}, {self.d[t.axes[-1]]})"
+                width = self.d[t.axes[-1]]
+                if width % 2 and t.name in physical:
+                    self.body.append(f"padded_{t.name} = unpack({view}, {width + 1})")
+                    view = f"padded_{t.name}[..., :{width}]"
+                else:
+                    view = f"unpack({view}, {width})"
             if t.dtype in ("f16", "bf16"):
                 view += ".astype(jnp.float32)"
             self.body.append(f"buf_{t.name} = {view}")
@@ -277,8 +313,43 @@ class _Emitter:
         self.ins.append(f"pl.BlockSpec(({self.rows}, {self.tile_k}), lambda i: (i, 0))")
         self.setup.append(f"active_mask = jnp.broadcast_to(active[:, None], ({self.padded_m}, {self.tile_k}))")
 
+    def gather_view(self, n, axes):
+        t, view = n.tensor, getattr(n, "view", None)
+        storage = _storage_shape(t, self.d)
+        sizes = self.shape(axes)
+        coords = []
+        for i, (a, size) in enumerate(zip(axes, sizes)):
+            dims = (1,) * i + (size,) + (1,) * (len(sizes) - i - 1)
+            pos = "jnp.maximum(row_ids, 0)" if a == "m" else f"jnp.arange({size})"
+            coords.append(f"{pos}.reshape({dims})")
+        if view is not None:
+            base = view.base_layout
+            off, steps = base.offset, base.stride.steps
+            coords = _view_coords(view, coords, "//")
+        else:
+            off, steps = n.offset, n.strides or strides(storage)
+        terms = [f"{c} * {s}" for c, s in zip(coords, steps, strict=True) if s]
+        addr = " + ".join([str(off), *terms])
+        if view and view.swizzle and view.swizzle.b and (view.storage_bits - 1) >> view.swizzle.s_bits:
+            # TPU indices are int32. Drop the invariant sub-element bits
+            # from both fields instead of materializing a wider bit address.
+            addr = _xor_address(addr, view.swizzle, base.unit_bits.bit_length() - 1)
+        self.body.append(f"addr_{n.out} = jnp.broadcast_to({addr}, {sizes})")
+        buf = ("padded_" if t.dtype in _PACKED and self.d[t.axes[-1]] % 2 else "buf_") + t.name
+        if t.axes.startswith("m"):
+            local = f"jnp.arange({self.rows}).reshape({(self.rows,) + (1,) * (len(sizes) - 1)})"
+            x = f"{buf}.reshape({self.rows}, -1)[{local}, addr_{n.out} % {prod(storage[1:])}]"
+        else:
+            x = f"{buf}.reshape(-1)[addr_{n.out}]"
+        if axes.startswith("m"):
+            mask = (self.rows,) + (1,) * (len(sizes) - 1)
+            x = f"jnp.where(valid.reshape({mask}), {x}, 0)"
+        return x
+
     def load(self, n, axes):
         t = n.tensor
+        if getattr(n, "view", None) is not None or (t.dtype in _PACKED and (n.strides or n.offset)):
+            return self.gather_view(n, axes)
         x = "buf_" + t.name
         if n.broadcast_from:
             return f"jnp.broadcast_to({self.align(t.axes, axes, x)}, {self.shape(axes)})"
@@ -480,6 +551,7 @@ class _Emitter:
 
 def emit_pallas(program, target=PALLAS_TPU_V6E):
     """Generate a row-grid kernel and the exact physical layout used by its wrapper."""
+    _check_hbm(program)
     s = schedule_program(program, target)
     if s.target.backend != "pallas" or s.target.tile != (8, 128):
         raise ValueError("expected a Pallas target with native 8x128 tiles")
