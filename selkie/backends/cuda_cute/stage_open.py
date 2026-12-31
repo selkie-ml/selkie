@@ -30,6 +30,7 @@ CORE = (
     "numeric",
     "regions",
     "verifier_core",
+    "weight_residency",
     "algebra/fidelity",
     *_LAYOUT_LEAVES,
     "lower/counters",

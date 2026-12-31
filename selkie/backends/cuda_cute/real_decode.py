@@ -21,6 +21,7 @@ from selkie.models.qwen4 import qwen4_speculative_pair, Qwen4Config
 from selkie.models.qwen3 import qwen3_30b_a3b
 from selkie.dsl import weight_spec_nbytes, codec_weight_nbytes
 from selkie.lower.execution_plan import resolve_index_budget_window
+from selkie.weight_residency import direct_packed
 from . import emit
 from .graph_runner import (CudaGraphSession, CudaKernelBinding, LiveCudaGraphDriver,
                            MockCudaGraphDriver, _native_api, build_cuda_graph_plan,
@@ -224,20 +225,33 @@ def projection(m,n,k,codec):
 template __global__ void selkie_q4_g64_linear_mr<4>(
     const float*, const uint32_t*, const __half*, const __half*, float*, int, int, int);
 """
-            return source,'selkie_q4_g64_linear_mr<4>'
-        source = emit.emit_q4_g64_linear_kernel(DEFAULT_ARCH,m,n,k)
-        name = 'selkie_q4_g64_linear'
+            name = 'selkie_q4_g64_linear_mr<4>'
+        else:
+            source = emit.emit_q4_g64_linear_kernel(DEFAULT_ARCH,m,n,k)
+            name = 'selkie_q4_g64_linear'
     elif codec=='w8a8':
         # The merged kernel zero-fills short M and N tiles, but copies
         # entire 16-byte K vectors. Use it for full-width projections.
         if n >= 128 and k >= 128 and k % 16 == 0:
-            return emit._source(DEFAULT_ARCH,False,emit._dense_w8a8_tiled(DEFAULT_ARCH)),'selkie_dense_w8a8_tiled'
-        source = emit.emit_dense_w8a8_kernel(DEFAULT_ARCH,m,n,k)
-        name = 'selkie_dense_w8a8'
+            source = emit._source(DEFAULT_ARCH,False,emit._dense_w8a8_tiled(DEFAULT_ARCH))
+            name = 'selkie_dense_w8a8_tiled'
+        else:
+            source = emit.emit_dense_w8a8_kernel(DEFAULT_ARCH,m,n,k)
+            name = 'selkie_dense_w8a8'
     else:
         source = emit.emit_dense_fp8_kernel(DEFAULT_ARCH,m,n,k)
         name = 'selkie_dense_fp8'
-    return source,name
+    return source,projection_residency(n, k, codec, name).kernel_key
+
+
+def projection_residency(n, k, codec, name):
+    if codec == "q4_g64":
+        return direct_packed(name, codec=codec, layout="affine_fp16", align_k=64,
+                             packed_bytes=n*k//2, metadata_bytes=n*k//16,
+                             tile_m=4 if name.endswith("_mr<4>") else 1, elem_bytes=4)
+    return direct_packed(name, codec=codec, layout="row_scale_fp32",
+                         packed_bytes=(n+63)//64*64*k, metadata_bytes=4*n,
+                         tile_m=64 if name.endswith("_tiled") else 16, elem_bytes=4)
 
 
 @lru_cache(maxsize=16)

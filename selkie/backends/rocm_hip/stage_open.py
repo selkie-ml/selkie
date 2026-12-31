@@ -48,6 +48,7 @@ CORE = (
     "ops.py",
     "ir.py",
     "numeric.py",
+    "weight_residency.py",
     "models/llama.py",
     "models/qwen3.py",
     "models/qwen4.py",
