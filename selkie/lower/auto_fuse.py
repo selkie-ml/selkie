@@ -1,20 +1,19 @@
 """Offline fusion, row-program emission and optional execution-tape scheduling."""
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from math import prod
 from time import perf_counter
 
 from ..codegen import BACKEND_TARGETS, EmittedKernel, TargetSpec, emit_program
 from ..ir import ModelSpec
 from ..numcheck.types import CaseSpec
-from ..ops import OpKind
 from .dag_scheduler import DagScheduleStats, WarRelocation, reschedule_execution_plan_with_stats
 from .execution_plan import ExecutionPlan, verify_execution_plan
 from .fusion import FusedGraph, _rules
+from .glue import GluePlan, PostProjGlue, build_glue_plan
 from .prefusion import PrefusionPlan
 from .template_compile import (PreparedFusion, TemplateProgram, compile_prepared_fusion,
                                prepare_fusion)
-from .subgraph_ir import Elementwise, Load, Store, SubgraphProgram, Tensor, make_numcheck_cases
+from .subgraph_ir import SubgraphProgram, make_numcheck_cases
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,28 +29,7 @@ class AutoFusionResult:
     backend: str
     target_spec: TargetSpec
     emission_ms: float = field(compare=False)
-
-
-def _representative_programs(graph):
-    """Lower one shape-matched residual add, retaining its source operation ID."""
-    tensors = {t.name: t for op in graph.model.ops for t in op.outputs}
-    for region in graph.ops:
-        for op in region.ops:
-            if (op.op is not OpKind.ElementwiseAct or dict(op.attrs).get("op") != "add"
-                    or len(op.inputs) != 2 or len(op.outputs) != 1 or op.state_writes):
-                continue
-            out, = op.outputs
-            dtype = out.dtype
-            if (dtype not in ("bf16", "f16", "f32") or len(out.shape) < 2
-                    or any(k not in tensors or tensors[k].shape != out.shape
-                           or tensors[k].dtype != dtype for k in op.inputs)):
-                continue
-            return (SubgraphProgram(
-                name="residual_add", dims=(("m", prod(out.shape[:-1])), ("d", out.shape[-1])),
-                ops=(Load("lhs", Tensor("lhs", "md", dtype)), Load("rhs", Tensor("rhs", "md", dtype)),
-                     Elementwise("total", "add", ("lhs", "rhs")), Store(Tensor("out", "md", dtype), "total")),
-                metadata=(("source_op", op.op_id),)),)
-    return ()
+    glue_plan: GluePlan | None = None
 
 
 def run_auto_fusion_pipeline(
@@ -62,12 +40,12 @@ def run_auto_fusion_pipeline(
     layout_map=None, schedule_dag_opt=True, eliminate_war_aliases=True, dag_cost_guided=False,
     dag_allow_reorder=True, emit_numcheck=True, numcheck_seed=0, materialize=True,
     contract=None, optimize=None, enabled_rules=None, disabled_rules=(), discover_clusters=None,
-    external_cache_pressure_bytes=None, regime=None, allow_variants=None,
+    external_cache_pressure_bytes=None, regime=None, allow_variants=None, glue_options=None,
 ) -> AutoFusionResult | TemplateProgram:
-    """Emit explicit programs or a supported example from the verified graph.
+    """Emit explicit programs or discover glue on the materialized SSA graph.
 
     The optional tape already owns its kernel bindings. Emission never replaces
-    them or assumes the example covers every fused region.
+    them. Keep the legacy single row probe for an externally bound tape.
     """
     if backend not in ("msl", "cuda", "hip", "pallas"):
         raise ValueError(f"unsupported backend {backend!r}")
@@ -101,7 +79,15 @@ def run_auto_fusion_pipeline(
     if not materialize:
         return graph
     prefusion = prepared.prefusion_plan
-    programs = tuple(programs) or _representative_programs(graph)
+    programs = tuple(programs)
+    glue_plan = None
+    if not programs:
+        glue_plan = build_glue_plan(graph.model, source_digest=prepared.spec_digest.hex(),
+                                    **(glue_options or {}))
+        programs = glue_plan.programs
+        if execution_plan is not None and glue_options is None:
+            programs = next((s.programs for s in glue_plan.selections
+                             if isinstance(s.candidate.descriptor, PostProjGlue)), programs)
     for program in programs:
         if not isinstance(program, SubgraphProgram):
             raise TypeError("expected a SubgraphProgram")
@@ -121,4 +107,4 @@ def run_auto_fusion_pipeline(
     cases = tuple(case for p in programs for case in make_numcheck_cases(
         p, seed=numcheck_seed)) if emit_numcheck else ()
     return AutoFusionResult(prefusion, graph, programs, kernels, execution_plan, stats, moves,
-                            cases, backend, target, emission_ms)
+                            cases, backend, target, emission_ms, glue_plan)

@@ -20,6 +20,7 @@ import numpy as np
 from ..algebra.layout import LayoutView
 from ..numeric import bf16_fence_np, swar_e4m3fn_pack, swar_e4m3fn_unpack
 from ..numcheck.types import AtomicPolicy, CaseSpec
+from ..rope import RoPESpec, apply_rope_reference, compute_inv_freq_f32, compute_rope_mscale_f32
 
 
 class OpKind(str, Enum):
@@ -202,8 +203,16 @@ class Elementwise:
     width: int = 0
     acc_dtype: str = "f32"
     params: tuple[tuple[str, float], ...] = ()
+    # (x, position) computes angles inline. (x, cos, sin) consumes scaled
+    # tables, retaining adjacent pairing for historical width-only programs.
+    rope_spec: RoPESpec | None = None
 
     def __post_init__(self):
+        if self.rope_spec is not None:
+            if (self.op != "rope" or not isinstance(self.rope_spec, RoPESpec)
+                    or self.width not in (0, self.rope_spec.rotary_dim)):
+                raise ValueError("invalid rotary descriptor")
+            object.__setattr__(self, "width", self.rope_spec.rotary_dim)
         if self.acc_dtype != "f32":
             raise ValueError("expressions require FP32 arithmetic")
         params = dict(_pairs(self.params))
@@ -310,7 +319,7 @@ def _union(*axes):
     return "m" + out.replace("m", "") if "m" in out else out
 
 
-_ARITY = dict(add=2, sub=2, mul=2, div=2, max=2, min=2, neg=1, abs=1, exp=1, log=1,
+_ARITY = dict(add=2, sub=2, mul=2, div=2, max=2, min=2, neg=1, abs=1, exp=1, log=1, pack_e4m3=1,
               rsqrt=1, sqrt=1, tanh=1, sigmoid=1, silu=1, gelu=1, fma=3, cast=1, clip=3,
               affine=3, rope=3, select=3, where=3, cmp=2, bias_add=2, scale=2, gather=2)
 _REDUCE = ("sum", "max", "min", "sum_sq", "mean", "dot", "argmax", "topk",
@@ -394,7 +403,9 @@ def _load_axes(n, d):
 
 
 def _expression_axes(n, values, d):
-    if (_ARITY.get(n.op) != len(n.args) or n.acc_dtype != "f32" or n.dtype not in _FLOAT
+    inline = n.rope_spec is not None and len(n.args) == 2
+    if ((not inline and _ARITY.get(n.op) != len(n.args)) or n.acc_dtype != "f32"
+            or n.dtype not in (("u8",) if n.op == "pack_e4m3" else _FLOAT)
             or (n.op != "rope" and n.width)
             or any(not isinstance(x, str) and (type(x) not in (int, float) or not isfinite(x))
                    for x in n.args)):
@@ -411,8 +422,22 @@ def _expression_axes(n, values, d):
         a = args[0].axes
         if not a or a == "m" or not _ints(n.width) or n.width % 2 or n.width > d[a[-1]]:
             raise ValueError("invalid rotary width")
+        spec = n.rope_spec
+        if spec and (spec.head_dim != d[a[-1]] or args[0].dtype not in _FLOAT):
+            raise ValueError("rotary input requires an explicit head axis")
+        if inline:
+            if spec.trig_mode != "inline_f32" or len(args) != 2 or not a.startswith("m"):
+                raise ValueError("expected inline rotary positions")
+            if spec.mrope_sections:
+                if args[1].axes != "ms" or d["s"] != len(spec.mrope_sections):
+                    raise ValueError("expected section positions")
+            elif args[1].axes != "m":
+                raise ValueError("expected per-row positions")
+            return a
+        if spec and (spec.trig_mode != "step_f32_table" or len(args) != 3):
+            raise ValueError("expected rotary step tables")
         for angle in args[1:]:
-            if (not angle.axes or d[angle.axes[-1]] != n.width // 2
+            if ((spec and angle.dtype != "f32") or not angle.axes or d[angle.axes[-1]] != n.width // 2
                     or set(angle.axes[:-1]) - set(a[:-1]) or angle.axes[-1] in a[:-1]):
                 raise ValueError("invalid rotary angle axes")
         return a
@@ -491,6 +516,7 @@ class SubgraphProgram:
     stages: tuple[StageSpec, ...] = ()
     tile_spec: TileSpec = TileSpec()
     metadata: tuple[tuple[str, object], ...] = field(default=(), compare=False, hash=False)
+    row_schedule: str = ""
 
     stage_type: ClassVar = StageSpec
     reduction_type: ClassVar = ReductionStage
@@ -524,9 +550,16 @@ class SubgraphProgram:
         """Bind the declaration, typed SSA and schedule, excluding annotations."""
         data = asdict(self)
         del data["metadata"]
+        if not self.row_schedule:
+            del data["row_schedule"]
         data["axes"] = sorted(self.axes)
         for node, op in zip(data["ops"], self.ops):
             node["kind"] = op.kind.value
+            if isinstance(op, Elementwise):
+                if op.rope_spec is None:
+                    del node["rope_spec"]
+                else:
+                    node["rope_spec_digest"] = op.rope_spec.digest()
             if isinstance(op, (Load, Store)):
                 if op.view is None:
                     del node["view"]
@@ -536,6 +569,8 @@ class SubgraphProgram:
                                  allow_nan=False).encode()).hexdigest()
 
     def _schedule(self, d):
+        if self.row_schedule not in ("", "head_local", "register_row"):
+            raise ValueError("unknown row schedule")
         t = self.tile_spec
         if not (isinstance(t, TileSpec)
                 and _ints(t.row_tile, t.vec_width, t.reduce_tile, t.block_m, t.block_k, t.pad_to)
@@ -638,7 +673,34 @@ class SubgraphProgram:
             define(Tensor(n.out, axes, dtype))
         if not writes or set(self.outputs) != writes or len(writes) != len(self.outputs):
             raise ValueError("outputs must name each stored tensor exactly once")
+        if self.row_schedule:
+            self._validate_local_schedule(values, d)
         return values
+
+    def _validate_local_schedule(self, values, d):
+        """Prove the stronger ownership assumptions used by the tiled emitters."""
+        stores = [n for n in self.ops if isinstance(n, Store)]
+        reductions = [n for n in self.ops if isinstance(n, RowOrBlockReduce)]
+        quant = [n for n in self.ops if isinstance(n, QuantDequant)]
+        head = self.row_schedule == "head_local"
+        threads = 128 if head else (256 if d.get("d", 0) <= 8192 else 512)
+        if (any(s.view or s.flatten for s in stores)
+                or any(r.op != "sum_sq" or r.axis != "d" or not r.reduction_stage
+                       or r.reduction_stage.threads_per_group != threads for r in reductions)
+                or any(isinstance(n, Load) and n.index for n in self.ops)):
+            raise ValueError("incompatible local schedule")
+        if head:
+            if (not {"h", "k", "d"} <= d.keys() or d["h"] % d["k"] or d["d"] > 256
+                    or quant or tuple(values[s.src].axes for s in stores) != ("mhd", "mkd", "mkd")
+                    or stores[0].index or stores[1].index != stores[2].index
+                    or (stores[1].index and any(s.tensor.axes != "ckd" for s in stores[1:]))
+                    or any(values[r.out].axes not in ("mh", "mk") for r in reductions)):
+                raise ValueError("incompatible head schedule")
+        elif (not 0 < d.get("d", 0) <= 16384 or len(reductions) != 1 or len(quant) > 1
+              or any(q.codec != "i8" or q.decode for q in quant)
+              or any(s.index or s.tensor.axes not in ("md", "m") for s in stores)
+              or values[reductions[0].src].axes != "md"):
+            raise ValueError("incompatible register schedule")
 
 
 # Storage codecs. Scale axes for grouped formats replace the final axis with
@@ -890,7 +952,7 @@ def _load(n, data, env, a, d, full):
                       offset=n.offset * x.itemsize, strides=tuple(s * x.itemsize for s in st))
 
 
-def _store(n, env, m, full):
+def _store(n, env, m, full, *, masked_slots=False):
     t = n.tensor
     shape = _shape(t.axes, full, t.dtype)
     out = np.zeros(shape, _TYPES[t.dtype])
@@ -899,12 +961,16 @@ def _store(n, env, m, full):
         out.ravel()[_view_indices(n.view, src.size)] = src
         return out
     rows = slice(0, m)
+    valid = slice(None)
     if n.index:
         rows = env[n.index]
+        if masked_slots:
+            valid = rows != -1
+            rows = rows[valid]
         _check_index(rows, shape[0])
-        if len(np.unique(rows)) != m:
+        if len(np.unique(rows)) != len(rows):
             raise ValueError("scatter collision")
-    out[rows] = _storage(env[n.src], t.dtype).reshape((m, *shape[1:]))
+    out[rows] = _storage(env[n.src], t.dtype).reshape((m, *shape[1:]))[valid]
     return out
 
 
@@ -918,7 +984,45 @@ _POINT = dict(_UNARY, add=np.add, sub=np.subtract, mul=np.multiply, div=np.divid
               fma=lambda x, y, z: x * y + z, affine=lambda x, y, z: x * y + z)
 
 
-def _expression(n, env, values, dtype):
+def _rotary(n, env, values, candidate):
+    key, *args = n.args
+    src, spec = env[key], n.rope_spec
+    axes = values[key].axes
+    h = n.width // 2
+    neox = spec is not None and spec.layout == "neox"
+    if len(args) == 1:
+        pos = env[args[0]]
+        if not candidate:
+            return apply_rope_reference(src, pos.T.reshape(pos.T.shape + (1,) * (src.ndim - 2)), spec)
+        if spec.mrope_sections:
+            pos = np.repeat(pos, spec.mrope_sections, axis=1)
+        phase = pos.astype(np.float32).reshape((len(pos),) + (1,) * (src.ndim - 2) + (-1,))
+        phase = phase * compute_inv_freq_f32(spec)
+        scale = np.float32(compute_rope_mscale_f32(spec))
+        c, s = scale * np.cos(phase), scale * np.sin(phase)
+    else:
+        c, s = (_align(env[k], values[k].axes, axes[:-1] + values[k].axes[-1])
+                if isinstance(k, str) else k for k in args)
+    out = src.copy()
+    if candidate:
+        # Scalar index law used by the device, independent of the slice oracle.
+        j = np.arange(n.width)
+        mate = (j + h) % n.width if neox else j ^ 1
+        second = j >= h if neox else j % 2 == 1
+        freq = j % h if neox else j // 2
+        shape = (*src.shape[:-1], h)
+        other = np.where(second, src[..., mate], -src[..., mate])
+        out[..., j] = (src[..., j] * np.broadcast_to(c, shape)[..., freq]
+                       + other * np.broadcast_to(s, shape)[..., freq])
+    else:
+        left, right = ((slice(h), slice(h, 2*h)) if neox
+                       else (slice(0, 2*h, 2), slice(1, 2*h, 2)))
+        a, b = src[..., left], src[..., right]
+        out[..., left], out[..., right] = a * c - b * s, b * c + a * s
+    return out
+
+
+def _expression(n, env, values, dtype, candidate):
     a = values[n.out].axes
 
     def arg(key, dest=a):
@@ -931,18 +1035,9 @@ def _expression(n, env, values, dtype):
         _check_index(idx, x.shape[-1])
         return np.take_along_axis(x, idx, axis=-1)
     if n.op == "rope":
-        key, cos, sin = n.args
-
-        def angle(value):
-            return arg(value, a[:-1] + values[value].axes[-1]) if isinstance(value, str) else dtype(value)
-
-        src = arg(key)
-        c, s = angle(cos), angle(sin)
-        even, odd = src[..., :n.width:2], src[..., 1:n.width:2]
-        out = src.copy()
-        out[..., :n.width:2] = even * c - odd * s
-        out[..., 1:n.width:2] = even * s + odd * c
-        return out
+        return _rotary(n, env, values, candidate)
+    if n.op == "pack_e4m3":
+        return swar_e4m3fn_pack(arg(n.args[0]).astype(np.float32))
     if n.op == "cast":
         return _storage(arg(n.args[0]), n.dtype)
     return _POINT[n.op](*(arg(k) for k in n.args))
@@ -1007,13 +1102,13 @@ def _evaluate(program, data, m, stress, *, candidate=False):
     dtype = np.float32 if stress or candidate else np.float64
     for n in program.ops:
         if isinstance(n, Store):
-            outs[n.tensor.name] = _store(n, env, m, full)
+            outs[n.tensor.name] = _store(n, env, m, full, masked_slots=program.row_schedule == "head_local")
             continue
         t = values[n.out]
         if isinstance(n, Load):
             x = _load(n, data, env, t.axes, d, full)
         elif isinstance(n, Elementwise):
-            x = _expression(n, env, values, dtype)
+            x = _expression(n, env, values, dtype, candidate)
             if n.dtype != "f32" and n.op != "cast":
                 x = _storage(x, n.dtype)
         elif isinstance(n, RowOrBlockReduce):
@@ -1024,7 +1119,12 @@ def _evaluate(program, data, m, stress, *, candidate=False):
                 x = decode_codec(env[n.src], env[n.scale], n.codec,
                                  width=d[t.axes[-1]], dtype=dtype, **opts)
             else:
-                x, env[n.scale] = encode_codec(env[n.src], n.codec, **opts)
+                src = env[n.src]
+                if n.codec == "i8" and values[n.src].dtype == "bf16":
+                    # The BF16 fence feeds an FP32 scale and division. Using a
+                    # double quotient here can change ties at half codes.
+                    src = src.astype(np.float32)
+                x, env[n.scale] = encode_codec(src, n.codec, **opts)
         if t.dtype in _FLOAT:
             if stress and not isinstance(n, Load):
                 x = _storage(x, stress)
@@ -1091,7 +1191,7 @@ def make_numcheck_cases(program: SubgraphProgram, *, name=None, family="subgraph
     """Build a replayable CPU case at the declared static extents.
 
     The two paths share storage, layout and pointwise semantics. The candidate
-    uses FP32 operations and a separate reduction implementation. The reference
+    uses FP32 operations and independent rotary indexing and reductions. The reference
     invokes the public FP64 evaluator with all storage fences enabled.
     """
     values = program.validate()

@@ -22,12 +22,13 @@ from ...lower.execution_plan import (
     BarrierKind, BufferSlot, EpochStep, FillNode, StorageClass,
     build_execution_plan, verify_execution_plan,
 )
-from ...lower.fusion import FusedGraph, fuse_model
+from ...lower.fusion import FusedGraph, FusedOp, fuse_model
 from ...model_sim import _deployment_shape
 from ...numeric import swar_e4m3fn_pack
 from ...numpy_ref import unpack_nvfp4_down_aligned, unpack_nvfp4_interleaved_gu
 from ...ops import OpKind, normalize_op_attrs
 from ...pack import col_panel64, pack_q4_g64, unpack_q4_g64
+from ...rope import rope_spec_from_op
 from . import qwen4_kernels as kernels
 from . import qwen4_plan as native
 from . import registry as emitters
@@ -516,9 +517,152 @@ def _group_launches(ctx, spans):
     return proposed
 
 
-def _emit(ctx, registry):
+def _plain_glue_norm(ctx, node, dim, per_head):
+    if (node is None or node.op is not OpKind.RMSNorm or len(node.inputs) != 1
+            or len(node.outputs) != 1 or len(node.weights) > 1):
+        return False
+    p = ctx.attrs(node)
+    return (p["per_head"] == per_head and p["dim"] == dim and not p["rot128"]
+            and not p["defer_peak"] and p["gate"] == "none" and p["group_size"] == 0)
+
+
+def _glue_regions(ctx, registry):
+    """Contract only standalone operations, retaining the original graph and state journal."""
+    regions = ctx.graph.ops
+    producer = {t.name: i for i, region in enumerate(regions) for t in region.outputs}
+    uses = {}
+    for i, region in enumerate(regions):
+        for name in region.inputs:
+            uses.setdefault(name, set()).add(i)
+    journal = {name for binding in ctx.graph.commit_bindings for name in binding.values}
+    replaced, skipped = {}, set()
+
+    def single(i):
+        if i is not None and i < len(regions) and len(regions[i].ops) == 1:
+            return regions[i].ops[0]
+
+    def tensor_matches(name, shape, dtype="bf16"):
+        t = ctx.tensors.get(name)
+        return (t is not None and t.dtype == dtype and t.shape == shape and t.layout == "row_major"
+                and t.strides[-2:] == (shape[-1], 1))
+
+    def contract(pattern, indices, inputs, outputs):
+        # Emit at the last member. This also handles separate, interleaved
+        # Q, K and V projections without moving a read above its producer.
+        members = set(indices)
+        at = max(members)
+        if (len(members) != len(indices) or members & skipped or members.intersection(replaced)
+                or any(producer.get(key, -1) >= at for key in inputs)):
+            return
+        parts = [regions[i] for i in indices]
+        published = {t.name for t in outputs}
+        for part in parts:
+            if part.state_reads or part.state_writes:
+                return
+            for t in part.outputs:
+                external = uses.get(t.name, set()) - members
+                if t.name in published:
+                    if any(i <= at for i in external):
+                        return
+                elif external or t.name in journal:
+                    return
+        nodes = tuple(part.ops[0] for part in parts)
+        region = FusedOp(pattern + "." + nodes[0].op_id, pattern,
+                         tuple(part.member_indices[0] for part in parts), nodes, inputs, outputs,
+                         tuple(w for node in nodes for w in node.weights), (), (),
+                         visit_id=parts[0].visit_id, order=nodes[0].order)
+        if registry is not emitters.DEFAULT_REGISTRY:
+            # A custom per-op emitter must still see its own SSA operations.
+            try:
+                registry.resolve(region, ctx)
+                if any(registry.resolve(part, ctx).emitter not in (emitters.emit_state, emitters.emit_generic)
+                       for part in parts):
+                    return
+            except emitters.MissingEmitter:
+                return
+        replaced[at] = region
+        skipped.update(members - {at})
+
+    def head(attn):
+        a = ctx.attrs(attn)
+        h, kv, hd = a["H"], a["KV"], a["HD"]
+        if not (0 < hd <= 256 and h > 0 and kv > 0 and h % kv == 0):
+            return
+        q, k, v = attn.inputs[:3]
+        commit = single(producer.get(k))
+        if (not commit or commit.op is not OpKind.KVQuantCommit
+                or tuple(t.name for t in commit.outputs) != (k, v)):
+            return
+        p = ctx.attrs(commit)
+        positions = commit.inputs[2:]
+        if (p["codec"] not in ("bf16", "fp8") or p["codec"] != a["kv_codec"]
+                or p["tree_path"] != a["tree"] or not positions
+                or attn.inputs[3:3+len(positions)] != positions):
+            return
+        batch = (ctx.graph.model.max_batch, ctx.graph.model.max_verify_m)
+        kv_shape = (*batch, kv*hd)
+        if not all(tensor_matches(key, kv_shape, p["codec"]) for key in (k, v)):
+            return
+        ropes, norms, sources = [], [], []
+        for value, heads in ((q, h), (commit.inputs[0], kv)):
+            rope = single(producer.get(value))
+            shape = (*batch, heads*hd)
+            if (not rope or rope.op is not OpKind.PositionalEncode or rope.inputs[1:] != positions
+                    or len(rope.outputs) != 1 or not tensor_matches(value, shape)):
+                return
+            # Older position ops can infer dimensions in the standalone path.
+            attrs = ctx.attrs(rope)
+            if attrs["mode"] != "rope" or not attrs["head_dim"] or not attrs["rotary_dim"]:
+                return
+            ropes.append(rope)
+            key = rope.inputs[0]
+            norm = single(producer.get(key))
+            if norm and norm.op is OpKind.RMSNorm:
+                if not _plain_glue_norm(ctx, norm, hd, True) or not tensor_matches(key, shape):
+                    return
+                norms.append(norm)
+                key = norm.inputs[0]
+            if not tensor_matches(key, shape):
+                return
+            sources.append(key)
+        specs = [rope_spec_from_op(op, default_layout="neox") for op in ropes]
+        if (specs[0] != specs[1] or specs[0].head_dim != hd or len(norms) == 1
+                or norms and ctx.attrs(norms[0]) != ctx.attrs(norms[1])):
+            return
+        sources.append(commit.inputs[1])
+        if not tensor_matches(sources[2], kv_shape):
+            return
+        for key in sources:
+            if key not in producer or not any(op.op is OpKind.Linear and any(t.name == key for t in op.outputs)
+                                              for op in regions[producer[key]].ops):
+                return
+        indices = [producer[n.outputs[0].name] for n in (*norms, *ropes, commit)]
+        contract("post_qkv_glue", indices, (*sources, *positions), (ropes[0].outputs[0], *commit.outputs))
+
+    for i in range(len(regions)):
+        op = single(i)
+        if op is None:
+            continue
+        if op.op is OpKind.GQAAttention:
+            head(op)
+        if (op.op is not OpKind.ElementwiseAct or ctx.attrs(op)["op"] != "add"
+                or len(op.inputs) != 2 or len(op.outputs) != 1):
+            continue
+        out, norm = op.outputs[0], single(i+1)
+        if (len(out.shape) != 3 or not 1 <= out.shape[-1] <= 16384
+                or not _plain_glue_norm(ctx, norm, out.shape[-1], False) or norm.inputs != (out.name,)
+                or not all(tensor_matches(key, out.shape) for key in
+                           (*op.inputs, out.name, norm.outputs[0].name))):
+            continue
+        contract("residual_rmsnorm", (i, i+1), op.inputs, (out, norm.outputs[0]))
+
+    return tuple(replaced.get(i, r) for i, r in enumerate(regions) if i not in skipped)
+
+
+def _emit(ctx, registry, *, enable_glue=True):
     t = ctx.tape
     if not ctx.certified:
+        t.legacy_rope = not enable_glue
         stacked = {op.inputs[0]: emitters.stacked_join_stride(ctx, op)
                    for op in ctx.graph.model.ops if op.op is OpKind.JoinReduce and len(op.inputs) == 1}
         for name, tensor in ctx.tensors.items():
@@ -527,7 +671,10 @@ def _emit(ctx, registry):
                             else t.bucket * prod(tensor.shape[2:]))
                 t.temp(name, elements * _dtype(tensor.dtype).itemsize)
     spans = {}
-    for region in ctx.graph.ops:
+    regions = ctx.graph.ops
+    if enable_glue and not ctx.certified and ctx.kind != "target_commit":
+        regions = _glue_regions(ctx, registry)
+    for region in regions:
         if ctx.kind == "target_commit" and region.ops[-1].op is not OpKind.TreeVerifyCommit:
             continue
         start = len(t.ops)
@@ -606,8 +753,11 @@ def compile_model_metal4(spec, overlay=None, *, weights=None, mode="direct_m4", 
                          ext=None, pipelined=True, custom_registry=None, prefusion=None,
                          cost_guided=False, allow_sibling_fusion=None, cost_profile=None,
                          proof_carrying_verify=False, schedule_dag_opt: bool = False,
-                         eliminate_war_aliases: bool = True) -> CompiledMetal4Model:
-    """Materialize all bucket descriptors without loading Metal or allocating device memory."""
+                         eliminate_war_aliases: bool = True, enable_glue: bool = True) -> CompiledMetal4Model:
+    """Materialize all bucket descriptors without loading Metal or allocating device memory.
+
+    Disable glue for unfused replay, including the original full-width NeoX source.
+    """
     require(mode in ("direct_m4", "hybrid_icb4"), "invalid Metal mode")
     if overlay is not None:
         require(type(overlay) is DeploymentOverlay, "expected a deployment overlay")
@@ -657,7 +807,7 @@ def compile_model_metal4(spec, overlay=None, *, weights=None, mode="direct_m4", 
         tape_cls = emitters.TapeView if certified else kernels.Tape
         tape = tape_cls(layout, width, "ar" if effective == "target_ar" else "verify")
         ctx = EmitContext(graph, layout, tape, effective, certified, tensors, states, debug_logits, profile, custom_registry)
-        proposed[id(ctx)] = _emit(ctx, registry)
+        proposed[id(ctx)] = _emit(ctx, registry, enable_glue=enable_glue)
         contexts.append((kind, ctx))
     if certified and not pack_state_slabs:
         _unstack_native(layout, states, contexts)

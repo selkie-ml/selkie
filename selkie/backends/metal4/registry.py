@@ -12,7 +12,9 @@ from ...contracts import require
 from ...lower.execution_plan import BufferSlot, StorageClass
 from ...lower.fusion import FusedOp
 from ...ops import OpKind, normalize_op_attrs
+from ...rope import rope_spec_from_op
 from ..metal_common import headers
+from .glue_kernels import emit_glue, rope_helpers
 from . import qwen4_kernels as kernels
 from . import qwen4_plan as _native
 from .projection import (
@@ -621,6 +623,31 @@ def _emit_conv(ctx, node, p):
     """, helpers=_g_helpers(args))
 
 
+def _legacy_full_rope(spec, p):
+    """Retain the original full-width NeoX artifact for unfused plan replay."""
+    scale = p.get("scaling", 1.)
+    if isinstance(scale, tuple):
+        factor, low, high, context = map(float, scale)
+        adjust = f"""
+            float mix_factor=clamp(({context!r}f*freq/6.283185307179586f-{low!r}f)/{high-low!r}f,0.f,1.f);
+            freq *= mix_factor+(1.f-mix_factor)/{factor!r}f;"""
+    else:
+        adjust = f"freq /= {float(scale)!r}f;"
+    return f"""
+        constexpr uint HD={spec.head_dim}, D={spec.rotary_dim};
+        uint offset=j%HD, idx=m*W+j;
+        float y=float(x[idx]);
+        if (offset<D) {{
+            uint pair_idx=offset%(D/2), base=idx-offset+pair_idx;
+            float freq=pow({float(p["theta"])!r}f,-float(2*pair_idx)/float(D));
+            {adjust}
+            float phase=float(rcb.row_pos[m])*freq, co=cos(phase), si=sin(phase);
+            float a=float(x[base]), b=float(x[base+D/2]);
+            y=offset<D/2 ? a*co-b*si : a*si+b*co;
+        }}
+        """
+
+
 def _emit_position(ctx, node, p):
     x, out = node.inputs[0], node.outputs[0]
     src = ctx.tensors.get(x, out)
@@ -641,28 +668,29 @@ def _emit_position(ctx, node, p):
         for (uint i=0; i<K; ++i) y=fma(float(x[start+i]), {coeff}, y);
         """
     else:
-        hd = p.get("head_dim") or (src.shape[-1] if len(src.shape) == 4 else min(128, src.shape[-1]))
-        d = p.get("rotary_dim") or hd
-        require(not d % 2 and d <= hd and width % hd == 0, "invalid rotary dimensions")
-        scale = p.get("scaling", 1.)
-        if isinstance(scale, tuple):
-            factor, low, high, context = map(float, scale)
-            adjust = f"""
-            float mix_factor=clamp(({context!r}f*freq/6.283185307179586f-{low!r}f)/{high-low!r}f,0.f,1.f);
-            freq *= mix_factor+(1.f-mix_factor)/{factor!r}f;"""
+        # Legacy schema v1 omitted both dimensions.
+        if ctx.graph.model.schema_version == 1:
+            hd = src.shape[-1] if len(src.shape) == 4 else min(128, src.shape[-1])
+            node = replace(node, attrs=tuple(dict(node.attrs, head_dim=hd, rotary_dim=hd).items()))
+        spec = rope_spec_from_op(node, default_layout="neox")
+        require(width % spec.head_dim == 0, "invalid rotary dimensions")
+        if (getattr(ctx.tape, "legacy_rope", False) and spec.layout == "neox"
+                and spec.rotary_dim == spec.head_dim):
+            compute = _legacy_full_rope(spec, p)
         else:
-            adjust = f"freq /= {float(scale)!r}f;"
-        compute = f"""
-        constexpr uint HD={hd}, D={d};
+            helpers = rope_helpers(spec)
+            indices = ("uint pair_idx=offset%(R/2), i=pair_idx, j=i+R/2;" if spec.layout == "neox"
+                       else "uint pair_idx=offset/2, i=2*pair_idx, j=i+1;")
+            compute = f"""
+        constexpr uint HD={spec.head_dim}, R={spec.rotary_dim};
         uint offset=j%HD, idx=m*W+j;
         float y=float(x[idx]);
-        if (offset<D) {{
-            uint pair_idx=offset%(D/2), base=idx-offset+pair_idx;
-            float freq=pow({float(p["theta"])!r}f,-float(2*pair_idx)/float(D));
-            {adjust}
-            float phase=float(rcb.row_pos[m])*freq, co=cos(phase), si=sin(phase);
-            float a=float(x[base]), b=float(x[base+D/2]);
-            y=offset<D/2 ? a*co-b*si : a*si+b*co;
+        if (offset<R) {{
+            {indices}
+            uint base=idx-offset;
+            float2 ab=float2(float(x[base+i]),float(x[base+j]));
+            ab=rotate_pair(ab, rcb.row_pos[m], pair_idx);
+            y=offset==i ? ab.x : ab.y;
         }}
         """
     ctx.tape.emit("position_encode", _state_grid(width, ctx.bucket), (128, 1, 1), args, f"""
@@ -1963,6 +1991,8 @@ def _defaults():
                "SparseIndexerAttention", "DeferredCarrier", "JoinReduce", "RegionEpoch")
     state = ("PositionalEncode", "KVQuantCommit", "GQAAttention", "CausalConv", "TreeVerifyCommit")
     entries = [EmitterEntry("certified." + p, (p,), 100, certified_match, emit_certified) for p in fast]
+    for pattern in ("post_qkv_glue", "residual_rmsnorm", "residual_rmsnorm_quant", "proj_residual"):
+        entries.append(EmitterEntry(pattern, (pattern,), 75, _always, emit_glue, supports_icb=True))
     for names, emit in ((generic, emit_generic), (state, emit_state)):
         entries.extend(EmitterEntry(name, ("op:" + name,), 10, _always, emit, supports_icb=True)
                        for name in names)

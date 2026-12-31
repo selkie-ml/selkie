@@ -5,10 +5,20 @@ from dataclasses import replace
 
 from ..contracts import CanonicalTarget, DraftKLNeutral, OrderPolicy
 from ..ir import LayerVisit, ModelSpec, OpNode, StateSlot, TensorSpec, WeightPack, WeightSpec
-from ..ops import OpKind
+from ..ops import OpKind, rope_spec_from_node
+from ..rope import RoPESpec, rope_spec_from_scaling
 
+DEFAULT_ROPE_LAYOUT = "neox"
 _TREE = ("ancestors", "active_M")
 _POSITION = ("position", *_TREE)
+
+
+def rope_spec_for_model(model: ModelSpec) -> RoPESpec:
+    specs = {rope_spec_from_node(op, default_layout=DEFAULT_ROPE_LAYOUT)
+             for op in model.ops if op.op is OpKind.PositionalEncode}
+    if len(specs) != 1:
+        raise ValueError("expected one common decoder RoPE spec")
+    return specs.pop()
 
 
 class _Decoder:
@@ -90,13 +100,19 @@ class _Decoder:
         slot = self.slot("kv", (2, self.length, kv, hd), codec, "kv_linear", "append", *rows)
         return slot, rows
 
-    def gqa(self, x, h, kv, hd, theta, scaling, *, qk_norm=False):
+    def gqa(self, x, h, kv, hd, theta, scaling, *, qk_norm=False, layout=DEFAULT_ROPE_LAYOUT):
+        if layout != DEFAULT_ROPE_LAYOUT:
+            raise ValueError("the decoder attribute ABI requires NeoX pairing")
+        rope = rope_spec_from_scaling(scaling, layout=layout, head_dim=hd,
+                                      rotary_dim=hd, theta=theta)
+
         def project(label, width):
             y = self.linear(label + "_proj", x, width)
             if qk_norm:
                 y = self.norm(label + "_norm", y, width, head=hd)
             return self.op("PositionalEncode", (y, *_POSITION), ((label + "_rope", width, "bf16"),),
-                           mode="rope", theta=theta, scaling=scaling, q_scale=1., head_dim=hd, rotary_dim=hd)[0]
+                           mode="rope", theta=rope.theta, scaling=scaling, q_scale=1.,
+                           head_dim=rope.head_dim, rotary_dim=rope.rotary_dim)[0]
         q, k = project("q", h * hd), project("k", kv * hd)
         cache, rows = self.kv(k, self.linear("v_proj", x, kv * hd), kv, hd)
         y, = self.op("GQAAttention", (q, *rows, *_POSITION), (("attn", h * hd, "bf16"),),

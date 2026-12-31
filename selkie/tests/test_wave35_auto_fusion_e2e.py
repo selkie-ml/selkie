@@ -144,18 +144,21 @@ def test_legacy_digest_and_verified_partition():
     _audit(original, scheduled)
 
 
-@pytest.mark.parametrize("builder,legacy,epochs,raw,war,optimized", [
+@pytest.mark.parametrize("builder,legacy,epochs,raw,war,optimized,cut,fused_epochs", [
     (models.qwen3_30b_a3b, "c00e66e232a2dcc97fdb401cb97dea8426113157d3c92ccbea38d51b3ba7fc56",
-     778, 729, 0, 680),
+     778, 729, 0, 680, 288, 490),
     (models.llama3_8b, "34bbdcec721efadbe383c2b23632c90af720b8370a8322f84481614e271a0e1b",
-     393, 360, 32, 359),
+     393, 360, 32, 359, 128, 265),
 ])
-def test_metal_real_tapes(builder, legacy, epochs, raw, war, optimized):
+def test_metal_real_tapes(builder, legacy, epochs, raw, war, optimized, cut, fused_epochs):
     model = builder()
-    bundle = compile_model_metal4(model, buckets=(1,))
+    bundle = compile_model_metal4(model, buckets=(1,), enable_glue=False)
     plan, = bundle.named_plans["target_ar"]
     assert plan.plan_digest == legacy
     _counts(plan, epochs=epochs, raw=raw, war=war)
+    fused = compile_model_metal4(model, buckets=(1,)).execution_plan
+    _counts(fused, epochs=fused_epochs, raw=fused_epochs - 1)
+    assert len(_ops(plan)) - len(_ops(fused)) == cut
     layout = bundle.logical_slot_map
     assert plan == plan.with_epochs(plan.epochs, schedule_dag_opt=False, dag_layout_map=layout)
     rebuilt = ep.build_execution_plan(
@@ -169,7 +172,8 @@ def test_metal_real_tapes(builder, legacy, epochs, raw, war, optimized):
         scratch, = (s for s in plan.slots if s.storage is ep.StorageClass.SCRATCH_TEMP)
         assert _scratch_sources(rebuilt, scratch) == _scratch_sources(plan, scratch)
     prefusion = build_prefusion_plan(model)
-    compiled = compile_model_metal4(model, buckets=(1,), cost_guided=True, schedule_dag_opt=True,
+    compiled = compile_model_metal4(model, buckets=(1,), enable_glue=False,
+                                    cost_guided=True, schedule_dag_opt=True,
                                     prefusion=prefusion, proof_carrying_verify=True)
     assert compiled.graph.cost_guided and compiled.graph.prefusion_digest == prefusion.digest
     assert compiled.named_plans["target_ar"] == (rebuilt,)

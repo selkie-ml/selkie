@@ -117,6 +117,17 @@ def test_selector_tie_order_and_singleton_precedence():
     rows[3] = [mi.IntervalCandidate(0, 3, PERSISTENT, 9, "keep")]
     assert mi.select_island_intervals(4, rows) == (9, ((0, 3, PERSISTENT, 9, "keep"),))
     assert mi.select_island_intervals(4, rows, allowed_lengths=(4,))[1][0][-1] == "b"
+    rows[4].extend((mi.IntervalCandidate(0, 5, LOCAL, 100, "wrong-stop"),
+                    mi.IntervalCandidate(6, 8, LOCAL, 100, "outside"),
+                    mi.IntervalCandidate(3, 4, LOCAL, 0, "zero-saving")))
+    assert mi.select_island_intervals(4, rows) == (9, ((0, 3, PERSISTENT, 9, "keep"),))
+    # Singleton precedence keeps (0, 2) on a tie; a zero-saving interval at j=3 must not replace it.
+    zero_tie = {
+        2: [mi.IntervalCandidate(0, 2, LOCAL, 9, "pos")],
+        3: [mi.IntervalCandidate(0, 3, PERSISTENT, 9, "winner"),
+            mi.IntervalCandidate(2, 3, LOCAL, 0, "a-zero-tie")],
+    }
+    assert mi.select_island_intervals(3, zero_tie) == (9, ((0, 2, LOCAL, 9, "pos"),))
 
 
 def test_selector_prepriced_timing():
@@ -126,7 +137,7 @@ def test_selector_prepriced_timing():
                                   rng.randrange(1, 10_000), str(length))
              for length in mi.DEFAULT_TIER1_LENGTHS if length <= stop]
             for stop in range(n + 1)]
-    assert sum(map(len, rows)) == 10_472
+    assert sum(map(len, rows)) == 16_434
     for _ in range(20):
         mi.select_island_intervals(n, rows)
     elapsed = []

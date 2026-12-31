@@ -6,10 +6,9 @@ from graphlib import CycleError, TopologicalSorter
 from math import floor, prod
 from sys import float_info
 
-from ..algebra.resource_fabric import EngineNode, MemoryTier, ResourceFabricGraph, Scope, SharedBus
+from ..algebra.resource_fabric import EngineNode, ResourceFabricGraph, Scope
 from ..algebra.ring import RingProtocol, verify_ring_credits
-from ..algebra.timeline import TimelineGraph, TimelineNode
-from ..algebra.verify import check_forward_progress
+from ..ops import OpKind
 from .execution_ir import BarrierKind
 from .fusion_cost import FusionCostProfile, KernelFootprint, compute_occupancy
 
@@ -336,7 +335,35 @@ def can_emit_tier3_persistent(profile: HardwareCoherencyProfile, workload: Islan
     return True, "CERTIFIED"
 
 
-DEFAULT_TIER1_LENGTHS = (2, 3, 4, 5, 6, 7, 8)
+DEFAULT_TIER1_LENGTHS = tuple(range(2, 13))
+
+
+def sink_commutative_frontier(ops, *, hard_cuts=()):
+    """Stable adjacent swaps only. A decoder may emit rotary before the next projection."""
+    order = list(ops)
+    cuts = set(hard_cuts)
+
+    def local(op):
+        p = dict(op.attrs)
+        return ((op.op is OpKind.ElementwiseAct and p.get("op") in ("cast", "bias_add"))
+                or (op.op is OpKind.RMSNorm and p.get("per_head") and 0 < p["dim"] <= 256)
+                or (op.op is OpKind.PositionalEncode and p.get("mode") == "rope"))
+
+    def independent(a, b):
+        if a.state_reads or a.state_writes or b.state_reads or b.state_writes:
+            return False
+        left = {t.name for t in a.outputs}
+        right = {t.name for t in b.outputs}
+        return (left.isdisjoint(b.inputs + b.weights) and right.isdisjoint(a.inputs + a.weights)
+                and left.isdisjoint(right))
+
+    for i, op in enumerate(order):
+        if op.op not in (OpKind.Linear, OpKind.GroupedMoE):
+            continue
+        while i and i not in cuts and local(order[i - 1]) and independent(order[i - 1], op):
+            order[i - 1], order[i] = op, order[i - 1]
+            i -= 1
+    return tuple(order)
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,6 +375,7 @@ class IntervalCandidate:
     variant_id: str
     smem_bytes: int = 0
     is_convex: bool = True
+    island: MicroIslandSpec | None = None
 
     def __post_init__(self):
         _require(_uint(self.start) and _positive(self.stop) and self.start < self.stop
@@ -460,13 +488,17 @@ def select_island_intervals(n_ops, candidates_by_end, *, allowed_lengths=DEFAULT
         lower = floors[j]
         for c in rows[j + shift]:
             i = c.start
-            if i < lower or c.stop != j:
+            try:
+                value = gain[i] + c.saving_ns
+            except IndexError:
+                # A misplaced interval can start beyond the end of this tape.
                 continue
-            value = gain[i] + c.saving_ns
-            # The singleton inherits best. A nonpositive saving cannot improve it.
+            # gain is nondecreasing. Only positive savings can beat the
+            # inherited singleton, so check eligibility only for contenders.
             if value < best or (value == best and pick is None):
                 continue
-            if not c.is_convex or j - i not in lengths or c.tier == tier2 or c.saving_ns <= 0:
+            if (c.stop != j or i < lower or not c.is_convex or j - i not in lengths
+                    or c.tier == tier2 or c.saving_ns <= 0):
                 continue
             if value > best or (c.tier, -i, c.variant_id) < (pick.tier, -pick.start, pick.variant_id):
                 best = value
@@ -487,8 +519,9 @@ def select_island_intervals(n_ops, candidates_by_end, *, allowed_lengths=DEFAULT
 
 
 def partition_micro_islands(op_ids, candidates, *, dag_edges=(), hard_cuts=(), source_digest="",
-                            allowed_lengths=DEFAULT_TIER1_LENGTHS, reject_non_convex=True):
-    """Select prepriced intervals. Full launch contracts can be attached later."""
+                            allowed_lengths=DEFAULT_TIER1_LENGTHS, reject_non_convex=True,
+                            island_specs=None):
+    """Select prepriced intervals, retaining any supplied launch contracts."""
     n = len(op_ids)
     _require(all(map(_name, op_ids)) and len(set(op_ids)) == n)
     edges = tuple(dag_edges)
@@ -517,8 +550,21 @@ def partition_micro_islands(op_ids, candidates, *, dag_edges=(), hard_cuts=(), s
     covered = {i for start, stop, *_ in selected for i in range(start, stop)}
     tier2 = tuple(op for i, op in enumerate(op_ids) if i not in covered)
     summary = tuple((a, b, variant, saving) for a, b, _, saving, variant in selected)
-    return IslandPartitionPlan(source_digest, (), tier2, summary, gain, gain / 1000,
+    islands = []
+    for a, b, tier, saving, variant in selected:
+        chosen = next(c for c in rows[b] if (c.start, c.tier, c.saving_ns, c.variant_id)
+                      == (a, tier, saving, variant))
+        spec = chosen.island or (island_specs or {}).get(variant)
+        if spec is not None:
+            _require(isinstance(spec, MicroIslandSpec) and spec.op_ids == tuple(op_ids[a:b])
+                     and spec.tier == tier and (not source_digest or spec.source_digest == source_digest),
+                     "ISLAND_MISMATCH")
+            islands.append(spec)
+    return IslandPartitionPlan(source_digest, tuple(islands), tier2, summary, gain, gain / 1000,
                                tuple(rejected), True)
+
+
+plan_micro_islands = partition_micro_islands
 
 
 def compute_smem_union_bytes(stage_sizes: Sequence[int], stage_barriers: Sequence[int] = ()) -> int:
@@ -657,19 +703,10 @@ def _verify_persistent(spec, profile, grid_tgs, fabric):
     _require(grid_tgs <= profile.n_cores * occ.active_blk_per_core, "GRID_EXCEEDS_RESIDENCY")
     _require(grid_tgs == w.grid_tgs, "GRID_MISMATCH")
 
-    # Only engine progress is queried. Unit memory and bus values keep this
-    # minimal fabric independent of any timing or bandwidth assumptions.
-    if fabric is None:
-        engine = EngineNode(spec.engine_id, "gpu", 1, profile.n_cores, True,
-                            Scope.DEVICE, profile.forward_progress_scope)
-        main = MemoryTier("main", 0, "main", "device_main", 1, 1, 1., 1., 1.)
-        fabric = ResourceFabricGraph("progress", (main,), (engine,), SharedBus("bus", 1.))
-    _require(isinstance(fabric, ResourceFabricGraph))
-    node = TimelineNode(spec.op_ids[0], 0, spec.engine_id, "lane", "queue", "launch",
-                        spec.first_epoch, is_spin_pool=True)
-    violations = check_forward_progress(TimelineGraph((node,)), fabric)
-    if violations:
-        raise IslandVerificationError("FORWARD_PROGRESS_FAILED", violations[0].detail)
+    # A single spin pool needs device-wide progress on its verified engine.
+    # Importing the timeline adapter here would depend on the downstream planner.
+    engine = profile if fabric is None else fabric.engine(spec.engine_id)
+    _require(engine.forward_progress_scope == Scope.DEVICE, "FORWARD_PROGRESS_FAILED")
 
     for ring in spec.rings:
         _require(isinstance(ring, RingProtocol), "RING_CREDIT_VIOLATION")
