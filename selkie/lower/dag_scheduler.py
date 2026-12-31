@@ -700,10 +700,50 @@ def schedule_dag(
     fences: set[int] = set()
     global_fences: set[int] = set()
     required: dict[int, BarrierKind] = {}
-    last_pdl = max((n for n, e in enumerate(epochs) if e.pre_barrier is _PDL),
-                   default=-1) if preserve_pdl else -1
+    # A PDL consumer cannot emit a second barrier. Prefer a witness naming
+    # the dependency's slot. A compatible encoder-wide cut can also cover it.
+    if preserve_pdl and any(e.pre_barrier is _PDL for e in epochs):
+        parents = _dependencies(layout, {}, set())
+        cuts: dict[tuple[BarrierKind, int], tuple[int, BarrierKind]] = {}
+        global_cut: dict[BarrierKind, int] = {}
+        for epoch in epochs:
+            if not epoch.ops:
+                raise ValueError("empty epoch")
+            dst = ids[epoch.ops[0].op_id]
+            if epoch.pre_barrier is _PDL:
+                for src in parents[dst]:
+                    if src == dst - 1 and isinstance(ops[src], LaunchNode) and ops[src].pdl_overlap:
+                        continue
+                    reads, writes = layout.masks[dst]
+                    strong = layout.masks[src][1] & (reads | writes)
+                    conflict = strong | (layout.masks[src][0] & writes)
+                    seen_slots: set[tuple[BarrierKind, int]] = set()
+                    bits = conflict
+                    while bits:
+                        lsb = bits & -bits
+                        bits ^= lsb
+                        slot = layout.slot_at[lsb.bit_length() - 1]
+                        kind = (_BLIT if not isinstance(ops[src], LaunchNode) else
+                                _RAW if strong & lsb else _WAR)
+                        if (kind, slot) in seen_slots:
+                            continue
+                        seen_slots.add((kind, slot))
+                        if global_cut.get(kind, -1) > src:
+                            continue
+                        cut, barrier = cuts.get((kind, slot), (-1, _NONE))
+                        if cut <= src:
+                            cut, barrier = cuts.get((kind, -1), (-1, _NONE))
+                        if cut > src and barrier.value > required.get(cut, _NONE).value:
+                            required[cut] = barrier
+            elif isinstance(ops[dst], LaunchNode) and epoch.pre_barrier is not _NONE:
+                for kind in (_WAR, _RAW, _BLIT):
+                    if kind.value <= epoch.pre_barrier.value:
+                        if not epoch.barrier_slots:
+                            global_cut[kind] = dst
+                        for slot in (-1, *epoch.barrier_slots):
+                            cuts[kind, slot] = dst, epoch.pre_barrier
     i = 0
-    for n, epoch in enumerate(epochs):
+    for epoch in epochs:
         if not epoch.ops:
             raise ValueError("empty epoch")
         if epoch.partition_proofs:
@@ -717,15 +757,12 @@ def schedule_dag(
             for j in group:
                 certificates[j] = epoch.partition_proofs
                 bundles[j] = group
-        # An earlier explicit fence may be the only visibility edge from an
-        # ordinary launch to a later PDL consumer. Preserve that boundary.
         if not epoch.barrier_slots and epoch.pre_barrier in (_RAW, _WAR, _BLIT):
             global_fences.add(i)
             required[i] = epoch.pre_barrier
-        if n <= last_pdl and epoch.pre_barrier is not _NONE:
-            required[i] = epoch.pre_barrier
-            if epoch.pre_barrier is _PDL:
-                fences.update(range(i, i + len(epoch.ops)))
+        if preserve_pdl and epoch.pre_barrier is _PDL:
+            required[i] = _PDL
+            fences.update(range(i, i + len(epoch.ops)))
         for op in epoch.ops:
             if i in bundles and (not isinstance(op, LaunchNode) or op.kernel_id in classifiers
                                  or preserve_pdl and (required.get(i) is _PDL or op.pdl_overlap)):
@@ -917,8 +954,9 @@ def verify_dag_schedule(
                 if isinstance(ops[dst], LaunchNode) and not isinstance(ops[src], LaunchNode):
                     barrier = transfer
                 if positions[src] >= barrier and not (
-                        pdl and isinstance(ops[src], LaunchNode) and ops[src].pdl_overlap
-                        and ops[dst].pdl_overlap):
+                        pdl and positions[src] == positions[dst] - 1
+                        and isinstance(ops[src], LaunchNode) and ops[src].pdl_overlap
+                        and isinstance(ops[dst], LaunchNode) and ops[dst].pdl_overlap):
                     raise ValueError("missing device visibility or execution barrier")
                 counts["WAR" if before is _READ else "RAW" if after is _READ else "WAW"] += 1
             active.append((lo, hi, i, m, tag, pair))
