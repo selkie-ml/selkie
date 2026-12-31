@@ -14,6 +14,7 @@ from selkie.backends.tpu_pallas import stage_remote, train_emit as train
 from selkie.lower.tpu_schedule import moe_panel_tiles, packed_panel_rows, resolve_vmem_limit
 from selkie.backends.tpu_pallas.kernels.repack_q4 import _checked_f16_bits
 from selkie.numeric import bf16_fence_np, swar_e4m3fn_pack, swar_e4m3fn_unpack
+from selkie.segmented_work import capacity_tiles
 
 
 ROOT = Path(train.__file__).parent
@@ -28,8 +29,8 @@ def definitions(module, *names, **bindings):
     tree = ast.parse(path.read_text())
     tree.body = [n for n in tree.body if getattr(n, "name", None) in names]
     assert len(tree.body) == len(names)
-    env = dict(np=np, packed_panel_rows=packed_panel_rows, resolve_vmem_limit=resolve_vmem_limit,
-               _checked_f16_bits=_checked_f16_bits, **bindings)
+    env = dict(np=np, capacity_tiles=capacity_tiles, packed_panel_rows=packed_panel_rows,
+               resolve_vmem_limit=resolve_vmem_limit, _checked_f16_bits=_checked_f16_bits, **bindings)
     exec(compile(tree, str(path), "exec"), env)
     return NS(**{name: env[name] for name in names})
 

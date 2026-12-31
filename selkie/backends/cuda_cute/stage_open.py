@@ -25,11 +25,13 @@ _LAYOUT_LEAVES = ("algebra/layout", "algebra/ring")
 _OPTIONAL_LEAVES = (*_LAYOUT_LEAVES, "rope")
 CORE = (
     "_schedule",
+    "algebraic_proof",
     "contracts",
     "ops",
     "ir",
     "numeric",
     "regions",
+    "scan_accounting",
     "verifier_core",
     "weight_residency",
     "algebra/fidelity",
