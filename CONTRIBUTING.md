@@ -56,11 +56,13 @@ lack the target hardware, say which checks you ran and which remain untested.
 - Submit only material you can share publicly. Exclude private code, data and
   credentials. Review generated or AI-assisted work. Identify any third-party
   material, its source and all known licenses, notices and restrictions.
-  Preserve notices. Do not include third-party material you cannot license
-  under the CLA without the Maintainer’s prior written approval.
+  Include patent and trademark restrictions. Preserve existing copyright,
+  license, and attribution notices. Do not include third-party material you
+  cannot license under the CLA without the Maintainer’s prior written approval.
 - Use a GitHub-linked commit email. Credit each co-author with a separate
   `Co-authored-by: Name <email>` trailer at the end of the commit message.
   A GitHub-provided no-reply address works if linked to the account.
+  Each trailer must identify a real GitHub account. Omit unlinked AI-tool trailers.
 
 ## Sign the Contributor License Agreement
 
@@ -70,29 +72,50 @@ that include commercial relicensing. Selkie is published under
 [Apache-2.0](LICENSE).
 Individuals, employees and contractors sign the same CLA without changes.
 Obtain permission for commercial relicensing from any employer or client
-with rights in your work. If your employer, client or authority changes after
-signing, make sure future pull requests remain authorized before submitting them.
+with rights in your work.
+If an employer, client, or other party holds copyright in your contribution or
+patent claims necessarily infringed by it, sign on behalf of and bind that entity
+or obtain its authorization to grant both the copyright and patent licenses
+under all terms of the CLA.
+If your employer, client, or authority changes, make sure future contributions
+remain authorized. If the party granting rights changes, sign again in that
+capacity before submitting further contributions.
 
 The pull request opener, commit authors and co-authors each sign from their
 own GitHub account. The maintainer and allowlisted bots are exempt.
 The GitHub API limits this check to 250 commits per pull request. Pull
 requests over 250 commits cannot be verified automatically. Please split them.
 
-If the target branch has a different CLA from the default branch, wait for
-the bot to link the target version before signing. Post the following line
-as a new pull request comment, without leading spaces, quotes, formatting
-or other text.
+If the target branch changes or has a different CLA from the default branch,
+wait for the bot to link the target version before signing. To sign as an individual,
+post this exact line in a new pull request comment.
 
 ```text
 I have read the CLA Document and I hereby sign the CLA
 ```
 
-The workflow records signatures publicly on `cla-signatures`. One signature
-covers future pull requests for the same CLA text and signing phrase. If either
-changes, read the CLA again and sign. To refresh the check after linking
-an email or signing elsewhere, post a new comment containing only `recheck`.
-Editing a comment or updating the target branch alone does not trigger
-the workflow. After a CLA update, use `recheck` on existing pull requests
-to refresh the instructions.
+Only an individual with authority to bind an entity may sign for it. Append a space
+and `on behalf of <Entity Legal Name>` on the same line, replacing
+`<Entity Legal Name>` with the entity’s full legal name. Use plain text
+with single spaces and no surrounding quotes or extra lines. The workflow
+accepts names of 2–160 characters with at least two letters or numbers
+or one Han ideograph or Hangul syllable. Balanced parentheses such as
+`(NZ)`, `(주)` and `（株）` are allowed. Omit `@` signs, markup and placeholders.
+
+The public `cla-signatures` branch records the signer’s GitHub ID and login,
+signing capacity, named entity (if any), pull request number, comment ID and
+URL, workflow run ID, comment timestamp, accepted signing phrase, and the
+path, base commit SHA, Git blob ID, and SHA-256 hash of this version of `CLA.md`.
+
+One signature covers future pull requests in that capacity for the same CLA
+text and signing phrase. If either changes, read the CLA again and sign.
+The check verifies signatures by account. It cannot determine which party
+owns a contribution. If a capacity change fails, post a corrected signature
+or post `recheck` to keep your existing signature for the current CLA.
+After linking an email or signing elsewhere, post a new comment containing
+only `recheck` to refresh the check.
+Editing a comment does not trigger the workflow. Pushing a change to
+`CLA.md` rechecks open pull requests targeting that branch. If several
+open pull requests share a head commit, all must pass for it to turn green.
 
 Selkie commercial licensing inquiries go to [smat@selkie-ml.org](mailto:smat@selkie-ml.org).

@@ -1,6 +1,9 @@
 name: Contributor License Agreement
 
 "on":
+  push:
+    paths:
+      - 'CLA.md'
   pull_request_target:
     types: [opened, reopened, synchronize, edited]
   issue_comment:
@@ -11,6 +14,7 @@ permissions: {}
 jobs:
   cla:
     if: >-
+      (github.event_name == 'push' && github.ref != 'refs/heads/cla-signatures') ||
       (github.event_name == 'pull_request_target' &&
        (github.event.action != 'edited' || github.event.changes.base != null)) ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
@@ -34,41 +38,91 @@ jobs:
         with:
           script: |
             const phrase = 'I have read the CLA Document and I hereby sign the CLA'
+            const entityPrefix = phrase + ' on behalf of '
+            const placeholders = new Set([
+              'entity legal name', 'your company', 'your company name', 'your organization',
+              'your organization name', 'company name', 'organization name', 'entity name',
+              'legal name', 'example corp', 'todo', 'tbd', 'n/a', 'none'
+            ])
+            function validEntityName(raw) {
+              if (typeof raw !== 'string' || raw !== raw.trim() || /[^\S ]|  /u.test(raw)) return false
+              const length = [...raw].length
+              if (length < 2 || length > 160 || /[\p{C}\p{Default_Ignorable_Code_Point}]/u.test(raw) ||
+                  (!/[\p{Unified_Ideograph}가-힣]/u.test(raw) &&
+                   (raw.match(/[\p{L}\p{N}]/gu) ?? []).length < 2)) return false
+              // Normalize for validation only. Store and compare the exact legal spelling.
+              const normalized = raw.normalize('NFKC')
+              const opens = []
+              for (let i = 0; i < normalized.length; i++) {
+                if (normalized[i] === '(') opens.push(i)
+                if (normalized[i] === ')' && (!opens.length ||
+                    !/[\p{L}\p{N}]/u.test(normalized.slice(opens.pop() + 1, i)))) return false
+              }
+              const key = normalized.toLowerCase().replace(/^[\p{P}\p{S} ]+|[\p{P}\p{S} ]+$/gu, '')
+              return !opens.length && !/[@`<>\[\]\\]/u.test(normalized) &&
+                !/^\p{Quotation_Mark}.*\p{Quotation_Mark}$/u.test(normalized) && !placeholders.has(key)
+            }
+
+            function validCapacity(r) {
+              if (r.signing_capacity === undefined) return r.entity_name === undefined
+              if (r.signing_capacity === 'individual') return r.entity_name === null
+              return r.signing_capacity === 'entity' && validEntityName(r.entity_name)
+            }
+
             const marker = '<!-- selkie-cla-bot -->'
             const branch = 'cla-signatures'
             const path = 'signatures/cla-v1.json'
             const {payload, repo} = context
             const {git, issues, pulls, repos} = github.rest
+            const maintainerId = 67500255 // Solomon Matthews
+            const bots = new Set(['dependabot[bot]', 'github-actions[bot]', 'renovate[bot]'])
+            const isPush = context.eventName === 'push'
+            const pushedBranch = isPush && context.ref?.match(/^refs\/heads\/(.+)$/)?.[1]
+            if (isPush && (!pushedBranch || pushedBranch === branch || payload.deleted)) return
             const isComment = context.eventName === 'issue_comment'
             const comment = isComment ? payload.comment : null
             const command = comment?.body?.trimEnd()
+            function parseSignature(text) {
+              if (text === phrase) return {capacity: 'individual', entityName: null, signedPhrase: phrase}
+              const entityName = text?.startsWith(entityPrefix) ? text.slice(entityPrefix.length) : null
+              return validEntityName(entityName) ? {capacity: 'entity', entityName, signedPhrase: text} : null
+            }
+            const signature = parseSignature(command)
+            // Recognize a mistyped suffix for guidance only, never for assent.
+            const invalidEntity = !signature && command?.startsWith(phrase) &&
+              /\bon\s+behalf\s+of/i.test(command.slice(phrase.length))
             if (isComment) {
               if (!payload.issue?.pull_request || payload.issue.state !== 'open' ||
                   payload.action !== 'created' || comment?.user?.type !== 'User' ||
-                  ![phrase, 'recheck'].includes(command)) return
-            } else if (context.eventName !== 'pull_request_target') return
+                  (!signature && !invalidEntity && command !== 'recheck')) return
+            } else if (!isPush && context.eventName !== 'pull_request_target') return
+            const isId = id => Number.isSafeInteger(id) && id > 0
+            const directComment = isComment && linked(comment.user) && payload.sender?.id === comment.user.id &&
+              comment.created_at === comment.updated_at && !comment.performed_via_github_app &&
+              Number(process.env.GITHUB_RUN_ATTEMPT || 1) === 1
+            if (invalidEntity && !directComment) return
 
-            const number = isComment ? payload.issue.number : payload.pull_request.number
-            const pull = {...repo, pull_number: number}
-            const issue = {...repo, issue_number: number}
-            const {data: pr} = await pulls.get(pull)
-            if (pr.state !== 'open' || pr.base.ref === branch) return
-            const baseRef = pr.base.ref
+            const number = isComment ? payload.issue.number : payload.pull_request?.number
+            const getPull = async n => (await pulls.get({...repo, pull_number: n})).data
             const isCommitSha = sha => typeof sha === 'string' && /^[a-f0-9]{40}$/i.test(sha)
-            const isRunId = id => Number.isSafeInteger(id) && id > 0
-            async function baseTip() {
+            const tips = new Map()
+            const agreements = new Map()
+            async function baseTip(baseRef, cache = tips) {
+              if (cache.has(baseRef)) return cache.get(baseRef)
               const {data} = await git.getRef({...repo, ref: 'heads/' + baseRef})
               if (!isCommitSha(data.object.sha)) throw Error('Invalid base commit SHA')
+              cache.set(baseRef, data.object.sha)
               return data.object.sha
             }
-            const head = pr.head.sha
             const link = sha => `${payload.repository.html_url}/blob/${sha}/CLA.md`
-            let runUrl
-            let claUrl
-            const status = (state, description, target_url = claUrl) => repos.createCommitStatus({
-              ...repo, sha: head, context: 'CLA / Contributor License Agreement',
-              state, description, target_url
-            })
+            async function agreement(base) {
+              if (!agreements.has(base)) {
+                const {sha, bytes} = await readFile('CLA.md', base)
+                const digest = Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex')
+                agreements.set(base, {sha, digest})
+              }
+              return agreements.get(base)
+            }
 
             async function readFile(path, ref) {
               const {data} = await repos.getContent({
@@ -82,6 +136,18 @@ jobs:
               return {bytes: Buffer.from(blob.content, 'base64'), sha: data.sha}
             }
 
+            function validRecord(r) {
+              return r && linked({id: r.user_id, login: r.login}) && r.cla_path === 'CLA.md' &&
+                typeof r.cla_sha256 === 'string' && /^[a-f0-9]{64}$/.test(r.cla_sha256) &&
+                typeof r.cla_blob_sha === 'string' && /^[a-f0-9]{40}$/.test(r.cla_blob_sha) &&
+                isCommitSha(r.cla_commit_sha) && isId(r.workflow_run_id) &&
+                validCapacity(r) && typeof r.signed_phrase === 'string' && r.signed_phrase.length > 0 &&
+                isId(r.comment_id) && isId(r.pr_number) &&
+                typeof r.comment_url === 'string' && /^https:\/\/\S+$/.test(r.comment_url) &&
+                typeof r.signed_at === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(r.signed_at) &&
+                Number.isFinite(Date.parse(r.signed_at))
+            }
+
             async function readLedger() {
               let ref
               try {
@@ -93,15 +159,8 @@ jobs:
               // A missing or corrupt file on an existing branch is an error.
               const {bytes, sha} = await readFile(path, ref.object.sha)
               const records = JSON.parse(bytes.toString('utf8'))
-              if (!Array.isArray(records) || !records.every(r =>
-                r && linked({id: r.user_id, login: r.login}) && r.cla_path === 'CLA.md' &&
-                /^[a-f0-9]{64}$/.test(r.cla_sha256) && /^[a-f0-9]{40}$/.test(r.cla_blob_sha) &&
-                isCommitSha(r.cla_commit_sha) && isRunId(r.workflow_run_id) &&
-                typeof r.signed_phrase === 'string' && r.signed_phrase.length > 0 &&
-                Number.isSafeInteger(r.comment_id) && Number.isSafeInteger(r.pr_number) &&
-                r.comment_url && Number.isFinite(Date.parse(r.signed_at))
-              )) throw Error('Invalid signature ledger')
-              return {records, sha}
+              if (!Array.isArray(records) || !records.every(validRecord)) throw Error('Invalid signature ledger')
+              return {records: records.sort(compareRecords), sha}
             }
 
             async function bootstrap(content, message) {
@@ -114,43 +173,78 @@ jobs:
             }
 
             function linked(user) {
-              return Number.isSafeInteger(user?.id) && user.id > 0 &&
+              return isId(user?.id) &&
                 typeof user.login === 'string' && /^[a-z0-9_-]+(\[bot\])?$/i.test(user.login)
             }
 
+            const freshMarker = '<!-- require-fresh-assent -->'
+            function prompt(previous) {
+              const match = /^<!-- CLA\.md ([a-f0-9]{40})(?: (\S+))? -->$/m.exec(previous?.body)
+              if (!match) return {}
+              return {sha: match[1], at: match[2] ?? previous.updated_at,
+                      fresh: previous.body.includes(freshMarker)}
+            }
+
             async function sameVersion(base, cla, previous) {
+              const {sha, at, fresh} = prompt(previous)
+              if (sha && sha !== cla.sha) return false
+              const afterPrompt = sha === cla.sha && Date.parse(at) < Date.parse(comment.created_at)
+              // A queued comment can predate a switch back to the default branch.
+              if (fresh && !afterPrompt) return false
               // issue_comment captures the default branch, even for a retargeted PR.
               if (context.sha === base) return true
               try {
-                if ((await readFile('CLA.md', context.sha)).sha === cla.sha) return true
+                if ((await agreement(context.sha)).sha === cla.sha) return true
               } catch (error) {
                 if (error.status !== 404) throw error
               }
-              // A different target agreement needs its own prompt predating the comment.
-              return baseRef !== payload.repository.default_branch &&
-                previous?.body.startsWith(header(cla)) &&
-                Date.parse(previous.updated_at) < Date.parse(comment.created_at)
+              return afterPrompt
             }
 
-            async function signatures(base, cla, digest, signing) {
+            const compare = (a, b) => a.time - b.time || a.id - b.id
+            const recorded = r => ({time: Date.parse(r.signed_at), id: r.comment_id})
+            const compareRecords = (a, b) => compare(recorded(a), recorded(b))
+            const posted = c => ({time: Date.parse(c.created_at), id: c.id})
+            const event = isComment && posted(comment)
+            // A different signature on this PR may still be queued. Its presence
+            // can prevent deduplication, but only its own event can grant assent.
+            function interveningSwitch(comments, prior) {
+              const start = recorded(prior)
+              return comments.some(c => {
+                if (c.user?.id !== prior.user_id) return false
+                const order = posted(c)
+                if (compare(order, start) <= 0 || compare(order, event) >= 0) return false
+                const other = parseSignature(c.body?.trimEnd())
+                return other && other.signedPhrase !== prior.signed_phrase
+              })
+            }
+            let snapshot
+            async function signatures(base, cla, signing, comments) {
               let rejected
               for (let attempt = 1; ; attempt++) {
-                const {records, sha} = await readLedger()
-                const signed = new Set(records
-                  .filter(r => r.cla_sha256 === digest && r.signed_phrase === phrase)
-                  .map(r => r.user_id))
-                if (!signing || signed.has(comment.user.id) ||
-                    records.some(r => r.comment_id === comment.id)) return signed
-                if (rejected && rejected.sha === sha) throw rejected.error
-
-                records.push({
+                snapshot ??= await readLedger()
+                const {records, sha} = snapshot
+                const active = records.filter(r => r.cla_sha256 === cla.digest &&
+                  r.signed_phrase === (r.signing_capacity === 'entity' ? entityPrefix + r.entity_name : phrase))
+                const signed = new Map(active.map(r => [r.user_id, r]))
+                if (!signing) return {signed}
+                if (records.some(r => r.comment_id === comment.id)) return {signed}
+                const record = {
                   user_id: comment.user.id, login: comment.user.login,
-                  cla_path: 'CLA.md', cla_sha256: digest, cla_blob_sha: cla.sha,
-                  cla_commit_sha: base, signed_phrase: phrase, workflow_run_id: context.runId,
+                  cla_path: 'CLA.md', cla_sha256: cla.digest, cla_blob_sha: cla.sha,
+                  cla_commit_sha: base, signing_capacity: signature.capacity, entity_name: signature.entityName,
+                  signed_phrase: signature.signedPhrase, workflow_run_id: context.runId,
                   pr_number: number, comment_id: comment.id, comment_url: comment.html_url,
                   signed_at: comment.created_at
-                })
-                const content = Buffer.from(JSON.stringify(records, null, 2) + '\n').toString('base64')
+                }
+                if (!validRecord(record)) throw Error('Invalid signature record')
+                const prior = active.findLast(r => r.user_id === record.user_id && compareRecords(r, record) < 0)
+                if (prior?.signed_phrase === record.signed_phrase && !interveningSwitch(comments, prior)) {
+                  return {signed, accepted: true}
+                }
+                if (rejected && rejected.sha === sha) throw rejected.error
+                const updated = [...records, record].sort(compareRecords)
+                const content = Buffer.from(JSON.stringify(updated, null, 2) + '\n').toString('base64')
                 const message = `Record CLA signature from GitHub user ${comment.user.id}`
                 try {
                   if (sha) {
@@ -158,11 +252,15 @@ jobs:
                   } else {
                     await bootstrap(content, message)
                   }
-                  return signed.add(comment.user.id)
+                  snapshot = {records: updated}
+                  const latest = signed.get(record.user_id)
+                  if (!latest || compareRecords(latest, record) < 0) signed.set(record.user_id, record)
+                  return {signed, accepted: true}
                 } catch (error) {
                   // Retry a 422 only if the branch or ledger actually changed.
                   if (attempt >= 3 || ![409, 422].includes(error.status)) throw error
                   if (error.status === 422) rejected = {sha, error}
+                  snapshot = undefined
                   await new Promise(resolve => setTimeout(resolve, 250 * attempt))
                 }
               }
@@ -170,7 +268,10 @@ jobs:
 
             // REST exposes the primary author. Resolve trailer emails only through
             // GitHub's attribution for this exact commit, never through name guesses.
-            async function coauthors(oid, lines, add, unresolved) {
+            async function coauthors(commit, lines, add, unresolved) {
+              const {sha: oid, author} = commit
+              const botEmail = author?.type === 'Bot' && bots.has(author.login?.toLowerCase())
+                ? commit.commit.author?.email?.toLowerCase() : null
               const emails = new Set()
               const cursors = new Set()
               let after = null
@@ -196,9 +297,15 @@ jobs:
                     typeof page?.hasNextPage !== 'boolean') return unresolved.add(oid)
                 // A self-co-author trailer can refer to the first (primary) node.
                 for (const actor of authors.nodes) {
+                  const email = actor?.email?.toLowerCase()
+                  if (actor?.user === null && email && (email === botEmail ||
+                      /^\d+\+(dependabot|renovate|github-actions)\[bot\]@users\.noreply\.github\.com$/.test(email))) {
+                    emails.add(email)
+                    continue
+                  }
                   const user = {id: actor?.user?.databaseId, login: actor?.user?.login}
                   add(user, oid, true)
-                  if (linked(user) && actor.email) emails.add(actor.email.toLowerCase())
+                  if (linked(user) && email) emails.add(email)
                 }
                 count += authors.nodes.length
                 if (!page.hasNextPage) {
@@ -215,10 +322,8 @@ jobs:
               }
             }
 
-            async function contributors(signed) {
-              const maintainerId = 67500255 // Solomon Matthews
-              const bots = new Set(['dependabot[bot]', 'github-actions[bot]', 'renovate[bot]'])
-              const missing = new Map()
+            async function contributors(pr) {
+              const required = new Map()
               const unresolved = new Set()
               function add(user, oid, fromGraphQL = false) {
                 if (!linked(user)) {
@@ -227,18 +332,18 @@ jobs:
                 }
                 // GitActor.user lacks REST's type. Only reserved [bot] logins qualify.
                 if (bots.has(user.login.toLowerCase()) && (fromGraphQL || user.type === 'Bot')) return
-                if (user.id !== maintainerId && !signed.has(user.id)) missing.set(user.id, user.login)
+                if (user.id !== maintainerId) required.set(user.id, user.login)
               }
               add(pr.user, 'PR opener')
               // pulls.listCommits is capped at 250 even with pagination.
               const commits = pr.commits <= 250
-                ? await github.paginate(pulls.listCommits, {...pull, per_page: 100}) : []
-              const complete = commits.length === pr.commits && commits.at(-1)?.sha === head &&
+                ? await github.paginate(pulls.listCommits, {...repo, pull_number: pr.number, per_page: 100}) : []
+              const complete = commits.length === pr.commits && commits.some(c => c.sha === pr.head.sha) &&
                 new Set(commits.map(c => c.sha)).size === commits.length
               for (const commit of commits) {
                 add(commit.author, commit.sha)
                 const lines = commit.commit.message.split(/\r?\n/).filter(line => /^\s*Co-authored-by\s*:/i.test(line))
-                if (lines.length) await coauthors(commit.sha, lines, add, unresolved)
+                if (lines.length) await coauthors(commit, lines, add, unresolved)
               }
 
               const problems = []
@@ -252,90 +357,190 @@ jobs:
                   'Link each commit email to a GitHub account, check Co-authored-by trailers ' +
                   'and post `recheck`, or correct the commits and push again.')
               }
-              if (missing.size) {
-                const accounts = [...missing.values()]
+              return {required, problems}
+            }
+
+            const changedNotice = 'CLA.md was updated or the target version changed. ' +
+              'Please re-read the linked CLA and re-sign in a new comment.'
+            function checkSignatures({required, problems}, {signed, accepted}, previous, source, changed) {
+              const accounts = [...required].filter(([id]) => !signed.has(id)).map(([, login]) => login)
+              if (accounts.length) {
                 const names = accounts.slice(0, 50).map(name => '@' + name).join(', ')
-                problems.push(`Signatures needed from ${names}${missing.size > 50 ? ' and others' : ''}.`)
+                problems.push(`Signatures needed from ${names}${accounts.length > 50 ? ' and others' : ''}.`)
                 if (accounts.some(name => name.endsWith('[bot]'))) {
                   problems.push('For an unrecognized bot, ask a maintainer to review its authorship.')
                 }
               }
-              return {problems, needsSignatures: missing.size > 0}
+
+              // A recheck or deduplicated assent has no ledger row. Remember its order
+              // in the prompt so a delayed error cannot undo it, even on a green PR.
+              const states = new Map()
+              function remember(id, reason, order) {
+                if (!required.has(id)) return
+                const latest = signed.get(id)
+                if (latest && compare(recorded(latest), order) >= 0) return
+                if (!states.has(id) || compare(states.get(id), order) < 0) {
+                  states.set(id, {reason, ...order})
+                }
+              }
+              const markers = /^<!-- (invalid-entity|changed-cla|resolved) (\d+)(?: (\d+) (\d+))? -->$/gm
+              for (const [, reason, id, time, cid] of previous?.body.matchAll(markers) ?? []) {
+                remember(Number(id), reason, {time: Number(time ?? Date.parse(previous.updated_at)), id: Number(cid ?? 0)})
+              }
+              if (source && directComment) {
+                const id = comment.user.id
+                if (accepted || command === 'recheck') remember(id, 'resolved', event)
+                if (invalidEntity) remember(id, 'invalid-entity', event)
+                if (changed) remember(id, 'changed-cla', event)
+              }
+              const pending = new Set([...states.values()].map(s => s.reason))
+              if (pending.has('changed-cla')) problems.push(changedNotice)
+              if (pending.has('invalid-entity')) {
+                problems.push('Invalid entity signature. Use a single line and replace `<Entity Legal Name>` ' +
+                  'with the organization’s full legal name. Use single spaces. No Markdown, HTML, or control characters. ' +
+                  'Names with surrounding quotes or `@` signs are unsupported. ' +
+                  'Post a corrected signature or `recheck` to keep your existing signature.')
+              }
+              const metadata = [...states].map(([id, s]) => `<!-- ${s.reason} ${id} ${s.time} ${s.id} -->\n`).join('')
+              return {problems, metadata, needsSignatures: accounts.length > 0 ||
+                pending.has('invalid-entity') || pending.has('changed-cla')}
             }
 
-            const header = cla => `${marker}\n<!-- CLA.md ${cla.sha} -->\n`
-            async function notify(previous, cla, {problems, needsSignatures}, changed) {
-              const lines = [header(cla) + `### [Contributor License Agreement](${claUrl})`, ...problems]
-              if (changed) {
-                lines.push('CLA.md was updated or the target version changed. ' +
-                  'Please re-read the linked CLA and re-sign in a new comment.')
-              } else if (needsSignatures) {
-                lines.push('Each person must read the linked CLA and post this exact line ' +
-                  'in a new comment from their own account.')
-              } else if (!problems.length) {
-                lines.push('All required signatures are on file.')
-              }
-              if (changed || needsSignatures) {
+            async function notify(issue, previous, cla, claUrl, {problems, needsSignatures, metadata = ''}) {
+              const prior = prompt(previous)
+              const same = prior.sha === cla.sha
+              const at = same && Number.isFinite(Date.parse(prior.at)) ? prior.at : new Date().toISOString()
+              const fresh = same ? prior.fresh : !!prior.sha
+              const header = `${marker}\n<!-- CLA.md ${cla.sha} ${at} -->\n` + (fresh ? freshMarker + '\n' : '') + metadata
+              const lines = [header + `### [Contributor License Agreement](${claUrl})`, ...problems]
+              if (needsSignatures) {
                 lines.push(
+                  'Read the linked CLA and post a new comment from your own account. ' +
+                  'To sign as an individual, use the exact line below.',
                   'You keep your copyright and grant rights that include commercial and proprietary licensing.\n' +
                   'Only sign if you have authority to grant these rights, including any required employer or ' +
                   'client permission for commercial relicensing.\n' +
                   'Your GitHub account and signature record will be stored publicly on `cla-signatures`.',
-                  '```text\n' + phrase + '\n```'
+                  '```text\n' + phrase + '\n```',
+                  'To sign for an entity you are authorized to bind, append a space and ' +
+                  '`on behalf of <Entity Legal Name>` on the same line, replacing `<Entity Legal Name>` ' +
+                  'with its full legal name. Use 2–160 characters with at least two letters or numbers ' +
+                  'or one Han ideograph or Hangul syllable. Balanced parentheses such as (NZ), (주) and （株） are allowed.'
                 )
+              } else if (!problems.length) {
+                lines.push('All required signatures are on file.')
               }
               const body = lines.join('\n\n')
               if (previous) {
                 if (previous.body !== body) await issues.updateComment({...repo, comment_id: previous.id, body})
-              } else if (problems.length || changed) {
+              } else if (problems.length || metadata) {
                 await issues.createComment({...issue, body})
               }
             }
 
             const incomplete = 'CLA verification could not complete. See the workflow run.'
-            let failure = incomplete
-            try {
-              if (!isRunId(context.runId)) throw Error('Invalid workflow run ID')
-              runUrl = `${payload.repository.html_url}/actions/runs/${context.runId}`
-              const base = await baseTip()
-              claUrl = link(base)
-              await status('pending', 'Checking contributor signatures')
-              const cla = await readFile('CLA.md', base)
-              const digest = Buffer.from(await crypto.subtle.digest('SHA-256', cla.bytes)).toString('hex')
-              const comments = await github.paginate(issues.listComments, {...issue, per_page: 100})
-              const previous = comments.find(c => c.user?.login === 'github-actions[bot]' &&
-                c.user.type === 'Bot' && c.body?.startsWith(marker))
-              const signing = command === phrase && linked(comment.user) &&
-                payload.sender?.id === comment.user.id && comment.created_at === comment.updated_at &&
-                !comment.performed_via_github_app && Number(process.env.GITHUB_RUN_ATTEMPT || 1) === 1
-              const changed = signing && !(await sameVersion(base, cla, previous))
-              failure = 'Cannot access cla-signatures. Check branch rules, permissions and ledger contents.'
-              const signed = await signatures(base, cla, digest, signing && !changed)
-              failure = incomplete
-              const result = await contributors(signed)
-              const {data: current} = await pulls.get(pull)
-              if (current.state !== 'open' || current.head.sha !== head || current.base.ref !== baseRef) {
-                await status('failure', 'Pull request changed during verification. Post recheck if needed.')
-                return
-              }
-              const latest = await baseTip()
-              if (latest !== base) {
-                claUrl = link(latest)
-                const currentCla = await readFile('CLA.md', latest)
-                if (currentCla.sha !== cla.sha) {
-                  await notify(previous, currentCla, {problems: []}, true)
-                  await status('failure', 'CLA.md changed. Please re-read and re-sign.')
-                  return
-                }
-              }
-              await notify(previous, cla, result, changed && !signed.has(comment.user.id))
-              if (result.problems.length) await status('failure', 'See the pull request for CLA instructions')
-              else await status('success', 'All required CLA signatures verified')
-            } catch (error) {
+            const moved = 'Pull request changed during verification. Post recheck if needed.'
+            let openPulls
+            async function verifyHead(head, targets, participants) {
+              let runUrl
+              let claUrl
+              let failure = incomplete
+              const status = (state, description, target_url = claUrl) => repos.createCommitStatus({
+                ...repo, sha: head, context: 'CLA / Contributor License Agreement',
+                state, description, target_url
+              })
               try {
-                await status('failure', failure, runUrl)
-              } catch {
-                core.warning('Could not publish the CLA failure status. Check commit status permissions and limits.')
+                if (!isId(context.runId)) throw Error('Invalid workflow run ID')
+                runUrl = `${payload.repository.html_url}/actions/runs/${context.runId}`
+                claUrl = link(await baseTip(targets[0].base.ref))
+                await status('pending', 'Checking contributor signatures')
+                const latestTips = new Map()
+                let problem
+                async function evaluate(summary, triggered) {
+                  // The list endpoint omits commit counts. Only the original PR was fetched in full.
+                  const original = !isPush && triggered
+                  const source = original && isComment
+                  const pr = original ? summary : await getPull(summary.number)
+                  const ref = summary.base.ref
+                  const matches = p => p.state === 'open' && p.head.sha === head && p.base.ref === ref
+                  const movedProblem = {description: moved, url: summary.html_url ?? runUrl}
+                  if (!matches(pr)) return movedProblem
+                  const issue = {...repo, issue_number: pr.number}
+                  const base = await baseTip(ref)
+                  const cla = await agreement(base)
+                  const comments = await github.paginate(issues.listComments, {...issue, per_page: 100})
+                  const previous = comments.find(c => c.user?.login === 'github-actions[bot]' &&
+                    c.user.type === 'Bot' && c.body?.startsWith(marker))
+                  const prior = prompt(previous)
+                  const signing = source && signature && directComment
+                  const changed = signing && !(await sameVersion(base, cla, previous))
+                  failure = 'Cannot access cla-signatures. Check branch rules, permissions and ledger contents.'
+                  const ledger = await signatures(base, cla, signing && !changed, comments)
+                  failure = incomplete
+                  const people = source ? participants : await contributors(pr)
+                  const switched = prior.sha && prior.sha !== cla.sha
+                  const stale = changed && (switched || prior.fresh ||
+                    ledger.signed.get(comment.user.id)?.signed_phrase !== signature.signedPhrase)
+                  const result = checkSignatures(people, ledger, switched ? null : previous, source, stale)
+                  if (!matches(await getPull(pr.number))) return movedProblem
+                  const latest = await baseTip(ref, latestTips)
+                  const url = link(latest)
+                  if (triggered) claUrl = url
+                  if (latest !== base) {
+                    const currentCla = await agreement(latest)
+                    if (currentCla.sha !== cla.sha) {
+                      if (triggered) await notify(issue, previous, currentCla, url,
+                        {problems: [changedNotice], needsSignatures: true})
+                      return {description: 'CLA.md changed. Please re-read and re-sign.', url}
+                    }
+                  }
+                  if (triggered) await notify(issue, previous, cla, url, result)
+                  if (result.problems.length) {
+                    return {description: `See pull request #${pr.number} for CLA instructions`, url}
+                  }
+                }
+
+                // Record the triggering signature first. Siblings only read the resulting snapshot.
+                const seen = new Set()
+                for (const pr of targets) {
+                  seen.add(pr.number)
+                  problem = await evaluate(pr, true) || problem
+                }
+                openPulls ??= await github.paginate(pulls.list, {...repo, state: 'open', per_page: 100})
+                for (const pr of openPulls) {
+                  if (pr.head.sha !== head || pr.base.ref === branch || seen.has(pr.number)) continue
+                  problem = await evaluate(pr, false) || problem
+                }
+                if (problem) await status('failure', problem.description, problem.url)
+                else await status('success', 'All required CLA signatures verified')
+              } catch (error) {
+                try {
+                  await status('failure', failure, runUrl)
+                } catch {
+                  core.warning('Could not publish the CLA failure status. Check commit status permissions and limits.')
+                }
+                throw error
               }
-              throw error
             }
+
+            if (!isPush) {
+              const pr = await getPull(number)
+              if (pr.state !== 'open' || pr.base.ref === branch) return
+              const participants = isComment ? await contributors(pr) : null
+              if (isComment && !participants.required.has(comment.user.id) &&
+                  !(directComment && comment.user.id === maintainerId && command === 'recheck')) return
+              await verifyHead(pr.head.sha, [pr], participants)
+              return
+            }
+
+            const targets = await github.paginate(pulls.list, {...repo, state: 'open', base: pushedBranch, per_page: 100})
+            const groups = Map.groupBy(targets, pr => pr.head.sha)
+            const errors = []
+            for (const [head, group] of groups) {
+              try {
+                await verifyHead(head, group)
+              } catch (error) {
+                errors.push(error)
+              }
+            }
+            if (errors.length) throw new AggregateError(errors, 'CLA revalidation failed')
