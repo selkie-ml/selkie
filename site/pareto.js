@@ -20,7 +20,9 @@
   }
 
   const precision = s => s.engine.includes(s.precision) ? '' : s.precision;
-  const name = s => s.engine + ' (' + [precision(s), s.context].filter(Boolean).join(', ') + ')';
+  const engineLabel = s => (s.version && !s.engine.includes(s.version)) ? s.engine + ' ' + s.version : s.engine;
+  const selkieLabel = selkie => 'Selkie' + (selkie?.version ? ' ' + selkie.version : '');
+  const name = s => engineLabel(s) + ' (' + [precision(s), s.context].filter(Boolean).join(', ') + ')';
   const rate = n => n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const mbits = n => (n === 0 ? '0.0' : n) + ' mbits';
   const multiple = ratio => ratio.toFixed(2) + '×';
@@ -33,7 +35,7 @@
     return tab.series.filter(s => s.style !== 'selkie' && s.role !== 'variant').flatMap(s => {
       const other = s.points.find(p => p.c === point.c);
       if (!(other?.y > 0)) return [];
-      let label = s.engine;
+      let label = engineLabel(s);
       if (tab.comparison === 'p512') label = 'vLLM ' + s.precision + ' (1k/1k)';
       else if (precision(s) && s.precision !== primary(tab).precision) label += ' ' + s.precision;
       return [{ series: s, label, c: point.c, value: point.y / other.y, reference: other.y }];
@@ -41,22 +43,23 @@
   }
 
   function caption(tab) {
-    const points = primary(tab)?.points;
+    const selkie = primary(tab);
+    const points = selkie?.points;
     const failed = points?.find(p => p.parity_ok === false);
     if (failed) {
-      let note = primary(tab).precision + ' failed the batched greedy check at c=' + failed.c + '.';
+      let note = selkie.precision + ' failed the batched greedy check at c=' + failed.c + '.';
       if (failed.kl_mbits != null) note += ' Reported KL was ' + mbits(failed.kl_mbits) + '.';
       if (failed.decode0_kl_mbits != null) note += ' First-step KL was ' + mbits(failed.decode0_kl_mbits) + '.';
       return [note, tab.note].filter(Boolean).join(' ');
     }
     if (tab.comparison === 'sweep') {
       const sweep = points.map(p => multiple(ratios(tab, p)[0].value) + ' at c=' + p.c);
-      return 'Selkie throughput vs SGLang · ' + sweep.join('  ·  ');
+      return selkieLabel(selkie) + ' throughput vs SGLang · ' + sweep.join('  ·  ');
     }
     if (tab.comparison === 'p512') {
       const p = points[0];
       const gptq = ratios(tab, p)[0];
-      return 'At c=4, Selkie reaches ' + multiple(p.y / p.vllm_p512_tok_s) +
+      return 'At c=4, ' + selkieLabel(selkie) + ' reaches ' + multiple(p.y / p.vllm_p512_tok_s) +
         ' vs the separate vLLM p512 run (' + p.vllm_p512_tok_s + ' tok/s) and ' +
         multiple(gptq.value) + ' vs the plotted ' + gptq.label + ' run (' + gptq.reference + ' tok/s).';
     }
@@ -75,7 +78,7 @@
 
     const selkie = primary(tab);
     const samples = (selkie ? [selkie] : tab.series).flatMap(s =>
-      s.points.map(p => ({ ...p, engine: selkie ? 'Selkie' : s.engine + ' ' + s.precision })));
+      s.points.map(p => ({ ...p, engine: selkie ? selkieLabel(selkie) : s.engine + ' ' + s.precision })));
     function peak(title, key, unit) {
       const best = samples.reduce((a, b) => a[key] > b[key] ? a : b);
       stat(title, rate(best[key]) + ' ' + unit, best.engine + ' · c=' + best.c);
@@ -114,7 +117,8 @@
       const match = selkie.points.find(other => other.c === p.c);
       const ratio = match && ratios(tab, match).find(r => r.series === series);
       if (ratio) {
-        const engine = tab.comparison === 'p512' ? 'Selkie p512' : [selkie.engine, precision(selkie)].filter(Boolean).join(' ');
+        const engine = tab.comparison === 'p512' ? selkieLabel(selkie) + ' p512' :
+          [engineLabel(selkie), precision(selkie)].filter(Boolean).join(' ');
         lines.push(engine + ' · ' + multiple(ratio.value) + ' vs this baseline');
       }
     }

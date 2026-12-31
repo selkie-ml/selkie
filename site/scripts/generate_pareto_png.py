@@ -29,9 +29,13 @@ OFFSETS = {
 
 def main():
     data = json.loads((SITE / "data/benchmarks.json").read_text(encoding="utf-8"))
+    version = data.get("selkie_version", "0.3.0")
     amd = next(p for p in data["pareto_platforms"] if p["id"] == "amd")
     tab = next(t for t in amd["tabs"] if t.get("comparison") == "sweep")
     series = {s["style"]: s for s in tab["series"]}
+    primary_engine = series["selkie"]["engine"]
+    if version not in primary_engine:
+        primary_engine = primary_engine.replace("Selkie", f"Selkie {version}", 1)
     rates = {k: {p["c"]: p["y"] for p in s["points"]} for k, s in series.items()}
     selkie = rates["selkie"]
     ratios = {c: f"{y / rates['sky'][c]:.2f}×" for c, y in selkie.items()}
@@ -58,7 +62,7 @@ def main():
                                  (.055, .173, .945, EDGE, .65),
                                  (.035, .065, .965, EDGE, .65)]:
         fig.add_artist(Line2D([x, end], [y, y], color=color, lw=lw, transform=fig.transFigure))
-    label(.061, .951, "AMD MI300X   ·   INFERENCEX   /   SELKIE v0.3.0", 7.5, TEAL, weight="bold")
+    label(.061, .951, f"AMD MI300X   ·   INFERENCEX   /   SELKIE {version}", 7.5, TEAL, weight="bold")
     label(.96, .951, "  MATCHED 4-BIT  ·  BF16 KV & lm_head  ", 6.9, TEAL, ha="right",
           bbox=dict(boxstyle="round,pad=.55,rounding_size=1", fc="#0e2529", ec=TEAL, lw=.5))
     label(.035, .89, "AMD MI300X · 4-bit Qwen3-8B — Interactivity vs. throughput",
@@ -83,7 +87,7 @@ def main():
     label(.931, .725, "Better ↗", 7.3, TEAL, "DejaVu Sans", ha="right", weight="bold",
           bbox=dict(boxstyle="round,pad=.48", fc="#0e2529", ec=TEAL, lw=.55))
     panel(.65, .564, .288, .116, .055, "#0b2025", TEAL, 3)
-    label(.663, .651, "Selkie Pure-HIP Q4 (v0.3)", 8.8, INK, "DejaVu Sans", weight="bold")
+    label(.663, .651, f"{primary_engine} {series['selkie']['precision']}", 8.8, INK, "DejaVu Sans", weight="bold")
     label(.663, .621, f"{selkie[1]:.2f} tok/s at c=1   ·   {max(selkie.values()):,.2f} peak",
           7.1, TEAL, weight="bold")
     label(.663, .591, f"{ratios[1]} vs SGLang  ·  {selkie[1] / rates['coral'][1]:.2f}× vs vLLM at c=1", 6.5)
@@ -98,7 +102,8 @@ def main():
             for width, alpha in [(10, .05), (6, .1), (3.5, .2)]:
                 ax.plot(xs, ys, color=color, alpha=alpha, lw=width, solid_capstyle="round")
             ax.scatter(xs, ys, s=190, facecolor="none", edgecolor=TEAL, linewidth=.5, zorder=3)
-        name = f"{s['engine']} Q4 (v0.3)" if primary else f"{s['engine']} ({s['precision']})"
+        engine_name = primary_engine if primary else s["engine"]
+        name = f"{engine_name} ({s['precision']})"
         line, = ax.plot(xs, ys, label=name, color=color, lw=1.6, marker=marker,
                         markersize=6 if primary else 5.2, markeredgewidth=1.1,
                         markeredgecolor=INK if primary else color,
@@ -117,7 +122,7 @@ def main():
                                   ec=TEAL if primary else "none", lw=.5), zorder=5)
     fig.legend(handles=handles, loc="center", bbox_to_anchor=(.5, .132), ncol=3,
                frameon=False, labelcolor=INK, columnspacing=4, fontsize=8.2)
-    label(.035, .033, "Selkie vs SGLang   /   " + "    ·    ".join(
+    label(.035, .033, f"Selkie {version} vs SGLang   /   " + "    ·    ".join(
         f"c={c}  {value}" for c, value in ratios.items()), 6.8)
     label(.965, .033, "selkie-ml.org/benchmarks.html", 6.9, TEAL, ha="right")
     canvas.print_png(SITE / "assets/charts/bench_inferencex_pareto.png")
