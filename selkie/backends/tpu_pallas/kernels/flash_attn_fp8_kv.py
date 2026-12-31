@@ -131,20 +131,22 @@ def default_kv_tile(arch, dtype, s):
 
 
 def flash_attn_fp8_kv(q, k, v, mask=None, *, arch="v6e", interpret=False, tile_kv=None,
-                      tile_q=None, implicit_causal=True):
+                      tile_q=None, implicit_causal=True, kv_heads_first=False):
     """Return FP32 [B,M,H,D] for queries and [B,S,KV,D] cache planes.
 
     Uint8 caches use E4M3FN with K*16 and V*32. Floating caches are already
     decoded. An explicit boolean [B,M,S] mask defines the entire visibility
     relation, including speculative ancestry. Default is suffix causal.
     tile_q optionally caps the number of grouped query rows resident in VMEM.
+    kv_heads_first accepts native [B,KV,S,D] planes without a transpose.
     """
     tile = tile_size(arch)
     q, k, v = map(jnp.asarray, (q, k, v))
     b, m, heads, d = q.shape
-    _, s, kv, _ = k.shape
+    s, kv = k.shape[1:3][::-1] if kv_heads_first else k.shape[1:3]
+    layout = (b, kv, s, d) if kv_heads_first else (b, s, kv, d)
     if (min(b, m, heads, s, kv) <= 0 or heads % kv or d not in (128, 256)
-            or k.shape != v.shape or k.shape != (b, s, kv, d) or k.dtype != v.dtype
+            or k.shape != v.shape or k.shape != layout or k.dtype != v.dtype
             or k.dtype not in (jnp.uint8, jnp.bfloat16, jnp.float32)):
         raise ValueError("invalid grouped attention layout or cache dtype")
     if mask is None and not implicit_causal:
@@ -171,7 +173,9 @@ def flash_attn_fp8_kv(q, k, v, mask=None, *, arch="v6e", interpret=False, tile_k
     q = jnp.pad(q, ((0, 0), (0, 0), (0, qpad), (0, 0)))
 
     def cache(x):
-        return jnp.pad(x.transpose(0, 2, 1, 3), ((0, 0), (0, 0), (0, kpad), (0, 0)))
+        if not kv_heads_first:
+            x = x.transpose(0, 2, 1, 3)
+        return jnp.pad(x, ((0, 0), (0, 0), (0, kpad), (0, 0))) if kpad else x
 
     if mask is None:
         result = _causal_attention(q, cache(k), cache(v), bq, group, m, s, kv_tile, interpret)

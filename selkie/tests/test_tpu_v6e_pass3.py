@@ -103,7 +103,9 @@ def test_decoder_explicit_carrier_and_persistent_budget(sdk):
         weight = dense.PackedW8A8Weight(panels, n, 4096, "v6e", 1024, 2048, 1)
         sw = np.ones(n, np.float32)
         if gate:
-            assert dense.w8a8_gate_up_silu(x, weight, sw).shape == (64, n//2)
+            assert dense._persistent_projection(x, weight, sw, arch="v6e", interpret=False,
+                tile_m=None, tile_n=None, tile_k=None, vmem_budget=None, out_dtype=np.float32,
+                swiglu=True).shape == (64, n//2)
         else:
             assert dense.w8a8_dense(x, weight, weight_scale=sw, persistent=True).shape == (64, n)
 
@@ -143,10 +145,13 @@ def test_carrier_and_gate_dma(sdk, k, f, packed):
 
 def moe_kernel(sdk):
     return definitions(MOE, "PackedTpuMoeWeights", "_weight_shape", "_round_up", "_packed_routes",
-                       "_fill_panels", "_packed_vmem_bytes", "pack_moe_weights_tpu", "_packed_moe",
+                       "_fill_panels", "_packed_vmem_bytes", "_affine_bf16_exact",
+                       "pack_moe_weights_tpu", "_packed_moe",
                        "_validate_routes", "_mix", "_project_fused_multitile_tpu", "_project_packed_tpu",
                        "_project_fused_unrolled_tpu", "_multitile_vmem_bytes", "fp16_u16_to_fp32_jax",
-                       "_decode_panel_meta", "_decode_rhs", "ragged_gmm_moe", **setup_sdk(sdk),
+                       "_decode_panel_meta", "_decode_rhs", "_unpack_groups", "_q4_panel_dot", "ragged_gmm_moe",
+                       **setup_sdk(sdk), quantize_int8=quantize_int8,
+                       _int_dot=lambda x, w: x.astype(np.int32) @ w.astype(np.int32),
                        moe_panel_tiles=moe_panel_tiles, resident_moe_buffers=resident_moe_buffers,
                        resident_moe_bytes=resident_moe_bytes, _bf16_dot=sdk.env["jnp"].dot)
 
@@ -196,7 +201,7 @@ def q4(n, k, e=1, rng=None):
 def test_qwen_layout(sdk, bn, bk, multi):
     moe = moe_kernel(sdk)
     bank = moe.pack_moe_weights_tpu(q4(1536, 2048), q4(2048, 768), tile_n=bn, tile_k=bk,
-                                    arch="v6e", fuse_multitile=multi)
+                                    arch="v6e", fuse_multitile=multi, coarse_panels=False)
     assert bank.tree_unflatten(bank.tree_flatten()[1], bank.tree_flatten()[0]).fused_multitile == multi
     if multi:
         assert bank.gu_panels.shape == (1, 2, 2, 144, 768)
@@ -218,7 +223,8 @@ def test_multitile_projection(sdk, chunk):
     moe = moe_kernel(sdk)
     rng = np.random.default_rng(21)
     gu, dn = q4(512, 512, 2, rng), q4(512, 256, 2, rng)
-    bank = moe.pack_moe_weights_tpu(gu, dn, tile_n=256, tile_k=256, arch="v6e", fuse_multitile=True)
+    bank = moe.pack_moe_weights_tpu(gu, dn, tile_n=256, tile_k=256, arch="v6e",
+                                    fuse_multitile=True, coarse_panels=False)
     coarse = moe.pack_moe_weights_tpu(gu, dn, tile_n=256, tile_k=256, arch="v6e",
                                       fuse_multitile=True, coarse_panels=True)
     x = rng.integers(-2, 3, size=(10, 512)).astype(np.float32)
@@ -350,7 +356,7 @@ def test_qwen_coarse_stream(sdk, chunk):
     rng = np.random.default_rng(9)
     gu, dn = q4(1536, 2048, rng=rng), q4(2048, 768, rng=rng)
     opts = dict(tile_n=768, tile_k=1024, arch="v6e", fuse_multitile=True)
-    standard = moe.pack_moe_weights_tpu(gu, dn, **opts)
+    standard = moe.pack_moe_weights_tpu(gu, dn, coarse_panels=False, **opts)
     coarse = moe.pack_moe_weights_tpu(gu, dn, coarse_panels=True, **opts)
     assert coarse.gu_panels.shape == (1, 1, 1, 288, 1536)
     assert coarse.dn_panels.shape == (1, 1, 1, 112, 2048)
@@ -371,7 +377,7 @@ def test_qwen_coarse_stream(sdk, chunk):
     args = np.zeros((1, 1), np.int32), np.ones((1, 1), np.float32)
     y = moe.ragged_gmm_moe(x, standard, *args, k_chunk=chunk)
     sdk.copies.clear()
-    actual = moe.ragged_gmm_moe(x, coarse, *args, k_chunk=chunk)
+    actual = moe.ragged_gmm_moe(x, coarse, *args, k_chunk=chunk, q4_decode="legacy")
     np.testing.assert_array_equal(actual, y)
     assert sdk.copies.count((288, 1536)) == sdk.copies.count((112, 2048)) == 1
     bound = moe._multitile_vmem_bytes(1024, 768, 2048, True)

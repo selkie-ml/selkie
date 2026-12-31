@@ -136,17 +136,26 @@ def resolve_w8a8_tiles(m, n, k, *, fused=False, arch="v6e", tile_m=None, tile_n=
 
 
 def _resolve_tiles(m, n, k, fused, arch, tile_m, tile_n, tile_k, split_k, vmem_budget, *,
-                   scaled, compiler_options=None):
+                   scaled, compiler_options=None, allow_wide_k=False):
     t = tile_size(arch)
     if any(type(v) is not int or v < 1 for v in (m, n, k)) or k*128**2 >= 2**31:
         raise ValueError("invalid INT8 projection shape or accumulator range")
-    if fused and k > 8192:
-        raise ValueError("fused quantization needs floating rows <=8192")
+    wide = fused and k > 8192
+    if wide and not (allow_wide_k and arch == "v6e" and k <= 16384 and m <= 64
+                     and split_k == 1 and (tile_m is None or type(tile_m) is int and tile_m <= 64)):
+        raise ValueError("fused quantization needs K <=8192 or opt-in v6e decode K <=16384")
     table = load_tpu_v1(arch)
     if type(split_k) is not int or split_k not in table.split_k:
         raise ValueError(f"unsupported split_k for {arch}")
+    large = arch == "v6e" and vmem_budget is None
+
+    def default_tile(width):
+        return 1 << min(11, max(7, width.bit_length() - 1))
+
     if tile_n is not None:
         tn = tile_n
+    elif large:
+        tn = default_tile(n)
     elif not fused and m >= 2 * t and n >= 4 * t and vmem_budget is None and arch == "v5e":
         tn = 4 * t
     elif not fused and m >= t and n >= 2 * t and vmem_budget is None:
@@ -155,6 +164,8 @@ def _resolve_tiles(m, n, k, fused, arch, tile_m, tile_n, tile_k, split_k, vmem_b
         tn = t
     if tile_k is not None:
         tk = tile_k
+    elif large:
+        tk = default_tile(k // split_k)
     elif not fused and m >= t and k >= 4 * t * split_k and vmem_budget is None:
         tk = 4 * t
     elif not fused and m >= t and k >= 2 * t * split_k and vmem_budget is None:
@@ -166,8 +177,10 @@ def _resolve_tiles(m, n, k, fused, arch, tile_m, tile_n, tile_k, split_k, vmem_b
         raise ValueError("expected positive (8,128,128)-aligned dense TPU tiles")
     if tile_m is not None:
         rows = tile_m
+    elif wide:
+        rows = m + (-m % 8)
     elif fused:
-        rows = fused_w8a8_rows(m, k, tn, tk, table, vmem_budget, split_k)
+        rows = 8  # Minimum admission cost before choosing the row tile.
     elif m <= 8:
         rows = 8
     elif m >= 2 * t and n >= 4 * t and vmem_budget is None and arch == "v5e":
@@ -176,7 +189,22 @@ def _resolve_tiles(m, n, k, fused, arch, tile_m, tile_n, tile_k, split_k, vmem_b
         rows = t
     else:
         rows = t // 2
-    actual = tpu_dense_vmem_bytes(rows, tn, tk, k, split_k, scaled=scaled, fused=fused)
+    auto_rows = fused and not wide and tile_m is None
+    limit = (table.default_vmem_limit_bytes * 3 // 4 if auto_rows
+             else table.max_vmem_limit_bytes - 1)
+    while True:
+        actual = tpu_dense_vmem_bytes(rows, tn, tk, k, split_k, scaled=scaled, fused=fused)
+        if not large or actual <= limit:
+            break
+        if tile_n is None and tn > 128:
+            tn //= 2
+        elif tile_k is None and tk > 128:
+            tk //= 2
+        else:
+            break
+    if auto_rows:
+        rows = fused_w8a8_rows(m, k, tn, tk, table, vmem_budget, split_k)
+        actual = tpu_dense_vmem_bytes(rows, tn, tk, k, split_k, scaled=scaled, fused=True)
     check_memory_bounds(actual, configured=table.max_vmem_limit_bytes, reservation=vmem_budget)
     if compiler_options is not None and actual >= table.default_vmem_limit_bytes:
         compiler_options["vmem_limit_bytes"] = min(table.max_vmem_limit_bytes,
@@ -327,10 +355,22 @@ def w8a8_gate_up_silu(x, gate_up_w, gate_up_scale, *, arch="v6e", interpret=Fals
     """Project concatenated [gate; up] INT8 [2F,K] with [2F] scales to [M,F].
 
     Raw halves are padded independently. Prepacked weights require F divisible
-    by tile_n. Both dots use one row carrier and only the SwiGLU result leaves VMEM.
+    by tile_n. For v6e M>=64 and F>=14336 use the external SiLU epilogue
+    to preserve down-projection quantization across layers.
     """
     if not persistent or type(split_k) is not int or split_k != 1:
         raise ValueError("fused gate/up requires persistent=True and split_k=1")
+    # Pass 4 reproduced identical drift at 32 and 64 rows. A 1-ULP SiLU
+    # difference changed zero down codes at 1L, but quantize_int8 rounding
+    # ties amplified it across 4L. External SiLU restored exact agreement.
+    n = gate_up_w.n if isinstance(gate_up_w, PackedW8A8Weight) else gate_up_w.shape[0]
+    if arch == "v6e" and x.shape[0] >= 64 and n >= 2*14336:
+        if n % 2 or gate_up_scale is None or out_dtype not in (jnp.float32, jnp.bfloat16):
+            raise ValueError("invalid gate/up shape, scale or dtype")
+        pair = w8a8_dense(x, gate_up_w, weight_scale=gate_up_scale, arch=arch, interpret=interpret,
+                          tile_m=tile_m, tile_n=tile_n, tile_k=tile_k, vmem_budget=vmem_budget)
+        gate, up = jnp.split(pair, 2, axis=1)
+        return (jax.nn.silu(gate) * up).astype(out_dtype)
     return _persistent_projection(x, gate_up_w, gate_up_scale, arch=arch, interpret=interpret,
                                   tile_m=tile_m, tile_n=tile_n, tile_k=tile_k,
                                   vmem_budget=vmem_budget, out_dtype=out_dtype, swiglu=True)
@@ -338,7 +378,8 @@ def w8a8_gate_up_silu(x, gate_up_w, gate_up_scale, *, arch="v6e", interpret=Fals
 
 def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interpret=False,
                tile_m=None, tile_n=None, tile_k=None, split_k=1, vmem_budget=None,
-               reuse_carrier=None, persistent=False, out_dtype=jnp.float32):
+               reuse_carrier=None, persistent=False, out_dtype=jnp.float32, allow_wide_k=False,
+               layer_idx=None):
     """Compute x[M,K] @ weight[N,K].T, optionally rescaled into FP32.
 
     Weights can be raw codes or PackedW8A8Weight with matching arch and split_k.
@@ -347,7 +388,27 @@ def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interp
     row before the dot. With one split this runs inside the same launch.
     Persistent execution requires floating rows, one split and carrier reuse.
     Scaled results can optionally be written directly in BF16.
+    allow_wide_k opts into single-split nonpersistent v6e decode up to
+    K=16384 and M=64. Pack wide weights with fused=False.
+    layer_idx selects a layer from packed [L,Nt,Kt,Ktile,Ntile] weights
+    and optional [L,N] scales. The grid addresses the bank directly.
     """
+    indexed = layer_idx is not None
+    if indexed:
+        if (persistent or split_k != 1 or not isinstance(weight, PackedW8A8Weight)
+                or weight.data.ndim != 5 or not weight.data.shape[0]):
+            raise ValueError("layer_idx requires a nonpersistent single-split rank-5 packed bank")
+        layers = weight.data.shape[0]
+        idx = jnp.asarray(layer_idx)
+        if idx.ndim or not jnp.issubdtype(idx.dtype, jnp.integer):
+            raise ValueError("layer_idx must be an integer scalar")
+        if isinstance(layer_idx, int) and not 0 <= layer_idx < layers:
+            raise ValueError("layer_idx outside packed bank")
+        idx = jnp.clip(idx, 0, layers-1).astype(jnp.int32)
+        if weight_scale is not None:
+            if weight_scale.shape != (layers, weight.n):
+                raise ValueError("expected [L,N] weight scales")
+            weight_scale = jnp.asarray(weight_scale)[idx]
     if persistent:
         if type(split_k) is not int or split_k != 1 or x_scale is not None or reuse_carrier is False:
             raise ValueError("persistent requires split_k=1, floating rows and carrier reuse")
@@ -384,11 +445,14 @@ def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interp
         raise ValueError("expected one scale per input and weight row")
     compiler_options = {}
     rows, tn, tk = _resolve_tiles(m, n, k, fused, arch, tile_m, tile_n, tile_k, split_k,
-                                  vmem_budget, scaled=scaled, compiler_options=compiler_options)
+                                  vmem_budget, scaled=scaled, compiler_options=compiler_options,
+                                  allow_wide_k=allow_wide_k)
     nt, kt = _panel_grid(n, k, tn, tk, split_k)
     mp, npad, kp = m + (-m % rows), nt * tn, kt * tk
     if packed:
         shape = (nt, kt, tk, tn) if split_k == 1 else (nt, split_k, kt // split_k, tk, tn)
+        if indexed:
+            shape = (layers, *shape)
         w = weight.data
         if getattr(w, "dtype", None) != jnp.int8 or w.shape != shape:
             raise ValueError("packed weight data has invalid dtype or shape")
@@ -407,20 +471,21 @@ def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interp
         return result
     operands = [a, w]
     specs = [
-        pl.BlockSpec((rows, kp if fused else tk), lambda i, j, p: (i, 0 if fused else p)),
-        pl.BlockSpec((None, None, tk, tn), lambda i, j, p: (j, p, 0, 0)),
+        pl.BlockSpec((rows, kp if fused else tk), lambda i, j, p, *_: (i, 0 if fused else p)),
+        (pl.BlockSpec((None, None, None, tk, tn), lambda i, j, p, li: (li[0], j, p, 0, 0))
+         if indexed else pl.BlockSpec((None, None, tk, tn), lambda i, j, p: (j, p, 0, 0))),
     ]
     scratch = [pltpu.VMEM((rows, tn), jnp.int32)]
     if scaled:
         sw = jnp.pad(jnp.asarray(weight_scale, jnp.float32), (0, npad-n))
         operands.append(jnp.broadcast_to(sw, (8, npad)))
-        specs.append(pl.BlockSpec((8, tn), lambda i, j, p: (0, j)))
+        specs.append(pl.BlockSpec((8, tn), lambda i, j, p, *_: (0, j)))
         if fused:
             scratch.extend((pltpu.VMEM((rows, kp), jnp.int8), pltpu.VMEM((rows, 128), jnp.float32)))
         else:
             sx = jnp.pad(jnp.asarray(x_scale, jnp.float32), (0, mp-m))
             operands.append(jnp.broadcast_to(sx[:, None], (mp, 128)))
-            specs.append(pl.BlockSpec((rows, 128), lambda i, j, p: (i, 0)))
+            specs.append(pl.BlockSpec((rows, 128), lambda i, j, p, *_: (i, 0)))
 
     # Order N as well as K under one M owner. The carrier survives all N
     # panels, while each output still has its own ordered K reduction.
@@ -455,15 +520,20 @@ def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interp
             else:
                 out[...] = acc[...]
 
+    grid = dict(grid=(mp // rows, nt, kt), in_specs=tuple(specs), scratch_shapes=tuple(scratch),
+                out_specs=pl.BlockSpec((rows, tn), lambda i, j, p, *_: (i, j)))
+    args = operands
+    if indexed:
+        grid = dict(grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=1, **grid))
+        args = (idx.reshape(1), *operands)
     result = pl.pallas_call(
-        kernel, name="w8a8_dense", grid=(mp // rows, nt, kt), in_specs=tuple(specs),
-        out_specs=pl.BlockSpec((rows, tn), lambda i, j, p: (i, j)),
+        (lambda li, *refs: kernel(*refs)) if indexed else kernel, name="w8a8_dense", **grid,
         out_shape=jax.ShapeDtypeStruct((mp, npad), out_dtype if scaled else jnp.int32),
-        scratch_shapes=tuple(scratch), interpret=interpret,
+        interpret=interpret,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "arbitrary" if reuse else "parallel", "arbitrary"),
             **compiler_options),
-    )(*operands)
+    )(*args)
     return result[:m, :n]
 
 

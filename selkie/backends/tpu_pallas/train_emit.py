@@ -613,8 +613,8 @@ def _conv_train(x, ws, a, dynamic=None):
     return jax.nn.silu(y) if a.get("act") == "silu" else y
 
 
-def _window_gqa(q, k, v, heads, window, tile):
-    """Map chronological queries over local KV halos and replay each block in reverse AD."""
+def _window_gqa(q, k, v, heads, window, tile, *, remat=True, bf16_matmul=False):
+    """Map chronological queries over local KV halos, optionally replaying blocks in reverse AD."""
     import jax
     import jax.numpy as jnp
 
@@ -632,7 +632,14 @@ def _window_gqa(q, k, v, heads, window, tile):
     lag = jnp.arange(tile)[:, None] + halo - lane
     band = (lag >= 0) & (lag < window)
 
-    @jax.checkpoint
+    def dot(lhs, rhs):
+        if not bf16_matmul:
+            return lhs @ rhs
+        return jax.lax.dot_general(
+            lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16),
+            (((3,), (2,)), ((0, 1), (0, 1))),
+            precision=jax.lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
+
     def block(start):
         query = jax.lax.dynamic_slice_in_dim(q, start, tile, axis=2)
         key, value = (jax.lax.dynamic_slice_in_dim(x, start, span, axis=2)[:, heads]
@@ -644,16 +651,16 @@ def _window_gqa(q, k, v, heads, window, tile):
         bad = jnp.any(live & ~valid[..., None, :], axis=-1)
         key = jnp.where(valid[..., None], key, 0.)
         value = jnp.where(valid[..., None], value, 0.)
-        scores = (query @ key.swapaxes(-2, -1)) / math.sqrt(d)
+        scores = dot(query, key.swapaxes(-2, -1)) / math.sqrt(d)
         probs = jax.nn.softmax(jnp.where(live, scores, -jnp.inf))
-        result = probs @ value
+        result = dot(probs, value)
         return jnp.where(bad[..., None], jnp.nan, result)
 
-    y = jax.lax.map(block, jnp.arange(0, t, tile))
+    y = jax.lax.map(jax.checkpoint(block) if remat else block, jnp.arange(0, t, tile))
     return y.transpose(1, 0, 3, 2, 4).reshape(b, t + tail, h*d)[:, :t]
 
 
-def _gqa(xs, a, mask=True, *, bounded=True, q_tile=128):
+def _gqa(xs, a, mask=True, *, bounded=True, q_tile=256, remat=True, bf16_matmul=False):
     import jax
     import jax.numpy as jnp
 
@@ -666,7 +673,7 @@ def _gqa(xs, a, mask=True, *, bounded=True, q_tile=128):
             and not any(a.get(key) for key in ("rel", "sinks", "o_gate", "context_parallel"))):
         if type(q_tile) is not int or q_tile < 1:
             raise ValueError("expected a positive query tile")
-        return _window_gqa(q, k, v, heads, window, q_tile)
+        return _window_gqa(q, k, v, heads, window, q_tile, remat=remat, bf16_matmul=bf16_matmul)
     pos = jnp.arange(t)
     lag = pos[:, None] - pos
     scores = (q @ k[:, heads].swapaxes(-2, -1)) / math.sqrt(d)
@@ -772,18 +779,21 @@ def _rms_stats(rows, eps):
 
 def fused_rmsnorm_residual_bwd(x, norm_w, dy, *, d_residual=None, eps=1e-6):
     """Recompute the normalization after widening the input, including the square."""
-    import jax.numpy as jnp
-
     x, norm_w, dy = _training_arrays(x, norm_w, dy)
     if (x.ndim < 1 or norm_w.shape != x.shape[-1:] or dy.shape != x.shape or eps <= 0
             or (d_residual is not None and d_residual.shape != x.shape)):
         raise ValueError("invalid RMSNorm gradient shape or epsilon")
+    dx, ds, _ = _rms_bwd(x, norm_w, dy, eps)
+    return (dx if d_residual is None else dx + d_residual), ds
+
+
+def _rms_bwd(x, norm_w, dy, eps):
+    import jax.numpy as jnp
+
     unit, inv = _rms_stats(x, eps)
     du = dy * norm_w
     dx = (du - unit * jnp.mean(du * unit, axis=-1, keepdims=True)) * inv
-    if d_residual is not None:
-        dx = dx + d_residual
-    return dx, jnp.sum(dy * unit, axis=tuple(range(x.ndim - 1)))
+    return dx, jnp.sum(dy * unit, axis=tuple(range(x.ndim - 1))), unit
 
 
 def fused_rope_bwd(dy, pos, head_dim=None, *, theta=10000., scaling=1., interleaved=False):
@@ -956,8 +966,7 @@ def rms_projection_vjp(x, norm_w, proj_w, *, eps=1e-6, interpret=True, fused_epi
     def backward(saved, dy):
         if fused_epilogue:
             rows, scale, weight = saved
-            dx, ds = fused_rmsnorm_residual_bwd(rows, scale, dy @ weight, eps=eps)
-            unit, _ = _rms_stats(rows, eps)
+            dx, ds, unit = _rms_bwd(rows, scale, dy @ weight, eps)
             return dx, ds, dy.T @ (unit * scale)
         unit, inv, scale, weight = saved
         dh = dy @ weight
@@ -1143,7 +1152,7 @@ def gated_deltanet_vjp(state, q, k, v, log_decay, beta, *, chunk_c=16, interpret
     return delta(*_training_arrays(state, q, k, v, log_decay, beta))
 
 
-def tiled_linear_ce_vjp(h, w, targets, *, chunk_size=128, v_tile=256, softcap=0.,
+def tiled_linear_ce_vjp(h, w, targets, *, chunk_size=1024, v_tile=1024, softcap=0.,
                         ignore_index=-100, bias=None, interpret=True, panel_grad=False):
     """Mean online cross-entropy with a [V,D] weight, replaying one stripe/tile at a time."""
     import jax
@@ -1199,7 +1208,7 @@ def tiled_linear_ce_vjp(h, w, targets, *, chunk_size=128, v_tile=256, softcap=0.
             return jnp.where(target == ignore_index, 0., loss), peak, total
 
         loss, peak, total = lax.map(stripe, (xs, labels))
-        return loss.sum() / count, (x, weight, bias, peak, total, labels, count)
+        return loss.sum() / count, (xs, ws, bs, peak, total, labels, count)
 
     def score_grad(raw, peak, total, one_hot, factor):
         if softcap:
@@ -1212,34 +1221,35 @@ def tiled_linear_ce_vjp(h, w, targets, *, chunk_size=128, v_tile=256, softcap=0.
         return jnp.where(factor == 0, 0., grad * factor)
 
     def backward(saved, g):
-        x, weight, bias, peak, total, labels, count = saved
-        xs, ws, bs = prepare(x, weight, bias, labels)
+        xs, ws, bs, peak, total, labels, count = saved
         ids = jnp.arange(width)
 
         def stripe(carry, data):
             hidden, target, m, denom = data
 
-            def update(i, carry):
-                dx, dw, db = carry
+            def update(dx, tile):
+                i, weight, bias, dw, db = tile
                 col = i * width + ids
-                raw = hidden @ ws[i].T + bs[i]
+                raw = hidden @ weight.T + bias
                 active = (target[:, None] != ignore_index) & (col < vocab)
                 hit = target[:, None] == col
                 if panel_grad:
                     ds = _training_panel("online_ce_vjp", score_grad, raw, m[:, None], denom[:, None],
-                                         hit.astype(x.dtype), jnp.where(active, g / count, 0.),
+                                         hit.astype(xs.dtype), jnp.where(active, g / count, 0.),
                                          interpret=interpret)
                 else:
                     ds = score_grad(raw, m[:, None], denom[:, None], hit, g / count)
                     ds = jnp.where(active, ds, 0.)
-                return dx + ds @ ws[i], dw.at[i].add(ds.T @ hidden), db.at[i].add(ds.sum(0))
+                return dx + ds @ weight, (dw + ds.T @ hidden, db + ds.sum(0))
 
-            dx, dw, db = lax.fori_loop(0, tiles, update, (jnp.zeros_like(hidden), *carry))
-            return (dw, db), dx
+            # Each vocabulary tile owns its gradient slice. Only dx is
+            # loop-carried, avoiding indexed updates of the entire weight.
+            dx, grads = lax.scan(update, jnp.zeros_like(hidden), (jnp.arange(tiles), ws, bs, *carry))
+            return grads, dx
 
         initial = (jnp.zeros_like(ws), jnp.zeros_like(bs))
         (dw, db), dx = lax.scan(stripe, initial, (xs, labels, peak, total))
-        return (dx.reshape(-1, d)[:n].reshape(x.shape), dw.reshape(-1, d)[:vocab],
+        return (dx.reshape(-1, d)[:n].reshape(h.shape), dw.reshape(-1, d)[:vocab],
                 db.ravel()[:vocab], None, None)
 
     @jax.custom_vjp

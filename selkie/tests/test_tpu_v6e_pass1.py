@@ -52,14 +52,15 @@ def test_fused_row_budget_and_overrides():
                           tpu_dense_vmem_bytes=tpu_dense_vmem_bytes, check_memory_bounds=check_memory_bounds)
     resolve = kernel.resolve_w8a8_tiles
     for m, expected in ((1, 8), (9, 16), (30, 32), (64, 64), (65, 64), (128, 128), (512, 256)):
-        assert resolve(m, 4096, 4095, fused=True) == (expected, 256, 256)
+        assert resolve(m, 4096, 4095, fused=True) == (min(expected, 64), 2048, 2048)
+        assert resolve(m, 4096, 4095, fused=True, tile_n=256, tile_k=256) == (expected, 256, 256)
     costs = [tpu_dense_vmem_bytes(i, 256, 256, 4096, scaled=True, fused=True) for i in (8, 64)]
     assert costs == [471040, 2736128]
     args = 64, 4096, 4096
     assert resolve(*args, fused=True, tile_m=8)[0] == 8
     assert resolve(*args, fused=True, vmem_budget=costs[1])[0] == 64
     assert resolve(*args, fused=True, vmem_budget=costs[1]-1)[0] == 32
-    assert resolve(256, 4096, 8192, fused=True)[0] == 128
+    assert resolve(256, 4096, 8192, fused=True, tile_n=256, tile_k=256)[0] == 128
     assert resolve(*args, fused=True, arch="v5e")[0] == 8
     assert resolve(*args, fused=True, tile_n=512, tile_k=128) == (64, 512, 128)
     for options in (dict(tile_m=7), dict(tile_m=64, vmem_budget=costs[1]-1), dict(vmem_budget=1)):
@@ -259,16 +260,6 @@ def test_window_halo_tail_and_gradient(numpy_jax, window):
 
 @pytest.mark.parametrize("cap,ignored", [(0., False), (.7, False), (.7, True)])
 def test_ce_backward_without_a_panel(numpy_jax, cap, ignored, monkeypatch):
-    # Run the actual stripe/tile loops with a NumPy stand-in for indexed adds.
-    class Buffer(np.ndarray):
-        @property
-        def at(self):
-            return self
-
-        def add(self, value):
-            self[...] += value
-            return self.base
-
     class Custom:
         def __init__(self, fn):
             pass
@@ -285,13 +276,11 @@ def test_ce_backward_without_a_panel(numpy_jax, cap, ignored, monkeypatch):
         for row in zip(*xs):
             carry, y = fn(carry, row)
             ys.append(y)
-        return carry, np.stack(ys)
+        return carry, tuple(map(np.stack, zip(*ys))) if isinstance(y, tuple) else np.stack(ys)
 
     numpy_jax.custom_vjp = Custom
     numpy_jax.lax.scan = scan
     numpy_jax.lax.map = lambda fn, xs: tuple(map(np.stack, zip(*(fn(x) for x in zip(*xs)))))
-    zeros = np.zeros_like
-    monkeypatch.setattr(np, "zeros_like", lambda x: zeros(x).view(Buffer))
     rng = np.random.default_rng(917)
     x, w, b = [rng.normal(size=s).astype(np.float32) for s in ((7, 8), (13, 8), (13,))]
     labels = np.array([0, 12, 7, -100, -100, -100, 5])
