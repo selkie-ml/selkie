@@ -35,11 +35,11 @@ def __getattr__(name):
     raise AttributeError(name)
 
 
-def emit_pallas_subgraph(program, target=None):
+def emit_pallas_subgraph(program, target=None, block_m=None):
     """Emit offline source with the Pallas scheduler's mandatory VMEM check."""
     from ...codegen import emit_pallas
 
-    return emit_pallas(program, "pallas" if target is None else target)
+    return emit_pallas(program, "pallas" if target is None else target, block_m=block_m)
 
 
 def rms_rope_swiglu_quant_program(m, d):

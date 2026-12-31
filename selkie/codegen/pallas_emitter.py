@@ -18,11 +18,16 @@ _PACKED = ("nvfp4", "q4_g64")
 # bounds depend only on static shapes, format names and compile-time sizes.
 _BASE = """
 if pl is None:
+    from inspect import signature
+    from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
-    call_options = dict(interpret=interpret,
-                        compiler_params=pltpu.CompilerParams(dimension_semantics=('parallel',)))
+    options = dict(dimension_semantics=('parallel',))
+    if 'vmem_limit_bytes' in signature(pltpu.CompilerParams).parameters:
+        options['vmem_limit_bytes'] = vmem_limit_bytes
+    call_options = dict(interpret=interpret, compiler_params=pltpu.CompilerParams(**options))
 else:
+    lax = None
     call_options = dict(interpret=True) if interpret else {}
 if jnp is None:
     import jax.numpy as jnp
@@ -35,6 +40,55 @@ else:
 
 def pad(x, rows, cols):
     return jnp.pad(x, ((0, rows - x.shape[0]), (0, cols - x.shape[1])))
+
+def as_float(x):
+    return x if x.dtype == jnp.float32 else x.astype(jnp.float32)
+"""
+
+_ROPE_MXU = """
+def rope_mxu128(x, cos, sin, width):
+    # Build the signed permutations in the kernel without captured arrays.
+    r = lax.iota(jnp.int32, 128)[:, None]
+    c = lax.iota(jnp.int32, 128)[None, :]
+    swap = ((r ^ 1) == c).astype(jnp.bfloat16)
+    # Lane numbers are nonnegative. A shift avoids signed floor division
+    # and its device-specific sign lowering during offline export.
+    half = c >> 1
+    low = (r == half).astype(jnp.float32)
+    high = ((r - 64) == half).astype(jnp.float32)
+    sign = jnp.where((c & 1) == 1, 1.0, -1.0)
+    repeat = jnp.concatenate((low, high), axis=1).astype(jnp.bfloat16)
+    signed = jnp.concatenate((low * sign, high * sign), axis=1).astype(jnp.bfloat16)
+
+    def dm3(a, weights):
+        # Each column selects one lane. Carry the two rounding residuals
+        # through the same permutation and accumulate in float32.
+        a = a.reshape(-1, 128)
+        h0 = a.astype(jnp.bfloat16)
+        residual = a - h0.astype(jnp.float32)
+        h1 = residual.astype(jnp.bfloat16)
+        h2 = (residual - h1.astype(jnp.float32)).astype(jnp.bfloat16)
+
+        def dot(t):
+            return lax.dot_general(t, weights, (((1,), (0,)), ((), ())),
+                                   precision=lax.Precision.DEFAULT,
+                                   preferred_element_type=jnp.float32)
+        return (dot(h0) + dot(h1) + dot(h2)).reshape(x.shape[:-1] + (width,))
+
+    swapped = dm3(x, swap)
+    return x * dm3(cos, repeat) + swapped * dm3(sin, signed)
+
+def rope_prefix(x, cos, sin):
+    width = x.shape[-1]
+    use_mxu = (width >= 256 and width % 256 == 0 and lax is not None
+               and getattr(jnp, 'bfloat16', jnp.float32) != jnp.float32)
+    if use_mxu:
+        angles = x.shape[:-1] + (width // 2,)
+        return rope_mxu128(x, jnp.broadcast_to(cos, angles), jnp.broadcast_to(sin, angles), width)
+    # Unit-stride slices for small rotations and array-module execution.
+    lanes = x.reshape(x.shape[:-1] + (width // 2, 2))
+    even, odd = lanes[..., 0], lanes[..., 1]
+    return jnp.stack((even * cos - odd * sin, odd * cos + even * sin), axis=-1).reshape(x.shape)
 """
 
 _BF16 = """
@@ -190,6 +244,8 @@ def _round_up(n, step):
 
 
 def _cast(expr, dtype, *, widen=False):
+    if dtype == "f32":
+        return f"as_float({expr})"
     y = f"bf16({expr})" if dtype == "bf16" else f"({expr}).astype(jnp.{_DTYPE[dtype]})"
     return y + ".astype(jnp.float32)" if widen and dtype in ("f16", "bf16") else y
 
@@ -207,9 +263,11 @@ class _Emitter:
         self.stores = [n for n in self.ops if type(n).__name__ == "Store"]
         self.tile_m, self.tile_k = schedule.target.tile
         self.m = self.d["m"]
-        self.padded_m = _round_up(self.m, self.tile_m)
+        self.rows = schedule.block_m
+        self.padded_m = _round_up(self.m, self.rows)
         self.kinds = {getattr(n, "op", "") for n in self.ops}
-        self.rows = self.padded_m if "expert_runs" in self.kinds else self.tile_m
+        self.aligned = (self.m == self.padded_m and not self.kinds & {"gather", "expert_runs"}
+                        and not any(getattr(n, "index", "") for n in self.ops))
         self.splits = {st.op_ids[-1]: st.reduction_stage.split_factor
                        for st in schedule.stages if st.kind == "split_partials"}
         self.bounds, self.blocks = {}, {}
@@ -246,13 +304,14 @@ class _Emitter:
         if varying:
             shape = (self.m,) + shape[1:]
         rows, cols = (shape[0], prod(shape[1:])) if varying or len(shape) > 1 else (1, prod(shape))
+        if varying and len(shape) > 1 and cols % self.tile_k:
+            self.aligned = False
         block = (self.rows if varying else _round_up(rows, self.tile_m), _round_up(cols, self.tile_k))
         self.bounds[t.name] = rows, cols
         self.blocks[t.name] = block
         return shape, block, cols
 
     def inputs(self):
-        self.body.extend(["row_ids = active_mask[...][:, 0]", "valid = row_ids >= 0"])
         written = {n.tensor.name for n in self.stores}
         for t in self.s.bindings:
             if t.name in written:
@@ -262,25 +321,32 @@ class _Emitter:
             m = self.padded_m if mapped else block[0]
             r = self.rows if mapped else self.bounds[t.name][0]
             raw = _cast(f"jnp.asarray(inputs[{t.name!r}])", t.dtype)
-            self.setup.extend([f"arg_{t.name} = {raw}",
-                               f"if arg_{t.name}.shape != {shape}:",
-                               f"    raise ValueError('incorrect shape for {t.name}')",
-                               f"arg_{t.name} = pad(arg_{t.name}.reshape(-1, {cols}), {m}, {block[1]})"])
-            self.args.append("arg_" + t.name)
+            arg = "arg_" + t.name
+            self.setup.extend([f"{arg} = {raw}", f"if {arg}.shape != {shape}:",
+                               f"    raise ValueError('incorrect shape for {t.name}')"])
+            matrix = self.bounds[t.name]
+            if shape != matrix:
+                self.setup.append(f"{arg} = {arg}.reshape({matrix})")
+            if matrix != (m, block[1]):
+                if not mapped and matrix == (1, block[1]):
+                    self.setup.append(f"{arg} = jnp.broadcast_to({arg}, {block})")
+                else:
+                    self.setup.append(f"{arg} = pad({arg}, {m}, {block[1]})")
+            self.args.append(arg)
             self.ins.append(f"pl.BlockSpec({block}, lambda i: ({'i' if mapped else 0}, 0))")
             logical = (r,) + shape[1:] if mapped else shape
-            view = f"arg_{t.name}[...][:{r}, :{cols}]"
+            view = f"{arg}[...]"
+            if (r, cols) != block:
+                view += f"[:{r}, :{cols}]"
             if mapped:
-                view = f"jnp.where(valid[:, None], {view}, 0)"
-            view += f".reshape({logical})"
+                view = f"active_rows({view})"
+            if logical != (r, cols):
+                view += f".reshape({logical})"
             if t.dtype in _PACKED:
                 view = f"unpack({view}, {self.d[t.axes[-1]]})"
             if t.dtype in ("f16", "bf16"):
                 view += ".astype(jnp.float32)"
             self.body.append(f"buf_{t.name} = {view}")
-        self.args.append("active_mask")
-        self.ins.append(f"pl.BlockSpec(({self.rows}, {self.tile_k}), lambda i: (i, 0))")
-        self.setup.append(f"active_mask = jnp.broadcast_to(active[:, None], ({self.padded_m}, {self.tile_k}))")
 
     def load(self, n, axes):
         t = n.tensor
@@ -298,6 +364,8 @@ class _Emitter:
         # A static view can expose an m axis with a nonzero row stride.
         # Such a view uses global row numbers even beyond the first tile.
         global_rows = not row and axes.startswith("m")
+        if global_rows:
+            self.aligned = False
         if not global_rows and steps == strides(sizes):
             idx = f"{n.offset}:{n.offset + prod(sizes)}"
         else:
@@ -321,13 +389,8 @@ class _Emitter:
             def angle(key):
                 return self.align(key, axes[:-1] + self.v[key].axes[-1]) if isinstance(key, str) else _ref(key)
 
-            # Mosaic vector slices require unit strides.
-            pairs = self.shape(axes[:-1]) + (w // 2, 2)
-            self.body.extend([f"lanes = {x}[..., :{w}].reshape({pairs})",
-                              "even, odd = lanes[..., 0], lanes[..., 1]",
-                              f"pair = jnp.stack((even * {angle(cos)} - odd * {angle(sin)}, "
-                              f"odd * {angle(cos)} + even * {angle(sin)}), axis=-1)"])
-            rotated = f"pair.reshape({self.shape(axes[:-1]) + (w,)})"
+            prefix = x if w == self.d[axes[-1]] else f"{x}[..., :{w}]"
+            rotated = f"rope_prefix({prefix}, {angle(cos)}, {angle(sin)})"
             # Mosaic cannot represent the zero-width tail of a full rotation.
             if w == self.d[axes[-1]]:
                 return rotated
@@ -338,10 +401,12 @@ class _Emitter:
             return x
         if op in ("fma", "affine"):
             return f"{x} * {args[1]} + {args[2]}"
-        if op in ("sigmoid", "silu"):
-            return f"{x if op == 'silu' else '1.0'} / (1.0 + jnp.exp(-{x}))"
+        if op == "sigmoid":
+            return f"1.0 / (1.0 + jnp.exp(-{x}))"
+        if op == "silu":
+            return f"{x} * lax.logistic({x}) if lax is not None else {x} / (1.0 + jnp.exp(-{x}))"
         if op == "rsqrt":
-            return f"1.0 / jnp.sqrt({x})"
+            return f"lax.rsqrt({x}) if lax is not None else 1.0 / jnp.sqrt({x})"
         if op == "gelu":
             return f"0.5 * {x} * (1 + jnp.tanh(0.79788456 * ({x} + 0.044715 * {x} ** 3)))"
         fn = dict(sub="subtract", div="divide", mul="multiply", neg="negative", scale="multiply",
@@ -407,18 +472,26 @@ class _Emitter:
         name = f"out_{len(self.outs)}"
         self.outs.append(f"pl.BlockSpec({block}, lambda i: (i, 0))")
         self.shapes.append(f"empty(({self.padded_m}, {block[1]}), {dtype})")
-        self.body.append(f"{name}[...] = pad({x}, {block[0]}, {block[1]})")
+        if cols != block[1]:
+            x = f"pad({x}, {block[0]}, {block[1]})"
+        self.body.append(f"{name}[...] = {x}")
+        if (self.m, cols) == (self.padded_m, block[1]):
+            return name
         return f"{name}[:{self.m}, :{cols}]"
 
     def store(self, n):
         t = n.tensor
         shape, block, cols = self.layout(t, True)
-        x = f"{_ref(n.src)}.reshape({(self.rows,) + self.shape(t.axes[1:])})"
+        x = _ref(n.src)
         if t.dtype in _PACKED:
             x = f"pack({x})"
-        x = _cast(f"jnp.where(valid[:, None], {x}.reshape({self.rows}, -1), 0)", t.dtype)
+        if len(self.v[n.src].axes) != 2:
+            x += f".reshape({self.rows}, -1)"
+        x = _cast(f"active_rows({x})", t.dtype)
         dtype = "getattr(jnp, 'bfloat16', jnp.float32)" if t.dtype == "bf16" else "jnp." + _DTYPE[t.dtype]
-        rows = self.output(x, block, cols, dtype) + f".reshape({shape})"
+        rows = self.output(x, block, cols, dtype)
+        if len(shape) != 2:
+            rows += f".reshape({shape})"
         if n.index:
             idx = f"jnp.where(valid, {_ref(n.index)}, -1)[:, None]"
             slots = self.output(idx, (self.rows, self.tile_k), 1, "jnp.int32")
@@ -457,6 +530,8 @@ class _Emitter:
 
         dtypes = {t.dtype for t in self.s.bindings} | {t.dtype for t in self.v.values()}
         helpers = [_BASE]
+        if "rope" in self.kinds:
+            helpers.append(_ROPE_MXU)
         if "bf16" in dtypes:
             helpers.append(_BF16)
         if self.splits or self.kinds & {"topk", "argmax"}:
@@ -473,25 +548,39 @@ class _Emitter:
             helpers.append(_SCATTER)
         outputs = [f"out_{j}" for j in range(len(self.outs))]
         results = ",\n        ".join(self.finish[key] for key in self.s.program.outputs)
-        lines = ["".join(helpers), "if active_m is None:", f"    active_m = {self.m}",
+        limit = min(self.s.target.vmem_limit_bytes, PALLAS_TPU_V6E.vmem_limit_bytes)
+        lines = [f"vmem_limit_bytes = {limit}", "".join(helpers),
+                 "masked = active_m is not None" if self.aligned else "masked = True",
+                 "if active_m is None:", f"    active_m = {self.m}",
                  f"if isinstance(active_m, int) and not 0 <= active_m <= {self.m}:",
                  "    raise ValueError('active_m outside row bucket')",
-                 f"rows = jnp.arange({self.padded_m}, dtype=jnp.int32)",
-                 "active = jnp.where(rows < active_m, rows, -1)",
-                 *self.setup, "", f"def kernel({', '.join(self.args + outputs)}):",
+                 *self.setup, f"args = ({', '.join(self.args)},)", f"in_specs = ({', '.join(self.ins)},)",
+                 "if masked:",
+                 f"    rows = jnp.arange({self.padded_m}, dtype=jnp.int32)",
+                 "    active = jnp.where(rows < active_m, rows, -1)",
+                 f"    active_mask = jnp.broadcast_to(active[:, None], ({self.padded_m}, {self.tile_k}))",
+                 "    args += (active_mask,)",
+                 f"    in_specs += (pl.BlockSpec(({self.rows}, {self.tile_k}), lambda i: (i, 0)),)",
+                 "", f"def kernel({', '.join(self.args + ['*refs'])}):",
+                 f"    {', '.join(outputs)}, = refs[-{len(outputs)}:]",
+                 "    if masked:",
+                 "        row_ids = refs[0][...][:, 0]",
+                 "        valid = row_ids >= 0",
+                 "    def active_rows(x):",
+                 "        return jnp.where(valid[:, None], x, 0) if masked else x",
                  indent("\n".join(self.body), "    "), "",
                  f"call = pl.pallas_call(kernel, grid=({self.padded_m // self.rows},),",
-                 f"    in_specs=({', '.join(self.ins)},),",
+                 "    in_specs=in_specs,",
                  f"    out_specs=({', '.join(self.outs)},),",
                  f"    out_shape=({', '.join(self.shapes)},), **call_options)",
-                 f"{', '.join(outputs)}, = call({', '.join(self.args)})",
+                 f"{', '.join(outputs)}, = call(*args)",
                  "return {" + results + "}"]
         return f"def {name}(inputs, active_m=None, *, pl=None, jnp=None, interpret=False):\n" + indent("\n".join(lines), "    ") + "\n"
 
 
-def emit_pallas(program, target=PALLAS_TPU_V6E):
+def emit_pallas(program, target=PALLAS_TPU_V6E, block_m=None):
     """Generate a row-grid kernel and the exact physical layout used by its wrapper."""
-    s = schedule_program(program, target)
+    s = schedule_program(program, target, block_m)
     if s.target.backend != "pallas" or s.target.tile != (8, 128):
         raise ValueError("expected a Pallas target with native 8x128 tiles")
     s.target.check_vmem(s.vmem_bytes)
@@ -501,6 +590,7 @@ def emit_pallas(program, target=PALLAS_TPU_V6E):
     k = max(cols for _, cols in emitter.bounds.values())
     padded_k = _round_up(k, emitter.tile_k)
     metadata = dict(tile=s.target.tile, grid=(emitter.padded_m // emitter.rows,),
+                    block_m=emitter.rows, aligned_fast=emitter.aligned,
                     pad_m=emitter.padded_m - emitter.m, pad_k=padded_k - k,
                     padded_m=emitter.padded_m, padded_k=padded_k,
                     num_tiles=(emitter.padded_m // emitter.tile_m) * (padded_k // emitter.tile_k),
