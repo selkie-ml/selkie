@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from math import ceil, floor, inf
+from math import ceil, floor, inf, isfinite
 from typing import Literal
 
 from .credit_kkt import (
@@ -281,6 +281,8 @@ class UnifiedWholeChipServer:
         self.metrics = ServerMetrics()
         self.quarantined = False
         self._tick_id = 0
+        self._issued_plan: ServingTickPlan | None = None
+        self._last_recorded_tick_id: int = 0
 
     def register_job(self, job: Job, now_ms: float) -> None:
         if job.job_id in self.jobs:
@@ -438,41 +440,101 @@ class UnifiedWholeChipServer:
             jobs = base + tuple(c.demand for c in admitted)
             primary_ms = simulate_n_engine_completion(self.fabric, jobs)[0][0]
         self._tick_id += 1
-        return ServingTickPlan(
+        plan = ServingTickPlan(
             self._tick_id, now_ms, primary, tuple(admitted), tuple(rejected), admission,
             primary_ms, union, serial, serial / union if union else 1., primary_ms / solo if solo else 1.,
             ram, self.ram_budget_bytes, int(any(c.slot_kind == "accel_bg" for c in admitted)))
+        self._issued_plan = plan
+        return plan
+
+    def _stage_ragged(self, primary: PrimaryCohortPlan, accepted: dict[str, int],
+                      prefilled: dict[str, int], now_ms: float) -> list[tuple[Job, Job]]:
+        widths = dict(zip(primary.job_ids, primary.stream_widths, strict=True))
+        if len(widths) != len(primary.job_ids) or accepted.keys() - widths.keys() or prefilled:
+            raise ValueError("invalid ragged cohort or token keys")
+        staged = []
+        tree = primary.ragged_plan
+        for i, (jid, width) in enumerate(widths.items()):
+            job = self.jobs.get(jid)
+            if job is None or not job.active or job.prefill_rem or job.model_id != primary.model_id:
+                raise ValueError("ragged stream does not match an active decode job")
+            limit = min(width, job.gen_target - job.generated)
+            if tree is not None:
+                # Only one root-to-leaf path can be emitted, even with siblings.
+                limit = min(limit, 1 + max(node.depth for node in tree.nodes_by_stream[i]))
+            count = accepted.get(jid, 0)
+            if count > limit:
+                raise ValueError("receipt exceeds ragged stream capacity")
+            clone = replace(job)
+            update_realized_credit(clone, now_ms, count)
+            clone.ctx_len += count
+            staged.append((job, clone))
+        return staged
 
     def record_tick(self, plan: ServingTickPlan, receipt: TickExecutionResult, now_ms: float) -> None:
-        if receipt.tick_id != plan.tick_id:
-            raise ValueError("receipt for a different tick")
+        """Validate the whole receipt before committing service and consuming the plan."""
+        if self.quarantined:
+            raise RuntimeError("server is quarantined")
+        if (self._issued_plan is None or plan is not self._issued_plan
+                or type(receipt.tick_id) is not int or receipt.tick_id != plan.tick_id
+                or plan.tick_id <= self._last_recorded_tick_id):
+            raise ValueError("stale, foreign or mismatched tick")
+
+        accepted = dict(receipt.accepted_tokens)
+        prefilled = dict(receipt.prefilled_tokens)
+        times = (now_ms, receipt.primary_ms, receipt.union_ms, receipt.serial_ms, receipt.realized_stretch)
+        if (any(type(t) not in (int, float) or not isfinite(t) or t < 0 for t in times)
+                or not now_ms >= plan.now_ms):
+            raise ValueError("invalid completion time, duration or stretch")
+        if any(type(n) is not int or n < 0 for counts in (accepted, prefilled) for n in counts.values()):
+            raise ValueError("invalid token count")
+
         primary = plan.primary
         step = primary.step_decision
+        staged = []
+        if receipt.error is not None:
+            if accepted or prefilled:
+                raise ValueError("failed ticks cannot report tokens")
+        elif step is not None and self.scheduler is not None:
+            widths = dict(zip(step.decode_job_ids, step.stream_verify_m, strict=True))
+            chunks = dict(step.prefill_alloc)
+            for counts, limits in ((accepted, widths), (prefilled, chunks)):
+                if any(jid not in limits or n > limits[jid] for jid, n in counts.items()):
+                    raise ValueError("receipt exceeds dispatched work")
+            self.scheduler.commit_step(step, StepReceipt(
+                actual_ms=receipt.primary_ms, accepted_tokens=accepted,
+                prefilled_tokens=prefilled, dispatch_id=step.dispatch_id), now_ms)
+        elif primary.mode == "ragged_spec":
+            staged = self._stage_ragged(primary, accepted, prefilled, now_ms)
+        else:
+            allowed = set(primary.job_ids) | set(primary.secondary_job_ids)
+            if accepted.keys() - allowed or prefilled.keys() - allowed:
+                raise ValueError("receipt includes unscheduled jobs")
+
+        # Preserve references held by callers and the scheduler.
+        for job, clone in staged:
+            job.generated = clone.generated
+            job.first_token_ms = clone.first_token_ms
+            job.last_step_ms = clone.last_step_ms
+            job.client_drain_ms = clone.client_drain_ms
+            job.ctx_len = clone.ctx_len
         metrics = self.metrics
         if receipt.error is None:
-            if step is not None and self.scheduler is not None:
-                self.scheduler.commit_step(step, StepReceipt(
-                    actual_ms=receipt.primary_ms, accepted_tokens=receipt.accepted_tokens,
-                    prefilled_tokens=receipt.prefilled_tokens, dispatch_id=step.dispatch_id), now_ms)
-            elif primary.mode == "ragged_spec":
-                for jid in primary.job_ids:
-                    job = self.jobs[jid]
-                    accepted = receipt.accepted_tokens.get(jid, 0)
-                    update_realized_credit(job, now_ms, accepted)
-                    job.ctx_len += accepted
             # Metrics own a separate delivery clock, so a scheduler write to
             # the job's first-token time cannot hide the first receipt.
-            for jid, count in receipt.accepted_tokens.items():
+            for jid, count in accepted.items():
                 if count > 0 and jid in self.jobs:
                     metrics.delivery(self.jobs[jid], now_ms)
-            metrics.total_accepted_tokens += sum(receipt.accepted_tokens.values())
-            metrics.total_prefilled_tokens += sum(receipt.prefilled_tokens.values())
+            metrics.total_accepted_tokens += sum(accepted.values())
+            metrics.total_prefilled_tokens += sum(prefilled.values())
             if primary.demand is not None and (plan.bg_plans or primary.mode == "sibling_pair"):
                 jobs = primary.overlap_window() + tuple(c.demand for c in plan.bg_plans)
                 metrics.stretch_observations.append((jobs, receipt.realized_stretch))
         metrics.total_ticks += 1
         metrics.serial_ms_sum += receipt.serial_ms
         metrics.union_ms_sum += receipt.union_ms
+        self._last_recorded_tick_id = plan.tick_id
+        self._issued_plan = None
 
     def execute_with_fail_closed_teardown(
         self, plan: ServingTickPlan, run_fn: Callable[[ServingTickPlan], TickExecutionResult],
