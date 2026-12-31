@@ -86,12 +86,13 @@ def _layout(codec, scale_dtype):
             "float16", "fp16", "float32", "f32", "bf16", "bfloat16", "fp8_e4m3fn"), "invalid scale dtype")
     layout = CODEC_REGISTRY[codec]
     if layout.bias_bytes:
-        require(scale_dtype in ("float16", "fp16", "float32", "f32"), "invalid affine scale dtype")
+        require(scale_dtype in ("float16", "fp16", "bf16", "bfloat16", "float32", "f32"),
+                "invalid affine scale dtype")
     return layout
 
 
 def codec_weight_nbytes(shape, codec, scale_dtype="float32", *, aligned_nvfp4=True,
-                        nvfp4_global_scales=False) -> int:
+                        nvfp4_global_scales=False, scale_only=False) -> int:
     """Include packed codes, aligned panels and metadata for real rows.
 
     Only affine groups have variable-width metadata. Block floats and signed
@@ -109,9 +110,11 @@ def codec_weight_nbytes(shape, codec, scale_dtype="float32", *, aligned_nvfp4=Tr
     require(k % group == 0, "weight width is not divisible by codec group size")
     padded = (rows + layout.row_align - 1) // layout.row_align * layout.row_align
     code_bytes = padded * ((k * layout.bits + 7) // 8)
+    require(type(scale_only) is bool and (not scale_only or codec == "q4_g64"),
+            "scale-only metadata requires Q4")
     meta = layout.scale_bytes + layout.bias_bytes
-    if layout.bias_bytes and scale_dtype in ("float16", "fp16"):
-        meta //= 2
+    if codec == "q4_g64":
+        meta = DTYPE_BYTES[scale_dtype] * (1 if scale_only else 2)
     # A final NVFP4 half block has 64 code bytes and 8 scales in an
     # 80-byte aligned record. Full 256-channel records already align.
     tail = 8 if aligned_nvfp4 and codec == "nvfp4" and k % 256 == 128 else 0
@@ -1285,7 +1288,7 @@ def weight_spec_nbytes(w: WeightSpec) -> int:
     gains = (w.codec == "nvfp4" and len(w.shape) == 3
              and w.repack_role in ("moe_nvfp4_gu", "moe_nvfp4_down"))
     return codec_weight_nbytes(w.shape, "fp8_e4m3fn" if w.codec == "fp8" else w.codec,
-                               w.scale_dtype, nvfp4_global_scales=gains)
+                               w.scale_dtype, nvfp4_global_scales=gains, scale_only=w.repack_role == "scale_only")
 
 
 class AlgebraicRuleId(str, Enum):

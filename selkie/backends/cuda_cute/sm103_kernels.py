@@ -1,4 +1,8 @@
 """Standalone NVRTC sources for SM103a."""
+import sys
+
+import numpy as np
+
 from selkie.algebra.layout import Swizzle, check_b300_smem_bounds, check_b300_tmem_bounds
 
 CLUSTER_PROBE = r"""
@@ -720,15 +724,33 @@ def expert_config(m, f):
     return ("cs", 2) if m == 1 else ("evict", 4)
 
 
+def _numpy_weights(weights):
+    return tuple(np.ascontiguousarray(x.detach().cpu().numpy() if hasattr(x, "detach") else x)
+                 for x in weights)
+
+
+def _packed_like(original, *arrays):
+    packed = tuple(np.ascontiguousarray(a) for a in arrays)
+    # Preserve the caller's existing tensor ABI and device at the boundary.
+    if type(original).__module__.partition(".")[0] == "torch":
+        return tuple(sys.modules["torch"].from_numpy(a).to(original.device) for a in packed)
+    return packed
+
+
+def _panel_words(weights):
+    codes, scale, bias = _numpy_weights(weights)
+    n, g = scale.shape
+    if (codes.dtype not in (np.uint8, np.uint32, np.int32) or codes.nbytes != n*g*32
+            or bias.shape != scale.shape or scale.dtype != np.float16 or bias.dtype != scale.dtype):
+        raise ValueError("expected Q4 words and FP16 scale/bias pairs")
+    pairs = np.stack((scale, bias), -1).view(np.int32).reshape(n, g)
+    return codes.view(np.int32).reshape(n, g*8), pairs
+
+
 def pack_panel(weights):
     """Immutable device layout [N/4,K/8,4] with one half2 per group."""
-    import torch
-
-    codes, scale, bias = weights
-    n, g = scale.shape
-    packed = codes.view(torch.int32).view(n // 4, 4, g * 8).transpose(1, 2).contiguous()
-    pairs = torch.stack((scale, bias), -1).view(torch.int32)
-    return packed, pairs.view(n // 4, 4, g).transpose(1, 2).contiguous()
+    return _packed_like(weights[0], *(a.reshape(-1, 4, a.shape[1]).swapaxes(1, 2)
+                                     for a in _panel_words(weights)))
 
 
 _Q4_UNPACK = r"""
@@ -835,16 +857,11 @@ extern "C" __global__ void selkie_q4_panel(const float4* __restrict__ x,
 
 def pack_mma_panel(weights):
     """Place both K halves of two eight-channel fragments in one uint4 per lane."""
-    import torch
-
-    codes, scale, bias = weights
-    n, g = scale.shape
-    data = codes.view(torch.int32).view(n // 16, 2, 8, g, 2, 4)
-    params = torch.stack((scale, bias), -1).view(torch.int32).view(n // 16, 2, 8, g)
-    return (
-        data.permute(0, 3, 2, 5, 4, 1).contiguous(),
-        params.permute(0, 3, 2, 1).contiguous(),
-    )
+    codes, pairs = _panel_words(weights)
+    n, g = pairs.shape
+    data = codes.reshape(n // 16, 2, 8, g, 2, 4)
+    params = pairs.reshape(n // 16, 2, 8, g)
+    return _packed_like(weights[0], data.transpose(0, 3, 2, 5, 4, 1), params.transpose(0, 3, 2, 1))
 
 
 _PACK_TF32 = r"""
@@ -1207,25 +1224,23 @@ extern "C" __global__ void selkie_q4_dense(const float4* __restrict__ x,
 
 def pack_expert_lanes(weights, rows, k):
     """Permute swizzled codes and SfAtom halves without decoding or requantizing."""
-    import torch
-
-    codes, scales, biases = weights
-    if (min(rows,k) <= 0 or rows % 128 or k % 256 or codes.dtype != torch.uint8
-            or scales.dtype != torch.float16 or biases.dtype != torch.float16
-            or scales.shape != biases.shape or scales.numel()*32 != codes.numel()
-            or codes.numel() % (rows*k//2)):
+    codes, scales, biases = _numpy_weights(weights)
+    if (min(rows,k) <= 0 or rows % 128 or k % 256 or codes.dtype != np.uint8
+            or scales.dtype != np.float16 or biases.dtype != np.float16
+            or scales.shape != biases.shape or scales.size*32 != codes.size
+            or not codes.size or codes.size % (rows*k//2)):
         raise ValueError("expected whole expert Q4 panels")
-    experts = codes.numel() // (rows*k//2)
+    experts = codes.size // (rows*k//2)
     # Undo the 1 KiB XOR in units of 16 bytes. In each 64-weight group
     # lane j needs bytes 4*i+j for i=0..7, in pairs for four MMAs.
-    i = torch.arange(64, device=codes.device)
-    plain = codes.reshape(-1,64,16).index_select(1, i ^ (i >> 3))
-    lanes = plain.view(experts,rows//8,8,k//256,2,2,8,4)
-    lanes = lanes.permute(0,1,3,4,2,7,5,6).contiguous()
+    i = np.arange(64)
+    plain = codes.reshape(-1,64,16)[:, i ^ (i >> 3)]
+    lanes = plain.reshape(experts,rows//8,8,k//256,2,2,8,4)
+    lanes = lanes.transpose(0,1,3,4,2,7,5,6)
     # [expert, eight columns, K tile, affine group, column, scale/bias]
-    pairs = torch.stack((scales,biases), -1).view(experts,rows//128,k//256,32,4,4,2)
-    pairs = pairs.permute(0,1,4,3,2,5,6).reshape(experts,rows//8,8,k//256,4,2)
-    return lanes, pairs.permute(0,1,3,4,2,5).contiguous()
+    pairs = np.stack((scales,biases), -1).reshape(experts,rows//128,k//256,32,4,4,2)
+    pairs = pairs.transpose(0,1,4,3,2,5,6).reshape(experts,rows//8,8,k//256,4,2)
+    return _packed_like(weights[0], lanes, pairs.transpose(0,1,3,4,2,5))
 
 
 def q4_expert_source(

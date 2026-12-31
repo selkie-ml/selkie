@@ -1,16 +1,20 @@
 """Stream immutable weight shards into a caller-owned static arena."""
+from bisect import bisect_left
 from dataclasses import replace
+from types import MappingProxyType
 from typing import Protocol
 
 import numpy as np
 
 from .contracts import require
 from .ir import block_scale_dtype
+from .numeric import bf16_fence_np
 from .numpy_ref import (
     pack_nvfp4_down_aligned, pack_nvfp4_interleaved_gu, unpack_nvfp4_down_aligned,
     unpack_nvfp4_interleaved_gu,
 )
 from .verifier import verify_model_spec
+from .weight_stream import aligned_buffer
 
 
 class StaticArena(Protocol):
@@ -19,6 +23,103 @@ class StaticArena(Protocol):
 
     def alias(self, name: str, target: str) -> None: ...
     def seal(self) -> None: ...
+
+
+class StreamingArena(StaticArena, Protocol):
+    def reserve(self, name, storage_sizes, alignment=256) -> dict[str, np.ndarray]: ...
+    def write_span(self, name, plane, offset, source) -> None: ...
+    def alias_view(self, name, owner, plane_views=None) -> None: ...
+    def commit(self, name) -> None: ...
+    def abort(self, name) -> None: ...
+
+
+class BufferedStreamingArena:
+    """Reserve final destinations directly. Commit transfers ownership without copying."""
+
+    def __init__(self):
+        self._pending = {}
+        self._entries = {}
+        self.sealed = False
+        self.committed_bytes = self.peak_staging_bytes = 0
+
+    def __getitem__(self, name):
+        return self._entries[name]
+
+    def _new(self, name):
+        require(not self.sealed and name not in self._pending and name not in self._entries,
+                "sealed arena or duplicate name")
+
+    def reserve(self, name, storage_sizes, alignment=256):
+        self._new(name)
+        planes = {k: aligned_buffer(size, alignment) for k, size in dict(storage_sizes).items()}
+        require(planes, "missing storage planes")
+        self._pending[name] = planes, {k: [] for k in planes}
+        return planes.copy()
+
+    def write_span(self, name, plane, offset, source):
+        planes, spans = self._pending[name]
+        dst, ranges = planes[plane], spans[plane]
+        src = memoryview(source).cast("B")
+        require(type(offset) is int and 0 <= offset and 0 < len(src) <= dst.size - offset,
+                "span out of bounds")
+        end = offset + len(src)
+        i = bisect_left(ranges, (offset,))
+        require((not i or ranges[i-1][1] <= offset)
+                and (i == len(ranges) or end <= ranges[i][0]), "overlapping spans")
+        dst[offset:end] = np.frombuffer(src, np.uint8)
+        self.peak_staging_bytes = max(self.peak_staging_bytes, len(src))
+        if i < len(ranges) and end == ranges[i][0]:
+            end = ranges.pop(i)[1]
+        if i and ranges[i-1][1] == offset:
+            i -= 1
+            offset = ranges.pop(i)[0]
+        ranges.insert(i, (offset, end))
+
+    def commit(self, name):
+        planes, spans = self._pending[name]
+        # A direct producer may fill the reserved arrays without write_span.
+        if any(spans.values()):
+            require(all(not v.size or spans[k] == [(0, v.size)] for k, v in planes.items()),
+                    "incomplete reservation")
+        del self._pending[name]
+        self._entries[name] = MappingProxyType(planes)
+        self.committed_bytes += sum(v.nbytes for v in planes.values())
+
+    def abort(self, name):
+        del self._pending[name]
+
+    def put(self, name, arrays):
+        self._new(name)
+        self._entries[name] = tuple(arrays)
+        self.committed_bytes += sum(v.nbytes for v in arrays)
+
+    def alias_view(self, name, owner, plane_views=None):
+        """Alias a committed name or an external mapping of immutable planes."""
+        self._new(name)
+        base = self[owner] if isinstance(owner, str) else owner
+        if plane_views is None and isinstance(owner, str):
+            self._entries[name] = base
+            return
+        views = base if plane_views is None else plane_views
+        arrays = base.values() if hasattr(base, "values") else base
+        require(all(any(np.shares_memory(v, a) for a in arrays) for v in views.values()),
+                "plane view must alias owner")
+        self._entries[name] = MappingProxyType({k: v.view() for k, v in views.items()})
+
+    def alias(self, name, target):
+        self.alias_view(name, target)
+
+    def seal(self):
+        require(not self._pending, "uncommitted reservations")
+        for entry in self._entries.values():
+            for array in entry.values() if hasattr(entry, "values") else entry:
+                array.flags.writeable = False
+        self.sealed = True
+
+
+def repack_spec_key(w, *, arch=None):
+    return (arch, w.codec, w.scale_dtype, w.group_size, w.shape, w.repack_role,
+            w.placement, w.alias_group)
 
 
 def col_panel64(w):
@@ -39,9 +140,9 @@ def nvfp4_packable(w):
                  or w.repack_role == "moe_nvfp4_gu" and w.shape[1] % 2 == 0))
 
 
-def _pack(w, shard, *, arch=None):
+def _pack(w, shard, *, arch=None, copy_packed=True):
     arrays = shard if type(shard) is tuple else (shard,)
-    require(arrays and all(type(a) is np.ndarray and a.flags.c_contiguous and a.flags.aligned
+    require(arrays and all(type(a) in (np.ndarray, np.memmap) and a.flags.c_contiguous and a.flags.aligned
                            for a in arrays), "unaligned or missing weight shard")
     codes, *rest = arrays
     if arch in ("sm100", "sm103") and w.codec in ("nvfp4", "mxfp8"):
@@ -99,9 +200,10 @@ def _pack(w, shard, *, arch=None):
         shape = (*w.shape[:-1], w.shape[-1] // w.group_size)
         dtype = np.uint8
         if per_word == 8:
-            require(w.scale_dtype in ("float16", "float32", "f32"), "unsupported Q4 scale type")
-            dtype = np.float16 if w.scale_dtype == "float16" else np.float32
+            dtype = {"float16": np.float16, "fp16": np.float16, "bf16": np.uint16,
+                     "bfloat16": np.uint16, "float32": np.float32, "f32": np.float32}[w.scale_dtype]
             if not rest and codes.dtype.kind == "f" and codes.shape == w.shape:
+                require(w.repack_role != "scale_only", "scale-only Q4 requires packed inputs")
                 arrays = pack_q4_g64(codes, scale_dtype=dtype)
                 _check_q4(*arrays)
                 return arrays
@@ -110,6 +212,7 @@ def _pack(w, shard, *, arch=None):
                 and all(a.shape == shape and a.dtype == dtype
                         for a in rest), "invalid group-quantized shard")
         if per_word == 8:
+            require(w.repack_role != "scale_only" or len(rest) == 1, "unexpected Q4 bias")
             _check_q4(*arrays)
         else:
             require(not np.any(rest[0] == 255), "nonfinite MXFP8 E8M0 scale")
@@ -118,6 +221,8 @@ def _pack(w, shard, *, arch=None):
         require(not rest and codes.shape == w.shape and codes.dtype == dtype[w.codec],
                 "weight shape or storage codec mismatch")
     # Caller-owned buffers can be filled with the next shard immediately.
+    if not copy_packed and arch in ("apple9", "apple10"):
+        return tuple(a.view() for a in arrays)
     return tuple(a.copy() for a in arrays)
 
 
@@ -129,8 +234,13 @@ def _quantize(groups, scale_dtype):
     low = groups.min(-1)
     high = groups.max(-1)
     with np.errstate(over="ignore"):
-        scale = ((high - low) / 15).astype(scale_dtype)
-        bias = low.astype(scale_dtype)
+        if scale_dtype == np.uint16:
+            scale = bf16_fence_np((high - low) / 15)
+            bias = bf16_fence_np(low)
+            scale[(scale == 0) & (high > low)] = np.float32(2.**-133)
+        else:
+            scale = ((high - low) / 15).astype(scale_dtype)
+            bias = low.astype(scale_dtype)
     require(np.isfinite(scale).all() and np.isfinite(bias).all(), "Q4 parameter overflow")
     if scale.dtype == np.float16:
         # A narrow but nonconstant group may occupy fewer than 15 code steps.
@@ -145,7 +255,9 @@ def _quantize(groups, scale_dtype):
     # A dequantized FP32 endpoint rounds twice (15*s + b). If estimating s
     # again moved it one ULP, restore the neighboring scale only when it
     # exactly reproduces the entire input group. Raw weights use min/max.
-    if scale.dtype == np.float32:
+    if scale_dtype == np.uint16:
+        scale, bias = ((a.view(np.uint32) >> 16).astype(np.uint16) for a in (scale, bias))
+    elif scale.dtype == np.float32:
         mismatch = (code * s[:, None] + b[:, None] != groups).any(-1)
         for direction in (-np.inf, np.inf):
             neighbor = np.nextafter(s, np.float32(direction), where=s > 0, out=s.copy())
@@ -213,7 +325,9 @@ def pack_q4_g64(w: np.ndarray, *, scale_dtype=np.float16) -> tuple[np.ndarray, n
     w = np.asarray(w)
     require(w.ndim and w.shape[-1] and w.shape[-1] % 64 == 0 and w.dtype.kind in "fiu",
             "expected a multiple of 64 Q4 channels")
-    require(np.dtype(scale_dtype) in (np.dtype("float16"), np.dtype("float32")), "invalid Q4 scale dtype")
+    require(np.dtype(scale_dtype) in (np.dtype("float16"), np.dtype("float32"), np.dtype("uint16")),
+            "invalid Q4 scale dtype")
+    scale_dtype = np.dtype(scale_dtype).type
     groups = w.reshape(-1, 64)
     words = np.empty((len(groups), 8), np.uint32)
     scales = np.empty(len(groups), scale_dtype)
@@ -226,22 +340,34 @@ def pack_q4_g64(w: np.ndarray, *, scale_dtype=np.float16) -> tuple[np.ndarray, n
     return words.reshape(*w.shape[:-1], w.shape[-1] // 8), scales.reshape(shape), biases.reshape(shape)
 
 
+def _q4_float(a):
+    if a.dtype == np.uint16:
+        return (a.astype(np.uint32) << 16).view(np.float32)
+    return a.astype(np.float32, copy=False)
+
+
 def unpack_q4_g64(words, scales, biases=None) -> np.ndarray:
     """Decode either affine Q4 or the original unsigned scale-only format."""
     require(words.ndim and words.dtype == np.uint32 and words.shape[-1] % 8 == 0
             and scales.shape == (*words.shape[:-1], words.shape[-1] // 8)
-            and scales.dtype in (np.float16, np.float32)
+            and scales.dtype in (np.float16, np.float32, np.uint16)
             and (biases is None or biases.shape == scales.shape and biases.dtype == scales.dtype),
             "invalid Q4 layout")
     codes = ((words[..., None] >> _SHIFTS) & 15).reshape(*scales.shape, 64)
-    values = codes.astype(np.float32) * scales.astype(np.float32)[..., None]
+    values = codes.astype(np.float32) * _q4_float(scales)[..., None]
     if biases is not None:
-        values += biases.astype(np.float32)[..., None]
+        values += _q4_float(biases)[..., None]
     return values.reshape(*words.shape[:-1], words.shape[-1] * 8)
 
 
 def _check_q4(words, scales, biases=None):
     """Prove finiteness everywhere and sample the inverse without expanding a layer."""
+    if scales.dtype == np.uint16 or scales.size > 65536:
+        for start in range(0, scales.size, 65536):
+            sl = slice(start, start + 65536)
+            _check_q4(words.reshape(-1, 8)[sl], _q4_float(scales.ravel()[sl]),
+                      None if biases is None else _q4_float(biases.ravel()[sl]))
+        return
     require(np.isfinite(scales).all() and (biases is None or np.isfinite(biases).all()),
             "nonfinite Q4 scale or bias")
     groups = words.reshape(-1, 8)
@@ -272,11 +398,12 @@ def _check_q4(words, scales, biases=None):
     require(np.array_equal(x, expected) and np.isfinite(x).all(), "Q4 inverse")
 
 
-def repack_weights(spec, source, profile, arena: StaticArena):
+def repack_weights(spec, source, profile, arena: StaticArena, *, repack_spec_fn=None, copy_packed=True):
     """Consume a mapping, loader(name), or ordered iterator of [named] shards.
 
     The source owns its inputs. The arena may take ownership of each output.
     Host-aware arenas can implement put_host, unified arenas use put for both.
+    Set copy_packed=False only for immutable, long-lived Apple source storage.
     """
     verify_model_spec(spec)
     # The profile resolves the schedule family in layer two. Lightweight
@@ -285,13 +412,15 @@ def repack_weights(spec, source, profile, arena: StaticArena):
     if profile is not None:
         arch = (getattr(profile, "resolved_schedule_arch", None)
                 or getattr(profile, "schedule_arch", None) or profile.key.arch)
-    require(arch in (None, "apple9", "apple10", "v6e", "v5e", "sm80", "sm100", "sm103"),
+    require(arch in (None, "apple9", "apple10", "v6e", "v5e", "sm80", "sm89", "sm100", "sm103", "gfx942"),
             "unsupported static arena layout")
+    ordered = False
     if callable(source):
         load = source
     elif hasattr(source, "keys"):
         load = source.__getitem__
     else:
+        ordered = True
         shards = iter(source)
 
         def load(name):
@@ -301,16 +430,42 @@ def repack_weights(spec, source, profile, arena: StaticArena):
                 return value[1]
             return value
 
-    ties = []
-    for pack in spec.weight_packs:
-        for w in pack.weights:
-            if w.tied_to is not None:
-                ties.append((w.name, w.tied_to))
+    weights = {w.name: w for p in spec.weight_packs for w in p.weights}
+    spec_fn = repack_spec_fn or (lambda w: repack_spec_key(w, arch=arch))
+    ties = {}
+    for w in weights.values():
+        if w.tied_to is not None:
+            ties.setdefault(w.tied_to, []).append(w)
+
+    def store(w, arrays):
+        put = getattr(arena, "put_host", arena.put) if w.placement == "host_ram" else arena.put
+        put(w.name, arrays)
+
+    for w in weights.values():
+        if w.tied_to is not None:
+            continue
+        owner = _pack(w, load(w.name), arch=arch, copy_packed=copy_packed)
+        store(w, owner)
+        for tied in ties.get(w.name, ()):
+            if spec_fn(tied) == spec_fn(w):
+                arena.alias(tied.name, w.name)
                 continue
-            put = getattr(arena, "put_host", arena.put) if w.placement == "host_ram" else arena.put
-            put(w.name, _pack(w, load(w.name), arch=arch))
-    for name, target in ties:
-        arena.alias(name, target)
+            data = None
+            if not ordered:
+                try:
+                    data = load(tied.name)
+                except (KeyError, FileNotFoundError):
+                    pass
+            # A loader can reuse its input buffer on every call. The owner
+            # retains stable logical Q4 planes, even after another tie loads.
+            if data is None and w.codec == "q4_g64":
+                data = owner
+            if data is None:
+                store(tied, tuple(a.copy() for a in owner))
+            else:
+                store(tied, _pack(tied, data, arch=arch))
+            del data
+        del owner
     arena.seal()
     layout = "apple_packed" if arch in (None, "apple9", "apple10") else f"{arch}_packed"
     return tuple(replace(pack, layout_tag=layout) for pack in spec.weight_packs)

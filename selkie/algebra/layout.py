@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from functools import cache
 from itertools import product
 from math import gcd, prod
+from typing import Literal
 
 
 def _positive(*values):
@@ -480,29 +481,133 @@ class TiledMMA:
             self.acc_bits if operand == "c" else self.elem_bits)
 
 
+DTYPE_BITS = dict(u4=4, u8=8, u32=32, f16=16, bf16=16, f32=32, e8m0=8)
+
+
+@dataclass(frozen=True, slots=True)
+class PlaneLayout:
+    """A typed view of one named storage allocation."""
+    storage: str
+    dtype: Literal["u4", "u8", "u32", "f16", "bf16", "f32", "e8m0"]
+    view: LayoutView
+
+    def __post_init__(self):
+        if (not isinstance(self.storage, str) or not self.storage
+                or not isinstance(self.dtype, str) or not isinstance(self.view, LayoutView)
+                or self.view.base_layout.unit_bits != DTYPE_BITS.get(self.dtype)):
+            raise ValueError("invalid plane storage, dtype or view")
+
+    def bit_offset(self, idx: int) -> int:
+        return self.view.bit_offset(idx)
+
+    def is_injective(self) -> bool:
+        return self.view.is_injective()
+
+    def to_dict(self) -> dict:
+        return dict(storage=self.storage, dtype=self.dtype, view=self.view.to_dict())
+
+
+def disjoint_bit_ranges(a: Layout, b: Layout) -> bool:
+    """Prove non-overlap in one period of a repeated strided record.
+
+    Strides divisible by the period vanish modulo that period. Bound all
+    remaining modes by their span. This handles nested tiles and half2 fields
+    without enumerating the weight matrix.
+    """
+    def span(layout, period):
+        bits = layout.unit_bits
+        start = layout.offset * bits % period
+        end = start + bits + sum((n - 1) * s * bits for n, s in
+                                 zip(layout.shape.dims, layout.stride.steps) if s * bits % period)
+        return start, end
+
+    periods = {s * layout.unit_bits for layout in (a, b) for s in layout.stride.steps if s}
+    periods.add(max((layout.max_index + 1) * layout.unit_bits for layout in (a, b)))
+    for period in periods:
+        x, y = span(a, period), span(b, period)
+        if max(x[1], y[1]) <= period and (x[1] <= y[0] or y[1] <= x[0]):
+            return True
+    return False
+
+
+def _disjoint_fields(a: PlaneLayout, b: PlaneLayout) -> bool:
+    # Both fields have the same width and all addresses are width-aligned.
+    x, y = a.view.base_layout, b.view.base_layout
+    if x.size <= 4096:
+        occupied = {a.bit_offset(i) for i in range(x.size)}
+        return all(b.bit_offset(i) not in occupied for i in range(y.size))
+    if x.max_index < y.offset or y.max_index < x.offset:
+        return True
+    # A common XOR is bijective and preserves disjointness.
+    return a.view.swizzle == b.view.swizzle and disjoint_bit_ranges(x, y)
+
+
 @dataclass(frozen=True, slots=True)
 class ScaleLayout:
-    """Separate packed scale plane addressed by the physical data block number."""
+    """Project logical groups onto typed fields, or use legacy physical blocks."""
     block_mk: tuple[int, int]
     data_layout: Layout
     scale_bits: int
     codec: str
     swizzle: Swizzle | None = None
+    scale: PlaneLayout | None = None
+    bias: PlaneLayout | None = None
+    mode: Literal["block", "offset", "scale_only"] = "block"
 
     def __post_init__(self):
         data = self.data_layout
-        if (not _positive(self.scale_bits, *self.block_mk) or self.scale_bits != 8
-                or (self.block_mk, data.unit_bits) !=
-                {"nvfp4": ((1, 16), 4), "mxfp8": ((1, 32), 8)}.get(self.codec)):
+        if (not isinstance(data, Layout) or not isinstance(self.block_mk, tuple)
+                or len(self.block_mk) != 2 or not _positive(self.scale_bits, *self.block_mk)
+                or self.swizzle is not None and not isinstance(self.swizzle, Swizzle)):
             raise ValueError("invalid block scale format")
-        if data.shape.rank != 2 or data.shape.dims[1] % self.block_mk[1] or not data.is_injective():
+        bm, bk = self.block_mk
+        if (data.shape.rank != 2 or data.shape.dims[0] % bm or data.shape.dims[1] % bk
+                or not data.is_injective()):
             raise ValueError("invalid scale plane")
-        ComposedLayout(data, self.swizzle or Swizzle(0, 0, 0), data.unit_bits * self.block_mk[1])
+        if self.codec == "q4_g64":
+            if (self.block_mk != (1, 64) or data.unit_bits != 4 or self.scale_bits not in (16, 32)
+                    or self.mode not in ("offset", "scale_only")):
+                raise ValueError("invalid q4_g64 scale format")
+        elif (self.mode not in ("block", "scale_only") or self.scale_bits != 8
+              or (self.codec, self.block_mk, data.unit_bits) not in
+              (("nvfp4", (1, 16), 4), ("mxfp8", (1, 32), 8))):
+            raise ValueError("invalid block scale format")
+        if self.mode == "block" and self.scale is None and self.bias is None:
+            ComposedLayout(data, self.swizzle or Swizzle(0, 0, 0), data.unit_bits * bk)
+            return
 
-    def bit_offset(self, idx):
+        groups = data.size // (bm * bk)
+        scale, bias = self.scale, self.bias
+        if (self.mode == "offset") != (bias is not None):
+            raise ValueError("offset mode requires a bias plane and other modes forbid it")
+        for plane in ((scale, bias) if bias is not None else (scale,)):
+            if (not isinstance(plane, PlaneLayout) or plane.view.logical.size != groups
+                    or plane.view.base_layout.unit_bits != self.scale_bits or not plane.is_injective()
+                    or self.codec == "q4_g64" and plane.dtype not in ("f16", "bf16", "f32")):
+                raise ValueError("invalid metadata plane")
+        if bias is not None:
+            if scale.dtype != bias.dtype:
+                raise ValueError("scale and bias dtypes differ")
+            if scale.storage == bias.storage and not _disjoint_fields(scale, bias):
+                raise ValueError("overlapping scale and bias")
+
+    def plane_bit_offset(self, idx: int, role: str = "scale") -> int:
+        if role not in ("scale", "bias") or role == "bias" and self.bias is None:
+            raise ValueError("unknown or absent metadata plane")
+        if self.scale is not None:
+            if type(idx) is not int or not 0 <= idx < self.data_layout.size:
+                raise ValueError("layout index out of bounds")
+            bm, bk = self.block_mk
+            k = self.data_layout.shape.dims[1]
+            row, col = divmod(idx, k)
+            group = (row // bm) * (k // bk) + col // bk
+            return (self.scale if role == "scale" else self.bias).bit_offset(group)
         a = self.data_layout.bit_offset(idx)
         block_bits = self.data_layout.unit_bits * self.block_mk[1]
         return (self.swizzle(a) if self.swizzle else a) // block_bits * self.scale_bits
+
+    def bit_offset(self, idx: int) -> int:
+        return self.plane_bit_offset(idx)
 
 
 def nvfp4_tile_bytes(rows, k, *, aligned=True):
@@ -536,9 +641,10 @@ def dequant_mma_ref(a, codes, codec, scales=None, *, layout=None):
         else:
             w = e4m3(x)
             scale, group = np.where(s == 255, np.nan, np.exp2(s.astype(float) - 127)), 32
-        if w.shape[1] % group or s.size * group != w.size:
-            raise ValueError("incorrect scale count")
-        w = w * np.repeat(scale, group).reshape(w.shape)
+        if layout is None or layout.scale is None:
+            if w.shape[1] % group or s.size * group != w.size:
+                raise ValueError("incorrect scale count")
+            w = w * np.repeat(scale, group).reshape(w.shape)
     else:
         raise ValueError("unknown operand codec")
     if layout is not None:
@@ -547,6 +653,11 @@ def dequant_mma_ref(a, codes, codec, scales=None, *, layout=None):
         data = layout.data_layout
         addresses = (layout.swizzle(i) if layout.swizzle else i for i in data.bit_offsets())
         w = w.ravel()[[i // data.unit_bits for i in addresses]].reshape(data.shape.dims)
+        if layout.scale is not None:
+            indices = [layout.scale.bit_offset(i) // 8 for i in range(data.size // group)]
+            if max(indices) >= s.size:
+                raise ValueError("incorrect scale count")
+            w = w * np.repeat(scale[indices], group).reshape(w.shape)
     return a @ w.T
 
 

@@ -33,6 +33,7 @@ _RULES = {"kv_ring": "ring_wrap", "kv_linear": "append", "conv_hist": "tree_path
           "cursor": "overwrite", "rng": "overwrite", "sequence_length": "advance_length",
           "index_raw": "index_tail_prefix",
           "index_blocks": "index_complete_prefix", "delta_state": "delta_rank1_prefix"}
+_Q4_DTYPES = ("float16", "fp16", "float32", "f32", "bf16", "bfloat16")
 _ROLES = {"none", "dense_w8a8", "dense_q4", "moe_nvfp4_gu", "moe_nvfp4_down",
           "moe_mxfp8_gu", "moe_mxfp8_down", "qkv_split_ogate", "lm_head", "embedding", "ple_table"}
 _MODES = {
@@ -252,12 +253,13 @@ def _weights(packs):
         for w in pack.weights:
             require(type(w) is WeightSpec and w.read_only is True, "weights must be read-only")
             require(_name(w.name) and w.name not in weights and _shape(w.shape)
-                    and w.codec in _CODECS and w.repack_role in _ROLES and w.placement in ("device", "host_ram")
+                    and w.codec in _CODECS and w.placement in ("device", "host_ram")
+                    and (w.repack_role in _ROLES or w.codec == "q4_g64" and w.repack_role == "scale_only")
                     and (w.alias_group == "" or _name(w.alias_group)), "invalid or duplicate weight")
             if w.codec in ("nvfp4", "mxfp8"):
                 scale = block_scale_dtype(w.codec, w.scale_dtype)
             else:
-                require(w.scale_dtype in ("float32", "float16", "bf16", "bfloat16", "fp8_e4m3fn", "f32"),
+                require(w.scale_dtype in (*_Q4_DTYPES, "fp8_e4m3fn"),
                         "invalid scale dtype")
                 scale = _ALIASES.get(w.scale_dtype, w.scale_dtype)
             for allocation in (w.name, w.alias_group or w.name):
@@ -270,7 +272,7 @@ def _weights(packs):
                 require(w.shape[-1] * 128**2 < 2**31, "int32 accumulation overflow")
                 require(w.scale_dtype in ("float32", "f32"), "unsupported W8A8 scale type")
             if w.codec == "q4_g64":
-                require(w.scale_dtype in ("float16", "float32", "f32"), "unsupported Q4 scale type")
+                require(w.scale_dtype in _Q4_DTYPES, "unsupported Q4 scale type")
             weights[w.name], owners[w.name] = w, pack.pack_id
             reserved.update((w.name, w.alias_group))
     for w in weights.values():
@@ -762,6 +764,11 @@ def _linear(node, attrs, weights, vocab):
     require(args and all(len(w.shape) == 2 and w.codec == attrs["codec"]
                          and w.shape[-1] == args[0].shape[-1] for w in args),
             "invalid Linear matrix or codec")
+    # Generic Linear uses the DSL affine layout. Raw BF16 metadata needs a
+    # declared repack role so it cannot be interpreted as IEEE half.
+    if attrs["codec"] == "q4_g64":
+        require(all(w.repack_role != "none" or w.scale_dtype not in ("bf16", "bfloat16")
+                    for w in args), "BF16 Q4 Linear requires an explicit repack role")
     require(tuple(w.shape[0] for w in args) in ((sum(segments),), segments),
             "Linear matrices must cover the declared segments")
     widths = tuple(t.shape[-1] for t in node.outputs)
@@ -1364,7 +1371,7 @@ _NATIVE_PACKS = {
 }
 
 
-def _weight_plane_bytes(shape, codec, scale_dtype):
+def _weight_plane_bytes(shape, codec, scale_dtype, *, scale_only=False):
     """Minimum payloads for independently stored planes in ABI order."""
     rows, width = prod(shape[:-1]), shape[-1]
     count = rows * width
@@ -1372,7 +1379,7 @@ def _weight_plane_bytes(shape, codec, scale_dtype):
         return ((rows + 63) // 64 * 64 * width, rows * 4)
     if codec == "q4_g64":
         groups = count // 64 * DTYPE_BYTES[scale_dtype]
-        return (count // 2, groups, groups)
+        return (count // 2, groups) if scale_only else (count // 2, groups, groups)
     if codec == "nvfp4":
         return (count // 2, count // 16, shape[0] * 4)
     if codec == "mxfp8":
@@ -1416,13 +1423,14 @@ def _partition_sizes(plan, slots, weights):
                 if codec in ("nvfp4", "mxfp8"):
                     block_scale_dtype(codec, dtype)
                 else:
-                    require(dtype in _DTYPES and (codec != "q4_g64" or dtype in ("f32", "float32", "fp16", "float16")),
+                    require(dtype in _DTYPES and (codec != "q4_g64" or dtype in _Q4_DTYPES),
                             "invalid weight partition")
                 records.append((int(lo), int(hi), codec, dtype))
                 part = (*shape[:dim], int(hi) - cursor, *shape[dim+1:])
                 group = {"q4_g64": 64, "nvfp4": 16, "w4a8": 16, "mxfp8": 32}.get(codec, 1)
                 require(part[-1] % group == 0, "invalid partition group")
-                planes = _weight_plane_bytes(part, codec, dtype)
+                planes = _weight_plane_bytes(part, codec, dtype,
+                                             scale_only=weights[name].repack_role == "scale_only")
                 size += sum(planes[:2] if codec == "nvfp4" else planes)
                 cursor = int(hi)
             entry = f"({shape}, StratifiedPartition(weight_name={name!r}, axis={axis!r}, spans={tuple(records)}))"
@@ -1445,8 +1453,16 @@ def _verify_weight_slots(plan, slots, mutable):
         first = weights[sources[0]]
         codec = first.codec
         shape = (sum(weights[key].shape[0] for key in sources), *first.shape[1:])
-        sizes = _weight_plane_bytes(shape, codec, first.scale_dtype)
         planes = tuple(name + suffix for suffix in _WEIGHT_PLANES.get(codec, ()))
+        scale_only = codec == "q4_g64" and first.repack_role == "scale_only"
+        if codec == "q4_g64":
+            require(not scale_only or planes[2] not in slots, f"unexpected Q4 bias for {name}")
+            require(name + ".codes" not in slots and name + ".global_scale" not in slots,
+                    f"unexpected Q4 plane for {name}")
+            if scale_only or (planes[2] not in slots and planes[0] in slots and planes[1] in slots):
+                scale_only = True
+                planes = planes[:2]
+        sizes = _weight_plane_bytes(shape, codec, first.scale_dtype, scale_only=scale_only)
         if any(key in slots for key in planes):
             require(name not in slots and all(key in slots and key not in mutable for key in planes),
                     f"missing or writable weight plane for {name}")
