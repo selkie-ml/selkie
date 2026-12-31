@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="site/assets/selkie-hero-g4.webp" alt="Selkie" width="720">
+  <img src="site/assets/og-card.png" alt="Selkie — Compile & serve models across Metal 4, CUDA, ROCm, and TPU" width="840">
 </p>
 <p align="center">
   <a href="https://selkie-ml.org">selkie-ml.org</a> ·
