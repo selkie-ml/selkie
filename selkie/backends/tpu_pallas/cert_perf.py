@@ -127,14 +127,14 @@ def _opt_abba_pairs(arch, interpret):
     m, k, n = 512, 4096, 4096
     dense = tuple(rng.integers(-128, 128, s, dtype=np.int8) for s in ((m, k), (n, k)))
     yield ("w8a8_dense_512x4096x4096", 2 * m * k * n, 0.,
-           ("opt_256x512x512", partial(w8a8_dense, **opts), dense),
+           ("opt_256x512x512", partial(w8a8_dense, tile_m=256, tile_n=512, tile_k=512, **opts), dense),
            ("base_64x128x128", partial(w8a8_dense, tile_m=64, tile_n=128, tile_k=128, **opts), dense))
 
     # 2. w8a8_dense 128x4096x4096 split_k=2: new (128,256,512) vs old (64,128,128)
     m2 = 128
     dense2 = (dense[0][:m2], dense[1])
     yield ("w8a8_dense_128x4096x4096_sk2", 2 * m2 * k * n, 0.,
-           ("opt_128x256x512_sk2", partial(w8a8_dense, split_k=2, **opts), dense2),
+           ("opt_128x256x512_sk2", partial(w8a8_dense, split_k=2, tile_m=128, tile_n=256, tile_k=512, **opts), dense2),
            ("base_64x128x128_sk2", partial(w8a8_dense, split_k=2, tile_m=64, tile_n=128, tile_k=128, **opts), dense2))
 
     # 3. flash_attn_fp8_kv S=8192: new tile_kv=512 vs old tile_kv=128 (uint8 FP8 KV)
@@ -144,15 +144,15 @@ def _opt_abba_pairs(arch, interpret):
     codes = raw.astype(jnp.float8_e4m3fn)
     fp8_args = (q, *codes.view(np.uint8))
     yield ("flash_attn_fp8_s8192_tile512_vs_128", 4 * q.size * length, 1e-4,
-           ("opt_tile_kv_512", partial(flash_attn_fp8_kv, **opts), fp8_args),
+           ("opt_tile_kv_512", partial(flash_attn_fp8_kv, tile_kv=512, **opts), fp8_args),
            ("base_tile_kv_128", partial(flash_attn_fp8_kv, tile_kv=128, **opts), fp8_args))
 
     # 4. flash_attn_fp8_kv S=8192: FP8 (uint8, tile_kv=512) vs BF16 (tile_kv=256)
     bf_kv = tuple((x.astype(np.float32) / scale).astype(jnp.bfloat16)
                   for x, scale in zip(codes, (16, 32)))
     yield ("flash_attn_fp8_vs_bf16_s8192", 4 * q.size * length, 1e-4,
-           ("fp8_u8_t512", partial(flash_attn_fp8_kv, **opts), fp8_args),
-           ("bf16_t256", partial(flash_attn_fp8_kv, **opts), (q, *bf_kv)))
+           ("fp8_u8_t512", partial(flash_attn_fp8_kv, tile_kv=512, **opts), fp8_args),
+           ("bf16_t256", partial(flash_attn_fp8_kv, tile_kv=256, **opts), (q, *bf_kv)))
 
     # 5. chunked_gated_deltanet M=2048 H=4 D=128: optimized chunked vs recurrent
     md, hd, dd = 2048, 4, 128

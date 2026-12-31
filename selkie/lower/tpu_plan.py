@@ -5,7 +5,6 @@ from math import ceil, prod
 from .._schedule import Schedule
 from ..algebra.layout import check_memory_bounds, tpu_dense_vmem_bytes
 from ..contracts import require
-from ..codegen import schedule_program
 from ..dsl import _tensor_bytes as _bytes
 from ..ir import LastTileWins, TensorSpec
 from ..model_sim import weight_nbytes
@@ -15,10 +14,10 @@ from ..sim import SelkieSim, TpuStage
 from ..verifier import verify_static_isolation
 from ..verifier_core import _verification_scope
 from .hw_solver import _visit_dependencies
-from .glue import build_glue_plan
 from .physical_ir import LaunchPolicy, PhysicalPlan, encoder_windows, verify_launch_policies
 from .tpu_ir import TpuExecutionPlan, TpuKernelLaunch
-from .tpu_schedule import TpuSchedule, load_tpu_v1
+from .tpu_schedule import (TpuSchedule, fused_w8a8_rows, load_tpu_v1, moe_panel_tiles,
+                           resident_moe_buffers, resident_moe_bytes)
 
 
 def auto_fuse_tpu_model(spec, *, profile=None, overlay=None, prefusion=None, cost_guided=True,
@@ -43,8 +42,17 @@ def lower_tpu_model(model, profile, choices=(), *, registry=None) -> PhysicalPla
     require(type(choices) is tuple, "expected immutable schedule choices")
     d = table.mxu_dim
     if not choices:
+        defaults = {}
+        for group in _groups(ops, {op.op_id: LaunchPolicy() for op in ops}):
+            if len(group) > 1:
+                carrier, dot = group
+                streams = sum(t.shape[-1] for t in dot.outputs) // sum(dict(dot.attrs)["segments"])
+                defaults[dot.op_id] = fused_w8a8_rows(
+                    model.max_batch * model.max_verify_m * streams, carrier.outputs[0].shape[-1],
+                    d, d, table, profile.tpu.mosaic_limit_bytes - 1)
+
         def default_choice(op):
-            tm = 8
+            tm = defaults.get(op.op_id, 8)
             if op.op is OpKind.GroupedMoE:
                 attrs = dict(op.attrs)
                 routes = model.max_batch * model.max_verify_m * attrs["K"]
@@ -145,6 +153,7 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy, *
     vpu = write // 2
     if selection:
         program, = selection.programs
+        from ..codegen import schedule_program
         physical = schedule_program(program, profile.key.arch.removeprefix("tpu_"))
         family = selection.candidate.family
         tm, buffers = physical.target.tile[0], 1
@@ -181,6 +190,9 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy, *
         if len(group) > 1:
             reduction = "vmem_fuse"
             phases += ("max_abs_bits", "quantize_int8", "mxu")
+            if tm > 8 and n > tn and choice.split_k == 1 and load_tpu_v1(profile).arch == "v6e":
+                reduction_axes = 2
+                phases += ("reuse_carrier",)
             vpu += 4 * rows * k
         if choice.split_k > 1:
             partials = rows*n*4*choice.split_k
@@ -240,27 +252,49 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy, *
         weight_bytes = ceil(weight_bytes * active / attrs["E"])
         require(tm in raw_tiles(d), "unsupported raw MoE tile_m")
         f = attrs["f"]
-        row_tiles = capacity_tiles(routes, attrs["E"], tm)
-        grid = (row_tiles, ceil(2*f/d), ceil(model.d_model/d))
-        # Each projection writes padded FP32 rows while its BF16 input
-        # remains live. The two projections reuse the same workspace.
-        padded_rows = row_tiles * tm
-        width = grid[2] * d
-        gate = grid[1] * d
-        hidden = ceil(f/d) * d
-        scratch += 4 * (routes + row_tiles) + padded_rows * max(
-            2*width + 4*gate, 4*gate + 2*hidden, 2*hidden + 4*width)
-        intermediate = padded_rows * (2*width + 4*gate + 2*hidden + 4*width)
-        read += intermediate
-        write += intermediate
+        codec, width = attrs["codec"], model.d_model
+        resident = None
+        # Small raw projections do not warrant padding into a resident MXU bank.
+        if (width >= d and codec in ("q4_g64", "nvfp4", "bf16") and not attrs["fused_conv"]
+                and not attrs["gate_cap"] and not attrs["up_cap"]):
+            bn, bk = moe_panel_tiles(load_tpu_v1(profile).arch, codec, 2*f, width, True)
+            if 2*f <= bn and f <= bk:
+                resident = resident_moe_buffers(rows, attrs["E"], width, bn, bk, codec)
         reduction_axes = 1
-        blocks = ((tm, d), (d, d), (8, d))
-        live = buffers*(6*tm*d + 4*8*d) + 4*tm*d + 6*d*d
+        basis = "bf16"
+        if resident:
+            blocks = resident
+            tm, tn, tk = blocks[0][0], bn, bk
+            grid, buffers = (1,), 2
+            itemsize = 2 if codec == "bf16" else 4
+            live = resident_moe_bytes(blocks, codec)
+            panels = ceil(width/bk) + ceil(width/bn)
+            weight_bytes = active * panels * prod(blocks[2][1:]) * itemsize
+            ops = 2 * active * panels * tm * bn * bk
+            scratch = prod(blocks[1]) * 4
+            read += scratch
+            write += scratch
+            phases += ("packed_moe_swiglu_vmem", "gate_up", "swiglu", "down")
+        else:
+            # Raw ragged projections reuse the same workspace. Each expert
+            # rounds independently, keeping BF16 input and FP32 output live.
+            row_tiles = capacity_tiles(routes, attrs["E"], tm)
+            grid = (row_tiles, ceil(2*f/d), ceil(width/d))
+            padded_rows = row_tiles * tm
+            width = grid[2] * d
+            gate = grid[1] * d
+            hidden = ceil(f/d) * d
+            scratch = 4 * (routes + row_tiles) + padded_rows * max(
+                2*width + 4*gate, 4*gate + 2*hidden, 2*hidden + 4*width)
+            intermediate = padded_rows * (2*width + 4*gate + 2*hidden + 4*width)
+            read += intermediate
+            write += intermediate
+            blocks = ((tm, d), (d, d), (8, d))
+            live = buffers*(6*tm*d + 4*8*d) + 4*tm*d + 6*d*d
+            ops = 6 * padded_rows * hidden * width
+            phases += ("group_routes", "gate_up", "swiglu", "down", "inverse_route")
         check_memory_bounds(live, configured=caps.mosaic_limit_bytes,
                             architecture=load_tpu_v1(profile).max_vmem_limit_bytes)
-        basis = "bf16"
-        ops = 6 * row_tiles * tm * ceil(f/d)*d * ceil(model.d_model/d)*d
-        phases += ("group_routes", "gate_up", "swiglu", "down", "inverse_route")
         if policy.routing:
             phases += (choice.route_mode,)
         vpu += routes * (5*f + model.d_model)
@@ -343,6 +377,7 @@ def lower_tpu_execution_plan(model, profile, choices=(), *, policies=None, regis
                     for op, deps in zip(ops, _visit_dependencies(ops, states), strict=True)}
     selections = {}
     if glue:
+        from .glue import build_glue_plan
         plan = build_glue_plan(model)
         by_id = {op.op_id: op for op in ops}
         require(all(p == LaunchPolicy() for p in policies.values()), "glue requires default policies")

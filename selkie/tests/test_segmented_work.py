@@ -172,7 +172,8 @@ def test_raw_pallas_route_positions_and_tile_override(monkeypatch):
     ids = (np.arange(66, dtype=np.int32) % 64).reshape(33, 2)
     observed = []
 
-    def project(routed, weights, active, rows, *args):
+    def project(routed, weights, active, rows, *args, pipeline_dma):
+        assert pipeline_dma
         observed.append((rows, active.size, routed.shape[0]))
         return routed
 

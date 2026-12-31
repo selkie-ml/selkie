@@ -1,7 +1,9 @@
 """Episode-scoped execution of the closed TPU kernel catalog."""
 from contextlib import contextmanager
+from functools import lru_cache
 
 import jax
+import numpy as np
 
 from ...lower.tpu_plan import verify_tpu_execution_plan
 from ...lower.tpu_schedule import load_tpu_v1
@@ -10,6 +12,28 @@ from .emit import emit
 from .host_ple import HostPleTable
 from .kernels.primitives import lower_to_tpu_mlir
 from .wipe import TpuEpisodeWiper
+
+
+def _compile_kernel(launch, arch, interpret, static):
+    # The per-runner cache scopes the executable to one device profile.
+    # JAX specializes this callable on argument pytrees, shapes, dtypes and sharding.
+    options = {key: value for key, _, value in static}
+    return jax.jit(emit(launch, arch=arch, interpret=interpret, **options))
+
+
+def _host_indices(x):
+    # Keep invalid host paths and expert IDs invalid when jit narrows to i32.
+    if isinstance(x, jax.Array):
+        return x
+    x = np.asarray(x)
+    if not x.size:
+        return x.astype(np.int32)
+    if x.dtype.kind not in "iu" or x.itemsize <= 4:
+        return x
+    live = x <= np.iinfo(np.int32).max
+    if not np.issubdtype(x.dtype, np.unsignedinteger):
+        live &= x >= -1
+    return np.where(live, x.astype(np.int32), np.int32(-2))
 
 
 class TpuBackendRunner:
@@ -26,6 +50,7 @@ class TpuBackendRunner:
         self.interpret = interpret
         self.host_ple = host_ple
         self.wiper = TpuEpisodeWiper()
+        self._compiled = lru_cache(maxsize=128)(_compile_kernel)
         self._active = self._round = self._host_failed = False
 
     @property
@@ -82,11 +107,27 @@ class TpuBackendRunner:
 
     def run(self, launch, *args, **options):
         self._require_active()
-        fn = emit(launch, arch=self.arch, interpret=self.interpret, **options)
         # A pre-repeat journal may return the original input key. Preserve
         # borrowed inputs, including those already registered by the caller.
         borrowed = {id(x) for x in jax.tree.leaves((args, options))}
-        outputs = fn(*args)
+        family = getattr(launch, "family", launch)
+        if family in ("commit_delta", "ragged_gmm_moe"):
+            key = "path" if family == "commit_delta" else "ids"
+            if len(args) >= 3:
+                args = (*args[:2], _host_indices(args[2]), *args[3:])
+            elif key in options:
+                options[key] = _host_indices(options[key])
+        if isinstance(options.get("parents"), list):
+            options["parents"] = tuple(options["parents"])
+        static, operands = [], {}
+        for key, value in sorted(options.items()):
+            if key in ("active_m", "path") or any(hasattr(x, "dtype") for x in jax.tree.leaves(value)):
+                operands[key] = value
+            else:
+                # Include types so e.g. True cannot reuse a verified split_k=1.
+                static.append((key, type(value), value))
+        fn = self._compiled(launch, self.arch, self.interpret, tuple(static))
+        outputs = fn(*args, **operands)
         self.own(tuple(x for x in jax.tree.leaves(outputs) if id(x) not in borrowed))
         return outputs
 

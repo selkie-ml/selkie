@@ -21,7 +21,18 @@ from ...target import CounterSample, SkuFingerprint, SkuFingerprintMismatch
 
 __all__ = ("normalize_xprof_op", "parse_xprof_trace", "decode_xspace_pb",
            "capture_live_xprof_trace", "extract_host_stall_summary", "deduplicate_xprof_events",
-           "xprof_non_overlapping_us", "xprof_to_counter_samples", "tpu_compiled_sample")
+           "xprof_non_overlapping_us", "xprof_to_counter_samples", "tpu_compiled_sample",
+           "MIN_RATE_DEVICE_DURATION_PS", "summarize_sustained_xprof_metrics")
+
+MIN_RATE_DEVICE_DURATION_PS = 1_000.
+
+
+def _async_marker(name):
+    # XSpace often prints the complete HLO, including names of operands.
+    # Match the instruction itself. copy-start can be longer than 1 ns.
+    op = name.split("=", 1)[0].strip().lstrip("%")
+    return re.search(r"(?:^|[./_-])(?:copy|async|all-reduce|all-gather|reduce-scatter|"
+                     r"collective-permute|all-to-all)[-_](?:start|done)(?:[.\d]*)$", op, re.I) is not None
 
 
 def _number(entry, *keys):
@@ -77,6 +88,7 @@ def _duration_us(entry):
         (("total_time_us", "totalTimeUs", "duration_us", "gpu_us"), 1),
         (("duration_ps", "durationPs"), 1e6),
         (("duration_ns", "durationNs"), 1e3),
+        (("device_duration_ps",), 1e6),
     ):
         duration = _number(entry, *keys)
         if duration is not None and duration > 0:
@@ -143,7 +155,23 @@ def normalize_xprof_op(
     write_bytes = _number(entry, "hbm_bytes_written", "write_bytes")
     read = _number(entry, "hbm_read_gbs")
     write = _number(entry, "hbm_write_gbs")
-    total = _number(entry, "memory_bandwidth_gbs")
+    total = _number(entry, "memory_bandwidth_gbs", "dram_bw_gbs")
+    # Trillium exports device work and time separately. Event duration
+    # can include other activity, so prefer the device interval for rates.
+    ps = _number(entry, "device_duration_ps")
+    if not ps or ps <= 0:
+        ps = gpu_us * 1e6
+    model = _count(entry, "model_flops", "modelFlops")
+    work = _count(entry, "flops") if (_number(entry, "flops") or 0) > 0 else model or 0
+    accessed = _count(entry, "bytes_accessed", "total_bytes_accessed")
+    mxu = _percent(entry, "mxu_utilization_pct", "flop_utilization_pct", "tensor_unit_pct")
+    peak = _number(entry, "peak_teraflops_per_second")
+    derive = ps >= MIN_RATE_DEVICE_DURATION_PS and not _async_marker(name)
+    if derive and mxu is None and peak and peak > 0 and work:
+        mxu = min(100., 100. * (work / ps) / peak)
+    if derive and total is None and accessed is not None:
+        rate = (accessed / ps) * 1e3
+        total = rate if isfinite(rate) else None
     if read is None and write is None and total is not None:
         if read_bytes is not None and write_bytes is not None and read_bytes + write_bytes > 0:
             read = total * (read_bytes / (read_bytes + write_bytes))
@@ -154,6 +182,13 @@ def normalize_xprof_op(
     eff_flush = int(_number(entry, "flush_bytes") or 0)
     eff_pif = entry.get("per_iter_flush", False)
     extra_metrics = []
+    if ps != gpu_us * 1e6:
+        extra_metrics.append(("device_duration_ps", ps))
+    hbm_peak = _number(entry, "peak_hbm_bw_gigabytes_per_second")
+    if hbm_peak and hbm_peak > 0:
+        extra_metrics.append(("peak_hbm_bw_gbs", hbm_peak))
+        if total is not None:
+            extra_metrics.append(("dram_bw_pct", min(100., 100. * total / hbm_peak)))
     for key in ("device_id", "tpu_core_id"):
         val = _number(entry, key)
         if val is not None:
@@ -168,15 +203,13 @@ def normalize_xprof_op(
         working_set_bytes=eff_ws, graph_working_set_bytes=eff_gws,
         flush_bytes=eff_flush, per_iter_flush=eff_pif,
         dispatch_count=int(entry.get("occurrences", entry.get("dispatch_count", 1))),
-        expected_ops=_count(entry, "flops", "model_flops", "modelFlops") or 0,
-        model_flops=_count(entry, "model_flops", "modelFlops"),
-        bytes_accessed=_count(entry, "bytes_accessed", "total_bytes_accessed"),
+        expected_ops=work, model_flops=model, bytes_accessed=accessed,
         raw_bytes_accessed=_count(entry, "raw_bytes_accessed"),
         bound_by=_bound(entry),
         copy_overhead_pct=_percent(entry, "copy_overhead_pct", "hlo_copy_overhead_pct", "copy_pct"),
         compulsory_read_bytes=int(read_bytes or 0), compulsory_write_bytes=int(write_bytes or 0),
         dram_read_gbs=read, dram_write_gbs=write, dram_bw_gbs=total,
-        tensor_unit_pct=_percent(entry, "mxu_utilization_pct", "flop_utilization_pct"),
+        tensor_unit_pct=mxu,
         alu_f32_pct=_percent(entry, "vpu_utilization_pct"),
         scratchpad_bw_gbs=_number(entry, "vmem_bw_gbs"),
         vmem_spill_gbs=_number(entry, "vmem_spill_gbs"),
@@ -192,15 +225,90 @@ def normalize_xprof_op(
     )
 
 
+def summarize_sustained_xprof_metrics(records, *, min_duration_us=1., peak_hbm_gbs=None, top_n=10):
+    """Duration-weighted leaf-op samples, not wall time of overlapping streams.
+
+    Byte totals and time use the same set of ops with byte counters. MXU
+    weighting uses ops with utilization counters. Omit async markers and
+    flag and exclude physically impossible bandwidth samples when calibrated.
+    """
+    if (not isfinite(min_duration_us) or min_duration_us < 0 or top_n < 0
+            or peak_hbm_gbs is not None and (not isfinite(peak_hbm_gbs) or peak_hbm_gbs <= 0)):
+        raise ValueError("invalid sustained counter window")
+    floor = max(min_duration_us, MIN_RATE_DEVICE_DURATION_PS / 1e6)
+    count = short = markers = above = total_bytes = 0
+    durations, active, bandwidth, mxu = [], [], [], []
+    for op in records:
+        count += 1
+        us = dict(op.extra_vendor_metrics).get("device_duration_ps", op.gpu_us * 1e6) / 1e6
+        if us < floor:
+            short += 1
+            continue
+        if _async_marker(op.op_name):
+            markers += 1
+            continue
+        info = dict(op_name=op.op_name, duration_us=us)
+        if op.tensor_unit_pct is not None:
+            mxu.append(dict(info, tensor_unit_pct=op.tensor_unit_pct))
+        rate = op.dram_bw_gbs
+        byte_rate = op.bytes_accessed / (us * 1000) if op.bytes_accessed is not None else None
+        if rate is None:
+            rate = byte_rate
+        if peak_hbm_gbs and max(rate or 0, byte_rate or 0) > peak_hbm_gbs:
+            above += 1
+            continue
+        if rate is not None:
+            bandwidth.append(dict(info, dram_bw_gbs=rate, bytes_accessed=op.bytes_accessed))
+        if byte_rate is not None:
+            total_bytes += op.bytes_accessed
+            durations.append(us)
+            if op.bytes_accessed > 0:
+                active.append(us)
+    duration = fsum(durations)
+    active_us = fsum(active)
+    mxu_us = fsum(x["duration_us"] for x in mxu)
+    bandwidth.sort(key=lambda x: -x["dram_bw_gbs"])
+    mxu.sort(key=lambda x: -x["tensor_unit_pct"])
+    return dict(op_count=count, filtered_sub_floor_count=short, filtered_async_count=markers,
+                above_peak_count=above, min_duration_us=floor, total_duration_us=duration,
+                total_bytes_accessed=total_bytes,
+                sustained_dram_bw_gbs=total_bytes / (duration * 1000) if duration else None,
+                leaf_active_dram_bw_gbs=total_bytes / (active_us * 1000) if active_us else None,
+                duration_filtered_peak_dram_bw_gbs=bandwidth[0]["dram_bw_gbs"] if bandwidth else None,
+                weighted_tensor_unit_pct=fsum(x["duration_us"] * x["tensor_unit_pct"]
+                                              for x in mxu) / mxu_us if mxu else None,
+                max_tensor_unit_pct=mxu[0]["tensor_unit_pct"] if mxu else None,
+                top_bw_ops=bandwidth[:top_n], top_mxu_ops=mxu[:top_n])
+
+
 def _metadata(table, item):
     key = item.get("metadata_id", item.get("metadataId"))
     return table.get(str(key), table.get(key, {}))
+
+
+def _stat_values(fields, stats):
+    if isinstance(fields, Mapping):
+        return fields
+    values = {}
+    for stat in fields:
+        key = stat.get("name") or _metadata(stats, stat).get("name")
+        for field, value in stat.items():
+            if key and (field == "value" or field.endswith(("_value", "Value"))):
+                if field in ("refValue", "ref_value"):
+                    value = stats.get(str(value), stats.get(value, {})).get("name")
+                values[key] = value
+                break
+    return values
 
 
 def _events(plane):
     """Resolve per-plane metadata IDs in decoded XSpace protobuf JSON."""
     names = plane.get("event_metadata", plane.get("eventMetadata", {}))
     stats = plane.get("stat_metadata", plane.get("statMetadata", {}))
+    # Device limits may be shared by all events on a plane.
+    limits = _stat_values(plane.get("stats", ()), stats)
+    peaks = {k: limits[k] for k in ("peak_teraflops_per_second", "peak_hbm_bw_gigabytes_per_second")
+             if k in limits}
     plane_name = str(plane.get("name", ""))
     plane_core = None
     if plane_name.lower().startswith("/device:tpu:"):
@@ -209,13 +317,7 @@ def _events(plane):
             plane_core = int(suffix)
     for line in plane.get("lines", [plane]):
         for event in line.get("events", ()):
-            # XSpace can include instantaneous markers with zero or omitted duration.
-            dur = _number(event, "duration_ps", "durationPs", "duration_ns", "durationNs",
-                          "self_time_us", "selfTimeUs", "total_time_us", "totalTimeUs",
-                          "duration_us", "gpu_us")
-            if dur is None or dur <= 0:
-                continue
-            row = dict(event)
+            row = {**peaks, **event}
             # XLine offsets are relative to the line's timestamp. Keep integer
             # picoseconds until the common plane origin has been subtracted.
             offset = _count(event, "offset_ps", "offsetPs")
@@ -225,18 +327,13 @@ def _events(plane):
             row.setdefault("name", _metadata(names, event).get("name"))
             if plane_core is not None:
                 row.setdefault("tpu_core_id", plane_core)
-            fields = row.pop("stats", ())
-            if isinstance(fields, Mapping):
-                row.update(fields)
-            else:
-                for stat in fields:
-                    key = stat.get("name") or _metadata(stats, stat).get("name")
-                    for field, value in stat.items():
-                        if key and (field == "value" or field.endswith(("_value", "Value"))):
-                            if field in ("refValue", "ref_value"):
-                                value = stats.get(str(value), stats.get(value, {})).get("name")
-                            row[key] = value
-                            break
+            row.update(_stat_values(row.pop("stats", ()), stats))
+            # Skip instantaneous markers, accepting device-only timed ops.
+            dur = _number(row, "duration_ps", "durationPs", "duration_ns", "durationNs",
+                          "self_time_us", "selfTimeUs", "total_time_us", "totalTimeUs",
+                          "duration_us", "gpu_us")
+            if (dur or 0) <= 0 and (_number(row, "device_duration_ps") or 0) <= 0:
+                continue
             if row.get("name") or row.get("hlo_op"):
                 yield _capture_evidence(line, row)
 
@@ -564,6 +661,8 @@ def _plane(data):
             table = plane["event_metadata" if field == 4 else "stat_metadata"]
             key, meta = _metadata_entry(value, field == 4)
             table[key] = meta
+        elif field == 6 and wire == 2:
+            plane.setdefault("stats", []).append(_stat(value))
     # XLA can share static op stats across many occurrences of the same event.
     for line in plane["lines"]:
         for event in line["events"]:
@@ -586,7 +685,7 @@ def decode_xspace_pb(data: bytes) -> dict:
 
 def capture_live_xprof_trace(
     fn, *args, trace_root="/dev/shm", op_name=None, capture_mode="in_situ_whole_graph",
-    warmup_iters=1, profile_iters=3, perturbation_pct: float | None = None, buffer_rotation_fn=None,
+    warmup_iters=1, profile_iters=3, perturbation_pct: float | None = None, buffer_rotation_fn=None, include_metadata=False,
 ) -> dict:
     """Fence each call, retain only TPU counter records, and remove all raw traces."""
     root = Path(trace_root)
@@ -600,6 +699,7 @@ def capture_live_xprof_trace(
 
     directory = Path(tempfile.mkdtemp(dir=root, prefix="selkie_xprof_"))
     planes, records, errors = [], [], []
+    metadata = []
     host_planes = []
     non_overlapping_us = {}
     total_bytes = 0
@@ -630,6 +730,11 @@ def capture_live_xprof_trace(
             for plane in space["planes"]:
                 name = plane["name"]
                 planes.append(name)
+                if include_metadata:
+                    metadata.append(dict(plane=name, **{
+                        key: sorted({item["name"] for item in plane[key].values() if "name" in item})
+                        for key in ("event_metadata", "stat_metadata")
+                    }))
                 if name.lower().startswith("/host:"):
                     host_planes.append(plane)
                 if name.lower().startswith("/device:tpu:"):
@@ -647,4 +752,5 @@ def capture_live_xprof_trace(
                 tier="tier1_diagnostic", diagnostic_only=True, capture_mode=capture_mode,
                 buffer_rotated=buffer_rotation_fn is not None, perturbation_pct=perturbation_pct,
                 non_overlapping_us=non_overlapping_us,
-                host_stall_summary=extract_host_stall_summary(host_planes))
+                host_stall_summary=extract_host_stall_summary(host_planes),
+                **({"metadata": metadata} if include_metadata else {}))

@@ -11,7 +11,8 @@ import pytest
 from selkie.algebra.layout import check_memory_bounds, tpu_dense_vmem_bytes
 from selkie.backends.tpu_pallas.kernels import repack_q4 as q4
 from selkie.lower.atom_repack import build_atom_spec, repack_into, unpack_into
-from selkie.lower.tpu_schedule import load_tpu_v1, resolve_vmem_limit
+from selkie.lower.tpu_schedule import (load_tpu_v1, moe_panel_tiles, packed_panel_rows,
+                                       resident_moe_buffers, resident_moe_bytes, resolve_vmem_limit)
 from selkie.numeric import bf16_fence_np
 
 
@@ -123,6 +124,8 @@ def _host_functions(module, names):
                           ShapeDtypeStruct=Shape, core=SimpleNamespace(Tracer=type))
     env = dict(np=np, jax=jax, dataclass=dataclass, _checked_f16_bits=q4._checked_f16_bits,
                resolve_vmem_limit=resolve_vmem_limit, load_tpu_v1=load_tpu_v1,
+               moe_panel_tiles=moe_panel_tiles, packed_panel_rows=packed_panel_rows,
+               resident_moe_buffers=resident_moe_buffers, resident_moe_bytes=resident_moe_bytes,
                tpu_dense_vmem_bytes=tpu_dense_vmem_bytes, check_memory_bounds=check_memory_bounds,
                tile_size=lambda arch: 256 if arch == "v6e" else 128)
     exec(compile(tree, module, "exec"), env)
@@ -133,7 +136,7 @@ def _host_functions(module, names):
 def moe():
     return _host_functions("ragged_gmm_moe", {
         "PackedTpuMoeWeights", "_round_up", "_weights_vmem_limit", "_weight_shape",
-        "_fill_panels", "pack_moe_weights_tpu",
+        "_fill_panels", "_packed_vmem_bytes", "pack_moe_weights_tpu",
     })
 
 
@@ -201,13 +204,15 @@ def test_dense_reservation_and_compiler_limits():
         with pytest.raises(ValueError, match="VMEM"):
             dense.resolve_w8a8_tiles(8, 128, 128, vmem_budget=budget, **opts)
     assert "32 << 20" not in _source("ragged_gmm_moe")
-    for module, name, count in (("ragged_gmm_moe", "_weights_vmem_limit", 3),
-                                ("w8a8_dense", "resolve_vmem_limit", 2)):
-        tree = ast.parse(_source(module))
-        limits = [kw.value for call in ast.walk(tree) if isinstance(call, ast.Call)
-                  and getattr(call.func, "attr", None) == "CompilerParams"
-                  for kw in call.keywords if kw.arg == "vmem_limit_bytes"]
-        assert len(limits) == count and all(node.func.id == name for node in limits)
+    tree = ast.parse(_source("ragged_gmm_moe"))
+    limits = [kw.value for call in ast.walk(tree) if isinstance(call, ast.Call)
+              and getattr(call.func, "attr", None) == "CompilerParams"
+              for kw in call.keywords if kw.arg == "vmem_limit_bytes"]
+    assert len(limits) == 5 and all(node.func.id == "_weights_vmem_limit" for node in limits)
+    compiler = {}
+    dense._resolve_tiles(8, 128, 128, False, "v6e", 8, 128, 128, 1, size,
+                         scaled=False, compiler_options=compiler)
+    assert compiler == {"vmem_limit_bytes": resolve_vmem_limit("v6e")}
 
 
 def test_fp32_down_projection():
@@ -222,8 +227,8 @@ def test_fp32_down_projection():
         if name == "_project_packed_tpu":
             assert ast.unparse(out) == "out_dtype"
             assert "out_dtype = jnp.float32 if weights.dn_shape is not None" in code
-            assert "a_lo.astype(out_dtype)" in code and "acc_hi[...].astype(out_dtype)" in code
-            assert code.count("vmem((2, 4, 8, bn), out_dtype)") == 2
+            assert "acc[f].astype(out_dtype)" in code
+            assert "vmem((2, fragments, 4, 8, bn), out_dtype)" in code
         else:
             assert ast.unparse(out) == "jnp.float32"
             if name == "_project_fused_unrolled_tpu":

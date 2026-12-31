@@ -11,6 +11,7 @@ from selkie.autodiff import (
 from selkie.lower.sharding import valid as valid_sharding
 from selkie.ops import OpKind
 from selkie.train_sim import _graph_fingerprint, _layout, _Ref
+from .kernels.flash_attn_train import flash_attn_train, flash_train_live_bytes
 
 
 def _partition(shape, bucket, plan):
@@ -123,6 +124,8 @@ def _program(graph, remat, sharding, arch):
     tape = []
     for op in graph.forward_ops:
         attrs = dict(op.attrs)
+        if op.op.value == "GQAAttention" and sharding.cp > 1:
+            attrs["context_parallel"] = True
         if not available.issuperset(op.inputs):
             raise ValueError(f"unsupported JAX training input for {op.op.value}")
         if "features" in op.inputs:
@@ -160,16 +163,19 @@ def _program(graph, remat, sharding, arch):
 
 def build_jax_training_step(graph: TrainingGraph, remat: RematPlan, sharding: ShardingPlan,
                             *, arch="v6e", interpret=True, mesh=None, return_counts=False,
-                            router_prices=None):
+                            router_prices=None, use_flash_train="auto"):
     """Build step(params, tokens, labels, features=None, *, fjepa=None).
 
     The step returns loss and gradients, plus detached expert mass when
     return_counts=True. Pass FJEPAStep or a mapping of its fields (for JIT).
     Pass router_prices as a mapping of checkpoint balancer.bias names to
     frozen expert vectors. Omitting the mapping initializes prices to zero.
+    Auto selects fast 512x512 attention for eligible v6e device steps.
+    use_flash_train=True selects compensated BF16. Pass "bf16_fast" for
+    single-pass BF16 or "fp32" for the strict dot path.
     """
     return _build_step(_program(graph, remat, sharding, arch), interpret, mesh, return_counts,
-                       router_prices)
+                       router_prices, use_flash_train=use_flash_train)
 
 
 def hybrid_optimizer_step_jax(params, grads, opt_state, opt_cfg, counts=None, *,
@@ -199,10 +205,14 @@ def emit_jax_training_module(graph: TrainingGraph, remat: RematPlan, sharding: S
 _PE6_COEFFS = {_PE6_COEFFS!r}
 _CONTROLS = {_CONTROLS!r}
 PROGRAM = {program!r}
+{inspect.getsource(flash_train_live_bytes)}
+{inspect.getsource(flash_attn_train)}
 {runtime}
 
-def build_jax_training_step(*, interpret=True, mesh=None, return_counts=False, router_prices=None):
-    return _build_step(PROGRAM, interpret, mesh, return_counts, router_prices)
+def build_jax_training_step(*, interpret=True, mesh=None, return_counts=False, router_prices=None,
+                            use_flash_train="auto"):
+    return _build_step(PROGRAM, interpret, mesh, return_counts, router_prices,
+                       use_flash_train=use_flash_train)
 
 
 def HybridOptimizer(params, grads, opt_state=None, counts=None, *, loss=0., lr=None, mesh=None):
@@ -212,13 +222,13 @@ def HybridOptimizer(params, grads, opt_state=None, counts=None, *, loss=0., lr=N
 
 
 def train_step(params, tokens, labels, opt_state=None, counts=None, *, features=None,
-               fjepa=None, interpret=True, mesh=None, router_prices=None):
+               fjepa=None, interpret=True, mesh=None, router_prices=None, use_flash_train="auto"):
     """Use the last accepted update for phase and caller-supplied lagged whitening."""
     if PROGRAM["fjepa"]:
         fjepa = _fjepa_inputs(fjepa)
         fjepa.setdefault("completed", (opt_state or {{}}).get("step", 0))
     step = build_jax_training_step(interpret=interpret, mesh=mesh, return_counts=counts is None,
-                                   router_prices=router_prices)
+                                   router_prices=router_prices, use_flash_train=use_flash_train)
     loss, grads, *measured = step(params, tokens, labels, features, fjepa=fjepa)
     if counts is None:
         counts = measured[0]
@@ -473,7 +483,8 @@ def _signed_ids(ids):
     return ids.astype(jnp.int32)
 
 
-def _build_step(program, interpret, mesh, return_counts=False, router_prices=None):
+def _build_step(program, interpret, mesh, return_counts=False, router_prices=None, *,
+                use_flash_train="auto"):
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec
@@ -489,7 +500,8 @@ def _build_step(program, interpret, mesh, return_counts=False, router_prices=Non
                 gathers[k] = NamedSharding(mesh, PartitionSpec(*compute))
     if router_prices:
         raise ValueError("external router prices are unsupported")
-    tape = program["tape"]
+    tape = [(*op[:4], dict(op[4], use_flash_train=use_flash_train, arch=program["arch"]))
+            if op[0] == "GQAAttention" else op for op in program["tape"]]
     last = {k: i for i, op in enumerate(tape) for k in op[1]}
     last["loss"] = len(tape)
     keep = set(program["checkpoints"])
@@ -576,7 +588,7 @@ def _rotate(x):
     return (y.reshape(-1, 128) * jnp.asarray(sign / math.sqrt(128), x.dtype)).reshape(x.shape)
 
 
-def _rotary(x, pos, d, theta=10000., scaling=1., interleaved=False):
+def _rope_tables(pos, d, theta, scaling):
     import jax.numpy as jnp
 
     freq = theta ** (-jnp.arange(0, d, 2) / d)
@@ -586,13 +598,98 @@ def _rotary(x, pos, d, theta=10000., scaling=1., interleaved=False):
         freq *= ramp + (1 - ramp) / factor
     else:
         freq /= scaling
-    phase = pos[..., None, None] * freq
-    c, s = jnp.cos(phase), jnp.sin(phase)
+    phase = pos[..., None] * freq
+    return jnp.cos(phase), jnp.sin(phase)
+
+
+def precompute_rope_tables(t, d, theta=10000., scaling=1.):
+    """One [T,D/2] cosine/sine pair shared by Q, K and their transposes."""
+    import jax.numpy as jnp
+
+    if t < 1 or d < 2 or d % 2:
+        raise ValueError("expected positive length and even rotary width")
+    return _rope_tables(jnp.arange(t, dtype=jnp.float32), d, theta, scaling)
+
+
+def _rotary(x, pos, d, theta=10000., scaling=1., interleaved=False, *, inverse=False):
+    import jax.numpy as jnp
+
+    c, s = _rope_tables(pos[..., None], d, theta, scaling)
+    if inverse:
+        s = -s
     if interleaved:
-        u, v = x[..., ::2], x[..., 1::2]
-        return jnp.stack((u*c - v*s, u*s + v*c), -1).reshape(x.shape)
+        u, v = x[..., :d:2], x[..., 1:d:2]
+        y = jnp.stack((u*c - v*s, u*s + v*c), -1).reshape(*x.shape[:-1], d)
+        return jnp.concatenate((y, x[..., d:]), -1)
     u, v = x[..., :d//2], x[..., d//2:d]
     return jnp.concatenate((u*c - v*s, u*s + v*c, x[..., d:]), -1)
+
+
+def rope_neox_pallas(x, cos, sin, *, inverse=False, interpret=False,
+                     interleaved=False, use_pallas=True, tile=128):
+    """Rotate [...,T,H,D] or flattened [B*T,H,D] using fixed tables."""
+    import jax
+    import jax.numpy as jnp
+
+    t, half = cos.shape
+    d = 2*half
+    if (x.ndim < 3 or sin.shape != cos.shape or not t or not half
+            or d > x.shape[-1] or x.shape[-3] % t):
+        raise ValueError("incompatible rotary tables, sequence or head width")
+    h = x.shape[-2]
+    if not (use_pallas and not interleaved and d == x.shape[-1] == 128
+            and tile in (64, 128, 256) and t % tile == 0 and h in (8, 16, 32)
+            and x.dtype in (jnp.float32, jnp.bfloat16)):
+        a = x.reshape(-1, t, h, x.shape[-1])
+        c, s = cos[:, None], sin[:, None]
+        if inverse:
+            s = -s
+        if interleaved:
+            u, v = a[..., :d:2], a[..., 1:d:2]
+        else:
+            u, v = a[..., :half], a[..., half:d]
+        y = jnp.stack((u*c - v*s, u*s + v*c), -1 if interleaved else -2)
+        y = y.reshape(*a.shape[:-1], d)
+        if d < x.shape[-1]:
+            y = jnp.concatenate((y, a[..., d:]), -1)
+        return y.astype(x.dtype).reshape(x.shape)
+
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    # Full 128-lane moves avoid materializing either 64-lane half in HBM.
+    def kernel(src, cr, sr, dest):
+        a = src[...].astype(jnp.float32)
+        other = pltpu.roll(a, 64, axis=2)
+        s = sr[...][:, None, :]
+        dest[...] = (a * cr[...][:, None, :] + other * (-s if inverse else s)).astype(x.dtype)
+
+    a = x.reshape(-1, t, h, d)
+    spec = pl.BlockSpec((None, tile, h, d), lambda b, i: (b, i, 0, 0))
+    trig = pl.BlockSpec((tile, d), lambda b, i: (i, 0))
+    c = jnp.concatenate((cos, cos), -1).astype(jnp.float32)
+    s = jnp.concatenate((-sin, sin), -1).astype(jnp.float32)
+    return pl.pallas_call(
+        kernel, grid=(len(a), t//tile), in_specs=(spec, trig, trig), out_specs=spec,
+        out_shape=jax.ShapeDtypeStruct(a.shape, x.dtype), interpret=interpret,
+        name="rope_neox_bwd" if inverse else "rope_neox_fwd",
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel")),
+    )(a, c, s).reshape(x.shape)
+
+
+def fused_rope_vjp(x, cos, sin, **opts):
+    """Transpose the fixed rotation by negating sine, saving no activations."""
+    import jax
+
+    def rotate(a, c, s):
+        return rope_neox_pallas(a, c, s, **opts)
+
+    def backward(tables, dy):
+        return rope_neox_pallas(dy, *tables, inverse=True, **opts), None, None
+
+    apply = jax.custom_vjp(rotate)
+    apply.defvjp(lambda a, c, s: (rotate(a, c, s), (c, s)), backward)
+    return apply(x, cos, sin)
 
 
 def _conv_train(x, ws, a, dynamic=None):
@@ -625,7 +722,55 @@ def _conv_train(x, ws, a, dynamic=None):
     return jax.nn.silu(y) if a.get("act") == "silu" else y
 
 
-def _gqa(xs, a, mask=True):
+def _window_gqa(q, k, v, heads, window, tile, *, remat=True, bf16_matmul=False):
+    """Map chronological queries over local KV halos, optionally replaying blocks in reverse AD."""
+    import jax
+    import jax.numpy as jnp
+
+    b, h, t, d = q.shape
+    tile = min(tile, t // 2)
+    tail = -t % tile
+    halo = window - 1
+    span = tile + halo
+
+    def pad(x, left):
+        return jnp.pad(x, ((0, 0), (0, 0), (left, tail), (0, 0)))
+
+    q, k, v = pad(q, 0), pad(k, halo), pad(v, halo)
+    lane = jnp.arange(span)
+    lag = jnp.arange(tile)[:, None] + halo - lane
+    band = (lag >= 0) & (lag < window)
+
+    def dot(lhs, rhs):
+        if not bf16_matmul:
+            return lhs @ rhs
+        return jax.lax.dot_general(
+            lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16),
+            (((3,), (2,)), ((0, 1), (0, 1))),
+            precision=jax.lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
+
+    def block(start):
+        query = jax.lax.dynamic_slice_in_dim(q, start, tile, axis=2)
+        key, value = (jax.lax.dynamic_slice_in_dim(x, start, span, axis=2)[:, heads]
+                      for x in (k, v))
+        live = band & (lane + start >= halo)
+        # Keep both contractions and their transposes free of masked NaNs.
+        # A genuinely selected bad token still poisons the corresponding row.
+        valid = jnp.all(jnp.isfinite(key) & jnp.isfinite(value), axis=-1)
+        bad = jnp.any(live & ~valid[..., None, :], axis=-1)
+        key = jnp.where(valid[..., None], key, 0.)
+        value = jnp.where(valid[..., None], value, 0.)
+        scores = dot(query, key.swapaxes(-2, -1)) / math.sqrt(d)
+        probs = jax.nn.softmax(jnp.where(live, scores, -jnp.inf))
+        result = dot(probs, value)
+        return jnp.where(bad[..., None], jnp.nan, result)
+
+    y = jax.lax.map(jax.checkpoint(block) if remat else block, jnp.arange(0, t, tile))
+    return y.transpose(1, 0, 3, 2, 4).reshape(b, t + tail, h*d)[:, :t]
+
+
+def _gqa(xs, a, mask=True, *, bounded=True, q_tile=256, remat=True, bf16_matmul=False,
+         use_flash_train="auto", k_tile=128, interpret=False, arch="v6e", native_bf16=False):
     import jax
     import jax.numpy as jnp
 
@@ -633,6 +778,28 @@ def _gqa(xs, a, mask=True):
     h, d = a["H"], a["HD"]
     q, k, v = (y.reshape(b, t, -1, d).swapaxes(1, 2) for y in xs[:3])
     heads = jnp.arange(h) // (h // a["KV"])
+    window = a.get("window")
+    auto = use_flash_train in (None, "auto")
+    if auto:
+        use_flash_train = (arch == "v6e" and not interpret and t >= 512 and bounded
+                           and (not window or type(window) is int and window > 0)
+                           and flash_train_live_bytes(512, 512, d) < 48 << 20)
+    if (use_flash_train and mask is True and not any(a.get(key) for key in
+            ("rel", "sinks", "o_gate", "context_parallel"))
+            and all(x.dtype in (jnp.float32, jnp.bfloat16) for x in (q, k, v))):
+        if auto:
+            q_tile, k_tile, bf16_matmul = 512, 512, "bf16_fast"
+        elif isinstance(use_flash_train, str):
+            bf16_matmul = use_flash_train
+        y = flash_attn_train(q, k, v, window=window or None, q_tile=q_tile, k_tile=k_tile,
+                             interpret=interpret, bf16_matmul=bf16_matmul,
+                             **({"native_bf16": True} if native_bf16 else {}))
+        return y.swapaxes(1, 2).reshape(b, t, h*d)
+    if (bounded and mask is True and type(window) is int and 0 < window < t
+            and not any(a.get(key) for key in ("rel", "sinks", "o_gate", "context_parallel"))):
+        if type(q_tile) is not int or q_tile < 1:
+            raise ValueError("expected a positive query tile")
+        return _window_gqa(q, k, v, heads, window, q_tile, remat=remat, bf16_matmul=bf16_matmul)
     pos = jnp.arange(t)
     lag = pos[:, None] - pos
     scores = (q @ k[:, heads].swapaxes(-2, -1)) / math.sqrt(d)
@@ -686,29 +853,329 @@ def _training_arrays(*args):
     return tuple(jnp.asarray(a, dtype) for a in args)
 
 
-def rms_projection_vjp(x, norm_w, proj_w, *, eps=1e-6, interpret=True):
+def _softcap_slope(z, limit):
+    import jax.numpy as jnp
+
+    if not limit:
+        return z, 1.
+    u = jnp.tanh(z / limit)
+    return limit * u, 1 - u * u
+
+
+def fused_swiglu_bwd(gate, up, dh, *, gate_cap=0., up_cap=0.):
+    """Differentiate cap(gate) * sigmoid(gate) * cap(up) without a saved activation."""
+    import jax
+
+    gate, up, dh = _training_arrays(gate, up, dh)
+    sig = jax.nn.sigmoid(gate)
+    a, da = _softcap_slope(gate, gate_cap)
+    b, db = _softcap_slope(up, up_cap)
+    return dh * b * sig * (da + a * (1 - sig)), dh * a * sig * db
+
+
+def _swiglu_bwd_pallas(gate, up, dh, *, gate_cap=0., up_cap=0., interpret=False):
+    """Optional aligned two-output epilogue for standalone large SwiGLU panels."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+
+    if (gate.ndim != 2 or gate.shape != up.shape or up.shape != dh.shape
+            or gate.shape[0] % 32 or gate.shape[1] % 256
+            or jnp.result_type(gate, up, dh) == jnp.float64):
+        return fused_swiglu_bwd(gate, up, dh, gate_cap=gate_cap, up_cap=up_cap)
+
+    def kernel(a, b, g, da, db):
+        da[...], db[...] = fused_swiglu_bwd(a[...], b[...], g[...],
+                                           gate_cap=gate_cap, up_cap=up_cap)
+
+    spec = pl.BlockSpec((32, 256), lambda i, j: (i, j))
+    output = jax.ShapeDtypeStruct(gate.shape, jnp.float32)
+    return pl.pallas_call(kernel, grid=(gate.shape[0] // 32, gate.shape[1] // 256),
+                          in_specs=(spec,) * 3, out_specs=(spec, spec),
+                          out_shape=(output, output), interpret=interpret)(gate, up, dh)
+
+
+def _rms_stats(rows, eps):
+    import jax
+    import jax.numpy as jnp
+
+    inv = jax.lax.rsqrt(jnp.mean(rows * rows, -1, keepdims=True) + eps)
+    return rows * inv, inv
+
+
+def fused_rmsnorm_residual_bwd(x, norm_w, dy, *, d_residual=None, eps=1e-6):
+    """Recompute the normalization after widening the input, including the square."""
+    x, norm_w, dy = _training_arrays(x, norm_w, dy)
+    if (x.ndim < 1 or norm_w.shape != x.shape[-1:] or dy.shape != x.shape or eps <= 0
+            or (d_residual is not None and d_residual.shape != x.shape)):
+        raise ValueError("invalid RMSNorm gradient shape or epsilon")
+    dx, ds, _ = _rms_bwd(x, norm_w, dy, eps)
+    return (dx if d_residual is None else dx + d_residual), ds
+
+
+def _rms_bwd(x, norm_w, dy, eps):
+    import jax.numpy as jnp
+
+    unit, inv = _rms_stats(x, eps)
+    du = dy * norm_w
+    dx = (du - unit * jnp.mean(du * unit, axis=-1, keepdims=True)) * inv
+    return dx, jnp.sum(dy * unit, axis=tuple(range(x.ndim - 1))), unit
+
+
+def fused_rope_bwd(dy, pos, head_dim=None, *, theta=10000., scaling=1., interleaved=False):
+    """Transpose a fixed-angle rotation without saving the primal or trig tables."""
+    dy, = _training_arrays(dy)
+    d = dy.shape[-1] if head_dim is None else head_dim
+    if not 0 < d <= dy.shape[-1] or d % 2:
+        raise ValueError("expected an even rotary dimension within the head")
+    return _rotary(dy, pos, d, theta, scaling, interleaved, inverse=True)
+
+
+def can_fuse_tpu_dual_gemm(m, k, n, *, dtype_bytes=2, tile_m=256, tile_k=256, tile_n=256,
+                           vmem_budget_bytes=16 << 20, arch="v6e", split_k=1,
+                           allow_unverified=False):
+    """Cost one K-column owner. Only the dW slab grows with problem size.
+
+    Live Trillium v6e paired ABBA (Pass 2) falsified the shared-dY Pallas
+    dual-GEMM across 512..4096 shapes (0.197x-0.924x vs XLA separate GEMMs),
+    so default admission returns eligible=False unless allow_unverified=True.
+    """
+    tm, tk, tn = tile_m, tile_k, tile_n
+    if any(type(v) is not int or v <= 0 for v in (tm, tk, tn, split_k, dtype_bytes)):
+        raise ValueError("expected positive integer tiles, split count and operand width")
+    # Count useful work against the full MXU blocks occupied by every tile,
+    # including ragged problem edges and tiles smaller than one MXU.
+    padded = math.prod(math.ceil(size / tile) * math.ceil(tile / 256) * 256
+                       for size, tile in ((m, tm), (k, tk), (n, tn)))
+    fill = m * n * k / padded if min(m, n, k) > 0 else 0.
+    inputs = 2 * dtype_bytes * (tm * tn + tm * tk + tn * tk)
+    live = inputs + 4 * (tm + n) * tk
+    # Hypothetical dW partials would each be written and reread. Never emit them.
+    partial = 0 if split_k == 1 else 2 * split_k * n * k * 4
+    reason = "eligible"
+    if arch not in ("v6e", "tpu_v6e", "tpu_v6e_1"):
+        reason = "unsupported architecture"
+    elif split_k != 1 or partial:
+        reason = "split_k would require partials"
+    elif live > vmem_budget_bytes:
+        reason = "VMEM budget exceeded"
+    elif fill < 1.:
+        reason = "incomplete MXU tiles"
+    elif dtype_bytes not in (2, 4):
+        reason = "unsupported operand width"
+    geometry_eligible = reason == "eligible"
+    if geometry_eligible and not allow_unverified:
+        reason = "xla_separate_faster_on_v6e"
+    return dict(eligible=reason == "eligible", geometry_eligible=geometry_eligible,
+                reason=reason, split_k=split_k,
+                partial_rw_bytes=partial, live_vmem_bytes=live, mxu_fill_ratio=fill)
+
+
+def fused_linear_dx_dw_pallas(dy, x, w, *, tile_m=256, tile_k=256, tile_n=256,
+                              vmem_budget_bytes=16 << 20, arch="v6e", interpret=False,
+                              split_k=1, allow_unverified=False):
+    """Backward of X @ W.T. One program per K tile owns both complete reductions.
+
+    Default calls fall back to separate XLA GEMMs because Pass 2 measured the
+    Pallas dual-GEMM at 0.197x-0.924x on live Trillium v6e. Pass
+    allow_unverified=True to invoke the Pallas path directly.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+
+    dy, x, w = map(jnp.asarray, (dy, x, w))
+    if (x.ndim != 2 or w.ndim != 2 or x.shape[1] != w.shape[1]
+            or dy.shape != (x.shape[0], w.shape[0])):
+        raise ValueError("expected dY[M,N], X[M,K], W[N,K]")
+    m, k = x.shape
+    n = w.shape[0]
+    tm, tk, tn = tile_m, tile_k, tile_n
+    if not (dy.dtype == x.dtype == w.dtype == jnp.bfloat16):
+        dy, x, w = _training_arrays(dy, x, w)
+    plan = can_fuse_tpu_dual_gemm(m, k, n, dtype_bytes=x.dtype.itemsize, arch=arch, split_k=split_k,
+                                  tile_m=tm, tile_k=tk, tile_n=tn, vmem_budget_bytes=vmem_budget_bytes,
+                                  allow_unverified=allow_unverified)
+    precision = lax.Precision.DEFAULT if x.dtype == jnp.bfloat16 else lax.Precision.HIGHEST
+    acc_dtype = jnp.result_type(x.dtype, jnp.float32)
+
+    def dot(a, b):
+        return jnp.dot(a, b, precision=precision, preferred_element_type=acc_dtype)
+
+    if not plan["eligible"]:
+        return dot(dy, w), dot(dy.T, x)
+
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    mt, nt = m // tm, n // tn
+
+    def kernel(g, a, b, dx, dw, gb, ab, bb, dx_acc, dw_acc, gs, xs, ws, out_sem):
+        col = pl.ds(pl.program_id(0) * tk, tk)
+
+        def copy_x(i):
+            return pltpu.make_async_copy(a.at[pl.ds(i * tm, tm), col], ab.at[i & 1], xs.at[i & 1])
+
+        def panel(t, wait):
+            i, j = lax.div(t, jnp.int32(nt)), lax.rem(t, jnp.int32(nt))
+            slot = t & 1
+            rows = pl.ds(j * tn, tn)
+            for op in (pltpu.make_async_copy(g.at[pl.ds(i * tm, tm), rows], gb.at[slot], gs.at[slot]),
+                       pltpu.make_async_copy(b.at[rows, col], bb.at[slot], ws.at[slot])):
+                op.wait() if wait else op.start()
+
+        copy_x(jnp.int32(0)).start()
+        panel(jnp.int32(0), False)
+
+        def row(i, _):
+            @pl.when(i + 1 < mt)
+            def prefetch_x():
+                copy_x(i + 1).start()
+
+            copy_x(i).wait()
+            dx_acc[...] = jnp.zeros((tm, tk), jnp.float32)
+
+            def visit(j, _):
+                t = i * nt + j
+
+                @pl.when(t + 1 < mt * nt)
+                def prefetch():
+                    panel(t + 1, False)
+
+                panel(t, True)
+                grad = gb[t & 1]
+                dx_acc[...] = dx_acc[...] + dot(grad, bb[t & 1])
+                rows = pl.ds(j * tn, tn)
+                old = lax.cond(i == 0, lambda: jnp.zeros((tn, tk), jnp.float32),
+                               lambda: dw_acc[rows, :])
+                dw_acc[rows, :] = old + dot(grad.T, ab[i & 1])
+
+            lax.fori_loop(0, nt, visit, None)
+            store = pltpu.make_async_copy(dx_acc, dx.at[pl.ds(i * tm, tm), col], out_sem)
+            store.start()
+            store.wait()
+
+        lax.fori_loop(0, mt, row, None)
+        store = pltpu.make_async_copy(dw_acc, dw.at[:, col], out_sem)
+        store.start()
+        store.wait()
+
+    vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
+    hbm = pl.BlockSpec(memory_space=pl.ANY)
+    scratch = (vmem((2, tm, tn), x.dtype), vmem((2, tm, tk), x.dtype), vmem((2, tn, tk), x.dtype),
+               vmem((tm, tk), jnp.float32), vmem((n, tk), jnp.float32),
+               dma((2,)), dma((2,)), dma((2,)), dma)
+    return pl.pallas_call(
+        kernel, name="linear_dx_dw", grid=(k // tk,), interpret=interpret,
+        in_specs=(hbm,) * 3, out_specs=(hbm,) * 2, scratch_shapes=scratch,
+        out_shape=(jax.ShapeDtypeStruct(x.shape, jnp.float32), jax.ShapeDtypeStruct(w.shape, jnp.float32)),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",),
+                                              vmem_limit_bytes=vmem_budget_bytes),
+    )(dy, x, w)
+
+
+def _training_dot(fast):
+    """Two-dimensional MXU contractions with a single rounding at each input."""
+    import jax
+    import jax.numpy as jnp
+
+    if not fast:
+        return lambda a, b: a @ b
+
+    def dot(a, b):
+        return jax.lax.dot_general(
+            a.astype(jnp.bfloat16), b.astype(jnp.bfloat16), (((1,), (0,)), ((), ())),
+            precision=jax.lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
+    return dot
+
+
+def training_linear_vjp(x, weight, *, bf16_matmul=False):
+    """Control both operands of the two gradient dots as well as the primal."""
+    import jax
+    import jax.numpy as jnp
+
+    fast = (bf16_matmul in (True, "bf16_fast") and
+            jnp.result_type(jnp.float32, x, weight) == jnp.float32)
+    if not fast:
+        x, weight = _training_arrays(x, weight)
+    dot = _training_dot(fast)
+    x_dtype, w_dtype = x.dtype, weight.dtype
+
+    def forward(a, w):
+        if fast:
+            a, w = a.astype(jnp.bfloat16), w.astype(jnp.bfloat16)
+        return dot(a, w.T), (a, w)
+
+    def backward(saved, dy):
+        a, w = saved
+        dx, dw = dot(dy, w), dot(dy.T, a)
+        return (dx if dx.dtype == x_dtype else dx.astype(x_dtype),
+                dw if dw.dtype == w_dtype else dw.astype(w_dtype))
+
+    @jax.custom_vjp
+    def apply(a, w):
+        return forward(a, w)[0]
+
+    apply.defvjp(forward, backward)
+    y = apply(x.reshape(-1, x.shape[-1]), weight)
+    return y.reshape(*x.shape[:-1], weight.shape[0])
+
+
+def _rms_project_inputs(x, norm_w, weight, bf16_matmul):
+    """Keep native weights narrow. Master weights receive FP32 gradients."""
+    import jax.numpy as jnp
+
+    fast = (bf16_matmul in (True, "bf16_fast") and
+            jnp.result_type(jnp.float32, x, norm_w, weight) == jnp.float32)
+    if fast:
+        return (*_training_arrays(x, norm_w), weight, True)
+    return (*_training_arrays(x, norm_w, weight), False)
+
+
+def rms_projection_vjp(x, norm_w, proj_w, *, eps=1e-6, interpret=True, fused_epilogue=True,
+                       bf16_matmul=False, native_bf16=False):
     """Apply RMSNorm and a shared, output-major linear projection."""
     import jax
     import jax.numpy as jnp
 
-    x, norm_w, proj_w = _training_arrays(x, norm_w, proj_w)
+    x, norm_w, proj_w, fast = _rms_project_inputs(x, norm_w, proj_w, bf16_matmul)
+    dot = _training_dot(fast)
+    w_dtype = proj_w.dtype
     if (norm_w.shape != x.shape[-1:] or proj_w.ndim != 2
             or proj_w.shape[1] != x.shape[-1] or eps <= 0):
         raise ValueError("invalid normalization or projection shape")
 
     def forward(rows, scale, weight):
-        inv = jax.lax.rsqrt(jnp.mean(rows * rows, -1, keepdims=True) + eps)
-        unit = rows * inv
-        return (unit * scale) @ weight.T, (unit, inv, scale, weight)
+        unit, inv = _rms_stats(rows, eps)
+        if fast and fused_epilogue:
+            lhs = (unit * scale).astype(jnp.bfloat16)
+            rhs = weight.astype(jnp.bfloat16)
+            out = dot(lhs, rhs.T)
+            return (out.astype(jnp.bfloat16) if native_bf16 else out), (rows, inv, scale, lhs, rhs)
+        saved = (rows, scale, weight) if fused_epilogue else (unit, inv, scale, weight)
+        out = dot(unit * scale, weight.T)
+        return (out.astype(jnp.bfloat16) if fast and native_bf16 else out), saved
 
     def backward(saved, dy):
+        if fast and fused_epilogue:
+            rows, inv, scale, lhs, rhs = saved
+            dy = dy.astype(jnp.bfloat16)
+            dh = dot(dy, rhs)
+            unit = rows * inv
+            du = dh * scale
+            dx = (du - unit * jnp.mean(du * unit, axis=-1, keepdims=True)) * inv
+            return dx, jnp.sum(dh * unit, axis=0), dot(dy.T, lhs).astype(w_dtype)
+        if fused_epilogue:
+            rows, scale, weight = saved
+            dx, ds, unit = _rms_bwd(rows, scale, dot(dy, weight), eps)
+            return dx, ds, dot(dy.T, unit * scale)
         unit, inv, scale, weight = saved
-        dh = dy @ weight
+        dh = dot(dy, weight)
         du = dh * scale
         radial = jnp.mean(du * unit, axis=-1, keepdims=True)
         dx = _training_panel("rms_projection_vjp", lambda u, g, r, s: (g - u * r) * s,
                              unit, du, radial, inv, interpret=interpret)
-        return dx, jnp.sum(dh * unit, axis=0), dy.T @ (unit * scale)
+        return dx, jnp.sum(dh * unit, axis=0), dot(dy.T, unit * scale).astype(w_dtype)
 
     @jax.custom_vjp
     def project(rows, scale, weight):
@@ -719,7 +1186,62 @@ def rms_projection_vjp(x, norm_w, proj_w, *, eps=1e-6, interpret=True):
     return result.reshape(*x.shape[:-1], proj_w.shape[0])
 
 
-def _routed_swiglu_vjp(x, gate_up, down, ids, gates, *, interpret=True, gate_cap=0., up_cap=0.):
+def fused_rms_gate_up_swiglu_vjp(x, norm_w, gate_up_w, *, eps=1e-6, gate_cap=0.,
+                                 up_cap=0., bf16_matmul=False, recompute_pair=False,
+                                 native_bf16=False):
+    """One pullback for the packed projection and capped SwiGLU epilogue."""
+    import jax
+    import jax.numpy as jnp
+
+    x, norm_w, gate_up_w, fast = _rms_project_inputs(x, norm_w, gate_up_w, bf16_matmul)
+    if (norm_w.shape != x.shape[-1:] or gate_up_w.ndim != 2 or gate_up_w.shape[0] % 2
+            or gate_up_w.shape[1] != x.shape[-1] or eps <= 0):
+        raise ValueError("invalid gate/up projection or normalization shape")
+    dot = _training_dot(fast)
+    carrier = jnp.bfloat16 if fast else x.dtype
+    w_dtype = gate_up_w.dtype
+
+    def project(lhs, weight):
+        return dot(lhs, weight.T).astype(carrier)
+
+    def forward(rows, scale, weight):
+        unit, inv = _rms_stats(rows, eps)
+        lhs = (unit * scale).astype(carrier)
+        weight = weight.astype(carrier)
+        pair = project(lhs, weight)
+        g, u = (a.astype(rows.dtype) for a in jnp.split(pair, 2, -1))
+        a, _ = _softcap_slope(g, gate_cap)
+        b, _ = _softcap_slope(u, up_cap)
+        out = a * jax.nn.sigmoid(g) * b
+        saved = (rows, inv, scale, lhs, weight, None if recompute_pair else pair)
+        return (out.astype(carrier) if native_bf16 else out), saved
+
+    def backward(saved, dy):
+        rows, inv, scale, lhs, weight, pair = saved
+        unit = rows * inv
+        if recompute_pair:
+            pair = project(lhs, weight)
+        g, u = jnp.split(pair, 2, -1)
+        grads = fused_swiglu_bwd(g, u, dy, gate_cap=gate_cap, up_cap=up_cap)
+        if fast:
+            grads = tuple(a.astype(jnp.bfloat16) for a in grads)
+        dp = jnp.concatenate(grads, -1)
+        dh = dot(dp, weight)
+        du = dh * scale
+        dx = (du - unit * jnp.mean(du * unit, axis=-1, keepdims=True)) * inv
+        return dx, jnp.sum(dh * unit, axis=0), dot(dp.T, lhs).astype(w_dtype)
+
+    @jax.custom_vjp
+    def apply(rows, scale, weight):
+        return forward(rows, scale, weight)[0]
+
+    apply.defvjp(forward, backward)
+    y = apply(x.reshape(-1, x.shape[-1]), norm_w, gate_up_w)
+    return y.reshape(*x.shape[:-1], gate_up_w.shape[0]//2)
+
+
+def _routed_swiglu_vjp(x, gate_up, down, ids, gates, *, interpret=True, gate_cap=0., up_cap=0.,
+                       fused_epilogue=True):
     """Grouped projections on stable expert runs. Never gather a weight bank per row."""
     import jax
     import jax.numpy as jnp
@@ -737,16 +1259,10 @@ def _routed_swiglu_vjp(x, gate_up, down, ids, gates, *, interpret=True, gate_cap
     def weight_grad(dy, activation, counts):
         return lax.ragged_dot_general(dy, activation, counts, dims)
 
-    def cap(z, limit):
-        if not limit:
-            return z, 1.
-        u = jnp.tanh(z / limit)
-        return limit * u, 1 - u * u
-
     def forward(x, w, wd, g, rows, counts):
         pair = lax.ragged_dot(x[rows], w.mT, counts)
         a, b = jnp.split(pair, 2, axis=-1)
-        hidden = cap(a, gate_cap)[0] * jax.nn.sigmoid(a) * cap(b, up_cap)[0]
+        hidden = _softcap_slope(a, gate_cap)[0] * jax.nn.sigmoid(a) * _softcap_slope(b, up_cap)[0]
         y = lax.ragged_dot(g * hidden, wd.mT, counts)
         out = jnp.zeros_like(x).at[rows].add(y)
         return out, (x, w, wd, g, rows, counts, None if top_k <= 2 else pair)
@@ -755,18 +1271,22 @@ def _routed_swiglu_vjp(x, gate_up, down, ids, gates, *, interpret=True, gate_cap
         x, w, wd, g, rows, counts, pair = saved
         if pair is None:
             pair = lax.ragged_dot(x[rows], w.mT, counts)
-        a, b = jnp.split(pair, 2, axis=-1)
-        sig = jax.nn.sigmoid(a)
-        a, slope_a = cap(a, gate_cap)
-        b, slope_b = cap(b, up_cap)
+        gate, up = jnp.split(pair, 2, axis=-1)
+        sig = jax.nn.sigmoid(gate)
+        a, slope_a = _softcap_slope(gate, gate_cap)
+        b, slope_b = _softcap_slope(up, up_cap)
         hidden = a * sig * b
         u = lax.ragged_dot(dy[rows], wd, counts)
         dg = jnp.sum(u * hidden, axis=-1, keepdims=True)
         ddown = weight_grad(dy[rows], g * hidden, counts)
         dh = g * u
-        da = _training_panel("swiglu_vjp", lambda a, b, s, dh, ds: dh * b * s * (ds + a * (1 - s)),
-                             a, b, sig, dh, slope_a, interpret=interpret)
-        dpair = jnp.concatenate((da, dh * a * sig * slope_b), axis=-1)
+        if fused_epilogue:
+            da, db = fused_swiglu_bwd(gate, up, dh, gate_cap=gate_cap, up_cap=up_cap)
+        else:
+            da = _training_panel("swiglu_vjp", lambda a, b, s, dh, ds: dh * b * s * (ds + a * (1 - s)),
+                                 a, b, sig, dh, slope_a, interpret=interpret)
+            db = dh * a * sig * slope_b
+        dpair = jnp.concatenate((da, db), axis=-1)
         dx = jnp.zeros_like(x).at[rows].add(lax.ragged_dot(dpair, w, counts))
         return dx, weight_grad(dpair, x[rows], counts), ddown, dg, None, None
 
@@ -887,14 +1407,27 @@ def gated_deltanet_vjp(state, q, k, v, log_decay, beta, *, chunk_c=16, interpret
     return delta(*_training_arrays(state, q, k, v, log_decay, beta))
 
 
-def tiled_linear_ce_vjp(h, w, targets, *, chunk_size=128, v_tile=256, softcap=0.,
-                        ignore_index=-100, bias=None, interpret=True):
-    """Mean online cross-entropy with a [V,D] weight, replaying one stripe/tile at a time."""
+def tiled_linear_ce_vjp(h, w, targets, *, chunk_size=1024, v_tile=1024, softcap=0.,
+                        ignore_index=-100, bias=None, interpret=True, panel_grad=False,
+                        matmul_mode="auto", save_logits=False, centered_bf16=False,
+                        bf16_dlogits=False):
+    """Online CE. Small BF16 grids expose independent vocab gradients to XLA.
+
+    True saves raw logits, "bf16" saves centered scores in half the space.
+    Both skip replay for single-tile vocabularies. FP64 audits stay full precision.
+    centered_bf16 rounds centered logits during recomputation as well.
+    bf16_dlogits shares one narrowed analytical gradient across dX and dW.
+    """
     import jax
     import jax.numpy as jnp
     from jax import lax
 
     h, w, bias = _training_arrays(h, w, jnp.zeros(w.shape[0], jnp.float32) if bias is None else bias)
+    if matmul_mode not in ("auto", "bf16_fast", "fp32"):
+        raise ValueError("invalid CE matmul mode")
+    fast = h.dtype == jnp.float32 and (matmul_mode == "bf16_fast" or
+                                      matmul_mode == "auto" and not interpret)
+    dot = _training_dot(fast)
     vocab, d = w.shape
     if not hasattr(targets, "dtype"):
         targets = np.asarray(targets)
@@ -904,9 +1437,15 @@ def tiled_linear_ce_vjp(h, w, targets, *, chunk_size=128, v_tile=256, softcap=0.
         raise ValueError("invalid CE geometry, softcap or labels")
     n = targets.size
     rows = min(n, chunk_size)
-    width = min(v_tile, (vocab + 1) // 2)
+    width = min(v_tile, vocab)
     stripes = (n + rows - 1) // rows
     tiles = (vocab + width - 1) // width
+    if save_logits not in (False, True, "bf16"):
+        raise ValueError("expected False, True or bf16 for save_logits")
+    compact = save_logits == "bf16" and h.dtype == jnp.float32
+    if save_logits and tiles != 1:
+        raise ValueError("save_logits requires a single vocabulary tile")
+    parallel = tiles == 1 or (fast and tiles <= 4 and not panel_grad)
     labels = jnp.pad(_signed_ids(targets).reshape(-1), (0, stripes * rows - n), constant_values=ignore_index)
     labels = labels.reshape(stripes, rows)
     count = jnp.maximum((labels != ignore_index).sum(), 1)
@@ -928,7 +1467,7 @@ def tiled_linear_ce_vjp(h, w, targets, *, chunk_size=128, v_tile=256, softcap=0.
             def update(i, carry):
                 peak, total, gold = carry
                 col = i * width + ids
-                raw = hidden @ ws[i].T + bs[i]
+                raw = dot(hidden, ws[i].T) + bs[i]
                 scores = softcap * jnp.tanh(raw / softcap) if softcap else raw
                 scores = jnp.where(col < vocab, scores, -jnp.inf)
                 next_peak = jnp.maximum(peak, scores.max(axis=1))
@@ -936,49 +1475,118 @@ def tiled_linear_ce_vjp(h, w, targets, *, chunk_size=128, v_tile=256, softcap=0.
                 gold += jnp.where(target[:, None] == col, scores, 0.).sum(1)
                 return next_peak, total, gold
 
-            zeros = jnp.zeros(rows, x.dtype)
-            peak, total, gold = lax.fori_loop(0, tiles, update, (zeros - jnp.inf, zeros, zeros))
+            if tiles == 1:
+                raw = dot(hidden, ws[0].T) + bs[0]
+                scores = softcap * jnp.tanh(raw / softcap) if softcap else raw
+                peak = scores.max(axis=1)
+                total = jnp.exp(scores - peak[:, None]).sum(1)
+                gold = jnp.where(target[:, None] == ids, scores, 0.).sum(1)
+            else:
+                zeros = jnp.zeros(rows, x.dtype)
+                state = (zeros - jnp.inf, zeros, zeros)
+                if parallel:
+                    for i in range(tiles):
+                        state = update(i, state)
+                else:
+                    state = lax.fori_loop(0, tiles, update, state)
+                peak, total, gold = state
             loss = (peak - gold) + jnp.log(total)
             loss = jnp.where((target >= 0) & (target < vocab), loss, jnp.nan)
-            return jnp.where(target == ignore_index, 0., loss), peak, total
+            result = jnp.where(target == ignore_index, 0., loss), peak, total
+            if compact:
+                # Center before rounding so replay cannot exponentiate a large
+                # positive rounding error. The primal loss remains FP32.
+                return (*result, (scores - peak[:, None]).astype(jnp.bfloat16))
+            return (*result, raw) if save_logits else result
 
-        loss, peak, total = lax.map(stripe, (xs, labels))
-        return loss.sum() / count, (x, weight, bias, peak, total, labels, count)
+        if parallel and stripes <= 4:
+            results = [stripe((xs[i], labels[i])) for i in range(stripes)]
+            loss, peak, total, *cached = map(jnp.stack, zip(*results))
+        else:
+            loss, peak, total, *cached = lax.map(stripe, (xs, labels))
+        return loss.sum() / count, (xs, ws, bs, peak, total, labels, count, *cached)
 
     def score_grad(raw, peak, total, one_hot, factor):
-        if softcap:
+        if compact:
+            centered = raw.astype(jnp.float32)
+            slope = (1 - jnp.clip((centered + peak) / softcap, -1., 1.)**2 if softcap else 1.)
+        elif softcap:
             capped = jnp.tanh(raw / softcap)
-            score = softcap * capped
+            centered = softcap * capped - peak
             slope = 1 - capped * capped
         else:
-            score, slope = raw, 1.
-        grad = (jnp.exp(score - peak) / total - one_hot) * slope
+            centered, slope = raw - peak, 1.
+        if centered_bf16 and fast and not compact:
+            centered = centered.astype(jnp.bfloat16).astype(jnp.float32)
+        prob = jnp.exp(centered) / total
+        if bf16_dlogits and fast and not softcap:
+            # Keep the loss and denominator FP32, then form the analytical
+            # softmax gradient in BF16 once for both MXU contractions.
+            grad = prob.astype(jnp.bfloat16) - one_hot.astype(jnp.bfloat16)
+            return jnp.where(factor == 0, 0., grad * jnp.asarray(factor, jnp.bfloat16))
+        grad = (prob - one_hot) * slope
         return jnp.where(factor == 0, 0., grad * factor)
 
     def backward(saved, g):
-        x, weight, bias, peak, total, labels, count = saved
-        xs, ws, bs = prepare(x, weight, bias, labels)
+        xs, ws, bs, peak, total, labels, count, *cached = saved
         ids = jnp.arange(width)
 
         def stripe(carry, data):
-            hidden, target, m, denom = data
+            hidden, target, m, denom, *logits = data
 
-            def update(i, carry):
-                dx, dw, db = carry
+            def gradients(i, weight, bias):
                 col = i * width + ids
-                raw = hidden @ ws[i].T + bs[i]
+                raw = logits[0] if save_logits else dot(hidden, weight.T) + bias
                 active = (target[:, None] != ignore_index) & (col < vocab)
-                ds = _training_panel("online_ce_vjp", score_grad, raw, m[:, None], denom[:, None],
-                                     (target[:, None] == col).astype(x.dtype),
-                                     jnp.where(active, g / count, 0.), interpret=interpret)
-                return dx + ds @ ws[i], dw.at[i].add(ds.T @ hidden), db.at[i].add(ds.sum(0))
+                hit = target[:, None] == col
+                if panel_grad:
+                    ds = _training_panel("online_ce_vjp", score_grad, raw.astype(xs.dtype), m[:, None], denom[:, None],
+                                         hit.astype(xs.dtype), jnp.where(active, g / count, 0.),
+                                         interpret=interpret)
+                else:
+                    ds = score_grad(raw, m[:, None], denom[:, None], hit, g / count)
+                    ds = jnp.where(active, ds, 0.)
+                carrier = ds.astype(jnp.bfloat16) if bf16_dlogits and fast else ds
+                return dot(carrier, weight), dot(carrier.T, hidden), ds.sum(0, dtype=xs.dtype)
 
-            dx, dw, db = lax.fori_loop(0, tiles, update, (jnp.zeros_like(hidden), *carry))
-            return (dw, db), dx
+            if parallel:
+                if tiles == 1:
+                    dx, dw, db = gradients(0, ws[0], bs[0])
+                    dw, db = dw[None], db[None]
+                else:
+                    partials, dw, db = jax.vmap(gradients)(jnp.arange(tiles), ws, bs)
+                    dx = partials.sum(0)
+                if carry is not None:
+                    dw, db = dw + carry[0], db + carry[1]
+                return (dw, db), dx
 
-        initial = (jnp.zeros_like(ws), jnp.zeros_like(bs))
-        (dw, db), dx = lax.scan(stripe, initial, (xs, labels, peak, total))
-        return (dx.reshape(-1, d)[:n].reshape(x.shape), dw.reshape(-1, d)[:vocab],
+            def update(dx, tile):
+                i, weight, bias, dw, db = tile
+                dh, dweight, dbias = gradients(i, weight, bias)
+                return dx + dh, (dw + dweight, db + dbias)
+
+            # Each vocabulary tile owns its gradient slice. Only dx is
+            # loop-carried, avoiding indexed updates of the entire weight.
+            dx, grads = lax.scan(update, jnp.zeros_like(hidden), (jnp.arange(tiles), ws, bs, *carry))
+            return grads, dx
+
+        data = (xs, labels, peak, total, *cached)
+        if parallel:
+            carry, first = stripe(None, tuple(a[0] for a in data))
+            if stripes <= 4:
+                parts = [first]
+                for i in range(1, stripes):
+                    carry, part = stripe(carry, tuple(a[i] for a in data))
+                    parts.append(part)
+                dx = jnp.stack(parts)
+            else:
+                carry, tail = lax.scan(stripe, carry, tuple(a[1:] for a in data))
+                dx = jnp.concatenate((first[None], tail), 0)
+            dw, db = carry
+        else:
+            initial = (jnp.zeros_like(ws), jnp.zeros_like(bs))
+            (dw, db), dx = lax.scan(stripe, initial, data)
+        return (dx.reshape(-1, d)[:n].reshape(h.shape), dw.reshape(-1, d)[:vocab],
                 db.ravel()[:vocab], None, None)
 
     @jax.custom_vjp
@@ -1081,7 +1689,9 @@ def _run_op(kind, a, inputs, outputs, interpret, xs, ws, fjepa=None, live_tokens
     if kind == "KVQuantCommit":
         return xs[:2]
     if kind == "GQAAttention":
-        return _gqa(xs, a)
+        mode = a.get("use_flash_train", "auto")
+        return _gqa(xs, a, interpret=interpret, arch=a.get("arch", "v6e"), use_flash_train=mode,
+                    bf16_matmul=a.get("flash_matmul", mode is True))
     if kind == "CausalConv":
         return _conv_train(x, ws, a, xs[1] if a.get("dynamic_taps") else None)
     if kind == "CrossBlockMix":
@@ -1353,3 +1963,154 @@ def _prediction_loss(pred, gates, target, tokens, *, fjepa=None, labels=None):
         penalty = (gram**2 * (1 - jnp.eye(k))).sum((-1, -2)) / (k*(k-1))
         loss += .05*kl + .02*(penalty*live).sum((0, 1))/count
     return jnp.where(valid, scale * (jnp.array([.4, .28, .2, .12]) * loss).sum(), jnp.nan)
+
+
+def pass7_rope(q, k, *, head_dim=128, combined=False, barrier=False, use_pallas=False,
+               tile=128, interpret=False):
+    """Rotate Q and K, optionally sharing one VJP and its layout conversions."""
+    import jax.numpy as jnp
+    from jax import lax
+
+    b, t = q.shape[:2]
+    tables = precompute_rope_tables(t, head_dim)
+
+    def rotate(a):
+        shaped = a.reshape(b, t, -1, head_dim)
+        return fused_rope_vjp(shaped, *tables, use_pallas=use_pallas,
+                              interpret=interpret, tile=tile).reshape(a.shape)
+
+    if combined:
+        q, k = jnp.split(rotate(jnp.concatenate((q, k), -1)), (q.shape[-1],), axis=-1)
+    else:
+        q, k = rotate(q), rotate(k)
+    return lax.optimization_barrier((q, k)) if barrier else (q, k)
+
+
+def pass7_training_stages(*, rope_mode="xla", rope_tile=128, rope_barrier=True, rope_combined=False,
+                          qkv_mode="xla_bf16", gate="split", bf16_x=True, ce_save=True,
+                          ce_chunk=4096, ce_vtile=8192, fast_linear_xla=True,
+                          attention="flash", q_tile=512, k_tile=512, preclean_bwd=False,
+                          block_q_dq=None, block_kv_dq=None, block_q_dkv=None, block_kv_dkv=None,
+                          centered_bf16=False, bf16_dlogits=False, bf16_silu=False, bf16_rms=False,
+                          head_dim=128, window=512, reference=False, interpret=False):
+    """Stages of the v6e windowed decoder benchmark, also usable in isolation.
+
+    Defaults reproduce the Pass 6 split / barrier / saved-logits path on
+    BF16 parameters and inputs. Pass FP32 masters with reference=True for
+    the bounded FP32 attention and tiled CE control. GQA is 2:1.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+
+    if (gate not in ("split", "pair", "custom") or attention not in ("flash", "xla", "splash", "splash_tuned")
+            or qkv_mode not in ("xla_bf16", "native") or rope_mode not in ("xla", "pallas")):
+        raise ValueError("invalid v6e training mode")
+    bf = jnp.bfloat16
+
+    def linear(x, w):
+        if reference:
+            return x @ w.T
+        return jnp.matmul(x.astype(bf), w.T.astype(bf), precision=lax.Precision.DEFAULT,
+                          preferred_element_type=jnp.float32).astype(bf)
+
+    def residual(x, a, w):
+        if not reference and not fast_linear_xla:
+            return x + training_linear_vjp(a, w, bf16_matmul=True)
+        return x + linear(a, w)
+
+    def project(x, norm, w):
+        if reference or qkv_mode == "native":
+            return rms_projection_vjp(x, norm, w, interpret=interpret, bf16_matmul=not reference,
+                                      native_bf16=not reference)
+        return linear(_unit_rms(x.astype(bf if bf16_rms else jnp.float32))*norm, w)
+
+    def rope(packed):
+        width = packed.shape[-1]
+        q, k, v = jnp.split(packed, (width//2, 3*width//4), axis=-1)
+        q, k = pass7_rope(q, k, head_dim=head_dim, combined=rope_combined,
+                          barrier=rope_barrier and not reference, tile=rope_tile,
+                          use_pallas=not reference and rope_mode == "pallas", interpret=interpret)
+        return q, k, v
+
+    def attend(q, k, v):
+        b, t, width = q.shape
+        heads = width // head_dim
+        if reference:
+            return _gqa((q, k, v), dict(H=heads, KV=heads//2, HD=head_dim, window=window),
+                        bounded=True, use_flash_train=False)
+        query, key, value = (a.reshape(b, t, -1, head_dim) for a in (q, k, v))
+        if attention == "xla":
+            out = jax.nn.dot_product_attention(query, key, value, is_causal=True,
+                                               local_window_size=(window-1, 0), implementation="xla")
+            return out.reshape(q.shape)
+        query, key, value = (a.swapaxes(1, 2) for a in (query, key, value))
+        if attention in ("splash", "splash_tuned"):
+            from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_kernel as splash
+            from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask as masks
+            local = masks.LocalMask((t, t), (window-1, 0), offset=0)
+            sizes = None
+            if attention == "splash_tuned":
+                sizes = splash.BlockSizes(block_q=q_tile, block_kv=k_tile, block_kv_compute=k_tile,
+                                          block_q_dkv=block_q_dkv or q_tile,
+                                          block_kv_dkv=block_kv_dkv or k_tile,
+                                          block_kv_dkv_compute=block_kv_dkv or k_tile,
+                                          block_q_dq=block_q_dq or q_tile,
+                                          block_kv_dq=block_kv_dq or k_tile)
+            fn = splash.make_splash_mha(masks.MultiHeadMask((local,)*heads), head_shards=1,
+                                        q_seq_shards=1, interpret=interpret, block_sizes=sizes)
+            out = jax.vmap(fn)(query * head_dim**-.5, key, value)
+        else:
+            out = flash_attn_train(query, key, value, window=window, q_tile=q_tile, k_tile=k_tile,
+                                   bf16_matmul="bf16_fast", native_bf16=True, interpret=interpret,
+                                   preclean_bwd=preclean_bwd, block_q_dq=block_q_dq,
+                                   block_kv_dq=block_kv_dq, block_q_dkv=block_q_dkv,
+                                   block_kv_dkv=block_kv_dkv)
+        return out.swapaxes(1, 2).reshape(q.shape)
+
+    def mlp(x, norm, w):
+        if reference:
+            g, u = jnp.split(project(x, norm, w), 2, -1)
+            return jax.nn.silu(g)*u
+        if gate == "custom":
+            return fused_rms_gate_up_swiglu_vjp(x, norm, w, bf16_matmul=True,
+                                                native_bf16=True)
+        a = (_unit_rms(x.astype(bf if bf16_rms else jnp.float32))*norm).astype(bf)
+        if gate == "split":
+            g, u = (linear(a, part) for part in jnp.split(w, 2, 0))
+        else:
+            g, u = jnp.split(linear(a, w), 2, -1)
+        if bf16_silu:
+            return jax.nn.silu(g)*u
+        return (jax.nn.silu(g.astype(jnp.float32))*u.astype(jnp.float32)).astype(bf)
+
+    def ce(z, w, labels):
+        if reference:
+            return tiled_linear_ce_vjp(z, w, labels, interpret=interpret, matmul_mode="fp32")
+        return tiled_linear_ce_vjp(z, w, labels, interpret=interpret, chunk_size=ce_chunk,
+                                   v_tile=ce_vtile, matmul_mode="bf16_fast", save_logits=ce_save,
+                                   centered_bf16=centered_bf16, bf16_dlogits=bf16_dlogits)
+
+    return dict(rms_proj=project, rope=rope, flash_attn=attend, o_proj_residual=residual,
+                gate_up_swiglu=mlp, down_residual=residual, linear_ce=ce)
+
+
+def build_pass7_training_step(**options):
+    """Return loss and gradients of (norm1, QKV, O, norm2, gate_up, down, head) and x."""
+    import jax
+    import jax.numpy as jnp
+
+    stages = pass7_training_stages(**options)
+
+    def objective(params, x, labels):
+        n1, qkv, wo, n2, gu, down, head = params
+        if options.get("bf16_x", True) and not options.get("reference", False):
+            x = x.astype(jnp.bfloat16)
+        packed = stages["rms_proj"](x, n1, qkv)
+        attn = stages["flash_attn"](*stages["rope"](packed))
+        y = stages["o_proj_residual"](x, attn, wo)
+        hidden = stages["gate_up_swiglu"](y, n2, gu)
+        z = stages["down_residual"](y, hidden, down)
+        return stages["linear_ce"](z, head, labels)
+
+    return jax.value_and_grad(objective, argnums=(0, 1))

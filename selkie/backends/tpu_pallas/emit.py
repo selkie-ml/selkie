@@ -10,7 +10,7 @@ from ...contracts import require
 from ...dsl import MoeRoutingContract
 from ...lower.physical_ir import LaunchPolicy
 from ...lower.tpu_ir import TpuKernelLaunch
-from ...lower.tpu_schedule import load_tpu_v1
+from ...lower.tpu_schedule import load_tpu_v1, resident_moe_buffers, resident_moe_bytes
 from ...segmented_work import raw_tiles
 
 
@@ -56,6 +56,7 @@ class _BoundKernel:
     kernel: Callable
     keywords: MappingProxyType
     routing: MoeRoutingContract | None
+    resident: tuple[int, int, int] | None = None
 
     @property
     def func(self):
@@ -63,11 +64,21 @@ class _BoundKernel:
 
     def __call__(self, *args, **kwargs):
         _bind(kwargs, self.keywords)
-        if self.routing is not None:
+        if self.routing is not None or self.resident is not None:
             from .kernels.ragged_gmm_moe import PackedTpuMoeWeights
 
             operands = signature(self.kernel).bind(*args, **kwargs).arguments
             ids, weights = operands["ids"], operands["weights"]
+            if self.resident is not None:
+                bn, bk, budget = self.resident
+                require(isinstance(weights, PackedTpuMoeWeights) and weights.fused_panels is not None
+                        and weights.arch == kwargs["arch"] and (weights.tile_n, weights.tile_k) == (bn, bk),
+                        "resident MoE requires the verified fused panel layout")
+                e, _, k = weights.gu_shape
+                blocks = resident_moe_buffers(operands["x"].shape[0], e, k, bn, bk, weights.codec)
+                require(blocks is not None and resident_moe_bytes(blocks, weights.codec) <= budget,
+                        "resident MoE exceeds verified VMEM reservation")
+        if self.routing is not None:
             require(ids.ndim == 2 and ids.shape[-1] == self.routing.top_k,
                     "top_k disagrees with the routing policy")
             if isinstance(weights, PackedTpuMoeWeights):
@@ -84,6 +95,7 @@ def emit(launch: TpuKernelLaunch | str, *, arch="v6e", interpret=False, **option
 
     tile_size(arch)
     routing = None
+    resident = None
     family = launch
     if isinstance(launch, TpuKernelLaunch):
         family = launch.family
@@ -122,9 +134,13 @@ def emit(launch: TpuKernelLaunch | str, *, arch="v6e", interpret=False, **option
             _bind(options, dict(tile_m=schedule.tile_m, tile_n=schedule.tile_n,
                                 tile_k=schedule.tile_k, split_k=schedule.split_k,
                                 vmem_budget=launch.vmem_bytes))
+            if schedule.reduction == "vmem_fuse":
+                _bind(options, dict(reuse_carrier="reuse_carrier" in schedule.phases))
         else:
             require(schedule.split_k == 1, "only dense TPU launches support split_k")
-        if family == "ragged_gmm_moe":
+        if family == "ragged_gmm_moe" and "packed_moe_swiglu_vmem" in schedule.phases:
+            resident = schedule.tile_n, schedule.tile_k, launch.vmem_bytes
+        elif family == "ragged_gmm_moe":
             require(schedule.tile_m in raw_tiles(table.mxu_dim), "unsupported raw MoE tile_m")
             _bind(options, dict(tile_m=schedule.tile_m))
         if family == "sparse_indexer_attn" and launch.budget is not None:
@@ -133,4 +149,4 @@ def emit(launch: TpuKernelLaunch | str, *, arch="v6e", interpret=False, **option
     if family not in kernels:
         raise ValueError(f"no Pallas kernel for {family!r}")
     options.update(arch=arch, interpret=interpret)
-    return _BoundKernel(kernels[family], MappingProxyType(options), routing)
+    return _BoundKernel(kernels[family], MappingProxyType(options), routing, resident)

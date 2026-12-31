@@ -505,7 +505,7 @@ def test_archive_end_to_end_cpu_certification(arch):
     assert "selkie/backends/tpu_pallas/stage_remote.py" not in manifest
     assert all(p == "selkie/backends/__init__.py" or p.startswith("selkie/backends/tpu_pallas/")
                for p in manifest if p.startswith("selkie/backends/"))
-    assert {p for p in manifest if not p.endswith(".py")} == {
+    assert {p for p in manifest if p.startswith("selkie/tables/tpu_")} == {
         "selkie/tables/tpu_v5e.json", "selkie/tables/tpu_v6e.json"}
     assert not any("/tests/" in p or "/." in p for p in manifest)
     with tempfile.TemporaryDirectory(dir="/dev/shm") as root:

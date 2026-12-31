@@ -97,10 +97,11 @@ def test_attention_sparse_mosaic_and_boundaries(arch):
     args = qg.reshape(1, 8, -1), k, v, iq, ik, lengths
     call = partial(sparse_indexer_attn, arch=arch)
     report = audit_mosaic_jaxpr(call, *args)
-    assert report["launches"] == 3 and 0 < report["vmem_bytes"] <= 1.66 * 2**20
+    assert report["launches"] == 2 and 0 < report["vmem_bytes"] <= 1.66 * 2**20
+    assert audit_mosaic_jaxpr(partial(call, fuse_gather=False), *args)["launches"] == 3
     assert report["vmem"][0]["bytes"] <= .22 * 2**20
     assert any(shape[-2:] == (8, 256) for shape in report["vmem"][1]["block_shapes"])
-    assert lower_to_tpu_mlir(call, *args, tpu_arch=arch).count("@tpu_custom_call") >= 3
+    assert lower_to_tpu_mlir(call, *args, tpu_arch=arch).count("@tpu_custom_call") >= 2
     out, ids = map(np.asarray, call(*args, interpret=True))
     np.testing.assert_array_equal((ids[0] >= 0).sum(-1), [2047, 2048, 2049, 2050, 2051, 2048, 2049, 2048])
     index_keys, keys, values = (np.asarray(x[0], np.float32) for x in (ik, k, v))
@@ -464,7 +465,7 @@ def test_moe_route_chunk_sizes_and_overflow():
     counts = [8, 16, 24, 32, 40, 48, 56, 64, 70, 0]
     e = len(counts)
     ids = rng.permutation(np.repeat(np.arange(e, dtype=np.int32), counts)).reshape(-1, 2)
-    total, experts, starts, lengths, positions, padded = _packed_routes(ids, e)
+    total, experts, starts, lengths, positions, padded = _packed_routes(ids, e, max_chunk_rows=64)
     assert int(total[0]) == 10
     np.testing.assert_array_equal(experts[:10], [*range(9), 8])
     np.testing.assert_array_equal(lengths[:10], [*range(8, 65, 8), 64, 8])

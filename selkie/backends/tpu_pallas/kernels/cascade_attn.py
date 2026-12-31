@@ -78,14 +78,28 @@ def _kv_tile(arch, length, dtype, tile_kv):
     return 256 if length >= 256 else base
 
 
-def _compiler(arch, bq, d, cache_bytes, mask_rows, bk, splits=0):
+def _vmem_bytes(bq, d, cache_bytes, mask_rows, bk, splits=0):
     # Count the double-buffered DMA blocks and one VMEM copy of the running
     # state. Pass 1 exports one state, pass 2 imports all splits and exports Q-sized rows.
     state = 4 * bq * (d + 256)
     dma = 4 * bq * d + 2 * cache_bytes * bk * d + 4 * mask_rows * bk
     dma += splits * state + 4 * bq * d if splits else state
+    return 2 * dma + state
+
+
+def _default_q_macro(arch, flat, d, cache_bytes, mask_rows, bk):
+    if cache_bytes == 4:
+        return 64
+    # Preserve all three exported plane extents, including their padded tails.
+    if (arch == "v6e" and flat >= 256 and -flat % 256 == -flat % 128
+            and _vmem_bytes(256, d, cache_bytes, mask_rows, bk) <= 12 << 20):
+        return 256
+    return 128
+
+
+def _compiler(arch, bq, d, cache_bytes, mask_rows, bk, splits=0):
     limit = (16 if arch == "v5e" else 48) << 20
-    if 2 * dma + state >= limit:
+    if _vmem_bytes(bq, d, cache_bytes, mask_rows, bk, splits) >= limit:
         raise ValueError("cascade attention tiles exceed VMEM limit")
     return pltpu.CompilerParams(
         dimension_semantics=("parallel", "parallel", "parallel", "arbitrary"),
@@ -156,7 +170,8 @@ def cascade_prefix_attn_pass1(q, prefix_k, prefix_v, prefix_mask=None, *,
     kv, b, rows, d = packed.shape
     bk = _kv_tile(arch, p, k.dtype, tile_kv)
     if q_macro is None:
-        q_macro = 64 if k.dtype == jnp.float32 else 128
+        mask_rows = 8 if prefix_mask is not None or p % bk else 0
+        q_macro = _default_q_macro(arch, b * rows, d, k.dtype.itemsize, mask_rows, bk)
     if type(q_macro) is not int or q_macro <= 0 or q_macro % 8:
         raise ValueError("q_macro must be a positive multiple of 8")
     if prefix_mask is not None:
