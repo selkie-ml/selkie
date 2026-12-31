@@ -1,6 +1,6 @@
 """Episode-scoped GPU/ANE execution with one outstanding GPU wait.
 
-Inputs are borrowed packed FP16 bytes. The bridge owns the mutable output
+Inputs are packed FP16 buffers. Writable inputs are consumed when scrub is enabled. The bridge owns the mutable output
 buffers and zeros them at close. Consume them within the context manager.
 """
 import atexit
@@ -149,6 +149,8 @@ class AneGpuBridge:
         _check_process()
         programs = tuple(programs)
         _check_options(len(programs), depth, scrub, max_unsatisfied_gpu_waits)
+        self._programs = programs
+        self.scrub = scrub
         self.mode = BridgeMode(mode)
         self.lanes = len(programs)
         self.depth = depth
@@ -289,6 +291,11 @@ class AneGpuBridge:
                 _SINGLE_WAIT.release()
             result["outputs"] = self._own_many(result["outputs"])
             return result
+
+    def program_info(self):
+        with self._lock:
+            self._check(self.mode)
+            return tuple(self._ext.program_info(p) for p in self._programs)
 
     def last_perf_stats(self) -> dict:
         """Return the last completed request's counters, or an empty dict when disabled."""

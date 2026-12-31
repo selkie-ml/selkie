@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <bit>
 #include <mutex>
 #include <pthread.h>
 #include <sched.h>
@@ -28,7 +30,7 @@ struct Moe {
     const float *sx;
     float *out;
     size_t m, top, n, k;
-    bool half, bias_half;
+    char scale_format, bias_format;
     size_t experts;
     std::atomic<bool> invalid_id{false};
 
@@ -101,7 +103,8 @@ inline int cpu_count() {
 }
 inline int worker_cap() { return std::max(1, cpu_count() - 4); }
 inline constexpr int max_workers = 24;
-inline int target_workers(size_t, int requested) noexcept {
+inline int target_workers(size_t, int requested, bool fast_only = false) noexcept {
+    if (fast_only) return std::min({requested ? requested : 10, 12, worker_cap()});
     // Large M5 Ultra kernels also run faster on the 12-worker high-QoS tier.
     return requested ? std::min(requested, max_workers) : 12;
 }
@@ -125,6 +128,9 @@ class HotPool {
     int active_ = 0;
     int count_ = 0;
     [[maybe_unused]] const bool fast_;
+    int used_ = 0;
+    std::atomic<int> qos_errors_{0};
+    uint64_t dispatches_ = 0, last_barrier_ns_ = 0;
 
     static void *start(void *p) noexcept {
         auto &w = *static_cast<Worker *>(p);
@@ -133,7 +139,8 @@ class HotPool {
     }
     void run(Worker &w) noexcept {
 #ifdef SELKIE_NEON
-        pthread_set_qos_class_self_np(fast_ ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_DEFAULT, 0);
+        if (pthread_set_qos_class_self_np(fast_ ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_DEFAULT, 0))
+            ++qos_errors_;
 #endif
         uint64_t seen = 0;
         for (;;) {
@@ -187,6 +194,8 @@ public:
         fn_ = fn;
         ctx_ = ctx;
         active_ = requested ? std::min(requested, count_) : count_;
+        used_ = std::max(used_, active_);
+        ++dispatches_;
         hot_.store(true, std::memory_order_release);
         const auto id = generation_.fetch_add(1, std::memory_order_release) + 1;
         pthread_cond_broadcast(&wake_);
@@ -198,26 +207,42 @@ public:
                 else sched_yield();
             }
         }
+        last_barrier_ns_ = timestamp_ns() - (deadline - 500000);
         ctx_ = nullptr;
+    }
+    int active() const noexcept { return active_; }
+    int qos_errors() const noexcept { return qos_errors_; }
+    uint64_t dispatches() const noexcept { return dispatches_; }
+    uint64_t barrier_ns() const noexcept { return last_barrier_ns_; }
+    void clear_tiles() noexcept {
+#ifdef SELKIE_SME2
+        if (used_) dispatch(sme_zero, nullptr, used_);
+#endif
+        used_ = 0;
+        park();
     }
 };
 
 // A single submission fence covers both tiers and every episode wipe.
 class Pools {
-    HotPool fast_{true}, wide_{false};
+    HotPool fast_{true};
+    std::unique_ptr<HotPool> wide_;
+    HotPool *last_ = &fast_;
 public:
     std::mutex &submit;
     explicit Pools(std::mutex &fence) : submit(fence) {}
-    HotPool &select(int workers) noexcept {
-        const bool fast = workers <= 12;
-        (fast ? wide_ : fast_).park();
-        return fast ? fast_ : wide_;
+    bool wide_allocated() const noexcept { return bool(wide_); }
+    bool using_fast() const noexcept { return last_ == &fast_; }
+    const HotPool &last() const noexcept { return *last_; }
+    HotPool &select(int workers) {
+        if (workers > 12 && !wide_) wide_ = std::make_unique<HotPool>(false);
+        HotPool *next = workers <= 12 ? &fast_ : wide_.get();
+        if (next != last_) last_->park();
+        last_ = next;
+        return *next;
     }
-    void clear_tiles() noexcept {
-#ifdef SELKIE_SME2
-        select(12).dispatch(sme_zero, nullptr);
-        select(max_workers).dispatch(sme_zero, nullptr);
-        wide_.park();
-#endif
+    void clear_tiles(bool fast_only = false) noexcept {
+        fast_.clear_tiles();
+        if (!fast_only && wide_) wide_->clear_tiles();
     }
 };

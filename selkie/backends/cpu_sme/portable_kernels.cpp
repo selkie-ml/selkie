@@ -95,7 +95,10 @@ void matmul(const Gemm& g, int tid, int workers) {
     }
 }
 
-float parameter(const void* p, size_t i, bool half) {
+float parameter(const void* p, size_t i, char format) {
+    if (format == 'H')
+        return std::bit_cast<float>(uint32_t(static_cast<const uint16_t*>(p)[i]) << 16);
+    const bool half = format == 'e';
     return half ? half_value(static_cast<const uint16_t*>(p)[i]) : static_cast<const float*>(p)[i];
 }
 
@@ -125,8 +128,8 @@ float project(const Moe& m, size_t row, size_t expert, size_t n) {
     for (size_t i = 0; i < m.k; i += group) {
         const size_t z = (w * m.k + i) / group;
         if (m.kind == 0) {
-            const float scale = parameter(m.scales, z, m.half);
-            const float bias = m.extra ? parameter(m.extra, z, m.bias_half) : 0.f;
+            const float scale = parameter(m.scales, z, m.scale_format);
+            const float bias = m.extra ? parameter(m.extra, z, m.bias_format) : 0.f;
             for (size_t j = i; j < i + group; ++j) {
                 unsigned q = (words[j / 8] >> (4 * (j % 8))) & 15;
                 const float weight = float(q) * scale + bias;

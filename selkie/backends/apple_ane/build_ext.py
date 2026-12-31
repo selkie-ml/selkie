@@ -68,3 +68,15 @@ def apple_ane_available() -> bool:
         return bool(info["has_ane"] and not info["quarantined"])
     except RuntimeError:
         return False
+
+
+if __name__ == "__main__":
+    # Compile both translation units without probing devices or loading models.
+    with tempfile.TemporaryDirectory(prefix="selkie_ane_check_") as tmp:
+        for source in (_SOURCE, _SOURCE.with_name("gpu_bridge_ext.cpp")):
+            command = build_command(Path(tmp, source.stem + ".so"), source=source)
+            if source != _SOURCE:
+                command.extend(["-framework", "Metal"])
+            subprocess.run(command, check=True, timeout=10,
+                           env=dict(os.environ, TMPDIR=tmp, CLANG_MODULE_CACHE_PATH=tmp))
+            print("Built", source.name)
