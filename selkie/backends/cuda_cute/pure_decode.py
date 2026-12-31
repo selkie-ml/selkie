@@ -23,17 +23,22 @@ class Profile:
 
 PROFILES = {
     "p3": Profile(),
-    "vec": Profile(True),
-    "vec_grp": Profile(True, True),
-    "vec_fused": Profile(True, True, True),
-    "b64_n128": Profile(True, True, False, 128),
-    "b64_n128_wm1": Profile(True, True, False, 1281),
-    "p4": Profile(True, True, True, 128, True),
-    "p4_wm1": Profile(True, True, True, 1281, True),
-    "p4_wm4": Profile(True, True, True, 644, True),
-    "p4_wm4_n128": Profile(True, True, True, 1284, True),
-    "p4_no_fuse": Profile(True, True, False, 128, True),
+    # Vector loads, grouped attention, fusion, B64 layout, lean B4.
+    "s_grp": Profile(False, True, False, 0, True),
+    "s_fused": Profile(False, False, True, 0, True),
+    "s_grp_fused": Profile(False, True, True, 0, True),
+    "s_wm1_fused": Profile(False, True, True, 1281, True),
+    "s_wm1_nogrp": Profile(False, False, True, 1281, True),
+    "s_wm1_nf": Profile(False, True, False, 1281, True),
+    "s_wm2_fused": Profile(False, True, True, 128, True),
+    "v_grp": Profile(True, True, False, 0, True),
+    "v_grp_fused": Profile(True, True, True, 0, True),
+    "v_wm1_fused": Profile(True, True, True, 1281, True),
+    "v_wm1_nogrp": Profile(True, False, True, 1281, True),
+    "v_wm2_fused": Profile(True, True, True, 128, True),
 }
+PROFILES["p4"] = PROFILES["s_wm1_fused"]
+PROFILES["p4_wm1"] = PROFILES["v_wm1_fused"]
 
 
 def profile_config(profile):
@@ -83,7 +88,7 @@ def mma_geometry_2d(batch, epilogue, profile=DEFAULT_PROFILE):
     """Return WARPS, NT, KG, WARP_M. Each CTA covers WARPS / WARP_M column tiles."""
     wide = profile_config(profile).wide_b64
     if batch == 64 and wide:
-        wm, nt = {128: (2, 4), 1281: (1, 2), 644: (4, 4), 1284: (4, 8)}[wide]
+        wm, nt = {128: (2, 4), 1281: (1, 2)}[wide]
         return 8, nt, 1, wm
     op = "gate_up" if epilogue == "gate_up_swiglu" else epilogue
     return (*mma_geometry(batch, op), 1)
@@ -104,7 +109,7 @@ def _projection_sources(pair_packed, profile="p3"):
             bounds = ""
             if mode == "h2_w" and tile > 1 and pair_packed and (tile == 4 or epilogue != "qkv"):
                 if tile == 4 and config.b4_h2w_opt:
-                    bounds = "__launch_bounds__(128) "
+                    bounds = "__launch_bounds__(128,8) "
                 else:
                     bounds = f"__launch_bounds__(128,{5 if tile == 4 else 4}) "
             project = f"project<{tile},{math},{epilogue.upper()}>"
@@ -116,6 +121,7 @@ def source(bf16, pair_packed=False, profile=DEFAULT_PROFILE):
     config = profile_config(profile)
     kernels = (code for _, code in _projection_sources(pair_packed, profile))
     flags = (f"#define IS_BF16 {int(bf16)}\n#define B4_H2W_OPT {int(config.b4_h2w_opt)}\n"
+             f"#define WIDE_B64 {int(bool(config.wide_b64))}\n"
              f"#define GROUPED_THREADS {GROUPED_THREADS}\n")
     return (flags + _LOAD + _DOT + _PROJECTION + _MMA_PTX + _MMA +
             "\n".join(kernels) + _POINTWISE + _ATTENTION + (_GROUPED if config.grouped_attn else ""))
@@ -267,9 +273,13 @@ __device__ __forceinline__ void multiply(const uint4* x, const Matrix (&mat)[P],
     constexpr int chunks=c4 ? 4 : (MODE==H2_ROW ? 16 : 1);
     constexpr bool group_reduce=MODE==H2 || (MODE==FP32_HOIST && AWQ_GROUP==128);
     int lane=threadIdx.x&31, cols=K>>3;
-    // A lane owns 64 FP32 running sums at B=16. Keep them in a bank-parallel
-    // layout, leaving registers for unpacked weights and the half2 dots.
-    constexpr bool shared=BM==16 && MODE!=BASELINE && MODE!=DENSE;
+#if B4_H2W_OPT && AWQ_PAIR
+    constexpr bool lean=c4 && BM==4 && P==1;
+#else
+    constexpr bool lean=false;
+#endif
+    // Bank-parallel FP32 sums leave registers for the half2 dot products.
+    constexpr bool shared=lean || (BM==16 && MODE!=BASELINE && MODE!=DENSE);
     __shared__ volatile float running[shared ? BM*4 : 1][128];
     if constexpr(shared) {
         #pragma unroll
@@ -301,14 +311,32 @@ __device__ __forceinline__ void multiply(const uint4* x, const Matrix (&mat)[P],
                     for(int r=0;r<4;++r) acc[i][m][r]=half_bits(0u);
             }
         }
-#if B4_H2W_OPT
-        constexpr int unroll=c4 && BM==4 && P==1 ? 4 : BM>1 ? 1 : (c4 ? 4 : 2);
-#else
         constexpr int unroll=BM>1 ? 1 : (c4 ? 4 : 2);
-#endif
         #pragma unroll unroll
         for(int chunk=0;chunk<chunks;++chunk) {
             int u=chunk*(c4 ? 4 : 1);
+            if constexpr(lean) {
+                // Keep one pair per batch row live and reuse each digit
+                // across all four rows. Both chunk and pair loops stay rolled.
+                uint4 words=stream_weight(mat[0].w+size_t(p)*cols+j+u);
+                #pragma unroll 1
+                for(int c=0;c<4;++c) {
+                    __half2 d[4];
+                    #pragma unroll
+                    for(int r=0;r<4;++r) {
+                        unsigned z=(zero[0]>>(8*r))&15;
+                        d[r]=__hsub2(biased_digits(((unsigned*)&words)[r]>>(4*c)),
+                                     half_bits(0x64006400u+z*0x10001u));
+                    }
+                    #pragma unroll
+                    for(int m=0;m<BM;++m) {
+                        __half2 v=((const __half2*)(x+m*cols+j+u))[c];
+                        #pragma unroll
+                        for(int r=0;r<4;++r) acc[0][m][r]=__hfma2(v,d[r],acc[0][m][r]);
+                    }
+                }
+                continue;
+            }
             uint4 a[BM];
             #pragma unroll
             for(int m=0;m<BM;++m)
@@ -369,6 +397,11 @@ template<int BM, int MODE, int OP>
 __device__ __forceinline__ void project(const uint4* x, Matrix a, Matrix b, Matrix c,
         B* out, B* k, B* v, int N, int K, int KV, int tiles, int splits) {
     constexpr int R=MODE==DENSE ? 1 : 4;
+#if B4_H2W_OPT && AWQ_PAIR
+    // Larger h2_w batches use the B16 entry point. No B4 tile offset
+    // needs to remain live through the dot loop.
+    if constexpr(BM==4 && MODE==H2_W) tiles=1;
+#endif
     int tile=blockIdx.x%tiles, warp=threadIdx.x/32, lane=threadIdx.x&31;
     int p=(blockIdx.x/tiles)*(blockDim.x/32)+warp;
     int split=0;
@@ -508,20 +541,14 @@ __device__ __forceinline__ void transpose_pair(unsigned& lo, unsigned& hi, bool 
 }
 
 template<bool VEC_W>
-__device__ __forceinline__ MmaWeight load_mma_weight(Matrix a, int col, int N, int g, int groups) {
+__device__ __forceinline__ MmaWeight issue_mma_weight(Matrix a, int col, int N, int g, int groups) {
     MmaWeight w={};
     // Both predicates are warp-uniform, including the final N and KG tiles.
     if(col<N && g<groups) {
         int lane=threadIdx.x%32, row=lane/4, pair=lane%4;
         int panel=col/4, idx=(panel+row/4)*groups+g;
         if constexpr(VEC_W) {
-            // Transpose [K chunk][output row] independently for each pair
-            // in each half warp. The low two lane bits never change.
             uint4 v=stream_weight(a.w+size_t(idx)*16+(lane&15));
-            transpose_pair(v.x,v.y,row&1,4);
-            transpose_pair(v.z,v.w,row&1,4);
-            transpose_pair(v.x,v.z,row&2,8);
-            transpose_pair(v.y,v.w,row&2,8);
             w.words[0]=v.x; w.words[1]=v.y; w.words[2]=v.z; w.words[3]=v.w;
         } else {
             const unsigned* p=(const unsigned*)(a.w+size_t(idx)*16+pair)+row%4;
@@ -535,8 +562,21 @@ __device__ __forceinline__ MmaWeight load_mma_weight(Matrix a, int col, int N, i
     return w;
 }
 
-template<int BM, int NT, int MT, class Word=unsigned>
-__device__ __forceinline__ void mma_group(const uint4* x, const MmaWeight* w,
+template<bool VEC_W>
+__device__ __forceinline__ void transpose_mma_weight(MmaWeight& w) {
+    if constexpr(VEC_W) {
+        // Every lane participates, including tail warps with zero-filled
+        // fragments. Exchange row bits without changing the low pair bits.
+        int row=threadIdx.x/4;
+        transpose_pair(w.words[0],w.words[1],row&1,4);
+        transpose_pair(w.words[2],w.words[3],row&1,4);
+        transpose_pair(w.words[0],w.words[2],row&2,8);
+        transpose_pair(w.words[1],w.words[3],row&2,8);
+    }
+}
+
+template<int BM, int NT, int MT, bool VEC_W, class Word=unsigned, bool WIDE=false>
+__device__ __forceinline__ void mma_group(const uint4* x, MmaWeight* w,
                                           float (*sum)[MT][4]) {
     int lane=threadIdx.x%32, row=lane/4, pair=lane%4;
     __half2 zero[NT];
@@ -544,17 +584,33 @@ __device__ __forceinline__ void mma_group(const uint4* x, const MmaWeight* w,
     float acc[NT][MT][4]={};
     #pragma unroll
     for(int t=0;t<NT;++t) {
+        transpose_mma_weight<VEC_W>(w[t]);
         zero[t]=half_bits(0x64006400u+w[t].zero*0x10001u);
         scale[t]=__half22float2(half_bits(w[t].scale));
     }
+    // Wide CTAs keep a second fragment in flight. Unroll half a group
+    // and rotate words after each pair of steps to avoid dynamic indexing.
+#if WIDE_B64
+    constexpr int steps=WIDE ? 4 : 8;
+    #pragma unroll steps
+#else
+    // Preserve the original unroll directive for the Pass 3 control.
     #pragma unroll
+#endif
     for(int step=0;step<8;++step) {
         unsigned b0[NT], b1[NT];
         #pragma unroll
         for(int t=0;t<NT;++t) {
             // Broadcast chunks 2*step and 2*step+1 within the same row.
             int src=row*4+(step*2)%4;
-            unsigned word=w[t].words[step/2];
+            unsigned word=w[t].words[WIDE ? 0 : step/2];
+            if constexpr(WIDE) {
+                if(step&1) {
+                    w[t].words[0]=w[t].words[1];
+                    w[t].words[1]=w[t].words[2];
+                    w[t].words[2]=w[t].words[3];
+                }
+            }
             unsigned lo=__shfl_sync(0xffffffffu,word,src);
             unsigned hi=__shfl_sync(0xffffffffu,word,src+1);
             __half2 l=__hsub2(biased_digits(lo>>(4*pair)),zero[t]);
@@ -594,12 +650,12 @@ __device__ __forceinline__ void project_mma(const uint4* x, Matrix a, Matrix b, 
     constexpr int WARP_N=WARPS/WARP_M, MT=(BM+15)/16/WARP_M, W=NT*8;
     static_assert(WARP_N*WARP_M==WARPS && MT*WARP_M==(BM+15)/16);
     constexpr bool fused=OP==GATE_UP_SWIGLU;
-    // Wide warps consume one tile at a time so only MT*4 temporary
-    // accumulators and one weight fragment are needed per group.
-    constexpr bool wide=(NT>1 || fused) && NT*MT>2;
+    constexpr bool wide=NT>1 && NT*MT>2;
+    constexpr bool single=fused || wide;
     __shared__ uint4 xs[2][KG*BM*17];
     int lane=threadIdx.x%32, row=lane/4, pair=lane%4;
-    int warp=threadIdx.x/32, warp_m=warp/WARP_N, warp_n=warp%WARP_N;
+    int warp=threadIdx.x/32;
+    int warp_m=WARP_M==1 ? 0 : warp/WARP_N, warp_n=WARP_M==1 ? warp : warp%WARP_N;
     int p=blockIdx.x*WARP_N+warp_n, count=(N+W-1)/W;
     if constexpr(OP==QKV) {
         if(p>=count) {
@@ -621,15 +677,17 @@ __device__ __forceinline__ void project_mma(const uint4* x, Matrix a, Matrix b, 
     // Even tail warps must stage X and reach every CTA barrier.
     int col=p*W, groups=K/128;
     float sum[NT][MT][4]={}, up[fused ? NT : 1][MT][4]={};
-    // Keep one stage of weights in registers. Refill each slot before
-    // issuing the eight MMAs that consume its previous group.
-    MmaWeight pipe[KG][wide ? 1 : NT];
+    // Keep the Pass 3 stage pipeline for narrow, separate projections.
+    // Fused and wide projections look ahead by just one fragment.
+    MmaWeight pipe[KG][NT], next;
     stage_x<BM,WARPS,KG>(xs[0],x,groups,0);
-    if constexpr(!wide) {
+    if constexpr(single) {
+        next=issue_mma_weight<VEC_W>(a,col,N,0,groups);
+    } else {
         #pragma unroll
         for(int s=0;s<KG;++s) {
             #pragma unroll
-            for(int t=0;t<NT;++t) pipe[s][t]=load_mma_weight<VEC_W>(a,col+8*t,N,s,groups);
+            for(int t=0;t<NT;++t) pipe[s][t]=issue_mma_weight<VEC_W>(a,col+8*t,N,s,groups);
         }
     }
     #pragma unroll 1
@@ -643,33 +701,31 @@ __device__ __forceinline__ void project_mma(const uint4* x, Matrix a, Matrix b, 
         #pragma unroll
         for(int s=0;s<KG;++s) {
             if(KG>1 && base+s>=groups) continue;
-            const uint4* tile=xs[buf]+(s*BM+warp_m*MT*16)*17;
-            if constexpr(wide) {
-                // Keep staged X reads local to each tile. Hoisting all of
-                // them across the unrolled loop spills on SM103a.
+            if constexpr(single) {
+                const uint4* tile=xs[buf]+(s*BM+warp_m*MT*16)*17;
+                // Issue up before consuming gate, then the following gate
+                // before consuming up. Wrapping t advances one G128 group.
                 #pragma unroll
                 for(int t=0;t<NT;++t) {
-                    MmaWeight w=load_mma_weight<VEC_W>(a,col+8*t,N,base+s,groups);
-                    mma_group<BM,1,MT,volatile unsigned>(tile,&w,sum+t);
+                    MmaWeight cur=next;
                     if constexpr(fused) {
-                        w=load_mma_weight<VEC_W>(b,col+8*t,N,base+s,groups);
-                        mma_group<BM,1,MT,volatile unsigned>(tile,&w,up+t);
+                        next=issue_mma_weight<VEC_W>(b,col+8*t,N,base+s,groups);
+                        mma_group<BM,1,MT,VEC_W,volatile unsigned,wide>(tile,&cur,sum+t);
+                        cur=next;
                     }
+                    int next_t=(t+1)%NT, next_g=base+s+(t+1)/NT;
+                    next=issue_mma_weight<VEC_W>(a,col+8*next_t,N,next_g,groups);
+                    mma_group<BM,1,MT,VEC_W,volatile unsigned,wide>(tile,&cur,(fused ? up : sum)+t);
                 }
             } else {
                 MmaWeight current[NT];
                 #pragma unroll
                 for(int t=0;t<NT;++t) {
                     current[t]=pipe[s][t];
-                    pipe[s][t]=load_mma_weight<VEC_W>(a,col+8*t,N,base+s+KG,groups);
+                    pipe[s][t]=issue_mma_weight<VEC_W>(a,col+8*t,N,base+s+KG,groups);
                 }
-                mma_group<BM,NT,MT>(tile,current,sum);
-                if constexpr(fused) {
-                    #pragma unroll
-                    for(int t=0;t<NT;++t)
-                        current[t]=load_mma_weight<VEC_W>(b,col+8*t,N,base+s,groups);
-                    mma_group<BM,NT,MT>(tile,current,up);
-                }
+                static_assert(WARP_M==1);
+                mma_group<BM,NT,MT,VEC_W>(xs[buf]+s*BM*17,current,sum);
             }
         }
     }

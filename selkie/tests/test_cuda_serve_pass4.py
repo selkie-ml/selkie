@@ -33,8 +33,10 @@ def _compile(path, source):
 # checker assumes two tiles and a fixed shuffle order. Check the complete
 # fragment independently here, including the new XOR stages.
 _SHUFFLES = r"""
+thread_local int first_shuffle_reads=-1;
 unsigned stream_word(const unsigned* p) { ++reads; return *p; }
 unsigned __shfl_sync(unsigned mask,unsigned value,int src) {
+    if(first_shuffle_reads<0) first_shuffle_reads=reads;
     if(mask!=~0u || src<0 || src>=32) std::abort();
     Warp& w=warps[threadIdx.x/32];
     w.words[threadIdx.x%32]=value;
@@ -67,45 +69,57 @@ extern "C" void fragments(Matrix* a,MmaWeight* scalar,MmaWeight* vec,int* counts
     launch(1,32,[=] {
         int lane=threadIdx.x;
         reads=0;
-        scalar[lane]=load_mma_weight<false>(*a,8,16,1,3);
+        scalar[lane]=issue_mma_weight<false>(*a,8,16,1,3);
+        transpose_mma_weight<false>(scalar[lane]);
         counts[lane]=reads;
         reads=0;
-        vec[lane]=load_mma_weight<true>(*a,8,16,1,3);
+        vec[lane]=issue_mma_weight<true>(*a,8,16,1,3);
+        vec[96+lane]=vec[lane];
+        transpose_mma_weight<true>(vec[lane]);
         counts[32+lane]=reads;
-        vec[32+lane]=load_mma_weight<true>(*a,16,16,1,3);
-        vec[64+lane]=load_mma_weight<true>(*a,8,16,3,3);
+        vec[32+lane]=issue_mma_weight<true>(*a,16,16,1,3);
+        vec[64+lane]=issue_mma_weight<true>(*a,8,16,3,3);
+        transpose_mma_weight<true>(vec[32+lane]);
+        transpose_mma_weight<true>(vec[64+lane]);
         counts[64+lane]=reads;
     });
 }
-extern "C" void project_host(int index,int blocks,int threads,int n,int k,int kv,
-                             uint4* x,Matrix* a,B** y) {
-    launch(blocks,threads,[=] {
+extern "C" int project_host(int index,int blocks,int threads,int n,int k,int kv,
+                            uint4* x,Matrix* a,B** y) {
+    int issued=-1;
+    launch(blocks,threads,[=,&issued] {
         entries[index](x,a[0].w,a[0].zeros,a[0].scales,a[0].bias,
                          a[1].w,a[1].zeros,a[1].scales,a[1].bias,
                          a[2].w,a[2].zeros,a[2].scales,a[2].bias,
                          y[0],y[1],y[2],n,k,kv,1,1);
+        if(!blockIdx.x && !threadIdx.x) issued=first_shuffle_reads;
     });
+    return issued;
 }
 """
 
 _OPS = ("qkv", "gate_up", "gate_up_swiglu", "residual")
-_TILES = [(4, "p4"), (16, "p4"), (64, "vec_fused"), (64, "p4_wm1"),
-          (64, "p4"), (64, "p4_wm4"), (64, "p4_wm4_n128")]
+_TILES = [(bm, profile) for bm in (4, 16, 64) for profile in ("p4", "v_wm1_fused")]
+_TILES += [(64, name) for name in ("s_grp_fused", "v_grp_fused", "s_wm2_fused", "v_wm2_fused")]
+_H2_OPS = ("qkv", "gate_up", "residual")
 
 
 @pytest.fixture(scope="module")
 def host(tmp_path_factory):
     wrappers, names = [], []
     for bm, profile in _TILES:
+        vector = str(kernels.PROFILES[profile].vec_w).lower()
         for op in _OPS:
             warps, nt, kg, wm = kernels.mma_geometry_2d(bm, op, profile)
             name = f"entry{len(names)}"
             names.append(name)
             wrappers.append(f"void {name}(PROJECTION_ARGS) {{ project_mma<"
-                            f"{bm},{op.upper()},{warps},{nt},{kg},{wm},true>(PROJECTION_INPUTS); }}")
-    h2 = kernels.linear_name("h2_w", "gate_up", 4)
-    wrappers.append(dict(kernels._projection_sources(True, "p4"))[h2])
-    names.append(h2)
+                            f"{bm},{op.upper()},{warps},{nt},{kg},{wm},{vector}>(PROJECTION_INPUTS); }}")
+    projections = dict(kernels._projection_sources(True, "p4"))
+    for op in _H2_OPS:
+        h2 = kernels.linear_name("h2_w", op, 4)
+        wrappers.append(projections[h2])
+        names.append(h2)
     code = ("#define B4_H2W_OPT 1\n" + _HOST_SHIM
             + _MMA_HOST[:_MMA_HOST.index("thread_local const unsigned* expected")] + _SHUFFLES
             + _MMA_HOST[_MMA_HOST.index("void mma_m16n8k16_f32_f16"):]
@@ -115,7 +129,8 @@ def host(tmp_path_factory):
     lib.pack.argtypes = [ct.c_void_p]*6 + [ct.c_int]*2
     lib.fragments.argtypes = [ct.c_void_p]*4
     lib.project_host.argtypes = [ct.c_int]*6 + [ct.c_void_p]*3
-    lib.pack.restype = lib.fragments.restype = lib.project_host.restype = None
+    lib.pack.restype = lib.fragments.restype = None
+    lib.project_host.restype = ct.c_int
     return lib
 
 
@@ -124,20 +139,21 @@ def test_butterfly(host):
     meta = np.arange(24, dtype=np.uint32)
     mat = (ct.c_void_p*4)(w.ctypes.data, meta.ctypes.data, meta.ctypes.data, None)
     scalar = np.empty((32, 6), np.uint32)
-    vec = np.empty((3, 32, 6), np.uint32)
+    vec = np.empty((4, 32, 6), np.uint32)
     counts = np.zeros((3, 32), np.int32)
     host.fragments(mat, scalar.ctypes.data, vec.ctypes.data, counts.ctypes.data)
     np.testing.assert_array_equal(scalar, vec[0])
     for lane in range(32):
         row, pair = divmod(lane, 4)
+        np.testing.assert_array_equal(vec[3, lane, :4], w[2+row//4, 1, lane%16])
         np.testing.assert_array_equal(vec[0, lane, :4], w[2+row//4, 1, pair::4, row%4])
-    assert not vec[1:].any()
+    assert not vec[1:3].any()
     assert (counts[0] == 4).all() and (counts[1:] == 1).all()
 
 
 def _project(host, index, bm, op, k, warps, tile_width, wm):
-    # Exercise every NT=8 slot and a second CTA in the wide fused case.
-    n = 136 if tile_width == 64 and op == "gate_up_swiglu" else 40
+    # Exercise all column tiles and a second CTA in the wide fused case.
+    n = 136 if bm == 64 and tile_width > 8 and op == "gate_up_swiglu" else 40
     kv = 24
     rng = np.random.default_rng(71+index)
     widths = [n, kv, kv] if op == "qkv" else [n] if op == "residual" else [n, n]
@@ -162,12 +178,13 @@ def _project(host, index, bm, op, k, warps, tile_width, wm):
     args = (ct.c_void_p*12)(*(a.ctypes.data for a in matrices))
     dst = (ct.c_void_p*3)(*(a.ctypes.data for a in outputs))
     blocks = native._ceil(sum(native._ceil(width, tile_width) for width in widths), warps//wm)
-    host.project_host(index, blocks, 32*warps, n, k, kv, x.ctypes.data, args, dst)
+    issued = host.project_host(index, blocks, 32*warps, n, k, kv, x.ctypes.data, args, dst)
     for actual, target in zip(outputs, expected):
         if op == "gate_up_swiglu":
             np.testing.assert_allclose(actual, target, rtol=1e-3, atol=6e-8)
         else:
             np.testing.assert_array_equal(actual, target)
+    return issued
 
 
 @pytest.mark.parametrize("bm,profile", _TILES)
@@ -176,12 +193,20 @@ def test_mma(host, bm, profile, op):
     warps, nt, kg, wm = kernels.mma_geometry_2d(bm, op, profile)
     assert 2*kg*bm*17*16 <= 48*1024
     index = _TILES.index((bm, profile))*len(_OPS) + _OPS.index(op)
-    _project(host, index, bm, op, 384 if kg == 2 else 256, warps, nt*8, wm)
+    config = kernels.PROFILES[profile]
+    odd = config.vec_w == (kg == 2)
+    issued = _project(host, index, bm, op, 384 if odd else 256, warps, nt*8, wm)
+    if op == "gate_up_swiglu" or (bm == 64 and config.wide_b64):
+        # The first warp must issue the following fragment before even
+        # the first transpose or broadcast of the current fragment.
+        assert issued == 2*(1 if config.vec_w else 4)
 
 
-def test_h2_w_b4(host):
+@pytest.mark.parametrize("op", _H2_OPS)
+def test_h2_w_b4(host, op):
     # One warp per host block uses the Pass 2 warp_sum shim.
-    _project(host, len(_TILES)*len(_OPS), 4, "gate_up", 1152, 1, 4, 1)
+    index = len(_TILES)*len(_OPS) + _H2_OPS.index(op)
+    _project(host, index, 4, op, 1152, 1, 4, 1)
 
 
 _ATTN_HOST = r"""
@@ -296,6 +321,22 @@ def test_grouped_attention(attention, g, splits):
     np.testing.assert_allclose(*results, atol=3e-6, rtol=2*tol)
 
 
+def test_sweep_profiles():
+    assert kernels.DEFAULT_PROFILE == "p4"
+    assert kernels.PROFILES["p4"] == kernels.PROFILES["s_wm1_fused"]
+    assert kernels.PROFILES["p4_wm1"] == kernels.PROFILES["v_wm1_fused"]
+    for prefix in ("s", "v"):
+        for variant in ("grp", "grp_fused", "wm1_fused", "wm1_nogrp", "wm2_fused", "fused", "wm1_nf"):
+            if prefix == "v" and variant in ("fused", "wm1_nf"):
+                continue
+            cfg = kernels.PROFILES[f"{prefix}_{variant}"]
+            assert cfg.vec_w == (prefix == "v")
+            assert cfg.grouped_attn == (variant not in ("wm1_nogrp", "fused"))
+            assert cfg.fused_gate_up == (variant not in ("grp", "wm1_nf"))
+            assert cfg.wide_b64 == {"wm1": 1281, "wm2": 128}.get(variant.split("_")[0], 0)
+            assert cfg.b4_h2w_opt
+
+
 @pytest.mark.parametrize("profile", kernels.PROFILES)
 def test_module_and_graph(profile):
     cfg, weights = _model()
@@ -312,6 +353,9 @@ def test_module_and_graph(profile):
         assert ("attention_decode_grouped" in d.functions) == config.grouped_attn
         assert "attention_decode_fast" in d.functions
         assert f"#define B4_H2W_OPT {int(config.b4_h2w_opt)}" in src
+        for op in _H2_OPS:
+            name = kernels.linear_name("h2_w", op, 4)
+            assert f"__launch_bounds__(128,{8 if config.b4_h2w_opt else 5}) {name}" in src
         # Trace without allocating the long-context device buffer.
         d.alloc = lambda size, owner: 0x10000
         host = MockDriver(d.stack)
@@ -327,7 +371,7 @@ def test_module_and_graph(profile):
                 assert calls["attention_decode_fast"] == (64*12*9, 256)
             assert calls["merge_fast"] == (64*12, 16)
             assert ("swiglu" in calls) != config.fused_gate_up
-            width = 64 if config.wide_b64 in (0, 644) else 128
+            width = 128 if config.wide_b64 else 64
             for op in ("gate_up", "gate_up_swiglu"):
                 name = kernels.linear_name("mma", op, 64)
                 active = (op == "gate_up_swiglu") == config.fused_gate_up
@@ -385,21 +429,33 @@ def _check_cli(directory):
         num_key_value_heads=2, intermediate_size=1024, rms_norm_eps=1e-6, vocab_size=40,
         quantization_config=dict(quant_method="awq", version="gemm", bits=4, group_size=128, zero_point=True))))
     tokenizer = SimpleNamespace(vocab_size=37, eos_token_ids=())
-    for profile in ("p4", "p3", "p4_no_fuse"):
+
+    def run(profile, *options):
         flags = [] if profile == "p4" else ["--kernel-profile", profile]
         with patch.object(native, "Driver", _ProfileDriver), patch.object(
                 cuda.BackendChecks, "tokenizer", return_value=tokenizer), patch.object(
                 native, "load_weights", return_value=_model()[1]) as load:
             bench.main(["--model", directory, "--prompts-file", str(inputs), "--out-json", str(output),
-                        "--max-new", "2", "--warmup", "0", "--iters", "1", "--batches", "1,4",
-                        "--profile-ops", *flags])
+                        "--max-new", "2", "--warmup", "0", "--iters", "1", *flags, *options])
             assert load.call_args.args[0].kernel_profile == profile
         rows = json.loads(output.read_text())["results"]
         assert all(row["kernel_profile"] == profile and not row["torch_in_sys_modules"] for row in rows)
+        return rows
+
+    for profile in ("p4", "p3", "s_wm1_nf", "v_wm1_nogrp"):
+        rows = run(profile, "--batches", "1,4", "--profile-ops")
         assert rows[0]["awq_mode"] == "h2_w" and "attention_decode_fast" in rows[0]["profile_ops"]
         ops = rows[1]["profile_ops"]
-        assert ("swiglu" in ops) == (profile != "p4")
-        assert ("attention_decode_grouped" in ops) == (profile != "p3")
+        assert ("swiglu" in ops) == (profile in ("p3", "s_wm1_nf"))
+        assert ("attention_decode_grouped" in ops) == (profile in ("p4", "s_wm1_nf"))
+    for profile, config in kernels.PROFILES.items():
+        if not config.b4_h2w_opt:
+            continue
+        row, = run(profile, "--batches", "4", "--awq-mode", "h2_w", "--telemetry")
+        assert row["awq_mode"] == "h2_w"
+        assert "swiglu" in row["kernel_attributes"]
+        for op in _H2_OPS:
+            assert kernels.linear_name("h2_w", op, 4) in row["kernel_attributes"]
 
 
 def test_cli(tmp_path):
