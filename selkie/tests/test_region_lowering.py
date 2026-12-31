@@ -75,7 +75,9 @@ def test_reference_coverage(backend, adapter, target):
     if backend == "cuda":
         assert any("mma.sync" in d.source for d in x.artifacts.values())
         assert all(d.threads == (32, 1, 1) for d in x.artifacts.values())
-        assert any(d.workspace for d in x.artifacts.values())
+        assert all(stage.split_k == 1 for stages in x.native_payload.cuda_launches.values()
+                   for stage in stages)
+        assert not any(d.workspace for d in x.artifacts.values())
         regions = {r.region_id: r for r in x.regions}
         qkv = regions["l0.q_proj"]
         assert qkv.estimated_us < sum(r.estimated_us for r in baseline.regions if r.region_id in qkv.member_ids)
@@ -83,8 +85,10 @@ def test_reference_coverage(backend, adapter, target):
         assert qkv.work.issued_shape == (1, 16, 4096)
         assert qkv.work.issued_flops == 2 * qkv.work.logical_flops
         assert regions["embedding"].footprints[0].dram_read_bytes == 8 * (4 + 4096 * 2)
-        attn = regions["l0.attn"].work
-        assert attn.issued_flops > attn.logical_flops > 0
+    if backend in ("cuda", "hip"):
+        attn = next(r for r in x.regions if r.region_id == "l0.attn")
+        assert x.artifacts[attn.artifacts[0].source_key].attention.shared_scores
+        assert attn.work.issued_flops == attn.work.logical_flops > 0
     if backend == "pallas":
         verify_tpu_execution_plan(x.native_payload, resolve_profile(profile))
         assert any("pl.pallas_call" in d.source and len(d.native.launches) == 3
@@ -236,8 +240,9 @@ def test_compare_emitted_fanout_to_native_leaves(monkeypatch):
     monkeypatch.setattr(cuda, "_emit", scalar)
     x = realize_graph(graph, CudaAdapter(), profile=profile)
     qkv = next(r for r in x.regions if r.region_id == "l0.q_proj")
-    assert qkv.kind == "decomposed" and qkv.dispatches == 6 and qkv.delta_fuse == 0
-    assert all("fanout" not in d.entry_name for d in x.artifacts.values())
+    assert qkv.kind == "decomposed" and qkv.dispatches == 3 and qkv.delta_fuse == 0
+    assert all(d.entry_name != "selkie_cuda_fanout_linear" for d in x.artifacts.values())
+    assert all(len(x.artifacts[k.source_key].writes) == 1 for k in qkv.artifacts)
 
 
 def test_large_commit_is_partitioned():
@@ -272,25 +277,35 @@ assert not {"torch", "mlx", "jax", "jaxlib", "cuda", "cupy"}.intersection(sys.mo
 
 
 @pytest.mark.skipif(not shutil.which("g++"), reason="host C++ compiler unavailable")
-def test_generated_gpu_bodies_parse_as_cpp():
+@pytest.mark.parametrize("width", [1, 8])
+def test_generated_gpu_bodies_parse_as_cpp(width):
     # Substitute only device declarations and intrinsics. Compile each
     # specialization in its own namespace without linking or loading an SDK.
-    graph = fuse_model(llama3_8b(layers=1))
+    graph = fuse_model(llama3_8b(layers=1, max_verify_m=width))
     units = ["""
 #include <cmath>
+#include <cstdint>
+#include <cstddef>
+using namespace std;
 struct { int x,y,z; } blockIdx, threadIdx, blockDim;
 using hip_bfloat16 = float;
 using __nv_bfloat16 = float;
 float __float2bfloat16_rn(float x) {return x;}
 float rsqrtf(float x) {return 1/std::sqrt(x);}
+float __shfl_xor_sync(unsigned, float x, int) {return x;}
+float __shfl_xor(float x, int) {return x;}
+float __shfl_sync(unsigned, float x, int) {return x;}
+float __shfl(float x, int) {return x;}
+void __syncwarp() {}
+#define SELKIE_CUDA_OPS_CUH
+#define __shared__
 #define __global__
 """]
     for adapter, target in ((CudaAdapter(), "h100_sm90"), (HipAdapter(), _mi300x())):
         result = realize_graph(graph, adapter, profile=target)
         for d in result.artifacts.values():
-            if "mma.sync" in d.source:
-                continue
             body = "\n".join(s for s in d.source.splitlines() if not s.startswith("#include"))
+            body = body.replace('extern "C" ', '')
             units.append(f"namespace unit{len(units)} {{\n{body}\n}}")
     subprocess.run(["g++", "-std=c++17", "-x", "c++", "-fsyntax-only", "-"],
                    input="\n".join(units), text=True, timeout=15, check=True)

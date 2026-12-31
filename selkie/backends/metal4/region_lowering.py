@@ -1,13 +1,70 @@
 """Trace the authoritative registry into the final colored Metal bucket."""
+from collections import defaultdict
 from dataclasses import replace
+from itertools import pairwise
 from types import MappingProxyType
 
 from ...contracts import require
 from ...dsl import DeploymentOverlay
 from ...ir import AccessMode
-from ...lower.execution_ir import LaunchNode
+from ...lower.decode_work import decoder_operand_bytes
+from ...lower.execution_ir import LaunchNode, StorageClass
 from ...lower.region_lowering import CoverageReport, Dispatch, ExecutableResult, region_record, source_digest
 from .compile_model import compile_model_metal4
+
+
+def _binding_extents(graph, native, plan) -> dict[tuple[str, int], int]:
+    """Recover logical views for pricing only. The tape retains its conservative effects."""
+    launches = [op for e in plan.epochs for op in e.ops if isinstance(op, LaunchNode)]
+    offsets = defaultdict(set)
+    for op in launches:
+        for b in op.bindings:
+            slot = plan.slots[b.slot_id]
+            if slot.storage is StorageClass.WEIGHT_RO:
+                offsets[slot.name].add(b.byte_offset)
+
+    views = {}
+    slots = {slot.name: slot for slot in plan.slots}
+    for pack in graph.weight_transforms:
+        desc = native.weight_descs.get(pack.target_name)
+        if pack.kind != "concat_axis0" or desc is None:
+            continue
+        for name in desc.slot_names:
+            slot = slots[name]
+            starts = sorted(offsets[name])
+            # An incomplete set of source views cannot establish the boundaries.
+            if not starts or len(starts) != len(pack.sources) or starts[0] != 0:
+                continue
+            for (lo, hi), source in zip(pairwise([*starts, slot.nbytes]), pack.sources, strict=True):
+                if desc.layout == "dense":
+                    rows = native.weight_descs[source].shape[0]
+                    require((hi - lo) * desc.shape[0] == rows * slot.nbytes, "invalid Metal pack view")
+                views[slot.slot_id, lo] = hi - lo
+
+    states = {}
+    for state in graph.model.state_slots:
+        slot_id, offset, stride = native.logical_slot_map[state.name]
+        if state.kind == "kv_linear" and stride == state.nbytes:
+            states[slot_id, offset] = stride
+    entries = {k.kernel_id: k.entry_name for k in plan.kernels}
+    extents = {}
+    for op in launches:
+        for b in op.bindings:
+            if b.nbytes or b.spans:
+                continue
+            slot = plan.slots[b.slot_id]
+            key = b.slot_id, b.byte_offset
+            if slot.storage is StorageClass.WEIGHT_RO:
+                size = views.get(key, slot.nbytes - b.byte_offset)
+            elif key in states and b.access is AccessMode.READ:
+                size = states[key]
+            elif key in states and entries[op.kernel_id] == "commit_kv_linear":
+                # The slab base is shared by every member in this commit chunk.
+                size = states[key] * op.grid[1]
+            else:
+                continue
+            extents[op.op_id, b.arg_index] = size
+    return extents
 
 
 class MetalAdapter:
@@ -34,6 +91,8 @@ class MetalAdapter:
             ar_inplace=graph.ar_inplace, pack_state_slabs=graph.pack_state_slabs,
             registry=self.registry, fused_graph=graph, record_region=record)
         plan, = native.named_plans[kind]
+        binding_extents = _binding_extents(graph, native, plan)
+        operand_bytes = decoder_operand_bytes(graph.model)
         refs = {k.kernel_id: k for k in plan.kernels}
         weights = {w.name: w for pack in graph.model.weight_packs for w in pack.weights}
         owners = {op.op_id: e for e in plan.epochs for op in e.ops}
@@ -57,6 +116,7 @@ class MetalAdapter:
             regions.append(region_record(region, profile, plan.slots, tuple(epochs), refs, keys,
                                          "decomposed" if reason else "native", reason,
                                          layout="metal4", weights=weights, artifacts=artifacts,
+                                         operand_bytes=operand_bytes, binding_extents=binding_extents,
                                          max_len=graph.model.max_len,
                                          materialized=tuple(t.name for t in region.outputs)))
         return ExecutableResult(plan, tuple(regions), MappingProxyType(artifacts),

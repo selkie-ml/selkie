@@ -116,6 +116,21 @@ class WeightRealization:
     reason: str
     tile_m: int = 1
 
+    @property
+    def total_io_bytes(self) -> int:
+        return self.read_bytes + self.write_bytes
+
+    @property
+    def expansion_roundtrip_bytes(self) -> int:
+        """Each expanded byte is stored once and read back by the projection."""
+        return 2 * self.write_bytes
+
+    @property
+    def io_bloat_ratio(self) -> float | None:
+        """Compare against direct consumption of the same packed representation."""
+        packed_io = self.total_io_bytes - self.expansion_roundtrip_bytes
+        return self.total_io_bytes / packed_io if packed_io else None
+
     def work_domain(self, use: WeightUse) -> WorkDomain:
         """Count output elements and the extra weight traffic of one expansion."""
         issued = (use.m + self.tile_m - 1) // self.tile_m * self.tile_m * use.n
