@@ -13,7 +13,8 @@ from time import perf_counter
 import numpy as np
 
 from .hf_q4_kernels import (
-    FLAG_CAPTURE_LOGITS, FLAG_SKIP_HEAD, HFQ4Config, HFQ4Ctrl, build_hf_q4_program_spec, weight_layout,
+    FLAG_CAPTURE_LOGITS, FLAG_SKIP_HEAD, MAX_PREFILL_CHUNK, HFQ4Config, HFQ4Ctrl,
+    build_hf_q4_program_spec, weight_layout,
     supports_nax,
 )
 
@@ -225,7 +226,7 @@ def _integer(value, lower, upper, name):
 class HFQ4Metal4Engine:
     """Cache native programs by capacity and share only immutable weight buffers."""
 
-    def __init__(self, weights, *, ext=None, max_batch=16, max_seq_len=2048, prefill_chunk=64,
+    def __init__(self, weights, *, ext=None, max_batch=16, max_seq_len=2048, prefill_chunk=None,
                  use_nax: bool | None = None):
         if ext is None:
             from .build_ext import load_metal4_ext
@@ -235,7 +236,9 @@ class HFQ4Metal4Engine:
         self.config = weights.config
         self.max_batch = _integer(max_batch, 1, 16, "max_batch")
         self.max_seq_len = _integer(max_seq_len, 1, self.config.max_position_embeddings, "max_seq_len")
-        self.prefill_chunk = _integer(prefill_chunk, 1, 64, "prefill_chunk")
+        if prefill_chunk is None:
+            prefill_chunk = min(MAX_PREFILL_CHUNK, max_seq_len) if max_seq_len >= 256 else 64
+        self.prefill_chunk = _integer(prefill_chunk, 1, MAX_PREFILL_CHUNK, "prefill_chunk")
         self._buffers = {}
         for family, value in weights.buffers.items():
             if isinstance(value, np.ndarray):
@@ -332,7 +335,7 @@ class HFQ4Episode:
 
     def _submit(self, kind, ctrl):
         ep = self._live()
-        self._ext.write_slot_range(ep, self._slots["ctrl"], 0, ctrl.pack())
+        self._ext.write_slot_range(ep, self._slots["ctrl"], 0, ctrl.pack(self._chunk))
         self._ext.submit(ep, 1, self._rcb, sync=True, plan_kind=kind)
 
     def _read(self, rows, capture, started):

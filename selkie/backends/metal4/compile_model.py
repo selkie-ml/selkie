@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import prod
 from operator import index
+from threading import Lock
 from time import perf_counter
 from typing import Any
 
@@ -422,6 +423,44 @@ class CompiledMetal4Model:
     ext: Any
     pipelined: bool
     cache_line_bytes: int = 128
+    _sealed: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+    _upload_lock: Any = field(default_factory=Lock, init=False, repr=False, compare=False)
+    _default_runner: Metal4Runner = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        # Only the unbound program cache is shared by convenience opens.
+        object.__setattr__(self, "_default_runner", Metal4Runner(mode=self.mode, ext=self.ext))
+
+    def _episode_bindings(self, ext):
+        # Alternate runners can implement the original owned-binding ABI only.
+        if not hasattr(ext, "alloc_weight_buffer") or not hasattr(ext, "device_info"):
+            return self.bindings
+        registry_id = ext.device_info().get("registry_id")
+        if registry_id is None:
+            return self.bindings
+        key = (registry_id, id(ext))
+        bindings = self.bindings.copy()
+        with self._upload_lock:
+            # Pin the extension as well as the sealed owners to prevent id reuse.
+            _, cache = self._sealed.setdefault(key, (ext, {}))
+            for slot in self.slots:
+                if slot.storage is not StorageClass.WEIGHT_RO:
+                    continue
+                i = slot.slot_id
+                binding = bindings[i]
+                if not (isinstance(binding, tuple) and binding[0] == "owned"
+                        and isinstance(binding[2], bytes)):
+                    continue
+                data = binding[2]
+                if i not in cache or cache[i][0] is not data:
+                    require(len(data) == slot.nbytes, "invalid physical weight size")
+                    buf = ext.alloc_weight_buffer(slot.nbytes)
+                    with memoryview(buf) as dst:
+                        dst[:] = data
+                    buf.seal()
+                    cache[i] = (data, buf)
+                bindings[i] = ("weight_buf", cache[i][1], None)
+        return bindings
 
     @property
     def spec(self):
@@ -452,7 +491,7 @@ class CompiledMetal4Model:
         return Metal4ModelRunner(self, **kwargs)
 
     def open_episode(self):
-        return self.runner().open_episode()
+        return self.runner(runner=self._default_runner).open_episode()
 
 
 def _widths(spec, buckets, batch):
@@ -836,7 +875,8 @@ class Metal4ModelRunner:
             self.program = self.runner.compile_buckets((), mode=c.mode, named_plans=c.named_plans,
                                                        cache_line_bytes=c.cache_line_bytes)
         self.wipe_receipt = None
-        ep = Metal4ModelEpisode(self, c, self.runner.open_episode(self.program, c.bindings))
+        bindings = c._episode_bindings(getattr(self.runner, "ext", None))
+        ep = Metal4ModelEpisode(self, c, self.runner.open_episode(self.program, bindings))
         ep.max_len = length
         return ep
 

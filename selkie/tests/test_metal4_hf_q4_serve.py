@@ -180,7 +180,9 @@ def _check_dispatches(c, kernels, plans, ids):
         "down_proj": (c.intermediate_size, c.hidden_size),
         "lm_head": (c.hidden_size, c.vocab_size),
     }
-    geometry = {"decode_b1": (1, 32), "decode_b4": (4, 8), "decode_b16": (16, 4),
+    flash = c.head_dim == 128 and c.num_attention_heads == 4*c.num_key_value_heads
+    geometry = {"decode_b1": (1, 32), "decode_b4": (4, 16 if flash else 8),
+                "decode_b16": (16, 8 if flash else 4),
                 "prefill_c64": (64, 1)}
     for (name, _), plan in plans.items():
         rows, splits = geometry[name]
@@ -198,9 +200,9 @@ def _check_dispatches(c, kernels, plans, ids):
             return selected
 
         layers = c.num_hidden_layers
-        paired = prefill and c.head_dim == 128 and c.num_attention_heads == 4*c.num_key_value_heads
         launches("hf_gqa_split_", f"hf_gqa_split_{splits}", layers,
-                 (c.num_key_value_heads, rows//2 if paired else rows, splits), 128)
+                 (c.num_key_value_heads, rows//4 if flash and prefill else rows, splits),
+                 32 if flash and not prefill and rows > 1 else 128)
         launches("hf_gqa_merge_", f"hf_gqa_merge_{splits}", 0 if prefill else layers,
                  (c.num_attention_heads, rows, 1), 128 if splits == 32 and c.head_dim == 128 else 32)
         aligned = c.hidden_size in (1024, 2048, 3072, 4096)
@@ -210,8 +212,10 @@ def _check_dispatches(c, kernels, plans, ids):
             or (nax_mode and not prefill and rows > 1 and aligned
                 and c.hidden_size % 64 == 0 and c.q_dim % 256 == c.intermediate_size % 256 == 0)
         )
-        launches("hf_final_norm", "hf_final_norm", 0 if fused else 1, (1, 1 if prefill else rows, 1))
-        launches("hf_rmsnorm", "hf_rmsnorm", 0 if fused else 2*layers, (1, rows, 1))
+        launches("hf_final_norm", "hf_final_norm", 0 if fused and not prefill else 1,
+                 (1, 1 if prefill else rows, 1))
+        norms = 2*layers - 1 if fused and prefill else 0 if fused else 2*layers
+        launches("hf_rmsnorm", "hf_rmsnorm", norms, (1, rows, 1))
         launches("hf_embed", "hf_embed_norm" if fused else "hf_embed", 1, (1, rows, 1))
         size = plan["slots"][ids["scratch"]]["nbytes"]
         for kind, (k, n) in projections.items():
@@ -221,18 +225,22 @@ def _check_dispatches(c, kernels, plans, ids):
             nax_wide = wide and f"hf_{kind}_wide_nax" in kernels
             nax_dec = nax_mode and not prefill and m in (4, 16) and k % 64 == n % 64 == 0
             nax = nax_wide or nax_dec
-            tile = 64 if nax_wide else 32 if wide else 16 if nax_dec else min(m, 16)
-            panel = tile if wide else 64 if nax_dec else 16 if head and m == 1 else 8 if m == 1 and (gate or n > 6144) else 4
+            simd = (not nax_mode and m == 16 and k % 64 == n % 64 == 0
+                    and (not head or c.lm_head_quantized))
+            tile = 64 if wide else 16 if nax_dec else min(m, 16)
+            panel = 64 if wide or nax_dec or simd else 16 if head and m == 1 else 8 if m == 1 and (gate or n > 6144) else 4
             prefix = f"hf_{kind}_"
-            sk = (2 if gate else 4) if (wide or (nax_dec and not head)) and k % 256 == 0 else 1
-            planes = 2 if gate and (wide or sk > 1 or m > 1) else 1
+            sk = 1
+            if nax_dec and not head and k % 256 == 0:
+                sk = (1 if n >= 10240 else 2) if gate else (2 if n >= 6144 else 4)
+            planes = 2 if gate and (sk > 1 or (m > 1 and not (wide or simd or nax))) else 1
             grid = (math.ceil(n / panel), math.ceil(m / tile), sk * planes)
             variant = ("wide_nax" if nax_wide else "wide_simd" if wide
-                       else f"sk{sk}_nax" if sk > 1 else "nax" if nax_dec else f"m{tile}")
+                       else "m16_simd" if simd else f"sk{sk}_nax" if sk > 1 else "nax" if nax_dec else f"m{tile}")
             selected = launches(prefix + variant, prefix + variant, 1 if head else layers,
-                                grid, 256 if nax else 128)
-            if wide or sk > 1 or planes == 2:
-                red = prefix + ("wide_red" if wide else f"sk{sk}_red")
+                                grid, 256 if nax or wide else 128)
+            if sk > 1 or planes == 2:
+                red = prefix + f"sk{sk}_red"
                 x = 1 if fused and kind in ("o_proj", "down_proj") else math.ceil(n / 1024)
                 reductions = launches(red, red, layers, (x, m, 1), 256)
                 for main, reduce in zip(selected, reductions):
@@ -340,17 +348,20 @@ def _repeated_token_reference(dense):
             "normalized": norm(x), "logits": dense["lm_head.weight"] @ norm(x)}
 
 
-def test_metal_synthetic_layer():
+@pytest.mark.parametrize("nax", [False, True])
+def test_metal_synthetic_layer(nax):
     if not build_ext.metal4_ext_available():
         pytest.skip("Metal 4 device unavailable")
     ext = build_ext.load_metal4_ext()
     weights, dense = _synthetic_layer()
     ref = _repeated_token_reference(dense)
-    engine = HFQ4Metal4Engine(weights, ext=ext, max_seq_len=128)
-    layout = _Program(weights.config, 16, 128, 64)
+    engine = HFQ4Metal4Engine(weights, ext=ext, max_seq_len=128, prefill_chunk=128, use_nax=nax)
+    if nax and not engine.use_nax:
+        pytest.skip("NAX unavailable")
+    layout = _Program(weights.config, 16, 128, 128, nax)
     with engine.open_episode() as ep:
-        for bucket, rows in ((1, 1), (4, 3), (4, 4), (16, 5), (16, 16), (64, 64), (64, 37)):
-            if bucket == 64:
+        for bucket, rows in ((1, 1), (4, 3), (4, 4), (16, 5), (16, 16), (128, 64), (128, 101)):
+            if bucket == 128:
                 result = ep.prefill([1]*rows, start_pos=0, capture_logits=True)
             else:
                 result = ep.step_decode([1]*rows, positions=[0]*rows, bucket=bucket)
@@ -361,7 +372,7 @@ def test_metal_synthetic_layer():
                     actual = result.logits
                 else:
                     slot, offset = layout.locations[name]
-                    count = 1 if name == "normalized" and bucket == 64 else rows
+                    count = 1 if name == "normalized" and bucket == 128 else rows
                     if count != rows:
                         offset += (rows-1)*expected.size*2
                     raw = ext.read_slot_range(ep._live(), slot, offset, count*expected.size*2)
@@ -371,6 +382,41 @@ def test_metal_synthetic_layer():
                 error = np.max(np.abs(actual - expected))
                 cosine = (actual @ expected) / (np.linalg.norm(actual, axis=1) * np.linalg.norm(expected))
                 assert error < 0.04 and cosine.min() > 0.9998, (bucket, rows, name, error, cosine.min())
+
+        # Validate the causal mask and partial panels with nonconstant values
+        # and a prefix already in KV. Compare against the actual rounded Q/K/V.
+        def read(key, count):
+            slot, offset = layout.locations[key]
+            data = ext.read_slot_range(ep._live(), slot, offset, count*2)
+            return (np.frombuffer(data, "<u2").astype(np.uint32) << 16).view("f4")
+
+        ep.prefill(range(13), start_pos=0)
+        ep.prefill(range(13, 112))
+        query = read("query", 99*512).reshape(99, 4, 128)
+        keys = read("kv_k", 112*128).reshape(112, 128)
+        values = read("kv_v", 112*128).reshape(112, 128)
+        scores = query @ keys.T / np.sqrt(128.)
+        causal = np.arange(112) <= np.arange(13, 112)[:, None, None]
+        scores = np.where(causal, scores, -np.inf)
+        p = np.exp(scores - scores.max(-1, keepdims=True))
+        expected = (p / p.sum(-1, keepdims=True)) @ values
+        actual = read("attention", 99*512).reshape(expected.shape)
+        np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=.005)
+        # The first stream now spans every split. The others include empty
+        # splits, so both paths must merge zero-mass states correctly.
+        for batch in (4, 16):
+            lengths = np.asarray(ep._positions[:batch]) + 1
+            result = ep.step_decode(range(batch))
+            assert np.isfinite(result.logits).all()
+            query = read("query", batch*512).reshape(batch, 4, 128)
+            keys = read("kv_k", batch*128*128).reshape(batch, 128, 128)
+            values = read("kv_v", batch*128*128).reshape(batch, 128, 128)
+            actual = read("attention", batch*512).reshape(query.shape)
+            for b, length in enumerate(lengths):
+                scores = query[b] @ keys[b, :length].T / np.sqrt(128.)
+                p = np.exp(scores - scores.max(-1, keepdims=True))
+                expected = (p / p.sum(-1, keepdims=True)) @ values[b, :length]
+                np.testing.assert_allclose(actual[b], expected, atol=1e-4, rtol=.005)
     assert ep.wipe_receipt["wipe_verified"] and ep.wipe_receipt["residency_detached"]
 
 
@@ -440,14 +486,22 @@ def test_nax_q4_tile_indexing():
         np.testing.assert_allclose(acc[9:], 0., atol=1e-5)
 
 
-def test_qwen3_8b_layout_and_offsets():
+@pytest.mark.parametrize("nax", [False, True])
+def test_qwen3_8b_layout_and_offsets(nax, monkeypatch):
+    if nax:
+        monkeypatch.delenv("SELKIE_METAL_DISABLE_NAX", raising=False)
+        monkeypatch.delenv("SELKIE_METAL_LANG_VERSION", raising=False)
     c = replace(_config("qwen3"), hidden_size=4096, intermediate_size=12288, head_dim=128,
                 num_hidden_layers=36, num_attention_heads=32, num_key_value_heads=8,
                 vocab_size=151936, max_position_embeddings=40960, rope_theta=1e6)
     sizes, tensors = weight_layout(c)
     assert len(tensors) == 907 and len(sizes) == 7
-    kernels, plans, ids = build_hf_q4_program_spec(c)
+    kernels, plans, ids = build_hf_q4_program_spec(c, use_nax=nax)
     _check_program(c, kernels, plans, ids)
+    assert not any("wide_red" in k for k in kernels)
+    assert ("hf_gate_up_nax" in kernels) == nax
+    assert ("hf_gate_up_m16_simd" in kernels) != nax
+    assert "BLOCK = 16" in kernels["hf_gqa_split_1"]["source"]
     source = next(iter(kernels.values()))["source"]
     table = re.search(r"inv_freq\[D/2\] = \{([^}]+)\}", source)[1]
     freqs = np.array([float(v.strip().removesuffix("f")) for v in table.split(",")])
@@ -646,6 +700,26 @@ class _Metal:
                        allocation_count=0)
         self.receipts.append(receipt)
         return receipt
+
+
+@pytest.mark.parametrize("chunk", [64, 128, 256, 1024, None])
+def test_long_prefill_control(chunk):
+    c = replace(_config("qwen3"), max_position_embeddings=2048)
+    sizes, _ = weight_layout(c)
+    weights = SimpleNamespace(config=c, buffers={k: np.zeros(n, np.uint8) for k, n in sizes.items()})
+    ext = _Metal(c)
+    engine = HFQ4Metal4Engine(weights, ext=ext, prefill_chunk=chunk)
+    width = chunk or 1024
+    with engine.open_episode() as ep:
+        ep.prefill([i%128 for i in range(1031)])
+        assert len(ext.calls) == math.ceil(1031/width)
+        for i, (name, ctrl) in enumerate(ext.calls):
+            assert name == f"prefill_c{width}"
+            assert ctrl.pos[:ctrl.seq_len] == tuple(range(i*width, i*width+ctrl.seq_len))
+            assert ctrl.tokens[:ctrl.seq_len] == tuple(j%128 for j in ctrl.pos[:ctrl.seq_len])
+            assert ctrl.flags == (FLAG_SKIP_HEAD if i+1 < len(ext.calls) else 0)
+        ep.step_ar(1)
+        assert ext.calls[-1][1].pos == (1031,) + (0,)*(width-1)
 
 
 def test_episode(tmp_path):

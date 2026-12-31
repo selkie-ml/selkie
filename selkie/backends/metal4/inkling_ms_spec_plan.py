@@ -1223,6 +1223,32 @@ def _uses_map162(moe_mode, max_rows):
     return moe_mode == "map162" and max_rows >= 64
 
 
+_SCALAR_EXPERTS = frozenset(
+    f"ms_{codec}_{part}_t8" for codec in ("nvfp4", "mxfp8") for part in ("gate", "down"))
+
+
+def _scalar_run_overrides(plans, moe_mode):
+    """Each nonempty run needs at least one of the eight routes per live row."""
+    overrides = {}
+    for rows in SPEC_BUCKETS:
+        if moe_mode != "scalar" and rows > 32:
+            continue  # Classified tapes have independent small and large run lists.
+        cap = spec_run_cap(rows)
+        for shared in (False, True):
+            name = f"spec_r{rows}" + ("_shared" if shared else "")
+            if name not in plans:
+                continue
+            plan, = plans[name]
+            experts = [op for epoch in plan.epochs for op in epoch.ops
+                       if op.kernel_id in _SCALAR_EXPERTS and op.grid[1] == cap
+                       and op.grid_policy is GridPolicy.DEFAULT]
+            # Zero-live and saturated grids retain the physical dispatch.
+            for live in range(1, (cap + 7)//8):
+                overrides[rows, shared, live] = {
+                    op.op_id: (op.grid[0], 8*live, op.grid[2]) for op in experts}
+    return overrides
+
+
 class InklingMSpecEngine:
     """Immutable weight bindings and unbound named programs."""
 
@@ -1284,7 +1310,7 @@ class InklingMSpecEngine:
                                  and self.config.expert_dim == 1152)
         # Only expert run grids depend on a partially filled logical bucket.
         # Keep the scan split count, merge geometry and fixed ABI pack intact.
-        self._run_overrides = {}
+        self._run_overrides = _scalar_run_overrides(plans, moe_mode)
         if self.use_w32_small_m:
             for m in _SMALL_BUCKETS:
                 plan, = plans[f"spec_r{m}_shared"]
@@ -1612,6 +1638,9 @@ class InklingMSpecEpisode:
                     raise ValueError("small shared tape is unavailable")
                 validate_sub16_spec_ctrl(ctrl, physical_rows_cap=self.max_rows)
                 overrides = self.engine._run_overrides.get((bucket, ctrl.live_rows))
+            else:
+                overrides = getattr(self.engine, "_run_overrides", {}).get(
+                    (bucket, bool(self.prefix_len), ctrl.live_rows))
             self.session.write_slot_bytes(1, data)
             self._dispatch(f"r{bucket}" + ("_shared" if self.prefix_len else ""),
                            profile=profile, grid_overrides=overrides)
@@ -1693,11 +1722,10 @@ class InklingMSpecEpisode:
         return receipt
 
     def close(self):
-        self.last_lse = self.last_bma_out = None
+        self._pending = self.last_lse = self.last_bma_out = None
         if not self.session.closed:
-            try:
-                self._wipe(self._all_slots, bool(self.engine.shared_prefix_cap))
-            finally:
-                self._release()
+            # Native close retires work, wipes and verifies every mutable slot
+            # and the RCB ring, then detaches residency or pins failed leases.
+            self._release()
             return self.wipe_receipt
         return self._check_receipt()

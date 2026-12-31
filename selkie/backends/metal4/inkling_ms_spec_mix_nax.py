@@ -144,14 +144,14 @@ kernel void ms_b1_combine_post_qkv_sk2(LAYER,FP(sq,3),FP(sk,4),FP(sv,5),
 
 
 def mix_up_nax_tg_bytes(sources: int, *, two_src_msg: bool = True) -> dict[str, int]:
-    """Count BF16 inputs and weights plus FP32 gates, messages and probabilities."""
+    """Count BF16 inputs and weights plus FP32 gates and probabilities."""
     if type(sources) is not int or sources < 1:
         raise ValueError("expected a positive integer message source count")
     m, k = MIX_UP_NAX_M_TILE, MIX_UP_NAX_K
     if type(two_src_msg) is not bool:
         raise ValueError("two_src_msg must be boolean")
     shared = (m + k) * k * 2 + m * k * 4
-    sizes = {name: shared + (m * (k + planes * sources) * 4 if two_src_msg else 0)
+    sizes = {name: shared + (m * planes * sources * 4 if two_src_msg else 0)
              for name, (planes, _) in zip(MIX_UP_NAX_KERNELS, _VARIANTS, strict=True)}
     if max(sizes.values()) > MIX_UP_NAX_TG_LIMIT:
         raise ValueError("mix-up threadgroup storage exceeds 32 KiB")
@@ -182,8 +182,7 @@ def use_mix_up_nax(rows_cap: int, cores: int, *, d_model: int = 2304, sources: i
 
 def mix_up_nax_msl(sources: int, *, two_src_msg: bool = True) -> str:
     sizes = mix_up_nax_tg_bytes(sources, two_src_msg=two_src_msg)
-    # Materialized messages are consumed once. Read directly at the output
-    # coordinate, with no probability tile or intermediate message buffer.
+    # Only reconstructed messages need the per-row probability tile.
     source = _MIX_UP.replace("MIX_RECONSTRUCT", str(int(two_src_msg)))
     source += f"static_assert(END-PRE=={sources}u);\n"
     for name, (planes, first) in zip(MIX_UP_NAX_KERNELS, _VARIANTS, strict=True):
@@ -208,7 +207,7 @@ struct MixUpTile {
     alignas(16) bfloat xs[32*64], ws[64*64];
     alignas(16) float f[32*64];
 #if MIX_RECONSTRUCT
-    alignas(16) float msg[32*64], prob[Planes*32*(END-PRE)];
+    alignas(16) float prob[Planes*32*(END-PRE)];
 #endif
 };
 
@@ -238,16 +237,6 @@ inline void mix_up_tile(device Arena &a,device const bfloat *w,uint live,uint ms
             uint lr=i/16;
             reinterpret_cast<threadgroup bfloat4*>(xs)[i]=lr<len ?
                 mix_vec(a.low+base*64+i*4) : bfloat4(0);
-#if MIX_RECONSTRUCT
-            if(lr<len) {
-                float4 m=0.f;
-                for(uint b=0;b<NSrc;b++) {
-                    auto src=a.msg_src+(b*RMAX+r0+lr)*D+col0+(i%16)*4;
-                    m+=t.prob[(plane*32+lr)*NSrc+b]*float4(*reinterpret_cast<device const packed_float4*>(src));
-                }
-                reinterpret_cast<threadgroup float4*>(t.msg)[i]=m;
-            }
-#endif
         }
         // Reuse the weight tile. Keep f in FP32 and consume g from the accumulator.
         #pragma unroll
@@ -271,7 +260,11 @@ inline void mix_up_tile(device Arena &a,device const bfloat *w,uint live,uint ms
                         uint dst=(base+lr)*D+col0+idx[0];
                         float2 fg=tanh(float2(t.f[i],acc[j]));
 #if MIX_RECONSTRUCT
-                        float message=t.msg[i];
+                        float message=0.f;
+                        for(uint b=0;b<NSrc;b++) {
+                            uint src=(b*RMAX+r0+lr)*D+col0+idx[0];
+                            message+=t.prob[(plane*32+lr)*NSrc+b]*a.msg_src[src];
+                        }
 #else
                         float message=load_msg(a,msg0+p,r0+lr,col0+idx[0]);
 #endif
