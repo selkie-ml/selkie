@@ -621,7 +621,7 @@ def rope_neox_pallas(x, cos, sin, *, inverse=False, interpret=False,
         raise ValueError("incompatible rotary tables, sequence or head width")
     h = x.shape[-2]
     if not (use_pallas and not interleaved and d == x.shape[-1] == 128
-            and tile in (128, 256) and t % tile == 0 and h in (8, 16, 32)
+            and tile in (64, 128, 256) and t % tile == 0 and h in (8, 16, 32)
             and x.dtype in (jnp.float32, jnp.bfloat16)):
         a = x.reshape(-1, t, h, x.shape[-1])
         c, s = cos[:, None], sin[:, None]
@@ -1392,11 +1392,14 @@ def gated_deltanet_vjp(state, q, k, v, log_decay, beta, *, chunk_c=16, interpret
 
 def tiled_linear_ce_vjp(h, w, targets, *, chunk_size=1024, v_tile=1024, softcap=0.,
                         ignore_index=-100, bias=None, interpret=True, panel_grad=False,
-                        matmul_mode="auto", save_logits=False):
+                        matmul_mode="auto", save_logits=False, centered_bf16=False,
+                        bf16_dlogits=False):
     """Online CE. Small BF16 grids expose independent vocab gradients to XLA.
 
     True saves raw logits, "bf16" saves centered scores in half the space.
     Both skip replay for single-tile vocabularies. FP64 audits stay full precision.
+    centered_bf16 rounds centered logits during recomputation as well.
+    bf16_dlogits shares one narrowed analytical gradient across dX and dW.
     """
     import jax
     import jax.numpy as jnp
@@ -1496,7 +1499,15 @@ def tiled_linear_ce_vjp(h, w, targets, *, chunk_size=1024, v_tile=1024, softcap=
             slope = 1 - capped * capped
         else:
             centered, slope = raw - peak, 1.
-        grad = (jnp.exp(centered) / total - one_hot) * slope
+        if centered_bf16 and fast and not compact:
+            centered = centered.astype(jnp.bfloat16).astype(jnp.float32)
+        prob = jnp.exp(centered) / total
+        if bf16_dlogits and fast and not softcap:
+            # Keep the loss and denominator FP32, then form the analytical
+            # softmax gradient in BF16 once for both MXU contractions.
+            grad = prob.astype(jnp.bfloat16) - one_hot.astype(jnp.bfloat16)
+            return jnp.where(factor == 0, 0., grad * jnp.asarray(factor, jnp.bfloat16))
+        grad = (prob - one_hot) * slope
         return jnp.where(factor == 0, 0., grad * factor)
 
     def backward(saved, g):
@@ -1518,7 +1529,8 @@ def tiled_linear_ce_vjp(h, w, targets, *, chunk_size=1024, v_tile=1024, softcap=
                 else:
                     ds = score_grad(raw, m[:, None], denom[:, None], hit, g / count)
                     ds = jnp.where(active, ds, 0.)
-                return dot(ds, weight), dot(ds.T, hidden), ds.sum(0)
+                carrier = ds.astype(jnp.bfloat16) if bf16_dlogits and fast else ds
+                return dot(carrier, weight), dot(carrier.T, hidden), ds.sum(0, dtype=xs.dtype)
 
             if parallel:
                 if tiles == 1:
@@ -1934,3 +1946,154 @@ def _prediction_loss(pred, gates, target, tokens, *, fjepa=None, labels=None):
         penalty = (gram**2 * (1 - jnp.eye(k))).sum((-1, -2)) / (k*(k-1))
         loss += .05*kl + .02*(penalty*live).sum((0, 1))/count
     return jnp.where(valid, scale * (jnp.array([.4, .28, .2, .12]) * loss).sum(), jnp.nan)
+
+
+def pass7_rope(q, k, *, head_dim=128, combined=False, barrier=False, use_pallas=False,
+               tile=128, interpret=False):
+    """Rotate Q and K, optionally sharing one VJP and its layout conversions."""
+    import jax.numpy as jnp
+    from jax import lax
+
+    b, t = q.shape[:2]
+    tables = precompute_rope_tables(t, head_dim)
+
+    def rotate(a):
+        shaped = a.reshape(b, t, -1, head_dim)
+        return fused_rope_vjp(shaped, *tables, use_pallas=use_pallas,
+                              interpret=interpret, tile=tile).reshape(a.shape)
+
+    if combined:
+        q, k = jnp.split(rotate(jnp.concatenate((q, k), -1)), (q.shape[-1],), axis=-1)
+    else:
+        q, k = rotate(q), rotate(k)
+    return lax.optimization_barrier((q, k)) if barrier else (q, k)
+
+
+def pass7_training_stages(*, rope_mode="xla", rope_tile=128, rope_barrier=True, rope_combined=False,
+                          qkv_mode="xla_bf16", gate="split", bf16_x=True, ce_save=True,
+                          ce_chunk=4096, ce_vtile=8192, fast_linear_xla=True,
+                          attention="flash", q_tile=512, k_tile=512, preclean_bwd=False,
+                          block_q_dq=None, block_kv_dq=None, block_q_dkv=None, block_kv_dkv=None,
+                          centered_bf16=False, bf16_dlogits=False, bf16_silu=False, bf16_rms=False,
+                          head_dim=128, window=512, reference=False, interpret=False):
+    """Stages of the v6e windowed decoder benchmark, also usable in isolation.
+
+    Defaults reproduce the Pass 6 split / barrier / saved-logits path on
+    BF16 parameters and inputs. Pass FP32 masters with reference=True for
+    the bounded FP32 attention and tiled CE control. GQA is 2:1.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+
+    if (gate not in ("split", "pair", "custom") or attention not in ("flash", "xla", "splash", "splash_tuned")
+            or qkv_mode not in ("xla_bf16", "native") or rope_mode not in ("xla", "pallas")):
+        raise ValueError("invalid v6e training mode")
+    bf = jnp.bfloat16
+
+    def linear(x, w):
+        if reference:
+            return x @ w.T
+        return jnp.matmul(x.astype(bf), w.T.astype(bf), precision=lax.Precision.DEFAULT,
+                          preferred_element_type=jnp.float32).astype(bf)
+
+    def residual(x, a, w):
+        if not reference and not fast_linear_xla:
+            return x + training_linear_vjp(a, w, bf16_matmul=True)
+        return x + linear(a, w)
+
+    def project(x, norm, w):
+        if reference or qkv_mode == "native":
+            return rms_projection_vjp(x, norm, w, interpret=interpret, bf16_matmul=not reference,
+                                      native_bf16=not reference)
+        return linear(_unit_rms(x.astype(bf if bf16_rms else jnp.float32))*norm, w)
+
+    def rope(packed):
+        width = packed.shape[-1]
+        q, k, v = jnp.split(packed, (width//2, 3*width//4), axis=-1)
+        q, k = pass7_rope(q, k, head_dim=head_dim, combined=rope_combined,
+                          barrier=rope_barrier and not reference, tile=rope_tile,
+                          use_pallas=not reference and rope_mode == "pallas", interpret=interpret)
+        return q, k, v
+
+    def attend(q, k, v):
+        b, t, width = q.shape
+        heads = width // head_dim
+        if reference:
+            return _gqa((q, k, v), dict(H=heads, KV=heads//2, HD=head_dim, window=window),
+                        bounded=True, use_flash_train=False)
+        query, key, value = (a.reshape(b, t, -1, head_dim) for a in (q, k, v))
+        if attention == "xla":
+            out = jax.nn.dot_product_attention(query, key, value, is_causal=True,
+                                               local_window_size=(window-1, 0), implementation="xla")
+            return out.reshape(q.shape)
+        query, key, value = (a.swapaxes(1, 2) for a in (query, key, value))
+        if attention in ("splash", "splash_tuned"):
+            from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_kernel as splash
+            from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask as masks
+            local = masks.LocalMask((t, t), (window-1, 0), offset=0)
+            sizes = None
+            if attention == "splash_tuned":
+                sizes = splash.BlockSizes(block_q=q_tile, block_kv=k_tile, block_kv_compute=k_tile,
+                                          block_q_dkv=block_q_dkv or q_tile,
+                                          block_kv_dkv=block_kv_dkv or k_tile,
+                                          block_kv_dkv_compute=block_kv_dkv or k_tile,
+                                          block_q_dq=block_q_dq or q_tile,
+                                          block_kv_dq=block_kv_dq or k_tile)
+            fn = splash.make_splash_mha(masks.MultiHeadMask((local,)*heads), head_shards=1,
+                                        q_seq_shards=1, interpret=interpret, block_sizes=sizes)
+            out = jax.vmap(fn)(query * head_dim**-.5, key, value)
+        else:
+            out = flash_attn_train(query, key, value, window=window, q_tile=q_tile, k_tile=k_tile,
+                                   bf16_matmul="bf16_fast", native_bf16=True, interpret=interpret,
+                                   preclean_bwd=preclean_bwd, block_q_dq=block_q_dq,
+                                   block_kv_dq=block_kv_dq, block_q_dkv=block_q_dkv,
+                                   block_kv_dkv=block_kv_dkv)
+        return out.swapaxes(1, 2).reshape(q.shape)
+
+    def mlp(x, norm, w):
+        if reference:
+            g, u = jnp.split(project(x, norm, w), 2, -1)
+            return jax.nn.silu(g)*u
+        if gate == "custom":
+            return fused_rms_gate_up_swiglu_vjp(x, norm, w, bf16_matmul=True,
+                                                native_bf16=True)
+        a = (_unit_rms(x.astype(bf if bf16_rms else jnp.float32))*norm).astype(bf)
+        if gate == "split":
+            g, u = (linear(a, part) for part in jnp.split(w, 2, 0))
+        else:
+            g, u = jnp.split(linear(a, w), 2, -1)
+        if bf16_silu:
+            return jax.nn.silu(g)*u
+        return (jax.nn.silu(g.astype(jnp.float32))*u.astype(jnp.float32)).astype(bf)
+
+    def ce(z, w, labels):
+        if reference:
+            return tiled_linear_ce_vjp(z, w, labels, interpret=interpret, matmul_mode="fp32")
+        return tiled_linear_ce_vjp(z, w, labels, interpret=interpret, chunk_size=ce_chunk,
+                                   v_tile=ce_vtile, matmul_mode="bf16_fast", save_logits=ce_save,
+                                   centered_bf16=centered_bf16, bf16_dlogits=bf16_dlogits)
+
+    return dict(rms_proj=project, rope=rope, flash_attn=attend, o_proj_residual=residual,
+                gate_up_swiglu=mlp, down_residual=residual, linear_ce=ce)
+
+
+def build_pass7_training_step(**options):
+    """Return loss and gradients of (norm1, QKV, O, norm2, gate_up, down, head) and x."""
+    import jax
+    import jax.numpy as jnp
+
+    stages = pass7_training_stages(**options)
+
+    def objective(params, x, labels):
+        n1, qkv, wo, n2, gu, down, head = params
+        if options.get("bf16_x", True) and not options.get("reference", False):
+            x = x.astype(jnp.bfloat16)
+        packed = stages["rms_proj"](x, n1, qkv)
+        attn = stages["flash_attn"](*stages["rope"](packed))
+        y = stages["o_proj_residual"](x, attn, wo)
+        hidden = stages["gate_up_swiglu"](y, n2, gu)
+        z = stages["down_residual"](y, hidden, down)
+        return stages["linear_ce"](z, head, labels)
+
+    return jax.value_and_grad(objective, argnums=(0, 1))

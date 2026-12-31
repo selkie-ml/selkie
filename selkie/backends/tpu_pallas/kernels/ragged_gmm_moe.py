@@ -301,7 +301,8 @@ def _project(x, weights, active, rows, t, codec, mode, interpret, *, pipeline_dm
 
 def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a16",
                    down=None, shared=None, arch="v6e", interpret=False,
-                   max_chunk_rows=None, pipeline_dma=True, q4_decode=None, k_chunk=128):
+                   max_chunk_rows=None, pipeline_dma=True, q4_decode=None, k_chunk=128,
+                   layer_idx=None):
     """Route [M,K] rows to [E,N,K] weights, returning weighted [M,N].
 
     Pass pack_moe_weights_tpu output to run the persistent BF16 pipeline
@@ -324,13 +325,15 @@ def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a1
     k_chunk selects 128, 256, 512 or 1024 decoded K rows per contraction.
     Factored and INT8 dots always use one 64-row group.
     Multitile down uses the full width if smaller, or a dividing subchunk.
+    layer_idx addresses coarse [layers*experts, ...] panel banks directly.
+    Keep logical gu_shape and dn_shape per layer so routing stays local.
     """
     if isinstance(weights, PackedTpuMoeWeights):
         if down is not None or mode != "w4a16":
             raise ValueError("packed weights include down and require w4a16 execution")
         return _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_rows,
-                           q4_decode=q4_decode, k_chunk=k_chunk)
-    if q4_decode not in (None, "auto", "legacy") or k_chunk != 128:
+                           q4_decode=q4_decode, k_chunk=k_chunk, layer_idx=layer_idx)
+    if q4_decode not in (None, "auto", "legacy") or k_chunk != 128 or layer_idx is not None:
         raise ValueError("decode tuning requires packed Q4")
     t = tile_size(arch)
     if codec not in ("q4_g64", "nvfp4", "bf16") or mode not in ("w4a8", "w4a16"):
@@ -516,7 +519,7 @@ def pack_q4_split_pairs(panel, tile_k, q4_layout="byte_pair"):
 
 def _split_mode(layout, mode):
     choices = {
-        "bf16_pair": ("w4a16_factored_pair", "w4a16_factored_pair_exact", "w4a16_mxu_pair",
+        "bf16_pair": ("w4a16_factored_pair", "w4a16_factored_pair_exact", "w4a16_centered_pair", "w4a16_mxu_pair",
                       "w4a16_factored_pair_pipelined"),
         "byte_pair": ("w4a8_byte_pair", "w4a8_split_u8", "w4a8_byte_pair_pipelined"),
         "native_u4": ("w4a8_native_u4", "w4a8_native_i4"),
@@ -747,6 +750,8 @@ def _decode_panel_meta(buf, slot, bk, codec, gain, q4_decode="legacy"):
     meta = buf[slot, first:first + meta_rows, :]
     if codec == "q4_g64":
         scale, bias = fp16_u16_to_fp32_jax(meta), fp16_u16_to_fp32_jax(meta >> 16)
+        if q4_decode == "w4a16_centered_pair":
+            bias = bias + jnp.float32(8) * scale
         if q4_decode in ("magic_f32", "bf16_vpu", "w4a16_magic_bf16",
                          "w4a16_factored", "w4a16_factored_bits", "w4a16_factored_pair", "w4a16_mxu_pair",
                          "w4a16_factored_pair_pipelined"):
@@ -801,7 +806,7 @@ def _decode_rhs(buf, slot, ks, codec, decoded_meta, q4_decode="legacy", k_chunk=
 def _unpack_groups(words, mode):
     """[G,8,N] transposed words -> [G,64,N], with shift-major K order."""
     groups, _, n = words.shape
-    if mode in ("w4a16_factored_pair", "w4a16_factored_pair_exact", "w4a16_mxu_pair",
+    if mode in ("w4a16_factored_pair", "w4a16_factored_pair_exact", "w4a16_centered_pair", "w4a16_mxu_pair",
                 "w4a16_factored_pair_pipelined"):
         # Each shifted word contains two independent BF16 mantissas.
         # 0x4180 | q<<3 represents 16+q exactly, including q=15.
@@ -809,6 +814,9 @@ def _unpack_groups(words, mode):
         rhs = jnp.concatenate([pltpu.bitcast((x & 0x00780078) | 0x41804180, jnp.bfloat16)
                                for x in bits], axis=1)
         # Optional extra subtraction avoids cancellation in long residual chains.
+        if mode == "w4a16_centered_pair":
+            # Contract q-8 directly. Symmetric groups then have zero correction.
+            return rhs - jnp.bfloat16(24)
         return rhs - jnp.bfloat16(16) if "exact" in mode else rhs
     if mode in ("w4a8_byte_pair", "w4a8_byte_pair_pipelined"):
         lo = pltpu.bitcast(words & 0x0f0f0f0f, jnp.int8)
@@ -892,7 +900,7 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None):
         return partial[0] + partial[1]
     if mode in ("w4a16_factored_q_fast", "w4a16_factored_bits", "w4a16_factored_q_k128",
                 "w4a16_factored_q_k256", "w4a8_int8_fast", "w4a16_factored_q_shift", "w4a8_int8_shift",
-                "w4a16_factored_pair", "w4a16_factored_pair_exact", "w4a8_byte_pair",
+                "w4a16_factored_pair", "w4a16_factored_pair_exact", "w4a16_centered_pair", "w4a8_byte_pair",
                 "w4a8_split_u8", "w4a8_native_u4", "w4a8_native_i4"):
         scales, biases = meta
         groups = width // 64
@@ -936,28 +944,43 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None):
 
 
 def q4_fused_decode(x, banks, layer_idx, *, tile_k=1024, mode=None, q4_layout="legacy", k_chunk=256,
-                    residual=None, norm=None, rms_eps=1e-5, interpret=False, vmem_budget=None):
+                    residual=None, norm=None, rms_eps=1e-5, interpret=False, vmem_budget=None,
+                    uniform_symmetric_scale=None):
     """Stream rank-5 Q4 banks for one projection, FFN, or O + residual + FFN.
 
     Factored mode computes the original FP16 affine values in FP32. Use
     w4a16_mxu_pipelined to retain the legacy BF16 weight rounding boundary.
     For split layouts, pass the same q4_layout used by pack_q4_split_pairs.
     w4a16_mxu_pair can contract 256, 512 or 1024 decoded rows per dot.
+    For centered pairs, uniform_symmetric_scale explicitly overrides panel
+    metadata with (q-8)*scale. Only use for banks packed with that single
+    scale and zero point. This permits the same K reduction as MXU pairs.
     """
     if q4_layout != "legacy":
         mode = _split_mode(q4_layout, mode)
     elif mode is None:
         mode = "w4a16_factored_q_pipelined"
+    if uniform_symmetric_scale is not None and (
+            mode != "w4a16_centered_pair" or type(uniform_symmetric_scale) not in (float, int)
+            or not 0 < uniform_symmetric_scale < float("inf")):
+        raise ValueError("a positive uniform scale requires centered pairs")
     if (q4_layout == "legacy" and mode not in ("w4a16_factored_q_pipelined", "w4a8_int8_fast_pipelined",
                                                "w4a16_mxu_pipelined")
             or type(k_chunk) is not int or k_chunk not in (256, 512, 1024)
-            or k_chunk != 256 and mode != "w4a16_mxu_pair"
+            or k_chunk != 256 and mode != "w4a16_mxu_pair" and uniform_symmetric_scale is None
             or type(tile_k) is not int or tile_k % 128
             or tile_k <= 0 or not banks or any(a.ndim != 5 or
             a.shape[-2] != packed_panel_rows("q4_g64", tile_k) for a in banks)):
         raise ValueError("invalid pipelined Q4 mode or panel layout")
 
     def dot(lhs, buf, slot, width, acc):
+        if uniform_symmetric_scale is not None:
+            for start in range(0, width, k_chunk):
+                end = min(start+k_chunk, width)
+                words = buf[slot, start//8:end//8, :].reshape((end-start)//64, 8, -1)
+                rhs = _unpack_groups(words, mode).reshape(end-start, -1)
+                acc += _bf16_dot(lhs[:, start:end], rhs) * uniform_symmetric_scale
+            return acc
         return _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk)
 
     # Reserve additional VMEM for the wider decoded BF16 RHS.
@@ -1753,11 +1776,20 @@ def _project_fused_vmem_resident_tpu(x, e_probs, selected, active_e, num_active,
 
 
 def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_rows=None, *,
-                q4_decode=None, k_chunk=128):
+                q4_decode=None, k_chunk=128, layer_idx=None):
     if max_chunk_rows is not None and (
             type(max_chunk_rows) is not int or max_chunk_rows not in (64, 128)):
         raise ValueError("max_chunk_rows must be None, 64, or 128")
     e, n, k = weights.gu_shape
+    bank_size = e
+    if layer_idx is not None:
+        if not (weights.fused_multitile and weights.coarse_panels):
+            raise ValueError("layer_idx requires coarse multitile panels")
+        bank_size = weights.gu_panels.shape[0]
+        index = jnp.asarray(layer_idx)
+        if (not bank_size or bank_size % e or index.ndim or not jnp.issubdtype(index.dtype, jnp.integer)
+                or isinstance(layer_idx, int) and not 0 <= layer_idx < bank_size // e):
+            raise ValueError("invalid expert bank or layer_idx")
     full = weights.dn_shape is not None
     bn, bk = weights.tile_n, weights.tile_k
     split = weights.q4_layout != "legacy"
@@ -1789,8 +1821,8 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
         gu_dims = (e, 2, kt, *panel)
         dn_dims = (e, k//512, 1, packed_panel_rows("q4_g64", bn), 512)
         if weights.coarse_panels:
-            gu_dims = (e, 1, 1, packed_panel_rows("q4_g64", k), n)
-            dn_dims = (e, 1, 1, packed_panel_rows("q4_g64", bn), k)
+            gu_dims = (bank_size, 1, 1, packed_panel_rows("q4_g64", k), n)
+            dn_dims = (bank_size, 1, 1, packed_panel_rows("q4_g64", bn), k)
         if (weights.codec != "q4_g64" or weights.dn_shape != (e, k, bn) or n != 2*bn
                 or k % 512 or weights.fused_panels is not None
                 or weights.gu_panels.shape != gu_dims or weights.dn_panels.shape != dn_dims):
@@ -1807,7 +1839,7 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
         empty = jnp.zeros((0, k if full else n), jnp.float32)
         return _mix(empty, probabilities, valid, shared)
     if weights.fused_multitile:
-        if q4_decode.startswith("w4a16_factored") and not weights.affine_bf16_exact:
+        if (q4_decode.startswith("w4a16_factored") or q4_decode == "w4a16_centered_pair") and not weights.affine_bf16_exact:
             if split:
                 raise ValueError("BF16 pairs require exact affine metadata")
             q4_decode = "legacy"
@@ -1815,6 +1847,10 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
         if _multitile_vmem_bytes(bk, bn, width, weights.coarse_panels) >= (16 if weights.arch == "v5e" else 32) << 20:
             raise ValueError("multitile projection exceeds VMEM limit")
         routes = _packed_routes(safe, e, microtiles=True)
+        if layer_idx is not None:
+            valid = valid & (index >= 0) & (index < bank_size // e)
+            offset = jnp.clip(index, 0, bank_size // e - 1).astype(jnp.int32) * e
+            routes = (routes[0], routes[1] + offset, *routes[2:])
         positions, r_pad = routes[-2:]
         rows = jnp.asarray(x, jnp.bfloat16)[jnp.arange(safe.size) // safe.shape[1]]
         routed = jnp.zeros((r_pad, width), rows.dtype).at[positions, :k].set(rows, unique_indices=True)

@@ -17,7 +17,18 @@ from typing import Any
 from ...counters import CaptureMode, CounterGranularity, KernelCounterRecord, normalize_record
 
 __all__ = ("normalize_xprof_op", "parse_xprof_trace", "decode_xspace_pb",
-           "capture_live_xprof_trace", "extract_host_stall_summary")
+           "capture_live_xprof_trace", "extract_host_stall_summary",
+           "MIN_RATE_DEVICE_DURATION_PS", "summarize_sustained_xprof_metrics")
+
+MIN_RATE_DEVICE_DURATION_PS = 1_000.
+
+
+def _async_marker(name):
+    # XSpace often prints the complete HLO, including names of operands.
+    # Match the instruction itself. copy-start can be longer than 1 ns.
+    op = name.split("=", 1)[0].strip().lstrip("%")
+    return re.search(r"(?:^|[./_-])(?:copy|async|all-reduce|all-gather|reduce-scatter|"
+                     r"collective-permute|all-to-all)[-_](?:start|done)(?:[.\d]*)$", op, re.I) is not None
 
 
 def _number(entry, *keys):
@@ -133,7 +144,7 @@ def normalize_xprof_op(
     write_bytes = _number(entry, "hbm_bytes_written", "write_bytes")
     read = _number(entry, "hbm_read_gbs")
     write = _number(entry, "hbm_write_gbs")
-    total = _number(entry, "memory_bandwidth_gbs")
+    total = _number(entry, "memory_bandwidth_gbs", "dram_bw_gbs")
     # Trillium exports device work and time separately. Event duration
     # can include other activity, so prefer the device interval for rates.
     ps = _number(entry, "device_duration_ps")
@@ -142,11 +153,12 @@ def normalize_xprof_op(
     model = _count(entry, "model_flops", "modelFlops")
     work = _count(entry, "flops") if (_number(entry, "flops") or 0) > 0 else model or 0
     accessed = _count(entry, "bytes_accessed", "total_bytes_accessed")
-    mxu = _percent(entry, "mxu_utilization_pct", "flop_utilization_pct")
+    mxu = _percent(entry, "mxu_utilization_pct", "flop_utilization_pct", "tensor_unit_pct")
     peak = _number(entry, "peak_teraflops_per_second")
-    if mxu is None and peak and peak > 0 and work:
+    derive = ps >= MIN_RATE_DEVICE_DURATION_PS and not _async_marker(name)
+    if derive and mxu is None and peak and peak > 0 and work:
         mxu = min(100., 100. * (work / ps) / peak)
-    if total is None and accessed is not None:
+    if derive and total is None and accessed is not None:
         rate = (accessed / ps) * 1e3
         total = rate if isfinite(rate) else None
     if read is None and write is None and total is not None:
@@ -159,6 +171,8 @@ def normalize_xprof_op(
     eff_flush = int(_number(entry, "flush_bytes") or 0)
     eff_pif = entry.get("per_iter_flush", False)
     extra_metrics = []
+    if ps != gpu_us * 1e6:
+        extra_metrics.append(("device_duration_ps", ps))
     hbm_peak = _number(entry, "peak_hbm_bw_gigabytes_per_second")
     if hbm_peak and hbm_peak > 0:
         extra_metrics.append(("peak_hbm_bw_gbs", hbm_peak))
@@ -196,6 +210,62 @@ def normalize_xprof_op(
         l1_hit_pct=_percent(entry, "l1_hit_pct"),
         extra_vendor_metrics=tuple(extra_metrics),
     )
+
+
+def summarize_sustained_xprof_metrics(records, *, min_duration_us=1., peak_hbm_gbs=None, top_n=10):
+    """Duration-weighted leaf-op samples, not wall time of overlapping streams.
+
+    Byte totals and time use the same set of ops with byte counters. MXU
+    weighting uses ops with utilization counters. Omit async markers and
+    flag and exclude physically impossible bandwidth samples when calibrated.
+    """
+    if (not isfinite(min_duration_us) or min_duration_us < 0 or top_n < 0
+            or peak_hbm_gbs is not None and (not isfinite(peak_hbm_gbs) or peak_hbm_gbs <= 0)):
+        raise ValueError("invalid sustained counter window")
+    floor = max(min_duration_us, MIN_RATE_DEVICE_DURATION_PS / 1e6)
+    count = short = markers = above = total_bytes = 0
+    durations, active, bandwidth, mxu = [], [], [], []
+    for op in records:
+        count += 1
+        us = dict(op.extra_vendor_metrics).get("device_duration_ps", op.gpu_us * 1e6) / 1e6
+        if us < floor:
+            short += 1
+            continue
+        if _async_marker(op.op_name):
+            markers += 1
+            continue
+        info = dict(op_name=op.op_name, duration_us=us)
+        if op.tensor_unit_pct is not None:
+            mxu.append(dict(info, tensor_unit_pct=op.tensor_unit_pct))
+        rate = op.dram_bw_gbs
+        byte_rate = op.bytes_accessed / (us * 1000) if op.bytes_accessed is not None else None
+        if rate is None:
+            rate = byte_rate
+        if peak_hbm_gbs and max(rate or 0, byte_rate or 0) > peak_hbm_gbs:
+            above += 1
+            continue
+        if rate is not None:
+            bandwidth.append(dict(info, dram_bw_gbs=rate, bytes_accessed=op.bytes_accessed))
+        if byte_rate is not None:
+            total_bytes += op.bytes_accessed
+            durations.append(us)
+            if op.bytes_accessed > 0:
+                active.append(us)
+    duration = fsum(durations)
+    active_us = fsum(active)
+    mxu_us = fsum(x["duration_us"] for x in mxu)
+    bandwidth.sort(key=lambda x: -x["dram_bw_gbs"])
+    mxu.sort(key=lambda x: -x["tensor_unit_pct"])
+    return dict(op_count=count, filtered_sub_floor_count=short, filtered_async_count=markers,
+                above_peak_count=above, min_duration_us=floor, total_duration_us=duration,
+                total_bytes_accessed=total_bytes,
+                sustained_dram_bw_gbs=total_bytes / (duration * 1000) if duration else None,
+                leaf_active_dram_bw_gbs=total_bytes / (active_us * 1000) if active_us else None,
+                duration_filtered_peak_dram_bw_gbs=bandwidth[0]["dram_bw_gbs"] if bandwidth else None,
+                weighted_tensor_unit_pct=fsum(x["duration_us"] * x["tensor_unit_pct"]
+                                              for x in mxu) / mxu_us if mxu else None,
+                max_tensor_unit_pct=mxu[0]["tensor_unit_pct"] if mxu else None,
+                top_bw_ops=bandwidth[:top_n], top_mxu_ops=mxu[:top_n])
 
 
 def _metadata(table, item):

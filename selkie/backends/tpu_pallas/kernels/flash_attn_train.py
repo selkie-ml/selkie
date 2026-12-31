@@ -7,7 +7,9 @@ def flash_train_live_bytes(qt, kt, dim):
 
 
 def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
-                     bf16_matmul=True, interpret=False, native_bf16=False):
+                     bf16_matmul=True, interpret=False, native_bf16=False, preclean_bwd=False,
+                     block_q=None, block_kv=None, block_q_dq=None, block_kv_dq=None,
+                     block_q_dkv=None, block_kv_dkv=None):
     """Return FP32 [B,H,T,D] attention, or native BF16 for fast BF16 inputs.
 
     Pad sequence and channel tails independently. Each program streams only
@@ -15,6 +17,8 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
     ownership order, accumulating all query heads for one KV tile locally.
     bf16_matmul accepts "bf16_fast" (one MXU pass and BF16 carriers),
     "bf16_comp" (True) or "fp32" (False). All reductions stay FP32.
+    block_q and block_kv override the forward tiles. Both backward owners
+    inherit them unless independently tuned.
     """
     import jax
     import jax.numpy as jnp
@@ -27,14 +31,17 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
     if (min(b, h, kv, t, dim) < 1 or h % kv or k.shape != (b, kv, t, dim)
             or v.shape != k.shape or any(x.dtype not in (jnp.float32, jnp.bfloat16) for x in (q, k, v))):
         raise ValueError("expected matching FP32/BF16 grouped attention heads")
-    if any(type(n) is not int or n <= 0 or n % 128 for n in (q_tile, k_tile)):
+    qt = q_tile if block_q is None else block_q
+    kt = k_tile if block_kv is None else block_kv
+    forward_tiles = qt, kt
+    dq_tiles = (qt if block_q_dq is None else block_q_dq, kt if block_kv_dq is None else block_kv_dq)
+    dkv_tiles = (qt if block_q_dkv is None else block_q_dkv, kt if block_kv_dkv is None else block_kv_dkv)
+    if any(type(n) is not int or n <= 0 or n % 128 for n in (qt, kt, *dq_tiles, *dkv_tiles)):
         raise ValueError("attention tiles must be positive multiples of 128")
     if window is not None and (type(window) is not int or window < 1):
         raise ValueError("expected positive window")
     window = min(window or t, t)
     group = h // kv
-    qt, kt = q_tile, k_tile
-    nq, nk = (t+qt-1)//qt, (t+kt-1)//kt
     d = dim + (-dim % 128)
     fp = jnp.float32
     if bf16_matmul not in (True, False, "bf16_fast", "bf16_fast_exp", "bf16_comp", "fp32"):
@@ -49,7 +56,7 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
     if native_bf16 and (not fast or any(x.dtype != carrier for x in (q, k, v))):
         raise ValueError("native BF16 requires fast BF16 inputs")
     io_dtype = carrier if native_bf16 else fp
-    live_bytes = flash_train_live_bytes(qt, kt, dim)
+    live_bytes = max(flash_train_live_bytes(a, c, dim) for a, c in ((qt, kt), dq_tiles, dkv_tiles))
     if live_bytes >= 48 << 20:
         raise ValueError("attention tiles exceed VMEM budget")
 
@@ -80,7 +87,7 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
         bad = jnp.max((~finite).astype(jnp.int32), axis=1, keepdims=True)
         return jnp.where(bad != 0, 0., key), jnp.where(bad != 0, 0., value), bad
 
-    def visible(i, j):
+    def visible(i, j, qt, kt):
         row = i*qt + jnp.arange(qt, dtype=jnp.int32)[:, None]
         col = j*kt + jnp.arange(kt, dtype=jnp.int32)[None, :]
         return (row < t) & (col <= row) & (row - col < window)
@@ -91,10 +98,10 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
     # Pack scalar stats across lanes for DMA. Only one copy of LSE survives
     # the forward call. The other seven rows are alignment padding.
     def pack_stat(x):
-        return jnp.broadcast_to(x, (qt, 128)).T[:8, :]
+        return jnp.broadcast_to(x, (x.shape[0], 128)).T[:8, :]
 
     def stat(x):
-        return jnp.broadcast_to(x[:1, :], (128, qt)).T[:, :1]
+        return jnp.broadcast_to(x[:1, :], (128, x.shape[1])).T[:, :1]
 
     def replay(query, key, value, do, live, lse, delta):
         safe = (lse > -jnp.inf) & (lse < jnp.inf)
@@ -144,16 +151,16 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
 
     limit = min(48 << 20, max(16 << 20, live_bytes + (4 << 20)))
     compiler = pltpu.CompilerParams(dimension_semantics=("parallel",)*3, vmem_limit_bytes=limit)
-    qspec = pl.BlockSpec((None, None, qt, d), lambda i, a, r: (i, a, r, 0))
-    kspec = pl.BlockSpec((None, None, kt, d), lambda i, a, r: (i, a, r, 0))
-    statspec = pl.BlockSpec((None, None, 8, qt), lambda i, a, r: (i, a, 0, r))
-    qout = jax.ShapeDtypeStruct((b, h, nq*qt, d), io_dtype)
-    forward_out = jax.ShapeDtypeStruct(qout.shape, carrier)
-    kout = jax.ShapeDtypeStruct((b, kv, nk*kt, d), io_dtype)
-    sout = jax.ShapeDtypeStruct((b, h, 8, nq*qt), fp)
 
     def query_pass(x, key, value, *backward):
         grad = bool(backward)
+        qt, kt = dq_tiles if grad else forward_tiles
+        nq, nk = x.shape[2]//qt, key.shape[2]//kt
+        qspec = pl.BlockSpec((None, None, qt, d), lambda i, a, r: (i, a, r, 0))
+        statspec = pl.BlockSpec((None, None, 8, qt), lambda i, a, r: (i, a, 0, r))
+        qout = jax.ShapeDtypeStruct(x.shape, io_dtype)
+        forward_out = jax.ShapeDtypeStruct(x.shape, carrier)
+        sout = jax.ShapeDtypeStruct((b, h, 8, nq*qt), fp)
         keys, values = (a.reshape(b, kv, nk, kt, d) for a in (key, value))
 
         def kernel(qr, kr, vr, *refs):
@@ -172,8 +179,9 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
                 return ((kr, (batch, owner, j)), (vr, (batch, owner, j)))
 
             def visit(j, state, key, value):
-                key, value, invalid = clean(key, value)
-                live = visible(i, j)
+                if not (grad and preclean_bwd):
+                    key, value, invalid = clean(key, value)
+                live = visible(i, j, qt, kt)
                 if grad:
                     _, ds = replay(query, key, value, do, live, lse, delta)
                     return state + dot(ds, key)
@@ -214,12 +222,18 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
         )(x, keys, values, *backward)
 
     def kv_pass(x, key, value, do, lse, delta):
+        qt, kt = dkv_tiles
+        nq, nk = x.shape[2]//qt, key.shape[2]//kt
+        kspec = pl.BlockSpec((None, None, kt, d), lambda i, a, r: (i, a, r, 0))
+        kout = jax.ShapeDtypeStruct(key.shape, io_dtype)
         qrows, drows = (a.reshape(b, h, nq, qt, d) for a in (x, do))
         stats = jnp.concatenate((lse, delta), axis=2).reshape(b, h, 16, nq, qt).swapaxes(2, 3)
 
         def kernel(kr, vr, qr, dr, sr, dk, dv, *tmp):
             batch, owner, j = (pl.program_id(n) for n in range(3))
-            key, value, _ = clean(kr[...], vr[...])
+            key, value = kr[...], vr[...]
+            if not preclean_bwd:
+                key, value, _ = clean(key, value)
             first = lax.div(j*kt, jnp.int32(qt))
             end = jnp.minimum(nq, lax.div((j+1)*kt+window-2+qt, jnp.int32(qt)))
 
@@ -230,7 +244,7 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
 
             def visit(index, state, query, dy, pair):
                 ak, av, bad = state
-                live = visible(lax.div(index, jnp.int32(group)), j)
+                live = visible(lax.div(index, jnp.int32(group)), j, qt, kt)
                 ls = stat(pair[:8])
                 p, ds = replay(query, key, value, dy, live, ls, stat(pair[8:]))
                 poison = jnp.max((live & (ls != ls)).astype(jnp.int32).T, axis=1, keepdims=True)
@@ -257,13 +271,31 @@ def flash_attn_train(q, k, v, *, window=None, q_tile=128, k_tile=128,
 
     def backward(saved, dy):
         x, key, value, out, ls = saved
+        if preclean_bwd:
+            # Forward LSE already marks every query that saw a poisoned row.
+            # Sanitize once for both owners instead of reducing each replay.
+            valid = jnp.isfinite(key) & jnp.isfinite(value)
+            key, value = jnp.where(valid, key, 0.), jnp.where(valid, value, 0.)
         # A poisoned row contributes only to keys in its own live band.
         dy = jnp.where(jnp.isnan(ls[..., None]), 0., dy).astype(carrier)
         clean_out = jnp.where(jnp.isnan(ls[..., None]), 0., out)
         delta = jnp.sum(dy.astype(fp)*clean_out.astype(fp), axis=-1, dtype=fp)
-        ls, delta = (jnp.broadcast_to(a[:, :, None, :], sout.shape) for a in (ls, delta))
-        dq = query_pass(x, key, value, dy, ls, delta)
-        return dq, *kv_pass(x, key, value, dy, ls, delta)
+        def resize(a, length, fill=0.):
+            if a.shape[2] >= length:
+                return a[:, :, :length]
+            pads = [(0, 0)] * a.ndim
+            pads[2] = (0, length-a.shape[2])
+            return jnp.pad(a, pads, constant_values=fill)
+
+        def operands(tiles):
+            qlen, klen = (t + (-t % n) for n in tiles)
+            stats = (jnp.broadcast_to(a[:, :, None, :], (b, h, 8, qlen))
+                     for a in (resize(ls, qlen, -jnp.inf), resize(delta, qlen)))
+            return resize(x, qlen), resize(key, klen), resize(value, klen), resize(dy, qlen), *stats
+
+        dq = query_pass(*operands(dq_tiles))
+        dk, dv = kv_pass(*operands(dkv_tiles))
+        return resize(dq, x.shape[2]), resize(dk, key.shape[2]), resize(dv, value.shape[2])
 
     @jax.custom_vjp
     def apply(x, key, value):
