@@ -10,6 +10,9 @@ import numpy as np
 
 from selkie._schedule import Schedule
 from selkie.algebra.layout import Swizzle
+from selkie.lower.gqa_flash_decode import (
+    DECODE_RESOURCE_PROFILES, DecodeResources, GQAFlashDecodeIR, SplitKVSchedule, select_split_kv,
+)
 from selkie.lower.plan import (
     CUDA_BLOCK_GROUPS, CUDA_DELTA_WIDTHS, CUDA_SPARSE_WIDTHS, kernel_launch_geometry,
     verify_cuda_dims as _check_dims, verify_cuda_flash, verify_cuda_linear, verify_cuda_moe,
@@ -561,35 +564,52 @@ def emit_dense_mxfp8_kernel(arch: str, m: int, n: int, k: int, *, pdl_overlap: b
     return _dense_block_scaled(arch, "mxfp8", m, n, k, pdl_overlap)
 
 
-def _flash(codec="fp8", gated=False, dims=()):
-    kv_type = "uint8_t" if codec == "fp8" else "__nv_bfloat16"
-    load = """
-    uint32_t bits = 0;
-    if (d + 4 <= D && ((reinterpret_cast<size_t>(x + d) & 3u) == 0)) {
-        bits = *reinterpret_cast<const uint32_t*>(x + d);
-    } else {
-        for (int i = 0; i < 4 && d+i < D; ++i) bits |= uint32_t(x[d+i]) << (8*i);
+_GROUPED_DECODE = r"""
+// Grid (B*KV*ceil(G/4), S), block 128. Each half-warp loads one D=128 token.
+// Strides preserve alignment. A sliced base may still need scalar loads.
+__device__ __forceinline__ uint4 gqa_load8(const __nv_bfloat16* x) {
+    if ((reinterpret_cast<size_t>(x) & 15u) == 0)
+        return *reinterpret_cast<const uint4*>(x);
+    auto pair = [](const __nv_bfloat16* p) {
+        return unsigned(__bfloat16_as_ushort(p[0])) | (unsigned(__bfloat16_as_ushort(p[1])) << 16);
+    };
+    return make_uint4(pair(x), pair(x+2), pair(x+4), pair(x+6));
+}
+__device__ __forceinline__ uint2 gqa_load8(const uint8_t* x) {
+    if ((reinterpret_cast<size_t>(x) & 7u) == 0)
+        return *reinterpret_cast<const uint2*>(x);
+    auto pack = [](const uint8_t* p) {
+        return unsigned(p[0]) | (unsigned(p[1]) << 8) | (unsigned(p[2]) << 16) | (unsigned(p[3]) << 24);
+    };
+    return make_uint2(pack(x), pack(x+4));
+}
+__device__ __forceinline__ void gqa_unpack8(uint4 raw, float* x) {
+    const unsigned words[4] = {raw.x, raw.y, raw.z, raw.w};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        x[2*i] = __uint_as_float(words[i] << 16);
+        x[2*i+1] = __uint_as_float(words[i] & 0xffff0000u);
     }
-    float4 v = unpack_e4m3fn4_prmt(bits);
-    return make_float4(v.x*scale, v.y*scale, v.z*scale, v.w*scale);
-""" if codec == "fp8" else """
-    if (d + 4 <= D && ((reinterpret_cast<size_t>(x + d) & 7u) == 0)) {
-        const uint2 raw = *reinterpret_cast<const uint2*>(x + d);
-        return make_float4(float(__ushort_as_bfloat16(uint16_t(raw.x))),
-                           float(__ushort_as_bfloat16(uint16_t(raw.x >> 16))),
-                           float(__ushort_as_bfloat16(uint16_t(raw.y))),
-                           float(__ushort_as_bfloat16(uint16_t(raw.y >> 16))));
+}
+__device__ __forceinline__ void gqa_unpack8(uint2 raw, float* x) {
+    float4 a = unpack_e4m3fn4_prmt(raw.x), b = unpack_e4m3fn4_prmt(raw.y);
+    x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w;
+    x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
+}
+template<bool GATED>
+__device__ __forceinline__ void gqa_store(float* out, const float* gate, size_t i, float num, float mass) {
+    float y = mass == 0.f ? 0.f : num / mass;
+    if constexpr (GATED) {
+        if (mass != 0.f && gate) y *= selkie_sigmoid(gate[i]);
     }
-    return make_float4(float(x[d]), d+1<D ? float(x[d+1]) : 0.f,
-                       d+2<D ? float(x[d+2]) : 0.f, d+3<D ? float(x[d+3]) : 0.f);
-"""
-    params = "" if dims else ", int H, int KV, int D, int S"
-    gqa_fast = "" if (dims or codec != "fp8" or gated) else r"""
-// GQA-grouped FP8 Flash Decode for D == 128 (8 subwarps of 16 threads = 128 threads/CTA).
-// Each 16-thread subwarp loads 128B (uint2 per lane = 1 cache line) and shares K/V across 4 GQA heads.
-extern "C" __global__ void selkie_flash_decode_gqa_fp8_d128(
-        const float* q, const uint8_t* k, const uint8_t* v, float* scratch,
-        int L, int H, int KV, int S) {
+    out[i] = y;
+}
+
+template<bool BF16, bool DIRECT, bool GATED, class T>
+__device__ __forceinline__ void gqa_decode_d128_t4(
+        const float* q, const T* k, const T* v, const float* gate, float* dst,
+        int L, int H, int KV, int S, float k_scale, float v_scale) {
+@wait
     constexpr int SUBWARPS = 8;
     const int G = H / KV;
     const int g_groups = (G + 3) / 4;
@@ -605,7 +625,7 @@ extern "C" __global__ void selkie_flash_decode_gqa_fp8_d128(
     const int lane16 = tid & 15;
     const int g0 = g_tile * 4;
     const int g_cnt = (g0 + 4 <= G) ? 4 : (G - g0);
-    const float k_scale = 0.0625f * rsqrtf(128.f);
+    const float q_scale = (BF16 ? 1.f : k_scale) * rsqrtf(128.f);
 
     float q_reg[4][8];
     float peak[4], mass[4];
@@ -618,37 +638,43 @@ extern "C" __global__ void selkie_flash_decode_gqa_fp8_d128(
         for (int i = 0; i < 8; ++i) acc[gi][i] = 0.f;
         if (gi < g_cnt) {
             int h_idx = kvh * G + g0 + gi;
-            const float4* qp = reinterpret_cast<const float4*>(q + (size_t(b) * H + h_idx) * 128 + lane16 * 8);
-            float4 q0 = qp[0], q1 = qp[1];
-            q_reg[gi][0] = q0.x * k_scale; q_reg[gi][1] = q0.y * k_scale;
-            q_reg[gi][2] = q0.z * k_scale; q_reg[gi][3] = q0.w * k_scale;
-            q_reg[gi][4] = q1.x * k_scale; q_reg[gi][5] = q1.y * k_scale;
-            q_reg[gi][6] = q1.z * k_scale; q_reg[gi][7] = q1.w * k_scale;
+            const float* qp = q + (size_t(b) * H + h_idx) * 128 + lane16 * 8;
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const float* x = qp + c*4;
+                float4 a = (reinterpret_cast<size_t>(x) & 15u) == 0
+                    ? *reinterpret_cast<const float4*>(x) : make_float4(x[0], x[1], x[2], x[3]);
+                q_reg[gi][4*c] = a.x * q_scale; q_reg[gi][4*c+1] = a.y * q_scale;
+                q_reg[gi][4*c+2] = a.z * q_scale; q_reg[gi][4*c+3] = a.w * q_scale;
+            }
         }
     }
 
-    const int t_start = int(size_t(s) * L / S);
-    const int t_end = int(size_t(s + 1) * L / S);
+    const unsigned t_start = size_t(s) * L / S;
+    const unsigned t_end = size_t(s + 1) * L / S;
     const size_t kv_base = (size_t(b) * L * KV + kvh) * 128 + lane16 * 8;
     const size_t kv_stride = size_t(KV) * 128;
     const unsigned sub_mask = (sub & 1) ? 0xffff0000u : 0x0000ffffu;
 
-    int t = t_start + sub;
+    unsigned t = t_start + sub;
     if (t < t_end) {
-        uint2 kw = *reinterpret_cast<const uint2*>(k + kv_base + size_t(t) * kv_stride);
-        uint2 vw = *reinterpret_cast<const uint2*>(v + kv_base + size_t(t) * kv_stride);
+        size_t offset = kv_base + size_t(t) * kv_stride;
+        auto kw = gqa_load8(k + offset), vw = gqa_load8(v + offset);
         for (; t < t_end; t += SUBWARPS) {
-            int t_next = t + SUBWARPS;
-            uint2 kw_n = kw, vw_n = vw;
+            const unsigned t_next = t + SUBWARPS;
+            auto kw_n = kw, vw_n = vw;
             if (t_next < t_end) {
-                kw_n = *reinterpret_cast<const uint2*>(k + kv_base + size_t(t_next) * kv_stride);
-                vw_n = *reinterpret_cast<const uint2*>(v + kv_base + size_t(t_next) * kv_stride);
+                size_t next_offset = kv_base + size_t(t_next) * kv_stride;
+                kw_n = gqa_load8(k + next_offset);
+                vw_n = gqa_load8(v + next_offset);
             }
-            float4 k0 = unpack_e4m3fn4_prmt(kw.x), k1 = unpack_e4m3fn4_prmt(kw.y);
-            float4 v0 = unpack_e4m3fn4_prmt(vw.x), v1 = unpack_e4m3fn4_prmt(vw.y);
-            float kf[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
-            float vf[8] = {v0.x * 0.03125f, v0.y * 0.03125f, v0.z * 0.03125f, v0.w * 0.03125f,
-                           v1.x * 0.03125f, v1.y * 0.03125f, v1.z * 0.03125f, v1.w * 0.03125f};
+            float kf[8], vf[8];
+            gqa_unpack8(kw, kf);
+            gqa_unpack8(vw, vf);
+            if constexpr (!BF16) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) vf[i] *= v_scale;
+            }
             #pragma unroll
             for (int gi = 0; gi < 4; ++gi) {
                 if (gi < g_cnt) {
@@ -673,9 +699,9 @@ extern "C" __global__ void selkie_flash_decode_gqa_fp8_d128(
         }
     }
 
-    __shared__ float sm_peak[4][SUBWARPS];
-    __shared__ float sm_mass[4][SUBWARPS];
-    __shared__ float sm_acc[4][SUBWARPS][128];
+    __shared__ float sm_peak[4][8];
+    __shared__ float sm_mass[4][8];
+    __shared__ float sm_acc[4][8][128];
     #pragma unroll
     for (int gi = 0; gi < 4; ++gi) {
         if (gi < g_cnt) {
@@ -698,25 +724,79 @@ extern "C" __global__ void selkie_flash_decode_gqa_fp8_d128(
             w[j] = (sm_mass[gi][j] != 0.f) ? flash_weight(sm_peak[gi][j], m_peak) : 0.f;
             m_mass += sm_mass[gi][j] * w[j];
         }
-        int r = b * H + kvh * G + g0 + gi;
-        float* partial = scratch + (size_t(r) * S + s) * 130;
-        if (wlane == 0) { partial[0] = m_peak; partial[1] = m_mass; }
+        size_t r = size_t(b) * H + kvh * G + g0 + gi;
+        // Split records [B,H,S,130] hold (peak, mass, numerator[128]).
+        if constexpr (!DIRECT) {
+            float* partial = dst + (r * S + s) * 130;
+            if (wlane == 0) { partial[0] = m_peak; partial[1] = m_mass; }
+        }
         #pragma unroll
         for (int c = 0; c < 4; ++c) {
             int d = wlane * 4 + c;
             float sum = 0.f;
             #pragma unroll
-            for (int j = 0; j < SUBWARPS; ++j) sum = fmaf(sm_acc[gi][j][d], w[j], sum);
-            partial[2 + d] = sum;
+            for (int j = 0; j < SUBWARPS; ++j)
+                sum = fmaf(sm_acc[gi][j][d], w[j], sum);
+            if constexpr (DIRECT)
+                gqa_store<GATED>(dst, gate, r * 128 + d, sum, m_mass);
+            else
+                dst[(r * S + s) * 130 + 2 + d] = m_mass == 0.f ? 0.f : sum;
         }
     }
+@trigger
 }
-extern "C" __global__ void selkie_flash_merge_128(const float* scratch, float* out, int D, int S) {
+"""
+
+
+def _grouped_flash(codec, gated, dims, *, scales, route=None):
+    """Emit just the scheduled entries, or all entries for the legacy bundle."""
+    bf16 = codec == "bf16"
+    kv_type = "__nv_bfloat16" if bf16 else "uint8_t"
+    name = f"selkie_gqa_decode_{codec}_d128_t4"
+    gate_arg = "const float* gate, " if gated else ""
+    gate = "gate" if gated else "nullptr"
+    scale_args = "" if bf16 else f", float k_scale = {scales[0]}, float v_scale = {scales[1]}"
+    scale_values = "1.f, 1.f" if bf16 else "k_scale, v_scale"
+    entries = [_GROUPED_DECODE]
+    for direct in (True, False):
+        kind = "direct" if direct else "split"
+        if route and route != kind:
+            continue
+        target = gate_arg + "float* out" if direct else "float* scratch"
+        names = ("H", "KV") if direct else ("H", "KV", "S")
+        params = "" if dims else "".join(f", int {n}" for n in names)
+        shape = _dims(names, dims[:2] if direct else dims[:2] + dims[3:])
+        flags = ", ".join(str(b).lower() for b in (bf16, direct, direct and gated))
+        entries.append(f"""
+extern "C" __global__ void {name}_{kind}(
+        const float* q, const {kv_type}* k, const {kv_type}* v, {target},
+        int L{params}{scale_args}) {{
+    {shape}
+    gqa_decode_d128_t4<{flags}>(
+        q, k, v, {gate if direct else "nullptr"}, {"out" if direct else "scratch"},
+        L, H, KV, {"1" if direct else "S"}, {scale_values});
+}}
+""")
+    if route == "direct":
+        return "".join(entries)
+    if not bf16 and route is None:
+        entries.append(r"""
+extern "C" __global__ void selkie_flash_decode_gqa_fp8_d128(
+        const float* q, const uint8_t* k, const uint8_t* v, float* scratch,
+        int L, int H, int KV, int S) {
+    gqa_decode_d128_t4<false, false, false>(
+        q, k, v, nullptr, scratch, L, H, KV, S, 0.0625f, 0.03125f);
+}
+""")
+    entries.append(f"""
+extern "C" __global__ void selkie_flash_merge_128(
+        const float* scratch, {gate_arg}float* out, int D, int S) {{
+@wait
     size_t row = blockIdx.x;
     int d = threadIdx.x;
-    if (d < D) {
+    if (d < D) {{
         float peak = __uint_as_float(0xff800000u), mass = 0.f, num = 0.f;
-        for (int s = 0; s < S; ++s) {
+        for (int s = 0; s < S; ++s) {{
             const float* p = scratch + (row * S + s) * (D + 2);
             if (p[1] == 0.f) continue;
             float next = fmax_nan(peak, p[0]);
@@ -724,22 +804,85 @@ extern "C" __global__ void selkie_flash_merge_128(const float* scratch, float* o
             mass = mass * a + p[1] * b;
             num = num * a + p[d + 2] * b;
             peak = next;
-        }
-        out[row * D + d] = (mass == 0.f) ? 0.f : num / mass;
+        }}
+        gqa_store<{str(gated).lower()}>(out, {gate}, row * D + d, num, mass);
+    }}
+@trigger
+}}
+""")
+    return "".join(entries)
+
+
+def _flash(codec="fp8", gated=False, dims=(), *, direct=False, scales=None):
+    kv_type = "uint8_t" if codec == "fp8" else "__nv_bfloat16"
+    load = """
+    uint32_t bits = 0;
+    if (d + 4 <= D && ((reinterpret_cast<size_t>(x + d) & 3u) == 0)) {
+        bits = *reinterpret_cast<const uint32_t*>(x + d);
+    } else {
+        for (int i = 0; i < 4 && d+i < D; ++i) bits |= uint32_t(x[d+i]) << (8*i);
     }
-}
+    float4 v = unpack_e4m3fn4_prmt(bits);
+    return make_float4(v.x*scale, v.y*scale, v.z*scale, v.w*scale);
+""" if codec == "fp8" else """
+    if (d + 4 <= D && ((reinterpret_cast<size_t>(x + d) & 7u) == 0)) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(x + d);
+        return make_float4(float(__ushort_as_bfloat16(uint16_t(raw.x))),
+                           float(__ushort_as_bfloat16(uint16_t(raw.x >> 16))),
+                           float(__ushort_as_bfloat16(uint16_t(raw.y))),
+                           float(__ushort_as_bfloat16(uint16_t(raw.y >> 16))));
+    }
+    return make_float4(float(x[d]), d+1<D ? float(x[d+1]) : 0.f,
+                       d+2<D ? float(x[d+2]) : 0.f, d+3<D ? float(x[d+3]) : 0.f);
 """
-    return f"""
+    params = "" if dims else ", int H, int KV, int D, int S"
+    scales = scales or _flash_scales(codec, None, None)
+    gqa_fast = ""
+    if not dims or dims[2] == 128:
+        gqa_fast = _grouped_flash(codec, gated, dims, scales=scales, route="direct" if direct else None)
+    target = "float* scratch"
+    store = """
+    if (!lane) { partial[0] = peak; partial[1] = mass; }
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        int d = g*128 + lane*4;
+        if (d < D) {
+            partial[d + 2] = acc[g].x;
+            if (d + 1 < D) partial[d + 3] = acc[g].y;
+            if (d + 2 < D) partial[d + 4] = acc[g].z;
+            if (d + 3 < D) partial[d + 5] = acc[g].w;
+        }
+    }
+"""
+    if direct:
+        target = ("const float* gate, " if gated else "") + "float* out"
+        store = f"""
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {{
+        float4 a = acc[g];
+        float values[4] = {{a.x, a.y, a.z, a.w}};
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {{
+            int d = g*128 + lane*4 + c;
+            if (d >= D) continue;
+            size_t i = size_t(r)*D + d;
+            float y = mass == 0.f ? 0.f : values[c] / mass;
+            {"if (mass != 0.f && gate) y *= selkie_sigmoid(gate[i]);" if gated else ""}
+            out[i] = y;
+        }}
+    }}
+"""
+    decode = f"""
 __device__ inline float4 kv_load4(const {kv_type}* x, int d, int D, float scale) {{
     {load}
 }}
-// Grid (B*H,S) x 32. Q [B,H,D], K/V [B,L,KV,D], scratch [B,H,S,2+D].
+// Grid (B*H,S) x 32. Q [B,H,D], K/V [B,L,KV,D], {"out [B,H,D]" if direct else "scratch [B,H,S,2+D]"}.
 extern "C" __global__ void selkie_flash_decode(const float* q, const {kv_type}* k,
-        const {kv_type}* v, float* scratch, int L{params}) {{
+        const {kv_type}* v, {target}, int L{params}) {{
     {_dims(("H", "KV", "D", "S"), dims)}
     int r = blockIdx.x, s = blockIdx.y, lane = threadIdx.x;
     size_t base = (size_t(r/H)*L*KV + r%H/(H/KV))*D;
-    float* partial = scratch + (size_t(r)*S + s)*(D+2);
+    {"" if direct else "float* partial = scratch + (size_t(r)*S + s)*(D+2);"}
     const float* q_row = q + size_t(r)*D;
     const float inv_sqrt_d = rsqrtf(float(D));
     float peak = __uint_as_float(0xff800000u), mass = 0.f;
@@ -766,8 +909,8 @@ extern "C" __global__ void selkie_flash_decode(const float* q, const {kv_type}* 
         for (int g = 0; g < 4; ++g) {{
             int d = g*128 + lane*4;
             if (d < D) {{
-                float4 key = kv_load4(k+offset,d,D,{"0.0625f" if codec == "fp8" else "1.f"});
-                val_reg[g] = kv_load4(v+offset,d,D,{"0.03125f" if codec == "fp8" else "1.f"});
+                float4 key = kv_load4(k+offset,d,D,{scales[0]});
+                val_reg[g] = kv_load4(v+offset,d,D,{scales[1]});
                 sum = fmaf(q_reg[g].x, key.x, sum);
                 if (d + 1 < D) sum = fmaf(q_reg[g].y, key.y, sum);
                 if (d + 2 < D) sum = fmaf(q_reg[g].z, key.z, sum);
@@ -792,19 +935,12 @@ extern "C" __global__ void selkie_flash_decode(const float* q, const {kv_type}* 
         }}
         peak = next;
     }}
-    if (!lane) {{ partial[0] = peak; partial[1] = mass; }}
-    #pragma unroll
-    for (int g = 0; g < 4; ++g) {{
-        int d = g*128 + lane*4;
-        if (d < D) {{
-            partial[d + 2] = acc[g].x;
-            if (d + 1 < D) partial[d + 3] = acc[g].y;
-            if (d + 2 < D) partial[d + 4] = acc[g].z;
-            if (d + 3 < D) partial[d + 5] = acc[g].w;
-        }}
-    }}
-@trigger
+{store}@trigger
 }}
+"""
+    if direct:
+        return decode + gqa_fast
+    return decode + f"""
 // Grid (B*H) x 32. Empty splits are the identity even when L=0.
 extern "C" __global__ void selkie_flash_merge(const float* scratch, const float* gate, float* out{params}) {{
     {_dims("DS", dims[2:])}
@@ -822,20 +958,87 @@ extern "C" __global__ void selkie_flash_merge(const float* scratch, const float*
             peak = next;
         }}
         size_t i = row*D+d;
-        out[i] = mass == 0 ? 0.f : num/mass{" * selkie_sigmoid(gate[i])" if gated else ""};
+        out[i] = mass == 0 ? 0.f : num/mass{" * (gate ? selkie_sigmoid(gate[i]) : 1.f)" if gated else ""};
     }}
 @trigger
 }}
 """ + gqa_fast
 
 
+def _decode_arch(arch):
+    normalized = arch.replace("sm_", "sm")
+    return "sm103" if normalized == "sm103a" else normalized
+
+
+def select_cuda_decode_schedule(ir: GQAFlashDecodeIR, *, arch: str, ctx: int | None = None,
+                                resources: DecodeResources | None = None, **kwargs) -> SplitKVSchedule:
+    """Use the calibrated CUDA profile unless the caller supplies live resources."""
+    arch = _decode_arch(arch)
+    arch_sm_number(arch)
+    if resources is None:
+        key = "sm_103a" if arch == "sm103" else "sm_" + arch[2:]
+        resources = DECODE_RESOURCE_PROFILES.get(key)
+        if resources is None:
+            raise ValueError(f"no calibrated CUDA decode profile for {arch}, supply resources")
+    return select_split_kv(ir, resources, ctx=ctx, **kwargs)
+
+
+def _flash_scales(codec, k_scale, v_scale):
+    defaults = (1., 1.) if codec == "bf16" else (0.0625, 0.03125)
+    scales = tuple(default if value is None else float(value)
+                   for value, default in zip((k_scale, v_scale), defaults))
+    if codec == "bf16" and scales != defaults:
+        raise ValueError("BF16 decode requires unit scales")
+    fp32 = np.finfo(np.float32)
+    if not all(float(fp32.smallest_subnormal) <= s <= float(fp32.max) for s in scales):
+        raise ValueError("expected positive finite FP32 scales")
+    return tuple(f"{s}f" for s in scales)
+
+
+def emit_grouped_flash_decode(ir: GQAFlashDecodeIR, schedule: SplitKVSchedule, *, arch: str,
+                              pdl_overlap: bool = False) -> str:
+    """Emit the selected D=128 BSHD route. FP8 launches append float k_scale, v_scale.
+
+    Direct takes (q,k,v,[gate,]out,L), split takes (q,k,v,scratch,L).
+    Split also launches merge_128(scratch,[gate,]out,128,S) with one CTA per row.
+    Both stages use 128 threads and zero dynamic shared memory.
+    """
+    arch = _decode_arch(arch)
+    codec = ir.kv_codec
+    verify_cuda_flash(ir.h_q, ir.h_kv, ir.d_k, codec.dtype, d_v=ir.d_v)
+    if (ir.d_k != 128 or ir.d_v != 128 or ir.m_tokens != 1 or ir.layout != "BSHD"
+            or ir.kv_source.is_aliased or codec.scale_kind != "constant"
+            or ir.window or ir.ring_capacity or ir.sink is not None or ir.n_sink_tokens
+            or ir.prefix_plan is not None or np.float32(ir.effective_logit_scale) != np.float32(128 ** -.5)
+            or ir.q_dtype != "fp32" or ir.out_dtype != "fp32"):
+        raise ValueError("expected dense single-token BSHD grouped decode with D=128 and FP32 Q/O")
+    if schedule.route not in ("direct", "split") or schedule.g_cta not in (4, min(4, ir.group_size)):
+        raise ValueError("expected direct or split grouped decode with a four-head tile")
+    if schedule.route == "split" and schedule.workspace_bytes < ir.batch * ir.h_q * schedule.split_k * 130 * 4:
+        raise ValueError("insufficient grouped decode workspace")
+    dims = ir.h_q, ir.h_kv, ir.d_k, schedule.split_k
+    gated = ir.gate is not None and ir.gate is not False
+    scales = _flash_scales(codec.dtype, codec.k_scale, codec.v_scale)
+    body = _grouped_flash("bf16" if codec.dtype == "bf16" else "fp8", gated, dims,
+                          route=schedule.route, scales=scales)
+    return _source(arch, pdl_overlap, body)
+
+
 def emit_flash_decoding_kernel(arch: str, h: int, kv: int, hd: int, *, splits: int = 16,
                                 kv_codec: str = "fp8", o_gate: bool = False,
-                                pdl_overlap: bool = False) -> str:
+                                pdl_overlap: bool = False, k_scale=None, v_scale=None,
+                                route: str | None = None) -> str:
+    """Keep the warp ABI split by default. Explicit direct graphs write the result in one launch."""
+    arch = _decode_arch(arch)
     _check(arch, pdl_overlap, h, kv, hd, splits)
     verify_cuda_flash(h, kv, hd, kv_codec)
+    if route not in (None, "split", "direct") or route == "direct" and splits != 1:
+        raise ValueError("expected split decode or direct decode with splits=1")
     dims = (h, kv, hd, splits)
-    return _source(arch, pdl_overlap, _flash("bf16" if kv_codec == "bf16" else "fp8", o_gate, dims))
+    scales = _flash_scales(kv_codec, k_scale, v_scale)
+    body = _flash("bf16" if kv_codec == "bf16" else "fp8", o_gate, dims,
+                  direct=route == "direct", scales=scales)
+    return _source(arch, pdl_overlap, body)
 
 
 def emit_flash_singletons(arch, h, kv):
@@ -1033,9 +1236,13 @@ extern "C" int selkie_cert_flash_decode(const float* q, const uint8_t* k, const 
         cudaStream_t stream) {
     if (batch < 1 || length < 0 || h < 1 || kv < 1 || h%kv || hd < 1 || hd > 512 || splits < 1)
         return cudaErrorInvalidValue;
-    if (hd == 128 && (((reinterpret_cast<size_t>(q) | reinterpret_cast<size_t>(k)
-                       | reinterpret_cast<size_t>(v)) & 15u) == 0)) {
+    if (hd == 128) {
         int g_groups = ((h / kv) + 3) / 4;
+        if (splits == 1) {
+            selkie_gqa_decode_fp8_d128_t4_direct<<<batch*kv*g_groups,128,0,stream>>>(
+                q,k,v,out,length,h,kv,0.0625f,0.03125f);
+            return cudaGetLastError();
+        }
         selkie_flash_decode_gqa_fp8_d128<<<dim3(batch*kv*g_groups,splits),128,0,stream>>>(
             q,k,v,scratch,length,h,kv,splits);
         cudaError_t err = cudaGetLastError();

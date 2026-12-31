@@ -47,6 +47,7 @@ CORE = (
     "contracts.py",
     "ops.py",
     "ir.py",
+    "lower/gqa_flash_decode.py",
     "numeric.py",
     "models/llama.py",
     "models/qwen3.py",
