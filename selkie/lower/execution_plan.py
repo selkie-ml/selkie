@@ -170,7 +170,7 @@ def _check_resources(plan, *, profile=None):
                 and type(k.support_icb) is bool and _positive(k.max_buffers),
                 "invalid or duplicate kernel artifact")
         require((k.classify_cutoff is None or type(k.classify_cutoff) is int
-                 and 1 <= k.classify_cutoff <= 8 and k.run_owner is None)
+                 and 1 <= k.classify_cutoff <= 16 and k.run_owner is None)
                 and (k.run_owner is None or type(k.run_owner) is int and k.run_owner in (0, 1)),
                 "invalid run classification contract")
         cuda = k.cuda

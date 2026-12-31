@@ -6,6 +6,7 @@ using uint64_t = unsigned long long;
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <vector>
@@ -22,16 +23,17 @@ static_assert(int(cudaLaunchAttributeProgrammaticStreamSerialization) ==
 #ifdef SELKIE_CONDITIONS_ONLY
 #if CUDART_VERSION >= 12040
 #include <cuda_device_runtime_api.h>
-// One thread in the preheader and one in the latch. Only the trusted
-// RoundControlBlock prefix and the private counter affect the trip count.
+// The compact classifier publishes a nonempty flag. The iteration word
+// stays private to the preheader and latch, including on zero-trip replays.
 extern "C" __global__ void selkie_graph_condition(cudaGraphConditionalHandle handle,
                                                  const unsigned *rcb, unsigned *counter,
                                                  unsigned first_row, unsigned max_iters,
-                                                 unsigned reset) {
+                                                 unsigned reset, const unsigned *nonempty) {
     // Three uint64 fields precede active_m and bucket_m in ops_cuh.py.
     const unsigned active_m = rcb[6], bucket_m = rcb[7];
     const unsigned remaining = active_m > first_row ? active_m - first_row : 0;
-    const unsigned trip = remaining < max_iters ? remaining : max_iters;
+    const unsigned trip = nonempty ? unsigned(*nonempty != 0) :
+                          (remaining < max_iters ? remaining : max_iters);
     const unsigned iteration = reset ? 0u : *counter + 1u;
     *counter = iteration;
     cudaGraphSetConditional(handle, active_m <= bucket_m && bucket_m <= 8 &&
@@ -138,6 +140,9 @@ struct Session {
     unsigned char *live_rcb = nullptr;
     cudaStream_t stream_main = nullptr, stream_aux = nullptr;
     cudaEvent_t ready = nullptr, start = nullptr, stop = nullptr;
+    unsigned char *host_ring = nullptr;
+    size_t pending = 0;
+    bool enqueue_failed = false;
     size_t staging_offset = 0, last_offset = 0, demo_count = 0;
     unsigned recaptures = 0, exec_updates = 0;
     bool launched = false, closed = false;
@@ -173,6 +178,13 @@ int Session::selkie_graph_close_episode(unsigned &result, size_t &leaked) noexce
     };
     if (stream_aux) record(cudaStreamSynchronize(stream_aux));
     if (stream_main) record(cudaStreamSynchronize(stream_main));
+    if (host_ring) {
+        volatile unsigned char *p = host_ring;
+        for (size_t i = 0; i < kRingBytes; ++i) p[i] = 0;
+        cudaError_t error = cudaFreeHost(host_ring);
+        if (error != cudaSuccess) leaked += kRingBytes;
+        record(error);
+    }
     // The status word is allocated before any payload. Keep scrubbing even
     // after a failed drain, verification or other cleanup operation.
     if (status) {
@@ -287,6 +299,7 @@ extern "C" int selkie_graph_session_create(void **out, int arch_sm, int pdl_over
             CHECK(s->owned[i].allocate(sizes[i], s->stream_main));
         }
         CHECK(s->ring().allocate(kRingBytes, s->stream_main));
+        CHECK(cudaMallocHost(&s->host_ring, kRingBytes));
         return cudaStreamSynchronize(s->stream_main);
     };
     cudaError_t error = initialize();
@@ -309,7 +322,7 @@ extern "C" int selkie_graph_slot_pointer(Session *s, unsigned slot, size_t off, 
 }
 
 extern "C" int selkie_graph_transfer(Session *s, unsigned slot, void *host, size_t n, int upload) {
-    if (!s || !host || !s->valid(slot, 0, n)) return cudaErrorInvalidValue;
+    if (!s || !host || s->pending || !s->valid(slot, 0, n)) return cudaErrorInvalidValue;
     void *ptr = s->owned[slot].ptr;
     CHECK(cudaMemcpyAsync(upload ? ptr : host, upload ? host : ptr, n,
                           upload ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost, s->stream_main));
@@ -412,14 +425,16 @@ extern "C" int selkie_graph_load_conditions(Session *s, const void *image) {
 #endif
 }
 
-extern "C" int selkie_graph_add_conditional(Session *s, void *fn, void **args,
-                                           unsigned gx, unsigned gy, unsigned gz,
-                                           unsigned tx, unsigned ty, unsigned tz,
-                                           unsigned shared, int pdl_overlap,
-                                           unsigned is_while, unsigned first_row,
-                                           unsigned max_iters, unsigned counter_slot) {
+static int add_conditional(Session *s, void *fn, void **args,
+                           unsigned gx, unsigned gy, unsigned gz,
+                           unsigned tx, unsigned ty, unsigned tz,
+                           unsigned shared, int pdl_overlap,
+                           unsigned is_while, unsigned first_row,
+                           unsigned max_iters, unsigned counter_slot,
+                           const unsigned *nonempty) {
 #ifdef SELKIE_HAS_CONDITIONS
-    if (!s || !fn || s->exec || !s->live_rcb || !s->condition || pdl_overlap ||
+    if (!s || (s->arch_sm != 100 && s->arch_sm != 103) ||
+        !fn || s->exec || !s->live_rcb || !s->condition || pdl_overlap ||
         is_while > 1 || first_row >= 8 || !max_iters || max_iters > 8 - first_row ||
         (!is_while && max_iters != 1) || !s->valid(counter_slot, 0, sizeof(unsigned)) ||
         s->owned[counter_slot].ptr == s->live_rcb) return cudaErrorInvalidValue;
@@ -434,7 +449,7 @@ extern "C" int selkie_graph_add_conditional(Session *s, void *fn, void **args,
     // body is a runtime host symbol and must use the runtime kernel API.
     auto *counter = reinterpret_cast<unsigned *>(s->owned[counter_slot].ptr);
     unsigned reset = 1;
-    void *control_args[] = {&handle, &s->live_rcb, &counter, &first_row, &max_iters, &reset};
+    void *control_args[] = {&handle, &s->live_rcb, &counter, &first_row, &max_iters, &reset, &nonempty};
     CUDA_KERNEL_NODE_PARAMS control{};
     control.func = s->condition;
     control.gridDimX = control.gridDimY = control.gridDimZ = 1;
@@ -463,6 +478,29 @@ extern "C" int selkie_graph_add_conditional(Session *s, void *fn, void **args,
 #else
     return cudaErrorNotSupported;
 #endif
+}
+
+extern "C" int selkie_graph_add_conditional(Session *s, void *fn, void **args,
+                                           unsigned gx, unsigned gy, unsigned gz,
+                                           unsigned tx, unsigned ty, unsigned tz,
+                                           unsigned shared, int pdl_overlap,
+                                           unsigned is_while, unsigned first_row,
+                                           unsigned max_iters, unsigned counter_slot) {
+    return add_conditional(s, fn, args, gx, gy, gz, tx, ty, tz, shared, pdl_overlap,
+                           is_while, first_row, max_iters, counter_slot, nullptr);
+}
+
+extern "C" int selkie_graph_add_device_if(Session *s, void *fn, void **args,
+                                         unsigned gx, unsigned gy, unsigned gz,
+                                         unsigned tx, unsigned ty, unsigned tz,
+                                         unsigned shared, int pdl_overlap, unsigned counter_slot,
+                                         unsigned table_slot, size_t flag_offset) {
+    if (!s || table_slot == counter_slot || flag_offset % sizeof(unsigned) ||
+        !s->valid(table_slot, flag_offset, sizeof(unsigned)) ||
+        s->owned[table_slot].ptr == s->live_rcb) return cudaErrorInvalidValue;
+    auto *flag = reinterpret_cast<const unsigned *>(s->owned[table_slot].ptr + flag_offset);
+    return add_conditional(s, fn, args, gx, gy, gz, tx, ty, tz, shared, pdl_overlap,
+                           0, 0, 1, counter_slot, flag);
 }
 
 extern "C" int selkie_graph_add_dep(Session *s, unsigned from, unsigned to, int pdl) {
@@ -540,7 +578,7 @@ extern "C" int selkie_graph_exec_update(Session *s, size_t staging_offset) {
 }
 
 extern "C" int selkie_graph_launch(Session *s, const void *host_rcb, float *gpu_us) {
-    if (!s || !s->exec || !host_rcb || !gpu_us) return cudaErrorInvalidValue;
+    if (!s || !s->exec || !host_rcb || !gpu_us || s->pending) return cudaErrorInvalidValue;
     s->launched = false;
     CHECK(cudaMemcpyAsync(s->ring().ptr + s->staging_offset, host_rcb, kRcbBytes,
                           cudaMemcpyHostToDevice, s->stream_aux));
@@ -564,6 +602,44 @@ extern "C" int selkie_graph_launch(Session *s, const void *host_rcb, float *gpu_
     CHECK(cudaEventElapsedTime(&ms, s->start, s->stop));
     *gpu_us = ms * 1000.0f;
     s->last_offset = s->staging_offset;
+    s->launched = true;
+    return cudaSuccess;
+}
+
+extern "C" int selkie_graph_enqueue(Session *s, const void *host_rcb) {
+    if (!s || !s->exec || !host_rcb || s->enqueue_failed ||
+        s->pending >= kRingBytes / kRcbBytes) return cudaErrorInvalidValue;
+    // Never lend a Python byte buffer to an asynchronous copy. Reserve its
+    // pinned snapshot until wait, even if submission fails partway through.
+    unsigned char *snapshot = s->host_ring + s->pending * kRcbBytes;
+    std::memcpy(snapshot, host_rcb, kRcbBytes);
+    s->launched = false;
+    s->enqueue_failed = true;
+    // A subsequent upload to this device row must follow the graph's D2D read.
+    if (s->pending++)
+        CHECK(cudaStreamWaitEvent(s->stream_aux, s->stop, 0));
+    CHECK(cudaMemcpyAsync(s->ring().ptr + s->staging_offset, snapshot, kRcbBytes,
+                          cudaMemcpyHostToDevice, s->stream_aux));
+    CHECK(cudaEventRecord(s->ready, s->stream_aux));
+    CHECK(cudaStreamWaitEvent(s->stream_main, s->ready, 0));
+    if (s->demo_count) CHECK(cudaMemsetAsync(s->demo().ptr, 0, s->demo().bytes, s->stream_main));
+    CHECK(cudaEventRecord(s->start, s->stream_main));
+    CHECK(cudaGraphLaunch(s->exec, s->stream_main));
+    CHECK(cudaEventRecord(s->stop, s->stream_main));
+    s->last_offset = s->staging_offset;
+    s->enqueue_failed = false;
+    return cudaSuccess;
+}
+
+extern "C" int selkie_graph_wait(Session *s, float *gpu_us) {
+    if (!s || !s->pending || s->enqueue_failed) return cudaErrorInvalidValue;
+    CHECK(cudaEventSynchronize(s->stop));
+    if (gpu_us) {
+        float ms;
+        CHECK(cudaEventElapsedTime(&ms, s->start, s->stop));
+        *gpu_us = ms * 1000.0f;
+    }
+    s->pending = 0;
     s->launched = true;
     return cudaSuccess;
 }

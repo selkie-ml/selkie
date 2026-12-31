@@ -122,7 +122,7 @@ class CascadePlatformProfile:
 M5U_80C = CascadePlatformProfile("m5u_80c", 80, 1017.82, 2200., 4.1, 6.4, 2.5)
 MI300X = CascadePlatformProfile("mi300x", 304, 4524.8665, 13877.889, 5., 7., 2.)
 B300_MIG1G = CascadePlatformProfile("b300_mig1g", 18, 800.7453, 1933.4529, 2., 2., 1.5)
-# nvidia_sm89.json, l4_24gb_sm89 uses serial_drain_us for the RAW barrier.
+# The 58-CU profile uses serial_drain_us for the RAW barrier.
 L4_SM89 = CascadePlatformProfile("l4_sm89", 58, 270., 1900., 1.4, 1.4)
 PLATFORM_PROFILES = {p.name: p for p in (M5U_80C, MI300X, B300_MIG1G, L4_SM89)}
 Profile = CascadePlatformProfile | FusionCostProfile | str
@@ -186,10 +186,28 @@ def compute_amplified_p_star(profile: Profile, *, B: int, M: int, H: int, KV: in
                           delta_t_occ_us=delta_t_occ_us)
 
 
-def select_splits(splits: int, KV: int, Z: int, n_cu: int) -> int:
-    """At two prefix CTAs per CU the grid already supplies enough parallelism."""
+def select_splits(splits: int, KV: int, Z: int, n_cu: int, *,
+                  batch_size: int | None = None, target_ctas_per_cu: int = 9) -> int:
+    """Cap the partial scan as the number of independent streams increases.
+
+    The four-argument form only applies the prefix grid saturation guard.
+    Nine keeps four splits through 16 streams of eight heads on 58 CUs,
+    then reduces the merge traffic as the suffix grid fills the device.
+    """
     require(_positive(splits, KV, Z, n_cu) and splits <= MAX_SPLITS, "invalid Split-K geometry")
-    return 1 if KV * Z >= 2 * n_cu else splits
+    require(_positive(target_ctas_per_cu) and (batch_size is None or _positive(batch_size)),
+            "invalid Split-K occupancy")
+    if KV * Z >= 2 * n_cu:
+        return 1
+    if batch_size is None:
+        return splits
+    return min(splits, max(1, target_ctas_per_cu * n_cu // (batch_size * KV)))
+
+
+def _visit_splits(splits, kv, z, n_cu, batch_size, profile_name):
+    # Only apply the measured merge budget automatically on the calibrated target.
+    batch = batch_size if profile_name in (L4_SM89.name, "l4_24gb_sm89") else None
+    return select_splits(splits, kv, z, n_cu, batch_size=batch)
 
 
 def effective_prefix_len(prefix_len, suffix_len, window=None, canon_lo=0):
@@ -314,7 +332,7 @@ def plan_tree(parents: Sequence[int], streams: Sequence[int], positions: Sequenc
     macro, z, reads = query_tile_read_counts(B, M, H, KV, D, r_pass2)
     _layout(parents, streams, positions, B, M, prefix, suffix_len, control_io)
     hw = _profile(profile)
-    sk = select_splits(splits, KV, z, hw.n_cu)
+    sk = _visit_splits(splits, KV, z, hw.n_cu, B, hw.name)
     require(allow_split_clamp or sk == splits, "Split-K guard violated")
     span = effective_prefix_len(prefix, suffix_len, window, canon_lo)
     costs = dict(H=H, KV=KV, D=D, elem_bytes=elem, barrier_us=barrier_us,
@@ -375,8 +393,11 @@ def verify(plan: PrefixTreePlan, tape=None, *, profile: Profile | None = None,
                 and (p.mode == TWO_STAGE_CASCADE) == (p.p_eff > 0 and p.p_eff > p.p_star),
                 "route disagrees with crossover")
     if enforce_split_guard and p.splits > 1:
-        cu = _profile(profile).n_cu if profile is not None else p.n_cu
-        require(select_splits(p.splits, p.kv_heads, counts[1], cu) == p.splits,
+        cu, name = p.n_cu, p.profile_name
+        if profile is not None:
+            hw = _profile(profile)
+            cu, name = hw.n_cu, hw.name
+        require(_visit_splits(p.splits, p.kv_heads, counts[1], cu, p.batch_size, name) == p.splits,
                 "Split-K guard violated")
     if tape is not None:
         from .execution_plan import verify_execution_plan
