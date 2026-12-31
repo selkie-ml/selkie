@@ -1,0 +1,70 @@
+{
+  "version": 4,
+  "arch": "sm90",
+  "has_pdl": true,
+  "bf16_tensor_cores": true,
+  "fp8_tensor_cores": true,
+  "fp4_tensor_cores": false,
+  "has_tma": true,
+  "has_cp_async": true,
+  "warp_size": 32,
+  "max_threads": 1024,
+  "max_vgprs": 255,
+  "max_bindings": 64,
+  "shared_bytes": 232448,
+  "shared_pool_bytes": 233472,
+  "max_warps_per_core": 64,
+  "fp32_lanes": 128,
+  "mma_shapes": {
+    "s8": [16, 8, 32],
+    "bf16": [16, 8, 16],
+    "fp16": [16, 8, 16],
+    "fp8_e4m3": [16, 8, 32]
+  },
+  "profiles": {
+    "h100_80gb_sm90": {
+      "tf32_tops": 494.5,
+      "burst_tops": {"fp32": 67.0, "fp16": 989.5, "bf16": 989.5, "s8": 1979.0, "fp8": 1979.0},
+      "cores": 132,
+      "ram_gib": 80,
+      "l2_mib": 50,
+      "dram_read_gbs": 2950.0,
+      "dram_write_gbs": 2750.0,
+      "dram_rw_gbs": 2850.0,
+      "l2_gbs": 8500.0,
+      "alu_f32_tops": 58.0,
+      "bw_coh_1tg_gbs": 48.0,
+      "issue_us": 0.25,
+      "serial_drain_us": 0.85,
+      "graph_us": 0.75,
+      "event_us": 0.35,
+      "matrix_tops": {
+        "s8_16x64x256": 1140.0,
+        "s8_32x64x128": 1200.0,
+        "bf16_32x64x128": 685.49,
+        "s8_16x8x32": 1200.0,
+        "bf16_16x8x16": 685.49,
+        "fp16_16x8x16": 656.26,
+        "fp8_e4m3_16x8x32": 1280.0
+      },
+      "flash_splits": [16, 32],
+      "proj6_splits": [1, 2, 4],
+      "o_proj_splits": [1, 2, 4, 8, 12],
+      "projection_splits": [[4, 12], [4, 8], [4, 4], [2, 4], [2, 2], [1, 1]],
+      "model_defaults": {
+        "sparse_moe_decode": [4, 12],
+        "draft": [4, 8],
+        "llama3_8b": [4, 8],
+        "qwen3_30b_a3b": [4, 8],
+        "qwen4_35b_a3b": [4, 8]
+      },
+      "recommended_codecs": {
+        "sparse_moe_decode": "nvfp4",
+        "draft": "w8a8",
+        "llama3_8b": "bf16",
+        "qwen3_30b_a3b": "q4_g64",
+        "qwen4_35b_a3b": "q4_g64"
+      }
+    }
+  }
+}

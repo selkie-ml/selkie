@@ -1,0 +1,154 @@
+{
+  "version": 4,
+  "arch": "sm89",
+  "has_pdl": false,
+  "bf16_tensor_cores": true,
+  "fp8_tensor_cores": true,
+  "fp4_tensor_cores": false,
+  "has_tma": false,
+  "has_cp_async": true,
+  "warp_size": 32,
+  "max_threads": 1024,
+  "max_vgprs": 255,
+  "max_bindings": 64,
+  "shared_bytes": 101376,
+  "shared_pool_bytes": 102400,
+  "max_warps_per_core": 48,
+  "fp32_lanes": 128,
+  "mma_shapes": {
+    "s8": [16, 8, 32],
+    "bf16": [16, 8, 16],
+    "fp16": [16, 8, 16],
+    "fp8_e4m3": [16, 8, 32]
+  },
+  "profiles": {
+    "l4_24gb_sm89": {
+      "tf32_tops": 60.0,
+      "burst_tops": {"fp32": 30.3, "fp16": 121.0, "bf16": 121.0, "s8": 242.0, "fp8": 242.0},
+      "cores": 58,
+      "ram_gib": 24,
+      "l2_mib": 48,
+      "dram_read_gbs": 270.0,
+      "dram_write_gbs": 255.0,
+      "dram_rw_gbs": 262.0,
+      "l2_gbs": 1900.0,
+      "alu_f32_tops": 27.0,
+      "bw_coh_1tg_gbs": 28.0,
+      "issue_us": 0.40,
+      "serial_drain_us": 1.40,
+      "graph_us": 1.20,
+      "event_us": 0.60,
+      "matrix_tops": {
+        "s8_16x64x256": 195.0,
+        "s8_32x64x128": 205.0,
+        "bf16_32x64x128": 102.0,
+        "s8_16x8x32": 215.0,
+        "bf16_16x8x16": 108.0,
+        "fp16_16x8x16": 108.0,
+        "fp8_e4m3_16x8x32": 210.0
+      },
+      "flash_splits": [8, 16],
+      "proj6_splits": [1, 2, 4],
+      "o_proj_splits": [1, 2, 4, 8],
+      "projection_splits": [[4, 8], [4, 4], [2, 4], [2, 2], [1, 1]],
+      "model_defaults": {
+        "sparse_moe_decode": [2, 4],
+        "draft": [2, 2],
+        "llama3_8b": [2, 4],
+        "qwen3_30b_a3b": [2, 4],
+        "qwen4_35b_a3b": [2, 4]
+      },
+      "recommended_codecs": {
+        "sparse_moe_decode": "nvfp4",
+        "draft": "w8a8",
+        "llama3_8b": "bf16",
+        "qwen3_30b_a3b": "q4_g64",
+        "qwen4_35b_a3b": "q4_g64"
+      }
+    },
+    "l40s_48gb_sm89": {
+      "cores": 142,
+      "ram_gib": 48,
+      "l2_mib": 96,
+      "dram_read_gbs": 780.0,
+      "dram_write_gbs": 730.0,
+      "dram_rw_gbs": 755.0,
+      "l2_gbs": 4800.0,
+      "alu_f32_tops": 82.0,
+      "bw_coh_1tg_gbs": 36.0,
+      "issue_us": 0.40,
+      "serial_drain_us": 1.40,
+      "graph_us": 1.20,
+      "event_us": 0.60,
+      "matrix_tops": {
+        "s8_16x64x256": 390.0,
+        "s8_32x64x128": 410.0,
+        "bf16_32x64x128": 220.0,
+        "s8_16x8x32": 410.0,
+        "bf16_16x8x16": 220.0,
+        "fp16_16x8x16": 220.0,
+        "fp8_e4m3_16x8x32": 368.6
+      },
+      "flash_splits": [16, 32],
+      "proj6_splits": [1, 2, 4],
+      "o_proj_splits": [1, 2, 4, 8, 12],
+      "projection_splits": [[4, 12], [4, 8], [4, 4], [2, 4], [2, 2], [1, 1]],
+      "model_defaults": {
+        "sparse_moe_decode": [4, 12],
+        "draft": [4, 8],
+        "llama3_8b": [4, 8],
+        "qwen3_30b_a3b": [4, 8],
+        "qwen4_35b_a3b": [4, 8]
+      },
+      "recommended_codecs": {
+        "sparse_moe_decode": "nvfp4",
+        "draft": "w8a8",
+        "llama3_8b": "bf16",
+        "qwen3_30b_a3b": "q4_g64",
+        "qwen4_35b_a3b": "q4_g64"
+      }
+    },
+    "rtx4090_24gb_sm89": {
+      "cores": 128,
+      "ram_gib": 24,
+      "l2_mib": 72,
+      "dram_read_gbs": 910.0,
+      "dram_write_gbs": 850.0,
+      "dram_rw_gbs": 880.0,
+      "l2_gbs": 4400.0,
+      "alu_f32_tops": 75.0,
+      "bw_coh_1tg_gbs": 34.0,
+      "issue_us": 0.40,
+      "serial_drain_us": 1.40,
+      "graph_us": 1.20,
+      "event_us": 0.60,
+      "matrix_tops": {
+        "s8_16x64x256": 360.0,
+        "s8_32x64x128": 380.0,
+        "bf16_32x64x128": 176.71,
+        "s8_16x8x32": 380.0,
+        "bf16_16x8x16": 176.71,
+        "fp16_16x8x16": 176.66,
+        "fp8_e4m3_16x8x32": 264.0
+      },
+      "flash_splits": [16, 32],
+      "proj6_splits": [1, 2, 4],
+      "o_proj_splits": [1, 2, 4, 8, 12],
+      "projection_splits": [[4, 12], [4, 8], [4, 4], [2, 4], [2, 2], [1, 1]],
+      "model_defaults": {
+        "sparse_moe_decode": [4, 12],
+        "draft": [4, 8],
+        "llama3_8b": [4, 8],
+        "qwen3_30b_a3b": [4, 8],
+        "qwen4_35b_a3b": [4, 8]
+      },
+      "recommended_codecs": {
+        "sparse_moe_decode": "nvfp4",
+        "draft": "w8a8",
+        "llama3_8b": "bf16",
+        "qwen3_30b_a3b": "q4_g64",
+        "qwen4_35b_a3b": "q4_g64"
+      }
+    }
+  }
+}

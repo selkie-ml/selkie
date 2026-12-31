@@ -1,0 +1,6 @@
+include LICENSE README.md CLA.md CONTRIBUTING.md
+prune site
+prune .github
+prune dist
+prune build
+prune .venv

@@ -1,0 +1,236 @@
+"""One generation loop for local autoregressive decoders and the test backend."""
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import dataclass, field
+import math
+from pathlib import Path
+import threading
+import time
+from typing import Generator, Iterator, Protocol, Sequence
+
+import numpy as np
+
+from .tokenizer import EchoTokenizer, StreamDecoder, Tokenizer
+
+
+class EngineError(RuntimeError):
+    """The selected engine could not complete generation."""
+
+
+class BackendUnavailableError(EngineError):
+    """Hardware, runtime or checkpoint is unavailable or unsupported."""
+
+
+@dataclass(frozen=True)
+class EngineInfo:
+    model_name: str
+    model_path: str
+    backend: str
+    quant: str
+    max_model_len: int
+    vocab_size: int
+    eos_token_ids: tuple[int, ...]
+    created: int = field(default_factory=lambda: int(time.time()))
+
+
+@dataclass(frozen=True)
+class GenerationRequest:
+    prompt_ids: Sequence[int]
+    max_tokens: int
+    temperature: float = 1.0
+    top_p: float = 1.0
+    top_k: int = 0
+    stop_token_ids: Sequence[int] = ()
+    stop_strings: Sequence[str] = ()
+    seed: int | None = None
+    ignore_eos: bool = False
+    stream: bool = False
+
+
+@dataclass(frozen=True)
+class TokenEvent:
+    token_id: int | None
+    text_delta: str
+    finish_reason: str | None
+    prompt_tokens: int
+    completion_tokens: int
+    ttft_ms: float | None = None
+    tpot_ms: float | None = None
+
+
+class ServeEngine(Protocol):
+    info: EngineInfo
+    tokenizer: Tokenizer
+
+    def generate(self, request: GenerationRequest,
+                 cancel_event: threading.Event | None = None) -> Iterator[TokenEvent]: ...
+
+    def close(self) -> None: ...
+
+
+def _validate_sampling(temperature, top_p, top_k):
+    if not math.isfinite(temperature) or temperature < 0:
+        raise ValueError("temperature must be finite and non-negative")
+    if not 0 < top_p <= 1:
+        raise ValueError("top_p must be in (0, 1]")
+    if type(top_k) is not int or top_k < 0:
+        raise ValueError("top_k must be a non-negative integer")
+
+
+def sample_next_token(logits: np.ndarray, *, temperature: float = 0.0, top_p: float = 1.0,
+                      top_k: int = 0, rng: np.random.Generator | None = None) -> int:
+    """Sample a single row, retaining the token that crosses the nucleus threshold."""
+    _validate_sampling(temperature, top_p, top_k)
+    values = np.asarray(logits)
+    if values.ndim != 1 or not values.size or not np.isfinite(values).all():
+        raise ValueError("logits must be a nonempty vector of finite values")
+    if temperature == 0 or top_k == 1:
+        return int(values.argmax())
+    ids = None
+    if 0 < top_k < values.size:
+        ids = np.argpartition(values, -top_k)[-top_k:]
+        values = values[ids]
+    values = values.astype(np.float64)
+    with np.errstate(over="ignore", under="ignore"):
+        probs = np.exp((values - values.max()) / temperature)
+    probs /= probs.sum()
+    if top_p < 1:
+        order = np.argsort(-probs, kind="stable")
+        keep = order[:np.searchsorted(np.cumsum(probs[order]), top_p) + 1]
+        ids = keep if ids is None else ids[keep]
+        probs = probs[keep]
+        probs /= probs.sum()
+    rng = np.random.default_rng() if rng is None else rng
+    index = rng.choice(probs.size, p=probs)
+    return int(index if ids is None else ids[index])
+
+
+class _StopBuffer:
+    """Only hold a suffix that might still become a stop string."""
+    def __init__(self, stops):
+        self.stops = tuple(stops)
+        if any(not stop for stop in self.stops):
+            raise ValueError("Stop strings must be nonempty")
+        self.pending = ""
+
+    def push(self, delta, final):
+        text = self.pending + delta
+        cut = len(text)
+        for stop in self.stops:
+            match = text.find(stop)
+            if match >= 0:
+                cut = min(cut, match)
+        if cut < len(text):
+            return text[:cut], True
+        if not final:
+            for stop in self.stops:
+                start = max(0, len(text) - len(stop) + 1)
+                pos = text.find(stop[0], start, cut)
+                while pos >= 0:
+                    if stop.startswith(text[pos:]):
+                        cut = pos
+                        break
+                    pos = text.find(stop[0], pos + 1, cut)
+        self.pending = text[cut:]
+        return text[:cut], False
+
+
+class LogitsEngine:
+    """A backend owns one episode from first next() through generator close()."""
+    _default_seed = None
+
+    def __init__(self, tokenizer, model_path, *, backend, quant, max_model_len,
+                 served_model_name=None):
+        self.tokenizer = tokenizer
+        name = served_model_name or Path(model_path).name or Path(model_path).resolve().name
+        self.info = EngineInfo(name, str(model_path),
+                               backend, quant, max_model_len, tokenizer.vocab_size,
+                               tokenizer.eos_token_ids)
+
+    def _logits(self, prompt_ids, cancel_event) -> Generator[np.ndarray, int, None]:
+        raise NotImplementedError
+
+    def close(self):
+        pass
+
+    def generate(self, request: GenerationRequest, cancel_event=None) -> Iterator[TokenEvent]:
+        cancel = cancel_event or threading.Event()
+        prompt = request.prompt_ids
+        if len(prompt) == 0 and request.max_tokens:
+            first = self.tokenizer.bos_token_id
+            if first is None and self.info.eos_token_ids:
+                first = self.info.eos_token_ids[0]
+            if first is None:
+                raise ValueError("Empty prompt requires a BOS or EOS token")
+            prompt = [first]
+        count = len(prompt)
+        if count > self.info.max_model_len or request.max_tokens < 0:
+            raise ValueError("Invalid prompt or generation length")
+        limit = min(request.max_tokens, self.info.max_model_len - count)
+        if cancel.is_set():
+            return
+        if limit == 0:
+            yield TokenEvent(None, "", "length", count, 0)
+            return
+        stops = set(request.stop_token_ids)
+        if not request.ignore_eos:
+            stops.update(self.info.eos_token_ids)
+        buffer = _StopBuffer(request.stop_strings)
+        decoder = StreamDecoder(self.tokenizer)
+        seed = self._default_seed if request.seed is None else request.seed
+        if seed is not None:
+            seed %= 1 << 64
+        rng = np.random.default_rng(seed)
+        start = time.perf_counter()
+        token = None
+        with closing(self._logits(prompt, cancel)) as episode:
+            for number in range(1, limit + 1):
+                if cancel.is_set():
+                    return
+                try:
+                    logits = episode.send(token)
+                except StopIteration as exc:
+                    if cancel.is_set():
+                        return
+                    raise EngineError("Decoder ended without logits") from exc
+                if cancel.is_set():
+                    return
+                token = sample_next_token(logits[:self.info.vocab_size], temperature=request.temperature,
+                                          top_p=request.top_p, top_k=request.top_k, rng=rng)
+                elapsed = (time.perf_counter() - start) * 1000
+                if number == 1:
+                    ttft = elapsed
+                reason = "length" if number == limit else None
+                if token in stops:
+                    reason, delta = "stop", ""
+                else:
+                    delta = decoder.push(token)
+                if reason:
+                    delta += decoder.flush()
+                text, matched = buffer.push(delta, final=bool(reason))
+                if matched:
+                    reason = "stop"
+                yield TokenEvent(token, text, reason, count, number, ttft,
+                                 (elapsed - ttft) / (number - 1) if number > 1 else None)
+                if reason:
+                    return
+
+
+class EchoServeEngine(LogitsEngine):
+    """Explicit CPU test fixture. Repeat a short reply past EOS when requested."""
+    _default_seed = 0
+
+    def __init__(self, model="echo", *, max_model_len=4096, served_model_name=None):
+        super().__init__(EchoTokenizer(), model, backend="echo", quant="none",
+                         max_model_len=max_model_len, served_model_name=served_model_name)
+
+    def _logits(self, prompt_ids, cancel_event):
+        reply = b"Echo: " + self.tokenizer.decode(prompt_ids).encode()
+        while not cancel_event.is_set():
+            for token in (*reply, self.info.eos_token_ids[0]):
+                logits = np.full(self.info.vocab_size, -1000.0)
+                logits[token] = 0
+                if 97 <= token <= 122:
+                    logits[token - 32] = -8.0
+                yield logits

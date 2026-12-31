@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "arch": "v5e",
+  "mxu_dim": 128,
+  "ltw_enabled": false,
+  "default_vmem_limit_bytes": 16777216,
+  "max_vmem_limit_bytes": 16777216,
+  "dense_tiles": [[128,128,128],[64,128,128],[8,128,128]],
+  "flash_tiles": [[64,128],[32,128],[8,128]],
+  "moe_tiles": [[64,1024,512],[64,512,512],[32,1024,512],[32,128,128],[8,128,128]],
+  "delta_chunks": [64],
+  "index_tiles": [128,256],
+  "buffers": [1,2],
+  "split_k": [1,2]
+}

@@ -1,0 +1,104 @@
+{
+  "version": 4,
+  "arch": "sm75",
+  "has_pdl": false,
+  "bf16_tensor_cores": false,
+  "fp8_tensor_cores": false,
+  "fp4_tensor_cores": false,
+  "has_tma": false,
+  "has_cp_async": false,
+  "warp_size": 32,
+  "max_threads": 1024,
+  "max_vgprs": 255,
+  "max_bindings": 64,
+  "shared_bytes": 65536,
+  "shared_pool_bytes": 65536,
+  "max_warps_per_core": 32,
+  "fp32_lanes": 64,
+  "mma_shapes": {
+    "s8": [8, 8, 16],
+    "fp16": [16, 8, 8]
+  },
+  "profiles": {
+    "t4_15gb_sm75": {
+      "cores": 40,
+      "ram_gib": 15,
+      "l2_mib": 4,
+      "dram_read_gbs": 240.0,
+      "dram_write_gbs": 225.0,
+      "dram_rw_gbs": 232.0,
+      "l2_gbs": 980.0,
+      "alu_f32_tops": 7.2,
+      "bw_coh_1tg_gbs": 18.0,
+      "issue_us": 0.48,
+      "serial_drain_us": 1.75,
+      "graph_us": 1.40,
+      "event_us": 0.70,
+      "matrix_tops": {
+        "s8_16x64x256": 95.0,
+        "s8_32x64x128": 100.0,
+        "fp16_32x64x128": 50.0,
+        "s8_8x8x16": 105.0,
+        "fp16_16x8x8": 54.0
+      },
+      "flash_splits": [8, 16],
+      "proj6_splits": [1, 2, 4],
+      "o_proj_splits": [1, 2, 4, 8],
+      "projection_splits": [[2, 4], [2, 2], [1, 2], [1, 1]],
+      "model_defaults": {
+        "sparse_moe_decode": [2, 4],
+        "draft": [2, 2],
+        "llama3_8b": [2, 4],
+        "qwen3_30b_a3b": [2, 4],
+        "qwen4_35b_a3b": [2, 4]
+      },
+      "recommended_codecs": {
+        "sparse_moe_decode": "nvfp4",
+        "draft": "w8a8",
+        "llama3_8b": "q4_g64",
+        "qwen3_30b_a3b": "q4_g64",
+        "qwen4_35b_a3b": "q4_g64"
+      }
+    },
+    "t4_sm75": {
+      "cores": 40,
+      "ram_gib": 15,
+      "l2_mib": 4,
+      "dram_read_gbs": 240.0,
+      "dram_write_gbs": 225.0,
+      "dram_rw_gbs": 232.0,
+      "l2_gbs": 980.0,
+      "alu_f32_tops": 7.2,
+      "bw_coh_1tg_gbs": 18.0,
+      "issue_us": 0.48,
+      "serial_drain_us": 1.75,
+      "graph_us": 1.40,
+      "event_us": 0.70,
+      "matrix_tops": {
+        "s8_16x64x256": 95.0,
+        "s8_32x64x128": 100.0,
+        "fp16_32x64x128": 50.0,
+        "s8_8x8x16": 105.0,
+        "fp16_16x8x8": 54.0
+      },
+      "flash_splits": [8, 16],
+      "proj6_splits": [1, 2, 4],
+      "o_proj_splits": [1, 2, 4, 8],
+      "projection_splits": [[2, 4], [2, 2], [1, 2], [1, 1]],
+      "model_defaults": {
+        "sparse_moe_decode": [2, 4],
+        "draft": [2, 2],
+        "llama3_8b": [2, 4],
+        "qwen3_30b_a3b": [2, 4],
+        "qwen4_35b_a3b": [2, 4]
+      },
+      "recommended_codecs": {
+        "sparse_moe_decode": "nvfp4",
+        "draft": "w8a8",
+        "llama3_8b": "q4_g64",
+        "qwen3_30b_a3b": "q4_g64",
+        "qwen4_35b_a3b": "q4_g64"
+      }
+    }
+  }
+}

@@ -1,0 +1,1137 @@
+"""CPU-only tests for the open HIP package, profiler and numerical contracts."""
+
+import io
+import json
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from selkie.backends.rocm_hip import counter_capture as capture
+from selkie.backends.rocm_hip import kernels
+from selkie.backends.rocm_hip import real_model as real
+from selkie.backends.rocm_hip import stage_open as stage
+from selkie.counters import KernelCounterRecord, validate_counter_records
+from selkie.lower.counter_guided import diagnose_rewrites
+from selkie.target import SYNTHETIC_M5U_PROFILE
+
+
+def test_source_and_tar_gate(tmp_path):
+    denied = tuple(
+        "".join(pair)
+        for pair in (
+            ("geo", "meter"),
+            ("frontier", "_4way"),
+            ("geo", "meter_frontier"),
+            ("lex", "_slots"),
+            ("meso", "_cues"),
+            ("role", "_binder"),
+            ("lbf", "_gate"),
+            ("Lane", "Carrier"),
+            ("fox", "_attn"),
+            ("Mass", "Router"),
+            ("Partition", "Merge"),
+            ("Ngram", "PLE"),
+            ("Brain", "-in-a-Box"),
+            ("verify_brain_", "in_a_box"),
+            ("wsd", "_remat"),
+            ("/Users/", "smat"),
+            ("/home/", "lod"),
+        )
+    )
+    denied_tokens = ("l" + "cs",)
+    assert set(denied) == set(stage.DENIED)
+    assert set(denied_tokens) == set(stage.DENIED_TOKENS)
+    paths = [
+        Path(__file__),
+        stage.ROOT / "tables" / stage.TABLE,
+        *(
+            p
+            for p in (stage.ROOT / stage.BACKEND).rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts
+        ),
+    ]
+    for path in paths:
+        text = path.name + "\n" + path.read_text()
+        assert not stage._has_denied(text), path.name
+    audit, payload = stage.build()
+    assert audit["hits"] == 0
+    assert all(word.lower().encode() not in payload.lower() for word in stage.DENIED)
+    assert not stage._has_denied(payload.decode(errors="ignore"))
+    with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
+        assert set(archive.getnames()) == stage.ALLOW == set(audit["files"])
+        assert all(m.isfile() and m.mode == 0o600 for m in archive)
+        assert all(name.endswith((".py", ".hip", ".cpp", "/" + stage.TABLE)) for name in stage.ALLOW)
+        archive.extractall(tmp_path, filter="data")
+
+    # Import in a fresh interpreter with no access to the checkout via PYTHONPATH.
+    probe = """
+import json
+from selkie.models import llama3_8b, qwen3_30b_a3b, qwen4_35b_a3b, qwen4_mtp
+from selkie.backends.rocm_hip import live_cert, numcheck, counter_capture, real_model
+assert len(real_model.MODELS) == 3 and "torch" not in __import__("sys").modules
+assert numcheck.registry().list_cases()
+assert counter_capture.parse_rocprof_json({"kernel_name":"test","gpu_us":1})[0].vendor == "amd"
+def describe(spec):
+    return [[op.op.value for op in spec.ops], [repr(b) for b in spec.commit_bindings]]
+print(json.dumps([describe(f()) for f in (llama3_8b,qwen3_30b_a3b,qwen4_35b_a3b,qwen4_mtp)]))
+"""
+    from selkie.models.llama import llama3_8b
+    from selkie.models.qwen3 import qwen3_30b_a3b
+    from selkie.models.qwen4 import qwen4_35b_a3b, qwen4_mtp
+
+    result = subprocess.check_output([sys.executable, "-E", "-B", "-c", probe], cwd=tmp_path)
+    factories = (llama3_8b, qwen3_30b_a3b, qwen4_35b_a3b, qwen4_mtp)
+    for factory, (ops, bindings) in zip(factories, json.loads(result), strict=True):
+        spec = factory()
+        assert ops == [o.op.value.replace(stage.LOOKUP, "TokenLookup") for o in spec.ops]
+        assert bindings == [repr(b) for b in spec.commit_bindings]
+
+
+def test_default_deny_and_script(monkeypatch):
+    files = stage.manifest()
+    for path in ("selkie/surprise.py", "selkie/models/other.py", "../foo", "selkie/notes.md"):
+        with pytest.raises(ValueError, match="entry"):
+            stage.gate({**files, path: b""})
+    for word in (*stage.DENIED, *stage.DENIED_TOKENS):
+        with pytest.raises(ValueError, match="excluded"):
+            stage.gate({**files, "selkie/__init__.py": ("# " + word.swapcase()).encode()})
+    for allowed in ("inkling", "dspark", "InkLing", "DsPaRk", "calcs"):
+        assert stage.gate({**files, "selkie/__init__.py": f"# {allowed}".encode()})["hits"] == 0
+    monkeypatch.setattr(stage, "reserved_identifier", lambda data: b"reservedprobe" in data.lower())
+    with pytest.raises(ValueError, match="excluded"):
+        stage.gate({**files, "selkie/__init__.py": b"# ReservedProbe"})
+    with pytest.raises(ValueError):
+        stage.script("../bad", "all")
+    body = stage.script("dry", "numcheck", 1, True, True)
+    subprocess.run(["bash", "-n"], input=body, text=True, check=True)
+    assert "df -T /dev/shm" in body and "tmpfs" in body
+    assert "trap 'rm -rf \"$STAGE_DIR\"' EXIT" in body
+    assert "STAGE_DIR=/dev/shm/selkie_rocm_dry" in body
+    assert body.index("mkdir -p -m 0700") < body.index("/rocm-venv/bin/python3 -B")
+    assert "--mode numcheck --variant 1 --abba --write-table receipts/" in body
+
+
+def test_clean_check(monkeypatch):
+    def reply(cmd):
+        assert "amd-smi process --json" in cmd[-1] and "selkie_rocm_*" in cmd[-1]
+        return json.dumps([{"gpu": 0, "process_list": processes}])
+
+    processes = []
+    monkeypatch.setattr(subprocess, "check_output", reply)
+    stage.verify_clean("mock")
+    processes.append({"pid": 100})
+    with pytest.raises(RuntimeError):
+        stage.verify_clean("mock")
+
+
+def test_transport_preserves_failed_receipts(monkeypatch, tmp_path):
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w") as archive:
+        for name, body in (("kernels.json", b'{"ok":false}'), ("raw/counters.csv", b"partial")):
+            item = tarfile.TarInfo(name)
+            item.size = len(body)
+            archive.addfile(item, io.BytesIO(body))
+
+    class Remote:
+        stdout = io.BytesIO(b"READY\n")
+        returncode = 3
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def communicate(self, input):
+            with tarfile.open(fileobj=io.BytesIO(input)) as archive:
+                assert set(archive.getnames()) == stage.ALLOW
+            return data.getvalue(), None
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: Remote())
+    with pytest.raises(SystemExit) as exc:
+        stage.main(["--host", "mock", "--mode", "kernels", "--out-dir", str(tmp_path)])
+    assert exc.value.code == 3
+    assert json.loads((tmp_path / "kernels.json").read_text()) == {"ok": False}
+    assert (tmp_path / "raw/counters.csv").read_bytes() == b"partial"
+    assert json.loads((tmp_path / "kernels_stage.json").read_text())["ssh_rc"] == 3
+
+
+@pytest.mark.parametrize("name", ("../outside.csv", "/outside.json", "executable.so"))
+def test_receipts_cannot_escape(tmp_path, name):
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w") as archive:
+        archive.addfile(tarfile.TarInfo(name))
+    with pytest.raises(ValueError):
+        stage._receive(data.getvalue(), tmp_path.resolve())
+
+
+def test_hardware_profile_matches_receipt():
+    data = json.loads((stage.ROOT / "tables" / stage.TABLE).read_text())
+    baseline = json.loads((stage.ROOT / "tables/nvidia_sm103_mig1g.json").read_text())
+    assert data["version"] == baseline["version"] and data["arch"] == "gfx942"
+    assert data["warp_size"] == 64 and data["mma_shapes"]
+    profile = data["profiles"]["mi300x_gfx942"]
+    assert profile["cores"] == 304 and profile["ram_gib"] >= 180
+    status = profile["status"]
+    assert data["calibration"]["status"] == status
+    assert {
+        "dram_read_gbs",
+        "dram_write_gbs",
+        "dram_rw_gbs",
+        "l2_gbs",
+        "issue_us",
+        "matrix_tops",
+        "graph_us",
+    } <= profile.keys()
+    keys = [k for k in profile if k.endswith(("_gbs", "_us"))]
+    if status == "pending_live_calibration":
+        assert all(profile[k] is None for k in (*keys, "alu_f32_tops"))
+        assert all(value is None for value in profile["matrix_tops"].values())
+        return
+    receipt = data["calibration"]["measurements"]
+    assert receipt["ok"] and receipt["xor_errors"] == 0
+    assert receipt["device"]["gcnArchName"].split(":")[0] == data["arch"]
+    measured = data["calibration"]["measurements_comp_bench"]
+    assert profile["matrix_tops_8192"] == measured["matrix_tops_8192"]
+    assert profile["graph_replay_us_per_k"] == measured["graph_replay_us_per_k"] == 1.818499993532896
+    assert profile["dram_read_gbs"] == real.HBM_GBS
+    assert measured["dram_4gib"]["dram_read_gbs"] == 3963.6861222308244
+    for key in keys:
+        source = measured if key in measured else receipt
+        assert profile[key] == source[key] and np.isfinite(profile[key]) and profile[key] > 0
+    rates = receipt["reference"]
+    assert status == ("calibrated" if all(r["status"] == "ok" for r in rates.values()) else "partial")
+    assert profile["alu_f32_tops"] == rates["float32"].get("tops")
+    for tag, dtype in (
+        ("s8", "int8"),
+        ("bf16", "bfloat16"),
+        ("fp16", "float16"),
+        ("fp8_e4m3", "float8_e4m3fnuz"),
+        ("fp8_e5m2", "float8_e5m2fnuz"),
+    ):
+        key = tag + "_" + "x".join(map(str, data["mma_shapes"][tag]))
+        assert profile["matrix_tops"][key] == rates[dtype].get("tops")
+        if rates[dtype]["status"] == "ok":
+            assert np.isfinite(rates[dtype]["tops"]) and rates[dtype]["tops"] > 0
+
+
+CSV = """Dispatch_Id,Kernel_Name,Counter_Name,Counter_Value,Start_Timestamp,End_Timestamp
+1,matrix,SQ_WAVES,40,1000,3000
+1,matrix,SQ_INSTS_MFMA,80,1000,3000
+1,matrix,SQ_BUSY_CU_CYCLES,200,1000,3000
+1,matrix,SQ_INSTS_LDS,80,1000,3000
+1,matrix,SQ_LDS_BANK_CONFLICT,16,1000,3000
+1,matrix,TCC_HIT_sum,75,1000,3000
+1,matrix,TCC_MISS_sum,25,1000,3000
+1,matrix,FETCH_SIZE,4,1000,3000
+1,matrix,WRITE_SIZE,1,1000,3000
+2,matrix,SQ_WAVES_EQ_64,0,3100,3500
+"""
+
+
+def test_csv_dispatch_and_rewrites():
+    records = capture.parse_rocprof_csv(CSV)
+    assert isinstance(records, tuple)
+    full, sparse = records
+    assert full.gpu_us == 2 and full.granularity == "dispatch" and full.vendor == "amd"
+    assert full.bytes_accessed == 5120 and full.dram_read_gbs == pytest.approx(2.048)
+    assert full.dram_write_gbs == pytest.approx(0.512)
+    assert full.tensor_unit_pct == 40 and full.cache_hit_pct == 75
+    assert full.smem_bank_conflict_pct == 20 and dict(full.extra_vendor_metrics)["SQ_WAVES"] == 40
+    assert KernelCounterRecord.from_dict(json.loads(json.dumps(full.to_dict()))) == full
+    assert sparse.cache_hit_pct is sparse.dram_read_gbs is sparse.tensor_unit_pct is None
+    assert sparse.smem_bank_conflict_pct is sparse.bytes_accessed is None
+    assert dict(sparse.extra_vendor_metrics)["SQ_WAVES_EQ_64"] == 0
+    accepted, rejected = validate_counter_records(records, SYNTHETIC_M5U_PROFILE)
+    assert len(accepted) == 2 and not rejected
+    proposals = capture.diagnose_rocm_counters(records, SYNTHETIC_M5U_PROFILE)
+    assert proposals and proposals == diagnose_rewrites(records, SYNTHETIC_M5U_PROFILE)
+
+
+def test_json_dispatch_formats():
+    raw = {
+        "SQ_INSTS_VALU_MFMA_F16": 10,
+        "SQ_INSTS_VALU_MFMA_F32": 5,
+        "GRBM_COUNT": 60,
+        "TCC_EA0_RDREQ": 32,
+        "TCC_EA0_WRREQ": 1,
+        "SQ_LDS_ADDR_CONFLICT": 2,
+        "SQ_INSTS_LDS": 40,
+        "TA_BUSY_avr": 33,
+        "TCC_HIT": 0,
+        "TCC_MISS": 10,
+    }
+    row = {
+        "kernel_name": "test",
+        "duration_ns": 1000,
+        "counters": raw,
+        "grid_size": 1024,
+        "workgroup_size": 64,
+    }
+    (rec,) = capture.parse_rocprof_json(json.dumps([row]))
+    assert rec.bytes_accessed == 2112 and rec.cache_hit_pct == 0
+    assert rec.grid == (16, 1, 1) and rec.threads == (64, 1, 1)
+    assert rec.smem_bank_conflict_pct == 5 and rec.tensor_unit_pct == 25
+    assert dict(rec.extra_vendor_metrics) == raw
+    info = {
+        "dispatch_id": 3,
+        "kernel_id": 7,
+        "grid_size": {"x": 1024, "y": 1, "z": 1},
+        "workgroup_size": {"x": 64, "y": 1, "z": 1},
+    }
+    sdk = {
+        "counters": [{"id": {"handle": i}, "name": key} for i, key in enumerate(raw)],
+        "kernel_symbols": [{"kernel_id": 7, "kernel_name": "test"}],
+        "callback_records": {
+            "counter_collection": [
+                {
+                    "dispatch_data": {"dispatch_info": info},
+                    "records": [
+                        {"counter_id": {"handle": i}, "value": v} for i, v in enumerate(raw.values())
+                    ],
+                }
+            ]
+        },
+        "buffer_records": {
+            "kernel_dispatch": [
+                {
+                    "dispatch_info": info,
+                    "start_timestamp": 2000,
+                    "end_timestamp": 3000,
+                }
+            ]
+        },
+    }
+    assert capture.parse_rocprof_json({"rocprofiler-sdk-tool": [sdk]}) == (rec,)
+    for bad in (float("nan"), -1, True):
+        with pytest.raises(ValueError):
+            capture.parse_rocprof_json(dict(row, counters={"SQ_WAVES": bad}))
+    with pytest.raises(ValueError):
+        capture.parse_rocprof_json(dict(row, duration_ns=0))
+
+
+@pytest.mark.parametrize("variant", (1, 2))
+def test_capture_uses_fresh_receipts(monkeypatch, tmp_path, variant):
+    def run(cmd, *, check):
+        assert cmd[:2] == ["/usr/bin/rocprofv3", "--pmc"] and check
+        assert cmd[-10:] == [
+            "--output-format",
+            "csv",
+            "--",
+            "bench",
+            "--kernel",
+            "matrix",
+            "--variant",
+            str(variant),
+            "--iters",
+            "3",
+        ]
+        out = Path(cmd[cmd.index("--output-directory") + 1]) / "pass_1"
+        out.mkdir()
+        (out / "7_counter_collection.csv").write_text(CSV)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    (tmp_path / "old_counter_collection.csv").write_text(CSV)
+    rows = capture.run_rocprof_capture("bench", "matrix", tmp_path, variant=variant)
+    assert len(rows) == 2 and all(r.capture_mode == "hot_isolated_invalid" for r in rows)
+
+
+def test_fp8_fnuz():
+    codes = np.arange(256, dtype=np.uint8)
+    decoded = kernels.fp8_decode(codes)
+    assert np.isnan(decoded[128]) and np.isfinite(decoded).sum() == 255
+    np.testing.assert_allclose(decoded[[1, 8, 64, 127, 255]], [2**-10, 2**-7, 1, 240, -240], rtol=1e-5)
+    np.testing.assert_array_equal(kernels.fp8_encode(decoded), codes)
+    np.testing.assert_array_equal(
+        kernels.fp8_encode([-0.0, 1.0625, 1.1875, np.inf, -999]), [0, 64, 66, 127, 255]
+    )
+
+
+@pytest.mark.parametrize("dtype", (np.float16, np.float32))
+def test_q4_groups(dtype):
+    row = np.concatenate([np.tile(np.arange(16), 4), np.full(64, -4)]).astype(np.float32)
+    packed, scales, biases = kernels.pack_q4_g64(row, scale_dtype=dtype)
+    assert packed.dtype == np.uint32 and packed[0] == 0x76543210
+    assert scales.shape == biases.shape == (2,)
+    np.testing.assert_allclose(kernels.unpack_q4_g64(packed, scales, biases), row, atol=1e-5)
+    with pytest.raises(ValueError):
+        kernels.pack_q4_g64(row[1:])
+
+
+def test_delta_commit():
+    state = np.array([[[2.0, 4.0]]])
+    q = k = np.array([[[1.0, 0.0]], [[0.0, 1.0]]])
+    v = np.array([[[5.0]], [[7.0]]])
+    beta = gamma = np.full((2, 1), 0.5)
+    for accepted, expected in enumerate(([2.0, 4.0], [3.0, 2.0], [1.5, 4.0])):
+        result = kernels.delta_reference(state, q, k, v, beta, gamma, accepted)
+        np.testing.assert_allclose(result["y"].ravel(), [3.0, 4.0], atol=1e-12, rtol=0)
+        np.testing.assert_allclose(result["u"].ravel(), [2.0, 3.0], atol=1e-12, rtol=0)
+        np.testing.assert_allclose(result["committed"].ravel(), expected, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(state.ravel(), [2.0, 4.0], atol=1e-12, rtol=0)
+
+
+def test_registry_cpu():
+    from selkie.backends.rocm_hip.numcheck import registry
+    from selkie.numcheck import NumcheckRegistry
+    from selkie.numcheck.bank import ALL_LANES, make_two_pass_inputs
+
+    reg = registry()
+    assert isinstance(reg, NumcheckRegistry) and "rocm_hip" in reg.list_backends()
+    assert set(kernels.OPS) <= set(reg.list_cases())
+    for name in kernels.OPS:
+        case = reg.get_case(name)
+        inputs, masks = case.make_inputs(0, dict(case.default_shape), ALL_LANES)
+        clean, poisoned = make_two_pass_inputs(inputs, masks)
+        oracle = case.make_reference()
+        result, replayed = oracle(clean), oracle(poisoned)
+        assert all(np.isfinite(array).all() for array in result.values())
+        for key, value in result.items():
+            np.testing.assert_allclose(replayed[key], value, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("variant", (0, 1, 2))
+def test_open_decode_lowering_without_device(variant):
+    """Exercise descriptor lowering with virtual addresses. No kernel math is run."""
+    from selkie.backends.rocm_hip.live_cert import Decode, workloads
+
+    class Trace:
+        cursor = 4096
+
+        def alloc(self, size):
+            assert size > 0
+            self.cursor += size
+            return self.cursor - size
+
+        def upload(self, values):
+            return self.alloc(values.nbytes)
+
+        def fill(self, *args):
+            pass
+
+        def launch(self, op, *args):
+            self.ops.append(op)
+
+        serve_op = launch
+
+    windows = []
+    for _, spec, prefix in workloads():
+        trace = Trace()
+        trace.ops = []
+        decode = Decode(trace, spec, prefix, variant)
+        trace.ops.clear()
+        decode.execute()
+        assert "q4_g64_gemm" in trace.ops and "check_finite" in trace.ops
+        if variant == 2:
+            assert "argmax_advance" in trace.ops
+        windows.append((spec.max_verify_m, prefix))
+    assert sorted(windows) == [(1, 0)] * 4 + [(4, 0)] * 4 + [(4, 4096)]
+
+
+@pytest.mark.parametrize("op,fragment", (("bf16_gemm", 4), ("fp8_gemm", 8), ("i8_gemm", 8)))
+def test_wave64_operand_and_output_layout(op, fragment):
+    """Reconstruct the dot products from lane registers with asymmetric inputs."""
+    rng = np.random.default_rng(911)
+    lane = np.arange(64)
+    col, group = lane % 16, lane // 16
+    a, b = rng.normal(size=(2, 16, 4 * fragment))
+    if op == "i8_gemm":
+        a, b = np.rint(a * 15).astype(np.int8), np.rint(b * 25).astype(np.int8)
+    elif op == "bf16_gemm":
+        a, b = kernels._bf16(a), kernels._bf16(b)
+    else:
+        a, b = kernels.fp8_encode(a), kernels.fp8_encode(b)
+
+    def expand(raw):
+        if op == "bf16_gemm":
+            return (raw.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+        if op == "fp8_gemm":
+            return kernels.fp8_decode(raw).astype(np.float64)
+        return raw.astype(np.int64)
+
+    def registers(raw):
+        # A and B both have 16 major rows of four 64-bit register fragments.
+        bits = raw.view(np.uint64)[col, group]
+        return expand(bits.view(raw.dtype).reshape(4, 16, fragment))
+
+    lhs, rhs = registers(a), registers(b)
+    rows = group[:, None] * 4 + np.arange(4)
+    major = np.broadcast_to(col[:, None], rows.shape)
+    out = np.full((16, 16), np.nan)
+    out[rows, major] = (lhs[:, rows, :] * rhs[:, major, :]).sum(axis=(0, 3))
+    np.testing.assert_allclose(out, expand(a) @ expand(b).T, atol=1e-12, rtol=0)
+
+
+def test_capture_write_size_retry(monkeypatch, tmp_path):
+    attempts = []
+
+    def run(cmd, *, check):
+        attempts.append(cmd)
+        if "WRITE_SIZE" in cmd:
+            raise subprocess.CalledProcessError(1, cmd)
+        assert "TCC_EA0_WRREQ" in cmd and check
+        out = Path(cmd[cmd.index("--output-directory") + 1])
+        (out / "counter_collection.csv").write_text(
+            "Kernel_Name,Duration_Ns,Counter_Name,Counter_Value\ngemm,1000,TCC_EA0_WRREQ,10\n"
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    (row,) = capture.run_rocprof_capture("bench", "bf16_gemm", tmp_path, iters=1)
+    assert len(attempts) == 2
+    assert row.dram_write_gbs == pytest.approx(0.64)
+
+
+def test_failed_mode_writes_json(monkeypatch, tmp_path):
+    from selkie.backends.rocm_hip import live_cert
+
+    def fail():
+        raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(live_cert.hip, "soak", fail)
+    assert live_cert.main(["--mode", "graph-soak", "--out-dir", str(tmp_path)]) == 4
+    report = json.loads((tmp_path / "graph-soak.json").read_text())
+    assert not report["ok"] and "capture failed" in report["error"]
+
+
+def test_abba_timing_order():
+    events = []
+
+    class Clock:
+        @staticmethod
+        def sync():
+            events.clear()
+
+        @staticmethod
+        def time_ms(callback, iters):
+            callback()
+            return 10.0
+
+    def a(n=1):
+        events.append(("a", n))
+
+    def b(n=1):
+        events.append(("b", n))
+
+    samples = kernels.paired_abba(Clock(), a, b)
+    assert samples.shape == (12, 4)
+    assert events == [(name, 10) for name in "abba" * 12]
+    np.testing.assert_allclose(samples, 1.0, atol=1e-12)
+
+
+def test_asymmetric_delta_matches_numpy_journal():
+    from selkie.numpy_ref import (
+        ref_gated_deltanet_commit_journal,
+        ref_gated_deltanet_verify_journal,
+    )
+
+    rng = np.random.default_rng(953)
+    q, k = rng.normal(size=(2, 1, 4, 2, 8))
+    state = rng.normal(size=(1, 4, 7, 8))
+    v = rng.normal(size=(1, 4, 4, 7))
+    a, b = rng.normal(size=(2, 1, 4, 4))
+    log_a, bias = rng.normal(size=(2, 4))
+    y, journal = ref_gated_deltanet_verify_journal(state, q, k, v, a, b, log_a, bias)
+    expected = ref_gated_deltanet_commit_journal(state, journal, [(0, 1, 2)])
+
+    def normalized(x):
+        return x[0] / np.sqrt((x[0] ** 2).sum(-1, keepdims=True) + 1e-6)
+
+    beta = 1 / (1 + np.exp(-b[0]))
+    gamma = np.exp(-np.exp(log_a) * np.logaddexp(0.0, a[0] + bias))
+    got = kernels.delta_reference(state[0], normalized(q) / np.sqrt(8), normalized(k), v[0], beta, gamma, 3)
+    for key, target in (("y", y), ("u", journal["u"]), ("committed", expected)):
+        np.testing.assert_allclose(got[key], target[0], atol=1e-12, rtol=0)
+
+
+def test_partial_ceilings_are_saved(monkeypatch, tmp_path):
+    from selkie.backends.rocm_hip import live_cert
+
+    device = {"totalGlobalMem": 192 * 2**30, "multiProcessorCount": 304}
+    monkeypatch.setattr(live_cert.hip, "calibrate", lambda: {"ok": True, "device": device, "graph_us": 7.5})
+    rates = {
+        name: {"status": "ok", "tops": 42.0}
+        for name in ("float32", "float16", "bfloat16", "float8_e4m3fnuz", "int8")
+    }
+    rates["float8_e5m2fnuz"] = {"status": "error", "error": "unsupported"}
+    monkeypatch.setattr(live_cert, "_cold_reference", lambda: rates)
+    path = tmp_path / "calibration.json"
+    assert live_cert.main(["--mode", "stage1", "--out-dir", str(tmp_path), "--write-table", str(path)]) == 0
+    table = json.loads(path.read_text())
+    profile = table["profiles"]["mi300x_gfx942"]
+    assert profile["status"] == "partial" and profile["graph_us"] == 7.5
+    assert profile["matrix_tops"]["fp8_e5m2_16x16x32"] is None
+    assert table["calibration"]["measurements"]["reference"] == rates
+
+
+@pytest.mark.parametrize("m,n", [(32, 32), (128, 64), (128, 128)])
+def test_panel_fragments_and_bank_phases(m, n):
+    """Eight 16-byte accesses per LDS phase should cover all 32 banks."""
+    assert (m + n) * 8 * 16 <= 32768
+
+    def slot(pair, fragment):
+        return 16 * pair + 8 * (fragment % 2) + ((fragment // 2) ^ (pair % 8))
+
+    def distinct_banks(addresses):
+        assert len({4 * (addr % 8) + j for addr in addresses for j in range(4)}) == 32
+
+    for rows in (m, n):
+        panel = np.empty((rows * 8, 2), dtype=np.int32)
+        for pair in range(rows // 2):
+            row = pair // 16 * 32 + pair % 16
+            for half in (0, 1):
+                addresses = [slot(pair, 2 * j + half) for j in range(8)]
+                distinct_banks(addresses)
+                for j, addr in enumerate(addresses):
+                    panel[addr] = [16 * r + 2 * j + half for r in (row, row + 16)]
+        for base in range(0, rows, 32):
+            for step in range(0, 16, 4):
+                addresses = []
+                for lane in range(64):
+                    row, frag = base + lane % 16, step + lane // 16
+                    addr = 8 * base + slot(lane % 16, frag)
+                    assert tuple(panel[addr]) == (row * 16 + frag, (row + 16) * 16 + frag)
+                    addresses.append(addr)
+                for start in (0, 32):
+                    for i, j in ((0, 20), (4, 16), (8, 28), (12, 24)):
+                        distinct_banks([addresses[start + off + k] for off in (i, j) for k in range(4)])
+
+
+def test_abba_suite_sizes_and_dispatch(monkeypatch):
+    from contextlib import nullcontext
+
+    from selkie.backends.rocm_hip import graph_runner
+
+    planned = []
+
+    def record(driver, name, rows, variants):
+        planned.append((name, rows, variants))
+        return {"verdict": "✓"}
+
+    monkeypatch.setattr(
+        graph_runner, "LiveHipGraphDriver", lambda: nullcontext(type("Driver", (), {"leaked_bytes": 0}))
+    )
+    monkeypatch.setattr(kernels, "_benchmark_case", record)
+    receipt = kernels.benchmark(variant=1, abba=True)
+    assert receipt["blocks"] == 12 and receipt["ok"]
+    assert len(planned) == 18 and all(pair == (0, 1) for _, _, pair in planned)
+    for op in kernels.OPS:
+        rows = [r for name, r, _ in planned if name == op]
+        if op in kernels.GEMMS:
+            assert rows == [512, 2048, 4096]
+            a, _ = kernels.fixture(op, 1, large=True, rows=512)
+            assert kernels._layout(op, a)[0][0].dims[:3] == (512, 512, 512)
+        else:
+            assert rows == ([1, 4] if op == kernels.Q4 else [4])
+    planned.clear()
+    kernels.benchmark(abba_pair=(1, 2))
+    assert len(planned) == 18 and all(pair == (1, 2) for _, _, pair in planned)
+
+
+def test_large_serve_residency_guard(monkeypatch):
+    from selkie.backends.rocm_hip import live_cert
+
+    scopes = []
+
+    def resident(name, spec, prefix, variants, ceiling):
+        scopes.append(variants)
+        return {"ok": True, "ms_per_round": 10 / variants[0]}
+
+    monkeypatch.setattr(live_cert, "_serve_resident", resident)
+    for m in (1, 4):
+        scopes.clear()
+        data = live_cert._serve_one(f"qwen4_35b_a3b_m{m}", None, 0, (1, 2), 1)
+        assert scopes == [(1,), (2,)]
+        assert data["ok"] and data["paired_mode"] == "sequential_vram_guard"
+        assert data["ratio_a_over_b"] == 2 and "abba_ms" not in data
+    scopes.clear()
+    live_cert._serve_one("llama3_8b_m1", None, 0, (1, 2), 1)
+    assert scopes == [(1, 2)]
+
+
+def test_paired_cascade_storage():
+    calls = []
+
+    class Driver:
+        def alloc(self, size):
+            return object()
+
+        def write(self, *args):
+            pass
+
+        def fill(self, *args):
+            pass
+
+        def launch(self, op, ptrs, dims, floats, variant):
+            calls.append((op, ptrs, dims, variant))
+
+    inputs = {
+        key: np.broadcast_to(np.float32(0), shape)
+        for key, shape in (("q", (7, 32, 128)), ("k", (4103, 8, 128)), ("v", (4103, 8, 128)))
+    }
+    case = kernels.Prepared(Driver(), kernels.ATTN, inputs)
+    for arm in (0, 1):
+        case.launch(arm)
+    assert [dims[-1] for _, _, dims, _ in calls] == [16, 16, 76, 76]
+    assert all(ptrs == calls[0][1] for _, ptrs, _, _ in calls)
+    assert case.sizes["tmp"] == 4 * 32 * 76 * 130 * 4
+    calls.clear()
+    case = kernels.Prepared(Driver(), kernels.ATTN, inputs, variants=(1, 2))
+    for arm in (1, 2):
+        case.launch(arm)
+    assert [dims[-1] for _, _, dims, _ in calls] == [76, 76, 76, 76]
+    assert all(ptrs == calls[0][1] for _, ptrs, _, _ in calls)
+    assert case.sizes["tmp"] == 4 * 32 * 76 * 130 * 4
+    assert 4 * 8 * 76 == 304 * 8
+
+
+def test_expert_route_multiplicity():
+    """Validate the reference on groups of 1, 2, 3 and 4 matching route slots."""
+    a, _ = kernels.fixture(kernels.MOE, 5, rows=5)
+    a["ids"][:] = [[0, 1], [0, 2], [0, 1], [0, 3], [1, 2]]
+    ref = kernels.reference(kernels.MOE, a)
+    for i in range(5):
+        single = {
+            **a,
+            "x": np.vstack((a["x"][i : i + 1], a["x"][-3:])),
+            "ids": a["ids"][i : i + 1],
+            "probs": a["probs"][i : i + 1],
+        }
+        row = kernels.reference(kernels.MOE, single)
+        for key, values in ref.items():
+            np.testing.assert_allclose(values[i], row[key][0], rtol=1e-12, atol=1e-12)
+
+
+def test_v2_cli_and_legacy_pair(tmp_path, monkeypatch):
+    from selkie.backends.rocm_hip import live_cert
+
+    assert kernels.benchmark_variants(2, True) == (0, 1)
+    assert kernels.benchmark_variants(0, abba_pair="1,2") == (1, 2)
+    assert "--abba-pair 1,2" in stage.script("dry", "serve", abba_pair=(1, 2))
+    body = stage.script("dry", "real-models", 2, models="Qwen3-8B", codecs="bf16")
+    assert "--variant 2 --models Qwen3-8B --codecs bf16" in body
+    for bad in (
+        {"models": "x"},
+        {"codecs": "bf16,"},
+        {"abba_pair": "2,2"},
+        {"abba_pair": "1,2;pwd"},
+        {"models": "../Qwen3-8B"},
+        {"variant": 3},
+    ):
+        with pytest.raises(ValueError):
+            stage.script("dry", "real-models", **bad)
+    calls = []
+
+    def run(models, codecs, variant):
+        calls.append((models, codecs, variant))
+        return {"ok": True}
+
+    monkeypatch.setattr(real, "run_real_models", run)
+    args = ["--variant", "2", "--mode", "real-models", "--out-dir", str(tmp_path)]
+    assert live_cert.main(args) == 0
+    assert calls == [(tuple(real.MODELS), real.CODECS, 2)]
+
+
+def _shard(path, name, data):
+    header = json.dumps(
+        {
+            name: {"shape": data.shape, "dtype": "BF16", "data_offsets": [0, data.nbytes]},
+            "__metadata__": {"format": "pt"},
+        }
+    ).encode()
+    path.write_bytes(len(header).to_bytes(8, "little") + header + data.tobytes())
+
+
+def test_mapped_checkpoint(tmp_path):
+    a = np.array([[0, -1], [1.5, 20]], np.float32)
+    first = tmp_path / "a.safetensors"
+    _shard(first, "a", kernels._bf16(a))
+    with real.SafetensorsShardReader(tmp_path) as reader:
+        buf = reader._files[first.name]
+        view = reader.get_tensor_view("a")
+        assert not view.flags.writeable and np.shares_memory(view, reader.get_tensor_view("a"))
+        np.testing.assert_allclose(real.bf16_to_fp32(view), a, atol=1e-5)
+        del view
+    assert buf.closed
+    second = tmp_path / "b.safetensors"
+    _shard(second, "b", kernels._bf16(a.T))
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": {"a": first.name, "b": second.name}}))
+    with real.SafetensorsShardReader(tmp_path) as reader:
+        np.testing.assert_allclose(real.bf16_to_fp32(reader.get_tensor_view("b")), a.T, atol=1e-5)
+    index.write_text(json.dumps({"weight_map": {"a": "../a.safetensors"}}))
+    with pytest.raises(ValueError, match="path"):
+        real.SafetensorsShardReader(tmp_path)
+    first.write_bytes(first.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="payload"):
+        real.SafetensorsShardReader(first)
+    second.write_bytes((1000).to_bytes(8, "little"))
+    with pytest.raises(ValueError, match="header"):
+        real.SafetensorsShardReader(second)
+
+
+@pytest.mark.parametrize("n", [128, 256])
+def test_pingpong_wave_mapping(n):
+    def slot(pair, frag):
+        p = pair % 4
+        return pair // 8 * 64 + ((p * 16 + frag % 2 * 8 + (frag // 2 ^ p)) ^ (pair & 4))
+
+    assert 2 * (128 + n) * 4 * 16 <= 65536
+    panel = np.full((2, n * 4, 2), -1)
+    for step in range(3):
+        tile = panel[step & 1]
+        for tid in range(2 * n):
+            pair = tid // 32 * 8 + (tid & 4) + ((tid // 8) & 3)
+            row = pair // 16 * 32 + pair % 16
+            for half in range(2):
+                frag = tid % 4 * 2 + half
+                tile[slot(pair, frag)] = [step * 8192 + r * 8 + frag for r in (row, row + 16)]
+        for row in range(0, n, 32):
+            for lane in range(64):
+                for offset in (0, 4):
+                    frag = offset + lane // 16
+                    addr = row * 4 + slot(lane % 16, frag)
+                    first = step * 8192 + (row + lane % 16) * 8 + frag
+                    assert tuple(tile[addr]) == (first, first + 128)
+    counts = np.zeros((128, n), np.int32)
+    for wave in range(n // 32):
+        y, x = divmod(wave, n // 64)
+        for lane in range(64):
+            for i in range(4):
+                r = y * 64 + i * 16 + lane // 16 * 4
+                counts[r : r + 4, x * 64 + lane % 16 : (x + 1) * 64 : 16] += 1
+    assert (counts == 1).all()
+    for ny in (1, 3, 8, 16, 32):
+        for nx in (1, 4, 17, 32):
+            indices = np.arange(ny * nx)
+            if ny % 8 == 0:
+                local = indices // 8 + (indices % 8) * (ny // 8) * nx
+                indices = (local // 8 // nx * 8 + local % 8) * nx + (local // 8) % nx
+            np.testing.assert_array_equal(np.sort(indices), np.arange(ny * nx))
+
+
+@pytest.mark.parametrize("m,k", [(1, 192), (4, 192), (5, 192), (8, 768), (1, 4096), (2, 14336)])
+def test_vector_lane_dots(m, k):
+    rng = np.random.default_rng(5)
+    x = real.bf16_to_fp32(kernels._bf16(rng.normal(size=(m, k))))
+    w = real.bf16_to_fp32(kernels._bf16(rng.normal(size=(37, k)) / np.sqrt(k)))
+    # One wave per weight row. Each block in Y covers up to four tokens.
+    lanes = np.zeros((64, m, 37), np.float32)
+    for j in range(k // 8):
+        sl = slice(j * 8, j * 8 + 8)
+        for first in range(0, m, 4):
+            tile = slice(first, first + 4)
+            lanes[j % 64, tile] += x[tile, sl] @ w[:, sl].T
+    np.testing.assert_allclose(lanes.sum(0), x.astype(float) @ w.astype(float).T, atol=1e-4, rtol=1e-4)
+
+    packed, s, z = kernels.pack_q4_g64(w, scale_dtype=np.float16)
+    meta = np.stack((s, z), -1).view(np.uint32).reshape(37, -1)
+    lanes.fill(0)
+    for j in range(k // 32):
+        group = x[:, 32 * j : 32 * (j + 1)]
+        words = packed[:, 4 * j : 4 * (j + 1)]
+        q = ((words[:, :, None] >> (np.arange(8, dtype=np.uint32) * 4)) & 15).reshape(37, 32)
+        scale, bias = meta[:, j // 2].copy().view(np.float16).reshape(-1, 2).astype(np.float32).T
+        lanes[j % 64] += (group @ q.astype(np.float32).T) * scale + group.sum(1, keepdims=True) * bias
+    expected = x.astype(float) @ kernels.unpack_q4_g64(packed, s, z).astype(float).T
+    np.testing.assert_allclose(lanes.sum(0), expected, atol=1e-4, rtol=1e-4)
+
+
+def test_q4_half_parameter_rounding():
+    # Compare the affine packing contract with a double-precision oracle.
+    values = np.stack([
+        np.full(64, -1.25),
+        np.tile([-2**-30, 2**-30], 32),
+        np.tile([-65280, 65280], 32),
+        np.r_[0, np.arange(62) % 15 + 0.5, 15],
+        np.linspace(-0.51, 0.17, 64),
+    ])
+    x = real.bf16_to_fp32(kernels._bf16(values)).astype(np.float64)
+    low, high = x.min(1), x.max(1)
+    scale = ((high - low) / 15).astype(np.float16).astype(float)
+    scale[(high > low) & (scale == 0)] = 2**-24
+    bias = low.astype(np.float16).astype(float)
+    codes = np.rint((x - bias[:, None]) / np.where(scale > 0, scale, 1)[:, None]).clip(0, 15)
+    packed, s, z = kernels.pack_q4_g64(x, scale_dtype=np.float16)
+    unpacked = ((packed[..., None] >> (4 * np.arange(8, dtype=np.uint32))) & 15).reshape(x.shape)
+    np.testing.assert_array_equal(unpacked, codes)
+    np.testing.assert_array_equal(s[:, 0], scale)
+    np.testing.assert_array_equal(z[:, 0], bias)
+
+
+def test_batched_half_split_cache():
+    rng = np.random.default_rng(2)
+    x = rng.normal(size=(2, 3, 4, 128))
+    w = rng.normal(size=128)
+    normed = x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-6) * w
+    cache = np.full((2, 11, 4, 128), np.nan)
+    for row, value in enumerate(x.reshape(-1, 4, 128)):
+        pos = 7 + row % 3
+        a, b = np.split(value, 2, axis=-1)
+        scale = 1 / np.sqrt((a * a + b * b).sum(-1, keepdims=True) / 128 + 1e-6)
+        angle = pos * 1e6 ** (-np.arange(64) / 64)
+        rotated = (a * w[:64] + 1j * b * w[64:]) * scale * np.exp(1j * angle)
+        cache.reshape(-1, 4, 128)[row // 3 * 11 + pos] = np.concatenate((rotated.real, rotated.imag), -1)
+    theta = np.arange(7, 10)[:, None, None] * 1e6 ** (-2 * np.tile(np.arange(64), 2) / 128)
+    half = np.concatenate((-normed[..., 64:], normed[..., :64]), -1)
+    np.testing.assert_allclose(cache[:, 7:10], normed * np.cos(theta) + half * np.sin(theta), atol=1e-12)
+    assert np.isnan(cache[:, :7]).all() and np.isnan(cache[:, 10:]).all()
+
+
+def test_v2_numcheck_shapes_and_interleaving():
+    from selkie.backends.rocm_hip.numcheck import registry
+    from selkie.numcheck.bank import ALL_LANES
+
+    reg = registry(2)
+    assert len(reg.cases) == 11
+    case = reg.get_case(kernels.Q4)
+    a, _ = case.make_inputs(0, dict(case.default_shape), ALL_LANES)
+    expected = case.make_reference()(a)
+    assert {k: v.shape for k, v in expected.items()} == {"y": (5, 37), "y_m1": (1, 37), "y_m4": (4, 37)}
+
+    class Driver:
+        def alloc(self, size):
+            return object()
+
+        def write(self, ptr, values):
+            buffers[ptr] = values
+
+        def fill(self, *args):
+            pass
+
+        def launch(self, name, ptrs, dims, floats, variant):
+            assert name == kernels.Q4 and dims[1:] == (37, 192, variant)
+            if variant == 2:
+                assert not ptrs[3]
+                np.testing.assert_array_equal(buffers[ptrs[2]], np.stack([a["w_s"], a["w_z"]], -1))
+            else:
+                assert ptrs[3]
+            calls.append((variant, dims[0]))
+
+    buffers, calls = {}, []
+    prepared = kernels.Prepared(Driver(), kernels.Q4, a, variants=(1, 2), q4_rows=(1, 4))
+    prepared.launch(1)
+    prepared.launch(2)
+    assert calls == [(v, m) for v in (1, 2) for m in (5, 1, 4)]
+
+
+def test_reference_metrics():
+    for name, ref in real.REFERENCES.items():
+        assert len(ref["generated_ids"]) == 16
+        for i in real.CHECKS:
+            assert ref["top5"][str(i)][0][0] == ref["generated_ids"][i]
+        assert max(ref["prompt_ids"]) < real.MODELS[name].vocab
+    x = np.arange(7, 0, -1, dtype=np.float32)
+    logp = x - np.log(np.exp(x).sum())
+    top = [(i, float(logp[i])) for i in range(5)]
+    record = {"generated_ids": [0] * 16, "top5": {str(i): top for i in real.CHECKS}}
+    logits = {i: x for i in real.CHECKS}
+    diff = real.parity_metrics(record, logits, record)
+    assert diff["first_mismatch_pos"] is None and diff["top5_logprob_max_abs_diff"] < 1e-5
+    other = {
+        "generated_ids": [0, 1] + [0] * 14,
+        "top5": {**record["top5"], "1": [(1, 0), *top[2:], (6, -7)]},
+    }
+    diff = real.parity_metrics(other, logits, record)
+    assert diff["first_mismatch_pos"] == 1 and diff["exact_token_match_rate"] == 15 / 16
+    assert diff["top5_overlap"] == pytest.approx(0.95) and diff["top1_match_rate"] == 0.75
+    vs = real.compare_codecs(other, logits, record, {i: 3 * x - 1 for i in logits})
+    assert vs["q4_vs_bf16_logit_corr"] == pytest.approx(1) and vs["q4_vs_bf16_top1_match"] == 0.75
+    shifted = real.compare_codecs(other, {**logits, 1: -x, 2: -x, 4: -x}, record, logits)
+    assert shifted["q4_vs_bf16_logit_corr_by_position"]["4"] == pytest.approx(-1)
+    assert shifted["q4_vs_bf16_shared_prefix_logit_corr"] == pytest.approx(0)
+    assert shifted["q4_vs_bf16_logit_corr"] == pytest.approx(-0.5)
+
+
+@pytest.mark.parametrize("experts", [0, 4])
+@pytest.mark.parametrize("codec", real.CODECS)
+def test_real_graph_lifetime_and_traffic(experts, codec):
+    """Exercise the real loader, lowering, replay and cleanup with virtual device spans."""
+    c = real.Shape("small", 1, 128, 64, 1, 256, experts=experts, top=2 if experts else 0, heads=4)
+    calls, replays = [], []
+
+    class Reader:
+        def get_tensor_view(self, key):
+            name = key.split(".")[-2]
+            shape = {
+                "embed_tokens": (256, 128),
+                "lm_head": (256, 128),
+                "q_proj": (512, 128),
+                "o_proj": (128, 512),
+                "k_proj": (128, 128),
+                "v_proj": (128, 128),
+                "gate": (experts, 128),
+                "gate_proj": (64, 128),
+                "up_proj": (64, 128),
+                "down_proj": (128, 64),
+            }.get(name, (128,))
+            return np.zeros(shape, np.uint16)
+
+    class Driver:
+        cursor = 256
+        stream = 1
+        captures = 0
+        live = False
+
+        def __init__(self):
+            self.spans, self.values = {}, {}
+
+        @property
+        def leaked_bytes(self):
+            return sum(self.spans.values())
+
+        def alloc(self, size):
+            assert not self.live
+            ptr = self.cursor
+            self.cursor += (size + 255) // 256 * 256
+            self.spans[ptr] = size
+            return ptr
+
+        def write(self, ptr, data):
+            assert data.nbytes <= self.spans[ptr]
+            self.values[ptr] = int(data[0]) if data.shape == (1,) else None
+
+        def call(self, name, dest, src, size, kind, stream):
+            assert name == "hipMemcpyAsync" and kind == 1
+            assert any(base <= dest and dest + size <= base + n for base, n in self.spans.items())
+
+        def sync(self):
+            assert not self.live
+
+        def fill(self, ptr, size):
+            assert size == self.spans[ptr]
+            self.values[ptr] = 0
+
+        def verify_zero_u64(self, ptr, size):
+            assert not self.live and size == self.spans[ptr] and self.values[ptr] == 0
+            return 0
+
+        def free(self, ptr):
+            del self.spans[ptr]
+
+        def download(self, ptr, shape, dtype):
+            if isinstance(shape, tuple):
+                return np.broadcast_to(np.arange(shape[-1]) % 2, shape)
+            return np.array([self.values[ptr]], dtype)
+
+        def launch(self, op, p, d, f, variant):
+            assert variant == 2
+            calls.append((op, d))
+            if op == "argmax_advance":
+                self.pos = p[3]
+                if not self.live:
+                    self.values[self.pos] += 1
+            if op == "qk_norm_rope_kv_bf16":
+                assert bool(p[7]) == self.live
+                assert d[:2] == ([4, 1] if self.live else [4, 32])
+
+        def time_ms(self, fn, iters):
+            assert iters == 1
+            fn()
+            return 128.0
+
+        def capture(self, fn):
+            self.live = True
+            self.captures += 1
+            fn()
+
+            class Graph:
+                launches = 0
+
+                def replay(graph, count=1):
+                    self.values[self.pos] += count
+                    graph.launches += count
+                    replays.append(count)
+
+                def close(graph):
+                    self.live = False
+
+            return Graph()
+
+    driver, receipt = Driver(), {}
+    with real._storage(driver, receipt) as (alloc, _):
+        weights = real.Weights(driver, alloc, Reader(), c, codec, 2, receipt)
+        resident = driver.leaked_bytes
+        data, _ = real._episode(driver, weights, np.zeros((4, 32), np.int32), resident, 1000)
+        assert data["tpot_ms"] == 2 and data["decode_tok_s"] == 2000 and data["speedup_vs_vllm"] == 2
+        assert replays == [20, 64] and data["recaptures"] == data["leaked_bytes"] == 0
+        assert data["nonfinite_count"] == data["verify_zero_u64"] == 0
+        ops = [op for op, _ in calls]
+        assert "bf16_matmul_bf16w" in ops
+        assert ("quantize_bf16_to_q4_g64" in ops) == (codec == "q4_g64")
+        assert ("moe_bf16_decode" in ops) == bool(experts)
+        assert ("q4_g64_gemv_dual" in ops) == (not experts and codec == "q4_g64")
+        assert ("bf16_gemv_gate_up_silu" in ops) == (not experts and codec == "bf16")
+        qkv = "q4_g64_gemv_qkv" if codec == "q4_g64" else "bf16_gemv_qkv"
+        assert [dims for op, dims in calls if op.endswith("_qkv")] == [[4, 512, 128, 128]]
+        assert ops.count(qkv) == 1
+        assert [d[-1] for op, d in calls if op == "gqa_decode_attn_bf16"] == [1, 32]
+        per_weight = 2 if codec == "bf16" else 9 / 16
+        inactive = 2 * 3 * 128 * 64 * per_weight if experts else 0
+        expected = resident - 2 * 128 * (256 - 4) - inactive + 4 * 4 * 128 * (32 + 20 + 32.5)
+        assert data["compulsory_bytes_per_tok"] == expected / 4
+    assert driver.leaked_bytes == receipt["verify_zero_u64"] == 0
+
+
+@pytest.mark.parametrize("group", (4, 8))
+def test_split_attention_causal_end_and_empty_splits(group):
+    rng = np.random.default_rng(808)
+    q = rng.normal(size=(group, 128))
+    k, v = rng.normal(size=(2, 37, 128))
+    k[31:] = v[31:] = np.nan
+    scores = q @ k[:31].T / np.sqrt(128)
+    weights = np.exp(scores - scores.max(1, keepdims=True))
+    expected = weights @ v[:31] / weights.sum(1, keepdims=True)
+
+    def merge(parts):
+        if not parts:
+            return None
+        peaks, masses, sums = map(np.stack, zip(*parts, strict=True))
+        peak = peaks.max(0)
+        scales = np.exp(peaks - peak)
+        return peak, (scales * masses).sum(0), (scales * sums).sum(0)
+
+    for splits in (1, 8, 32, 64):
+        pieces = []
+        for j in range(splits):
+            start, end = 31 * j // splits, 31 * (j + 1) // splits
+            lanes = []
+            for i in range(start, min(start + 4, end)):
+                logits = q @ k[i:end:4].T / np.sqrt(128)
+                peak = logits.max(1, keepdims=True)
+                mass = np.exp(logits - peak)
+                lanes.append((peak, mass.sum(1, keepdims=True), mass @ v[i:end:4]))
+            if lanes:
+                pieces.append(merge(lanes))
+        _, total, value = merge(pieces)
+        np.testing.assert_allclose(value / total, expected, atol=1e-12, rtol=0)
+
+
+def test_parity_prefill_is_token_zero():
+    from types import SimpleNamespace
+
+    step = 0
+    snapshots = []
+
+    class Driver:
+        def launch(self, op, ptrs, dims, floats, variant):
+            assert op == "log_softmax_top5"
+            snapshots.append(step)
+
+        def download(self, ptr, count, dtype=np.float32):
+            return np.full(count, step, dtype)
+
+    class Graph:
+        def replay(self):
+            nonlocal step
+            step += 1
+
+    weights = SimpleNamespace(shape=real.MODELS["Llama-3-8B"], variant=2, q4=False)
+    session = real.Session(Driver(), lambda size: 256, weights, 1, 15)
+    record, logits = session.parity(Graph())
+    assert record["generated_ids"] == list(range(16))
+    assert tuple(snapshots) == tuple(logits) == real.CHECKS and step == 15
+    assert all(logits[i].shape == (weights.shape.vocab,) for i in real.CHECKS)

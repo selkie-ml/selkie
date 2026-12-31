@@ -1,0 +1,299 @@
+"""Concurrent serving over caller-owned Metal sessions and injected auxiliary engines."""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from dataclasses import asdict, dataclass, replace
+from operator import index
+from threading import RLock
+from time import perf_counter_ns
+from typing import Literal
+
+from ...hw_knowledge import reference_hw_knowledge
+from ...runtime.credit_kkt import allocate_ragged_trees
+from ...runtime.types import SpecCurve
+from ...runtime.unified_serving import (
+    EngineWipeStatus, ServingTickPlan, UnifiedTeardownError, UnifiedWholeChipServer,
+)
+from ...runtime.whole_chip_conc import (
+    WholeChipFabric, attach_aux_engines, fabric_from_hardware_knowledge,
+)
+from ...speculate.tier0 import Tier0Speculator
+from ...target import M5U_CHIP_BW_GBS, M5U_GPU_PORT_BW_GBS
+
+
+def default_m5u_whole_chip_fabric(
+    *, gpu_port_bw_gbs: float = M5U_GPU_PORT_BW_GBS, chip_bw_gbs: float = M5U_CHIP_BW_GBS,
+    gpu_units: int = 80, cpu_bw_gbs: float = 465.0, cpu_units: int = 12,
+    accel_bw_gbs: float = 305.0, accel_units: int = 2,
+) -> WholeChipFabric:
+    base = fabric_from_hardware_knowledge(
+        reference_hw_knowledge("m5_ultra_80c"), gpu_port_bw_gbs=gpu_port_bw_gbs,
+        gpu_units=gpu_units,
+    )
+    return attach_aux_engines(replace(base, chip_bw_gbs=chip_bw_gbs),
+                              cpu_bw_gbs, cpu_units, accel_bw_gbs, accel_units)
+
+
+def _get(source, name, default=None):
+    return source.get(name, default) if isinstance(source, Mapping) else getattr(source, name, default)
+
+
+def _quarantined(source) -> bool:
+    for name in ("quarantine_triggered", "quarantined", "is_quarantined"):
+        flag = _get(source, name, False)
+        if callable(flag):
+            flag = flag()
+        if flag:
+            return True
+    return False
+
+
+def _live_resources(receipt, info, role: str) -> dict[str, int]:
+    # Evidence of a leak in either snapshot must survive a zero in the other.
+    bridge_keys = ("live_iosurfaces", "live_events", "live_models")
+    expected = bridge_keys if role == "accel" else ("live_episodes",)
+    live = dict.fromkeys(expected, 0)
+    for key in ("live_episodes", *bridge_keys):
+        counts = [index(v) for v in (_get(receipt, key), _get(info, key)) if v is not None]
+        if counts:
+            live[key] = max(counts, key=abs)
+    return live
+
+
+def _wipe_status(receipt, role: str, engine_id: str, info=None, *, metal4=False) -> EngineWipeStatus:
+    count = index(_get(receipt, "allocation_count", -1))
+    verified = _get(receipt, "verified_zero", _get(receipt, "wipe_verified", False))
+    status = EngineWipeStatus(
+        engine_role=role, engine_id=engine_id,
+        verified_zero=verified is True and count >= 0,
+        verify_zero_status=index(_get(receipt, "verify_zero_status", _get(receipt, "verify_zero_u64", 1))),
+        residency_detached=_get(receipt, "residency_detached") is True,
+        allocation_count=(count if count >= 0 else 1) if metal4 else 0,
+        wiped_allocation_count=len(_get(receipt, "wiped_slots", ())) if metal4 else max(0, count),
+        live_resources=_live_resources(receipt, info, role), wiped_bytes=index(_get(receipt, "wiped_bytes", 0)),
+        quarantined=_quarantined(receipt) or _quarantined(info),
+    )
+    # Only Metal4 reports remaining allocations. Other receipts count wiped buffers.
+    if not metal4 and not status.clean:
+        return replace(status, allocation_count=max(1, count))
+    return status
+
+
+def wipe_status_from_metal4(receipt, *, engine_id="gpu", live_episodes=0,
+                            quarantined=False) -> EngineWipeStatus:
+    return _wipe_status(receipt, "gpu", engine_id,
+                        dict(live_episodes=live_episodes, quarantined=quarantined), metal4=True)
+
+
+def wipe_status_from_multi_cb(receipt, *, engine_id="gpu", device_info=None) -> EngineWipeStatus:
+    return _wipe_status(receipt, "gpu", engine_id, device_info)
+
+
+def wipe_status_from_ane_bridge(receipt, *, engine_id="accel", device_info=None) -> EngineWipeStatus:
+    return _wipe_status(receipt, "accel", engine_id, device_info)
+
+
+def wipe_status_from_cpu_sme(receipt, *, engine_id="cpu", live_episodes=0,
+                             quarantined=False) -> EngineWipeStatus:
+    return _wipe_status(receipt, "cpu", engine_id,
+                        dict(live_episodes=live_episodes, quarantined=quarantined))
+
+
+@dataclass(frozen=True, slots=True)
+class M5UEngineTeardownReport:
+    gpu: EngineWipeStatus | None
+    accel: EngineWipeStatus | None
+    cpu: EngineWipeStatus | None
+    speculator_wiped: bool
+    speculator_verified_zero: bool
+    speculator_wiped_bytes: int
+    statuses: tuple[EngineWipeStatus, ...]
+    all_clean: bool
+    speculator_error: str = ""
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def _timed(fn: Callable[[], object]) -> tuple[object, dict]:
+    start = perf_counter_ns()
+    value = fn()
+    end = perf_counter_ns()
+    return value, dict(start_ns=start, end_ns=end, ms=(end - start) / 1e6)
+
+
+class WholeM5UServingRuntime:
+    """Serialize lifecycle operations while running each tick's callbacks in parallel.
+
+    Callbacks take no arguments and must drain their submitted work before returning.
+    The runtime owns the close of every injected session, even on a failed tick.
+    """
+
+    def __init__(
+        self, server: UnifiedWholeChipServer | None = None, *, gpu_session=None,
+        gpu_receipt_kind: Literal["metal4", "multi_cb", "custom"] = "multi_cb",
+        gpu_device_info_fn=None, gpu_close_fn=None, ane_bridge=None, cpu_runner=None,
+        cpu_session=None, speculator: Tier0Speculator | None = None,
+    ):
+        if gpu_receipt_kind not in ("metal4", "multi_cb", "custom"):
+            raise ValueError("invalid GPU receipt kind")
+        self.server = server or UnifiedWholeChipServer(default_m5u_whole_chip_fabric())
+        self.gpu_session = gpu_session
+        self.gpu_receipt_kind = gpu_receipt_kind
+        self.gpu_device_info_fn = gpu_device_info_fn
+        self.gpu_close_fn = gpu_close_fn
+        self.ane_bridge = ane_bridge
+        self.cpu_runner = cpu_runner
+        self.cpu_session = cpu_session
+        self.speculator = speculator
+        self.quarantined = self._closed = False
+        self.last_teardown: M5UEngineTeardownReport | None = None
+        self._lifecycle = RLock()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        report = self.close_all()
+        if not report.all_clean and not isinstance(exc, UnifiedTeardownError):
+            raise UnifiedTeardownError("Serving teardown failed", original_error=exc,
+                                       wipe_statuses=report.statuses) from exc
+
+    def run_tick(
+        self, plan: ServingTickPlan, *, gpu_fn: Callable[[], object], ane_inputs=None,
+        ane_depth: int = 4, cpu_fn: Callable[[], object] | None = None,
+        tier0_root: int | None = None, kkt_curves: Sequence[SpecCurve] | None = None,
+        kkt_row_budget: int = 64, timeout_s: float = 30.0,
+    ) -> dict:
+        """Return callback outputs, per-engine intervals and their common overlap."""
+        def cpu_work():
+            value = cpu_fn() if cpu_fn is not None else None
+            candidates = trees = None
+            if tier0_root is not None:
+                if self.speculator is None:
+                    raise ValueError("tier0_root requires a speculator")
+                candidates = self.speculator.candidates(tier0_root)
+            if kkt_curves is not None:
+                trees = allocate_ragged_trees(kkt_curves, kkt_row_budget)
+            return value, candidates, trees
+
+        with self._lifecycle:
+            if self._closed or self.quarantined:
+                raise RuntimeError("closed or quarantined serving runtime")
+            try:
+                if self.server.quarantined:
+                    raise RuntimeError("quarantined serving server")
+                if plan.max_unsatisfied_gpu_waits > 1:
+                    raise ValueError("at most one unsatisfied GPU wait is allowed")
+                work = {"gpu": gpu_fn}
+                if ane_inputs is not None and any(c.slot_kind == "accel_bg" for c in plan.bg_plans):
+                    bridge = self.ane_bridge
+                    waits = getattr(bridge, "max_unsatisfied_gpu_waits", 0)
+                    if (getattr(bridge, "lanes", 0) != 2 or type(waits) is not int or waits != 1
+                            or getattr(getattr(bridge, "mode", None), "value", None) != "burst_d4_autonomous"):
+                        raise ValueError("expected a two-lane autonomous bridge with one GPU wait")
+                    work["ane"] = lambda: bridge.run_autonomous_burst(list(ane_inputs), depth=ane_depth)
+                if cpu_fn is not None or tier0_root is not None or kkt_curves is not None:
+                    work["cpu"] = cpu_work
+                return self._dispatch(plan.tick_id, work, timeout_s)
+            except BaseException as exc:
+                report = self.close_all()
+                raise UnifiedTeardownError("Serving tick failed", original_error=exc,
+                                           wipe_statuses=report.statuses) from exc
+
+    @staticmethod
+    def _dispatch(tick_id: int, work: dict, timeout_s: float) -> dict:
+        start = perf_counter_ns()
+        # Exiting the pool joins every peer before errors reach close_all, including
+        # when a submission fails or a native callback outlasts the timeout.
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = {name: pool.submit(_timed, fn) for name, fn in work.items()}
+            done, pending = wait(futures.values(), timeout_s, return_when=FIRST_EXCEPTION)
+            for future in done:
+                future.result()
+            if pending:
+                raise TimeoutError("serving tick timed out")
+        union_ms = (perf_counter_ns() - start) / 1e6
+        results, timings = {}, {}
+        for name, future in futures.items():
+            results[name], timings[name] = future.result()
+        overlap_ns = 0
+        if len(timings) > 1:
+            overlap_ns = (min(t["end_ns"] for t in timings.values())
+                          - max(t["start_ns"] for t in timings.values()))
+        cpu, candidates, trees = results.get("cpu", (None, None, None))
+        return dict(tick_id=tick_id, timings=timings, union_ms=union_ms,
+                    overlap_ms=max(0, overlap_ns) / 1e6, gpu=results["gpu"],
+                    ane=results.get("ane"), cpu=cpu, tier0_candidates=candidates, kkt_plan=trees)
+
+    def _close_gpu(self) -> EngineWipeStatus:
+        receipt = self.gpu_close_fn() if self.gpu_close_fn is not None else self.gpu_session.close()
+        info = self.gpu_device_info_fn() if self.gpu_device_info_fn is not None else self.gpu_session
+        if self.gpu_receipt_kind == "custom":
+            if not isinstance(receipt, EngineWipeStatus):
+                raise TypeError("custom GPU close must return EngineWipeStatus")
+            live = dict(receipt.live_resources)
+            for name, count in _live_resources(None, info, "gpu").items():
+                live[name] = max(live.get(name, 0), count, key=abs)
+            return replace(receipt, live_resources=live, quarantined=receipt.quarantined or _quarantined(info))
+        return _wipe_status(receipt, "gpu", self.server.primary_engine_id, info,
+                            metal4=self.gpu_receipt_kind == "metal4")
+
+    def _close_cpu(self) -> EngineWipeStatus:
+        runner = self.cpu_runner
+        if self.cpu_session is not None:
+            receipt = self.cpu_session.close()
+            if runner is None:
+                runner = getattr(self.cpu_session, "runner", None)
+        else:
+            # A borrowed runner without a session must already be idle.
+            idle = getattr(runner, "_episode", None) is None
+            receipt = dict(verified_zero=idle, verify_zero_status=int(not idle),
+                           residency_detached=idle, allocation_count=0)
+        return wipe_status_from_cpu_sme(receipt, quarantined=_quarantined(runner),
+                                        live_episodes=int(getattr(runner, "_episode", None) is not None))
+
+    def close_all(self) -> M5UEngineTeardownReport:
+        """Attempt every close independently and cache even a failed report."""
+        with self._lifecycle:
+            if self._closed and self.last_teardown is not None:
+                return self.last_teardown
+            self._closed = True
+
+            def attempt(role, engine_id, close):
+                try:
+                    return close()
+                except BaseException as exc:
+                    return EngineWipeStatus.failed(role, engine_id, exc)
+
+            gpu = accel = cpu = None
+            if self.gpu_session is not None or self.gpu_close_fn is not None:
+                gpu = attempt("gpu", self.server.primary_engine_id, self._close_gpu)
+            if self.ane_bridge is not None:
+                accel = attempt("accel", "accel", lambda: wipe_status_from_ane_bridge(
+                    self.ane_bridge.close(), device_info=self.ane_bridge))
+            if self.cpu_session is not None or self.cpu_runner is not None:
+                cpu = attempt("cpu", "cpu", self._close_cpu)
+
+            wiped = verified = False
+            size = 0
+            error = ""
+            if self.speculator is not None:
+                try:
+                    proof = self.speculator.wipe()
+                    wiped = True
+                    size = index(proof.wiped_bytes)
+                    verified = proof.all_zero is True and proof.cross_episode_matches == 0
+                    if not verified:
+                        error = "speculator zero verification failed"
+                except BaseException as exc:
+                    error = EngineWipeStatus.failed("speculator", "speculator", exc).detail
+            statuses = tuple(s for s in (gpu, accel, cpu) if s is not None)
+            clean = all(s.clean for s in statuses) and (self.speculator is None or verified)
+            if not clean:
+                self.server.quarantined = self.quarantined = True
+            self.last_teardown = M5UEngineTeardownReport(
+                gpu, accel, cpu, wiped, verified, size, statuses, clean, error,
+            )
+            return self.last_teardown

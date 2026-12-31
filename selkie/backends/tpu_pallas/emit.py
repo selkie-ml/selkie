@@ -1,0 +1,131 @@
+"""Closed dispatch for TPU kernel signatures, independent of model names."""
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import cache
+from inspect import signature
+from types import MappingProxyType
+
+from ...contracts import require
+from ...dsl import MoeRoutingContract
+from ...lower.physical_ir import LaunchPolicy
+from ...lower.tpu_ir import TpuKernelLaunch
+from ...lower.tpu_schedule import load_tpu_v1
+
+
+@cache
+def _kernels():
+    """Only the live dispatch table depends on JAX."""
+    from .kernels.chunked_gated_deltanet import chunked_gated_deltanet, commit_delta, verify_delta
+    from .kernels.flash_attn_fp8_kv import flash_attn_fp8_kv
+    from .kernels.ragged_gmm_moe import ragged_gmm_moe
+    from .kernels.shortlist_w8a8 import shortlist_w8a8
+    from .kernels.sparse_indexer_attn import sparse_indexer_attn, sparse_indexer_scores
+    from .kernels.w8a8_dense import hyper_connection_down_and_inject, w8a8_dense
+
+    return MappingProxyType({fn.__name__: fn for fn in (
+        flash_attn_fp8_kv, w8a8_dense, shortlist_w8a8, hyper_connection_down_and_inject, ragged_gmm_moe,
+        chunked_gated_deltanet, verify_delta, commit_delta, sparse_indexer_attn, sparse_indexer_scores,
+    )})
+
+
+def __getattr__(name):
+    if name == "KERNELS":
+        return _kernels()
+    raise AttributeError(name)
+
+
+def emit_pallas_subgraph(program, target=None):
+    """Emit offline source with the Pallas scheduler's mandatory VMEM check."""
+    from ...codegen import emit_pallas
+
+    return emit_pallas(program, "pallas" if target is None else target)
+
+
+def _bind(options, verified):
+    for key in options.keys() & verified.keys():
+        value = verified[key]
+        require(type(options[key]) is type(value) and options[key] == value,
+                f"{key} disagrees with the verified launch")
+    options.update(verified)
+
+
+@dataclass(frozen=True, eq=False)
+class _BoundKernel:
+    kernel: Callable
+    keywords: MappingProxyType
+    routing: MoeRoutingContract | None
+
+    @property
+    def func(self):
+        return self.kernel
+
+    def __call__(self, *args, **kwargs):
+        _bind(kwargs, self.keywords)
+        if self.routing is not None:
+            from .kernels.ragged_gmm_moe import PackedTpuMoeWeights
+
+            operands = signature(self.kernel).bind(*args, **kwargs).arguments
+            ids, weights = operands["ids"], operands["weights"]
+            require(ids.ndim == 2 and ids.shape[-1] == self.routing.top_k,
+                    "top_k disagrees with the routing policy")
+            if isinstance(weights, PackedTpuMoeWeights):
+                experts = weights.gu_shape[0]
+            else:
+                experts = (weights if operands.get("codec") == "bf16" else weights[0]).shape[0]
+            require(experts == self.routing.experts, "expert count disagrees with the routing policy")
+        return self.kernel(*args, **kwargs)
+
+
+def emit(launch: TpuKernelLaunch | str, *, arch="v6e", interpret=False, **options):
+    """Bind static options. Operands and weight arrays are supplied at invocation."""
+    from .kernels.primitives import tile_size
+
+    tile_size(arch)
+    routing = None
+    family = launch
+    if isinstance(launch, TpuKernelLaunch):
+        family = launch.family
+        schedule = launch.schedule
+        table = load_tpu_v1(arch)
+        require(schedule.kernel == family and type(launch.vmem_bytes) is int
+                and 0 < launch.vmem_bytes < schedule.vmem_limit_bytes <= table.max_vmem_limit_bytes,
+                "unsupported TPU schedule or VMEM footprint")
+        policy = launch.policy
+        require(type(policy) is LaunchPolicy and not policy.waits and not policy.pdl_trigger,
+                "single TPU kernel cannot implement launch synchronization")
+        if policy.batch is not None:
+            batch = policy.batch
+            require(batch.prefix_mode == "none" and not batch.heterogeneous_pos,
+                    "unsupported TPU batch prefix or heterogeneous positions")
+            trees = batch.parents_per_stream
+            if trees:
+                require(family in ("verify_delta", "commit_delta") and len(set(trees)) == 1,
+                        "only DeltaNet verification and commit accept a uniform tree")
+                _bind(options, dict(parents=trees[0]))
+        if policy.attention is not None:
+            require(family == "flash_attn_fp8_kv" and policy.attention.kv_splits == 1
+                    and policy.attention.shared_kv_across_m
+                    and not policy.attention.sram_alias_kv, "unsupported TPU attention policy")
+        routing = policy.routing
+        require(routing is None or family == "ragged_gmm_moe",
+                "routing requires a ragged expert kernel")
+        if family == "w8a8_dense":
+            tiles = (schedule.tile_m, schedule.tile_n, schedule.tile_k)
+            require(type(schedule.split_k) is int and schedule.split_k in table.split_k
+                    and all(type(v) is int and v >= unit and v % unit == 0
+                            for v, unit in zip(tiles, (8, 128, 128))),
+                    "unsupported dense TPU tile or split_k")
+            require((schedule.reduction == "two_stage") == (schedule.split_k > 1),
+                    "dense reduction disagrees with split_k")
+            _bind(options, dict(tile_m=schedule.tile_m, tile_n=schedule.tile_n,
+                                tile_k=schedule.tile_k, split_k=schedule.split_k,
+                                vmem_budget=launch.vmem_bytes))
+        else:
+            require(schedule.split_k == 1, "only dense TPU launches support split_k")
+        if family == "sparse_indexer_attn" and launch.budget is not None:
+            _bind(options, dict(budget=launch.budget))
+    kernels = _kernels()
+    if family not in kernels:
+        raise ValueError(f"no Pallas kernel for {family!r}")
+    options.update(arch=arch, interpret=interpret)
+    return _BoundKernel(kernels[family], MappingProxyType(options), routing)

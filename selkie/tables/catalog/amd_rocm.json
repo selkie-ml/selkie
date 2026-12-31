@@ -1,0 +1,300 @@
+{
+  "schema_version": 1,
+  "platform": "amd_rocm",
+  "skus": [
+    {
+      "id": "rx_7900_xtx",
+      "vendor": "AMD",
+      "display_name": "AMD Radeon RX 7900 XTX",
+      "arch": "gfx1100",
+      "aliases": [
+        "Radeon RX 7900 XTX",
+        "RX 7900 XTX"
+      ],
+      "compute_units": 96,
+      "memory_gib": 24,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 816.0, "sigma_log": 0.19, "spec_ceiling": 960.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 768.0, "sigma_log": 0.19, "spec_ceiling": 960.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 787.2, "sigma_log": 0.19, "spec_ceiling": 960.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "memory_type": "GDDR6",
+        "wave_size": 32,
+        "infinity_cache_mib": 96,
+        "fp16_matrix_tops": 123,
+        "chip_bw_gbs": 960
+      }
+    },
+    {
+      "id": "rx_9070_xt",
+      "vendor": "AMD",
+      "display_name": "AMD Radeon RX 9070 XT",
+      "arch": "gfx1201",
+      "aliases": [
+        "Radeon RX 9070 XT",
+        "RX 9070 XT"
+      ],
+      "compute_units": 64,
+      "memory_gib": 16,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 547.91, "sigma_log": 0.19, "spec_ceiling": 644.6, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 515.68, "sigma_log": 0.19, "spec_ceiling": 644.6, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 528.572, "sigma_log": 0.19, "spec_ceiling": 644.6, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": {"mean": 272.3, "sigma_log": 0.19, "spec_ceiling": 389.0, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "memory_type": "GDDR6",
+        "wave_size": 32,
+        "infinity_cache_mib": 64,
+        "fp16_matrix_tops": 195,
+        "chip_bw_gbs": 644.6
+      }
+    },
+    {
+      "id": "strix_halo_395",
+      "vendor": "AMD",
+      "display_name": "AMD Ryzen AI Max+ 395 Strix Halo",
+      "arch": "gfx1151",
+      "aliases": [
+        "Ryzen AI Max+ 395 Strix Halo",
+        "Ryzen AI Max+ 395",
+        "Strix Halo",
+        "Radeon 8060S",
+        "Radeon 8060S Graphics"
+      ],
+      "compute_units": 40,
+      "memory_gib": 128,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 217.6, "sigma_log": 0.19, "spec_ceiling": 256.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 204.8, "sigma_log": 0.19, "spec_ceiling": 256.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 209.92, "sigma_log": 0.19, "spec_ceiling": 256.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "memory_type": "LPDDR5X-8000",
+        "wave_size": 32,
+        "unified_memory": true,
+        "max_memory_gib": 128,
+        "chip_bw_gbs": 256
+      }
+    },
+    {
+      "id": "mi250x_1gcd",
+      "vendor": "AMD",
+      "display_name": "AMD MI250X (1 GCD)",
+      "arch": "gfx90a",
+      "aliases": [
+        "MI250X (1 GCD)",
+        "Instinct MI250X",
+        "AMD Instinct MI250X",
+        "MI250X"
+      ],
+      "compute_units": 110,
+      "memory_gib": 64,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 1392.3, "sigma_log": 0.19, "spec_ceiling": 1638.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 1310.4, "sigma_log": 0.19, "spec_ceiling": 1638.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 1343.16, "sigma_log": 0.19, "spec_ceiling": 1638.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 134.05, "sigma_log": 0.19, "spec_ceiling": 191.5, "unit": "TOPS"},
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "memory_type": "HBM2e",
+        "wave_size": 64,
+        "chip_bw_gbs": 1638
+      }
+    },
+    {
+      "id": "mi300x",
+      "vendor": "AMD",
+      "display_name": "AMD MI300X",
+      "arch": "gfx942",
+      "aliases": [
+        "MI300X",
+        "Instinct MI300X",
+        "AMD Instinct MI300X"
+      ],
+      "compute_units": 304,
+      "memory_gib": 192,
+      "l2_mib": 32,
+      "shared_bytes": 65536,
+      "calibrated": true,
+      "source": "live_calibrated",
+      "params": {
+        "dram_read_gbs": {"mean": 4429.6, "sigma_log": 0.08, "spec_ceiling": 5300.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 4752.5, "sigma_log": 0.08, "spec_ceiling": 5300.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 3705.1, "sigma_log": 0.08, "spec_ceiling": 5300.0, "unit": "GB/s"},
+        "l2_gbs": {"mean": 6214.3, "sigma_log": 0.08, "spec_ceiling": null, "unit": "GB/s"},
+        "bf16_tops": {"mean": 599.74451361, "sigma_log": 0.08, "spec_ceiling": 1307.0, "unit": "TOPS"},
+        "fp8_tops": {"mean": 1047.02146123, "sigma_log": 0.08, "spec_ceiling": 2615.0, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": {"mean": 1.5, "sigma_log": 0.08, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 1.46, "sigma_log": 0.08, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 6.88, "sigma_log": 0.08, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "HBM3",
+        "wave_size": 64,
+        "xcds": 8,
+        "mall_mib": 256,
+        "usable_memory_gib": 191.6875,
+        "chip_bw_gbs": 5300
+      }
+    },
+    {
+      "id": "mi325x",
+      "vendor": "AMD",
+      "display_name": "AMD MI325X",
+      "arch": "gfx942",
+      "aliases": [
+        "MI325X",
+        "Instinct MI325X",
+        "AMD Instinct MI325X"
+      ],
+      "compute_units": 304,
+      "memory_gib": 256,
+      "l2_mib": null,
+      "shared_bytes": 65536,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 5100.0, "sigma_log": 0.19, "spec_ceiling": 6000.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 4800.0, "sigma_log": 0.19, "spec_ceiling": 6000.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 4920.0, "sigma_log": 0.19, "spec_ceiling": 6000.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 914.9, "sigma_log": 0.19, "spec_ceiling": 1307.0, "unit": "TOPS"},
+        "fp8_tops": {"mean": 1830.5, "sigma_log": 0.19, "spec_ceiling": 2615.0, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "memory_type": "HBM3e",
+        "wave_size": 64,
+        "xcds": 8,
+        "mall_mib": 256,
+        "chip_bw_gbs": 6000
+      }
+    },
+    {
+      "id": "mi350x",
+      "vendor": "AMD",
+      "display_name": "AMD MI350X",
+      "arch": "gfx950",
+      "aliases": [
+        "MI350X",
+        "Instinct MI350X",
+        "AMD Instinct MI350X"
+      ],
+      "compute_units": 256,
+      "memory_gib": 288,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "series_projection",
+      "params": {
+        "dram_read_gbs": {"mean": 6800.0, "sigma_log": 0.19, "spec_ceiling": 8000.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 6400.0, "sigma_log": 0.19, "spec_ceiling": 8000.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 6560.0, "sigma_log": 0.19, "spec_ceiling": 8000.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 1761.62, "sigma_log": 0.19, "spec_ceiling": 2516.6, "unit": "TOPS"},
+        "fp8_tops": {"mean": 3523.1, "sigma_log": 0.19, "spec_ceiling": 5033.0, "unit": "TOPS"},
+        "fp4_tops": {"mean": 7046.2, "sigma_log": 0.19, "spec_ceiling": 10066.0, "unit": "TOPS"},
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "memory_type": "HBM3e",
+        "wave_size": 64,
+        "xcds": 8,
+        "mall_mib": 256,
+        "compute_basis": "Common 2.4 GHz series model. Published MI350X rates at 2.2 GHz are lower.",
+        "published_dense_tops": {
+          "bf16": 2300,
+          "fp8": 4600,
+          "fp4": 9200
+        },
+        "chip_bw_gbs": 8000
+      }
+    },
+    {
+      "id": "mi355x",
+      "vendor": "AMD",
+      "display_name": "AMD MI355X",
+      "arch": "gfx950",
+      "aliases": [
+        "MI355X",
+        "Instinct MI355X",
+        "AMD Instinct MI355X"
+      ],
+      "compute_units": 256,
+      "memory_gib": 288,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 6800.0, "sigma_log": 0.19, "spec_ceiling": 8000.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 6400.0, "sigma_log": 0.19, "spec_ceiling": 8000.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 6560.0, "sigma_log": 0.19, "spec_ceiling": 8000.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 1761.62, "sigma_log": 0.19, "spec_ceiling": 2516.6, "unit": "TOPS"},
+        "fp8_tops": {"mean": 3523.1, "sigma_log": 0.19, "spec_ceiling": 5033.0, "unit": "TOPS"},
+        "fp4_tops": {"mean": 7046.2, "sigma_log": 0.19, "spec_ceiling": 10066.0, "unit": "TOPS"},
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "memory_type": "HBM3e",
+        "wave_size": 64,
+        "xcds": 8,
+        "mall_mib": 256,
+        "chip_bw_gbs": 8000
+      }
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "version": 4,
+  "profiles": {
+    "m4_max_40c": {
+      "cores": 40,
+      "ram_gib": 64,
+      "matmul_engine": "simdgroup",
+      "max_vgprs": 80,
+      "k_drain": 512,
+      "flash_splits": [10, 20],
+      "o_proj_splits": [1, 2, 3, 4, 6, 8],
+      "proj6_splits": [1, 2, 3, 4],
+      "projection_splits": [[2, 4], [3, 6], [2, 6], [4, 8], [2, 2], [1, 3], [1, 1]],
+      "model_defaults": {
+        "sparse_moe_decode": [2, 4],
+        "draft": [2, 2],
+        "llama3_8b": [2, 4],
+        "qwen3_30b_a3b": [2, 4],
+        "qwen4_35b_a3b": [2, 4]
+      }
+    },
+    "m4_pro_20c": {
+      "cores": 20,
+      "ram_gib": 24,
+      "matmul_engine": "simdgroup",
+      "max_vgprs": 80,
+      "k_drain": 512,
+      "flash_splits": [8, 16],
+      "o_proj_splits": [1, 2, 3, 4],
+      "proj6_splits": [1, 2, 3],
+      "projection_splits": [[1, 2], [1, 3], [1, 1], [2, 2], [2, 4], [3, 4]],
+      "model_defaults": {
+        "sparse_moe_decode": [1, 2],
+        "draft": [1, 1],
+        "llama3_8b": [1, 2],
+        "qwen3_30b_a3b": [1, 2],
+        "qwen4_35b_a3b": [1, 2]
+      }
+    },
+    "m3_max_40c": {
+      "cores": 40,
+      "ram_gib": 64,
+      "matmul_engine": "simdgroup",
+      "max_vgprs": 80,
+      "k_drain": 512,
+      "flash_splits": [10, 20],
+      "o_proj_splits": [1, 2, 3, 4, 6, 8],
+      "proj6_splits": [1, 2, 3, 4],
+      "projection_splits": [[2, 4], [3, 6], [2, 6], [4, 8], [2, 2], [1, 3], [1, 1]],
+      "model_defaults": {
+        "sparse_moe_decode": [2, 4],
+        "draft": [2, 2],
+        "llama3_8b": [2, 4],
+        "qwen3_30b_a3b": [2, 4],
+        "qwen4_35b_a3b": [2, 4]
+      }
+    }
+  }
+}

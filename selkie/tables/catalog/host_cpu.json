@@ -1,0 +1,230 @@
+{
+  "schema_version": 1,
+  "platform": "host_cpu",
+  "skus": [
+    {
+      "id": "x86_64_avx2",
+      "vendor": "Generic",
+      "display_name": "x86 64 avx2",
+      "arch": "x86_64_avx2",
+      "aliases": [
+        "x86_64_avx2"
+      ],
+      "compute_units": null,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "cpu_class_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 15.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 12.75, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 13.5, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null,
+        "per_core_bw_gbs": {"mean": 15.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "socket_bw_gbs": {"mean": 45.0, "sigma_log": 0.5, "spec_ceiling": null, "unit": "GB/s"}
+      },
+      "metadata": {
+        "bandwidth_basis": "Single-thread logical bytes. Socket bandwidth assumes parallel streams."
+      }
+    },
+    {
+      "id": "x86_64_avx512",
+      "vendor": "Generic",
+      "display_name": "x86 64 avx512",
+      "arch": "x86_64_avx512",
+      "aliases": [
+        "x86_64_avx512"
+      ],
+      "compute_units": null,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "cpu_class_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 20.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 17.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 18.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null,
+        "per_core_bw_gbs": {"mean": 20.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "socket_bw_gbs": {"mean": 85.0, "sigma_log": 0.5, "spec_ceiling": null, "unit": "GB/s"}
+      },
+      "metadata": {
+        "bandwidth_basis": "Single-thread logical bytes. Socket bandwidth assumes parallel streams."
+      }
+    },
+    {
+      "id": "x86_64_amx_xeon",
+      "vendor": "Intel",
+      "display_name": "x86 64 amx xeon",
+      "arch": "x86_64_amx_xeon",
+      "aliases": [
+        "x86_64_amx_xeon"
+      ],
+      "compute_units": null,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "cpu_class_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 22.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 18.7, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 19.8, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null,
+        "per_core_bw_gbs": {"mean": 22.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "socket_bw_gbs": {"mean": 215.0, "sigma_log": 0.5, "spec_ceiling": null, "unit": "GB/s"}
+      },
+      "metadata": {
+        "bandwidth_basis": "Single-thread logical bytes. Socket bandwidth assumes parallel streams."
+      }
+    },
+    {
+      "id": "x86_64_epyc_genoa_turin",
+      "vendor": "AMD",
+      "display_name": "x86 64 epyc genoa turin",
+      "arch": "x86_64_epyc_genoa_turin",
+      "aliases": [
+        "x86_64_epyc_genoa_turin"
+      ],
+      "compute_units": null,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "cpu_class_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 23.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 19.55, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 20.7, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null,
+        "per_core_bw_gbs": {"mean": 23.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "socket_bw_gbs": {"mean": 345.0, "sigma_log": 0.5, "spec_ceiling": null, "unit": "GB/s"}
+      },
+      "metadata": {
+        "bandwidth_basis": "Single-thread logical bytes. Socket bandwidth assumes parallel streams."
+      }
+    },
+    {
+      "id": "arm64_neon",
+      "vendor": "Generic",
+      "display_name": "arm64 neon",
+      "arch": "arm64_neon",
+      "aliases": [
+        "arm64_neon"
+      ],
+      "compute_units": null,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "cpu_class_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 13.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 11.05, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 11.7, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null,
+        "per_core_bw_gbs": {"mean": 13.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "socket_bw_gbs": {"mean": 45.0, "sigma_log": 0.5, "spec_ceiling": null, "unit": "GB/s"}
+      },
+      "metadata": {
+        "bandwidth_basis": "Single-thread logical bytes. Socket bandwidth assumes parallel streams."
+      }
+    },
+    {
+      "id": "arm64_sve2_grace",
+      "vendor": "NVIDIA",
+      "display_name": "arm64 sve2 grace",
+      "arch": "arm64_sve2_grace",
+      "aliases": [
+        "arm64_sve2_grace"
+      ],
+      "compute_units": null,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "cpu_class_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 22.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 18.7, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 19.8, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null,
+        "per_core_bw_gbs": {"mean": 22.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "socket_bw_gbs": {"mean": 385.0, "sigma_log": 0.5, "spec_ceiling": null, "unit": "GB/s"}
+      },
+      "metadata": {
+        "bandwidth_basis": "Single-thread logical bytes. Socket bandwidth assumes parallel streams."
+      }
+    },
+    {
+      "id": "arm64_apple_sme2",
+      "vendor": "Apple",
+      "display_name": "arm64 apple sme2",
+      "arch": "arm64_apple_sme2",
+      "aliases": [
+        "arm64_apple_sme2"
+      ],
+      "compute_units": null,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "cpu_class_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 35.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 29.75, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 31.5, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null,
+        "per_core_bw_gbs": {"mean": 35.0, "sigma_log": 0.4, "spec_ceiling": null, "unit": "GB/s"},
+        "socket_bw_gbs": {"mean": 120.0, "sigma_log": 0.5, "spec_ceiling": null, "unit": "GB/s"}
+      },
+      "metadata": {
+        "bandwidth_basis": "Single-thread logical bytes. Socket bandwidth assumes parallel streams."
+      }
+    }
+  ]
+}

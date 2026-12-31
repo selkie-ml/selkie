@@ -1,0 +1,489 @@
+"""Hybrid small/large MoE bucketing and batched prefix-copy helpers for Metal 4.1.
+
+This module exposes the frozen seam consumed by speculative Metal tapes:
+- ``moe_hybrid_arena_fields(c, routes, moe_mode)``
+- ``moe_hybrid_policy(rows_cap, shared, moe_mode, nv, nax_mxfp8)``
+- ``moe_s1_hybrid_source(c, moe_mode)``
+- ``prefix_copy_msl(max_batch, suffix_kv)``
+
+At caps 16 and 32, NVFP4 uses scalar t8 for shared and private tapes. In the
+live M5U separating control (af9f49c8), scalar beat ``map162`` by +1.04..+2.57 ms
+and ``bf16_nax`` by +0.67..+2.45 ms across 8/8 slices.
+
+Hybrid invariants at caps 64 and 128:
+- ``bf16_nax`` is locked to ``tile=16`` (``tile=32`` regresses
+  +5.8%..+18.4% due to dual FP32 cooperative-accumulator register pressure).
+- ``map162`` on ``shared=True, rows_cap=128`` pairs ``tile=32`` with the dedicated
+  dual-tile large-bucket kernel ``ms_s1_map_bkt_m32_{gate,down}`` (``Dual=true``,
+  6,144 B TG) so routes ``m=16..31`` are never dropped.
+- ``L_CUT`` is strictly bounded to ``1 <= L_CUT <= 8`` because scalar
+  ``nvfp4<Gate>`` unrolls ``for (uint j = 0; j < 8; j++)``.
+- ``ms_classify_runs_l{4,6,8}`` uses a grid-stride loop and ``static_assert(MRUNS<=256u)``.
+- ``bf16_nax`` emitted MSL never mentions ``map162`` (symbol hygiene invariant).
+"""
+from __future__ import annotations
+
+from functools import cache
+from operator import index
+import struct
+
+from .inkling_ms_kernels import prefix_copy_msl
+
+MRUNS = 240
+SPEC_BUCKETS = (16, 32, 64, 128)
+MOE_MODES = ("scalar", "bf16_nax", "map162")
+HYBRID_L_CUT_CHOICES = (4, 6, 8)
+HYBRID_L_CUT_MAX = 8
+
+SPEC_WIPE_STRUCT = struct.Struct("<11I84x")
+SPEC_WIPE_BYTES = SPEC_WIPE_STRUCT.size
+
+
+def validate_l_cut(l_cut: int) -> int:
+    """Validate that a hybrid small-bucket cutoff fits scalar nvfp4's 8-row unroll."""
+    if type(l_cut) is not int or l_cut not in HYBRID_L_CUT_CHOICES:
+        raise ValueError(f"l_cut must be one of {HYBRID_L_CUT_CHOICES}")
+    if not 1 <= l_cut <= HYBRID_L_CUT_MAX:
+        raise ValueError(f"l_cut must satisfy 1 <= l_cut <= {HYBRID_L_CUT_MAX}")
+    return l_cut
+
+
+def validate_prefix_copy_dst_mask(dst_mask: int, op_code: int, dst_slot: int,
+                                  *, max_batch: int = 32) -> int:
+    """Validate word-10 batched dst_mask for SpecWipeCtrl / ms_prefix_copy(op_code=2)."""
+    if type(max_batch) is not int or not 1 <= max_batch <= 32:
+        raise ValueError("max_batch must be an integer in 1..32")
+    if type(dst_mask) is not int or not 0 <= dst_mask < (1 << max_batch):
+        raise ValueError("dst_mask out of range for max_batch")
+    if dst_mask and (op_code != 2 or dst_slot != 0):
+        raise ValueError("dst_mask may only be set when op_code == 2 and dst_slot == 0")
+    return dst_mask
+
+
+def slots_to_dst_mask(slots, *, max_batch: int = 32) -> int:
+    """Convert distinct physical stream slot indices into a validated dst_mask."""
+    if type(max_batch) is not int or not 1 <= max_batch <= 32:
+        raise ValueError("max_batch must be an integer in 1..32")
+    mask = 0
+    count = 0
+    for raw in slots:
+        if isinstance(raw, bool):
+            raise ValueError("slot index must be an integer, not bool")
+        s = index(raw)
+        if not 0 <= s < max_batch:
+            raise ValueError(f"slot index {s} out of range 0..{max_batch - 1}")
+        bit = 1 << s
+        if mask & bit:
+            raise ValueError(f"duplicate slot index {s}")
+        mask |= bit
+        count += 1
+    if count == 0:
+        raise ValueError("expected at least one destination slot")
+    return mask
+
+
+def moe_hybrid_arena_fields(c, routes: int, moe_mode: str) -> tuple[tuple[str, str, int], ...]:
+    """Return accelerated MoE Arena fields for scalar, bf16_nax, or map162.
+
+    For both ``bf16_nax`` and ``map162``, includes ``gu`` plus the hybrid bucket
+    metadata ``ns, nl, small, large, is_nax``. Quantized activation buffers
+    (``moe_q``, ``moe_sx``) remain exclusive to ``map162``.
+    """
+    if moe_mode not in MOE_MODES:
+        raise ValueError(f"unsupported moe_mode: {moe_mode!r}")
+    if type(routes) is not int or routes <= 0:
+        raise ValueError("routes must be a positive integer")
+    if moe_mode == "scalar":
+        return ()
+    fields = (
+        ("bfloat", "gu", routes * 2 * c.expert_dim),
+        ("uint", "ns", 1),
+        ("uint", "nl", 1),
+        ("uint", "small", MRUNS),
+        ("uint", "large", MRUNS),
+        ("uint", "is_nax", routes),
+    )
+    if moe_mode == "map162":
+        fields += (
+            ("char", "moe_q", routes * max(c.d_model, c.expert_dim)),
+            ("float", "moe_sx", routes),
+        )
+    return fields
+
+
+def moe_hybrid_policy(rows_cap: int, shared: bool, moe_mode: str, nv: bool,
+                      nax_mxfp8: bool) -> tuple[int, bool, int, str]:
+    """Return ``(tile, hybrid, l_cut, variant)`` for one MoE visit.
+
+    MXFP8 uses non-hybrid tile 16 with ``nax_mxfp8`` and t8 otherwise.
+    NVFP4 uses t8 in scalar mode and for all shared and private caps of 16
+    or 32. In the live M5U separating control (af9f49c8), scalar beat
+    ``map162`` by +1.04..+2.57 ms and ``bf16_nax`` by +0.67..+2.45 ms in 8/8 slices.
+
+    At caps 64 and 128, ``bf16_nax`` uses hybrid tile 16 with cutoff 4.
+    ``map162`` matches it at 64 and uses cutoff 6 at 128, with tile 16
+    for private tapes and dual tile 32 (``bkt_m32``) for shared tapes.
+    """
+    if rows_cap not in SPEC_BUCKETS:
+        raise ValueError(f"unsupported speculative rows_cap: {rows_cap!r}")
+    if moe_mode not in MOE_MODES:
+        raise ValueError(f"unsupported moe_mode: {moe_mode!r}")
+    if not nv:
+        tile = 16 if nax_mxfp8 else 8
+        return (tile, False, 0, "k128" if nax_mxfp8 else "t8")
+    if moe_mode == "scalar" or rows_cap in (16, 32):
+        return (8, False, 0, "t8")
+    if moe_mode == "bf16_nax" or rows_cap == 64:
+        tile, l_cut, variant = 16, 4, "bkt"
+    elif shared:
+        tile, l_cut, variant = 32, 6, "bkt_m32"
+    else:
+        tile, l_cut, variant = 16, 6, "bkt"
+    validate_l_cut(l_cut)
+    validate_moe_hybrid_launch(moe_mode, tile, hybrid=True, l_cut=l_cut, variant=variant)
+    return (tile, True, l_cut, variant)
+
+
+def validate_moe_hybrid_launch(moe_mode: str, tile: int, *, hybrid: bool, l_cut: int,
+                               variant: str) -> None:
+    """Check the scalar fallback or the router tile, kernel variant and cutoff."""
+    if moe_mode not in MOE_MODES:
+        raise ValueError(f"unsupported moe_mode: {moe_mode!r}")
+    if (tile, hybrid, l_cut, variant) == (8, False, 0, "t8"):
+        return
+    if moe_mode == "bf16_nax":
+        if tile != 16:
+            raise ValueError(f"bf16_nax must lock tile=16, got tile={tile}")
+        expected_variant = "bkt" if hybrid else ""
+        if variant != expected_variant:
+            raise ValueError(f"bf16_nax variant {variant!r} disagrees with hybrid={hybrid}")
+    elif moe_mode == "map162":
+        variant_tiles = {"m16": 16, "m32": 32, "bkt": 16, "bkt_m32": 32}
+        if variant not in variant_tiles:
+            raise ValueError(f"unsupported map162 variant: {variant!r}")
+        if variant_tiles[variant] != tile:
+            raise ValueError(
+                f"router tile {tile} disagrees with kernel variant {variant!r} "
+                f"(expects tile={variant_tiles[variant]})"
+            )
+        if hybrid != variant.startswith("bkt"):
+            raise ValueError(f"hybrid={hybrid} disagrees with map162 variant {variant!r}")
+    if hybrid:
+        validate_l_cut(l_cut)
+    elif l_cut != 0:
+        raise ValueError(f"non-hybrid launch must set l_cut=0, got {l_cut}")
+
+
+def moe_hybrid_kernel_name(moe_mode: str, variant: str, part: str) -> str:
+    """Return the unprefixed launch name (without 'ms_') for an S1 MoE kernel."""
+    if part not in ("gate", "down"):
+        raise ValueError(f"unsupported stage part: {part!r}")
+    if moe_mode == "bf16_nax":
+        if variant == "bkt":
+            return f"s1_bf16_bkt_{part}"
+        if variant == "":
+            return f"s1_bf16_{part}"
+        raise ValueError(f"unsupported bf16_nax variant: {variant!r}")
+    if moe_mode == "map162":
+        if variant in ("m16", "m32", "bkt", "bkt_m32"):
+            return f"s1_map_{variant}_{part}"
+        raise ValueError(f"unsupported map162 variant: {variant!r}")
+    raise ValueError(f"S1 kernel name requested for non-S1 moe_mode: {moe_mode!r}")
+
+
+@cache
+def build_map162_tables():
+    """Return the 162 rounded E2M1 magnitude maps and their (scale,max) IDs."""
+    import numpy as np
+
+    codes = np.arange(127)
+    scales = (8*(codes >= 8) + (codes & 7)) << np.maximum(codes//8 - 1, 0)
+    d, g = np.tril_indices(127)
+    d, g = d[1:], g[1:]  # A zero maximum uses the all-zero row.
+    den = 12 * scales[d, None]
+    q, rem = divmod(127 * scales[g, None] * np.array([0, 1, 2, 3, 4, 6, 8, 12]), den)
+    rounded = q + ((2*rem > den) | ((2*rem == den) & ((q & 1) != 0)))
+    rows, inverse = np.unique(rounded, axis=0, return_inverse=True)
+    assert rows.shape == (162, 8)
+    ids = np.zeros((127, 127), np.uint8)
+    ids[g, d] = inverse.ravel()
+    rows = rows.astype(np.uint8)
+    rows.flags.writeable = ids.flags.writeable = False
+    return rows, ids
+
+
+def moe_s1_hybrid_source(c, moe_mode: str) -> str:
+    """Emit S1 NVFP4 MoE kernels (hybrid small/large bucketing) for bf16_nax or map162.
+
+    For ``scalar``, returns an empty string. For ``bf16_nax``, emits zero
+    occurrences of the identifier ``map162``.
+    """
+    del c  # Geometry constants (D, F, MRUNS) come from the MSL header.
+    if moe_mode not in MOE_MODES:
+        raise ValueError(f"unsupported moe_mode: {moe_mode!r}")
+    if moe_mode == "scalar":
+        return ""
+    mapped = moe_mode == "map162"
+    kernels = [_S1_ACTIVATE_AND_HYBRID_COMMON]
+    if mapped:
+        pairs = build_map162_tables()[0].view("<u4")
+        values = ",".join(f"uint2({x}u,{y}u)" for x, y in pairs)
+        kernels.append(f"constant uint2 MAP162[162]={{{values}}};\n")
+        kernels.append(_MAP162_HELPERS)
+        variants = (
+            ("map_m16", 16, False),
+            ("map_m32", 32, False),
+            ("map_bkt", 16, True),
+            ("map_bkt_m32", 32, True),
+        )
+        dtype, acc = "int8_t", "int32_t"
+    else:
+        kernels.append(_BF16_WEIGHTS)
+        variants = (
+            ("bf16", 16, False),
+            ("bf16_bkt", 16, True),
+        )
+        dtype, acc = "bfloat", "float"
+
+    projection = _S1_PROJECT.replace(
+        "ACTIVATIONS", "a.moe_q" if mapped else "(Gate ? a.features : a.hidden)")
+    scale = "outer[row+n]*a.moe_sx[src]" if mapped else "outer[e]/2688.f"
+    kernels.append(projection.replace("GAIN", scale))
+
+    for stage, gate, k, n in (("gate", "true", "D", "2*F"), ("down", "false", "F", "D")):
+        if mapped:
+            kernels.append(f"""
+kernel void ms_pack_map162_{stage}(device const uchar *s [[buffer(0)]],FP(outer,1),
+        device const uchar *pairs [[buffer(2)]],device uchar *idx [[buffer(3)]],
+        device float *beta [[buffer(4)]],GRID) {{
+    map_row<{k},{n}>(s,outer,pairs,idx,beta,g.x,tid);
+}}
+kernel void ms_q_map_a8_{stage}(BASE,GRID) {{
+    if(g.y>=ctl.live*{1 if stage == 'gate' else 8}u) return;
+    threadgroup float v[{k}],tmp[8];
+    quantize_s1<{gate}>(a,g.y,tid,v,tmp);
+}}
+""")
+        kernels.append(f"""
+kernel void ms_nvfp4_bucket_{stage}(EXPERT) {{
+    if(g.y>=a.ns[0]) return;
+    uint3 pos=g;
+    pos.y=a.small[g.y];
+    nvfp4<{gate}>(a,z,w,scales,outer,pos,tid);
+}}
+""")
+        for variant, tile, bucketed in variants:
+            select = """
+    if(g.y>=a.nl[0]) return;
+    pos.y=a.large[g.y];""" if bucketed else ""
+            kernels.append(f"""
+kernel void ms_s1_{variant}_{stage}(EXPERT) {{
+    uint3 pos=g;{select}
+    alignas(16) threadgroup {dtype} xs[{tile}*64],ws[64*64];
+    s1_project<{gate},{str(tile == 32).lower()},{dtype},{acc}>(a,w,scales,outer,pos,tid,xs,ws);
+}}
+""")
+    return "".join(kernels)
+
+
+_S1_ACTIVATE_AND_HYBRID_COMMON = r"""
+template<uint L_CUT>
+inline void classify_runs(device Arena &a,uint tid) {
+    static_assert(L_CUT>=1u && L_CUT<=8u);
+    static_assert(MRUNS<=256u);
+    uint n_runs=a.n_runs[0];
+    if(!tid) {
+        uint ns=0,nl=0;
+        for(uint i=0;i<n_runs;i++) {
+            if(a.run_len[i]<=L_CUT) a.small[ns++]=i;
+            else a.large[nl++]=i;
+        }
+        a.ns[0]=ns;
+        a.nl[0]=nl;
+    }
+    for(uint i=tid;i<n_runs;i+=256u) {
+        uint start=a.run_start[i], len=a.run_len[i];
+        uint large=uint(len>L_CUT);
+        for(uint j=0;j<len;j++) a.is_nax[start+j]=large;
+    }
+}
+kernel void ms_classify_runs_l4(BASE,GRID) { classify_runs<4u>(a,tid); }
+kernel void ms_classify_runs_l6(BASE,GRID) { classify_runs<6u>(a,tid); }
+kernel void ms_classify_runs_l8(BASE,GRID) { classify_runs<8u>(a,tid); }
+
+kernel void ms_activate_gu_interleaved(BASE,GRID) {
+    uint i=g.x*256+tid;
+    if(g.y>=ctl.live*8 || i>=F) return;
+    uint j=g.y*2*F+i;
+    a.hidden[g.y*F+i]=activate(float(a.gu[j]),float(a.gu[j+F]),true);
+}
+kernel void ms_activate_gu_masked(BASE,GRID) {
+    uint i=g.x*256+tid;
+    if(g.y>=ctl.live*8 || i>=F || !a.is_nax[g.y]) return;
+    uint j=g.y*2*F+i;
+    a.hidden[g.y*F+i]=activate(float(a.gu[j]),float(a.gu[j+F]),true);
+}
+"""
+
+
+_BF16_WEIGHTS = r"""
+constant float E2M1_VAL[16]={0,.5f,1,1.5f,2,3,4,6,-0.f,-.5f,-1,-1.5f,-2,-3,-4,-6};
+inline void stage_weights(device const uint *w,device const uchar *s,ulong wp,threadgroup bfloat *dst) {
+    float factor=e4m3(uint(s[wp/16])).x;
+    uint w0=w[wp/8], w1=w[wp/8+1];
+    #pragma unroll
+    for(uint j=0;j<8;j++) {
+        dst[j]=bfloat(E2M1_VAL[(w0>>(4*j))&15]*factor);
+        dst[8+j]=bfloat(E2M1_VAL[(w1>>(4*j))&15]*factor);
+    }
+}
+"""
+
+
+_MAP162_HELPERS = r"""
+template<uint K,uint N>
+inline void map_row(device const uchar *s,device const float *outer,device const uchar *pairs,
+                    device uchar *idx,device float *beta,uint row,uint lane) {
+    uint base=row*(K/16),d=0;
+    for(uint g=lane;g<K/16;g+=32) d=max(d,uint(s[base+g]));
+    d=simd_max(d);
+    if(!lane) beta[row]=d>=127 ? NAN : (6.f*e4m3(d).x/127.f)*(outer[row/N]/2688.f);
+    for(uint g=lane;g<K/16;g+=32) {
+        idx[base+g]=(d && d<127 && uint(s[base+g])<127) ? pairs[uint(s[base+g])*127+d] : 0;
+    }
+}
+inline uint map_four(uint w,uint2 pair) {
+    uint v=0;
+    #pragma unroll
+    for(uint j=0;j<4;j++) {
+        uint c=(w>>(4*j))&15u;
+        uint wl=(c&4u) ? pair.y : pair.x;
+        uint mag=(wl>>((c&3u)<<3))&255u,neg=c>>3;
+        int q=(int(mag)^-int(neg))+int(neg);
+        v|=(uint(q)&255u)<<(8*j);
+    }
+    return v;
+}
+inline void stage_weights(device const uint *w,device const uchar *s,ulong wp,threadgroup int8_t *out) {
+    uint2 pair=MAP162[s[wp/16]];
+    uint w0=w[wp/8], w1=w[wp/8+1];
+    auto dst=reinterpret_cast<threadgroup uint*>(out);
+    dst[0]=map_four(w0,pair);
+    dst[1]=map_four(w0>>16,pair);
+    dst[2]=map_four(w1,pair);
+    dst[3]=map_four(w1>>16,pair);
+}
+template<bool Gate>
+inline void quantize_s1(device Arena &a,uint row,uint tid,threadgroup float *v,threadgroup float *tmp) {
+    constexpr uint K=Gate ? D : F;
+    auto x=Gate ? a.features : a.hidden;
+    uint off=row*K;
+    float peak=0;
+    for(uint j=4*tid;j<K;j+=1024) {
+        float4 t=load4(x+off+j);
+        for(uint b=0;b<4;b++) {
+            v[j+b]=t[b];
+            peak=fmax_nan(peak,abs(t[b]));
+        }
+    }
+    float high=simd_max(finite_bits(peak) ? peak : INFINITY);
+    if(!(tid&31)) tmp[tid/32]=high;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float scale=simd_max(tmp[tid%8])/127.f;
+    if(!tid) a.moe_sx[row]=scale;
+    for(uint j=tid;j<K;j+=256)
+        a.moe_q[off+j]=scale>0 && finite_bits(scale) ? int8_t(rint(v[j]/scale)) : int8_t(0);
+}
+"""
+
+
+_S1_PROJECT = r"""
+// Eight SIMD groups share a 64-column panel. Each thread decodes one
+// group of 16 weights and stages four channels per 16 activation rows.
+template<bool Gate,bool Dual,typename T,typename Acc>
+inline void s1_project(device Arena &a,device const uint *w,device const uchar *s,
+                       device const float *outer,uint3 g,uint tid,threadgroup T *xs,threadgroup T *ws) {
+    if(g.y>=a.n_runs[0]) return;
+    constexpr uint K=Gate ? D : F, N=Gate ? 2*F : D;
+    uint start=a.run_start[g.y],len=a.run_len[g.y],e=a.run_expert[g.y],row=e*N+64*g.x;
+    if(!len) return;
+    constexpr auto mac=matmul2d_descriptor(16,64,32,false,true,false,
+                                            matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<mac,execution_simdgroups<8>> op_mac;
+    using L=decltype(tensor(xs,dextents<int,2>{32,16},array<int,2>{1,64}));
+    using R=decltype(tensor(ws,dextents<int,2>{32,64},array<int,2>{1,64}));
+    auto acc0=op_mac.template get_destination_cooperative_tensor<L,R,Acc>();
+    auto acc1=op_mac.template get_destination_cooperative_tensor<L,R,Acc>();
+    #pragma unroll
+    for(int j=0;j<acc0.get_capacity();j++) if(acc0.is_valid_element(j)) {
+        acc0[j]=0;
+        if constexpr(Dual) acc1[j]=0;
+    }
+    auto x=ACTIVATIONS;
+    uint xm=tid/16, xh=(tid%16)*4;
+    uint wn=tid/4, wb=(tid%4)*16;
+    for(uint k=0;k<K;k+=64) {
+        #pragma unroll
+        for(uint tile=0;tile<(Dual ? 2u : 1u);tile++) {
+            uint rm=tile*16+xm;
+            uint src=Gate ? a.lhs[start+min(rm,len-1)] : start+min(rm,len-1);
+            #pragma unroll
+            for(uint j=0;j<4;j++)
+                xs[rm*64+xh+j]=rm>=len ? T(0) : T(x[src*K+k+xh+j]);
+        }
+        stage_weights(w,s,ulong(row+wn)*K+k+wb,ws+wn*64+wb);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto x0=tensor(xs,dextents<int,2>{32,16},array<int,2>{1,64});
+        auto x1=tensor(xs+32,dextents<int,2>{32,16},array<int,2>{1,64});
+        auto wt0=tensor(ws,dextents<int,2>{32,64},array<int,2>{1,64});
+        auto wt1=tensor(ws+32,dextents<int,2>{32,64},array<int,2>{1,64});
+        op_mac.run(x0,wt0,acc0);
+        op_mac.run(x1,wt1,acc0);
+        if constexpr(Dual) {
+            auto x2=tensor(xs+1024,dextents<int,2>{32,16},array<int,2>{1,64});
+            auto x3=tensor(xs+1056,dextents<int,2>{32,16},array<int,2>{1,64});
+            op_mac.run(x2,wt0,acc1);
+            op_mac.run(x3,wt1,acc1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for(uint tile=0;tile<(Dual ? 2u : 1u);tile++) {
+        #pragma unroll
+        for(int j=0;j<acc0.get_capacity();j++) if(acc0.is_valid_element(j)) {
+            auto ix=acc0.get_multidimensional_index(j);
+            uint m=uint(ix[1])+16*tile, n=uint(ix[0]);
+            if(m<len) {
+                [[maybe_unused]] uint src=Gate ? a.lhs[start+m] : start+m;
+                Acc raw=tile ? acc1[j] : acc0[j];
+                float v=float(raw);
+                v*=GAIN;
+                uint dst=(start+m)*N+64*g.x+n;
+                if(Gate) a.gu[dst]=bfloat(v);
+                else a.projected[dst]=bfloat(v);
+            }
+        }
+    }
+}
+"""
+
+
+__all__ = [
+    "HYBRID_L_CUT_CHOICES",
+    "HYBRID_L_CUT_MAX",
+    "MOE_MODES",
+    "MRUNS",
+    "SPEC_BUCKETS",
+    "SPEC_WIPE_BYTES",
+    "SPEC_WIPE_STRUCT",
+    "build_map162_tables",
+    "moe_hybrid_arena_fields",
+    "moe_hybrid_kernel_name",
+    "moe_hybrid_policy",
+    "moe_s1_hybrid_source",
+    "prefix_copy_msl",
+    "slots_to_dst_mask",
+    "validate_l_cut",
+    "validate_moe_hybrid_launch",
+    "validate_prefix_copy_dst_mask",
+]

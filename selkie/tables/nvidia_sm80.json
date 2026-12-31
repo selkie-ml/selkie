@@ -1,0 +1,149 @@
+{
+  "version": 4,
+  "arch": "sm80",
+  "has_pdl": false,
+  "bf16_tensor_cores": true,
+  "fp8_tensor_cores": false,
+  "fp4_tensor_cores": false,
+  "has_tma": false,
+  "has_cp_async": true,
+  "warp_size": 32,
+  "max_threads": 1024,
+  "max_vgprs": 255,
+  "max_bindings": 64,
+  "shared_bytes": 163840,
+  "shared_pool_bytes": 167936,
+  "max_warps_per_core": 64,
+  "fp32_lanes": 64,
+  "tf32_tops": 156.0,
+  "mma_shapes": {
+    "s8": [16, 8, 32],
+    "bf16": [16, 8, 16],
+    "fp16": [16, 8, 16]
+  },
+  "profiles": {
+    "a100_sm80": {
+      "cores": 108,
+      "ram_gib": 40,
+      "l2_mib": 40,
+      "dram_read_gbs": 1400.0,
+      "dram_write_gbs": 1300.0,
+      "dram_rw_gbs": 1350.0,
+      "l2_gbs": 3900.0,
+      "alu_f32_tops": 18.0,
+      "bw_coh_1tg_gbs": 32.0,
+      "issue_us": 0.35,
+      "serial_drain_us": 1.20,
+      "graph_us": 1.00,
+      "event_us": 0.50,
+      "matrix_tops": {
+        "s8_16x64x256": 360.0,
+        "s8_32x64x128": 380.0,
+        "bf16_32x64x128": 205.0,
+        "s8_16x8x32": 380.0,
+        "bf16_16x8x16": 205.0,
+        "fp16_16x8x16": 205.0
+      },
+      "flash_splits": [16, 32],
+      "proj6_splits": [1, 2, 4],
+      "o_proj_splits": [1, 2, 4, 8],
+      "projection_splits": [[4, 8], [4, 4], [2, 4], [2, 2], [1, 1]],
+      "model_defaults": {
+        "sparse_moe_decode": [4, 8],
+        "draft": [2, 4],
+        "llama3_8b": [4, 8],
+        "qwen3_30b_a3b": [4, 8],
+        "qwen4_35b_a3b": [4, 8]
+      },
+      "recommended_codecs": {
+        "sparse_moe_decode": "nvfp4",
+        "draft": "w8a8",
+        "llama3_8b": "bf16",
+        "qwen3_30b_a3b": "q4_g64",
+        "qwen4_35b_a3b": "q4_g64"
+      }
+    },
+    "a100_40gb_sm80": {
+      "cores": 108,
+      "ram_gib": 40,
+      "l2_mib": 40,
+      "dram_read_gbs": 1400.0,
+      "dram_write_gbs": 1300.0,
+      "dram_rw_gbs": 1350.0,
+      "l2_gbs": 3900.0,
+      "alu_f32_tops": 18.0,
+      "bw_coh_1tg_gbs": 32.0,
+      "issue_us": 0.35,
+      "serial_drain_us": 1.20,
+      "graph_us": 1.00,
+      "event_us": 0.50,
+      "matrix_tops": {
+        "s8_16x64x256": 360.0,
+        "s8_32x64x128": 380.0,
+        "bf16_32x64x128": 205.0,
+        "s8_16x8x32": 380.0,
+        "bf16_16x8x16": 205.0,
+        "fp16_16x8x16": 205.0
+      },
+      "flash_splits": [16, 32],
+      "proj6_splits": [1, 2, 4],
+      "o_proj_splits": [1, 2, 4, 8],
+      "projection_splits": [[4, 8], [4, 4], [2, 4], [2, 2], [1, 1]],
+      "model_defaults": {
+        "sparse_moe_decode": [4, 8],
+        "draft": [2, 4],
+        "llama3_8b": [4, 8],
+        "qwen3_30b_a3b": [4, 8],
+        "qwen4_35b_a3b": [4, 8]
+      },
+      "recommended_codecs": {
+        "sparse_moe_decode": "nvfp4",
+        "draft": "w8a8",
+        "llama3_8b": "bf16",
+        "qwen3_30b_a3b": "q4_g64",
+        "qwen4_35b_a3b": "q4_g64"
+      }
+    },
+    "a100_80gb_sm80": {
+      "cores": 108,
+      "ram_gib": 80,
+      "l2_mib": 40,
+      "dram_read_gbs": 1750.0,
+      "dram_write_gbs": 1620.0,
+      "dram_rw_gbs": 1680.0,
+      "l2_gbs": 4100.0,
+      "alu_f32_tops": 18.0,
+      "bw_coh_1tg_gbs": 32.0,
+      "issue_us": 0.35,
+      "serial_drain_us": 1.20,
+      "graph_us": 1.00,
+      "event_us": 0.50,
+      "matrix_tops": {
+        "s8_16x64x256": 360.0,
+        "s8_32x64x128": 380.0,
+        "bf16_32x64x128": 205.0,
+        "s8_16x8x32": 380.0,
+        "bf16_16x8x16": 205.0,
+        "fp16_16x8x16": 205.0
+      },
+      "flash_splits": [16, 32],
+      "proj6_splits": [1, 2, 4],
+      "o_proj_splits": [1, 2, 4, 8],
+      "projection_splits": [[4, 8], [4, 4], [2, 4], [2, 2], [1, 1]],
+      "model_defaults": {
+        "sparse_moe_decode": [4, 8],
+        "draft": [2, 4],
+        "llama3_8b": [4, 8],
+        "qwen3_30b_a3b": [4, 8],
+        "qwen4_35b_a3b": [4, 8]
+      },
+      "recommended_codecs": {
+        "sparse_moe_decode": "nvfp4",
+        "draft": "w8a8",
+        "llama3_8b": "bf16",
+        "qwen3_30b_a3b": "q4_g64",
+        "qwen4_35b_a3b": "q4_g64"
+      }
+    }
+  }
+}

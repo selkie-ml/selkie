@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "platform": "google_tpu",
+  "skus": [
+    {
+      "id": "tpu_v4",
+      "vendor": "Google",
+      "display_name": "TPU v4",
+      "arch": "v4",
+      "aliases": [
+        "v4",
+        "Google TPU v4"
+      ],
+      "compute_units": 2,
+      "memory_gib": 32,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 1020.0, "sigma_log": 0.19, "spec_ceiling": 1200.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 960.0, "sigma_log": 0.19, "spec_ceiling": 1200.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 984.0, "sigma_log": 0.19, "spec_ceiling": 1200.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 192.5, "sigma_log": 0.19, "spec_ceiling": 275.0, "unit": "TOPS"},
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "tc_topology": "2 TC x 4x128x128",
+        "mxu_dim": 128,
+        "mxus_per_core": 4,
+        "chip_bw_gbs": 1200
+      }
+    },
+    {
+      "id": "tpu_v5e",
+      "vendor": "Google",
+      "display_name": "TPU v5e",
+      "arch": "v5e",
+      "aliases": [
+        "v5e",
+        "Google TPU v5e"
+      ],
+      "compute_units": 1,
+      "memory_gib": 16,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 682.46, "sigma_log": 0.19, "spec_ceiling": 819.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 603.33, "sigma_log": 0.19, "spec_ceiling": 819.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 637.95, "sigma_log": 0.19, "spec_ceiling": 819.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 117.52, "sigma_log": 0.19, "spec_ceiling": 197.0, "unit": "TOPS"},
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "tc_topology": "1 TC x 4x128x128",
+        "mxu_dim": 128,
+        "mxus_per_core": 4,
+        "chip_bw_gbs": 819
+      }
+    },
+    {
+      "id": "tpu_v5p",
+      "vendor": "Google",
+      "display_name": "TPU v5p",
+      "arch": "v5p",
+      "aliases": [
+        "v5p",
+        "Google TPU v5p"
+      ],
+      "compute_units": 2,
+      "memory_gib": 95,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 2350.25, "sigma_log": 0.19, "spec_ceiling": 2765.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 2212.0, "sigma_log": 0.19, "spec_ceiling": 2765.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 2267.3, "sigma_log": 0.19, "spec_ceiling": 2765.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 321.3, "sigma_log": 0.19, "spec_ceiling": 459.0, "unit": "TOPS"},
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "tc_topology": "2 TC x 4x128x128",
+        "mxu_dim": 128,
+        "mxus_per_core": 4,
+        "chip_bw_gbs": 2765
+      }
+    },
+    {
+      "id": "tpu_v6e",
+      "vendor": "Google",
+      "display_name": "TPU v6e Trillium",
+      "arch": "v6e",
+      "aliases": [
+        "v6e",
+        "Google TPU v6e",
+        "Trillium",
+        "TPU v6e"
+      ],
+      "compute_units": 1,
+      "memory_gib": 31.25,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 1380.0, "sigma_log": 0.19, "spec_ceiling": 1638.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 1220.0, "sigma_log": 0.19, "spec_ceiling": 1638.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 1290.0, "sigma_log": 0.19, "spec_ceiling": 1638.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 610.0, "sigma_log": 0.19, "spec_ceiling": 918.0, "unit": "TOPS"},
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "tc_topology": "1 TC x 2x256x256",
+        "mxu_dim": 256,
+        "mxus_per_core": 2,
+        "chip_bw_gbs": 1638
+      }
+    }
+  ]
+}

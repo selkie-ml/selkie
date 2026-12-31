@@ -1,0 +1,1477 @@
+{
+  "schema_version": 1,
+  "platform": "apple_silicon",
+  "skus": [
+    {
+      "id": "m1_7c",
+      "vendor": "Apple",
+      "display_name": "Apple M1 7c",
+      "arch": "apple7",
+      "aliases": [
+        "M1 7c"
+      ],
+      "compute_units": 7,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 57.8, "sigma_log": 0.24, "spec_ceiling": 68.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 54.4, "sigma_log": 0.24, "spec_ceiling": 68.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 55.76, "sigma_log": 0.24, "spec_ceiling": 68.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 68,
+        "binned": true
+      }
+    },
+    {
+      "id": "m1_8c",
+      "vendor": "Apple",
+      "display_name": "Apple M1 8c",
+      "arch": "apple7",
+      "aliases": [
+        "M1 8c",
+        "M1",
+        "Apple M1"
+      ],
+      "compute_units": 8,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 57.8, "sigma_log": 0.19, "spec_ceiling": 68.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 54.4, "sigma_log": 0.19, "spec_ceiling": 68.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 55.76, "sigma_log": 0.19, "spec_ceiling": 68.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 68
+      }
+    },
+    {
+      "id": "m1_pro_14c",
+      "vendor": "Apple",
+      "display_name": "Apple M1 Pro 14c",
+      "arch": "apple7",
+      "aliases": [
+        "M1 Pro 14c"
+      ],
+      "compute_units": 14,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 170.0, "sigma_log": 0.24, "spec_ceiling": 200.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 160.0, "sigma_log": 0.24, "spec_ceiling": 200.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 164.0, "sigma_log": 0.24, "spec_ceiling": 200.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 200,
+        "binned": true
+      }
+    },
+    {
+      "id": "m1_pro_16c",
+      "vendor": "Apple",
+      "display_name": "Apple M1 Pro 16c",
+      "arch": "apple7",
+      "aliases": [
+        "M1 Pro 16c",
+        "M1 Pro",
+        "Apple M1 Pro"
+      ],
+      "compute_units": 16,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 170.0, "sigma_log": 0.19, "spec_ceiling": 200.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 160.0, "sigma_log": 0.19, "spec_ceiling": 200.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 164.0, "sigma_log": 0.19, "spec_ceiling": 200.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 200
+      }
+    },
+    {
+      "id": "m1_max_24c",
+      "vendor": "Apple",
+      "display_name": "Apple M1 Max 24c",
+      "arch": "apple7",
+      "aliases": [
+        "M1 Max 24c"
+      ],
+      "compute_units": 24,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 340.0, "sigma_log": 0.24, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 320.0, "sigma_log": 0.24, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 328.0, "sigma_log": 0.24, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 400,
+        "binned": true
+      }
+    },
+    {
+      "id": "m1_max_32c",
+      "vendor": "Apple",
+      "display_name": "Apple M1 Max 32c",
+      "arch": "apple7",
+      "aliases": [
+        "M1 Max 32c",
+        "M1 Max",
+        "Apple M1 Max"
+      ],
+      "compute_units": 32,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 340.0, "sigma_log": 0.19, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 320.0, "sigma_log": 0.19, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 328.0, "sigma_log": 0.19, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 400
+      }
+    },
+    {
+      "id": "m1_ultra_48c",
+      "vendor": "Apple",
+      "display_name": "Apple M1 Ultra 48c",
+      "arch": "apple7",
+      "aliases": [
+        "M1 Ultra 48c"
+      ],
+      "compute_units": 48,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 680.0, "sigma_log": 0.24, "spec_ceiling": 800.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 640.0, "sigma_log": 0.24, "spec_ceiling": 800.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 656.0, "sigma_log": 0.24, "spec_ceiling": 800.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 2,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 32,
+        "chip_bw_gbs": 800,
+        "binned": true
+      }
+    },
+    {
+      "id": "m1_ultra_64c",
+      "vendor": "Apple",
+      "display_name": "Apple M1 Ultra 64c",
+      "arch": "apple7",
+      "aliases": [
+        "M1 Ultra 64c",
+        "M1 Ultra",
+        "Apple M1 Ultra"
+      ],
+      "compute_units": 64,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 680.0, "sigma_log": 0.19, "spec_ceiling": 800.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 640.0, "sigma_log": 0.19, "spec_ceiling": 800.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 656.0, "sigma_log": 0.19, "spec_ceiling": 800.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 2,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 32,
+        "chip_bw_gbs": 800
+      }
+    },
+    {
+      "id": "m2_8c",
+      "vendor": "Apple",
+      "display_name": "Apple M2 8c",
+      "arch": "apple8",
+      "aliases": [
+        "M2 8c"
+      ],
+      "compute_units": 8,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 85.0, "sigma_log": 0.24, "spec_ceiling": 100.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 80.0, "sigma_log": 0.24, "spec_ceiling": 100.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 82.0, "sigma_log": 0.24, "spec_ceiling": 100.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 100,
+        "binned": true
+      }
+    },
+    {
+      "id": "m2_10c",
+      "vendor": "Apple",
+      "display_name": "Apple M2 10c",
+      "arch": "apple8",
+      "aliases": [
+        "M2 10c",
+        "M2",
+        "Apple M2"
+      ],
+      "compute_units": 10,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 85.0, "sigma_log": 0.19, "spec_ceiling": 100.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 80.0, "sigma_log": 0.19, "spec_ceiling": 100.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 82.0, "sigma_log": 0.19, "spec_ceiling": 100.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 100
+      }
+    },
+    {
+      "id": "m2_pro_16c",
+      "vendor": "Apple",
+      "display_name": "Apple M2 Pro 16c",
+      "arch": "apple8",
+      "aliases": [
+        "M2 Pro 16c"
+      ],
+      "compute_units": 16,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 170.0, "sigma_log": 0.24, "spec_ceiling": 200.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 160.0, "sigma_log": 0.24, "spec_ceiling": 200.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 164.0, "sigma_log": 0.24, "spec_ceiling": 200.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 200,
+        "binned": true
+      }
+    },
+    {
+      "id": "m2_pro_19c",
+      "vendor": "Apple",
+      "display_name": "Apple M2 Pro 19c",
+      "arch": "apple8",
+      "aliases": [
+        "M2 Pro 19c",
+        "M2 Pro",
+        "Apple M2 Pro"
+      ],
+      "compute_units": 19,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 170.0, "sigma_log": 0.19, "spec_ceiling": 200.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 160.0, "sigma_log": 0.19, "spec_ceiling": 200.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 164.0, "sigma_log": 0.19, "spec_ceiling": 200.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 200
+      }
+    },
+    {
+      "id": "m2_max_30c",
+      "vendor": "Apple",
+      "display_name": "Apple M2 Max 30c",
+      "arch": "apple8",
+      "aliases": [
+        "M2 Max 30c"
+      ],
+      "compute_units": 30,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 340.0, "sigma_log": 0.24, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 320.0, "sigma_log": 0.24, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 328.0, "sigma_log": 0.24, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 400,
+        "binned": true
+      }
+    },
+    {
+      "id": "m2_max_38c",
+      "vendor": "Apple",
+      "display_name": "Apple M2 Max 38c",
+      "arch": "apple8",
+      "aliases": [
+        "M2 Max 38c",
+        "M2 Max",
+        "Apple M2 Max"
+      ],
+      "compute_units": 38,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 340.0, "sigma_log": 0.19, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 320.0, "sigma_log": 0.19, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 328.0, "sigma_log": 0.19, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 400
+      }
+    },
+    {
+      "id": "m2_ultra_60c",
+      "vendor": "Apple",
+      "display_name": "Apple M2 Ultra 60c",
+      "arch": "apple8",
+      "aliases": [
+        "M2 Ultra 60c"
+      ],
+      "compute_units": 60,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 680.0, "sigma_log": 0.24, "spec_ceiling": 800.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 640.0, "sigma_log": 0.24, "spec_ceiling": 800.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 656.0, "sigma_log": 0.24, "spec_ceiling": 800.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 2,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 32,
+        "chip_bw_gbs": 800,
+        "binned": true
+      }
+    },
+    {
+      "id": "m2_ultra_76c",
+      "vendor": "Apple",
+      "display_name": "Apple M2 Ultra 76c",
+      "arch": "apple8",
+      "aliases": [
+        "M2 Ultra 76c",
+        "M2 Ultra",
+        "Apple M2 Ultra"
+      ],
+      "compute_units": 76,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 680.0, "sigma_log": 0.19, "spec_ceiling": 800.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 640.0, "sigma_log": 0.19, "spec_ceiling": 800.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 656.0, "sigma_log": 0.19, "spec_ceiling": 800.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 2,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 32,
+        "chip_bw_gbs": 800
+      }
+    },
+    {
+      "id": "m3_8c",
+      "vendor": "Apple",
+      "display_name": "Apple M3 8c",
+      "arch": "apple9",
+      "aliases": [
+        "M3 8c"
+      ],
+      "compute_units": 8,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 85.0, "sigma_log": 0.24, "spec_ceiling": 100.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 80.0, "sigma_log": 0.24, "spec_ceiling": 100.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 82.0, "sigma_log": 0.24, "spec_ceiling": 100.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 100,
+        "binned": true
+      }
+    },
+    {
+      "id": "m3_10c",
+      "vendor": "Apple",
+      "display_name": "Apple M3 10c",
+      "arch": "apple9",
+      "aliases": [
+        "M3 10c",
+        "M3",
+        "Apple M3"
+      ],
+      "compute_units": 10,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 85.0, "sigma_log": 0.19, "spec_ceiling": 100.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 80.0, "sigma_log": 0.19, "spec_ceiling": 100.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 82.0, "sigma_log": 0.19, "spec_ceiling": 100.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 100
+      }
+    },
+    {
+      "id": "m3_pro_14c",
+      "vendor": "Apple",
+      "display_name": "Apple M3 Pro 14c",
+      "arch": "apple9",
+      "aliases": [
+        "M3 Pro 14c"
+      ],
+      "compute_units": 14,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 127.5, "sigma_log": 0.24, "spec_ceiling": 150.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 120.0, "sigma_log": 0.24, "spec_ceiling": 150.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 123.0, "sigma_log": 0.24, "spec_ceiling": 150.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 150,
+        "binned": true
+      }
+    },
+    {
+      "id": "m3_pro_18c",
+      "vendor": "Apple",
+      "display_name": "Apple M3 Pro 18c",
+      "arch": "apple9",
+      "aliases": [
+        "M3 Pro 18c",
+        "M3 Pro",
+        "Apple M3 Pro"
+      ],
+      "compute_units": 18,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 127.5, "sigma_log": 0.19, "spec_ceiling": 150.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 120.0, "sigma_log": 0.19, "spec_ceiling": 150.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 123.0, "sigma_log": 0.19, "spec_ceiling": 150.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 150
+      }
+    },
+    {
+      "id": "m3_max_30c",
+      "vendor": "Apple",
+      "display_name": "Apple M3 Max 30c",
+      "arch": "apple9",
+      "aliases": [
+        "M3 Max 30c"
+      ],
+      "compute_units": 30,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 255.0, "sigma_log": 0.24, "spec_ceiling": 300.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 240.0, "sigma_log": 0.24, "spec_ceiling": 300.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 246.0, "sigma_log": 0.24, "spec_ceiling": 300.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 300,
+        "binned": true
+      }
+    },
+    {
+      "id": "m3_max_40c",
+      "vendor": "Apple",
+      "display_name": "Apple M3 Max 40c",
+      "arch": "apple9",
+      "aliases": [
+        "M3 Max 40c",
+        "M3 Max",
+        "Apple M3 Max"
+      ],
+      "compute_units": 40,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 340.0, "sigma_log": 0.19, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 320.0, "sigma_log": 0.19, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 328.0, "sigma_log": 0.19, "spec_ceiling": 400.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 16,
+        "chip_bw_gbs": 400
+      }
+    },
+    {
+      "id": "m3_ultra_60c",
+      "vendor": "Apple",
+      "display_name": "Apple M3 Ultra 60c",
+      "arch": "apple9",
+      "aliases": [
+        "M3 Ultra 60c"
+      ],
+      "compute_units": 60,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 696.15, "sigma_log": 0.24, "spec_ceiling": 819.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 655.2, "sigma_log": 0.24, "spec_ceiling": 819.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 671.58, "sigma_log": 0.24, "spec_ceiling": 819.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 2,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 32,
+        "chip_bw_gbs": 819,
+        "binned": true
+      }
+    },
+    {
+      "id": "m3_ultra_80c",
+      "vendor": "Apple",
+      "display_name": "Apple M3 Ultra 80c",
+      "arch": "apple9",
+      "aliases": [
+        "M3 Ultra 80c",
+        "M3 Ultra",
+        "Apple M3 Ultra"
+      ],
+      "compute_units": 80,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 696.15, "sigma_log": 0.19, "spec_ceiling": 819.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 655.2, "sigma_log": 0.19, "spec_ceiling": 819.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 671.58, "sigma_log": 0.19, "spec_ceiling": 819.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 2,
+        "has_nax": false,
+        "has_sme2": false,
+        "ane_cores": 32,
+        "chip_bw_gbs": 819
+      }
+    },
+    {
+      "id": "m4_8c",
+      "vendor": "Apple",
+      "display_name": "Apple M4 8c",
+      "arch": "apple9",
+      "aliases": [
+        "M4 8c"
+      ],
+      "compute_units": 8,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 102.0, "sigma_log": 0.24, "spec_ceiling": 120.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 96.0, "sigma_log": 0.24, "spec_ceiling": 120.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 98.4, "sigma_log": 0.24, "spec_ceiling": 120.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": true,
+        "ane_cores": 16,
+        "chip_bw_gbs": 120,
+        "binned": true
+      }
+    },
+    {
+      "id": "m4_10c",
+      "vendor": "Apple",
+      "display_name": "Apple M4 10c",
+      "arch": "apple9",
+      "aliases": [
+        "M4 10c",
+        "M4",
+        "Apple M4"
+      ],
+      "compute_units": 10,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 102.0, "sigma_log": 0.19, "spec_ceiling": 120.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 96.0, "sigma_log": 0.19, "spec_ceiling": 120.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 98.4, "sigma_log": 0.19, "spec_ceiling": 120.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": true,
+        "ane_cores": 16,
+        "chip_bw_gbs": 120
+      }
+    },
+    {
+      "id": "m4_pro_16c",
+      "vendor": "Apple",
+      "display_name": "Apple M4 Pro 16c",
+      "arch": "apple9",
+      "aliases": [
+        "M4 Pro 16c"
+      ],
+      "compute_units": 16,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 232.05, "sigma_log": 0.24, "spec_ceiling": 273.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 218.4, "sigma_log": 0.24, "spec_ceiling": 273.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 223.86, "sigma_log": 0.24, "spec_ceiling": 273.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": true,
+        "ane_cores": 16,
+        "chip_bw_gbs": 273,
+        "binned": true
+      }
+    },
+    {
+      "id": "m4_pro_20c",
+      "vendor": "Apple",
+      "display_name": "Apple M4 Pro 20c",
+      "arch": "apple9",
+      "aliases": [
+        "M4 Pro 20c",
+        "M4 Pro",
+        "Apple M4 Pro"
+      ],
+      "compute_units": 20,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 232.05, "sigma_log": 0.19, "spec_ceiling": 273.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 218.4, "sigma_log": 0.19, "spec_ceiling": 273.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 223.86, "sigma_log": 0.19, "spec_ceiling": 273.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": true,
+        "ane_cores": 16,
+        "chip_bw_gbs": 273
+      }
+    },
+    {
+      "id": "m4_max_32c",
+      "vendor": "Apple",
+      "display_name": "Apple M4 Max 32c",
+      "arch": "apple9",
+      "aliases": [
+        "M4 Max 32c"
+      ],
+      "compute_units": 32,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 348.5, "sigma_log": 0.24, "spec_ceiling": 410.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 328.0, "sigma_log": 0.24, "spec_ceiling": 410.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 336.2, "sigma_log": 0.24, "spec_ceiling": 410.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": true,
+        "ane_cores": 16,
+        "chip_bw_gbs": 410,
+        "binned": true
+      }
+    },
+    {
+      "id": "m4_max_40c",
+      "vendor": "Apple",
+      "display_name": "Apple M4 Max 40c",
+      "arch": "apple9",
+      "aliases": [
+        "M4 Max 40c",
+        "M4 Max",
+        "Apple M4 Max"
+      ],
+      "compute_units": 40,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 464.1, "sigma_log": 0.19, "spec_ceiling": 546.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 436.8, "sigma_log": 0.19, "spec_ceiling": 546.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 447.72, "sigma_log": 0.19, "spec_ceiling": 546.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": null,
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": false,
+        "has_sme2": true,
+        "ane_cores": 16,
+        "chip_bw_gbs": 546
+      }
+    },
+    {
+      "id": "m5_8c",
+      "vendor": "Apple",
+      "display_name": "Apple M5 8c",
+      "arch": "apple10",
+      "aliases": [
+        "M5 8c"
+      ],
+      "compute_units": 8,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 130.05, "sigma_log": 0.24, "spec_ceiling": 153.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 122.4, "sigma_log": 0.24, "spec_ceiling": 153.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 125.46, "sigma_log": 0.24, "spec_ceiling": 153.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 13.23, "sigma_log": 0.24, "spec_ceiling": null, "unit": "TOPS"},
+        "fp8_tops": {"mean": 13.2, "sigma_log": 0.24, "spec_ceiling": null, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": true,
+        "has_sme2": true,
+        "ane_cores": 16,
+        "compute_basis": "80-core reference matrix rates scaled by GPU core count",
+        "chip_bw_gbs": 153,
+        "binned": true
+      }
+    },
+    {
+      "id": "m5_10c",
+      "vendor": "Apple",
+      "display_name": "Apple M5 10c",
+      "arch": "apple10",
+      "aliases": [
+        "M5 10c",
+        "M5",
+        "Apple M5"
+      ],
+      "compute_units": 10,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 130.05, "sigma_log": 0.19, "spec_ceiling": 153.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 122.4, "sigma_log": 0.19, "spec_ceiling": 153.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 125.46, "sigma_log": 0.19, "spec_ceiling": 153.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 16.5375, "sigma_log": 0.19, "spec_ceiling": null, "unit": "TOPS"},
+        "fp8_tops": {"mean": 16.5, "sigma_log": 0.19, "spec_ceiling": null, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": true,
+        "has_sme2": true,
+        "ane_cores": 16,
+        "compute_basis": "80-core reference matrix rates scaled by GPU core count",
+        "chip_bw_gbs": 153
+      }
+    },
+    {
+      "id": "m5_pro_16c",
+      "vendor": "Apple",
+      "display_name": "Apple M5 Pro 16c",
+      "arch": "apple10",
+      "aliases": [
+        "M5 Pro 16c"
+      ],
+      "compute_units": 16,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 260.95, "sigma_log": 0.24, "spec_ceiling": 307.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 245.6, "sigma_log": 0.24, "spec_ceiling": 307.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 251.74, "sigma_log": 0.24, "spec_ceiling": 307.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 26.46, "sigma_log": 0.24, "spec_ceiling": null, "unit": "TOPS"},
+        "fp8_tops": {"mean": 26.4, "sigma_log": 0.24, "spec_ceiling": null, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": true,
+        "has_sme2": true,
+        "ane_cores": 16,
+        "compute_basis": "80-core reference matrix rates scaled by GPU core count",
+        "chip_bw_gbs": 307,
+        "binned": true
+      }
+    },
+    {
+      "id": "m5_pro_20c",
+      "vendor": "Apple",
+      "display_name": "Apple M5 Pro 20c",
+      "arch": "apple10",
+      "aliases": [
+        "M5 Pro 20c",
+        "M5 Pro",
+        "Apple M5 Pro"
+      ],
+      "compute_units": 20,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 260.95, "sigma_log": 0.19, "spec_ceiling": 307.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 245.6, "sigma_log": 0.19, "spec_ceiling": 307.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 251.74, "sigma_log": 0.19, "spec_ceiling": 307.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 33.075, "sigma_log": 0.19, "spec_ceiling": null, "unit": "TOPS"},
+        "fp8_tops": {"mean": 33.0, "sigma_log": 0.19, "spec_ceiling": null, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": true,
+        "has_sme2": true,
+        "ane_cores": 16,
+        "compute_basis": "80-core reference matrix rates scaled by GPU core count",
+        "chip_bw_gbs": 307
+      }
+    },
+    {
+      "id": "m5_max_32c",
+      "vendor": "Apple",
+      "display_name": "Apple M5 Max 32c",
+      "arch": "apple10",
+      "aliases": [
+        "M5 Max 32c"
+      ],
+      "compute_units": 32,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 391.0, "sigma_log": 0.24, "spec_ceiling": 460.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 368.0, "sigma_log": 0.24, "spec_ceiling": 460.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 377.2, "sigma_log": 0.24, "spec_ceiling": 460.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 52.92, "sigma_log": 0.24, "spec_ceiling": null, "unit": "TOPS"},
+        "fp8_tops": {"mean": 52.8, "sigma_log": 0.24, "spec_ceiling": null, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": true,
+        "has_sme2": true,
+        "ane_cores": 16,
+        "compute_basis": "80-core reference matrix rates scaled by GPU core count",
+        "chip_bw_gbs": 460,
+        "binned": true
+      }
+    },
+    {
+      "id": "m5_max_40c",
+      "vendor": "Apple",
+      "display_name": "Apple M5 Max 40c",
+      "arch": "apple10",
+      "aliases": [
+        "M5 Max 40c",
+        "M5 Max",
+        "Apple M5 Max"
+      ],
+      "compute_units": 40,
+      "memory_gib": null,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 521.9, "sigma_log": 0.19, "spec_ceiling": 614.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 491.2, "sigma_log": 0.19, "spec_ceiling": 614.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 503.48, "sigma_log": 0.19, "spec_ceiling": 614.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 66.15, "sigma_log": 0.19, "spec_ceiling": null, "unit": "TOPS"},
+        "fp8_tops": {"mean": 66.0, "sigma_log": 0.19, "spec_ceiling": null, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 1,
+        "has_nax": true,
+        "has_sme2": true,
+        "ane_cores": 16,
+        "compute_basis": "80-core reference matrix rates scaled by GPU core count",
+        "chip_bw_gbs": 614
+      }
+    },
+    {
+      "id": "m5_ultra_64c",
+      "vendor": "Apple",
+      "display_name": "Apple M5 Ultra 64c",
+      "arch": "apple10",
+      "aliases": [
+        "M5 Ultra 64c"
+      ],
+      "compute_units": 64,
+      "memory_gib": 128,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": false,
+      "source": "scaled_from_80c",
+      "params": {
+        "dram_read_gbs": {"mean": 1017.82, "sigma_log": 0.24, "spec_ceiling": 1228.8, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 1025.87, "sigma_log": 0.24, "spec_ceiling": 1228.8, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 1049.77, "sigma_log": 0.24, "spec_ceiling": 1228.8, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 105.84, "sigma_log": 0.24, "spec_ceiling": null, "unit": "TOPS"},
+        "fp8_tops": {"mean": 105.6, "sigma_log": 0.24, "spec_ceiling": null, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": {"mean": 0.1536, "sigma_log": 0.24, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 4.06, "sigma_log": 0.24, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 38.322, "sigma_log": 0.24, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 2,
+        "has_nax": true,
+        "has_sme2": true,
+        "ane_cores": 32,
+        "compute_basis": "80-core reference matrix rates scaled by GPU core count",
+        "gpu_port_bw_gbs": 1111.55,
+        "cpu_super_cores": 12,
+        "cpu_perf_cores": 24,
+        "tg_mem_occupancy_cliff_bytes": 16384,
+        "tg_mem_max_bytes": 32768,
+        "graph_us_direct": 0.0,
+        "graph_us_hybrid_icb4": 3.3,
+        "barrier_us_m1": 4.06,
+        "barrier_us_m4": 6.41,
+        "barrier_us_exec_war_m1": 4.0569,
+        "barrier_us_device_raw_m1": 4.0631,
+        "barrier_us_exec_war_m4": 6.3885,
+        "barrier_us_device_raw_m4": 6.4139,
+        "barrier_us_legacy_metal4_v1": 2.7925,
+        "handoff_us_warm": 38.322,
+        "overlapped_handoff_us": 14.478,
+        "cold_handoff_us": 273.9,
+        "cold_overlapped_handoff_us": 20.5,
+        "ane_engines": 2,
+        "chip_bw_gbs": 1228.8,
+        "binned": true
+      }
+    },
+    {
+      "id": "m5_ultra_80c",
+      "vendor": "Apple",
+      "display_name": "Apple M5 Ultra 80c",
+      "arch": "apple10",
+      "aliases": [
+        "M5 Ultra 80c",
+        "M5 Ultra",
+        "Apple M5 Ultra"
+      ],
+      "compute_units": 80,
+      "memory_gib": 256,
+      "l2_mib": null,
+      "shared_bytes": 32768,
+      "calibrated": true,
+      "source": "live_calibrated",
+      "params": {
+        "dram_read_gbs": {"mean": 1017.82, "sigma_log": 0.08, "spec_ceiling": 1228.8, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 1025.87, "sigma_log": 0.08, "spec_ceiling": 1228.8, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 1049.77, "sigma_log": 0.08, "spec_ceiling": 1228.8, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 132.3, "sigma_log": 0.08, "spec_ceiling": null, "unit": "TOPS"},
+        "fp8_tops": {"mean": 132.0, "sigma_log": 0.08, "spec_ceiling": null, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": {"mean": 0.1536, "sigma_log": 0.08, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 4.06, "sigma_log": 0.08, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 38.322, "sigma_log": 0.08, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "unified_memory": true,
+        "api": "Metal",
+        "dies": 2,
+        "has_nax": true,
+        "has_sme2": true,
+        "ane_cores": 32,
+        "compute_basis": "80-core reference matrix rates scaled by GPU core count",
+        "gpu_port_bw_gbs": 1111.55,
+        "cpu_super_cores": 12,
+        "cpu_perf_cores": 24,
+        "tg_mem_occupancy_cliff_bytes": 16384,
+        "tg_mem_max_bytes": 32768,
+        "graph_us_direct": 0.0,
+        "graph_us_hybrid_icb4": 3.3,
+        "barrier_us_m1": 4.06,
+        "barrier_us_m4": 6.41,
+        "barrier_us_exec_war_m1": 4.0569,
+        "barrier_us_device_raw_m1": 4.0631,
+        "barrier_us_exec_war_m4": 6.3885,
+        "barrier_us_device_raw_m4": 6.4139,
+        "barrier_us_legacy_metal4_v1": 2.7925,
+        "handoff_us_warm": 38.322,
+        "overlapped_handoff_us": 14.478,
+        "cold_handoff_us": 273.9,
+        "cold_overlapped_handoff_us": 20.5,
+        "ane_engines": 2,
+        "chip_bw_gbs": 1228.8
+      }
+    }
+  ]
+}

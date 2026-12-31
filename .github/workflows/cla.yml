@@ -1,0 +1,341 @@
+name: Contributor License Agreement
+
+"on":
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  cla:
+    if: >-
+      (github.event_name == 'pull_request_target' &&
+       (github.event.action != 'edited' || github.event.changes.base != null)) ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       github.event.issue.state == 'open' && github.event.comment.user.type == 'User' &&
+       (startsWith(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA') ||
+        startsWith(github.event.comment.body, 'recheck')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: cla-signatures
+      cancel-in-progress: false
+      # Keep queued signing events instead of replacing the single pending job.
+      queue: max
+    permissions:
+      contents: write
+      pull-requests: read
+      issues: write
+      statuses: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const phrase = 'I have read the CLA Document and I hereby sign the CLA'
+            const marker = '<!-- selkie-cla-bot -->'
+            const branch = 'cla-signatures'
+            const path = 'signatures/cla-v1.json'
+            const {payload, repo} = context
+            const {git, issues, pulls, repos} = github.rest
+            const isComment = context.eventName === 'issue_comment'
+            const comment = isComment ? payload.comment : null
+            const command = comment?.body?.trimEnd()
+            if (isComment) {
+              if (!payload.issue?.pull_request || payload.issue.state !== 'open' ||
+                  payload.action !== 'created' || comment?.user?.type !== 'User' ||
+                  ![phrase, 'recheck'].includes(command)) return
+            } else if (context.eventName !== 'pull_request_target') return
+
+            const number = isComment ? payload.issue.number : payload.pull_request.number
+            const pull = {...repo, pull_number: number}
+            const issue = {...repo, issue_number: number}
+            const {data: pr} = await pulls.get(pull)
+            if (pr.state !== 'open' || pr.base.ref === branch) return
+            const baseRef = pr.base.ref
+            const isCommitSha = sha => typeof sha === 'string' && /^[a-f0-9]{40}$/i.test(sha)
+            const isRunId = id => Number.isSafeInteger(id) && id > 0
+            async function baseTip() {
+              const {data} = await git.getRef({...repo, ref: 'heads/' + baseRef})
+              if (!isCommitSha(data.object.sha)) throw Error('Invalid base commit SHA')
+              return data.object.sha
+            }
+            const head = pr.head.sha
+            const link = sha => `${payload.repository.html_url}/blob/${sha}/CLA.md`
+            let runUrl
+            let claUrl
+            const status = (state, description, target_url = claUrl) => repos.createCommitStatus({
+              ...repo, sha: head, context: 'CLA / Contributor License Agreement',
+              state, description, target_url
+            })
+
+            async function readFile(path, ref) {
+              const {data} = await repos.getContent({
+                ...repo, path, ref, headers: {accept: 'application/vnd.github.object+json'}
+              })
+              if (data.type !== 'file' || !data.sha) throw Error('Expected a regular file')
+              // The Contents API omits inline content above 1 MiB.
+              const blob = data.encoding === 'none'
+                ? (await git.getBlob({...repo, file_sha: data.sha})).data : data
+              if (blob.encoding !== 'base64' || !blob.content) throw Error('Missing file contents')
+              return {bytes: Buffer.from(blob.content, 'base64'), sha: data.sha}
+            }
+
+            async function readLedger() {
+              let ref
+              try {
+                ref = (await git.getRef({...repo, ref: 'heads/' + branch})).data
+              } catch (error) {
+                if (error.status !== 404) throw error
+                return {records: []}
+              }
+              // A missing or corrupt file on an existing branch is an error.
+              const {bytes, sha} = await readFile(path, ref.object.sha)
+              const records = JSON.parse(bytes.toString('utf8'))
+              if (!Array.isArray(records) || !records.every(r =>
+                r && linked({id: r.user_id, login: r.login}) && r.cla_path === 'CLA.md' &&
+                /^[a-f0-9]{64}$/.test(r.cla_sha256) && /^[a-f0-9]{40}$/.test(r.cla_blob_sha) &&
+                isCommitSha(r.cla_commit_sha) && isRunId(r.workflow_run_id) &&
+                typeof r.signed_phrase === 'string' && r.signed_phrase.length > 0 &&
+                Number.isSafeInteger(r.comment_id) && Number.isSafeInteger(r.pr_number) &&
+                r.comment_url && Number.isFinite(Date.parse(r.signed_at))
+              )) throw Error('Invalid signature ledger')
+              return {records, sha}
+            }
+
+            async function bootstrap(content, message) {
+              const blob = await git.createBlob({...repo, content, encoding: 'base64'})
+              const tree = await git.createTree({...repo, tree: [
+                {path, mode: '100644', type: 'blob', sha: blob.data.sha}
+              ]})
+              const root = await git.createCommit({...repo, message, tree: tree.data.sha, parents: []})
+              await git.createRef({...repo, ref: 'refs/heads/' + branch, sha: root.data.sha})
+            }
+
+            function linked(user) {
+              return Number.isSafeInteger(user?.id) && user.id > 0 &&
+                typeof user.login === 'string' && /^[a-z0-9_-]+(\[bot\])?$/i.test(user.login)
+            }
+
+            async function sameVersion(base, cla, previous) {
+              // issue_comment captures the default branch, even for a retargeted PR.
+              if (context.sha === base) return true
+              try {
+                if ((await readFile('CLA.md', context.sha)).sha === cla.sha) return true
+              } catch (error) {
+                if (error.status !== 404) throw error
+              }
+              // A different target agreement needs its own prompt predating the comment.
+              return baseRef !== payload.repository.default_branch &&
+                previous?.body.startsWith(header(cla)) &&
+                Date.parse(previous.updated_at) < Date.parse(comment.created_at)
+            }
+
+            async function signatures(base, cla, digest, signing) {
+              let rejected
+              for (let attempt = 1; ; attempt++) {
+                const {records, sha} = await readLedger()
+                const signed = new Set(records
+                  .filter(r => r.cla_sha256 === digest && r.signed_phrase === phrase)
+                  .map(r => r.user_id))
+                if (!signing || signed.has(comment.user.id) ||
+                    records.some(r => r.comment_id === comment.id)) return signed
+                if (rejected && rejected.sha === sha) throw rejected.error
+
+                records.push({
+                  user_id: comment.user.id, login: comment.user.login,
+                  cla_path: 'CLA.md', cla_sha256: digest, cla_blob_sha: cla.sha,
+                  cla_commit_sha: base, signed_phrase: phrase, workflow_run_id: context.runId,
+                  pr_number: number, comment_id: comment.id, comment_url: comment.html_url,
+                  signed_at: comment.created_at
+                })
+                const content = Buffer.from(JSON.stringify(records, null, 2) + '\n').toString('base64')
+                const message = `Record CLA signature from GitHub user ${comment.user.id}`
+                try {
+                  if (sha) {
+                    await repos.createOrUpdateFileContents({...repo, branch, path, sha, content, message})
+                  } else {
+                    await bootstrap(content, message)
+                  }
+                  return signed.add(comment.user.id)
+                } catch (error) {
+                  // Retry a 422 only if the branch or ledger actually changed.
+                  if (attempt >= 3 || ![409, 422].includes(error.status)) throw error
+                  if (error.status === 422) rejected = {sha, error}
+                  await new Promise(resolve => setTimeout(resolve, 250 * attempt))
+                }
+              }
+            }
+
+            // REST exposes the primary author. Resolve trailer emails only through
+            // GitHub's attribution for this exact commit, never through name guesses.
+            async function coauthors(oid, lines, add, unresolved) {
+              const emails = new Set()
+              const cursors = new Set()
+              let after = null
+              let count = 0
+              while (true) {
+                const result = await github.graphql(`
+                  query($owner: String!, $repo: String!, $oid: GitObjectID!, $after: String) {
+                    repository(owner: $owner, name: $repo) {
+                      object(oid: $oid) {
+                        ... on Commit {
+                          authors(first: 100, after: $after) {
+                            nodes { email user { login databaseId } }
+                            totalCount
+                            pageInfo { hasNextPage endCursor }
+                          }
+                        }
+                      }
+                    }
+                  }`, {...repo, oid, after})
+                const authors = result?.repository?.object?.authors
+                const page = authors?.pageInfo
+                if (!Array.isArray(authors?.nodes) || !authors.nodes.length ||
+                    typeof page?.hasNextPage !== 'boolean') return unresolved.add(oid)
+                // A self-co-author trailer can refer to the first (primary) node.
+                for (const actor of authors.nodes) {
+                  const user = {id: actor?.user?.databaseId, login: actor?.user?.login}
+                  add(user, oid, true)
+                  if (linked(user) && actor.email) emails.add(actor.email.toLowerCase())
+                }
+                count += authors.nodes.length
+                if (!page.hasNextPage) {
+                  if (count !== authors.totalCount) unresolved.add(oid)
+                  break
+                }
+                after = page.endCursor
+                if (!after || cursors.has(after) || count >= authors.totalCount) return unresolved.add(oid)
+                cursors.add(after)
+              }
+              for (const line of lines) {
+                const trailer = /^\s*Co-authored-by:\s*[^<>\s][^<>]*<([^<>\s@]+@[^<>\s@]+)>\s*$/i.exec(line)
+                if (!trailer || !emails.has(trailer[1].toLowerCase())) unresolved.add(oid)
+              }
+            }
+
+            async function contributors(signed) {
+              const maintainerId = 67500255 // Solomon Matthews
+              const bots = new Set(['dependabot[bot]', 'github-actions[bot]', 'renovate[bot]'])
+              const missing = new Map()
+              const unresolved = new Set()
+              function add(user, oid, fromGraphQL = false) {
+                if (!linked(user)) {
+                  unresolved.add(oid)
+                  return
+                }
+                // GitActor.user lacks REST's type. Only reserved [bot] logins qualify.
+                if (bots.has(user.login.toLowerCase()) && (fromGraphQL || user.type === 'Bot')) return
+                if (user.id !== maintainerId && !signed.has(user.id)) missing.set(user.id, user.login)
+              }
+              add(pr.user, 'PR opener')
+              // pulls.listCommits is capped at 250 even with pagination.
+              const commits = pr.commits <= 250
+                ? await github.paginate(pulls.listCommits, {...pull, per_page: 100}) : []
+              const complete = commits.length === pr.commits && commits.at(-1)?.sha === head &&
+                new Set(commits.map(c => c.sha)).size === commits.length
+              for (const commit of commits) {
+                add(commit.author, commit.sha)
+                const lines = commit.commit.message.split(/\r?\n/).filter(line => /^\s*Co-authored-by\s*:/i.test(line))
+                if (lines.length) await coauthors(commit.sha, lines, add, unresolved)
+              }
+
+              const problems = []
+              if (!complete) {
+                problems.push('Could not verify every commit. Split PRs over 250 commits ' +
+                  'or post `recheck` after the push finishes.')
+              }
+              if (unresolved.size) {
+                const refs = [...unresolved].slice(0, 10).map(oid => oid.slice(0, 10)).join(', ')
+                problems.push(`Unlinked author or invalid co-author attribution (${refs}). ` +
+                  'Link each commit email to a GitHub account, check Co-authored-by trailers ' +
+                  'and post `recheck`, or correct the commits and push again.')
+              }
+              if (missing.size) {
+                const accounts = [...missing.values()]
+                const names = accounts.slice(0, 50).map(name => '@' + name).join(', ')
+                problems.push(`Signatures needed from ${names}${missing.size > 50 ? ' and others' : ''}.`)
+                if (accounts.some(name => name.endsWith('[bot]'))) {
+                  problems.push('For an unrecognized bot, ask a maintainer to review its authorship.')
+                }
+              }
+              return {problems, needsSignatures: missing.size > 0}
+            }
+
+            const header = cla => `${marker}\n<!-- CLA.md ${cla.sha} -->\n`
+            async function notify(previous, cla, {problems, needsSignatures}, changed) {
+              const lines = [header(cla) + `### [Contributor License Agreement](${claUrl})`, ...problems]
+              if (changed) {
+                lines.push('CLA.md was updated or the target version changed. ' +
+                  'Please re-read the linked CLA and re-sign in a new comment.')
+              } else if (needsSignatures) {
+                lines.push('Each person must read the linked CLA and post this exact line ' +
+                  'in a new comment from their own account.')
+              } else if (!problems.length) {
+                lines.push('All required signatures are on file.')
+              }
+              if (changed || needsSignatures) {
+                lines.push(
+                  'You keep your copyright and grant rights that include commercial and proprietary licensing.\n' +
+                  'Only sign if you have authority to grant these rights, including any required employer or ' +
+                  'client permission for commercial relicensing.\n' +
+                  'Your GitHub account and signature record will be stored publicly on `cla-signatures`.',
+                  '```text\n' + phrase + '\n```'
+                )
+              }
+              const body = lines.join('\n\n')
+              if (previous) {
+                if (previous.body !== body) await issues.updateComment({...repo, comment_id: previous.id, body})
+              } else if (problems.length || changed) {
+                await issues.createComment({...issue, body})
+              }
+            }
+
+            const incomplete = 'CLA verification could not complete. See the workflow run.'
+            let failure = incomplete
+            try {
+              if (!isRunId(context.runId)) throw Error('Invalid workflow run ID')
+              runUrl = `${payload.repository.html_url}/actions/runs/${context.runId}`
+              const base = await baseTip()
+              claUrl = link(base)
+              await status('pending', 'Checking contributor signatures')
+              const cla = await readFile('CLA.md', base)
+              const digest = Buffer.from(await crypto.subtle.digest('SHA-256', cla.bytes)).toString('hex')
+              const comments = await github.paginate(issues.listComments, {...issue, per_page: 100})
+              const previous = comments.find(c => c.user?.login === 'github-actions[bot]' &&
+                c.user.type === 'Bot' && c.body?.startsWith(marker))
+              const signing = command === phrase && linked(comment.user) &&
+                payload.sender?.id === comment.user.id && comment.created_at === comment.updated_at &&
+                !comment.performed_via_github_app && Number(process.env.GITHUB_RUN_ATTEMPT || 1) === 1
+              const changed = signing && !(await sameVersion(base, cla, previous))
+              failure = 'Cannot access cla-signatures. Check branch rules, permissions and ledger contents.'
+              const signed = await signatures(base, cla, digest, signing && !changed)
+              failure = incomplete
+              const result = await contributors(signed)
+              const {data: current} = await pulls.get(pull)
+              if (current.state !== 'open' || current.head.sha !== head || current.base.ref !== baseRef) {
+                await status('failure', 'Pull request changed during verification. Post recheck if needed.')
+                return
+              }
+              const latest = await baseTip()
+              if (latest !== base) {
+                claUrl = link(latest)
+                const currentCla = await readFile('CLA.md', latest)
+                if (currentCla.sha !== cla.sha) {
+                  await notify(previous, currentCla, {problems: []}, true)
+                  await status('failure', 'CLA.md changed. Please re-read and re-sign.')
+                  return
+                }
+              }
+              await notify(previous, cla, result, changed && !signed.has(comment.user.id))
+              if (result.problems.length) await status('failure', 'See the pull request for CLA instructions')
+              else await status('success', 'All required CLA signatures verified')
+            } catch (error) {
+              try {
+                await status('failure', failure, runUrl)
+              } catch {
+                core.warning('Could not publish the CLA failure status. Check commit status permissions and limits.')
+              }
+              throw error
+            }

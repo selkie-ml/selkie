@@ -1,0 +1,170 @@
+{
+  "platform_id": "apple10_cpu_ane",
+  "gpu_used": false,
+  "bindings": [
+    {"backend": "cpu_sme", "endpoints": ["cpu"], "placement": "single"},
+    {"backend": "apple_ane", "endpoints": ["lane0", "lane1"], "placement": "dual_unbound"}
+  ],
+  "knowledge": {
+    "schema_rev": 1,
+    "fabric": {
+      "ram_bytes": 274877906944,
+      "cap_gbs": 1228.0,
+      "joint_eff": 0.855,
+      "marginal_conc_kappa": 0.5711,
+      "retention": [0.8262, 0.9112],
+      "cast_gbs": 454.2,
+      "iosurf_lock_us": 3.5
+    },
+    "engines": [
+      {
+        "instances": 1,
+        "cores_each": 36,
+        "uses_gpu": false,
+        "bonded": false,
+        "dynamic_routes": true,
+        "state_mutation": true,
+        "dots": ["f32/f32/f32", "bf16/bf16/f32", "s8/s8/s32", "fp16/fp16/fp16", "bf16/bf16/bf16"],
+        "codecs": ["bf16", "f32", "fp16", "fp32", "fp8", "fp8_e4m3fn", "mxfp8", "nvfp4", "q4_g64", "s8", "w4a8", "w8a8"],
+        "gemm_tops": [
+          {"key": "bf16_bf16", "tops": 10.578},
+          {"key": "bf16_f32", "tops": 4.961},
+          {"key": "fp16_fp16", "tops": 10.843},
+          {"key": "fp32", "tops": 4.8},
+          {"key": "s8_s32", "tops": 10.274}
+        ],
+        "pool": [
+          {
+            "svl_bytes": 64,
+            "workers": [12, 24],
+            "switch_bytes": 2097152,
+            "reserve": 4,
+            "spin_us": 500.0,
+            "dram_read_gbs": 493.7,
+            "dram_write_gbs": 433.9,
+            "dram_rw_gbs": 489.5,
+            "slc_bytes": 67108864,
+            "slc_gbs": 758.5,
+            "fast_tier_gbs": 306.7,
+            "barrier_fast_us": 1.0,
+            "barrier_wide_us": 1.5,
+            "cold_wake_us": 48.5
+          }
+        ],
+        "chain": [],
+        "gathers": [
+          {"codec": "q4_g64", "asymptotic_gbs": 348.2, "startup_us_wide": 10.9, "startup_us_fast": 3.5, "sustained_tops": 4.8},
+          {"codec": "nvfp4", "asymptotic_gbs": 316.8, "startup_us_wide": 20.0, "startup_us_fast": 4.9, "sustained_tops": 4.8},
+          {"codec": "w8a8", "asymptotic_gbs": 416.8, "startup_us_wide": 15.8, "startup_us_fast": 4.2, "sustained_tops": 10.274}
+        ]
+      },
+      {
+        "instances": 2,
+        "cores_each": 16,
+        "uses_gpu": false,
+        "bonded": false,
+        "dynamic_routes": false,
+        "state_mutation": false,
+        "dots": ["fp16/fp16/opaque"],
+        "codecs": ["fp16"],
+        "gemm_tops": [],
+        "pool": [],
+        "chain": [
+          {
+            "spatial": [32, 64, 128, 256, 512],
+            "depths": [1, 2, 3, 4],
+            "align_c": 64,
+            "max_layers": 12,
+            "hot_weight_bytes": 29360128,
+            "hot_live_bytes": 31457280,
+            "sync_dispatch_us": 99.0,
+            "async_dispatch_us": 116.9,
+            "async_submit_floor_us": 89.5,
+            "single_dram_gbs": 157.0,
+            "async_dual_dram_gbs": 310.9,
+            "hot_tops_per_instance": 15.4,
+            "spill_tops_per_instance": 7.95,
+            "dma_overlap_eff": 0.92
+          }
+        ],
+        "gathers": []
+      }
+    ],
+    "links": [
+      {"src": 0, "dst": 1, "sync_us": 0.0, "async_us": 0.0, "zero_copy": true},
+      {"src": 1, "dst": 0, "sync_us": 0.0, "async_us": 0.0, "zero_copy": true}
+    ],
+    "points": [
+      {"engines": [1], "metric": "chain_us", "axes": [1, 32, 1, 8388608, 4096, 1024], "values": [144.81820613781125], "grade": "replicate"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 32, 1, 16777216, 4096, 2048], "values": [212.15072773536895], "grade": "replicate"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 32, 1, 29360128, 4096, 3584], "values": [280.55936995515697], "grade": "replicate"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 32, 1, 50331648, 4096, 6144], "values": [402.39482797427655], "grade": "replicate"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 32, 1, 8388608, 4096, 1024], "values": [154.24403639728564], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 32, 1, 16777216, 4096, 2048], "values": [202.65677309562398], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 32, 1, 29360128, 4096, 3584], "values": [286.5834765177549], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 32, 1, 50331648, 4096, 6144], "values": [422.96206418918916], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [4, 32, 1, 8388608, 1024, 1024], "values": [142.789786407767], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [4, 32, 1, 15859712, 1408, 1408], "values": [192.28849577248272], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [4, 32, 1, 27557888, 1856, 1856], "values": [267.3137905982906], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [4, 32, 1, 49840128, 2496, 2496], "values": [405.231226904376], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [12, 32, 1, 7962624, 576, 576], "values": [133.88320824411136], "grade": "heldout"},
+      {"engines": [1], "metric": "chain_us", "axes": [12, 32, 1, 16613376, 832, 832], "values": [194.96866095089635], "grade": "heldout"},
+      {"engines": [1], "metric": "chain_us", "axes": [12, 32, 1, 28409856, 1088, 1088], "values": [273.73222100656454], "grade": "heldout"},
+      {"engines": [1], "metric": "chain_us", "axes": [12, 32, 1, 47579136, 1408, 1408], "values": [391.6008732394366], "grade": "heldout"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 64, 1, 29360128, 4096, 3584], "values": [286.8619741873805], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 64, 2, 29360128, 4096, 3584], "values": [142.66352708757637], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [4, 64, 1, 27557888, 1856, 1856], "values": [272.494323342416], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [4, 64, 2, 27557888, 1856, 1856], "values": [133.00006342575008], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 128, 1, 29360128, 4096, 3584], "values": [303.3562517694641], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 128, 2, 29360128, 4096, 3584], "values": [148.14990482233503], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [4, 128, 1, 27557888, 1856, 1856], "values": [286.2397521448999], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [4, 128, 2, 27557888, 1856, 1856], "values": [140.94237062374245], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 256, 1, 29360128, 4096, 3584], "values": [1014.5944527027027], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 256, 2, 29360128, 4096, 3584], "values": [504.03214798850576], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [4, 256, 1, 27557888, 1856, 1856], "values": [485.29429240710823], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [4, 256, 2, 27557888, 1856, 1856], "values": [245.44936930623686], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 512, 1, 29360128, 4096, 3584], "values": [1768.294605882353], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [1, 512, 2, 29360128, 4096, 3584], "values": [882.346], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [4, 512, 1, 27557888, 1856, 1856], "values": [941.9657805642634], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [4, 512, 2, 27557888, 1856, 1856], "values": [458.7006439790576], "grade": "measured"},
+      {"engines": [1], "metric": "chain_us", "axes": [12, 256, 1, 28409856, 1088, 1088], "values": [514.4919853157122], "grade": "heldout"},
+      {"engines": [1], "metric": "chain_us", "axes": [12, 256, 2, 28409856, 1088, 1088], "values": [249.63627369077307], "grade": "heldout"},
+      {"engines": [1], "metric": "async_us", "axes": [1, 1, 32, 8192], "values": [116.88718535825545], "grade": "measured"},
+      {"engines": [1], "metric": "async_us", "axes": [1, 1, 32, 29360128], "values": [293.68275464320624], "grade": "measured"},
+      {"engines": [1], "metric": "async_us", "axes": [1, 2, 32, 8192], "values": [75.53191570206342], "grade": "heldout"},
+      {"engines": [1], "metric": "async_us", "axes": [1, 2, 32, 29360128], "values": [147.00850465002446], "grade": "heldout"},
+      {"engines": [1], "metric": "async_us", "axes": [1, 4, 32, 8192], "values": [88.73244382022472], "grade": "measured"},
+      {"engines": [1], "metric": "async_us", "axes": [1, 4, 32, 29360128], "values": [98.08646309601568], "grade": "measured"},
+      {"engines": [1], "metric": "async_us", "axes": [2, 1, 32, 8192], "values": [72.05037806048968], "grade": "measured"},
+      {"engines": [1], "metric": "async_us", "axes": [2, 1, 32, 29360128], "values": [152.3877473363775], "grade": "measured"},
+      {"engines": [1], "metric": "async_us", "axes": [2, 2, 32, 8192], "values": [91.29020954987834], "grade": "heldout"},
+      {"engines": [1], "metric": "async_us", "axes": [2, 2, 32, 29360128], "values": [98.6139747209455], "grade": "heldout"},
+      {"engines": [1], "metric": "async_us", "axes": [2, 4, 32, 8192], "values": [90.80785977636748], "grade": "measured"},
+      {"engines": [1], "metric": "async_us", "axes": [2, 4, 32, 29360128], "values": [94.43903109296483], "grade": "measured"},
+      {"engines": [0], "metric": "gather_us", "axes": ["q4_g64", 24, 1, 2304, 1152, 128], "values": [11.5], "grade": "measured"},
+      {"engines": [0], "metric": "gather_us", "axes": ["nvfp4", 24, 1, 2304, 1152, 128], "values": [13.5], "grade": "measured"},
+      {"engines": [0], "metric": "gather_us", "axes": ["w8a8", 24, 1, 2304, 1152, 128], "values": [13.9], "grade": "measured"},
+      {"engines": [0], "metric": "gather_us", "axes": ["q4_g64", 24, 4, 2304, 1152, 128], "values": [29.5], "grade": "measured"},
+      {"engines": [0], "metric": "gather_us", "axes": ["nvfp4", 24, 4, 2304, 1152, 128], "values": [34.7], "grade": "measured"},
+      {"engines": [0], "metric": "gather_us", "axes": ["w8a8", 24, 4, 2304, 1152, 128], "values": [37.7], "grade": "measured"},
+      {"engines": [0], "metric": "gather_us", "axes": ["q4_g64", 24, 8, 2304, 1152, 128], "values": [45.2], "grade": "measured"},
+      {"engines": [0], "metric": "gather_us", "axes": ["nvfp4", 24, 8, 2304, 1152, 128], "values": [57.7], "grade": "measured"},
+      {"engines": [0], "metric": "gather_us", "axes": ["w8a8", 24, 8, 2304, 1152, 128], "values": [66.8], "grade": "measured"},
+      {"engines": [0], "metric": "gather_us", "axes": ["q4_g64", 24, 16, 2304, 1152, 128], "values": [80.4], "grade": "heldout"},
+      {"engines": [0], "metric": "gather_us", "axes": ["nvfp4", 24, 16, 2304, 1152, 128], "values": [95.7], "grade": "heldout"},
+      {"engines": [0], "metric": "gather_us", "axes": ["w8a8", 24, 16, 2304, 1152, 128], "values": [122.2], "grade": "heldout"},
+      {"engines": [0], "metric": "gather_us", "axes": ["q4_g64", 24, 32, 2304, 1152, 128], "values": [148.1], "grade": "measured"},
+      {"engines": [0], "metric": "gather_us", "axes": ["nvfp4", 24, 32, 2304, 1152, 128], "values": [170.8], "grade": "measured"},
+      {"engines": [0], "metric": "gather_us", "axes": ["w8a8", 24, 32, 2304, 1152, 128], "values": [219.9], "grade": "measured"},
+      {"engines": [0], "metric": "gemm_us", "axes": ["bf16", 2048, 2048, 2048, 36], "values": [3462.9], "grade": "measured"},
+      {"engines": [0], "metric": "gemm_us", "axes": ["s8", 2048, 2048, 2048, 36], "values": [1672.2], "grade": "measured"},
+      {
+        "engines": [0, 1],
+        "metric": "fabric_gbs",
+        "axes": [493.72868104805116, 252.34173833040583],
+        "values": [637.8455525742245],
+        "grade": "measured"
+      }
+    ]
+  }
+}

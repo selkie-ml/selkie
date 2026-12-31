@@ -1,0 +1,70 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "selkie"
+version = "0.1.0"
+description = "Hardware-aware ML compiler, verifier, and multi-backend inference runtime"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Solomon Matthews", email = "smat@selkie-ml.org" }]
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26"]
+keywords = ["ml-compiler", "llm-inference", "metal", "cuda", "rocm", "tpu", "gpu-kernels"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Compilers",
+]
+
+[project.urls]
+Homepage = "https://selkie-ml.org"
+Repository = "https://github.com/selkie-ml/selkie"
+Issues = "https://github.com/selkie-ml/selkie/issues"
+Documentation = "https://selkie-ml.org"
+
+[project.optional-dependencies]
+cuda = ["torch>=2.4"]
+rocm = ["torch>=2.4"]
+tpu = ["jax", "ml-dtypes"]
+metal = ["mlx; sys_platform == 'darwin'"]
+dev = ["pytest>=8.0"]
+dev-torch = ["pytest>=8.0", "torch>=2.4"]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+selkie = "selkie.cli:main"
+
+[tool.uv]
+package = true
+
+[tool.setuptools.packages.find]
+include = ["selkie", "selkie.*"]
+
+[tool.setuptools.package-data]
+selkie = [
+    "tables/*.json",
+    "tables/catalog/*.json",
+    "**/*.cpp",
+    "**/*.hpp",
+    "**/*.h",
+    "**/*.c",
+    "**/*.mm",
+    "**/*.metal",
+    "**/*.cu",
+    "**/*.cuh",
+    "**/*.hip",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["selkie/tests"]

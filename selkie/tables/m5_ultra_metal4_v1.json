@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "sku": "m5_ultra_80c",
+  "provenance": "out_stage3_selkie_metal4_ablation/summary.json + out_stage1_selkie_metal4_runner_v1/summary.json",
+  "proj6_split_ogate_default": false,
+  "runtimes": {
+    "m4_direct": {
+      "single_encoder": true,
+      "switches": 0,
+      "icb_segments": 0,
+      "issue_us": 0.1536,
+      "drain_us": 2.7925,
+      "barrier_sweep_drain_us": 3.312,
+      "graph_us": 0.0,
+      "agx_minus_hw_us": 285.2,
+      "host_us": {
+        "1": {"greedy": 114.3, "coupled": 114.3, "default": 114.3},
+        "4": {"greedy": 97.0, "coupled": 97.0, "default": 97.0},
+        "8": {"greedy": 110.0, "coupled": 120.0, "default": 110.0}
+      },
+      "cpu_encode_us_prior": {"1": 74.5, "4": 68.0, "8": 70.0}
+    },
+    "hybrid_icb4": {
+      "single_encoder": true,
+      "switches": 0,
+      "icb_segments": 9,
+      "issue_us": 0.1536,
+      "drain_us": 2.7925,
+      "barrier_sweep_drain_us": 3.312,
+      "graph_us": 3.3,
+      "agx_minus_hw_us": 279.0,
+      "host_us": {
+        "1": {"greedy": 90.4, "coupled": 90.4, "default": 90.4},
+        "4": {"greedy": 79.0, "coupled": 79.0, "default": 79.0},
+        "8": {"greedy": 85.0, "coupled": 95.0, "default": 85.0}
+      },
+      "cpu_encode_us_prior": {"1": 45.5, "4": 39.5, "8": 38.0}
+    }
+  }
+}

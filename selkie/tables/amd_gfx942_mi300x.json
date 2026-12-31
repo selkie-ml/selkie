@@ -1,0 +1,226 @@
+{
+  "version": 4,
+  "arch": "gfx942",
+  "has_pdl": false,
+  "bf16_tensor_cores": true,
+  "fp8_tensor_cores": true,
+  "fp4_tensor_cores": false,
+  "has_tma": false,
+  "has_cp_async": false,
+  "warp_size": 64,
+  "max_threads": 1024,
+  "max_vgprs": 256,
+  "max_bindings": 64,
+  "shared_bytes": 65536,
+  "shared_pool_bytes": 65536,
+  "max_warps_per_core": 32,
+  "fp32_lanes": 64,
+  "mma_shapes": {
+    "s8": [
+      16,
+      16,
+      32
+    ],
+    "bf16": [
+      16,
+      16,
+      16
+    ],
+    "fp16": [
+      16,
+      16,
+      16
+    ],
+    "fp8_e4m3": [
+      16,
+      16,
+      32
+    ],
+    "fp8_e5m2": [
+      16,
+      16,
+      32
+    ]
+  },
+  "profiles": {
+    "mi300x_gfx942": {
+      "status": "calibrated",
+      "cores": 304,
+      "dies": 8,
+      "ram_gib": 191.6875,
+      "l2_mib": 32,
+      "mall_mib": 256,
+      "partition": "VF",
+      "dram_read_gbs": 4524.866499920121,
+      "dram_write_gbs": 4788.594632656005,
+      "dram_rw_gbs": 3698.2285395722092,
+      "dram_triad_gbs": 3758.702999234669,
+      "l2_gbs": 13877.888995508109,
+      "mall_l3_gbs": 24842.554806597713,
+      "alu_f32_tops": 122.69993838051947,
+      "bw_coh_1tg_gbs": 22.30217905802085,
+      "issue_us": 1.4987109461799264,
+      "serial_drain_us": 1.391948245110966,
+      "graph_us": 7.584726437926292,
+      "graph_replay_us_per_k": 1.818499993532896,
+      "event_us": 4.209999926388264,
+      "matrix_tops_8192": {
+        "bf16_16x16x16": 652.6126315006712,
+        "fp8_e4m3_16x16x32": 1168.480627492339
+      },
+      "matrix_tops": {
+        "s8_16x16x32": 391.7044812164224,
+        "bf16_16x16x16": 599.7445136062564,
+        "fp16_16x16x16": 542.3929430705722,
+        "fp8_e4m3_16x16x32": 1047.0214612300488,
+        "fp8_e5m2_16x16x32": 1050.4232041499797
+      },
+      "flash_splits": [
+        1,
+        16
+      ],
+      "proj6_splits": [
+        1
+      ],
+      "o_proj_splits": [
+        1
+      ],
+      "projection_splits": [
+        [
+          1,
+          1
+        ]
+      ],
+      "model_defaults": {
+        "llama3_8b": [
+          1,
+          1
+        ],
+        "qwen3_30b_a3b": [
+          1,
+          1
+        ],
+        "qwen4_35b_a3b": [
+          1,
+          1
+        ],
+        "qwen4_mtp": [
+          1,
+          1
+        ]
+      },
+      "recommended_codecs": {
+        "llama3_8b": "q4_g64",
+        "qwen3_30b_a3b": "q4_g64",
+        "qwen4_35b_a3b": "q4_g64",
+        "qwen4_mtp": "q4_g64"
+      }
+    }
+  },
+  "calibration": {
+    "scope": "AMD Instinct MI300X VF, gfx942. Null rates are unmeasured.",
+    "status": "calibrated",
+    "bandwidth": "Decimal GB/s. Profile uses 1 GiB read, write and triad, 2 MiB L2 and 16 MiB MALL. Original measurements use 512 MiB per vector and 1 MiB for one workgroup.",
+    "timing": "Warm HIP event medians. Serial drain is incremental per graph node.",
+    "matrix": "4096 cubed reference GEMMs, FP8 FNUZ formats.",
+    "measurements_comp_bench": {
+      "dram_read_gbs": 4524.866499920121,
+      "dram_write_gbs": 4788.594632656005,
+      "dram_triad_gbs": 3758.702999234669,
+      "dram_4gib": {
+        "dram_read_gbs": 3963.6861222308244,
+        "dram_write_gbs": 4733.797389592639,
+        "dram_triad_gbs": 3646.3332989083747
+      },
+      "l2_gbs": 13877.888995508109,
+      "mall_l3_gbs": 24842.554806597713,
+      "graph_replay_us_per_k": 1.818499993532896,
+      "matrix_tops_4096": {
+        "bf16_16x16x16": 572.55496128099,
+        "fp8_e4m3_16x16x32": 949.1705884301025
+      },
+      "matrix_tops_8192": {
+        "bf16_16x16x16": 652.6126315006712,
+        "fp8_e4m3_16x16x32": 1168.480627492339
+      }
+    },
+    "measurements": {
+      "device": {
+        "multiProcessorCount": 304,
+        "totalGlobalMem": 205822885888,
+        "l2CacheSize": 4194304,
+        "warpSize": 64,
+        "clockRate": 2100000,
+        "memoryClockRate": 1300000,
+        "memoryBusWidth": 2048,
+        "regsPerBlock": 131072,
+        "sharedMemPerBlock": 65536,
+        "name": "AMD Instinct MI300X VF",
+        "gcnArchName": "gfx942:sramecc+:xnack-"
+      },
+      "dram_read_gbs": 4419.227189465816,
+      "dram_write_gbs": 4757.111134139363,
+      "dram_rw_gbs": 3698.2285395722092,
+      "dram_triad_gbs": 3400.530242979818,
+      "bw_coh_1tg_gbs": 22.30217905802085,
+      "mall_sweep_mib_gbs": {
+        "1": 381.86881261738347,
+        "2": 748.8742196620565,
+        "4": 1501.6129444843104,
+        "8": 2275.703662727054,
+        "16": 3989.6848330509715,
+        "32": 6137.210850120486,
+        "64": 3922.487941889495,
+        "96": 4230.811665445527,
+        "128": 4378.41100530409,
+        "160": 4523.3088904217675,
+        "192": 4549.105849552183,
+        "224": 4649.779544296127,
+        "256": 4711.95675984206,
+        "320": 4372.07450988949,
+        "384": 4308.284964595545,
+        "512": 3942.9630226763475
+      },
+      "l2_gbs": 6137.210850120486,
+      "graph_us": 7.584726437926292,
+      "graph64_us": 95.27746587991714,
+      "serial_drain_us": 1.391948245110966,
+      "issue_us": 1.4987109461799264,
+      "event_us": 4.209999926388264,
+      "xor_errors": 0,
+      "ok": true,
+      "reference": {
+        "bfloat16": {
+          "status": "ok",
+          "ms": 0.22916250228881835,
+          "tops": 599.7445136062564
+        },
+        "float16": {
+          "status": "ok",
+          "ms": 0.25339369773864745,
+          "tops": 542.3929430705722
+        },
+        "float8_e4m3fnuz": {
+          "status": "ok",
+          "ms": 0.13126660585403443,
+          "tops": 1047.0214612300488
+        },
+        "float8_e5m2fnuz": {
+          "status": "ok",
+          "ms": 0.13084150552749635,
+          "tops": 1050.4232041499797
+        },
+        "int8": {
+          "status": "ok",
+          "ms": 0.35087409019470217,
+          "tops": 391.7044812164224
+        },
+        "float32": {
+          "status": "ok",
+          "ms": 1.1201224327087402,
+          "tops": 122.69993838051947
+        }
+      }
+    }
+  }
+}

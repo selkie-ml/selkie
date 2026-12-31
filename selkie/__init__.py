@@ -1,0 +1,527 @@
+"""Public compiler API. Device discovery is delayed until a live probe is requested."""
+from functools import cache
+from importlib import import_module
+
+from ._schedule import Schedule
+from .autodiff import (
+    InterconnectSpec, LossSpec, OptimizerSpec, RematPlan, ShardingPlan,
+    TrainingGraph, build_training_graph, verify_training_graph,
+)
+from .contracts import (
+    StaticIsolationProof, StaticIsolationPolicy, CanonicalTarget, DraftKLNeutral, OrderPolicy, PrefixInvariant,
+    StructuralCertificate, VerificationError,
+)
+from .ir import (
+    Allocation, CheckedPlan, CommitBinding, DeltaJournalLayout, EpisodeStoragePlan,
+    KernelSpec, LayerVisit, ModelSpec, OpNode, SpeculativePair, StateSlot, TensorSpec,
+    TypedKernel, WeightPack, WeightSpec, WipeSpan,
+)
+from .ops import OpKind
+from .models import (
+    Qwen4Config, build_model_spec, llama3_8b,
+    qwen3_30b_a3b, qwen4_35b_a3b, qwen4_mtp, qwen4_speculative_pair,
+)
+from .registry import (
+    DEFAULT_REGISTRY as DEFAULT_MODEL_REGISTRY, CustomOpCost, CustomOpExtension,
+    ModelRegistry, dispatch_custom_op_emitter, emit_custom_op, load_entry_point_plugins,
+)
+from .pack import pack_q4_g64, repack_weights, unpack_q4_g64
+from .verifier import (
+    build_episode_storage_plan, verify_static_isolation, verify_execution_plan_static_isolation, verify_episode_storage_plan,
+    verify_model_spec, verify_speculative_pair,
+)
+from .numpy_ref import eval_numpy, eval_numpy_outputs
+from .lower.plan import lower as lower_model, verify_plan
+from .lower.physical_ir import PhysicalPlan
+from .train_sim import (
+    TrainingConfig, TrainingSimReport, auto_tune_training, simulate_training,
+    _register_auto_tuner, _register_remat_solver, _register_sharding_solver,
+)
+from .lower.checkpointing import solve_remat
+from .lower.sharding import (
+    auto_tune_training as _auto_tune_training, default_interconnect, solve_sharding, valid as _valid_sharding,
+)
+
+from .verifier_core import _register_default_registry
+
+_register_default_registry(DEFAULT_MODEL_REGISTRY)
+_register_remat_solver(solve_remat)
+_register_sharding_solver(solve_sharding, default_interconnect, _valid_sharding)
+_register_auto_tuner(_auto_tune_training)
+
+_NUMCHECK_BACKENDS = ("cuda", "cuda_cute", "tpu", "tpu_pallas", "metal4", "metal4_nax",
+                      "cpu_sme", "apple_ane")
+
+
+def _resolve_serve_engine(model, *, backend="auto", quant="auto", max_model_len=4096,
+                          served_model_name=None, trust_model_dir=True, **kwargs):
+    """Keep SDK imports behind explicit selection of a single local backend."""
+    from .serve.engine import BackendUnavailableError, EchoServeEngine
+
+    if type(max_model_len) is not int or max_model_len <= 0:
+        raise ValueError("max_model_len must be a positive integer")
+    options = dict(max_model_len=max_model_len, served_model_name=served_model_name)
+    if backend == "echo":
+        return EchoServeEngine(model, **options, **kwargs)
+    if backend == "auto":
+        from .hw_detect import detect_hardware
+
+        device = detect_hardware()
+        backend = {"apple_silicon": "metal4", "amd_rocm": "rocm_hip",
+                   "nvidia_cuda": "cuda_cute"}.get(device.platform)
+        if backend is None or device.detection_failed:
+            raise BackendUnavailableError(
+                "No supported accelerator detected. Check the driver or select "
+                "--backend metal4, --backend rocm_hip, --backend cuda_cute, "
+                "or --backend echo for testing.")
+    if backend not in ("metal4", "rocm_hip", "cuda_cute"):
+        raise BackendUnavailableError(f"Unknown serving backend {backend!r}")
+    if not trust_model_dir:
+        raise BackendUnavailableError("Only trusted local model directories are supported")
+    try:
+        adapter = import_module(f".backends.{backend}.serve_adapter", __name__)
+        return adapter.create_serve_engine(model, quant=quant, **options, **kwargs)
+    except BackendUnavailableError:
+        raise
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        raise BackendUnavailableError(f"{backend} unavailable — {exc}") from exc
+
+
+def _dispatch_numcheck_backend(backend, *, args, names, output, repro_text=None):
+    if backend not in _NUMCHECK_BACKENDS:
+        return None
+
+    from dataclasses import replace
+    from .numcheck.registry import NumcheckRegistry, default_registry
+    from .numcheck.report import format_report, json_safe
+    from .numcheck.runner import run_suite
+    from .numcheck.shrink import read_recipe
+    from .numcheck.types import ExitCode, Tier
+
+    if repro_text is not None and (args.ops or args.checks):
+        raise ValueError("replay selects its own cases and checks")
+    module = {"cuda": "cuda_cute", "tpu": "tpu_pallas", "metal4_nax": "metal4"}.get(backend, backend)
+    try:
+        adapter = import_module(f".backends.{module}.numcheck", __name__)
+        if module == "tpu_pallas":
+            if output.path is not None:
+                try:
+                    output.publish = adapter._json_writer(output.stack, output.path, allow_non_ram=False)
+                except (ValueError, OSError, RuntimeError) as exc:
+                    raise ValueError(f"invalid --json destination: {exc}") from exc
+            if not args.list:
+                adapter._ram_environment(output.stack)
+    except (ImportError, OSError, RuntimeError) as exc:
+        if module == "tpu_pallas" and output.path is not None and output.publish is None:
+            raise ValueError("TPU JSON destination requires the RAM-only writer") from exc
+        error = f"{backend} unavailable_on_host: {exc}"
+        code = ExitCode.INFRA_ERROR
+        return dict(backend=backend, ok=False, error=error, exit_code=code), f"✗  {error}", code
+
+    arch = args.arch
+    registry = None
+    if module == "tpu_pallas":
+        arch = arch or "auto"
+        if args.list or repro_text is not None:
+            specs = adapter._select(Tier.EXHAUSTIVE, None, arch, False)
+            if args.list:
+                result = dict(backends=("tpu", "tpu_pallas"), cases=[s.name for s in specs])
+            else:
+                registry = adapter.register_tpu_backend(NumcheckRegistry(specs), arch=arch, interpret=None)
+    elif module == "cuda_cute":
+        if args.list:
+            result = dict(backends=("cuda", "cuda_cute"),
+                          cases=[s.name for s in adapter.cuda_cases(Tier.EXHAUSTIVE)])
+        elif repro_text is not None:
+            registry = replace(adapter.default_cuda_registry(),
+                               cases=default_registry().cases + adapter.cuda_cases(Tier.EXHAUSTIVE))
+    else:
+        if backend == "metal4_nax":
+            specs, factory = adapter.metal4_nax_cases(), adapter.make_nax_adapter
+        elif backend == "metal4":
+            specs, factory = adapter.metal4_cases(), adapter.make_adapter
+        else:
+            specs, factory = adapter.cases(), adapter.make_adapter
+        registry = NumcheckRegistry(tuple(specs)).register_backend(backend, factory)
+        if args.list:
+            result = dict(backends=registry.list_backends(), cases=registry.list_cases())
+
+    if args.list:
+        human = "\n".join(f"{k}  {', '.join(v)}" for k, v in result.items())
+        return result, human, ExitCode.PASS
+
+    recipe = read_recipe(repro_text, registry) if repro_text is not None else None
+    if recipe and recipe.backend != backend:
+        raise ValueError("replay backend does not match requested backend")
+    options = dict(backend=backend, tier=args.tier, arch=arch, cold=args.cold, seed=args.seed,
+                   ops=names(args.ops), checks=names(args.checks), budget_s=args.budget_s,
+                   max_new_compiles=args.max_new_compiles)
+    if module == "cuda_cute":
+        report = adapter.run_suite(**options, repro=recipe)
+        result = json_safe(report)
+        result["cuda_numcheck"] = result["checks_summary"]
+        return result, format_report(report), report.exit_code
+
+    if module == "tpu_pallas":
+        if recipe:
+            from .numcheck.bank import ALL_LANES
+            if recipe.mutation is not None or recipe.lanes != ALL_LANES:
+                raise ValueError("TPU replay requires all lanes and no mutation")
+            options.update(tier=recipe.tier, arch=recipe.arch or arch, seed=recipe.seed,
+                           ops=(recipe.op_name,), checks=recipe.checks or None)
+        result, report = adapter.run_tpu_numcheck(**options, interpret=None)
+    else:
+        report = run_suite(**options, registry=registry, repro=recipe)
+
+    errors = report.checks_summary["errors"]
+    if report.exit_code == ExitCode.INFRA_ERROR and errors:
+        errors = tuple(f"unavailable_on_host: {error}"
+                       if "unavailable_on_host" not in error and
+                       ("unavailable" in error.lower() or "no tpu available" in error.lower())
+                       else error for error in errors)
+        report = replace(report, checks_summary=dict(report.checks_summary, errors=errors))
+    if module == "tpu_pallas":
+        result["checks_summary"] = json_safe(report.checks_summary)
+        return result, adapter._human(result, report), report.exit_code
+    return json_safe(report), format_report(report), report.exit_code
+
+
+# Load portable entry points before binding their public names. Importing the
+# same submodule later must not replace a callable with the module object.
+def _optional(name):
+    try:
+        return import_module("." + name, __name__)
+    except ModuleNotFoundError as exc:
+        if not exc.name.startswith("selkie."):
+            raise
+        return None
+
+
+_hardware = _optional("probe")
+_search = _optional("optimize")
+_model_sim = _optional("model_sim")
+_sensitivity = _optional("sensitivity")
+
+
+def _partition_platform(*args, **kwargs):
+    from .lower.hw_solver import partition_heterogeneous
+    return partition_heterogeneous(*args, **kwargs)
+
+
+if _model_sim is not None:
+    _model_sim._register_platform_partitioner(_partition_platform)
+
+
+@cache
+def _register_metal():
+    try:
+        from .backends.metal_common.probe_driver import MetalProbeDriver, available
+        if not available():
+            return
+    except (ImportError, OSError, RuntimeError):
+        return
+    _hardware.register_probe_driver("metal4_nax", MetalProbeDriver)
+    try:
+        from .backends.metal3_simdgroup.probe import Metal3ProbeDriver
+        _hardware.register_probe_driver("metal3_simdgroup", Metal3ProbeDriver)
+    except (ImportError, OSError, RuntimeError):
+        pass
+
+
+def _cuda_available():
+    try:
+        from .backends.cuda_cute import CudaProbeDriver
+        return CudaProbeDriver().available()
+    except (ImportError, OSError, RuntimeError):
+        return False
+
+
+def _register_cuda():
+    if not _cuda_available():
+        return False
+    from .backends.cuda_cute import CudaProbeDriver
+    _hardware.register_probe_driver("cuda_cute", CudaProbeDriver, available=_cuda_available)
+    return True
+
+
+@cache
+def _register_tpu():
+    try:
+        from .backends.tpu_pallas.probe_driver import TpuProbeDriver, available
+    except (ImportError, OSError, RuntimeError):
+        return
+    _hardware.register_probe_driver("tpu_pallas", TpuProbeDriver,
+                                    available=available)
+
+
+def _register_target(target):
+    if not isinstance(target, str):
+        return
+    if _hardware is not None and target in _hardware.EXPLICIT_PROBE_TARGETS:
+        try:
+            if target == "cpu_sme":
+                from .backends.cpu_sme import CpuSmeProbeDriver as driver, available
+            else:
+                from .backends.apple_ane import AppleAneProbeDriver as driver, available
+            _hardware.register_probe_driver(target, driver, available=available)
+        except (ImportError, OSError, RuntimeError):
+            pass
+        return
+    if target in ("auto", "metal4_nax", "metal3_simdgroup"):
+        _register_metal()
+    if target in ("auto", "cuda_cute") and _register_cuda():
+        return
+    if target in ("auto", "tpu_pallas"):
+        _register_tpu()
+
+
+_register_drivers = _register_target
+
+
+def probe(target="auto", *, cache_dir=None, force=False):
+    if _hardware is None:
+        raise ImportError("Selkie hardware probing is unavailable")
+    _register_drivers(target)
+    return _hardware.probe(target, cache_dir=cache_dir, force=force)
+
+
+def resolve_profile(target="auto", *, probe_fn=None):
+    """Resolve static profiles locally and register live drivers only on demand."""
+    if _model_sim is None:
+        raise ImportError("Selkie model simulation is unavailable")
+    if probe_fn is None:
+        probe_fn = probe  # The public probe performs its own lazy registration.
+    else:
+        _register_drivers(target)
+    return _model_sim.resolve_profile(target, probe_fn=probe_fn)
+
+
+def optimize(model_spec, target="auto", **options):
+    if _search is None:
+        raise ImportError("Selkie schedule optimization is unavailable")
+    _register_drivers(target)
+    return _search.optimize(model_spec, target, **options)
+
+
+def simulate_model(spec, target="auto", **options):
+    """Simulate a model on a named target or a supplied hardware profile."""
+    if _model_sim is None:
+        raise ImportError("Selkie model simulation is unavailable")
+    profile = resolve_profile(target)
+    return _model_sim.simulate_model(spec, profile, **options)
+
+
+def sensitivity(model_spec, target="auto", **options):
+    """Estimate how changes to hardware and model settings affect performance."""
+    if _sensitivity is None:
+        raise ImportError("Selkie sensitivity analysis is unavailable")
+    _register_drivers(target)
+    return _sensitivity.analyze_sensitivity(model_spec, target, **options)
+
+
+def load_counter_trace(path, *, backend="auto", capture_mode="in_situ_whole_graph",
+                       hw_or_profile=None, **options):
+    """Load hardware counter traces across Metal 4, CUDA NCU/CUPTI, TPU XProf, or canonical JSON."""
+    import json
+    from pathlib import Path
+
+    from .counters import KernelCounterRecord
+
+    trace_path = Path(path)
+    text = trace_path.read_text(encoding="utf-8")
+    suffix = trace_path.suffix.lower()
+
+    def _is_canonical_record(obj):
+        return (isinstance(obj, dict) and "counters" not in obj
+                and {"op_name", "kernel_family", "capture_mode", "gpu_us"} <= obj.keys())
+
+    parsed = None
+    if suffix != ".xml" and suffix != ".csv":
+        parsed = json.loads(text)
+
+    if backend == "auto":
+        if suffix == ".xml":
+            backend = "metal4"
+        elif suffix == ".csv":
+            backend = "cuda_cute"
+        else:
+            if isinstance(parsed, dict) and "counters" in parsed:
+                backend = "metal4"
+            elif isinstance(parsed, list) and parsed and isinstance(parsed[0], dict) and "counters" in parsed[0]:
+                backend = "metal4"
+            elif _is_canonical_record(parsed):
+                backend = "records"
+            elif isinstance(parsed, dict) and "records" in parsed and isinstance(parsed["records"], list):
+                items = parsed["records"]
+                if not items or _is_canonical_record(items[0]):
+                    backend = "records"
+                else:
+                    backend = "cuda_cute"
+            elif isinstance(parsed, list) and parsed and _is_canonical_record(parsed[0]):
+                backend = "records"
+            elif isinstance(parsed, dict) and any(
+                k in parsed for k in ("ops", "hlo_ops", "op_profile", "xspace", "planes", "by_program")
+            ):
+                backend = "tpu_pallas"
+            else:
+                backend = "cuda_cute"
+
+    if backend == "records":
+        raw = parsed if parsed is not None else json.loads(text)
+        if _is_canonical_record(raw):
+            return [KernelCounterRecord.from_dict(raw)]
+        items = raw.get("records", raw) if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            raise ValueError("canonical records payload must be a record object or list")
+        return [KernelCounterRecord.from_dict(item) for item in items]
+
+    if backend == "metal4":
+        from .backends.metal4.counter_capture import (
+            normalize_xctrace_summary, parse_xctrace_gpu_counters_xml,
+        )
+        if suffix == ".xml":
+            xml_parsed = parse_xctrace_gpu_counters_xml(text)
+            if (xml_parsed["sample_count"] <= 0 or xml_parsed["start_ns"] is None
+                    or xml_parsed["end_ns"] is None or xml_parsed["end_ns"] <= xml_parsed["start_ns"]):
+                raise ValueError("XML trace contains no active GPU counter samples")
+            gpu_us = (xml_parsed["end_ns"] - xml_parsed["start_ns"]) / 1000.0
+            return [normalize_xctrace_summary(
+                xml_parsed["counters"], op_name=trace_path.stem, kernel_family=trace_path.stem,
+                gpu_us=gpu_us, capture_mode=capture_mode, granularity="whole_graph",
+                sample_count=xml_parsed["sample_count"],
+                counter_units=xml_parsed["counter_units"], **options,
+            )]
+        raw = parsed if parsed is not None else json.loads(text)
+        meta_keys = (
+            "granularity", "op_ids", "dispatch_count", "grid", "threads", "perturbation_pct",
+            "sample_count", "flush_bytes", "per_iter_flush", "working_set_bytes",
+            "graph_working_set_bytes", "compulsory_read_bytes", "compulsory_write_bytes",
+            "expected_ops", "partials_bytes", "empty_tg_fraction", "has_loop_carried_accum",
+        )
+
+        def _norm_metal_item(item, default_name):
+            if "gpu_us" in item and item["gpu_us"] is not None:
+                gpu_us = float(item["gpu_us"])
+            elif (item.get("start_ns") is not None and item.get("end_ns") is not None
+                  and item["end_ns"] > item["start_ns"]):
+                gpu_us = (item["end_ns"] - item["start_ns"]) / 1000.0
+            else:
+                raise ValueError("metal4 counter JSON requires positive gpu_us or start_ns/end_ns")
+            kwargs = {k: item[k] for k in meta_keys if k in item and item[k] is not None}
+            kwargs.update(options)
+            return normalize_xctrace_summary(
+                item["counters"],
+                op_name=item.get("op_name", default_name),
+                kernel_family=item.get("kernel_family", item.get("op_name", default_name)),
+                gpu_us=gpu_us,
+                capture_mode=item.get("capture_mode", capture_mode),
+                counter_units=item.get("counter_units"),
+                **kwargs,
+            )
+
+        if isinstance(raw, dict) and "counters" in raw:
+            return [_norm_metal_item(raw, trace_path.stem)]
+        if isinstance(raw, list) and all(isinstance(it, dict) and "counters" in it for it in raw):
+            return [_norm_metal_item(it, f"{trace_path.stem}_{idx}") for idx, it in enumerate(raw)]
+        raise ValueError("unsupported metal4 counter JSON layout")
+
+    if backend == "cuda_cute":
+        from .backends.cuda_cute.counter_capture import (
+            _boolean, parse_cupti_records, parse_ncu_csv, parse_ncu_json,
+        )
+        if suffix == ".csv":
+            cache_ctrl = _boolean(options.pop("cache_control_all", False))
+            return parse_ncu_csv(text, capture_mode=capture_mode, cache_control_all=cache_ctrl,
+                                 hw_or_profile=hw_or_profile, **options)
+        raw = parsed if parsed is not None else json.loads(text)
+        if isinstance(raw, dict) and "activities" in raw and not any(
+                k in raw for k in ("kernels", "records", "results", "rows")):
+            return parse_cupti_records(raw, capture_mode=capture_mode, **options)
+        cache_ctrl = _boolean(options.pop(
+            "cache_control_all",
+            isinstance(raw, dict) and str(raw.get("cache_control", "")).lower() == "all",
+        ))
+        return parse_ncu_json(raw, capture_mode=capture_mode, cache_control_all=cache_ctrl,
+                              hw_or_profile=hw_or_profile, **options)
+
+    if backend == "tpu_pallas":
+        from .backends.tpu_pallas.counter_capture import parse_xprof_trace
+        return parse_xprof_trace(text, capture_mode=capture_mode, **options)
+    raise ValueError(f"unknown counter backend {backend!r}")
+
+
+def __getattr__(name):
+    if name in ("fuse_model", "verify_fused_graph", "FusedGraph", "FusedOp", "FusionRule",
+                "WeightTransformSpec", "StateLayoutGroup", "DEFAULT_FUSION_RULES",
+                "CachePressureReport", "CachePressureCost", "estimate_model_cache_pressure",
+                "price_fusion_candidate", "select_model_split_factor"):
+        return getattr(import_module(".lower.fusion", __name__), name)
+    if name in ("compile_model_metal4", "CompiledMetal4Model", "Metal4ModelRunner",
+                "EmitterRegistry", "EmitterEntry", "DEFAULT_REGISTRY", "register_emitter",
+                "register_epoch_pass", "materialize_model_metal4_plan"):
+        return getattr(import_module(".backends.metal4", __name__), name)
+    exports = {"GridPolicy": "lower.execution_plan",
+               "detect_hardware": "hw_detect", "HardwareCatalog": "hw_catalog",
+               "resolve_hardware": "hw_bayes", "BayesianHardwareModel": "hw_bayes",
+               "target_from_resolved_profile": "hw_bayes",
+               "algebra": "algebra",
+               "sim": "sim", "speculate": "speculate",
+               "TargetProfile": "target", "TpuCapabilities": "target",
+               "HardwareProfile": "target", "PlatformKnowledge": "target",
+               "load_hardware_profile": "target", "HETEROGENEOUS_PROFILES": "target",
+               "MultiStreamSpec": "sim", "MultiStreamReport": "sim",
+               "HeteroOp": "sim", "HeteroRegion": "sim", "HeteroBoundary": "sim",
+               "HeteroProgram": "sim", "PlatformReport": "sim", "evaluate_platform_mape": "sim",
+               "HeterogeneousPlan": "lower.hw_solver", "partition_heterogeneous": "lower.hw_solver",
+               "extract_hetero_ops": "lower.hw_solver", "simulate_platform": "model_sim",
+               "REFERENCE_TARGET_PROFILES": "target", "HardwareKnowledge": "hw_knowledge",
+               "hw_from_tpu_stage1_receipt": "hw_knowledge",
+               "WorkloadQuery": "lower.hw_solver", "HardwareLoweringPlan": "lower.hw_solver",
+               "MoeDispatchPlan": "lower.hw_solver", "select_moe_dispatch": "lower.hw_solver",
+               "SyncStrategy": "lower.hw_solver", "SyncEdgeQuery": "lower.hw_solver",
+               "SyncStrategyDecision": "lower.hw_solver", "select_sync_strategy": "lower.hw_solver",
+               "CommandBufferModePlan": "lower.hw_solver", "select_command_buffer_mode": "lower.hw_solver",
+               "solve_hardware_plan": "lower.hw_solver", "plan_general_execution": "lower.sku_planner",
+               "plan_for_target": "optimize",
+               "TransformerLayerSpec": "sim", "TransformerLayerCost": "sim",
+               "TPU_HARDWARE_PROFILES": "target", "SelkieSim": "sim", "TpuStage": "sim",
+               "MoePrunePolicy": "sim", "MOE_PRUNE_PRESETS": "sim",
+               "resolve_moe_prune_policy": "sim", "expected_unique_experts": "sim",
+               "CounterAllocator": "lower.counters", "CounterReservation": "lower.counters",
+               "DeferredCarrier": "carriers", "RegionSpec": "regions",
+               "specialize_carrier_pair": "lower.carriers", "lower_region": "lower.regions",
+               "ModelSimReport": "model_sim", "EXTENDED_HARDWARE_PROFILES": "model_sim",
+               "DEFAULT_PROJECTION_CHIPS": "model_sim", "ALL_PROJECTION_CHIPS": "model_sim",
+               "ArchLaws": "model_sim",
+               "ArchGuardrailReport": "model_sim", "arch_laws": "model_sim",
+               "check_arch_guardrails": "model_sim", "dtype_pair_tops": "model_sim",
+               "dtype_pair_tiers": "model_sim", "SensitivityReport": "sensitivity",
+               "LeverSensitivity": "sensitivity", "BuyTwentyItem": "sensitivity",
+               "CrossChipMatrix": "sensitivity", "cross_chip_projection": "sensitivity",
+               "GIB_TO_GB": "counters", "CAPTURE_MODES": "counters", "GRANULARITIES": "counters",
+               "KernelCounterRecord": "counters", "MirageCheckResult": "counters",
+               "ValidatedCounterRecord": "counters", "PredictedPhysics": "counters",
+               "PhysicsGapAlert": "counters", "PhysicsResidual": "counters",
+               "CounterAttributionReport": "counters", "CalibrationOverlayUpdate": "counters",
+               "ResidualCalibrator": "counters", "extract_hw_knowledge": "counters",
+               "detect_hot_cache_mirage": "counters", "validate_counter_record": "counters",
+               "validate_counter_records": "counters", "pathology_flags": "counters",
+               "RewriteRuleId": "lower.counter_guided", "RewriteProposal": "lower.counter_guided",
+               "VerificationOutcome": "lower.counter_guided",
+               "GuidedRewriteStep": "lower.counter_guided",
+               "GuidedRewriteResult": "lower.counter_guided",
+               "diagnose_rewrites": "lower.counter_guided",
+               "verify_and_accept_rewrite": "lower.counter_guided",
+               "CounterGuidedRewriteLoop": "lower.counter_guided"}
+    if name not in exports:
+        # Each deployment module owns its public inventory.
+        if not name.startswith("_"):
+            for path in ("dsl", "lower.dsl", "lower.stagger", "runtime"):
+                module = _optional(path)
+                if module is not None and name in module.__all__:
+                    return getattr(module, name)
+        raise AttributeError(name)
+    module = _optional(exports[name])
+    if module is None:
+        raise AttributeError(name)
+    return module if name in {"algebra", "sim", "speculate"} else getattr(module, name)

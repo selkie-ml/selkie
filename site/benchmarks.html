@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Benchmarks · selkie</title>
+  <meta name="description" content="Verified silicon receipts from AMD MI300X, Apple M5 Ultra, NVIDIA Blackwell Ultra and NVIDIA L4.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Selkie">
+  <meta property="og:url" content="https://selkie-ml.org/benchmarks.html">
+  <meta property="og:title" content="Benchmarks · selkie">
+  <meta property="og:description" content="Verified silicon receipts from AMD MI300X, Apple M5 Ultra, NVIDIA Blackwell Ultra and NVIDIA L4.">
+  <meta property="og:image" content="https://selkie-ml.org/assets/og-card.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="Selkie — Compile &amp; serve models across Metal 4, CUDA, ROCm, and TPU">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://selkie-ml.org/assets/og-card.png">
+  <script>try{if(localStorage.getItem('selkie-theme')==='light')document.documentElement.dataset.theme='light'}catch{}</script>
+  <link rel="icon" sizes="32x32" type="image/png" href="assets/favicon-32.png">
+  <link rel="icon" sizes="180x180" type="image/png" href="assets/favicon-180.png">
+  <link rel="icon" sizes="192x192" type="image/png" href="assets/favicon-192.png">
+  <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400..700&amp;family=JetBrains+Mono:wght@400..600&amp;family=Newsreader:ital,opsz,wght@0,6..72,400..550;1,6..72,400..450&amp;display=swap">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body class="benchmarks">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="mast">
+    <div class="wrap bar">
+      <a class="brand" href="index.html"><img src="assets/selkie-mark-nav.webp" width="36" height="36" alt="">selkie</a>
+      <nav id="navigation" aria-label="Main">
+        <a href="benchmarks.html" aria-current="page">Benchmarks</a>
+        <a href="architecture.html">Architecture</a>
+        <a href="docs.html">Docs</a>
+        <a href="notes.html">Notes</a>
+        <a href="contributing.html">Contributing</a>
+        <a class="github" href="https://github.com/selkie-ml/selkie"><svg class="icon i-github" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" fill="currentColor" d="M12 .8a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2.14c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.19 1.76 1.19 1.02 1.76 2.69 1.25 3.35.96.11-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.16 1.18a11 11 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.42.36.78 1.06.78 2.14v3.14c0 .31.22.67.8.56A11.5 11.5 0 0 0 12 .8Z"/></svg>GitHub <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      </nav>
+      <button type="button" class="search-trigger" aria-label="Search site" aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K /" hidden><svg class="icon i-search" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-label">Search</span><kbd class="search-kbd">⌘K</kbd></button>
+      <div class="themes" role="group" aria-label="Color theme" hidden>
+        <button type="button" data-mode="dark" aria-label="Dark" title="Dark"><svg class="icon i-moon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 14A9.2 9.2 0 0 1 10 3a9.2 9.2 0 1 0 11 11Z"/></svg></button>
+        <button type="button" data-mode="light" aria-label="Light" title="Light"><svg class="icon i-sun" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0"/></svg></button>
+      </div>
+      <button type="button" class="menu" aria-controls="navigation" aria-expanded="false" aria-label="Menu" hidden><svg class="icon i-menu" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg><svg class="icon i-close" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5l14 14M19 5 5 19"/></svg></button>
+    </div>
+  </header>
+  <main id="main">
+<header class="page-head wrap">
+  <div class="bench-head-row">
+    <div class="bench-head-copy">
+      <p class="eyebrow">Silicon receipts</p>
+      <h1>Benchmarks</h1>
+      <p class="dek">Verified throughput, Pareto curves, and numerical checks across MI300X, M5 Ultra, B300 MIG &amp; L4 — <a class="inline-data-link" href="data/benchmarks.json"><code>data/benchmarks.json</code> <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a></p>
+    </div>
+    <div class="filters bench-filters" role="group" aria-label="Filter by platform" hidden></div>
+  </div>
+</header>
+<div class="wrap benchmark-body" id="measurements">
+  <p id="chart-status" role="status"></p>
+
+  <div class="chart-gallery" id="chart-gallery">
+    <figure class="chart-plate chart-hero" id="pareto" data-platform="all pareto amd apple blackwell ada">
+      <span id="amd" class="anchor-pin" aria-hidden="true"></span>
+      <a class="chart-frame" href="assets/charts/bench_inferencex_pareto.png" target="_blank" rel="noopener" aria-label="Open full-resolution 4-bit Qwen3-8B Pareto Frontier PNG in a new tab">
+        <img src="assets/charts/bench_inferencex_pareto.png" width="1200" height="540" fetchpriority="high" alt="4-bit Qwen3-8B Pareto Frontier comparing interactivity versus throughput at 1k/1k across AMD MI300X, NVIDIA B300 MIG, Apple Studio M5 Ultra, NVIDIA L4, and Selkie">
+      </a>
+      <figcaption class="plate-bar">
+        <div class="plate-meta">
+          <span class="plate-num">FIG 01</span>
+          <span class="plate-caption"><strong>4-bit Qwen3-8B Pareto Frontier</strong> — Interactivity vs. Throughput (1k / 1k).</span>
+        </div>
+        <div class="plate-actions">
+          <button type="button" class="plate-link-btn" data-open-receipt="amd">MI300X receipts</button>
+          <a href="data/benchmarks.json">JSON data</a>
+          <a href="assets/charts/bench_inferencex_pareto.png" target="_blank" rel="noopener">Full-res PNG <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+        </div>
+      </figcaption>
+    </figure>
+
+    <figure class="chart-plate" id="apple" data-platform="all apple">
+      <a class="chart-frame" href="assets/charts/bench_m5_ultra.png" target="_blank" rel="noopener" aria-label="Open full-resolution Apple M5 Ultra benchmark PNG in a new tab">
+        <img src="assets/charts/bench_m5_ultra.png" width="1200" height="580" loading="lazy" alt="Apple M5 Ultra single-stream bandwidth saturation, Inkling-2-Mini decode, and whole-SoC unison speedups">
+      </a>
+      <figcaption class="plate-bar">
+        <div class="plate-meta">
+          <span class="plate-num">FIG 02</span>
+          <span class="plate-caption"><strong>Apple M5 Ultra</strong> — Single-stream bandwidth saturation &amp; whole-SoC unison (Metal 4 / NAX · 91.6% GPU port).</span>
+        </div>
+        <div class="plate-actions">
+          <button type="button" class="plate-link-btn" data-open-receipt="apple">Inspect raw numbers</button>
+          <a href="assets/charts/bench_m5_ultra.png" target="_blank" rel="noopener">Full-res PNG <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+        </div>
+      </figcaption>
+    </figure>
+
+    <figure class="chart-plate" id="blackwell" data-platform="all amd blackwell ada">
+      <span id="ada" class="anchor-pin" aria-hidden="true"></span>
+      <a class="chart-frame" href="assets/charts/bench_multiplatform_kernels.png" target="_blank" rel="noopener" aria-label="Open full-resolution cross-silicon kernel gains PNG in a new tab">
+        <img src="assets/charts/bench_multiplatform_kernels.png" width="1200" height="540" loading="lazy" alt="Cross-silicon kernel, quantization, and automatic fusion gains on AMD MI300X, NVIDIA B300 MIG sm_103a, and NVIDIA Ada L4 sm_89">
+      </a>
+      <figcaption class="plate-bar">
+        <div class="plate-meta">
+          <span class="plate-num">FIG 03</span>
+          <span class="plate-caption"><strong>Cross-Silicon Kernels</strong> — Quantization &amp; automatic fusion gains on MI300X (<code>gfx942</code>), B300 MIG (<code>sm_103a</code>), and Ada L4 (<code>sm_89</code>).</span>
+        </div>
+        <div class="plate-actions">
+          <button type="button" class="plate-link-btn" data-open-receipt="blackwell">B300 receipts</button>
+          <button type="button" class="plate-link-btn" data-open-receipt="ada">L4 receipts</button>
+          <a href="assets/charts/bench_multiplatform_kernels.png" target="_blank" rel="noopener">Full-res PNG <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+        </div>
+      </figcaption>
+    </figure>
+  </div>
+
+  <div class="summary verify-strip" id="numcheck-summary">
+    <div class="verify-title">
+      <svg class="icon i-shield" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2c3 2 6 3 9 3 0 10-3 14-9 17C6 19 3 15 3 5c3 0 6-1 9-3ZM8 12l3 3 5-6"/></svg>
+      <strong>Cross-platform numcheck</strong>
+    </div>
+    <div class="verify-pills">
+      <span class="verify-pill" id="numcheck-primary"><b>18/18</b> mutants killed in 15 ms</span>
+      <span class="verify-pill"><b>294/294</b> live CUDA numcheck (328 ms)</span>
+      <span class="verify-pill"><b>0.0 mBPB</b> KL speculation</span>
+      <span class="verify-pill"><b>16/16</b> BF16 · <b>8/8</b> cta_group::2</span>
+    </div>
+  </div>
+
+  <details class="receipt-drawer" id="raw-receipts">
+    <summary class="receipt-summary">
+      <span class="receipt-summary-title">Raw Silicon Receipts &amp; Parity Tables</span>
+      <span class="receipt-summary-meta">4 platforms · 11 verified tables · <code>data/benchmarks.json</code></span>
+      <svg class="icon i-chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+    </summary>
+    <div class="receipt-drawer-body">
+      <div class="receipt-grid" id="receipt-grid">
+        <article class="receipt-card" id="receipt-card-amd" data-platform="amd">
+          <div class="receipt-card-head">
+            <h3>AMD MI300X</h3>
+            <span class="spec">gfx942 · 4,525 GB/s HBM3</span>
+          </div>
+          <div class="tables">
+            <table><caption>Real weights · rocm_hip vs vLLM 0.32.1</caption>
+              <thead><tr><th>Model</th><th>Selkie</th><th>vLLM 0.32.1</th><th>Ratio</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">Llama-3-8B Q4</th><td>242.0 tok/s</td><td>215.8 tok/s</td><td>1.12×</td></tr>
+                <tr><th scope="row">Qwen3-8B Q4</th><td>227.3 tok/s</td><td>220.4 tok/s</td><td>1.03×</td></tr>
+                <tr><th scope="row">Qwen3-30B-A3B B=4</th><td>385.1 tok/s</td><td>240.8 tok/s</td><td>1.60×</td></tr>
+              </tbody>
+            </table>
+            <table><caption>4096³ pingpong_gemm</caption>
+              <tbody>
+                <tr><th scope="row">INT8</th><td>881.7 TOPS · &gt;2.2× rocBLAS</td></tr>
+                <tr><th scope="row">FP8</th><td>870.1 TF</td></tr>
+                <tr><th scope="row">LDS bank conflicts</th><td>0%</td></tr>
+              </tbody>
+            </table>
+            <table><caption>Validation and flagship baselines</caption>
+              <tbody>
+                <tr><th scope="row">Qwen3-8B BF16</th><td>16/16 exact match</td></tr>
+                <tr><th scope="row">Qwen3.5-122B-A10B-FP8</th><td>Tracked baseline configuration</td></tr>
+                <tr><th scope="row">Gemma-4-31B</th><td>Tracked baseline configuration</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="receipt-card" id="receipt-card-apple" data-platform="apple">
+          <div class="receipt-card-head">
+            <h3>Apple M5 Ultra</h3>
+            <span class="spec">Metal 4 / NAX · 12 Super CPU/SME2 · Dual-ANE · 1,111.55 GB/s</span>
+          </div>
+          <div class="tables">
+            <table><caption>Memory bandwidth</caption>
+              <tbody>
+                <tr><th scope="row">Non-elided memory stream</th><td>1,017.8 GB/s · 91.6% of 1,111.55 GB/s GPU port</td></tr>
+              </tbody>
+            </table>
+            <table><caption>Unified zero-fence SIMD-GQA</caption>
+              <tbody>
+                <tr><th scope="row">Latency</th><td>139.0 → 49.1 µs · 2.83×–2.85×</td></tr>
+              </tbody>
+            </table>
+            <table><caption>Engine and dispatch speedups</caption>
+              <tbody>
+                <tr><th scope="row">3-engine unison throughput</th><td>40.04 TFLOP/s · 2.19× · vs GPU solo</td></tr>
+                <tr><th scope="row">Chunked prefill</th><td>1,991 tok/s · 3.22×</td></tr>
+                <tr><th scope="row">Metal 4 atomic GPU↔CPU fast-path</th><td>18.53 µs/hop · 14.8× · vs cold</td></tr>
+              </tbody>
+            </table>
+            <table><caption>Native M2/M1 speculation</caption>
+              <tbody>
+                <tr><th scope="row">KL</th><td>0.0 mBPB · 324 tok/s Python / 216 tok/s CoT</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="receipt-card" id="receipt-card-blackwell" data-platform="blackwell">
+          <div class="receipt-card-head">
+            <h3>NVIDIA Blackwell Ultra</h3>
+            <span class="spec">B300 MIG 1g.34gb · sm_103a · 827.75 GB/s</span>
+          </div>
+          <div class="tables">
+            <table><caption>Native NVFP4 + fused quant16 vs Q4</caption>
+              <tbody>
+                <tr><th scope="row">m=1</th><td>1.51×–2.10×</td></tr>
+                <tr><th scope="row">m=64</th><td>26×–36×</td></tr>
+              </tbody>
+            </table>
+            <table><caption>Rounding and model measurements</caption>
+              <tbody>
+                <tr><th scope="row">cvt.rs unbiased stochastic rounding</th><td>1.26×</td></tr>
+                <tr><th scope="row">Qwen3-30B-A3B</th><td>10.11× · cumulative speedup</td></tr>
+                <tr><th scope="row">Qwen4-MTP</th><td>1,844 tok/s</td></tr>
+              </tbody>
+            </table>
+            <table><caption>Ultra K=96 NVFP4</caption>
+              <tbody>
+                <tr><th scope="row">cta_group::2</th><td>8/8 exact match</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="receipt-card" id="receipt-card-ada" data-platform="ada">
+          <div class="receipt-card-head">
+            <h3>NVIDIA L4</h3>
+            <span class="spec">sm_89</span>
+          </div>
+          <div class="tables">
+            <table><caption>Generated kernel speedups</caption>
+              <tbody>
+                <tr><th scope="row">Generated fused CUDA Graphs</th><td>2.35× · C1 read+norm+quant</td></tr>
+                <tr><th scope="row">Vectorized multi-TG router</th><td>1.12×–1.71×</td></tr>
+              </tbody>
+            </table>
+            <table><caption>Build and validation</caption>
+              <tbody>
+                <tr><th scope="row">Generated kernels</th><td>35/35 · 0 warnings / 0 spills</td></tr>
+                <tr><th scope="row">Live numcheck</th><td>294/294 · 328 ms warm</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </div>
+      <div class="receipt-drawer-foot">
+        <a class="text-link" href="data/benchmarks.json">View full receipt data (JSON) <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
+      </div>
+    </div>
+  </details>
+</div>
+  </main>
+  <footer>
+    <div class="wrap foot">
+      <a href="index.html" class="brand"><img src="assets/selkie-mark-nav.webp" width="36" height="36" alt="">selkie-ml.org</a>
+      <nav aria-label="Project">
+        <a href="https://github.com/selkie-ml/selkie/blob/main/LICENSE">Apache-2.0</a>
+        <a href="https://github.com/selkie-ml/selkie">GitHub <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+        <a href="https://github.com/selkie-ml/selkie/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>
+        <a href="https://github.com/selkie-ml/selkie/blob/main/CLA.md">CLA.md</a>
+      </nav>
+      <span>Static zero-build monograph</span>
+    </div>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,618 @@
+{
+  "schema_version": 1,
+  "platform": "nvidia_cuda",
+  "skus": [
+    {
+      "id": "rtx_3090",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA RTX 3090",
+      "arch": "sm_86",
+      "aliases": [
+        "RTX 3090",
+        "GeForce RTX 3090",
+        "NVIDIA GeForce RTX 3090"
+      ],
+      "compute_units": 82,
+      "memory_gib": 24,
+      "l2_mib": 6,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 795.6, "sigma_log": 0.19, "spec_ceiling": 936.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 748.8, "sigma_log": 0.19, "spec_ceiling": 936.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 767.52, "sigma_log": 0.19, "spec_ceiling": 936.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 24.92, "sigma_log": 0.19, "spec_ceiling": 35.6, "unit": "TOPS"},
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "memory_type": "GDDR6X",
+        "bf16_accumulator": "fp32",
+        "chip_bw_gbs": 936
+      }
+    },
+    {
+      "id": "rtx_4070_ti_super",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA RTX 4070 Ti Super",
+      "arch": "sm_89",
+      "aliases": [
+        "RTX 4070 Ti Super",
+        "GeForce RTX 4070 Ti Super",
+        "NVIDIA GeForce RTX 4070 Ti Super"
+      ],
+      "compute_units": 66,
+      "memory_gib": 16,
+      "l2_mib": 48,
+      "shared_bytes": 101376,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 571.2, "sigma_log": 0.19, "spec_ceiling": 672.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 537.6, "sigma_log": 0.19, "spec_ceiling": 672.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 551.04, "sigma_log": 0.19, "spec_ceiling": 672.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 61.775, "sigma_log": 0.19, "spec_ceiling": 88.25, "unit": "TOPS"},
+        "fp8_tops": {"mean": 247.1, "sigma_log": 0.19, "spec_ceiling": 353.0, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": {"mean": 0.4, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 1.4, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 1.2, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "GDDR6X",
+        "bf16_accumulator": "fp32",
+        "compute_basis": "Dense equivalent of sparse AI TOPS, with FP32 accumulation for BF16",
+        "chip_bw_gbs": 672
+      }
+    },
+    {
+      "id": "rtx_4080_super",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA RTX 4080 Super",
+      "arch": "sm_89",
+      "aliases": [
+        "RTX 4080 Super",
+        "GeForce RTX 4080 Super",
+        "NVIDIA GeForce RTX 4080 Super"
+      ],
+      "compute_units": 80,
+      "memory_gib": 16,
+      "l2_mib": 64,
+      "shared_bytes": 101376,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 625.6, "sigma_log": 0.19, "spec_ceiling": 736.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 588.8, "sigma_log": 0.19, "spec_ceiling": 736.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 603.52, "sigma_log": 0.19, "spec_ceiling": 736.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 73.15, "sigma_log": 0.19, "spec_ceiling": 104.5, "unit": "TOPS"},
+        "fp8_tops": {"mean": 292.6, "sigma_log": 0.19, "spec_ceiling": 418.0, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": {"mean": 0.4, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 1.4, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 1.2, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "GDDR6X",
+        "bf16_accumulator": "fp32",
+        "compute_basis": "Dense equivalent of sparse AI TOPS, with FP32 accumulation for BF16",
+        "chip_bw_gbs": 736
+      }
+    },
+    {
+      "id": "rtx_4090",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA RTX 4090",
+      "arch": "sm_89",
+      "aliases": [
+        "RTX 4090",
+        "GeForce RTX 4090",
+        "NVIDIA GeForce RTX 4090"
+      ],
+      "compute_units": 128,
+      "memory_gib": 24,
+      "l2_mib": 72,
+      "shared_bytes": 101376,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 910.0, "sigma_log": 0.19, "spec_ceiling": 1008.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 850.0, "sigma_log": 0.19, "spec_ceiling": 1008.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 880.0, "sigma_log": 0.19, "spec_ceiling": 1008.0, "unit": "GB/s"},
+        "l2_gbs": {"mean": 4400.0, "sigma_log": 0.19, "spec_ceiling": null, "unit": "GB/s"},
+        "bf16_tops": {"mean": 115.64, "sigma_log": 0.19, "spec_ceiling": 165.2, "unit": "TOPS"},
+        "fp8_tops": {"mean": 462.42, "sigma_log": 0.19, "spec_ceiling": 660.6, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": {"mean": 0.4, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 1.4, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 1.2, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "GDDR6X",
+        "bf16_accumulator": "fp32",
+        "fp16_acc_dense_tops": 330.3,
+        "chip_bw_gbs": 1008
+      }
+    },
+    {
+      "id": "rtx_5070_ti",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA RTX 5070 Ti",
+      "arch": "sm_120",
+      "aliases": [
+        "RTX 5070 Ti",
+        "GeForce RTX 5070 Ti",
+        "NVIDIA GeForce RTX 5070 Ti"
+      ],
+      "compute_units": 70,
+      "memory_gib": 16,
+      "l2_mib": null,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 761.6, "sigma_log": 0.19, "spec_ceiling": 896.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 716.8, "sigma_log": 0.19, "spec_ceiling": 896.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 734.72, "sigma_log": 0.19, "spec_ceiling": 896.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 61.5125, "sigma_log": 0.19, "spec_ceiling": 87.875, "unit": "TOPS"},
+        "fp8_tops": {"mean": 246.05, "sigma_log": 0.19, "spec_ceiling": 351.5, "unit": "TOPS"},
+        "fp4_tops": {"mean": 492.1, "sigma_log": 0.19, "spec_ceiling": 703.0, "unit": "TOPS"},
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "memory_type": "GDDR7",
+        "bf16_accumulator": "fp32",
+        "compute_basis": "Dense equivalent of sparse AI TOPS, with FP32 accumulation for BF16",
+        "chip_bw_gbs": 896
+      }
+    },
+    {
+      "id": "rtx_5080",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA RTX 5080",
+      "arch": "sm_120",
+      "aliases": [
+        "RTX 5080",
+        "GeForce RTX 5080",
+        "NVIDIA GeForce RTX 5080"
+      ],
+      "compute_units": 84,
+      "memory_gib": 16,
+      "l2_mib": 64,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 816.0, "sigma_log": 0.19, "spec_ceiling": 960.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 768.0, "sigma_log": 0.19, "spec_ceiling": 960.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 787.2, "sigma_log": 0.19, "spec_ceiling": 960.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 79.1, "sigma_log": 0.19, "spec_ceiling": 113.0, "unit": "TOPS"},
+        "fp8_tops": {"mean": 315.0, "sigma_log": 0.19, "spec_ceiling": 450.0, "unit": "TOPS"},
+        "fp4_tops": {"mean": 630.7, "sigma_log": 0.19, "spec_ceiling": 901.0, "unit": "TOPS"},
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "memory_type": "GDDR7",
+        "bf16_accumulator": "fp32",
+        "chip_bw_gbs": 960
+      }
+    },
+    {
+      "id": "rtx_5090",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA RTX 5090",
+      "arch": "sm_120",
+      "aliases": [
+        "RTX 5090",
+        "GeForce RTX 5090",
+        "NVIDIA GeForce RTX 5090"
+      ],
+      "compute_units": 170,
+      "memory_gib": 32,
+      "l2_mib": 96,
+      "shared_bytes": null,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 1523.2, "sigma_log": 0.19, "spec_ceiling": 1792.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 1433.6, "sigma_log": 0.19, "spec_ceiling": 1792.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 1469.44, "sigma_log": 0.19, "spec_ceiling": 1792.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 147.0, "sigma_log": 0.19, "spec_ceiling": 210.0, "unit": "TOPS"},
+        "fp8_tops": {"mean": 586.6, "sigma_log": 0.19, "spec_ceiling": 838.0, "unit": "TOPS"},
+        "fp4_tops": {"mean": 1173.2, "sigma_log": 0.19, "spec_ceiling": 1676.0, "unit": "TOPS"},
+        "issue_us": null,
+        "barrier_us": null,
+        "handoff_us": null
+      },
+      "metadata": {
+        "memory_type": "GDDR7",
+        "bf16_accumulator": "fp32",
+        "chip_bw_gbs": 1792
+      }
+    },
+    {
+      "id": "l4",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA L4",
+      "arch": "sm_89",
+      "aliases": [
+        "L4"
+      ],
+      "compute_units": 58,
+      "memory_gib": 24,
+      "l2_mib": 48,
+      "shared_bytes": 101376,
+      "calibrated": true,
+      "source": "live_calibrated",
+      "params": {
+        "dram_read_gbs": {"mean": 270.0, "sigma_log": 0.08, "spec_ceiling": 300.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 255.0, "sigma_log": 0.08, "spec_ceiling": 300.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 262.0, "sigma_log": 0.08, "spec_ceiling": 300.0, "unit": "GB/s"},
+        "l2_gbs": {"mean": 1900.0, "sigma_log": 0.08, "spec_ceiling": null, "unit": "GB/s"},
+        "bf16_tops": {"mean": 108.0, "sigma_log": 0.08, "spec_ceiling": 121.0, "unit": "TOPS"},
+        "fp8_tops": {"mean": 210.0, "sigma_log": 0.08, "spec_ceiling": 242.5, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": {"mean": 0.4, "sigma_log": 0.08, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 1.4, "sigma_log": 0.08, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 1.2, "sigma_log": 0.08, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "GDDR6",
+        "chip_bw_gbs": 300
+      }
+    },
+    {
+      "id": "l40s",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA L40S",
+      "arch": "sm_89",
+      "aliases": [
+        "L40S"
+      ],
+      "compute_units": 142,
+      "memory_gib": 48,
+      "l2_mib": 96,
+      "shared_bytes": 101376,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 780.0, "sigma_log": 0.19, "spec_ceiling": 864.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 730.0, "sigma_log": 0.19, "spec_ceiling": 864.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 755.0, "sigma_log": 0.19, "spec_ceiling": 864.0, "unit": "GB/s"},
+        "l2_gbs": {"mean": 4800.0, "sigma_log": 0.19, "spec_ceiling": null, "unit": "GB/s"},
+        "bf16_tops": {"mean": 256.2, "sigma_log": 0.19, "spec_ceiling": 366.0, "unit": "TOPS"},
+        "fp8_tops": {"mean": 513.1, "sigma_log": 0.19, "spec_ceiling": 733.0, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": {"mean": 0.4, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 1.4, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 1.2, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "GDDR6",
+        "chip_bw_gbs": 864
+      }
+    },
+    {
+      "id": "a100_40gb_pcie",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA A100 40GB PCIe",
+      "arch": "sm_80",
+      "aliases": [
+        "A100 40GB PCIe",
+        "A100-PCIe-40GB",
+        "A100 40GB"
+      ],
+      "compute_units": 108,
+      "memory_gib": 40,
+      "l2_mib": 40,
+      "shared_bytes": 163840,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 1321.75, "sigma_log": 0.19, "spec_ceiling": 1555.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 1244.0, "sigma_log": 0.19, "spec_ceiling": 1555.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 1275.1, "sigma_log": 0.19, "spec_ceiling": 1555.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 218.4, "sigma_log": 0.19, "spec_ceiling": 312.0, "unit": "TOPS"},
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": {"mean": 0.35, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 1.2, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 1.0, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "HBM2",
+        "chip_bw_gbs": 1555
+      }
+    },
+    {
+      "id": "a100_80gb_pcie",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA A100 80GB PCIe",
+      "arch": "sm_80",
+      "aliases": [
+        "A100 80GB PCIe",
+        "A100-PCIe-80GB"
+      ],
+      "compute_units": 108,
+      "memory_gib": 80,
+      "l2_mib": 40,
+      "shared_bytes": 163840,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 1644.75, "sigma_log": 0.19, "spec_ceiling": 1935.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 1548.0, "sigma_log": 0.19, "spec_ceiling": 1935.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 1586.7, "sigma_log": 0.19, "spec_ceiling": 1935.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 218.4, "sigma_log": 0.19, "spec_ceiling": 312.0, "unit": "TOPS"},
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": {"mean": 0.35, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 1.2, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 1.0, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "HBM2e",
+        "chip_bw_gbs": 1935
+      }
+    },
+    {
+      "id": "a100_80gb_sxm",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA A100 80GB SXM",
+      "arch": "sm_80",
+      "aliases": [
+        "A100 80GB SXM",
+        "A100",
+        "A100-SXM4-80GB",
+        "A100 80GB"
+      ],
+      "compute_units": 108,
+      "memory_gib": 80,
+      "l2_mib": 40,
+      "shared_bytes": 163840,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 1733.15, "sigma_log": 0.19, "spec_ceiling": 2039.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 1631.2, "sigma_log": 0.19, "spec_ceiling": 2039.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 1671.98, "sigma_log": 0.19, "spec_ceiling": 2039.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 218.4, "sigma_log": 0.19, "spec_ceiling": 312.0, "unit": "TOPS"},
+        "fp8_tops": null,
+        "fp4_tops": null,
+        "issue_us": {"mean": 0.35, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 1.2, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 1.0, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "HBM2e",
+        "chip_bw_gbs": 2039
+      }
+    },
+    {
+      "id": "h100_pcie",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA H100 PCIe",
+      "arch": "sm_90",
+      "aliases": [
+        "H100 PCIe",
+        "H100 PCIe 80GB"
+      ],
+      "compute_units": 114,
+      "memory_gib": 80,
+      "l2_mib": 50,
+      "shared_bytes": 232448,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 1733.15, "sigma_log": 0.19, "spec_ceiling": 2039.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 1631.2, "sigma_log": 0.19, "spec_ceiling": 2039.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 1671.98, "sigma_log": 0.19, "spec_ceiling": 2039.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 529.2, "sigma_log": 0.19, "spec_ceiling": 756.0, "unit": "TOPS"},
+        "fp8_tops": {"mean": 1059.1, "sigma_log": 0.19, "spec_ceiling": 1513.0, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": {"mean": 0.25, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 0.85, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 0.75, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "HBM2e",
+        "chip_bw_gbs": 2039
+      }
+    },
+    {
+      "id": "h100_sxm",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA H100 SXM",
+      "arch": "sm_90",
+      "aliases": [
+        "H100 SXM",
+        "H100",
+        "H100 80GB HBM3",
+        "H100 SXM5 80GB"
+      ],
+      "compute_units": 132,
+      "memory_gib": 80,
+      "l2_mib": 50,
+      "shared_bytes": 232448,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 2950.0, "sigma_log": 0.19, "spec_ceiling": 3350.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 2750.0, "sigma_log": 0.19, "spec_ceiling": 3350.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 2850.0, "sigma_log": 0.19, "spec_ceiling": 3350.0, "unit": "GB/s"},
+        "l2_gbs": {"mean": 8500.0, "sigma_log": 0.19, "spec_ceiling": null, "unit": "GB/s"},
+        "bf16_tops": {"mean": 692.3, "sigma_log": 0.19, "spec_ceiling": 989.0, "unit": "TOPS"},
+        "fp8_tops": {"mean": 1385.3, "sigma_log": 0.19, "spec_ceiling": 1979.0, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": {"mean": 0.25, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 0.85, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 0.75, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "HBM3",
+        "chip_bw_gbs": 3350
+      }
+    },
+    {
+      "id": "h200_sxm",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA H200 SXM",
+      "arch": "sm_90",
+      "aliases": [
+        "H200 SXM",
+        "H200"
+      ],
+      "compute_units": 132,
+      "memory_gib": 141,
+      "l2_mib": 50,
+      "shared_bytes": 232448,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 4080.0, "sigma_log": 0.19, "spec_ceiling": 4800.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 3840.0, "sigma_log": 0.19, "spec_ceiling": 4800.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 3936.0, "sigma_log": 0.19, "spec_ceiling": 4800.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 692.3, "sigma_log": 0.19, "spec_ceiling": 989.0, "unit": "TOPS"},
+        "fp8_tops": {"mean": 1385.3, "sigma_log": 0.19, "spec_ceiling": 1979.0, "unit": "TOPS"},
+        "fp4_tops": null,
+        "issue_us": {"mean": 0.25, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 0.85, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 0.75, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "HBM3e",
+        "chip_bw_gbs": 4800
+      }
+    },
+    {
+      "id": "b200_sxm",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA B200 SXM",
+      "arch": "sm_100a",
+      "aliases": [
+        "B200 SXM",
+        "B200"
+      ],
+      "compute_units": 148,
+      "memory_gib": 192,
+      "l2_mib": null,
+      "shared_bytes": 233472,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 6800.0, "sigma_log": 0.19, "spec_ceiling": 8000.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 6400.0, "sigma_log": 0.19, "spec_ceiling": 8000.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 6560.0, "sigma_log": 0.19, "spec_ceiling": 8000.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 1575.0, "sigma_log": 0.19, "spec_ceiling": 2250.0, "unit": "TOPS"},
+        "fp8_tops": {"mean": 3150.0, "sigma_log": 0.19, "spec_ceiling": 4500.0, "unit": "TOPS"},
+        "fp4_tops": {"mean": 6300.0, "sigma_log": 0.19, "spec_ceiling": 9000.0, "unit": "TOPS"},
+        "issue_us": {"mean": 0.22, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 0.7, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 0.65, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "HBM3e",
+        "tmem_bytes": 262144,
+        "physical_sms": 160,
+        "smem_kib": 228,
+        "chip_bw_gbs": 8000
+      }
+    },
+    {
+      "id": "b300_sxm",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA B300 SXM",
+      "arch": "sm_103a",
+      "aliases": [
+        "B300 SXM",
+        "B300 SXM6 AC",
+        "B300"
+      ],
+      "compute_units": 148,
+      "memory_gib": 288,
+      "l2_mib": null,
+      "shared_bytes": 233472,
+      "calibrated": false,
+      "source": "datasheet_with_efficiency_prior",
+      "params": {
+        "dram_read_gbs": {"mean": 6800.0, "sigma_log": 0.19, "spec_ceiling": 8000.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 6400.0, "sigma_log": 0.19, "spec_ceiling": 8000.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 6560.0, "sigma_log": 0.19, "spec_ceiling": 8000.0, "unit": "GB/s"},
+        "l2_gbs": null,
+        "bf16_tops": {"mean": 1575.0, "sigma_log": 0.19, "spec_ceiling": 2250.0, "unit": "TOPS"},
+        "fp8_tops": {"mean": 3150.0, "sigma_log": 0.19, "spec_ceiling": 4500.0, "unit": "TOPS"},
+        "fp4_tops": {"mean": 7560.0, "sigma_log": 0.19, "spec_ceiling": 10800.0, "unit": "TOPS"},
+        "issue_us": {"mean": 0.2, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 0.65, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 0.6, "sigma_log": 0.19, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "HBM3e",
+        "tmem_bytes": 262144,
+        "physical_sms": 160,
+        "smem_kib": 228,
+        "compute_basis": "Modeled FP4 ceiling. BF16 and FP8 exclude structured sparsity.",
+        "chip_bw_gbs": 8000
+      }
+    },
+    {
+      "id": "b300_mig_1g_34gb",
+      "vendor": "NVIDIA",
+      "display_name": "NVIDIA B300 MIG 1g.34gb",
+      "arch": "sm_103a",
+      "aliases": [
+        "B300 MIG 1g.34gb",
+        "B300 1g.34gb",
+        "B300 SXM MIG 1g.34gb"
+      ],
+      "compute_units": 18,
+      "memory_gib": 30.5,
+      "l2_mib": 15.125,
+      "shared_bytes": 232448,
+      "calibrated": true,
+      "source": "live_calibrated",
+      "params": {
+        "dram_read_gbs": {"mean": 800.7, "sigma_log": 0.08, "spec_ceiling": 1000.0, "unit": "GB/s"},
+        "dram_write_gbs": {"mean": 858.6, "sigma_log": 0.08, "spec_ceiling": 1000.0, "unit": "GB/s"},
+        "dram_rw_gbs": {"mean": 785.4, "sigma_log": 0.08, "spec_ceiling": 1000.0, "unit": "GB/s"},
+        "l2_gbs": {"mean": 1933.5, "sigma_log": 0.08, "spec_ceiling": null, "unit": "GB/s"},
+        "bf16_tops": {"mean": 239.76, "sigma_log": 0.08, "spec_ceiling": 281.25, "unit": "TOPS"},
+        "fp8_tops": {"mean": 527.77, "sigma_log": 0.08, "spec_ceiling": 562.5, "unit": "TOPS"},
+        "fp4_tops": {"mean": 898.52870878, "sigma_log": 0.08, "spec_ceiling": 1350.0, "unit": "TOPS"},
+        "issue_us": {"mean": 0.6115, "sigma_log": 0.08, "spec_ceiling": null, "unit": "us"},
+        "barrier_us": {"mean": 0.3679, "sigma_log": 0.08, "spec_ceiling": null, "unit": "us"},
+        "handoff_us": {"mean": 2.053, "sigma_log": 0.08, "spec_ceiling": null, "unit": "us"}
+      },
+      "metadata": {
+        "memory_type": "HBM3e",
+        "tmem_bytes": 262144,
+        "xor_ceiling_gbs": 827.75,
+        "pdl_us": 29.7,
+        "partition": "MIG",
+        "parent_id": "b300_sxm",
+        "slice_fraction": 0.125,
+        "chip_bw_gbs": 1000
+      }
+    }
+  ]
+}

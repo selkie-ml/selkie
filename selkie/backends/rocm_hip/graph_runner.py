@@ -1,0 +1,594 @@
+"""HIP stream, allocation and executable graph ownership."""
+
+from __future__ import annotations
+
+import ctypes as ct
+import os
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from functools import cached_property, lru_cache
+from pathlib import Path
+from statistics import median
+from typing import Self
+
+import numpy as np
+
+_HERE = Path(__file__).resolve().parent
+_MIB = 1 << 20
+_SWEEP = (1, 2, 4, 8, 16, 32, 64, 96, 128, 160, 192, 224, 256, 320, 384, 512)
+_P, _I, _S = ct.c_void_p, ct.c_int, ct.c_size_t
+
+
+@lru_cache(maxsize=1)
+def _build_dir() -> tempfile.TemporaryDirectory:
+    if subprocess.check_output(["df", "-T", "/dev/shm"], text=True).splitlines()[-1].split()[1] != "tmpfs":
+        raise RuntimeError("HIP builds require tmpfs")
+    root = Path("/dev/shm/.selkie_cache")
+    for key, leaf in (
+        ("TMPDIR", "tmp"),
+        ("ROCM_CACHE_DIR", "rocm"),
+        ("MIOPEN_USER_DB_PATH", "miopen"),
+        ("MIOPEN_CUSTOM_CACHE_DIR", "miopen"),
+        ("HIP_CACHE_DIR", "hip"),
+        ("XDG_CACHE_HOME", "xdg"),
+    ):
+        for path in (root, root / leaf):
+            path.mkdir(mode=0o700, exist_ok=True)
+            if path.is_symlink() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
+                raise PermissionError(path)
+        os.environ[key] = str(root / leaf)
+    stage = _HERE.parents[2]
+    if stage.parent == Path("/dev/shm") and stage.name.startswith("selkie_rocm_"):
+        root = stage
+    return tempfile.TemporaryDirectory(prefix="hip_build_", dir=root)
+
+
+@lru_cache(maxsize=3)
+def build(target: str) -> Path:
+    """Private process-local builds. Never load binaries from earlier runs."""
+    source = {
+        "libhip_graph.so": "hip_graph.cpp",
+        "libgfx942_kernels.so": "gfx942_kernels.hip",
+        "rocm_prof_bench": "gfx942_kernels.hip",
+    }[target]
+    dest = Path(_build_dir().name) / target
+    flags = ["-shared", "-fPIC"] if target.endswith(".so") else ["-DPROF_BENCH"]
+    subprocess.run(
+        [
+            "/usr/bin/hipcc",
+            "--offload-arch=gfx942",
+            "-O3",
+            *flags,
+            "-std=c++17",
+            "-x",
+            "hip",
+            str(_HERE / source),
+            "-o",
+            str(dest),
+        ],
+        check=True,
+        cwd=dest.parent,
+    )
+    return dest
+
+
+class _Graph:
+    def __init__(self, owner, handle):
+        self.owner = owner
+        self.handle = handle
+        self.launches = 0
+
+    def replay(self, count: int = 1) -> None:
+        if not self.handle or count < 1:
+            raise ValueError("expected a live graph and positive replay count")
+        self.owner.call("replay", self.handle, self.owner.stream, count)
+        self.launches += count
+
+    def close(self) -> None:
+        if self.handle:
+            self.owner.call("hipGraphExecDestroy", self.handle)
+            self.handle = _P()
+            self.owner.graphs.remove(self)
+
+
+@dataclass(frozen=True, slots=True)
+class DagGraphSummary:
+    """Streams count auxiliary workers, excluding the main stream.
+
+    Each concurrent epoch records one fork. Each active worker records one join.
+    Edges describe explicit incoming barriers between adjacent epochs.
+    """
+
+    epoch_count: int
+    op_count: int
+    concurrent_epochs: int
+    streams_used: int
+    fork_events: int
+    join_events: int
+    barrier_counts: dict[str, int]
+    edges: tuple[tuple[int, int, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _DagGraph(DagGraphSummary):
+    _graph: _Graph
+
+    def replay(self, count: int = 1) -> None:
+        self._graph.replay(count)
+
+    def close(self) -> None:
+        self._graph.close()
+
+    @property
+    def launches(self) -> int:
+        return self._graph.launches
+
+
+def emit_hip_subgraph(program, target=None, *, wave_size=None):
+    """Emit HIP source for the requested wave geometry."""
+    from ...codegen import emit_hip
+
+    return emit_hip(program, target, wave_size=wave_size)
+
+
+class LiveHipGraphDriver:
+    """Own the main stream, optional worker streams and captured resources."""
+
+    def __init__(self):
+        self.lib = ct.CDLL(str(build("libhip_graph.so")))
+        before = build.cache_info().misses
+        self.kernels = ct.CDLL(str(build("libgfx942_kernels.so")))
+        self.compile_count = build.cache_info().misses - before
+        self.lib.hipGetErrorString.argtypes = [_I]
+        self.lib.hipGetErrorString.restype = ct.c_char_p
+        signatures = {
+            "device_info": (_P, _P, _P),
+            "begin_capture": (_P,),
+            "end_capture": (_P, _P),
+            "replay": (_P, _P, _I),
+            "tiny": (_P, _P, _I),
+            "event_pair": (_P, _P, _P),
+            "bandwidth": (_I, _P, _P, _P, _P, _I, _I, _P, _I),
+            "serve_op": (ct.c_char_p, _P, _P, _P, _P, _I),
+            "hipStreamCreateWithFlags": (_P, _I),
+            "hipStreamDestroy": (_P,),
+            "hipStreamSynchronize": (_P,),
+            "hipStreamWaitEvent": (_P, _P, ct.c_uint),
+            "hipGraphExecDestroy": (_P,),
+            "hipMalloc": (_P, _S),
+            "hipFree": (_P,),
+            "hipMemsetAsync": (_P, _I, _S, _P),
+            "hipMemcpyAsync": (_P, _P, _S, _I, _P),
+            "hipEventCreate": (_P,),
+            "hipEventRecord": (_P, _P),
+            "hipEventDestroy": (_P,),
+            "hipEventSynchronize": (_P,),
+            "hipEventElapsedTime": (_P, _P, _P),
+        }
+        for name, args in signatures.items():
+            getattr(self.lib, name).argtypes = list(args)
+        self.kernels.launch.argtypes = [ct.c_char_p, _P, _P, _P, _P, _I]
+        self.stream = _P()
+        self.allocations: dict[int, int] = {}
+        self.graphs: set[_Graph] = set()
+        self.recaptures = 0
+        self.captures = 0
+        self._capturing = False
+        self.call("hipStreamCreateWithFlags", ct.byref(self.stream), 1)
+
+    def check(self, status: int, name: str) -> None:
+        if status:
+            raise RuntimeError(f"{name}: HIP {status} {self.lib.hipGetErrorString(status).decode()}")
+
+    def call(self, name: str, *args) -> None:
+        self.check(getattr(self.lib, name)(*args), name)
+
+    def info(self) -> dict:
+        name, arch = ct.create_string_buffer(256), ct.create_string_buffer(256)
+        values = (ct.c_uint64 * 9)()
+        self.call("device_info", name, arch, values)
+        fields = (
+            "multiProcessorCount",
+            "totalGlobalMem",
+            "l2CacheSize",
+            "warpSize",
+            "clockRate",
+            "memoryClockRate",
+            "memoryBusWidth",
+            "regsPerBlock",
+            "sharedMemPerBlock",
+        )
+        return dict(zip(fields, values), name=name.value.decode(), gcnArchName=arch.value.decode())
+
+    def sync(self) -> None:
+        self.call("hipStreamSynchronize", self.stream)
+
+    def alloc(self, nbytes: int) -> int:
+        if self._capturing or not self.stream or nbytes <= 0:
+            raise ValueError("allocate positive spans before capture")
+        ptr = _P()
+        self.call("hipMalloc", ct.byref(ptr), nbytes)
+        if ptr.value is None:
+            raise MemoryError(nbytes)
+        self.allocations[ptr.value] = int(nbytes)
+        return ptr.value
+
+    def free(self, ptr: int) -> None:
+        if ptr not in self.allocations or self._capturing:
+            raise ValueError("invalid release")
+        self.call("hipFree", ptr)
+        del self.allocations[ptr]
+
+    @property
+    def _dispatch_stream(self):
+        return getattr(self, "_capture_worker", self.stream)
+
+    def fill(self, ptr: int, nbytes: int, byte: int = 0) -> None:
+        self.call("hipMemsetAsync", ptr, byte, nbytes, self._dispatch_stream)
+
+    def write(self, ptr: int, data) -> None:
+        array = np.ascontiguousarray(data)
+        if array.dtype.hasobject or array.nbytes > self.allocations.get(ptr, 0):
+            raise ValueError("upload exceeds device storage or contains object references")
+        self.call("hipMemcpyAsync", ptr, array.ctypes.data, array.nbytes, 1, self.stream)
+        self.sync()
+
+    def upload(self, data) -> int:
+        array = np.ascontiguousarray(data)
+        ptr = self.alloc(array.nbytes)
+        self.write(ptr, array)
+        return ptr
+
+    def download(self, ptr: int, shape, dtype=np.float32) -> np.ndarray:
+        array = np.empty(shape, dtype)
+        if array.dtype.hasobject or not any(
+            base <= ptr and ptr + array.nbytes <= base + size for base, size in self.allocations.items()
+        ):
+            raise ValueError("invalid device read span")
+        self.call("hipMemcpyAsync", array.ctypes.data, ptr, array.nbytes, 2, self.stream)
+        self.sync()
+        return array
+
+    def launch(self, op: str, pointers, dims=(), floats=(), variant: int = 0) -> None:
+        if type(variant) is not int or variant not in (0, 1, 2):
+            raise ValueError(variant)
+        p = (_P * 16)(*pointers)
+        d = (_I * 16)(*dims)
+        f = (ct.c_float * 8)(*floats)
+        self.check(self.kernels.launch(op.encode(), self._dispatch_stream, p, d, f, variant), op)
+
+    def serve_op(self, op: str, count: int, pointers, dims, floats=()) -> None:
+        self.call(
+            "serve_op",
+            op.encode(),
+            self._dispatch_stream,
+            (_P * 12)(*pointers),
+            (_I * 8)(*dims),
+            (ct.c_float * 4)(*floats),
+            count,
+        )
+
+    def verify_zero_u64(self, ptr: int, nbytes: int) -> int:
+        flag = self.alloc(4)
+        try:
+            self.fill(flag, 4)
+            for offset in range(0, nbytes, 1 << 30):
+                self.launch("verify_zero_u64", [ptr + offset, flag], [min(nbytes - offset, 1 << 30)])
+            return int(self.download(flag, 1, np.uint32)[0])
+        finally:
+            self.free(flag)
+
+    def capture(self, callback) -> _Graph:
+        if self._capturing:
+            raise RuntimeError("nested capture")
+        self.call("begin_capture", self.stream)
+        self._capturing = True
+        handle = _P()
+        try:
+            callback()
+        except BaseException:
+            self.call("end_capture", self.stream, None)
+            raise
+        finally:
+            self._capturing = False
+        self.call("end_capture", self.stream, ct.byref(handle))
+        graph = _Graph(self, handle)
+        self.graphs.add(graph)
+        self.captures += 1
+        return graph
+
+    @cached_property
+    def _dag_pools(self) -> dict:
+        # Keep handles paired with the runtime that created them.
+        return {}
+
+    def _launch_dag_op(self, op) -> None:
+        """Dispatch a descriptor whose device pointers are already bound."""
+        if hasattr(op, "ptr") and hasattr(op, "nbytes"):
+            self.fill(op.ptr, op.nbytes, getattr(op, "byte", getattr(op, "value", 0)))
+            return
+        name = getattr(op, "op", getattr(op, "kernel_id", None))
+        if not isinstance(name, str) or not hasattr(op, "pointers"):
+            raise ValueError("unbound DAG op requires a launcher(op, stream)")
+        dims, floats = getattr(op, "dims", ()), getattr(op, "floats", ())
+        if hasattr(op, "count"):
+            self.serve_op(name, op.count, op.pointers, dims, floats)
+        else:
+            self.launch(name, op.pointers, dims, floats, getattr(op, "variant", 0))
+
+    def build_dag(self, plan_or_epochs, *, launcher=None, event_api=None,
+                  preserve_pdl=True, max_streams=4, schedule_dag_opt: bool = False,
+                  slots=None, eliminate_war_aliases: bool = True, cache_line_bytes: int | None = None,
+                  dag_layout_map=None) -> _DagGraph:
+        """Capture epoch-like objects with ops, concurrent and pre_barrier fields.
+
+        A custom launcher(op, stream) can resolve symbolic bindings. The optional
+        event_api implements call(name, *args) or is itself that callable, using
+        the same HIP argument conventions as the driver for streams and events.
+        Main-stream ordering and full joins cover RAW, WAR and blit fences.
+        PDL stays serial on HIP. Disabling preservation reports it as DEVICE_RAW.
+        """
+        if self._capturing or not self.stream:
+            raise RuntimeError("DAG capture requires an idle live driver")
+        if type(max_streams) is not int or max_streams < 1:
+            raise ValueError("max_streams must be a positive integer")
+        if schedule_dag_opt:
+            from ...lower.dag_scheduler import reschedule_execution_plan, schedule_annotated_epochs
+            from ...lower.execution_plan import ExecutionPlan, verify_execution_plan
+
+            line = 128 if cache_line_bytes is None else cache_line_bytes
+            options = dict(layout_map=dag_layout_map, annotate_spans=True, cost_guided=False,
+                           eliminate_war=eliminate_war_aliases, cache_line_bytes=line)
+            if isinstance(plan_or_epochs, ExecutionPlan):
+                verify_execution_plan(plan_or_epochs, cache_line_bytes=line)
+                plan_or_epochs = reschedule_execution_plan(plan_or_epochs, **options)
+            else:
+                if slots is None:
+                    raise ValueError("DAG scheduling requires an execution plan or epochs and slots")
+                epochs = getattr(plan_or_epochs, "epochs", plan_or_epochs)
+                plan_or_epochs, _ = schedule_annotated_epochs(epochs, slots, **options)
+        schedule, edges, counts = [], [], {}
+        previous = None
+        for index, epoch in enumerate(getattr(plan_or_epochs, "epochs", plan_or_epochs)):
+            ops = tuple(epoch.ops)
+            concurrent = getattr(epoch, "concurrent", False)
+            barrier = getattr(epoch, "pre_barrier", "NONE")
+            barrier = getattr(barrier, "name", barrier)
+            if barrier not in ("NONE", "DEVICE_RAW", "EXEC_WAR", "BLIT_TO_DISPATCH", "PDL_OVERLAP"):
+                raise ValueError(f"unknown DAG barrier {barrier!r}")
+            if barrier == "PDL_OVERLAP" or any(getattr(op, "pdl_overlap", False) for op in ops):
+                if concurrent or len(ops) != 1:
+                    raise ValueError("PDL_OVERLAP requires a singleton nonconcurrent epoch")
+                if not preserve_pdl and barrier == "PDL_OVERLAP":
+                    barrier = "DEVICE_RAW"
+            current = getattr(epoch, "epoch_id", index)
+            if barrier != "NONE":
+                counts[barrier] = counts.get(barrier, 0) + 1
+                if previous is not None:
+                    edges.append((previous, current, barrier))
+            previous = current
+            width = min(len(ops), max_streams) if concurrent and len(ops) > 1 else 0
+            schedule.append((ops, width))
+
+        def launch(op, stream):
+            # The driver admits one capture at a time. Keep its main stream
+            # fixed for event edges and route only dispatches to the worker.
+            self._capture_worker = stream
+            try:
+                if launcher is None:
+                    self._launch_dag_op(op)
+                else:
+                    launcher(op, stream)
+            finally:
+                del self._capture_worker
+
+        call = self.call if event_api is None else getattr(event_api, "call", event_api)
+        widths = [width for _, width in schedule if width]
+        workers = max(widths, default=0)
+        forks, joins = len(widths), sum(widths)
+        streams, events = [], []
+        if workers:
+            streams, events = self._dag_pools.setdefault(call, ([], []))
+            while len(streams) < workers:
+                stream = _P()
+                call("hipStreamCreateWithFlags", ct.byref(stream), 1)
+                streams.append(stream)
+            while len(events) < forks + joins:
+                event = _P()
+                call("hipEventCreate", ct.byref(event))
+                events.append(event)
+
+        def record():
+            pending = iter(events)
+            for ops, width in schedule:
+                if not width:
+                    for op in ops:
+                        launch(op, self.stream)
+                    continue
+                fork = next(pending)
+                call("hipEventRecord", fork, self.stream)
+                active = []
+                try:
+                    for stream in streams[:width]:
+                        call("hipStreamWaitEvent", stream, fork, 0)
+                        active.append(stream)
+                    for index, op in enumerate(ops):
+                        launch(op, active[index % width])
+                finally:
+                    # Even an aborted capture must rejoin every forked stream.
+                    for stream in active:
+                        done = next(pending)
+                        call("hipEventRecord", done, stream)
+                        call("hipStreamWaitEvent", self.stream, done, 0)
+
+        return _DagGraph(
+            epoch_count=len(schedule), op_count=sum(len(ops) for ops, _ in schedule),
+            concurrent_epochs=forks, streams_used=workers, fork_events=forks,
+            join_events=joins, barrier_counts=counts, edges=tuple(edges),
+            _graph=self.capture(record),
+        )
+
+    def time_ms(self, callback, iters: int = 10) -> float:
+        if iters < 1:
+            raise ValueError(iters)
+        start, stop, ms = _P(), _P(), ct.c_float()
+        try:
+            for ev in (start, stop):
+                self.call("hipEventCreate", ct.byref(ev))
+            if callback is None:
+                self.call("event_pair", self.stream, start, stop)
+            else:
+                self.call("hipEventRecord", start, self.stream)
+                for _ in range(iters):
+                    callback()
+                self.call("hipEventRecord", stop, self.stream)
+            self.call("hipEventSynchronize", stop)
+            self.call("hipEventElapsedTime", ct.byref(ms), start, stop)
+            return ms.value / iters
+        finally:
+            for ev in (start, stop):
+                if ev:
+                    self.call("hipEventDestroy", ev)
+
+    @property
+    def leaked_bytes(self) -> int:
+        return sum(self.allocations.values())
+
+    @property
+    def residency_detached(self) -> bool:
+        return not (self.stream or self.graphs or self.allocations or self._dag_pools)
+
+    def close(self) -> None:
+        if not self.stream:
+            return
+        errors = []
+
+        def release(fn, *args):
+            try:
+                fn(*args)
+            except RuntimeError as exc:
+                errors.append(exc)
+
+        release(self.sync)
+        for graph in tuple(self.graphs):
+            release(graph.close)
+        for call, (streams, events) in self._dag_pools.items():
+            for event in events:
+                release(call, "hipEventDestroy", event)
+            for stream in streams:
+                release(call, "hipStreamDestroy", stream)
+        self._dag_pools.clear()
+        for ptr, n in self.allocations.items():
+            release(self.fill, ptr, n)
+        release(self.sync)
+        for ptr in tuple(self.allocations):
+            release(self.free, ptr)
+        self.call("hipStreamDestroy", self.stream)
+        self.stream = _P()
+        if errors:
+            raise errors[0]
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+def soak(rounds: int = 200) -> dict:
+    with LiveHipGraphDriver() as driver:
+        size = 8 * _MIB
+        data, flag, count = driver.alloc(size), driver.alloc(4), driver.alloc(4)
+        driver.fill(flag, 4)
+        driver.fill(count, 4)
+        driver.fill(data, size, 0xA5)
+        poison_detected = driver.verify_zero_u64(data, size)
+
+        def step():
+            driver.fill(data, size, 0xA5)
+            driver.fill(data, size)
+            driver.launch("verify_zero_u64", [data, flag], [size])
+            driver.call("tiny", driver.stream, count, 1)
+
+        graph = driver.capture(step)
+        ms = driver.time_ms(lambda: graph.replay(rounds), 1) / rounds
+        completed = int(driver.download(count, 1, np.uint32)[0])
+        dirty = int(driver.download(flag, 1, np.uint32)[0])
+    return {
+        "rounds": completed,
+        "ms_per_round": ms,
+        "recaptures": driver.captures - 1,
+        "residency_detached": driver.residency_detached,
+        "leaked_bytes": driver.leaked_bytes,
+        "verify_zero_u64": dirty,
+        "poison_detected": poison_detected,
+        "ok": completed == rounds
+        and not dirty
+        and poison_detected == 1
+        and driver.captures == 1
+        and driver.residency_detached,
+    }
+
+
+def calibrate(*, read_only: bool = False) -> dict:
+    with LiveHipGraphDriver() as driver:
+        info = driver.info()
+        capacity = max(_SWEEP) * _MIB
+        a, b, out = (driver.alloc(capacity) for _ in range(3))
+        errors = driver.alloc(4)
+        driver.fill(errors, 4)
+        grid = info["multiProcessorCount"] * 8
+
+        def bw(mode, mib=512, blocks=grid):
+            size = mib * _MIB
+            blocks = min(blocks, size // 4096)
+
+            def run(count):
+                driver.call("bandwidth", mode, driver.stream, a, b, out, size // 16, blocks, errors, count)
+
+            run(1)
+            if not mode:
+                return None
+            iters = max(4, min(256, 2048 // mib)) if blocks > 1 else 8
+            elapsed = median(driver.time_ms(lambda: run(iters), 1) for _ in range(7))
+            run(0)
+            return size * (0, 1, 1, 2, 3)[mode] * iters / (elapsed * 1e6)
+
+        bw(0)
+        data = {"device": info, "dram_read_gbs": bw(1)}
+        if not read_only:
+            sweep = {str(mib): bw(1, mib) for mib in _SWEEP}
+            data.update(
+                dram_write_gbs=bw(2),
+                dram_rw_gbs=bw(3),
+                dram_triad_gbs=bw(4),
+                bw_coh_1tg_gbs=bw(1, 1, 1),
+                mall_sweep_mib_gbs=sweep,
+                l2_gbs=max(sweep[str(mib)] for mib in _SWEEP if mib <= 32),
+            )
+            token = driver.alloc(4)
+            driver.fill(token, 4)
+
+            def tiny(n):
+                driver.call("tiny", driver.stream, token, n)
+
+            def latency(fn):
+                fn()
+                return median(driver.time_ms(fn, 1) for _ in range(7)) * 1000 / 128
+
+            def graph_us(nodes):
+                graph = driver.capture(lambda: tiny(nodes))
+                return latency(lambda: graph.replay(128))
+
+            one, many = graph_us(1), graph_us(64)
+            data.update(
+                graph_us=one,
+                graph64_us=many,
+                serial_drain_us=(many - one) / 63,
+                issue_us=latency(lambda: tiny(128)),
+                event_us=median(driver.time_ms(None, 1) * 1000 for _ in range(51)),
+            )
+        data["xor_errors"] = int(driver.download(errors, 1, np.uint32)[0])
+        data["ok"] = not data["xor_errors"] and info["gcnArchName"].split(":")[0] == "gfx942"
+        return data

@@ -1,0 +1,940 @@
+"""Command-line inspection, simulation and schedule search for Selkie."""
+import argparse
+import ast
+import csv
+import graphlib
+import importlib.util
+import json
+from pathlib import Path
+import platform
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+import numpy as np
+
+from ._audit import reserved_identifier
+from .registry import DEFAULT_REGISTRY
+from .contracts import VerificationError
+from .models import build_model_spec, qwen4_speculative_pair
+from .verifier import verify_static_isolation, verify_speculative_pair
+
+
+_MODELS = DEFAULT_REGISTRY.list_models()
+_GIB = 1 << 30
+
+
+def _json(data):
+    print(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2))
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args, json_errors=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.json_errors = json_errors
+
+    def error(self, message):
+        if self.json_errors:
+            _json({"error": message})
+            raise SystemExit(2)
+        super().error(message)
+
+
+def _table(headers, rows):
+    lines = [headers, *(tuple(map(str, row)) for row in rows)]
+    widths = [max(map(len, col)) for col in zip(*lines, strict=True)]
+    lines.insert(1, ["-" * width for width in widths])
+    for first, *rest in lines:
+        print("  ".join([first.ljust(widths[0]), *(s.rjust(w) for s, w in zip(rest, widths[1:]))]))
+
+
+def _model_info(name):
+    from .model_sim import weight_pack_bytes
+
+    spec = build_model_spec(name)
+    proof = verify_static_isolation(spec)
+    params = {"device": 0, "host_ram": 0}
+    for pack in spec.weight_packs:
+        for weight in pack.weights:
+            if weight.tied_to is None:
+                params[weight.placement] += int(np.prod(weight.shape, dtype=object))
+    device, host = weight_pack_bytes(spec)
+    return dict(model=name, d_model=spec.d_model, vocab=spec.vocab, visits=len(spec.visits),
+                ops=len(spec.ops), default_max_m=spec.max_verify_m, schema_version=spec.schema_version,
+                dev_params=params["device"], host_params=params["host_ram"],
+                dev_weight_bytes=device, host_weight_bytes=host, episode_slots=len(proof.wipe_manifest),
+                episode_slot_bytes=proof.episode_slot_bytes, static_isolation="✓")
+
+
+def _models(args):
+    rows = [_model_info(name) for name in _MODELS]
+    if args.json:
+        return _json(rows)
+    _table(("Model", "Width", "Vocab", "Visits", "Ops", "Max M", "Schema", "Static isolation"),
+           ((r["model"], r["d_model"], r["vocab"], r["visits"], r["ops"], r["default_max_m"],
+             r["schema_version"], r["static_isolation"]) for r in rows))
+    print()
+    _table(("Model", "Device params", "Host params", "Device bytes", "Host bytes", "Slots", "Episode bytes"),
+           ((r["model"], r["dev_params"], r["host_params"], r["dev_weight_bytes"], r["host_weight_bytes"],
+             r["episode_slots"], r["episode_slot_bytes"]) for r in rows))
+
+
+def _run_numcheck(args):
+    from .numcheck.command import run_numcheck
+
+    dispatch = getattr(sys.modules.get("selkie"), "_dispatch_numcheck_backend", None)
+    registry = args.registry
+    if args.plugins:
+        registry = (DEFAULT_REGISTRY if registry is None else registry).load_entry_point_plugins()
+    return run_numcheck(args, backend_dispatch=dispatch, registry=registry)
+
+
+def _serve(args):
+    from .serve.server import run_server
+
+    resolver = getattr(sys.modules.get("selkie"), "_resolve_serve_engine", None)
+    if not callable(resolver):
+        raise RuntimeError("Serving requires the selkie package entry point")
+    if not 0 <= args.port <= 65535:
+        raise ValueError("--port must be between 0 and 65535")
+    engine = resolver(args.model, backend=args.backend, quant=args.quant,
+                      max_model_len=args.max_model_len, served_model_name=args.served_model_name)
+    return run_server(engine, host=args.host, port=args.port, api_key=args.api_key,
+                      json_output=args.json)
+
+
+def _probe_fn():
+    # Only the public entry point knows how to lazily register live drivers.
+    pkg = sys.modules.get("selkie")
+    driver = getattr(pkg, "probe", None)
+    if callable(driver):
+        return driver
+    from .probe import probe
+    return probe
+
+
+def _model_spec(args):
+    """Expand the graph and verify bounds; allow extrapolation only on explicit opt-in."""
+    spec = build_model_spec(args.model)
+    width = max(spec.max_verify_m, args.m or 0)
+    length = max(spec.max_len, args.ctx or 0)
+    if width == spec.max_verify_m and length == spec.max_len:
+        return spec, False
+    if getattr(args, "allow_extrapolation", False):
+        return spec, True
+    try:
+        expanded = build_model_spec(args.model, max_verify_m=width, max_len=length)
+        verify_static_isolation(expanded)
+        return expanded, False
+    except (VerificationError, ValueError) as error:
+        raise ValueError(
+            f"Cannot verify {spec.name} with maximum width {width} and context length {length} — {error}"
+        ) from error
+
+
+def _simulate(args):
+    from .model_sim import OP_FAMILIES, resolve_profile, simulate_model
+
+    if args.command == "sim":
+        if args.platform:
+            return _simulate_platform(args)
+        if args.phase == "prefill" or args.promotion is not None:
+            raise ValueError("Prefill and FP16 promotion require --platform")
+    spec, extrapolate = _model_spec(args)
+    profile = resolve_profile(args.target, probe_fn=_probe_fn())
+    options = dict(m=args.m, ctx=args.ctx, e_l=args.el, codec_override=args.codec,
+                   kv_codec_override=args.kv_codec)
+    if args.command == "sensitivity":
+        return _sensitivity(args, spec, profile, options)
+    start = time.perf_counter_ns()
+    report = simulate_model(spec, profile, allow_extrapolation=extrapolate, **options)
+    elapsed_us = (time.perf_counter_ns() - start) / 1000
+    if args.json:
+        return _json(report.to_dict())
+    print(f"{spec.name} on {profile.key.sku}   M={args.m}   context={args.ctx}   E[L]={args.el:g}")
+    times = dict(report.breakdown)
+    gpu = report.gpu_ms_per_round
+    _table(("Operation", "ms/round", "% of GPU"),
+           ((f, f"{times[f]:.6f}", f"{100 * times[f] / gpu:.2f}%") for f in OP_FAMILIES))
+    print(f"GPU {gpu:.5f} ms/round   Wall {report.wall_ms_per_round:.5f} ms/round   "
+          f"{report.tok_per_s:.2f} tok/s")
+    print(f"Peak RAM {report.peak_ram_bytes / _GIB:.3f} / {report.ram_budget_bytes / _GIB:.3f} GiB   "
+          f"Fits RAM {'✓' if report.fits_ram else '✗'}   Simulation {elapsed_us:.1f} us")
+    if hasattr(report, "weight_layout"):
+        g_ok = "✓" if (getattr(report, "g9_passed", True) and getattr(report, "g10_passed", True)) else "✗"
+        print(f"Layout {report.weight_layout}   Staging {report.operand_staging}   "
+              f"Swizzle2D {'on' if report.swizzle_2d else 'off'}   G9/G10 {g_ok}")
+
+
+def _training_config(args):
+    from .train_sim import TrainingConfig
+
+    if args.chips is not None and args.chips < 1:
+        raise ValueError("--chips must be positive")
+    return TrainingConfig(batch_size=args.batch_size, seq_len=args.seq_len,
+                          micro_batches=args.micro_batches, remat_policy=args.remat or "none")
+
+
+def _train_sim(args):
+    from .autodiff import build_training_graph
+    from .lower.sharding import default_interconnect, solve_sharding
+    from .model_sim import resolve_profile
+    from .target import CalibrationCoeffs
+    from .train_sim import auto_tune_training, simulate_training
+
+    cfg = _training_config(args)
+    coeffs = None
+    if args.coeffs is not None:
+        payload = json.loads(args.coeffs.read_text(encoding="utf-8"))
+        if isinstance(payload, dict) and "calibration" in payload:
+            cal_box = payload["calibration"]
+            if not isinstance(cal_box, dict):
+                raise ValueError("invalid calibration overlay payload")
+            if cal_box.get("accepted") is not True:
+                reason = cal_box.get("rejection_reason") or "overlay was not accepted"
+                raise ValueError(f"calibration overlay was rejected: {reason}")
+            if "updated_coeffs" not in cal_box:
+                raise ValueError("missing updated_coeffs in calibration overlay")
+            payload = cal_box["updated_coeffs"]
+        coeffs = CalibrationCoeffs.from_dict(payload)
+    spec = build_model_spec(args.model)
+    profile = resolve_profile(args.target, probe_fn=_probe_fn())
+    link = default_interconnect(profile, args.chips)
+    if args.auto_tune:
+        options = {"remat_policies": (args.remat,)} if args.remat else {}
+        reports = auto_tune_training(spec, profile, cfg, interconnect=link, coeffs=coeffs, **options)
+    elif link.chips > 1 and coeffs is None:
+        graph = build_training_graph(spec, batch_size=cfg.batch_size, seq_len=cfg.seq_len,
+                                     loss=cfg.loss, opt=cfg.opt)
+        reports = solve_sharding(graph, profile, cfg, link, top_k=1, remat_policy=cfg.remat_policy)
+    else:
+        reports = (simulate_training(spec, profile, cfg, interconnect=link, coeffs=coeffs),)
+    if not reports:
+        raise ValueError("No training plan fits the memory budget for this chip count")
+    if args.json:
+        if args.auto_tune:
+            return _json(dict(best=reports[0].to_dict(), pareto_frontier=[r.to_dict() for r in reports]))
+        return _json(reports[0].to_dict())
+    print(f"{spec.name} on {reports[0].chips} × {profile.key.sku}   Batch {cfg.batch_size}   Sequence {cfg.seq_len}")
+    _table(("Remat", "Microbatches", "ms/step", "tok/s", "Peak GiB", "Budget GiB", "Fits"),
+           ((r.remat_plan.policy, r.micro_batches, f"{r.step_ms:.3f}", f"{r.tok_per_s:.1f}",
+             f"{r.peak_mem_bytes / _GIB:.3f}", f"{r.mem_budget_bytes / _GIB:.3f}",
+             "✓" if r.fits_mem else "✗") for r in reports))
+
+
+def _simulate_platform(args):
+    from .model_sim import simulate_platform
+
+    if args.kv_codec or args.allow_extrapolation:
+        raise ValueError("Platform simulation uses the model's KV codec and verified bounds")
+    # A prompt is tiled inside the partitioner. Expanding max_verify_m here
+    # would instead construct an oversized speculative verification graph.
+    spec = build_model_spec(args.model)
+    plan, report = simulate_platform(
+        spec, args.platform, phase=args.phase, m=args.m, ctx=args.ctx, e_l=args.el,
+        codec_override=args.codec, allow_fp16_promotion=args.promotion is not False)
+    if args.json:
+        return _json(dict(report.to_dict(), phase=args.phase,
+                          guardrails=dict(plan.guardrails.checks)))
+    gpu_label = "GPU active" if report.gpu_used else "0% GPU"
+    print(f"{spec.name} on {report.platform_id}   {args.phase}   M={report.m}   "
+          f"context={report.ctx}   {gpu_label}")
+    print(f"CPU {report.cpu_busy_ms:.4f} ms   Accelerator {report.accel_busy_ms:.4f} ms   "
+          f"Overlap {report.overlap_ms:.4f} ms   Boundaries {report.boundary_ms:.4f} ms")
+    print(f"Wall {report.wall_ms:.4f} ms   {report.tok_per_s:.2f} tok/s   "
+          f"{report.speedup_vs_host:.3f}× CPU throughput")
+    print(f"Peak RAM {report.peak_ram_bytes / _GIB:.3f} / {report.ram_budget_bytes / _GIB:.3f} GiB   "
+          f"Guardrails {'✓' if plan.guardrails.passed else '✗'}")
+
+
+def _sensitivity(args, spec, profile, options):
+    from .model_sim import ALL_PROJECTION_CHIPS, DEFAULT_PROJECTION_CHIPS
+    from .sensitivity import analyze_sensitivity, cross_chip_projection
+
+    report = analyze_sensitivity(spec, profile, **options)
+    matrix = None
+    if args.matrix:
+        chips = ALL_PROJECTION_CHIPS if args.all_chips else DEFAULT_PROJECTION_CHIPS
+        matrix = cross_chip_projection(chips=chips, **options)
+    if args.json:
+        data = report.to_dict()
+        if matrix is not None:
+            data["matrix"] = matrix.to_dict()
+        return _json(data)
+    print(report.format_table())
+    if matrix is not None:
+        print()
+        print(matrix.format_table())
+
+
+def _candidate(c, default_m):
+    qkv, oproj = c.split_k_qkv, c.split_k_oproj
+    if not c.speculative_m and c.choices:
+        # The original Sparse MoE search stores one projection pair per visit class.
+        pairs = [(p.proj6.split_k, p.o_proj.split_k) for p in c.choices]
+        qkv, oproj = pairs[0] if len(set(pairs)) == 1 else tuple(zip(*pairs))
+    return dict(backend=c.backend, codec=c.codec, kv_codec=c.kv_codec, split_k_qkv=qkv,
+                split_k_oproj=oproj, flash_splits=c.flash_splits, speculative_m=c.speculative_m or default_m,
+                concurrent_pairs=c.concurrent_pairs, gpu_ms_per_round=c.gpu_ms_per_round,
+                gpu_ms_per_tok=c.gpu_ms_per_tok, tok_per_s=1000 / c.gpu_ms_per_tok,
+                peak_ram_bytes=c.peak_ram_bytes, peak_ram_gib=c.peak_ram_bytes / _GIB,
+                numeric_tier=c.numeric_tier, executable=getattr(c, "executable", True),
+                weight_layout=getattr(c, "weight_layout", "auto"),
+                operand_staging=getattr(c, "operand_staging", "auto"),
+                swizzle_2d=getattr(c, "swizzle_2d", False),
+                simdgroups=getattr(c, "simdgroups", 0),
+                g9_passed=getattr(c, "g9_passed", True),
+                g10_passed=getattr(c, "g10_passed", True),
+                arch_notes=getattr(c, "arch_notes", ()),
+                breakdown=dict(c.breakdown))
+
+
+def _split_label(candidate):
+    qkv, oproj = candidate["split_k_qkv"], candidate["split_k_oproj"]
+    if isinstance(qkv, tuple):
+        return ", ".join(f"{q}/{o}" for q, o in zip(qkv, oproj, strict=True))
+    return f"{qkv}/{oproj}"
+
+
+def _optimize(args):
+    pkg = sys.modules.get("selkie")
+    opt_fn = getattr(pkg, "optimize", None)
+    if not callable(opt_fn):
+        from .optimize import optimize as opt_fn
+    spec, _ = _model_spec(args)
+    cap = None if args.max_ram_gib is None else int(round(args.max_ram_gib * _GIB))
+    result = opt_fn(spec, args.target, max_ram_bytes=cap, allow_bounded_reassoc=args.allow_bounded,
+                    top_k=args.top_k, m=args.m, ctx=args.ctx, e_l=args.el,
+                    allow_codec_search=not args.no_codec_search)
+    default_m = args.m or spec.max_verify_m
+    incumbent, best = _candidate(result.incumbent, default_m), _candidate(result.best, default_m)
+    frontier = [dict(rank=i, **_candidate(c, default_m)) for i, c in enumerate(result.pareto_frontier, 1)]
+    if args.json:
+        return _json(dict(model=args.model, target=result.profile.key.sku, incumbent=incumbent,
+                          best=best, pareto_frontier=frontier, search_ms=result.search_ms))
+    print(f"{spec.name} on {result.profile.key.sku}   Pareto frontier   Search {result.search_ms:.2f} ms")
+    rows = [("Incumbent", incumbent), ("Best", best), *((c["rank"], c) for c in frontier)]
+    _table(("Rank", "Codec", "Layout", "Split K (QKV/O)", "Flash splits", "M", "Overlap", "GPU ms/round",
+            "ms/tok", "tok/s", "Peak GiB", "Tier", "Exec"),
+           ((label, c["codec"], c["weight_layout"], _split_label(c), c["flash_splits"],
+             c["speculative_m"], "yes" if c["concurrent_pairs"] else "no",
+             f"{c['gpu_ms_per_round']:.4f}", f"{c['gpu_ms_per_tok']:.4f}", f"{c['tok_per_s']:.2f}",
+             f"{c['peak_ram_gib']:.3f}", c["numeric_tier"], "yes" if c["executable"] else "pred")
+            for label, c in rows))
+    if best["arch_notes"]:
+        print("Arch notes: " + " | ".join(best["arch_notes"]))
+
+
+def _probe(args):
+    from .model_sim import EXTENDED_HARDWARE_PROFILES, resolve_profile
+    from .probe import _DRIVERS
+
+    if args.platform:
+        from .target import load_hardware_profile
+
+        if args.force or args.cache_dir or args.list_targets:
+            raise ValueError("Platform profiles are offline. Omit --force, --cache-dir and --list-targets")
+        profile = load_hardware_profile(args.platform)
+        if args.json:
+            return _json(profile.to_dict())
+        hw = profile.knowledge
+        gpu_label = "GPU active" if profile.gpu_used else "0% GPU"
+        print(f"{profile.platform_id}   {hw.fabric.ram_bytes / _GIB:g} GiB shared RAM   {gpu_label}")
+        _table(("Backend", "Instances", "Cores each", "Placement"),
+               ((binding.backend, engine.instances, engine.cores_each, binding.placement)
+                for binding, engine in zip(profile.bindings, hw.engines, strict=True)))
+        return
+    profiles = EXTENDED_HARDWARE_PROFILES
+    if args.list_targets:
+        print_title = "Synthetic hardware profiles"
+    else:
+        probe_fn = _probe_fn()
+
+        def measure(target):
+            return probe_fn(target, cache_dir=args.cache_dir, force=args.force)
+
+        if args.force and args.target in _DRIVERS:
+            profile = measure(args.target)
+        else:
+            profile = resolve_profile(args.target, probe_fn=measure)
+        if args.json:
+            return _json(profile.to_dict())
+        print_title = f"Hardware ceilings ({profile.key.backend})"
+        profiles = {profile.key.sku: profile}
+    rows = [dict(sku=sku, arch=p.key.arch, cores=p.key.cores, ram_gib=p.ram_bytes / _GIB,
+                 dram_read_gbs=p.dram_read_gbs, matrix_tops=max((rate for _, rate in p.matrix_tops), default=0.))
+            for sku, p in profiles.items()]
+    if args.json:
+        return _json(rows)
+    print(print_title)
+    _table(("Target", "Arch", "Cores", "RAM GiB", "DRAM read GB/s", "Matrix TOP/s"),
+           ((r["sku"], r["arch"], r["cores"], f"{r['ram_gib']:g}", f"{r['dram_read_gbs']:g}",
+             f"{r['matrix_tops']:g}") for r in rows))
+
+
+def _profile_records(args, profile):
+    from .counters import KernelCounterRecord
+
+    pkg = sys.modules.get("selkie")
+    loader = getattr(pkg, "load_counter_trace", None)
+    if callable(loader):
+        options = {} if args.capture_mode is None else {"capture_mode": args.capture_mode}
+        try:
+            records = tuple(loader(args.trace, backend=args.backend, hw_or_profile=profile, **options))
+        except (AttributeError, IndexError) as error:
+            # Vendor decoders may access mappings or positional fields directly.
+            raise ValueError("invalid counter trace record or counter mapping") from error
+    else:
+        raw = json.loads(Path(args.trace).read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and {"op_name", "kernel_family", "capture_mode", "gpu_us"} <= raw.keys():
+            items = [raw]
+        else:
+            items = raw.get("records", raw) if isinstance(raw, dict) else raw
+        records = tuple(KernelCounterRecord.from_dict(item) for item in items)
+    if not records:
+        raise ValueError("trace contained no counter records")
+    if args.capture_mode is not None and any(r.capture_mode != args.capture_mode for r in records):
+        raise ValueError("--capture-mode conflicts with the trace's capture provenance")
+    return records
+
+
+def _check_single_rank_trace_file(path: Path):
+    """Reject multi-device raw traces before flattening into per-rank training budgets."""
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        text = path.read_text(encoding="utf-8").lstrip("\ufeff")
+        header = None
+        devices, scopes = set(), set()
+        for cells in csv.reader(text.splitlines(), skipinitialspace=True):
+            if not cells or cells[0].startswith("=="):
+                continue
+            if any(k in cells for k in ("Kernel Name", "kernel_name", "Metric Name", "Kernel")):
+                header = [c.strip().partition(" [")[0] for c in cells]
+                continue
+            if not header or len(cells) != len(header):
+                continue
+            row = dict(zip(header, cells))
+            if not any(row.get(k) for k in ("Kernel Name", "kernel_name", "Kernel", "Metric Name")):
+                continue
+            for dk in ("Device", "device", "device_id", "deviceId"):
+                val = (row.get(dk) or "").strip()
+                if val:
+                    devices.add(val)
+            pid = (row.get("Process ID") or row.get("process_id") or "").strip()
+            ctx = (row.get("Context") or row.get("context_id") or "").strip()
+            if pid or ctx:
+                scopes.add((pid, ctx))
+        if len(devices) > 1 or len(scopes) > 1:
+            raise ValueError("multi-device CSV trace requires a single-rank capture for per-rank training attribution")
+        return
+    if suffix != ".json":
+        return
+    raw = json.loads(path.read_text(encoding="utf-8"))
+
+    def _plane_has_timed_events(plane):
+        for line in plane.get("lines", [plane]):
+            if not isinstance(line, dict):
+                continue
+            for ev in line.get("events", ()):
+                if not isinstance(ev, dict):
+                    continue
+                for k in ("duration_ps", "durationPs", "duration_ns", "durationNs",
+                          "self_time_us", "selfTimeUs", "total_time_us", "totalTimeUs",
+                          "duration_us", "gpu_us"):
+                    val = ev.get(k)
+                    if val is not None:
+                        try:
+                            if float(str(val).strip().replace(",", "")) > 0:
+                                return True
+                        except ValueError:
+                            pass
+        return False
+
+    def _walk_planes(node):
+        if isinstance(node, list):
+            for item in node:
+                yield from _walk_planes(item)
+        elif isinstance(node, dict):
+            if "xspace" in node:
+                yield from _walk_planes(node["xspace"])
+            elif "planes" in node:
+                yield from _walk_planes(node["planes"])
+            elif "by_program" in node:
+                nested = node["by_program"]
+                yield from _walk_planes(list(nested.values()) if isinstance(nested, dict) else nested)
+            elif "op_profile" in node:
+                yield from _walk_planes(node["op_profile"])
+            elif "lines" in node or "events" in node:
+                name = str(node.get("name", ""))
+                if not name.lower().startswith(("/host:", "/device:cpu")) and _plane_has_timed_events(node):
+                    yield name or "<device>"
+
+    device_planes = list(_walk_planes(raw))
+    if len(device_planes) > 1:
+        raise ValueError("multi-device XSpace trace requires a single-rank capture for per-rank training attribution")
+
+    def _check_rows(items):
+        if not isinstance(items, list):
+            return
+        devices, scopes = set(), set()
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            for dk in ("device_id", "deviceId", "device", "Device", "rank", "chip_id", "tpu_core_id"):
+                if dk in row and row[dk] not in (None, ""):
+                    devices.add(str(row[dk]))
+            pid = row.get("Process ID", row.get("process_id", row.get("processId")))
+            ctx = row.get("Context", row.get("context_id", row.get("contextId")))
+            if pid not in (None, "") or ctx not in (None, ""):
+                scopes.add((str(pid or ""), str(ctx or "")))
+        if len(devices) > 1 or len(scopes) > 1:
+            raise ValueError("multi-device counter trace requires a single-rank capture for per-rank training attribution")
+
+    if isinstance(raw, list):
+        _check_rows(raw)
+    elif isinstance(raw, dict):
+        for container in ("activities", "kernels", "records", "rows", "results", "ops", "hlo_ops"):
+            _check_rows(raw.get(container))
+
+
+def _profile(args):
+    from .counters import PredictedPhysics, ResidualCalibrator, validate_counter_records
+    from .lower.counter_guided import diagnose_rewrites
+    from .model_sim import resolve_profile, simulate_model
+    from .schedule import validate_runtime_overlay
+
+    if args.training:
+        if not args.model:
+            raise ValueError("--training requires --model")
+        cfg = _training_config(args)
+        _check_single_rank_trace_file(args.trace)
+
+    # Only cold NCU captures need target cache geometry during normalization.
+    # In particular, validate XML and its sample window before any live probe.
+    profile = None
+    if (args.capture_mode == "cold_flushed_micro" and args.backend in ("auto", "cuda_cute")
+            and args.trace.suffix.lower() != ".xml"):
+        profile = resolve_profile(args.target, probe_fn=_probe_fn())
+    records = _profile_records(args, profile)
+    if profile is None:
+        profile = resolve_profile(args.target, probe_fn=_probe_fn())
+
+    try:
+        validate_runtime_overlay(profile)
+        supports_m4 = True
+    except ValueError:
+        supports_m4 = False
+    runtime = ("m4_direct" if supports_m4 else "mlx") if args.runtime == "auto" else args.runtime
+    if runtime != "mlx" and not supports_m4:
+        validate_runtime_overlay(profile)
+    calibrator = ResidualCalibrator(profile, runtime=runtime)
+    predictions = None
+    sim_evaluator = None
+    if args.training:
+        from .lower.sharding import default_interconnect
+
+        spec = build_model_spec(args.model)
+        link = default_interconnect(profile, args.chips)
+        report = calibrator.attribute_training(records, spec, cfg, interconnect=link)
+    elif args.multistream:
+        from .sim import MultiStreamSpec
+        predictions = MultiStreamSpec(args.m, ctx=args.ctx, max_ctx=max(args.ctx, 2048))
+    elif args.model:
+        spec, extrapolate = _model_spec(args)
+
+        def _eval_model(coeffs_arg):
+            sim_report = simulate_model(
+                spec, profile, m=args.m, ctx=args.ctx, coeffs=coeffs_arg,
+                runtime=runtime, allow_extrapolation=extrapolate,
+            )
+            return {
+                fam: PredictedPhysics(1000.0 * float(ms))
+                for fam, ms in sim_report.breakdown if ms > 0
+            }
+
+        predictions = _eval_model(None)
+        sim_evaluator = _eval_model
+    if not args.training:
+        report = calibrator.attribute(records, predictions)
+    proposals = () if args.no_diagnose else diagnose_rewrites(
+        report, profile, max_proposals=args.max_proposals)
+    overlay = None
+    rejected_count = 0
+    if args.calibrate:
+        if not args.training and predictions is None:
+            raise ValueError("--calibrate requires --model to supply physics predictions")
+        accepted, rejected = validate_counter_records(records, profile)
+        rejected_count = len(rejected)
+        excluded = {r.kernel_family for r, _ in rejected}
+        if args.training:
+            overlay = calibrator.fit_training_overlay(accepted, spec, cfg, interconnect=link,
+                                                     excluded_families=excluded)
+        else:
+            overlay = calibrator.fit_overlay(accepted, predictions, excluded_families=excluded,
+                                            sim_evaluator=sim_evaluator)
+
+    if args.json:
+        payload = dict(
+            report=report.to_dict(),
+            proposals=[dict(
+                rule_id=p.rule_id.value, priority=p.priority, op_name=p.op_name,
+                kernel_family=p.kernel_family, rationale=p.rationale,
+                normalized_metrics=dict(p.normalized_metrics),
+                recommended_params=dict(p.recommended_params),
+                expected_counter_target=p.expected_counter_target,
+                guardrail_checks=list(p.guardrail_checks),
+            ) for p in proposals],
+        )
+        if overlay is not None:
+            payload["calibration"] = overlay.to_dict()
+            payload["mirage_rejected_for_calibration"] = rejected_count
+        return _json(payload)
+
+    print(f"Counter attribution on {report.target_sku}   obs={report.total_obs_us / 1000:.3f} ms   "
+          f"pred={report.total_pred_us / 1000:.3f} ms   MAPE={report.mape_pct:.2f}%   "
+          f"family MAPE={report.per_family_mape_pct:.2f}%   mirage={report.mirage_rejected_count}")
+    _table(
+        ("Op", "Family", "Obs ms", "Pred ms", "Class", "Flags"),
+        ((r.op_name, r.kernel_family, f"{r.obs_us / 1000:.3f}", f"{r.pred_us / 1000:.3f}",
+          r.classification, ",".join(r.pathology_flags) or "-") for r in report.residuals),
+    )
+    if proposals:
+        print()
+        _table(
+            ("Priority", "Rule", "Op", "Target", "Action"),
+            ((f"{p.priority:.3f}", p.rule_id.value, p.op_name, p.expected_counter_target,
+              str(p.recommended_params.get("action", ""))) for p in proposals),
+        )
+    if overlay is not None:
+        print()
+        verdict = "✓ accepted" if overlay.accepted else f"✗ rejected ({overlay.rejection_reason})"
+        print(f"Calibration overlay: {verdict}   clean MAPE {overlay.before_mape_pct:.2f}% -> "
+              f"{overlay.after_mape_pct:.2f}%")
+
+
+_L2 = {"target", "schedule", "probe", "sim", "calibrate", "hw_knowledge", "model_sim",
+       "hw_catalog", "hw_detect", "hw_bayes", "hw_characterize",
+       "sensitivity", "train_sim", "counters"}
+_GPU = {"mlx", "torch", "cuda", "cupy", "triton", "jax", "jaxlib"}
+_BACKEND_FORBIDDEN = {
+    "selkie.backends.cpu_sme": _GPU,
+    "selkie.backends.apple_ane": _GPU,
+    "selkie.backends.metal": {"torch", "cuda", "cupy", "triton", "jax", "jaxlib"},
+    "selkie.backends.tpu": {"mlx", "torch", "cuda", "cupy", "triton"},
+    "selkie.backends.cuda": {"mlx", "jax", "jaxlib"},
+}
+
+
+_ALGEBRA_LAYERS = {"fidelity": 1, "resource_fabric": 2, "timeline": 3, "verify": 3}
+
+
+def _layer(name):
+    parts = name.split(".")
+    family = parts[1]
+    if family == "algebra":
+        return 1 if len(parts) == 2 else _ALGEBRA_LAYERS.get(parts[2], 3)
+    if family in {"tests", "backends"}:
+        return 4
+    if family in {"lower", "codegen", "optimize", "runtime", "cli", "__main__", "numcheck", "serve"}:
+        return 3
+    return 2 if family in _L2 else 1
+
+
+def _imports(tree, package):
+    # Collect aliases before matching calls, including inside function bodies.
+    functions = {"importlib": "import_module", "builtins": "__import__"}
+    loaders = set(functions.values())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in functions:
+            loaders.update(alias.asname for alias in node.names
+                           if alias.name == functions[node.module] and alias.asname)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield node.lineno, alias.name
+        elif isinstance(node, ast.ImportFrom):
+            base = importlib.util.resolve_name("." * node.level + (node.module or ""), package)
+            for alias in node.names:
+                yield node.lineno, base + "." + alias.name
+        elif isinstance(node, ast.Call) and (getattr(node.func, "id", "") in loaders
+                                             or getattr(node.func, "attr", "") in functions.values()):
+            arg = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg == "name"), None)
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                yield node.lineno, importlib.util.resolve_name(arg.value, package)
+
+
+_BINARY_MEDIA_SUFFIXES = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff", ".woff2",
+})
+
+
+def _source_checks(root):
+    paths = {}
+    identifiers = []
+    # Include packaging, documentation and other top-level files in a checkout.
+    # A wheel shares its parent directory with unrelated distributions.
+    checkout = root.parent
+    scope = checkout if (checkout / "pyproject.toml").is_file() and (checkout / ".git").exists() else root
+    for path in sorted(scope.rglob("*")):
+        relative = path.relative_to(scope)
+        if set(relative.parts) & {".git", "__pycache__", ".pytest_cache"}:
+            continue
+        scan_content = path.is_file() and path.suffix.lower() not in _BINARY_MEDIA_SUFFIXES
+        if reserved_identifier(relative.as_posix().encode()) or (
+                scan_content and reserved_identifier(path.read_bytes())):
+            identifiers.append(str(relative))
+        if not path.is_relative_to(root) or path.suffix != ".py" or not path.is_file():
+            continue
+        parts = path.relative_to(root.parent).with_suffix("").parts
+        paths[".".join(parts[:-1] if parts[-1] == "__init__" else parts)] = path
+    graph = graphlib.TopologicalSorter()
+    external, sdk, backends, layers, cycles = [], [], [], [], []
+    for name, path in paths.items():
+        package = name if path.name == "__init__.py" else name.rpartition(".")[0]
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for line, target in _imports(tree, package):
+            module = target.partition(".")[0]
+            detail = f"{path.relative_to(root)}:{line} imports {target}"
+            allowed = sys.stdlib_module_names | {"selkie", "numpy"}
+            if name.startswith("selkie.tests."):
+                allowed |= _GPU | {"pytest", "ml_dtypes"}
+            elif name.startswith(("selkie.backends.cuda_cute.", "selkie.backends.rocm_hip.")):
+                allowed |= {"torch"}
+            elif name.startswith("selkie.backends.tpu_pallas."):
+                allowed |= {"jax", "jaxlib", "ml_dtypes"}
+            elif name.startswith("selkie.backends.metal"):
+                allowed |= {"mlx"}
+            if module not in allowed:
+                external.append(detail)
+            if name == "selkie":
+                continue  # The composition root owns lazy backend registration.
+            if _layer(name) <= 3:
+                if module in _GPU:
+                    sdk.append(detail)
+                elif module not in sys.stdlib_module_names | {"numpy", "selkie"}:
+                    layers.append(detail)
+            if any(name.startswith(prefix) and module in forbidden
+                   for prefix, forbidden in _BACKEND_FORBIDDEN.items()):
+                backends.append(detail)
+            if module != "selkie":
+                continue
+            while target and target not in paths:
+                target = target.rpartition(".")[0]
+            if target == "selkie" and name.startswith("selkie.tests."):
+                continue
+            if not target or target == "selkie" or _layer(target) > _layer(name):
+                layers.append(detail)
+            if name.startswith("selkie.backends.") and target.startswith("selkie.backends."):
+                source, dest = name.split(".")[2], target.split(".")[2]
+                if source != dest and dest != "base" and not (
+                        dest == "metal_common" and source.startswith("metal")):
+                    backends.append(detail)
+            if target:
+                graph.add(name, target)
+    try:
+        tuple(graph.static_order())
+    except graphlib.CycleError as error:
+        cycles.append(" -> ".join(error.args[1]))
+    return {"Only declared imports": external, "No reserved identifiers": identifiers,
+            "No accelerator SDK imports in layers 1–3": sdk,
+            "Backend SDK and module isolation": backends,
+            "Four-layer import order": layers, "Acyclic imports": cycles}
+
+
+def _doctor(args):
+    checks = {}
+
+    def record(label, ok=True, detail=""):
+        checks[label] = dict(ok=ok, verdict="✓" if ok else "✗", detail=detail)
+
+    record("Python", sys.version_info >= (3, 11), platform.python_version())
+    record("OS and architecture", detail=f"{platform.system()} {platform.release()} {platform.machine()}")
+    record("NumPy", detail=np.__version__)
+    optional = {}
+    for name in ("mlx", "jax", "torch"):
+        try:
+            optional[name] = importlib.util.find_spec(name) is not None
+        except (ImportError, ValueError):
+            optional[name] = False
+    record("Optional SDK discovery", detail=", ".join(
+        f"{name} {'available' if present else 'absent'}" for name, present in optional.items()))
+    try:
+        for label, errors in _source_checks(Path(__file__).resolve().parent).items():
+            record(label, not errors, ", ".join(errors))
+    except (SyntaxError, OSError, ImportError, ValueError) as error:
+        record("Source inspection", False, str(error))
+    label = "Heterogeneous platform apple10_cpu_ane"
+    try:
+        from .target import load_hardware_profile
+        load_hardware_profile("apple10_cpu_ane")
+        record(label)
+    except (ImportError, OSError, TypeError, ValueError) as error:
+        record(label, False, str(error))
+    for name in _MODELS:
+        label = f"Static isolation {name}"
+        try:
+            verify_static_isolation(build_model_spec(name))
+            record(label)
+        except Exception as error:
+            record(label, False, str(error))
+    try:
+        verify_speculative_pair(qwen4_speculative_pair())
+        record("Qwen4 speculative pair")
+    except Exception as error:
+        record("Qwen4 speculative pair", False, str(error))
+    ok = all(check["ok"] for check in checks.values())
+    verdict = "✓" if ok else "✗"
+    if args.json:
+        _json(dict(ok=ok, verdict=verdict, checks=checks, optional_sdks=optional))
+    else:
+        for label, check in checks.items():
+            print(f"{check['verdict']} {label}  {check['detail']}".rstrip())
+        print(f"{verdict} Overall")
+    return 0 if ok else 1
+
+
+def _hw_detect(args):
+    from .hw_bayes import resolve_hardware
+    from .hw_characterize import auto_characterize
+
+    result = resolve_hardware(probe_fn=auto_characterize if args.probe else None,
+                              force_characterize=args.characterize, use_cache=not args.no_cache)
+    if args.json:
+        _json(result.to_dict())
+        return
+    print(f"Detected  {result.probe.raw_name or 'unknown device'}")
+    if result.match:
+        print(f"Catalog   {result.match.prior.display_name} ({result.match.match_kind})")
+    print(f"Source    {result.provenance}")
+    if result.characterization:
+        print(f"Measured  {result.characterization.backend}")
+    if result.fallback_reason:
+        print(f"Fallback  {result.fallback_reason}")
+    _table(("Metric", "Median", "90% interval"), [
+        (name, f"{p.median:.4g}", f"{p.ci90[0]:.4g} – {p.ci90[1]:.4g}")
+        for name, p in result.posterior.params.items()])
+
+
+def main(argv: list[str] | None = None, *, registry=None) -> int:
+    from .numcheck.command import register_subparser
+
+    argv = sys.argv[1:] if argv is None else argv
+    json_errors = "--json" in argv
+    parser = _ArgumentParser(prog="python -m selkie", description=__doc__, json_errors=json_errors)
+    commands = parser.add_subparsers(dest="command", required=True)
+    numerical = register_subparser(commands, json_errors=json_errors)
+    numerical.add_argument("--plugins", action="store_true", help="Load installed selkie.plugins entry points")
+    numerical.set_defaults(run=_run_numcheck, registry=registry)
+    for name, handler, help_text in (
+        ("models", _models, "List built-in models, storage and safety checks"),
+        ("sim", _simulate, "Estimate round latency, throughput and memory use"),
+        ("train-sim", _train_sim, "Estimate training step time and peak memory"),
+        ("sensitivity", _simulate, "Compare hardware and model changes"),
+        ("optimize", _optimize, "Search schedules and report the Pareto frontier"),
+        ("probe", _probe, "Inspect a device or list synthetic hardware profiles"),
+        ("hw-detect", _hw_detect, "Detect hardware and estimate sustained performance"),
+        ("profile", _profile, "Attribute hardware counters, calibrate physics residuals and diagnose rewrites"),
+        ("doctor", _doctor, "Check the environment, import graph and model specifications"),
+        ("serve", _serve, "Serve a local model with the OpenAI HTTP API"),
+    ):
+        cmd = commands.add_parser(name, help=help_text, description=help_text, json_errors=json_errors)
+        cmd.set_defaults(run=handler)
+        cmd.add_argument("--json", action="store_true", help="Write machine-readable JSON")
+        if name in {"models", "doctor"}:
+            continue
+        if name == "serve":
+            cmd.add_argument("model", help="Local model directory, or a name for the echo backend")
+            cmd.add_argument("--host", default="127.0.0.1")
+            cmd.add_argument("--port", type=int, default=8000)
+            cmd.add_argument("--backend", choices=("auto", "rocm_hip", "cuda_cute", "metal4", "echo"),
+                             default="auto", help="Use echo only for testing")
+            cmd.add_argument("--quant", choices=("auto", "bf16", "fp16", "q4", "q4_g64", "nvfp4"),
+                             default="auto")
+            cmd.add_argument("--max-model-len", type=int, default=4096)
+            cmd.add_argument("--served-model-name")
+            cmd.add_argument("--api-key", help="Require a Bearer token on /v1/*")
+            continue
+        if name == "hw-detect":
+            cmd.add_argument("--probe", action="store_true", help="Check estimates against a live sample")
+            cmd.add_argument("--characterize", action="store_true", help="Use fresh measurements alone")
+            cmd.add_argument("--no-cache", action="store_true", help="Disable profile cache reads and writes")
+            continue
+        device = cmd.add_mutually_exclusive_group()
+        device.add_argument("--target", default="auto", help="Hardware profile or probe driver (default auto)")
+        if name in {"probe", "sim"}:
+            device.add_argument("--platform", help="Offline heterogeneous profile, e.g. apple10_cpu_ane")
+        if name == "sim":
+            cmd.add_argument("--phase", choices=("decode", "prefill"), default="decode",
+                             help="Platform workload. For prefill, --m gives the prompt length")
+            precision = cmd.add_mutually_exclusive_group()
+            precision.add_argument("--allow-fp16-promotion", dest="promotion", action="store_true",
+                                   default=None, help="Allow eligible dense FP16 projections (default)")
+            precision.add_argument("--no-fp16-promotion", dest="promotion", action="store_false",
+                                   help="Retain the original host precision")
+        if name == "probe":
+            cmd.add_argument("--cache-dir", type=Path, help="Directory for measured profiles")
+            cmd.add_argument("--force", action="store_true", help="Refresh a driver measurement")
+            cmd.add_argument("--list-targets", action="store_true", help="List all synthetic profiles")
+            continue
+        if name in {"train-sim", "profile"}:
+            cmd.add_argument("--batch-size", type=int, default=1, help="Global batch size")
+            cmd.add_argument("--seq-len", type=int, default=2048, help="Tokens per sequence")
+            cmd.add_argument("--micro-batches", type=int, default=1, help="Microbatches per training step")
+            cmd.add_argument("--chips", type=int, help="Number of accelerators (default profile mesh)")
+            cmd.add_argument("--remat", choices=("none", "selective", "selective_attn", "selective_moe", "loop_boundary",
+                                                  "per_layer", "auto"), help="Activation checkpointing policy")
+        if name == "profile":
+            cmd.add_argument("--training", action="store_true", help="Compare counters with a training step")
+            cmd.add_argument("trace", type=Path, help="Counter trace file (JSON, XML or CSV)")
+            cmd.add_argument("--backend", choices=("auto", "records", "metal4", "cuda_cute", "tpu_pallas"),
+                             default="auto", help="Counter trace format (default auto)")
+            cmd.add_argument("--capture-mode",
+                             choices=("in_situ_whole_graph", "cold_flushed_micro", "hot_isolated_invalid"),
+                             help="Require this capture mode, otherwise use trace provenance")
+            comparison = cmd.add_mutually_exclusive_group()
+            comparison.add_argument("--multistream", action="store_true", help="Compare with multistream physics")
+            comparison.add_argument("--model", help="Optional built-in model name for physics residual comparison")
+            cmd.add_argument("--m", type=int, default=16, help="Active streams / tokens per round (default 16)")
+            cmd.add_argument("--ctx", type=int, default=2048, help="Context length (default 2048)")
+            cmd.add_argument("--runtime", choices=("auto", "m4_direct", "mlx"), default="auto",
+                             help="Simulator runtime model (default auto)")
+            cmd.add_argument("--allow-extrapolation", action="store_true",
+                             help="Allow diagnostic simulation beyond verified model M/context limits")
+            cmd.add_argument("--calibrate", action="store_true", help="Fit bounded ResidualCalibrator overlay")
+            cmd.add_argument("--no-diagnose", action="store_true", help="Skip counter-guided rewrite proposals")
+            cmd.add_argument("--max-proposals", type=int, default=8, help="Maximum rewrite proposals")
+            continue
+        search = name == "optimize"
+        cmd.add_argument("model", help="Model name from the models command")
+        if name == "train-sim":
+            cmd.add_argument("--coeffs", type=Path, help="CalibrationCoeffs JSON or profile --calibrate JSON")
+            cmd.add_argument("--auto-tune", action="store_true", help="Search for time and memory tradeoffs")
+            continue
+        cmd.add_argument("--m", type=int, default=None if search else 1, help="Tokens per verification round")
+        cmd.add_argument("--ctx", type=int, default=None if search else 2048, help="Context length")
+        cmd.add_argument("--el", type=float, default=None if search else 1.,
+                         help="Expected tokens accepted per stream per round. Throughput sums all streams.")
+        if search:
+            cmd.add_argument("--max-ram-gib", type=float, metavar="GIB", help="Peak RAM limit")
+            cmd.add_argument("--top-k", type=int, default=4, help="Number of candidates to retain")
+            cmd.add_argument("--allow-bounded", action="store_true", help="Allow bounded reassociation")
+            cmd.add_argument("--no-codec-search", action="store_true", help="Keep the model codecs")
+        else:
+            cmd.add_argument("--codec", help="Override the weight codec")
+            cmd.add_argument("--kv-codec", metavar="KV", help="Override the key/value cache codec")
+            cmd.add_argument("--allow-extrapolation", action="store_true",
+                             help="Allow diagnostic simulation beyond verified model M/context limits")
+        if name == "sensitivity":
+            cmd.add_argument("--matrix", action="store_true", help="Include a cross-chip projection")
+            cmd.add_argument("--all-chips", action="store_true", help="Include every chip in the matrix")
+    args = parser.parse_args(argv)
+    try:
+        return args.run(args) or 0
+    except (ValueError, TypeError, KeyError, PermissionError, OSError, ImportError,
+            RuntimeError, OverflowError, ET.ParseError, json.JSONDecodeError) as error:
+        if args.json:
+            _json({"error": str(error)})
+        else:
+            print(f"{parser.prog} {args.command} failed — {error}", file=sys.stderr)
+        return 1

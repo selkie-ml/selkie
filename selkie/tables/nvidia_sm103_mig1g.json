@@ -1,0 +1,323 @@
+{
+  "version": 4,
+  "arch": "sm103",
+  "has_pdl": true,
+  "bf16_tensor_cores": true,
+  "fp8_tensor_cores": true,
+  "fp4_tensor_cores": true,
+  "has_tma": true,
+  "has_cp_async": true,
+  "warp_size": 32,
+  "max_threads": 1024,
+  "max_vgprs": 255,
+  "max_bindings": 64,
+  "shared_bytes": 232448,
+  "shared_pool_bytes": 233472,
+  "tmem_bytes_per_sm": 262144,
+  "max_warps_per_core": 64,
+  "fp32_lanes": 128,
+  "mma_shapes": {
+    "s8": [16, 8, 32],
+    "bf16": [16, 8, 16],
+    "fp16": [16, 8, 16],
+    "fp8_e4m3": [16, 8, 32],
+    "nvfp4_tcgen05": [128, 128, 64]
+  },
+  "profiles": {
+    "b300_mig1g_sm103": {
+      "cores": 18,
+      "ram_gib": 30.5,
+      "l2_mib": 15.125,
+      "dram_read_gbs": 800.7453474311588,
+      "dram_write_gbs": 858.6087713940603,
+      "dram_rw_gbs": 785.3766790349779,
+      "l2_gbs": 1933.4529230063986,
+      "alu_f32_tops": 8.651617025942144,
+      "bw_coh_1tg_gbs": 24.043291057283557,
+      "issue_us": 0.6114999996498227,
+      "serial_drain_us": 0.3678691282402724,
+      "graph_us": 2.053000032901764,
+      "event_us": 0.018999999156221747,
+      "matrix_tops": {
+        "s8_16x64x256": 18.31547399459069,
+        "s8_32x64x128": 18.31547399459069,
+        "bf16_32x64x128": 239.76482410697835,
+        "s8_16x8x32": 18.31547399459069,
+        "bf16_16x8x16": 239.76482410697835,
+        "fp16_16x8x16": 238.39739407639266,
+        "fp8_e4m3_16x8x32": 527.7669302240939,
+        "nvfp4_tcgen05_128x128x64": 898.5287087831098
+      },
+      "flash_splits": [4, 9],
+      "proj6_splits": [1, 2, 4],
+      "o_proj_splits": [1, 2, 4, 8, 12],
+      "projection_splits": [[4, 12], [4, 8], [4, 4], [2, 4], [2, 2], [1, 1]],
+      "model_defaults": {
+        "llama3_8b": [4, 8],
+        "qwen3_30b_a3b": [4, 8],
+        "qwen4_35b_a3b": [4, 8]
+      },
+      "recommended_codecs": {
+        "llama3_8b": "q4_g64",
+        "qwen3_30b_a3b": "q4_g64",
+        "qwen4_35b_a3b": "q4_g64"
+      },
+      "partition": "1g.34gb",
+      "dram_triad_gbs": 809.0864123326156,
+      "pdl_overlap_us": 29.696999117732048
+    },
+    "b300_288gb_sm103": {
+      "partition": "full",
+      "calibrated": false,
+      "source": "Full-chip catalog priors for cores, memory, DRAM, BF16, FP8 and FP4. Remaining rates, cache geometry and schedules use legacy b300_288gb_sm100 priors.",
+      "cores": 148,
+      "ram_gib": 288,
+      "l2_mib": 128,
+      "dram_read_gbs": 6800.0,
+      "dram_write_gbs": 6400.0,
+      "dram_rw_gbs": 6560.0,
+      "l2_gbs": 17000.0,
+      "alu_f32_tops": 80.0,
+      "bw_coh_1tg_gbs": 72.0,
+      "issue_us": 0.20,
+      "serial_drain_us": 0.65,
+      "graph_us": 0.60,
+      "event_us": 0.28,
+      "burst_tops": {"bf16": 2250.0, "fp8": 4500.0, "fp4": 10800.0},
+      "matrix_tops": {
+        "s8_16x64x256": 3000.0,
+        "s8_32x64x128": 3200.0,
+        "bf16_32x64x128": 1575.0,
+        "s8_16x8x32": 3200.0,
+        "bf16_16x8x16": 1575.0,
+        "fp16_16x8x16": 1600.0,
+        "fp8_e4m3_16x8x32": 3150.0,
+        "nvfp4_tcgen05_128x128x64": 7560.0
+      },
+      "flash_splits": [20, 32],
+      "proj6_splits": [1, 2, 4],
+      "o_proj_splits": [1, 2, 4, 8, 12],
+      "projection_splits": [[4, 12], [4, 8], [4, 4], [2, 4], [2, 2], [1, 1]],
+      "model_defaults": {
+        "llama3_8b": [4, 8],
+        "qwen3_30b_a3b": [4, 8],
+        "qwen4_35b_a3b": [4, 8]
+      },
+      "recommended_codecs": {
+        "llama3_8b": "bf16",
+        "qwen3_30b_a3b": "q4_g64",
+        "qwen4_35b_a3b": "q4_g64"
+      }
+    }
+  },
+  "calibration": {
+    "scope": "B300 SXM6 AC MIG 1g.34gb only",
+    "toolkit": "13.2",
+    "bandwidth": "128 MiB per vector, decimal GB/s. Peak warm sub-capacity L2 read. One CTA uses 1 MiB.",
+    "timing": "Median of 7 warm GPU event intervals. Serial drain is incremental per graph node.",
+    "pdl": "Savings for two 60000-cycle kernels only.",
+    "matrix": "Pass 2 matched PyTorch throughput at 4096 cubed for BF16, FP8 and NVFP4. INT8 and FP16 retain their previous calibration.",
+    "native": "512 cubed, median of 12 ABBA block means. Select the faster verified native path per shape. W8A8 uses the tiled kernel. Q4 uses interleaved packed columns. FP16 retains its previous calibration.",
+    "native_tops": {
+      "w8a8": 11.915636270570362,
+      "bf16": 39.61562205672601,
+      "fp16": 1.5768060160534088,
+      "fp8": 46.61956454308976,
+      "nvfp4": 38.38081983540122,
+      "q4_g64": 2.278738958840775
+    },
+    "scheduling": "Short BF16 serving uses four splits. Long FP8 decode measured at 4096 tokens, 32 query heads and 8 KV heads of width 128. Projection splits remain initial choices.",
+    "int8_layout_tops": {
+      "transposed": 18.32949513233472,
+      "contiguous": 9.105216914829127
+    },
+    "int8_dispatch": "CUPTI showed CUTLASS i16832 TN for a transposed RHS and WMMA i161616 NN for a contiguous RHS.",
+    "cascade_micro_splits": 9,
+    "cascade_serving_splits": 8,
+    "pass3_gemm": {
+      "bf16_512": {
+        "selected": "tcgen05_tma",
+        "selected_tops": 39.61562205672601,
+        "torch_tops": 84.57323878043447,
+        "base_tops": 18.74287489963177,
+        "tcgen05_tops": 39.61562205672601,
+        "ring": [
+          3,
+          128,
+          2,
+          16
+        ],
+        "cta_group": 1,
+        "early_release": true,
+        "direct_store": false
+      },
+      "bf16_2048": {
+        "selected": "tcgen05_tma",
+        "selected_tops": 160.97173013518767,
+        "torch_tops": 240.18382388407372,
+        "base_tops": 35.43702418542844,
+        "tcgen05_tops": 160.97173013518767,
+        "ring": [
+          4,
+          256,
+          2,
+          18
+        ],
+        "cta_group": 1,
+        "early_release": true,
+        "direct_store": true
+      },
+      "bf16_4096": {
+        "selected": "tcgen05_tma",
+        "selected_tops": 169.66976044756527,
+        "torch_tops": 239.56755727038274,
+        "base_tops": 40.172262746187826,
+        "tcgen05_tops": 169.66976044756527,
+        "ring": [
+          4,
+          256,
+          2,
+          18
+        ],
+        "cta_group": 1,
+        "early_release": true,
+        "direct_store": true
+      },
+      "fp8_512": {
+        "selected": "tcgen05_tma",
+        "selected_tops": 46.61956454308976,
+        "torch_tops": 104.85760264892585,
+        "base_tops": 28.435960215724673,
+        "tcgen05_tops": 46.61956454308976,
+        "ring": [
+          3,
+          128,
+          2,
+          16
+        ],
+        "cta_group": 1,
+        "early_release": true,
+        "direct_store": false
+      },
+      "fp8_2048": {
+        "selected": "tcgen05_tma",
+        "selected_tops": 272.80026463352675,
+        "torch_tops": 461.57626600087076,
+        "base_tops": 67.51553890463349,
+        "tcgen05_tops": 272.80026463352675,
+        "ring": [
+          4,
+          256,
+          2,
+          18
+        ],
+        "cta_group": 1,
+        "early_release": true,
+        "direct_store": true
+      },
+      "fp8_4096": {
+        "selected": "tcgen05_tma",
+        "selected_tops": 375.0674213469239,
+        "torch_tops": 527.9453466585708,
+        "base_tops": 78.34698918332565,
+        "tcgen05_tops": 375.0674213469239,
+        "ring": [
+          4,
+          256,
+          2,
+          18
+        ],
+        "cta_group": 1,
+        "early_release": true,
+        "direct_store": true
+      },
+      "nvfp4_512": {
+        "selected": "tcgen05_tma",
+        "selected_tops": 38.38081983540122,
+        "torch_tops": 117.83820996037248,
+        "base_tops": 37.4491423434822,
+        "tcgen05_tops": 38.38081983540122,
+        "ring": [
+          3,
+          128,
+          2,
+          16
+        ],
+        "cta_group": 1,
+        "early_release": false,
+        "direct_store": false,
+        "prepacked_tops": 47.66254508228145
+      },
+      "nvfp4_2048": {
+        "selected": "tcgen05_tma",
+        "selected_tops": 305.97473044772534,
+        "torch_tops": 620.5255098057494,
+        "base_tops": 100.20337800127079,
+        "tcgen05_tops": 305.97473044772534,
+        "ring": [
+          4,
+          256,
+          2,
+          18
+        ],
+        "cta_group": 1,
+        "early_release": true,
+        "direct_store": true,
+        "prepacked_tops": 327.360305941404
+      },
+      "nvfp4_4096": {
+        "selected": "tcgen05_tma",
+        "selected_tops": 415.25605490445884,
+        "torch_tops": 893.4121802780146,
+        "base_tops": 121.55983640567975,
+        "tcgen05_tops": 415.25605490445884,
+        "ring": [
+          4,
+          256,
+          2,
+          18
+        ],
+        "cta_group": 1,
+        "early_release": true,
+        "direct_store": true,
+        "prepacked_tops": 424.8236630019343
+      }
+    },
+    "ring_geometry": "Stage count, output tile width, K depth multiplier, persistent CTA count.",
+    "pass3_tensor": "Single-CTA warp-specialized TMA, with NVFP4 scale packing included. Prepacked throughput excludes scale packing. The baseline uses the previous pipeline.",
+    "pass3_serving": "Median of 12 ABBA block means in milliseconds. Fixed synthetic inputs. Immutable weights packed before capture. Reassociation limited to the Llama vocabulary projection. Activation packing included in replay.",
+    "serving_ms": {
+      "Llama-3-8B m=1 P=0": 13.349864013671874,
+      "Llama-3-8B m=4 P=0": 21.47058447265625,
+      "Qwen4-35B-A3B m=1 P=0": 18.0557841796875,
+      "Qwen4-35B-A3B m=4 P=0": 28.81539208984375,
+      "Qwen3-30B-A3B m=1 P=0": 12.440808349609375,
+      "Qwen3-30B-A3B m=4 P=0": 16.281239501953124,
+      "Qwen4-MTP m=1 P=0": 1.2186480102539063,
+      "Qwen4-MTP m=4 P=0": 2.1689119873046874,
+      "Llama-3-8B m=4 P=4096": 23.53494384765625
+    },
+    "stream_xor_bytes": 4221905152,
+    "stream_xor_gbs": 827.7462341913849,
+    "panel_geometry": "Key is M/N/K. Value gives arithmetic, ILP, cache policy, columns per warp, warps per CTA and K partitions.",
+    "expert_geometry": "Key is M/F. Value gives columns per warp, cache policy and warps per CTA.",
+    "expert_plan": {
+      "1/512": "8/evict/2",
+      "1/768": "8/cs/2",
+      "4/512": "8/evict/2",
+      "4/768": "8/evict/4"
+    },
+    "panel_plan": {
+      "1/1024/4096": "stream/2/evict/4/4/1",
+      "1/4096/4096": "stream/2/evict/4/4/1",
+      "1/14336/4096": "stream/2/cs/4/8/1",
+      "1/4096/14336": "stream/2/cs/4/2/1",
+      "1/128256/4096": "fp32/1/plain/8/2/1",
+      "4/1024/4096": "stream/2/cs/4/2/1",
+      "4/4096/4096": "stream/2/cs/4/2/1",
+      "4/14336/4096": "stream/2/evict/4/2/1",
+      "4/4096/14336": "stream/2/cs/4/2/1",
+      "4/128256/4096": "tf32x2/4/cs/16/4/1"
+    }
+  }
+}

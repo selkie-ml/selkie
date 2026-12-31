@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Compiler architecture · selkie</title>
+  <meta name="description" content="How Selkie lowers a typed graph, reasons about disjoint memory effects and characterizes unfamiliar silicon.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Selkie">
+  <meta property="og:url" content="https://selkie-ml.org/architecture.html">
+  <meta property="og:title" content="Compiler architecture · selkie">
+  <meta property="og:description" content="How Selkie lowers a typed graph, reasons about disjoint memory effects and characterizes unfamiliar silicon.">
+  <meta property="og:image" content="https://selkie-ml.org/assets/og-card.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="Selkie — Compile &amp; serve models across Metal 4, CUDA, ROCm, and TPU">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://selkie-ml.org/assets/og-card.png">
+  <script>try{if(localStorage.getItem('selkie-theme')==='light')document.documentElement.dataset.theme='light'}catch{}</script>
+  <link rel="icon" sizes="32x32" type="image/png" href="assets/favicon-32.png">
+  <link rel="icon" sizes="180x180" type="image/png" href="assets/favicon-180.png">
+  <link rel="icon" sizes="192x192" type="image/png" href="assets/favicon-192.png">
+  <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400..700&amp;family=JetBrains+Mono:wght@400..600&amp;family=Newsreader:ital,opsz,wght@0,6..72,400..550;1,6..72,400..450&amp;display=swap">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body class="architecture">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="mast">
+    <div class="wrap bar">
+      <a class="brand" href="index.html"><img src="assets/selkie-mark-nav.webp" width="36" height="36" alt="">selkie</a>
+      <nav id="navigation" aria-label="Main">
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="architecture.html" aria-current="page">Architecture</a>
+        <a href="docs.html">Docs</a>
+        <a href="notes.html">Notes</a>
+        <a href="contributing.html">Contributing</a>
+        <a class="github" href="https://github.com/selkie-ml/selkie"><svg class="icon i-github" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" fill="currentColor" d="M12 .8a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2.14c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.19 1.76 1.19 1.02 1.76 2.69 1.25 3.35.96.11-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.16 1.18a11 11 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.42.36.78 1.06.78 2.14v3.14c0 .31.22.67.8.56A11.5 11.5 0 0 0 12 .8Z"/></svg>GitHub <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      </nav>
+      <button type="button" class="search-trigger" aria-label="Search site" aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K /" hidden><svg class="icon i-search" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-label">Search</span><kbd class="search-kbd">⌘K</kbd></button>
+      <div class="themes" role="group" aria-label="Color theme" hidden>
+        <button type="button" data-mode="dark" aria-label="Dark" title="Dark"><svg class="icon i-moon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 14A9.2 9.2 0 0 1 10 3a9.2 9.2 0 1 0 11 11Z"/></svg></button>
+        <button type="button" data-mode="light" aria-label="Light" title="Light"><svg class="icon i-sun" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0"/></svg></button>
+      </div>
+      <button type="button" class="menu" aria-controls="navigation" aria-expanded="false" aria-label="Menu" hidden><svg class="icon i-menu" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg><svg class="icon i-close" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5l14 14M19 5 5 19"/></svg></button>
+    </div>
+  </header>
+  <main id="main">
+<header class="page-head wrap"><p class="eyebrow">Inside Selkie</p><h1>Compiler architecture</h1><p class="dek">Follow a model from its typed specification to a schedule of kernels, copies and synchronization points.</p></header>
+<div class="wrap architecture-body">
+  <section class="pipeline" id="lowering">
+    <figure class="blueprint">
+<svg viewBox="0 0 420 546" role="img" aria-labelledby="plan-title plan-desc">
+  <title id="plan-title">Compiler pipeline</title>
+  <desc id="plan-desc">Typed DSL / IR + CustomOpExtension → Algebraic Pre-Fusion → Cost-Guided Auto-Fusion &amp; Subgraph Codegen → ByteSpan DAG Scheduler → Metal 4 · CUDA · HIP · Pallas · SME2/ANE</desc>
+  <defs><pattern id="pins" width="14" height="14" patternUnits="userSpaceOnUse"><circle r=".85" cx="7" cy="7"/></pattern></defs>
+  <rect width="420" height="546" fill="url(#pins)"/>
+  <path class="guide" d="M15 22h14m-7-7v14m369-7h14m-7-7v14M15 524h14m-7-7v14m369-7h14m-7-7v14"/>
+  <g transform="translate(38 28)">
+    <rect class="node" width="344" height="74" rx="6"/>
+    <path class="guide" d="M62 12v50"/>
+    <g transform="translate(19 25)"><svg width="24" height="24" class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 6-6 6 6 6m10-12 6 6-6 6M14 3l-4 18"/></svg></g>
+    <text x="82" y="32">Typed DSL / IR</text>
+    <text x="82" y="54" class="sub">+ CustomOpExtension</text>
+    <path class="edge" d="M172 74v28m-5-7 5 7 5-7"/>
+  </g>
+  <g transform="translate(38 132)">
+    <rect class="node" width="344" height="74" rx="6"/>
+    <path class="guide" d="M62 12v50"/>
+    <g transform="translate(19 25)"><svg width="24" height="24" class="icon i-fuse" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h3c6 0 5 8 10 8h5M3 20h3c6 0 5-8 10-8m1-4 4 4-4 4"/></svg></g>
+    <text x="82" y="43">Algebraic Pre-Fusion</text>
+    <path class="edge" d="M172 74v28m-5-7 5 7 5-7"/>
+  </g>
+  <g transform="translate(38 236)">
+    <rect class="node" width="344" height="74" rx="6"/>
+    <path class="guide" d="M62 12v50"/>
+    <g transform="translate(19 25)"><svg width="24" height="24" class="icon i-stack" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg></g>
+    <text x="82" y="32">Cost-Guided Auto-Fusion</text>
+    <text x="82" y="54" class="sub">&amp; Subgraph Codegen</text>
+    <path class="edge" d="M172 74v28m-5-7 5 7 5-7"/>
+  </g>
+  <g transform="translate(38 340)">
+    <rect class="node" width="344" height="74" rx="6"/>
+    <path class="guide" d="M62 12v50"/>
+    <g transform="translate(19 25)"><svg width="24" height="24" class="icon i-flow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4h6v6H2zm14 10h6v6h-6zM8 7h8l-3-3m3 3-3 3M16 17H8l3 3m-3-3 3-3"/></svg></g>
+    <text x="82" y="43">ByteSpan DAG Scheduler</text>
+    <path class="edge" d="M172 74v28m-5-7 5 7 5-7"/>
+  </g>
+  <g transform="translate(38 444)">
+    <rect class="node output" width="344" height="74" rx="6"/>
+    <path class="guide" d="M62 12v50"/>
+    <g transform="translate(19 25)"><svg width="24" height="24" class="icon i-chip" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v14H5zM9 9h6v6H9zM8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3m14-8h3m-3 4h3m-3 4h3"/></svg></g>
+    <text x="82" y="32">Metal 4 · CUDA · HIP</text>
+    <text x="82" y="54" class="sub">Pallas · SME2/ANE</text>
+  </g>
+</svg>
+<figcaption>From typed graph to device dispatch</figcaption>
+</figure>
+    <div class="prose">
+      <h2>Lowering a graph</h2>
+      <p>A model describes tensors, weights, state and the order of operations. A <a href="docs.html#plugins"><code>CustomOpExtension</code></a> keeps executable hooks in the registry. The graph carries the operator name and attributes, so a serialized model stays declarative.</p>
+      <p>Algebraic pre-fusion finds operations that can share work under the graph’s ordering policy. A region retains its original nodes in program order. The compiler can expand that region again if a fused kernel would cost more on the target.</p>
+      <p>Consider a normalization followed by quantization. Writing an intermediate tensor and reading it back consumes bandwidth. A fused kernel can hold that value locally. Its extra registers can also reduce occupancy. Subgraph code generation turns the chosen region into a backend-specific implementation.</p>
+      <a class="text-link" href="benchmarks.html#ada">See the fused CUDA Graphs receipt <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
+    </div>
+  </section>
+  <section class="spread" id="layers" data-reveal>
+    <div><p class="eyebrow">Dependencies</p><h2>Four layers, one import direction</h2></div>
+    <div class="prose">
+      <p><code>selkie doctor</code> builds an import graph from source, checks layer order and attempts a topological sort. An upward dependency can violate the layer rules even when the graph remains acyclic.</p>
+      <ol class="steps">
+        <li><strong>Contracts and representation.</strong> Model specifications, typed IR and verification define what a valid computation means.</li>
+        <li><strong>Hardware and simulation.</strong> Target profiles, probes and cost estimates describe the resources available to the graph.</li>
+        <li><strong>Planning and tools.</strong> Lowering, optimization, runtime coordination, <code>numcheck</code> and the CLI consume these contracts.</li>
+        <li><strong>Backends and tests.</strong> This layer owns device code, SDK integration and the tests that exercise it.</li>
+      </ol>
+      <p>Layers 1–3 cannot import accelerator SDKs. The package root registers backends lazily. Backend SDK and module isolation keeps each implementation independent, with shared interfaces in <code>base</code> and common Metal code in <code>metal_common</code>.</p>
+    </div>
+  </section>
+  <section id="scheduling" class="spread" data-reveal>
+    <div><p class="eyebrow">Memory effects</p><h2>Who owns each byte?</h2></div>
+    <div class="prose">
+      <p>The <code>ByteSpan</code> DAG scheduler describes a memory effect as a half-open interval <code>[lo, hi)</code> relative to a binding’s byte offset, with an access mode and an optional partition. This lets adjacent slices of the same buffer travel through different kernels concurrently.</p>
+      <p>Shared reads are compatible. A write that intersects another read or write requires ordering unless the plan proves disjoint ownership. For partitioned effects, a <code>PartitionProof</code> identifies the slot, domain, grain and owners. Both spans must be covered and aligned, with distinct owners in the same domain.</p>
+      <p>That distinction matters when the bounding ranges of two sparse writes overlap. The verifier checks the ownership certificate before accepting concurrent bindings. A partition label alone cannot establish safety.</p>
+      <a class="text-link" href="https://github.com/selkie-ml/selkie/blob/main/selkie/lower/execution_plan.py">selkie/lower/execution_plan.py <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+    </div>
+  </section>
+  <section id="hardware" class="spread" data-reveal>
+    <div><p class="eyebrow">Hardware discovery</p><h2>When a device surprises the model</h2></div>
+    <div class="prose">
+      <p>The 75-SKU catalog covers 38 Apple Silicon, 18 NVIDIA CUDA, 8 AMD ROCm, 7 Host CPU and 4 Google TPU configurations. A hardware match supplies a log-normal prior for each performance parameter.</p>
+      <div class="snippet">
+  <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>Shell</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
+  <pre tabindex="0"><code><span class="cmd">selkie hw-detect --probe --json</span></code></pre>
+</div>
+      <p>A live sample tests the prior’s prediction before the Bayesian update. For a compatible sample, inspect the posterior <code>median</code> alongside <code>ci90</code>, the central 90% interval. A wide interval signals uncertainty even when the midpoint looks plausible.</p>
+      <p>A missing match or an out-of-distribution (OOD) sample triggers automatic characterization. Selkie discards the prior and builds the estimate from measurements. Check <code>fallback_reason</code> and the measured backend, particularly if detection fell back to the host CPU.</p>
+      <div class="snippet">
+  <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>Shell</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
+  <pre tabindex="0"><code><span class="cmd">selkie hw-detect --characterize --no-cache --json</span></code></pre>
+</div>
+      <p>Use this form to force fresh measurements and bypass profile cache reads and writes.</p>
+    </div>
+  </section>
+  <section id="isolation" class="spread" data-reveal>
+    <div><p class="eyebrow">Verification</p><h2>Static Isolation</h2></div>
+    <div class="prose">
+      <p><code>selkie doctor</code> builds deterministic specifications for all 11 built-in models and checks their isolation. For each episode-lived state slot, the verifier records its name, starting offset and byte count in a canonical wipe manifest.</p>
+      <h3 id="models">Models</h3><p class="tags"><code>dspark</code> <code>inkling_2_mini</code> <code>llama3_8b</code> <code>qwen3_30b_a3b</code> <code>qwen4_35b_a3b</code> <code>qwen4_mtp</code></p>
+      <h3 id="fixtures">Fixtures</h3><p class="tags"><code>decoder_fixture</code> <code>training_moe</code> <code>training_decoder</code> <code>shortlist_decoder</code> <code>sparse_decoder</code></p>
+      <p>The logical proof defines what must be cleared. Plan verification checks the physical realization. The device executor still has to fence the work and run its cross-episode canary.</p>
+    </div>
+  </section>
+</div>
+  </main>
+  <footer>
+    <div class="wrap foot">
+      <a href="index.html" class="brand"><img src="assets/selkie-mark-nav.webp" width="36" height="36" alt="">selkie-ml.org</a>
+      <nav aria-label="Project">
+        <a href="https://github.com/selkie-ml/selkie/blob/main/LICENSE">Apache-2.0</a>
+        <a href="https://github.com/selkie-ml/selkie">GitHub <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+        <a href="https://github.com/selkie-ml/selkie/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>
+        <a href="https://github.com/selkie-ml/selkie/blob/main/CLA.md">CLA.md</a>
+      </nav>
+      <span>Static zero-build monograph</span>
+    </div>
+  </footer>
+</body>
+</html>
