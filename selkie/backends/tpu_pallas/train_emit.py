@@ -106,6 +106,8 @@ def _program(graph, remat, sharding, arch):
     tape = []
     for op in graph.forward_ops:
         attrs = dict(op.attrs)
+        if op.op.value == "GQAAttention" and sharding.cp > 1:
+            attrs["context_parallel"] = True
         if not available.issuperset(op.inputs):
             raise ValueError(f"unsupported JAX training input for {op.op.value}")
         if "features" in op.inputs:
@@ -608,7 +610,47 @@ def _conv_train(x, ws, a, dynamic=None):
     return jax.nn.silu(y) if a.get("act") == "silu" else y
 
 
-def _gqa(xs, a, mask=True):
+def _window_gqa(q, k, v, heads, window, tile):
+    """Map chronological queries over local KV halos and replay each block in reverse AD."""
+    import jax
+    import jax.numpy as jnp
+
+    b, h, t, d = q.shape
+    tile = min(tile, t // 2)
+    tail = -t % tile
+    halo = window - 1
+    span = tile + halo
+
+    def pad(x, left):
+        return jnp.pad(x, ((0, 0), (0, 0), (left, tail), (0, 0)))
+
+    q, k, v = pad(q, 0), pad(k, halo), pad(v, halo)
+    lane = jnp.arange(span)
+    lag = jnp.arange(tile)[:, None] + halo - lane
+    band = (lag >= 0) & (lag < window)
+
+    @jax.checkpoint
+    def block(start):
+        query = jax.lax.dynamic_slice_in_dim(q, start, tile, axis=2)
+        key, value = (jax.lax.dynamic_slice_in_dim(x, start, span, axis=2)[:, heads]
+                      for x in (k, v))
+        live = band & (lane + start >= halo)
+        # Keep both contractions and their transposes free of masked NaNs.
+        # A genuinely selected bad token still poisons the corresponding row.
+        valid = jnp.all(jnp.isfinite(key) & jnp.isfinite(value), axis=-1)
+        bad = jnp.any(live & ~valid[..., None, :], axis=-1)
+        key = jnp.where(valid[..., None], key, 0.)
+        value = jnp.where(valid[..., None], value, 0.)
+        scores = (query @ key.swapaxes(-2, -1)) / math.sqrt(d)
+        probs = jax.nn.softmax(jnp.where(live, scores, -jnp.inf))
+        result = probs @ value
+        return jnp.where(bad[..., None], jnp.nan, result)
+
+    y = jax.lax.map(block, jnp.arange(0, t, tile))
+    return y.transpose(1, 0, 3, 2, 4).reshape(b, t + tail, h*d)[:, :t]
+
+
+def _gqa(xs, a, mask=True, *, bounded=True, q_tile=128):
     import jax
     import jax.numpy as jnp
 
@@ -616,6 +658,12 @@ def _gqa(xs, a, mask=True):
     h, d = a["H"], a["HD"]
     q, k, v = (y.reshape(b, t, -1, d).swapaxes(1, 2) for y in xs[:3])
     heads = jnp.arange(h) // (h // a["KV"])
+    window = a.get("window")
+    if (bounded and mask is True and type(window) is int and 0 < window < t
+            and not any(a.get(key) for key in ("rel", "sinks", "o_gate", "context_parallel"))):
+        if type(q_tile) is not int or q_tile < 1:
+            raise ValueError("expected a positive query tile")
+        return _window_gqa(q, k, v, heads, window, q_tile)
     pos = jnp.arange(t)
     lag = pos[:, None] - pos
     scores = (q @ k[:, heads].swapaxes(-2, -1)) / math.sqrt(d)
@@ -871,7 +919,7 @@ def gated_deltanet_vjp(state, q, k, v, log_decay, beta, *, chunk_c=16, interpret
 
 
 def tiled_linear_ce_vjp(h, w, targets, *, chunk_size=128, v_tile=256, softcap=0.,
-                        ignore_index=-100, bias=None, interpret=True):
+                        ignore_index=-100, bias=None, interpret=True, panel_grad=False):
     """Mean online cross-entropy with a [V,D] weight, replaying one stripe/tile at a time."""
     import jax
     import jax.numpy as jnp
@@ -951,9 +999,14 @@ def tiled_linear_ce_vjp(h, w, targets, *, chunk_size=128, v_tile=256, softcap=0.
                 col = i * width + ids
                 raw = hidden @ ws[i].T + bs[i]
                 active = (target[:, None] != ignore_index) & (col < vocab)
-                ds = _training_panel("online_ce_vjp", score_grad, raw, m[:, None], denom[:, None],
-                                     (target[:, None] == col).astype(x.dtype),
-                                     jnp.where(active, g / count, 0.), interpret=interpret)
+                hit = target[:, None] == col
+                if panel_grad:
+                    ds = _training_panel("online_ce_vjp", score_grad, raw, m[:, None], denom[:, None],
+                                         hit.astype(x.dtype), jnp.where(active, g / count, 0.),
+                                         interpret=interpret)
+                else:
+                    ds = score_grad(raw, m[:, None], denom[:, None], hit, g / count)
+                    ds = jnp.where(active, ds, 0.)
                 return dx + ds @ ws[i], dw.at[i].add(ds.T @ hidden), db.at[i].add(ds.sum(0))
 
             dx, dw, db = lax.fori_loop(0, tiles, update, (jnp.zeros_like(hidden), *carry))

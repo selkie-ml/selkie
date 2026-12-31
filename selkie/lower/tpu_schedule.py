@@ -3,7 +3,9 @@ from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
 import json
+from math import ceil, prod
 
+from ..algebra.layout import tpu_dense_vmem_bytes
 from ..contracts import require
 from ..schedule import TPU_MXU_DIMS, schedule_arch
 from ..target import TargetProfile
@@ -67,6 +69,52 @@ def _table(arch):
         require(m > 0 and m % 8 == 0 and all(n > 0 and n % 128 == 0 for n in widths),
                 "unaligned TPU tile")
     return table
+
+
+def fused_w8a8_rows(m, k, tn, tk, table, reservation=None, split_k=1):
+    """Leave a quarter of default VMEM for Mosaic temporaries, honor smaller reservations."""
+    if k > 8192:
+        raise ValueError("fused quantization needs floating rows <=8192")
+    budget = table.default_vmem_limit_bytes * 3 // 4
+    if reservation is not None:
+        require(type(reservation) is int and reservation > 0, "invalid VMEM reservation")
+        budget = min(budget, reservation)
+    for rows in (256, 128, 64, 32, 16, 8):
+        if rows <= m + (-m % 8) and (table.arch == "v6e" or rows == 8):
+            live = tpu_dense_vmem_bytes(rows, tn, tk, k, split_k, scaled=True, fused=True)
+            if live <= budget:
+                return rows
+    raise ValueError("no fused INT8 row tile fits VMEM")
+
+
+def moe_panel_tiles(arch, codec, n, k, full, tile_n=None, tile_k=None):
+    """Shared gate/up and down layout. Keep fused and explicitly tuned layouts stable."""
+    limit = 512 if arch == "v5e" or (full and n//2 <= 512) else 1024
+    bn = min(1024, max(256 if full else 128, n + (-n % 128))) if tile_n is None else tile_n
+    bk = min(limit, k + (-k % 128)) if tile_k is None else tile_k
+    if any(type(v) is not int or v < 128 or v % 128 for v in (bn, bk)):
+        raise ValueError("tile_n and tile_k must be positive multiples of 128")
+    # Qwen3 Q4 on v6e ran faster with six 1024-wide panels. The smaller
+    # ten-panel layout remains available via tile_n=512 for capacity savings.
+    return bn, bk
+
+
+def packed_panel_rows(codec, bk):
+    return bk if codec == "bf16" else bk//8 + ceil(bk/512)*8
+
+
+def resident_moe_buffers(m, e, k, bn, bk, codec):
+    """Exact persistent SwiGLU scratch shapes in input, route, weight, output order."""
+    mp = m + (-m % 8)
+    kt, nt = ceil(k/bk), ceil(k/bn)
+    if mp > 64 or e > 64 or kt*bk > 4096 or (kt + nt) % 2:
+        return None
+    return ((mp, kt*bk), (e, mp, 128), (2, packed_panel_rows(codec, bk), bn), (mp, nt*bn))
+
+
+def resident_moe_bytes(buffers, codec):
+    sizes = (2, 4, 2 if codec == "bf16" else 4, 4)
+    return sum(prod(shape) * size for shape, size in zip(buffers, sizes, strict=True))
 
 
 def load_tpu_v1(profile_or_arch: TargetProfile | str) -> TpuScheduleTable:

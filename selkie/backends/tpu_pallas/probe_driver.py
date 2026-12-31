@@ -174,6 +174,12 @@ def _hbm_rw(count, source):
     return jnp.sum(lax.fori_loop(0, count[0], update, source), dtype=FP)
 
 
+def _vmem_sweeps(size):
+    if type(size) is not int or size <= 0:
+        raise ValueError("expected a positive VMEM footprint")
+    return max(1, 4096 * 4 * MIB // size)
+
+
 def _vmem_limit(size):
     return (48 if size == 16 * MIB else 16) * MIB
 
@@ -525,7 +531,7 @@ class _Probes:
         bandwidth = []
         for size in sizes:
             # Keep sweeps inside one Pallas launch so delta is multi-ms above fence jitter.
-            sweeps = 4096 * (4 * MIB // size)
+            sweeps = _vmem_sweeps(size)
             ns = self.slope("vmem", "fma", (size,), _vmem_case(size),
                             (jnp.ones((128, 128), FP),), sweeps,
                             read=size, write=size, batch=1)

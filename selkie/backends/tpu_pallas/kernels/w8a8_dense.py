@@ -9,7 +9,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from ....algebra.layout import check_memory_bounds, tpu_dense_vmem_bytes
-from ....lower.tpu_schedule import load_tpu_v1
+from ....lower.tpu_schedule import fused_w8a8_rows, load_tpu_v1
 from .primitives import tile_size
 
 
@@ -144,16 +144,6 @@ def _resolve_tiles(m, n, k, fused, arch, tile_m, tile_n, tile_k, split_k, vmem_b
     table = load_tpu_v1(arch)
     if type(split_k) is not int or split_k not in table.split_k:
         raise ValueError(f"unsupported split_k for {arch}")
-    if tile_m is not None:
-        rows = tile_m
-    elif fused or m <= 8:
-        rows = 8
-    elif m >= 2 * t and n >= 4 * t and vmem_budget is None and arch == "v5e":
-        rows = 2 * t
-    elif m >= t and vmem_budget is None:
-        rows = t
-    else:
-        rows = t // 2
     if tile_n is not None:
         tn = tile_n
     elif not fused and m >= 2 * t and n >= 4 * t and vmem_budget is None and arch == "v5e":
@@ -170,9 +160,21 @@ def _resolve_tiles(m, n, k, fused, arch, tile_m, tile_n, tile_k, split_k, vmem_b
         tk = 2 * t
     else:
         tk = t
-    if (any(type(v) is not int or v < 1 for v in (rows, tn, tk))
-            or rows % 8 or tn % 128 or tk % 128):
+    if (any(type(v) is not int or v < 1 or v % 128 for v in (tn, tk))
+            or tile_m is not None and (type(tile_m) is not int or tile_m < 1 or tile_m % 8)):
         raise ValueError("expected positive (8,128,128)-aligned dense TPU tiles")
+    if tile_m is not None:
+        rows = tile_m
+    elif fused:
+        rows = fused_w8a8_rows(m, k, tn, tk, table, vmem_budget, split_k)
+    elif m <= 8:
+        rows = 8
+    elif m >= 2 * t and n >= 4 * t and vmem_budget is None and arch == "v5e":
+        rows = 2 * t
+    elif m >= t and vmem_budget is None:
+        rows = t
+    else:
+        rows = t // 2
     actual = tpu_dense_vmem_bytes(rows, tn, tk, k, split_k, scaled=scaled, fused=fused)
     check_memory_bounds(actual, configured=table.max_vmem_limit_bytes, reservation=vmem_budget)
     return rows, tn, tk
@@ -211,7 +213,8 @@ def pack_w8a8_weight(weight, *, arch="v6e", tile_n=None, tile_k=None, split_k=1,
 
 
 def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interpret=False,
-               tile_m=None, tile_n=None, tile_k=None, split_k=1, vmem_budget=None):
+               tile_m=None, tile_n=None, tile_k=None, split_k=1, vmem_budget=None,
+               reuse_carrier=None):
     """Compute x[M,K] @ weight[N,K].T, optionally rescaled into FP32.
 
     Weights can be raw codes or PackedW8A8Weight with matching arch and split_k.
@@ -284,6 +287,10 @@ def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interp
             operands.append(jnp.broadcast_to(sx[:, None], (mp, 128)))
             specs.append(pl.BlockSpec((rows, 128), lambda i, j, p: (i, 0)))
 
+    # Order N as well as K under one M owner. The carrier survives all N
+    # panels, while each output still has its own ordered K reduction.
+    reuse = fused and nt > 1 and (arch == "v6e" and rows > 8 if reuse_carrier is None else reuse_carrier)
+
     def kernel(x_ref, w_ref, *refs):
         metadata = refs[:len(operands)-2]
         out, acc, *carrier = refs[len(operands)-2:]
@@ -292,7 +299,10 @@ def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interp
         @pl.when(p == 0)
         def init():
             acc[...] = jnp.zeros((rows, tn), jnp.int32)
-            if fused:
+
+        if fused:
+            @pl.when((p == 0) & (pl.program_id(1) == 0) if reuse else p == 0)
+            def quantize():
                 codes, scales = quantize_int8(x_ref[...])
                 carrier[0][...] = codes
                 carrier[1][...] = jnp.broadcast_to(scales[:, None], (rows, 128))
@@ -314,7 +324,8 @@ def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interp
         out_specs=pl.BlockSpec((rows, tn), lambda i, j, p: (i, j)),
         out_shape=jax.ShapeDtypeStruct((mp, npad), jnp.float32 if scaled else jnp.int32),
         scratch_shapes=tuple(scratch), interpret=interpret,
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel", "arbitrary")),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "arbitrary" if reuse else "parallel", "arbitrary")),
     )(*operands)
     return result[:m, :n]
 

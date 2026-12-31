@@ -428,7 +428,7 @@ def test_real_model_certificate_from_standalone_archive():
     assert "selkie/backends/tpu_pallas/real_model_cert.py" in paths
     assert "selkie/backends/tpu_pallas/kernels/cascade_attn.py" in paths
     assert all("/tests/" not in p and not p.endswith("/stage_remote.py") for p in paths)
-    assert {p for p in paths if not p.endswith(".py")} == {
+    assert {p for p in paths if p.startswith("selkie/tables/tpu_")} == {
         "selkie/tables/tpu_v5e.json", "selkie/tables/tpu_v6e.json"}
     with tempfile.TemporaryDirectory(dir="/dev/shm") as root:
         dest = Path(root)

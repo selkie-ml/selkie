@@ -8,6 +8,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from ....lower.tpu_schedule import (moe_panel_tiles, packed_panel_rows, resident_moe_buffers,
+                                    resident_moe_bytes)
 from .primitives import swar_e4m3fn_decode_jax, tile_size
 from .w8a8_dense import _int_dot, quantize_int8
 
@@ -388,16 +390,11 @@ def pack_moe_weights_tpu(gu, down=None, *, codec="q4_g64", arch="v5e",
     dn_shape = None if down is None else _weight_shape(down, codec)
     if dn_shape is not None and (n % 2 or dn_shape != (e, k, n//2)):
         raise ValueError("expected matching gate/up and down projections")
-    limit = 512 if arch == "v5e" or (dn_shape is not None and n//2 <= 512) else 1024
-    min_bn = 256 if dn_shape is not None else 128
-    bn = min(1024, max(min_bn, _round_up(n, 128))) if tile_n is None else tile_n
-    bk = min(limit, _round_up(k, 128)) if tile_k is None else tile_k
-    if any(type(v) is not int or v < 128 or v % 128 for v in (bn, bk)):
-        raise ValueError("tile_n and tile_k must be positive multiples of 128")
+    bn, bk = moe_panel_tiles(arch, codec, n, k, dn_shape is not None, tile_n, tile_k)
     nt, kt = _round_up(n, bn)//bn, _round_up(k, bk)//bk
     nd = _round_up(k, bn)//bn
     fused = dn_shape is not None and nt == 1 and bn >= 256 and n//2 <= bk
-    rows = bk if codec == "bf16" else bk//8 + _round_up(bk//64, 8)
+    rows = packed_panel_rows(codec, bk)
     itemsize = 2 if codec == "bf16" else 4
     d_pad = kt * bk
     # Unfused projections reuse the scratch layout at different input widths.
@@ -410,12 +407,10 @@ def pack_moe_weights_tpu(gu, down=None, *, codec="q4_g64", arch="v5e",
         + 2 * 32 * bk * 2
         + 2 * 2 * 32 * bn * 2
     )
-    if fused and e <= 64 and d_pad <= 4096 and (kt + nd) % 2 == 0:
+    if fused and (buffers := resident_moe_buffers(64, e, k, bn, bk, codec)):
         # At most 64 tokens use the resident path. Its input, routing table,
         # double-buffered weights and FP32 output coexist in VMEM.
-        resident = (64 * d_pad * 2 + e * 64 * 128 * 4
-                    + 2 * rows * bn * itemsize + 64 * nd * bn * 4)
-        est_scratch = max(est_scratch, resident)
+        est_scratch = max(est_scratch, resident_moe_bytes(buffers, codec))
     if est_scratch >= vmem_limit:
         raise ValueError(f"packed MoE tiles ({bn}, {bk}) exceed {vmem_limit} B VMEM limit")
     dtype = jnp.bfloat16 if codec == "bf16" else np.uint32
@@ -1167,18 +1162,25 @@ def _project_fused_vmem_resident_tpu(x, e_probs, selected, active_e, num_active,
 def _packed_moe(x, weights, ids, probabilities, shared, interpret):
     e, n, k = weights.gu_shape
     full = weights.dn_shape is not None
+    bn, bk = weights.tile_n, weights.tile_k
+    panel = (packed_panel_rows(weights.codec, bk), bn)
+    kt, nd = _round_up(k, bk)//bk, _round_up(k, bn)//bn
+    if weights.fused_panels is not None:
+        if (not full or n > bn or n//2 > bk
+                or weights.fused_panels.shape != (e, kt+nd, *panel)):
+            raise ValueError("fused expert panels disagree with packed layout")
+    elif (weights.gu_panels.shape != (e, _round_up(n, bn)//bn, kt, *panel)
+          or full and weights.dn_panels.shape != (e, nd, _round_up(n//2, bk)//bk, *panel)):
+        raise ValueError("expert panels disagree with packed layout")
     safe, valid = _validate_routes(x, ids, probabilities, e, k)
     if not safe.size:
         empty = jnp.zeros((0, k if full else n), jnp.float32)
         return _mix(empty, probabilities, valid, shared)
     if weights.fused_panels is not None:
-        bk = weights.tile_k
-        kt = _round_up(k, bk) // bk
-        nt = weights.fused_panels.shape[1] - kt
-        d_pad = kt * bk
         m_in = x.shape[0]
-        m_pad = _round_up(m_in, 8)
-        if m_pad <= 64 and e <= 64 and d_pad <= 4096 and (kt + nt) % 2 == 0:
+        buffers = resident_moe_buffers(m_in, e, k, weights.tile_n, weights.tile_k, weights.codec)
+        if buffers:
+            m_pad = buffers[0][0]
             tok_idx = jnp.repeat(jnp.arange(m_in, dtype=jnp.int32), safe.shape[1])
             e_probs = jnp.zeros((e, m_pad), jnp.float32).at[safe.ravel(), tok_idx].add(
                 jnp.asarray(probabilities, jnp.float32).ravel()
@@ -1201,11 +1203,8 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret):
         return _project_packed_tpu(lhs, panels, gains, routes, weights, interpret)
 
     if weights.fused_panels is not None:
-        bk = weights.tile_k
-        kt = _round_up(k, bk) // bk
-        nt = weights.fused_panels.shape[1] - kt
         d_pad = kt * bk
-        if (kt + nt) % 2 == 0 and (nt % 2 == 0 or nt == 1):
+        if (kt + nd) % 2 == 0 and (nd % 2 == 0 or nd == 1):
             # Single padded allocation directly matching the unrolled kernel (zero extra pad/transpose).
             routed_pad = jnp.zeros((r_pad + 64, d_pad), rows.dtype)
             if k == d_pad:

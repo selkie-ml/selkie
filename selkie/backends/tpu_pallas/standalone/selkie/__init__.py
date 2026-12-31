@@ -1,4 +1,4 @@
-"""Entry package for the two-table RAM archive only.
+"""Entry package for the TPU certification RAM archive only.
 
 The normal top-level API initializes unrelated device catalogs on import.
 Load the shared declarations directly from the unmodified Python sources
@@ -44,5 +44,6 @@ _empty = MappingProxyType({})
 target = _declarations("target", {"Pairs", "NVIDIA_SKU_ALIASES", "TPU_HARDWARE_PROFILES"},
                        HARDWARE_PROFILES=_empty, REFERENCE_TARGET_PROFILES=_empty,
                        SYNTHETIC_M5U_PROFILE=None)
-model_sim = _declarations("model_sim", {"TARGET_ALIASES", "SUPPORTED_CODECS", "OP_FAMILIES", "_ATTENTION"},
+model_sim = _declarations("model_sim", {"TARGET_ALIASES", "SUPPORTED_CODECS", "OP_FAMILIES",
+                                        "_ATTENTION", "_FAMILY"},
                           EXTENDED_HARDWARE_PROFILES=target.TPU_HARDWARE_PROFILES)
