@@ -264,9 +264,8 @@ def test_long_interactive_cohort_reserves_its_actual_return():
     switch = surface.switch_cost_ms(DENSE)
     members = frozenset(j.job_id for j in chat)
     recovery = {k: (members, actual) for k in members}
-    # The original simulated pair was 5.088743 + 52.117551 ms. Reprice
-    # the return switch with the same cache law used by the scheduler.
-    assert rescue + switch + actual == pytest.approx(57.2, abs=.15)
+    assert (rescue, switch, actual) == pytest.approx((4.705027, .066432, 50.869930), abs=1e-6)
+    assert rescue + switch + actual > sla.p99_itl_cap_ms
     assert not slack_safe(rescue, MOE, {"8"}, chat, 0., switch, recovery)
     assert set(scheduler.select_next_step(0.).decode_job_ids) == members
     # A substituted 1K single-stream recovery would incorrectly allow it.
@@ -811,7 +810,8 @@ def test_simulation_handles_idle_periods_and_empty_traces():
 
 def test_pending_root_respects_own_first_token_deadline():
     sched = DynamicHeterogeneousScheduler(_surface())
-    chat = _job(sla=SLAConfig(tier="interactive", ttft_cap_ms=7.5))
+    # The single-row root takes 6.04 ms and the full step takes 7.499 ms.
+    chat = _job(sla=SLAConfig(tier="interactive", ttft_cap_ms=7.))
     sched.on_job_arrival(chat, 0.)
     step = sched.select_next_step(0.)
     candidate = sched._candidates[step.cohort_key]

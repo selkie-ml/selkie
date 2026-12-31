@@ -108,7 +108,7 @@ def test_checkpoint_packing_and_aliases(tiny, tmp_path, monkeypatch):
     # Cached plans of different lengths share the same sealed weights.
     shorter = native.build_qwen4_execution_plans(c, packed, max_len=c.max_len//2)
     for slot, binding in bundle.bindings.items():
-        if bundle.slots[slot].name in {"ple_constants", "shortlist_ids", "shortlist_bitmap"}:
+        if bundle.slots[slot].name in {"ple_constants", "shortlist_ids", "shortlist_bitmap", "debug_logits"}:
             continue
         kind, buffer, init = binding
         assert kind == "weight_buf" and buffer.sealed and init is None
@@ -140,8 +140,10 @@ def _check_bundle(b, weights=None):
     assert {s.name for s in b.slots if s.storage == StorageClass.SCRATCH_TEMP} == {
         "scratch", "draft_scratch"}
     mutable = {s.slot_id for s in b.slots if s.storage != StorageClass.WEIGHT_RO}
+    debug = b.slot_ids["debug_logits"]
+    assert debug in mutable and b.bindings[debug] == ("owned", "shared", None)
     if weights:
-        assert set(b.bindings) == set(range(len(b.slots))) - mutable
+        assert set(b.bindings) == (set(range(len(b.slots))) - mutable) | {debug}
         assert "ple_table" not in b.slot_ids
     for key in ("embed_tokens", "lm_head", "lm_head.words", "lm_head.scales", "lm_head.biases"):
         if key in b.slot_ids:
@@ -365,6 +367,19 @@ def host(tiny):
     return native.Qwen4NativeMetal4Engine(
         c, native.pack_qwen4_native_weights(weights, ext=_Allocator()), ext=_HostOracle(),
         draft_shortlist_size=32, draft_fifo_cap=8)
+
+
+def test_capture_logits_preserves_prepared_round_across_ring_wrap(host):
+    with host.open_episode(max_len=10) as ep:
+        token = host.prefill(ep, [3], init_mtp=False).next_token
+        start = len(host.runner.ext.preparations)
+        initial = int(ep.prepared != ("target_ar", 1, False))
+        for _ in range(8):
+            result = host.step_ar(ep, token, capture_logits=True)
+            assert result.logits.shape == (1, 1, host.config.vocab)
+            assert ep.prepared == ("target_ar", 1, False)
+            token = result.next_token
+        assert len(host.runner.ext.preparations) - start == initial + 8
 
 
 def test_validation_preserves_pending(host):

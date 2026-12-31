@@ -101,6 +101,7 @@ def test_manifests(tmp_path):
     assert required <= set(stage_open.manifest())
     subprocess.run([sys.executable, "-B", "-c", """
 from selkie.backends.cuda_cute import numcheck
+from selkie.numcheck import translation
 import sys
 assert 'torch' not in sys.modules
 assert numcheck.default_cuda_registry().get_case('adamw_step')

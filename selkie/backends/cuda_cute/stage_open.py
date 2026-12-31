@@ -50,7 +50,7 @@ GENERIC = (
 )
 NUMCHECK = (
     "__init__", "adjoint", "bank", "budget", "cases", "command", "diagnose",
-    "invariants", "oracle", "registry", "report", "runner", "shrink", "types",
+    "invariants", "oracle", "registry", "report", "runner", "shrink", "translation", "types",
 )
 MODELS = """from .llama import llama3_8b
 from .qwen3 import qwen3_30b_a3b
@@ -141,6 +141,10 @@ def _add_numcheck(files, source, extract):
     for name in NUMCHECK:
         path = f"numcheck/{name}.py"
         files[path] = source(path)
+    for name in ("check", "regions", "signatures"):
+        path = f"lower/{name}.py"
+        files[path] = source(path)
+    files["schedule.py"] += extract("schedule", "O_PROJ_SPLITS PROJ6_SPLITS")
     files[CUDA + "numcheck.py"] = source(CUDA + "numcheck.py")
     # Only the device sources, without training plans or model registries.
     files[CUDA + "train_emit.py"] = extract(CUDA + "train_emit", "_GEMM _BACKWARD _OPTIMIZER")

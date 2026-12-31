@@ -27,9 +27,9 @@ class _RecordingSim(SelkieSim):
 
 
 @pytest.mark.parametrize("runtime,baseline", (
-    ("mlx", (12.494306205817617, 17.489272951072845, 21.41311055089386)),
-    ("m4_direct", (9.299915905817617, 14.424350051072844, 18.222914050893863)),
-    ("hybrid_icb4", (9.323415905817617, 14.447850051072844, 18.24641405089386)),
+    ("mlx", (11.646785699197078, 16.502658366490156, 19.942862916776253)),
+    ("m4_direct", (8.452395399197076, 13.437735466490155, 16.75266641677625)),
+    ("hybrid_icb4", (8.475895399197077, 13.461235466490155, 16.776166416776253)),
 ))
 def test_attention_rounds(runtime, baseline):
     default = SelkieSim(P, runtime=runtime)
@@ -47,15 +47,12 @@ def test_attention_rounds(runtime, baseline):
         tiled = enabled.simulate_round(*args)
         for variant in (overlapped, tiled):
             # Splitting shrinks QKV but shifts the gate into a contended
-            # attention epoch. Only the single-row GEMV saves enough to
-            # cover the extra attention work, dispatches and synchronization.
+            # attention epoch. At the realized bandwidth even the single-row
+            # GEMV savings fall short after dispatch and synchronization.
             assert variant["dense_ms"] < original["dense_ms"]
             assert variant["attn_ms"] > original["attn_ms"]
             for key in ("gpu_ms_per_round", "wall_ms_per_round"):
-                if m == 1:
-                    assert variant[key] < original[key]
-                else:
-                    assert variant[key] > original[key]
+                assert variant[key] > original[key]
             for key in ("moe_ms", "router_ms", "loopmix_ms", "lm_head_ms"):
                 assert variant[key] == original[key]
 

@@ -65,7 +65,8 @@ def collect_selkie_cuda_allowlist(
     trees = {
         "selkie": {"*.py"},
         **{f"selkie/{name}": {"**/*.py"} for name in _PY_TREES},
-        "selkie/models": {"__init__.py", "spec.py", "llama.py", "qwen3.py", "qwen4.py", "synthetic.py"},
+        # The package initializer imports the entire model catalog.
+        "selkie/models": {"*.py"},
         "selkie/backends": {"__init__.py", "base.py"},
         "selkie/backends/cuda_cute": {f"**/*{ext}" for ext in _CUDA_EXTS},
         "selkie/tables": {"apple10_cpu_ane.json", "nvidia_sm103_mig1g.json",
