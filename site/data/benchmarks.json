@@ -493,53 +493,6 @@
               ]
             }
           ]
-        },
-        {
-          "label": "Qwen3-30B-A3B (MoE 4-bit)",
-          "badge": "Baselines only · Selkie sweep incoming",
-          "precision": "4-bit MoE",
-          "detail": "GPTQ-Int4 & 2507-AWQ",
-          "series": [
-            {
-              "source": "infx.b300_sg_qwen3_30b_a3b_gptq_int4",
-              "engine": "SGLang",
-              "precision": "GPTQ-Int4",
-              "style": "sky",
-              "context": "1k/1k",
-              "points": [
-                {"c": 1, "x": 152.43, "y": 148.19, "ms": null},
-                {"c": 4, "x": 93.15, "y": 358.54, "ms": null},
-                {"c": 16, "x": 49.32, "y": 732.57, "ms": null},
-                {"c": 64, "x": 27.44, "y": 915.68, "ms": null}
-              ]
-            },
-            {
-              "source": "infx.b300_vl_qwen3_30b_a3b_gptq_int4",
-              "engine": "vLLM",
-              "precision": "GPTQ-Int4",
-              "style": "coral",
-              "context": "1k/1k",
-              "points": [
-                {"c": 1, "x": 157.82, "y": 153.07, "ms": null},
-                {"c": 4, "x": 96.96, "y": 370.71, "ms": null},
-                {"c": 16, "x": 48.99, "y": 724.0, "ms": null},
-                {"c": 64, "x": 19.28, "y": 1012.93, "ms": null}
-              ]
-            },
-            {
-              "source": "infx.b300_vl_qwen3_30b_a3b_2507_awq",
-              "engine": "vLLM",
-              "precision": "2507-AWQ",
-              "style": "amber",
-              "context": "1k/1k",
-              "points": [
-                {"c": 1, "x": 155.18, "y": 150.64, "ms": null},
-                {"c": 4, "x": 93.44, "y": 350.04, "ms": null},
-                {"c": 16, "x": 50.61, "y": 742.02, "ms": null},
-                {"c": 64, "x": 19.01, "y": 1007.76, "ms": null}
-              ]
-            }
-          ]
         }
       ]
     },
@@ -589,40 +542,6 @@
                 {"c": 1, "x": 45.75, "y": 45.17, "ms": null},
                 {"c": 4, "x": 40.26, "y": 154.55, "ms": null},
                 {"c": 16, "x": 24.79, "y": 376.63, "ms": null}
-              ]
-            }
-          ]
-        },
-        {
-          "label": "Qwen3-30B-A3B (MoE 4-bit)",
-          "badge": "Baselines only · Selkie sweep incoming",
-          "precision": "4-bit MoE",
-          "detail": "2507-AWQ",
-          "series": [
-            {
-              "source": "infx.l4_sg_qwen3_30b_a3b_awq",
-              "engine": "SGLang 1.0.1",
-              "precision": "2507-AWQ",
-              "style": "sky",
-              "context": "1k/1k",
-              "points": [
-                {"c": 1, "x": 91.41, "y": 90.15, "ms": null},
-                {"c": 4, "x": 49.76, "y": 193.18, "ms": null},
-                {"c": 16, "x": 28.6, "y": 438.88, "ms": null},
-                {"c": 32, "x": 26.25, "y": 402.4, "ms": null}
-              ]
-            },
-            {
-              "source": "infx.l4_vl_qwen3_30b_a3b_awq",
-              "engine": "vLLM 0.36.0",
-              "precision": "2507-AWQ",
-              "style": "coral",
-              "context": "1k/1k",
-              "points": [
-                {"c": 1, "x": 88.14, "y": 86.95, "ms": null},
-                {"c": 4, "x": 47.81, "y": 186.15, "ms": null},
-                {"c": 16, "x": 27.94, "y": 375.13, "ms": null},
-                {"c": 32, "x": 25.59, "y": 415.84, "ms": null}
               ]
             }
           ]
@@ -678,38 +597,6 @@
               ]
             }
           ]
-        },
-        {
-          "label": "Qwen3-30B-A3B (MoE 4-bit)",
-          "badge": "Baselines only · Selkie sweep incoming",
-          "precision": "4-bit MoE",
-          "detail": "4-bit & Q4_K_M",
-          "series": [
-            {
-              "source": "m5u_qwen3_30b_a3b_4bit_baselines.mlx_lm",
-              "engine": "mlx_lm",
-              "precision": "4-bit",
-              "style": "sky",
-              "context": "1k/1k",
-              "points": [
-                {"c": 1, "x": 137.29, "y": 134.94, "ms": null},
-                {"c": 4, "x": 93.85, "y": 362.56, "ms": null},
-                {"c": 16, "x": 47.19, "y": 707.43, "ms": null}
-              ]
-            },
-            {
-              "source": "m5u_qwen3_30b_a3b_4bit_baselines.llama_cpp",
-              "engine": "llama.cpp",
-              "precision": "Q4_K_M",
-              "style": "coral",
-              "context": "1k/1k",
-              "points": [
-                {"c": 1, "x": 172.62, "y": 167.14, "ms": null},
-                {"c": 4, "x": 92.32, "y": 330.69, "ms": null},
-                {"c": 16, "x": 36.41, "y": 526.25, "ms": null}
-              ]
-            }
-          ]
         }
       ]
     },
@@ -753,7 +640,7 @@
         },
         {
           "label": "Llama-3-8B (Q4)",
-          "badge": "32L Shape Decode Benchmark · parity=False (rel_l2≤0.0019)",
+          "badge": "32L Shape Decode · synthetic weights · rel_l2 ≤ 0.0019",
           "precision": "Parity failed",
           "detail": "Synthetic weights · Q4",
           "caution": true,
