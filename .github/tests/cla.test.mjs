@@ -1284,3 +1284,5 @@ test('a push still checks other heads after a GitHub error and reports the faile
   assert.equal(f.statusCalls[1].target_url, runUrl(f.runId))
   assertSigningPrompt(other.comments[0].body)
 })
+
+// Temporary smoke PR comment to trigger CLA workflow status check.
