@@ -1,5 +1,6 @@
 """Open workload recipes and cross-target conformance tests for row subgraphs."""
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 import re
@@ -580,13 +581,16 @@ void __syncthreads() { pthread_barrier_wait(&block); }
 float4 make_float4(float x, float y, float z, float w) { return {x,y,z,w}; }
 
 template<typename T> T __shfl_xor_sync(unsigned, T x, int delta, int width) {
-    static T lanes[128];
+    // Alternate buffers so the next shuffle can publish while slow lanes
+    // finish reading. Its barrier completes before this buffer is reused.
+    static T lanes[2][128];
+    static thread_local unsigned phase = 0;
+    auto& current = lanes[phase];
+    phase ^= 1;
     unsigned tid = threadIdx.x;
-    lanes[tid] = x;
+    current[tid] = x;
     pthread_barrier_wait(&waves[tid / width]);
-    T result = lanes[tid ^ delta];
-    pthread_barrier_wait(&waves[tid / width]);
-    return result;
+    return current[tid ^ delta];
 }
 
 template<typename F> void launch(unsigned rows, unsigned groups, unsigned threads, F kernel) {
@@ -665,7 +669,15 @@ def test_gxx_syntax_zero_warnings(tmp_path):
         header = tmp_path / include
         header.parent.mkdir(exist_ok=True)
         header.write_text('#include "mock.h"\n')
-    command = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-I", str(tmp_path)]
+    command = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(tmp_path)]
+    # Keep each kernel in its own translation unit. Precompile the first
+    # include so g++ needn't parse the mock SDK and math headers 78 times.
+    for include in ("cuda_runtime.h", "hip/hip_runtime.h"):
+        header = tmp_path / include
+        result = subprocess.run([*command, "-x", "c++-header", header, "-o", str(header) + ".gch"],
+                                capture_output=True, text=True)
+        assert result.returncode == 0 and not result.stderr, result.stderr[:5000]
+    batches = []
     for target in (CUDA_SM89, CUDA_SM90, CUDA_SM100A, CUDA_SM103A, HIP_WAVE32, HIP_WAVE64):
         files = []
         for i, p in enumerate(recipes(4, variants=True)):
@@ -688,8 +700,14 @@ def test_gxx_syntax_zero_warnings(tmp_path):
             path = tmp_path / f"{target.name}_{i}.cpp"
             path.write_text(src)
             files.append(str(path))
-        result = subprocess.run(command + files, capture_output=True, text=True, check=False)
+        batches.append(files)
+
+    def check_target(files):
+        result = subprocess.run([*command, "-fsyntax-only", *files], capture_output=True, text=True)
         assert result.returncode == 0 and not result.stderr, result.stderr[:5000]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(check_target, batches))
     if sys.platform.startswith("linux"):  # pthread_barrier_t is unavailable on macOS.
         simulate_cuda(tmp_path)
 

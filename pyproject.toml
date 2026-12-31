@@ -36,11 +36,11 @@ cuda = ["torch>=2.4"]
 rocm = ["torch>=2.4"]
 tpu = ["jax", "ml-dtypes"]
 metal = ["mlx; sys_platform == 'darwin'"]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "pytest-xdist>=3.5"]
 dev-torch = ["pytest>=8.0", "torch>=2.4"]
 
 [dependency-groups]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "pytest-xdist>=3.5"]
 
 [project.scripts]
 selkie = "selkie.cli:main"

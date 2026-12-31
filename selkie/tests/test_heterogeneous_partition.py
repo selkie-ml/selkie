@@ -4,6 +4,9 @@ from dataclasses import FrozenInstanceError, replace
 from itertools import product
 import json
 from math import ceil
+from pathlib import Path
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -394,8 +397,8 @@ def _check_plan(plan, report):
 
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("m", [1, 512, 2048])
-def test_builtin_projections(model, m):
-    spec = selkie.build_model_spec(model)
+def test_builtin_projections(model, m, reference_model):
+    spec = reference_model(model)
     phase = "decode" if m == 1 else "prefill"
     plan, report = selkie.simulate_platform(spec, PROFILE, phase=phase, m=m)
     _check_plan(plan, report)
@@ -420,8 +423,8 @@ def test_builtin_projections(model, m):
 
 
 @pytest.mark.parametrize("model,codec", tuple(product(MODELS, ("q4_g64", "nvfp4"))))
-def test_no_low_bit_upcast_on_decode(model, codec):
-    plan, report = selkie.simulate_platform(selkie.build_model_spec(model), PROFILE, codec_override=codec)
+def test_no_low_bit_upcast_on_decode(model, codec, reference_model):
+    plan, report = selkie.simulate_platform(reference_model(model), PROFILE, codec_override=codec)
     _check_plan(plan, report)
     assert any(op.weight_codec == codec for op in plan.program.ops)
     assert report.accel_busy_ms == report.overlap_ms == 0.
@@ -458,7 +461,11 @@ def test_cli(capsys):
         assert main([*args, "--json"]) == 0
         return json.loads(capsys.readouterr().out)
 
-    result = run("doctor")
+    # Exercise the module entry point once. Keep the matrix in process.
+    result = json.loads(subprocess.check_output(
+        [sys.executable, "-B", "-m", "selkie", "doctor", "--json"],
+        cwd=Path(__file__).resolve().parents[2],
+    ))
     label = f"Heterogeneous platform {PROFILE.platform_id}"
     assert result["ok"] and result["checks"][label]["verdict"] == "✓"
     platform = ("--platform", PROFILE.platform_id)

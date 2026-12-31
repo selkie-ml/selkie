@@ -171,34 +171,47 @@ def _metal4(model, node, codec):
         _reject(registry.emit_generic, region, ctx, match=node.op.value)
         return
 
-    # Observe the real registry emitter's tape delta. A neighboring op's
-    # nonempty shader must never cover a dropped operation.
-    emitted = set()
-
-    def observe(entry):
-        def emit(region, ctx):
-            start = len(ctx.tape.ops)
-            entry.emitter(region, ctx)
-            if region.ops == (node,):
-                emitted.update(op[1] for op in ctx.tape.ops[start:])
-        return replace(entry, emitter=emit)
-
-    default = registry.DEFAULT_REGISTRY
-    traced = replace(default, entries=tuple(map(observe, default.entries)))
-    compiled = metal4.compile_model_metal4(model, buckets=(1,), enabled_rules=(), registry=traced)
+    tape, codecs, deltas = _metal4_tape(model)
     target = node if node.op in (OpKind.EmbeddingLookup, OpKind.GroupedMoE) else _node(model, OpKind.Linear)
-    assert all(compiled.weight_descs[w].physical_codec == codec for w in target.weights)
-    tape = compiled.execution_plan
+    weights = dict(codecs)
+    assert all(weights[w] == codec for w in target.weights)
     ep.verify_execution_plan(tape)
     launches = {op.kernel_id for e in tape.epochs for op in e.ops if isinstance(op, ep.LaunchNode)}
+    emitted = {key for op, key in deltas if op == node}
     assert emitted and emitted <= launches, node.op_id
     kernels = {k.kernel_id: k for k in tape.kernels}
     for key in emitted:
         _kernel(kernels[key].msl_source, kernels[key].entry_name)
 
 
+@cache
+def _metal4_tape(model):
+    # Record each single-op emitter's own tape delta during one compilation.
+    # A neighboring op's nonempty shader must never cover a dropped operation.
+    deltas = []
+
+    def observe(entry):
+        def emit(region, ctx):
+            start = len(ctx.tape.ops)
+            entry.emitter(region, ctx)
+            if len(region.ops) == 1:
+                deltas.extend((region.ops[0], op[1]) for op in ctx.tape.ops[start:])
+        return replace(entry, emitter=emit)
+
+    default = registry.DEFAULT_REGISTRY
+    traced = replace(default, entries=tuple(map(observe, default.entries)))
+    compiled = metal4.compile_model_metal4(model, buckets=(1,), enabled_rules=(), registry=traced)
+    codecs = tuple((w, desc.physical_codec) for w, desc in compiled.weight_descs.items())
+    return compiled.execution_plan, codecs, tuple(deltas)
+
+
+@cache
+def _metal_report(backend, model):
+    return lower_overlay_to_target(model, DeploymentOverlay(), METALS[backend], ctx=8)
+
+
 def _metal_plan(backend, model, node, codec):
-    report = lower_overlay_to_target(model, DeploymentOverlay(), METALS[backend], ctx=8)
+    report = _metal_report(backend, model)
     assert report.backend == backend
     tape = report.execution_plan
     ep.verify_execution_plan(tape)
@@ -463,9 +476,14 @@ def test_cuda_block_linear_pack(arch, codec):
     assert not packed
 
 
+@cache
+def _tpu_tape(model):
+    return tpu_plan.lower_tpu_execution_plan(model, resolve_profile("tpu_v6e_1"))
+
+
 def _tpu(model, node, codec):
     profile = resolve_profile("tpu_v6e_1")
-    tape = tpu_plan.lower_tpu_execution_plan(model, profile)
+    tape = _tpu_tape(model)
     tpu_plan.verify_tpu_execution_plan(tape, profile)
     launches = {op_id: launch for launch in tape.launches for op_id in launch.op_ids}
     head = launches[_node(model, OpKind.Linear).op_id]

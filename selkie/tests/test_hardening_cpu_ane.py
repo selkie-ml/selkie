@@ -18,11 +18,11 @@ pytestmark = pytest.mark.skipif(
 
 
 @contextmanager
-def _driver(source, *flags):
+def _driver(source, *flags, opt="-O1"):
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "driver"
         subprocess.run(
-            ["g++", "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-pthread",
+            ["g++", "-std=c++20", opt, "-g", "-Wall", "-Wextra", "-Werror", "-pthread",
              "-I", CPU, "-x", "c++", "-", *flags, "-o", exe],
             input=source, text=True, check=True, timeout=90,
         )
@@ -197,7 +197,8 @@ def kernels(request):
         if platform.machine() != "aarch64" or "asimddp" not in Path("/proc/cpuinfo").read_text():
             pytest.skip("requires Arm NEON with dot product")
         flags.extend(["-DTEST_NEON", "-march=armv8.2-a+dotprod", CPU / "neon_moe_kernels.cpp"])
-    with _driver(_KERNELS, *flags) as exe:
+    # GCC's instrumented BF16 inner loop is especially slow at -O1 on Arm.
+    with _driver(_KERNELS, *flags, opt="-O2") as exe:
         yield exe
 
 
@@ -239,7 +240,7 @@ int main() {
     cleanup();
     assert(erased == 97);
 }
-""", "-O3", "-Wl,--wrap=explicit_bzero", "-Wl,--wrap=__explicit_bzero_chk") as exe:
+""", "-Wl,--wrap=explicit_bzero", "-Wl,--wrap=__explicit_bzero_chk", opt="-O3") as exe:
         _run(exe)
 
 

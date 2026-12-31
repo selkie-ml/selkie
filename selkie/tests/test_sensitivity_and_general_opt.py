@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 import selkie
-from selkie import model_sim
+from selkie import cli, model_sim
 from selkie.cli import main
 from selkie.schedule import NVIDIA_ARCHES, load_nvidia_table
 from selkie.sim import load_metal4_overlay
@@ -726,6 +726,13 @@ def test_cross_chip_projection(all_chips):
     assert _warm_ms(project) < 15
 
 
+@pytest.fixture
+def cli_models(monkeypatch, reference_model):
+    # Reuse frozen inputs across output formats. Each CLI call still resolves
+    # its bounds and runs its own simulation, search and verification.
+    monkeypatch.setattr(cli, "build_model_spec", reference_model)
+
+
 def _cli(capsys, *args):
     assert main(list(args)) == 0
     table = capsys.readouterr().out
@@ -736,7 +743,7 @@ def _cli(capsys, *args):
 
 
 @pytest.mark.parametrize("name", ALL_MODELS)
-def test_cli_model_commands(capsys, name):
+def test_cli_model_commands(capsys, name, cli_models):
     args = (name, "--target", M5)
     table, result = _cli(capsys, "sim", *args)
     assert "tok/s" in table and result["model_name"] == _model(name).name
@@ -763,7 +770,7 @@ def test_cli_matrix_preserves_kv_codec(capsys):
     assert {entry["kv_codec"] for entry in result["matrix"]["entries"]} == {"fp8"}
 
 
-def test_cli_expands_model_bounds(capsys):
+def test_cli_expands_model_bounds(capsys, cli_models):
     args = (QWEN4, "--target", M5, "--m", "8", "--ctx", "8192")
     _, report = _cli(capsys, "sim", *args)
     assert (report["m"], report["ctx"], report["extrapolated"]) == (8, 8192, False)
@@ -808,7 +815,7 @@ def test_cli_heterogeneous_sparse_moe_splits(capsys, monkeypatch):
     assert ", ".join(f"{p.proj6.split_k}/{p.o_proj.split_k}" for p in choices) in table
 
 
-def test_cli_inventory_probe_and_doctor(capsys):
+def test_cli_inventory_probe_and_doctor(capsys, monkeypatch, cli_models):
     table, models = _cli(capsys, "models")
     assert {row["model"] for row in models} == set(selkie.DEFAULT_MODEL_REGISTRY.list_models())
     assert all(name in table for name in ALL_MODELS)
@@ -816,6 +823,8 @@ def test_cli_inventory_probe_and_doctor(capsys):
     assert M5 in table and profile["key"]["sku"] == M5
     table, profiles = _cli(capsys, "probe", "--list-targets")
     assert {row["sku"] for row in profiles} >= set(CHIPS)
+    # Both output modes inspect the same checkout. Share only this scan.
+    monkeypatch.setattr(cli, "_source_checks", cache(cli._source_checks))
     table, doctor = _cli(capsys, "doctor")
     assert "✓ Overall" in table and doctor["ok"] and doctor["verdict"] == "✓"
     assert all(check["verdict"] == "✓" for check in doctor["checks"].values())
