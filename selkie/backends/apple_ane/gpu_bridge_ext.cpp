@@ -515,6 +515,27 @@ struct Flight {
     }
 };
 
+// Lanes may read the same writable buffer or overlapping views. Pin each
+// exporter until the final input copy and scrub submitted inputs on unwind.
+struct InputView {
+    Py_buffer view{};
+    bool scrub = false;
+    InputView() = default;
+    InputView(const InputView &) = delete;
+    InputView &operator=(const InputView &) = delete;
+
+    bool wipe() noexcept {
+        if (!scrub) return true;
+        if (memset_s(view.buf, view.len, 0, view.len) != 0) return false;
+        scrub = false;
+        return true;
+    }
+    ~InputView() {
+        if (!wipe()) quarantine();
+        if (view.obj) PyBuffer_Release(&view);
+    }
+};
+
 struct Slot {
     Surface input, output, perfSurface;
     std::unique_ptr<PerfRequest> perf;
@@ -535,33 +556,23 @@ struct Slot {
         event.create(dev, singleShot);
     }
 
-    void submit(AneProgram &program, dispatch_queue_t queue, PyObject *x, bool direct, bool scrub) {
+    void submit(AneProgram &program, dispatch_queue_t queue, PyObject *x, bool direct, bool scrub,
+                InputView &source) {
         if (PyBytes_Check(x)) {
             submit_raw(program, queue, PyBytes_AS_STRING(x), PyBytes_GET_SIZE(x), direct);
             return;
         }
-        Py_buffer view{};
+        auto &view = source.view;
         if (PyObject_GetBuffer(x, &view, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS | PyBUF_FORMAT))
             throw runtime_error("expected writable contiguous FP16 storage");
-        struct Release {
-            Py_buffer *v;
-            ~Release() { PyBuffer_Release(v); }
-        } release{&view};
         bool raw = view.itemsize == 1 && view.ndim == 1 && !strcmp(view.format, "B");
         bool fp16 = view.itemsize == 2 && (!strcmp(view.format, "e") || !strcmp(view.format, "=e"))
             && view.ndim == 4 && view.shape[0] == 1 && view.shape[1] == program.input.channels
             && view.shape[2] == 1 && view.shape[3] == program.input.spatial;
         if ((!raw && !fp16) || !view.buf || uintptr_t(view.buf) % 2 || size_t(view.len) != input.count)
             throw runtime_error("invalid packed FP16 buffer");
-        try {
-            submit_raw(program, queue, view.buf, view.len, direct);
-        } catch (...) {
-            if (scrub && memset_s(view.buf, view.len, 0, view.len) != 0)
-                throw runtime_error("failed input scrub");
-            throw;
-        }
-        if (scrub && memset_s(view.buf, view.len, 0, view.len) != 0)
-            throw runtime_error("failed input scrub");
+        source.scrub = scrub;
+        submit_raw(program, queue, view.buf, view.len, direct);
     }
 
     void submit_raw(AneProgram &program, dispatch_queue_t queue, const void *bytes,
@@ -1239,7 +1250,9 @@ PyObject *armSingleShot(PyObject *args) {
     Slot *target = b.slots[lane * b.depth].get();
     b.armed = target;
     try {
-        target->submit(*b.lanes[lane], b.queues[lane], x, false, b.scrub);
+        InputView source;
+        target->submit(*b.lanes[lane], b.queues[lane], x, false, b.scrub, source);
+        if (!source.wipe()) throw runtime_error("failed input scrub");
         target->flight->prearm();
     } catch (...) {
         if (!target->active) b.disarm();
@@ -1299,6 +1312,7 @@ PyObject *runAutonomousBurst(PyObject *args, PyObject *kwargs) {
     if (!ys) return nullptr;
     Outputs pending;
     pending.items.reserve(count);
+    vector<InputView> sources(count);
     // Reap in input order with up to depth independent flights on each lane.
     auto slot = [&](Py_ssize_t i) -> Slot & {
         return *b.slots[(i % lanes) * b.depth + (i / lanes) % depth];
@@ -1315,9 +1329,12 @@ PyObject *runAutonomousBurst(PyObject *args, PyObject *kwargs) {
         @autoreleasepool {
             if (i - head == depth * lanes) consume(head++);
             int lane = i % lanes;
-            slot(i).submit(*b.lanes[lane], b.queues[lane], PyTuple_GET_ITEM(xs.get(), i), true, b.scrub);
+            slot(i).submit(*b.lanes[lane], b.queues[lane], PyTuple_GET_ITEM(xs.get(), i), true, b.scrub,
+                           sources[i]);
         }
     }
+    for (auto &source : sources)
+        if (!source.wipe()) throw runtime_error("failed input scrub");
     while (head < count) consume(head++);
     // Exactly one GPU-visible publication, after both lanes have joined.
     b.terminal.signaledValue = ++b.burstValue;

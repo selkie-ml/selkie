@@ -13,7 +13,9 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Literal, get_args
 
 from selkie.algebra.fidelity import SlotSlice
-from selkie.algebra.resource_fabric import MemoryTier, ResourceFabricGraph, Scope, iosurface_us
+from selkie.algebra.resource_fabric import (
+    M5U_DUAL_ANE_SPEEDUP, MemoryTier, ResourceFabricGraph, Scope, iosurface_us,
+)
 from selkie.algebra.ring import RingProtocol, verify_ring_credits
 
 if TYPE_CHECKING:
@@ -508,7 +510,8 @@ def _progress_rates(fabric, engines, contenders, use_active_cap, use_engine_caps
                 ane_class=next(iter(chain)) if len(chain) == 1 else "",
             )
         if len(contenders.programs.get(port, ())) == 2:
-            beta = 2. / 1.43
+            speedup = fabric.calibration.dual_ane_speedup if fabric.calibration else M5U_DUAL_ANE_SPEEDUP
+            beta = 2. / speedup
         factors[key] = beta
         if not compute:
             ports[port] = group

@@ -260,6 +260,10 @@ class Metal4EpisodeSession:
         self._burst = None
         self._collecting = False
 
+    @property
+    def live_episodes(self):
+        return int(not self.closed)
+
     def _live(self):
         if self.closed:
             raise RuntimeError("episode is closed")

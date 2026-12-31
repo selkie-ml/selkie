@@ -13,6 +13,8 @@ import pytest
 from selkie.backends.apple_ane import AneLaneManager, emit_linear_chain, wipe_staged
 from selkie.backends.cpu_sme import CpuSmeRunner
 from selkie.backends.cpu_sme.runner import bf16_affine_to_fp32
+from selkie.backends.metal4.hf_q4_engine import HFQ4Episode
+from selkie.backends.metal4.runner import Metal4EpisodeSession
 from selkie.backends.metal4.whole_m5u_pipeline import EngineOutput, Prefix, Proposal
 from selkie.backends.metal4.whole_m5u_serving import (
     WholeM5UServingRuntime, wipe_status_from_ane_bridge, wipe_status_from_cpu_sme,
@@ -88,6 +90,30 @@ def test_unfinished_peer_is_pinned(failure):
     assert finished.wait(1) and not closed
     with pytest.raises(RuntimeError):
         runtime.run_tick(plan(runtime), gpu_fn=gpu)
+
+
+@pytest.mark.parametrize("hf", [False, True])
+@pytest.mark.parametrize("device_info", [None, {}, {"live_episodes": 1}])
+def test_direct_metal_teardown(hf, device_info):
+    raw = dict(wiped_slots=(0, 1), wipe_verified=True, residency_detached=True, wiped_bytes=384,
+               verify_zero_status=0, allocation_count=0, quarantine_triggered=False)
+    ext = SimpleNamespace(open_episode=lambda *_: object(), close_episode=lambda _: raw)
+    if hf:
+        engine = SimpleNamespace(ext=ext, config=SimpleNamespace(vocab_size=128), prefill_chunk=64)
+        session = HFQ4Episode(engine, 1, 2048, (None, {}, {}, (0, 1), 384))
+    else:
+        from selkie.lower.execution_plan import StorageClass
+
+        slots = [SimpleNamespace(nbytes=n, storage=StorageClass.CTRL_IO) for n in (256, 128)]
+        tape = SimpleNamespace(slots=slots, rcb_slot=0, out_slot=1, wipe_slots=(0, 1))
+        session = Metal4EpisodeSession(ext, object(), SimpleNamespace(plans=(tape,)))
+    assert session.live_episodes == 1
+    runtime = WholeM5UServingRuntime(gpu_session=session, gpu_receipt_kind="metal4",
+                                     gpu_device_info_fn=None if device_info is None else lambda: device_info)
+    report = runtime.close_all()
+    assert session.live_episodes == 0
+    assert report.gpu.live_resources["live_episodes"] == (device_info or {}).get("live_episodes", 0)
+    assert report.all_clean == (not device_info)
 
 
 def test_fail_closed_receipts():

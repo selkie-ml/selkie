@@ -75,14 +75,13 @@ def test_overlay_and_continuous_contenders():
         cpu = visit(CPU, 200., workers=12, dram_bytes=round(rate * 200000))
         gpu = visit(GPU, 100., exec_regime="bf16_dense")
         stretch = dict(run(gpu, cpu).lane_finish_us)[GPU] / 100.
-        assert 1.48 <= stretch <= 1.62
-        assert stretch == pytest.approx(1.55)
+        assert stretch == pytest.approx(1.03)
     gpu = visit(GPU, 100., exec_regime="q4_affine", dram_bytes=20_000_000)
     lanes = [visit(ANE, 200., name, program_id=name, dram_bytes=9_780_000)
              for name in ("a", "b")]
     stretch = dict(run(gpu, cpu, *lanes).lane_finish_us)[GPU] / 100.
     assert 0.98 <= stretch <= 1.03
-    assert stretch == pytest.approx(1.02408)
+    assert stretch == pytest.approx(1.005 * 1.02)
 
 
 @pytest.mark.parametrize("traffic", [0, 10_000_000])
@@ -93,23 +92,24 @@ def test_arbitration_changes_only_overlapping_progress(traffic):
     clock = visit(GPU, 20., "delay")
     edge = SyncEdge("delay", CPU, Scope.DEVICE)
     report = run(gpu, clock, cpu, edges=(edge,))
-    assert dict(report.lane_finish_us) == pytest.approx({"delay": 20., CPU: 51., GPU: 111.})
+    finish = 100. + 31. - 31. / 1.03
+    assert dict(report.lane_finish_us) == pytest.approx({"delay": 20., CPU: 51., GPU: finish})
     profile = ArbitrationProfile("bf16_dense", "cpu_super", 16, 12, 2., "test")
     calibrated = BASE.with_calibration(replace(CAL, arbitration_profiles=(profile,)))
     assert run(gpu, cpu, fabric=calibrated).makespan_us == pytest.approx(115.5)
-    assert run(replace(gpu, shape_bucket=17), cpu, fabric=calibrated).makespan_us == pytest.approx(111.)
-    tied = run(gpu, replace(cpu, solo_compute_us=155.))
-    assert dict(tied.lane_finish_us) == {CPU: 155., GPU: 155.}
+    assert run(replace(gpu, shape_bucket=17), cpu, fabric=calibrated).makespan_us == pytest.approx(finish)
+    tied = run(gpu, replace(cpu, solo_compute_us=103.))
+    assert dict(tied.lane_finish_us) == {CPU: 103., GPU: 103.}
 
 
 def test_water_fill_uses_effective_demands_and_one_port_per_engine():
-    # 620 / 1.55 = 400 GB/s, so both engines fit. Applying a bandwidth
-    # penalty to the raw 620 + 427.7 before arbitration would double charge.
-    g = visit(GPU, 100., exec_regime="bf16_dense", dram_bytes=62_000_000)
+    # 412 / 1.03 = 400 GB/s, so both engines fit. Applying a bandwidth
+    # penalty to the raw 412 + 427.7 before arbitration would double charge.
+    g = visit(GPU, 100., exec_regime="bf16_dense", dram_bytes=41_200_000)
     c = visit(CPU, 200., dram_bytes=85_540_000)
-    assert dict(run(g, c).lane_finish_us)[GPU] == pytest.approx(155.)
+    assert dict(run(g, c).lane_finish_us)[GPU] == pytest.approx(103.)
     q = visit(GPU, 100., "q", exec_regime="q4_affine", dram_bytes=80_000_000)
-    assert run(g, q).makespan_us == pytest.approx(177.5)
+    assert run(g, q).makespan_us == pytest.approx(151.5)
 
 
 def test_unit_arbitration_exact_replay():
@@ -128,7 +128,7 @@ def test_exact_profile_does_not_leak_to_other_contenders_or_shapes():
     c = visit(CPU, 200., workers=12, workload_class="stream")
     assert run(g, c, fabric=graph) == run(g, c, fabric=replace(graph, calibration=None))
     for a, b in ((g, replace(c, workload_class="other")), (replace(g, shape_bucket=1), c)):
-        assert dict(run(a, b, fabric=graph).lane_finish_us)[GPU] == pytest.approx(155.)
+        assert dict(run(a, b, fabric=graph).lane_finish_us)[GPU] == pytest.approx(103.)
 
 
 @pytest.mark.parametrize("workers,gbs", [(12, 427.67), (24, 384.12), (36, 155.03)])
@@ -159,9 +159,9 @@ def test_ane_mutex_two_lanes_and_copy_units():
     assert run(a).makespan_us == 612.
     assert run(a, b).makespan_us == 1224.
     b = replace(b, program_id="P2")
-    assert run(a, b).makespan_us == pytest.approx(612 * 2 / 1.43 + 3.1)
+    assert run(a, b).makespan_us == pytest.approx(612 * 2 / 1.847 + 3.1)
     short = replace(b, solo_compute_us=100.)
-    assert run(a, short).makespan_us == pytest.approx(100 * 2 / 1.43 + 512 + 3.1)
+    assert run(a, short).makespan_us == pytest.approx(100 * 2 / 1.847 + 512 + 3.1)
     assert iosurface_us(0) == 2.1 and iosurface_us(10**8) == 28.6
     assert ane_fp16_memory_expansion() == pytest.approx(3.56, abs=.005)
     assert ane_fp16_memory_expansion(2) == pytest.approx(7.11, abs=.005)
@@ -172,7 +172,7 @@ def test_ane_capacity_and_mutex_preserve_lane_drain():
     # still take the free lane. No wave runs three programs at once.
     nodes = [visit(ANE, 100., str(i), program_id=p, payload_bytes=0)
              for i, p in enumerate("ABCCD")]
-    wave = 200 / 1.43
+    wave = 200 / 1.847
     done = dict(run(*nodes).lane_finish_us)
     assert done == pytest.approx({"0": wave, "1": wave, "2": 2*wave,
                                   "3": 2*wave + 100, "4": 2*wave})
@@ -238,7 +238,7 @@ def test_branch_workers_and_epoch_hops_reach_the_simulator():
     h = hop(c, tail, "shared_event_1way", cadence="epoch", hops=2)
     s = plan(g, c, tail, handoffs=(h,), n_amort=8)
     result, report = evaluate_unison_plan(s, FAB)
-    assert report.max_stretch == pytest.approx(1.275)
+    assert report.max_stretch == pytest.approx(1.015)
     assert (result.h_crit, result.h_epoch) == (0, 2)
     assert result.handoff_us == report.handoff_overhead_us == 2 * 147.4 / 8
     assert result.required_overlap_us == 2 * result.handoff_us
@@ -306,6 +306,10 @@ assert not any(k.split('.')[0] in ('torch', 'mlx') for k in sys.modules)
 ROOT = Path(os.environ.get("SELKIE_WAVE47_RECEIPTS", Path.home() / ".gemini/antigravity/brain"
                            / "7e7c087c-aebc-4039-9ee9-a6f2468fc0ae/scratch/wave47_whole_m5_pareto"))
 CATEGORIES = ("bus", "split", "moe", "pipeline")
+# Replay the original clock ramp and pre-vectorization ANE scrub only here.
+STAGE1_CAL = replace(CAL, alpha_cpu=(("bf16_dense", 0.55), ("q4_affine", 0.004)),
+                     dual_ane_speedup=1.43)
+STAGE1_FAB = BASE.with_calibration(STAGE1_CAL)
 
 
 class Workload(NamedTuple):
@@ -342,7 +346,7 @@ def _workload_vectors(receipt):
                           and p["ane_lanes"] == 1)
             pred = run(*(visit(ANE, single["ms"] * 1000, lane, payload_bytes=0,
                                program_id="same" if r["shared_ane_program"] else lane)
-                         for lane in ("a", "b"))).makespan_us
+                         for lane in ("a", "b")), fabric=STAGE1_FAB).makespan_us
         else:
             pred = run(visit({"cpu": CPU, "gpu": GPU, "ane": ANE}[engine], solo,
                              dram_bytes=r["effective_bytes"])).makespan_us
@@ -405,7 +409,7 @@ def _operating_point(category, row, training):
     window. Do not extrapolate to long prompts or fit tiny groups. These
     nuisance factors are replay diagnostics, never production speedup credit.
     """
-    device, host, fabric = row.device, row.gpu - row.device, FAB
+    device, host, fabric = row.device, row.gpu - row.device, STAGE1_FAB
     if row.bf16 and row.workers == 10:
         # The finite 10-worker splits have a different profile from saturated
         # continuous 12-worker traffic. Pool across all other CPU-only splits.
@@ -413,7 +417,7 @@ def _operating_point(category, row, training):
                   if c == "split" and r.bf16 and r.workers == 10 and not r.ane]
         profile = ArbitrationProfile("bf16_dense", "cpu_super", row.m, 10,
                                      max(1., median(ratios)), "other 10-worker splits")
-        fabric = BASE.with_calibration(replace(CAL, arbitration_profiles=(profile,)))
+        fabric = BASE.with_calibration(replace(STAGE1_CAL, arbitration_profiles=(profile,)))
     if row.ane and row.m <= 256:
         peers = [r for c, r in training if r.ane and r.bf16 == row.bf16
                  and (c == "bus") == (category == "bus")
@@ -446,7 +450,7 @@ def _services(category, row, device, fabric):
 def _predict(category, row, training=None):
     # Separate GPU device progress from commit/wait. The latter is already
     # measured in the matched solo and must not incur arbitration stretch.
-    device, host, fabric = row.device, row.gpu - row.device, FAB
+    device, host, fabric = row.device, row.gpu - row.device, STAGE1_FAB
     if training is not None:
         device, host, fabric = _operating_point(category, row, training)
     done = _services(category, row, device, fabric)

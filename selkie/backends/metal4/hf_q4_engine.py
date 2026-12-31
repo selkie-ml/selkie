@@ -387,6 +387,10 @@ class HFQ4Episode:
     def __exit__(self, *exc):
         self.close()
 
+    @property
+    def live_episodes(self):
+        return int(self._episode is not None)
+
     def _live(self):
         if self._burst is not None:
             raise RuntimeError("outstanding burst")

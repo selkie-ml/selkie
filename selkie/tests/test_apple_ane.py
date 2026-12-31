@@ -653,6 +653,20 @@ def test_live_sync(kind):
 
 
 @live
+def test_live_bridge_scrubs_shared_input_after_both_lanes_copy():
+    from selkie.backends.apple_ane.gpu_bridge import BridgeMode, compile_and_arm_mil
+
+    artifact = emit_linear_chain([np.eye(128, dtype=np.float16)])
+    x = np.ones(artifact.input_shape, dtype=np.float16)
+    with compile_and_arm_mil(artifact, mode=BridgeMode.BURST_D4_AUTONOMOUS) as bridge:
+        outputs = bridge.run_autonomous_burst([x, x])["outputs"]
+        assert len(outputs) == 2 and not x.any()
+        for output in outputs:
+            np.testing.assert_allclose(np.frombuffer(output, np.float16), 1., atol=5e-3)
+    assert all(not any(output) for output in outputs)
+
+
+@live
 def test_live_dual_cout():
     rng = np.random.default_rng(8)
     weights = _weights(rng, 128, 256)

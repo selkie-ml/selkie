@@ -377,6 +377,10 @@ class ArbitrationProfile:
                 and _positive(self.beta_arb) and self.beta_arb >= 1, "invalid arbitration profile")
 
 
+# M5 Ultra, salted 4096x2048 twins at S=256 with vectorized Surface::scrub().
+M5U_DUAL_ANE_SPEEDUP = 1.847
+
+
 @dataclass(frozen=True, slots=True)
 class FabricCalibration:
     """Immutable runtime overlay. Rates are decimal GB/s per physical port."""
@@ -392,10 +396,12 @@ class FabricCalibration:
     alpha_cpu: tuple[tuple[str, float], ...] = ()
     alpha_ane: float = 0.0
     spin_curve: tuple[tuple[int, float], ...] = ()
+    dual_ane_speedup: float = M5U_DUAL_ANE_SPEEDUP
 
     def __post_init__(self):
         require(_name(self.identity) and _uint(self.max_homogeneous_cores)
                 and self.max_homogeneous_cores > 0 and _amount(self.alpha_ane)
+                and _positive(self.dual_ane_speedup) and self.dual_ane_speedup <= 2
                 and all(map(_positive, (self.cap_gbs, self.gpu_gbs, self.cpu_gbs, self.ane_gbs))),
                 "invalid fabric calibration")
         for items, kind in ((self.protocol_costs, ProtocolCost),
@@ -442,7 +448,7 @@ class FabricCalibration:
 
 
 def m5u_wave47_calibration() -> FabricCalibration:
-    """Stage-1 runtime overlay. Fixed costs repeat the estimate for unknown tails."""
+    """Gate-0 ABBA device calibration with the measured Stage-1 handoff costs."""
     source = "wave47/icb_probe"
     return FabricCalibration(
         "m5u/wave47", 836.9, 800., 427.7, 305., 12,
@@ -453,7 +459,10 @@ def m5u_wave47_calibration() -> FabricCalibration:
             ProtocolCost("shared_event_rt", "gpu", "cpu_sme2", 342.4, 777.583, 6050., True, True, source),
             ProtocolCost("listener_rt", "gpu", "cpu_sme2", 388., 799.834, 6157.958, True, True, source),
         ),
-        alpha_cpu=(("bf16_dense", 0.55), ("q4_affine", 0.004)), alpha_ane=0.02,
+        # Stage-1's non-interleaved 1.54x clock ramp did not reproduce in eight
+        # randomized ABBA blocks. Streaming BF16 (N=12288) stretched 1.03x on
+        # device (wall alpha 0.065). Q4_g64 stayed near unity.
+        alpha_cpu=(("bf16_dense", 0.03), ("q4_affine", 0.005)), alpha_ane=0.02,
         spin_curve=((12, 427.67), (24, 384.12), (36, 155.03)),
     )
 

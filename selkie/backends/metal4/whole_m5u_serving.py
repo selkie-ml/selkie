@@ -51,20 +51,20 @@ def _quarantined(source) -> bool:
     return False
 
 
-def _live_resources(receipt, info, role: str) -> dict[str, int]:
-    # Evidence of a leak in either snapshot must survive a zero in the other.
+def _live_resources(receipt, info, role: str, session=None) -> dict[str, int]:
+    # A session-local zero must never mask a device-wide leak.
     bridge_keys = ("live_iosurfaces", "live_events", "live_models")
     expected = bridge_keys if role == "accel" else ("live_episodes",)
     live = dict.fromkeys(expected, -1)
     for key in ("live_episodes", *bridge_keys, "live_buffers", "outstanding_waits",
                 "unsatisfied_gpu_waits", "ane_temp_dirs_remaining"):
-        counts = [index(v) for v in (_get(receipt, key), _get(info, key)) if v is not None]
+        counts = [index(v) for v in (_get(receipt, key), _get(info, key), _get(session, key)) if v is not None]
         if counts:
             live[key] = max(counts, key=abs)
     return live
 
 
-def _wipe_status(receipt, role: str, engine_id: str, info=None, *, metal4=False) -> EngineWipeStatus:
+def _wipe_status(receipt, role: str, engine_id: str, info=None, *, metal4=False, session=None) -> EngineWipeStatus:
     count = index(_get(receipt, "allocation_count", -1))
     verified = _get(receipt, "verified_zero", _get(receipt, "wipe_verified", False))
     size = _get(receipt, "wiped_bytes")
@@ -86,7 +86,7 @@ def _wipe_status(receipt, role: str, engine_id: str, info=None, *, metal4=False)
         residency_detached=_get(receipt, "residency_detached") is True,
         allocation_count=(count if count >= 0 else 1) if metal4 else 0,
         wiped_allocation_count=max(0, wiped),
-        live_resources=_live_resources(receipt, info, role), wiped_bytes=size if type(size) is int else 0,
+        live_resources=_live_resources(receipt, info, role, session), wiped_bytes=size if type(size) is int else 0,
         quarantined=_quarantined(receipt) or _quarantined(info),
     )
     # Only Metal4 reports remaining allocations. Other receipts count wiped buffers.
@@ -419,8 +419,11 @@ class WholeM5UServingRuntime:
             for name, count in _live_resources(live, info, "gpu").items():
                 live[name] = max(live.get(name, 0), count, key=abs)
             return replace(receipt, live_resources=live, quarantined=receipt.quarantined or _quarantined(info))
+        # Direct Metal receipts count remaining allocations. The session owns
+        # the episode count even when a separate device snapshot is supplied.
+        metal4 = self.gpu_receipt_kind == "metal4"
         return _wipe_status(receipt, "gpu", self.server.primary_engine_id, info,
-                            metal4=self.gpu_receipt_kind == "metal4")
+                            metal4=metal4, session=self.gpu_session if metal4 else None)
 
     def _close_cpu(self) -> EngineWipeStatus:
         runner = self.cpu_runner
