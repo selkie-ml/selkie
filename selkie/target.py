@@ -1009,19 +1009,39 @@ class SkuFingerprint(_Record):
     def verify_profile(self, profile: TargetProfile) -> None:
         """Check the physical fields available even on a synthetic projection."""
         projected = SkuFingerprint.from_target_profile(profile)
+        if projected.driver_major and self.driver_major != projected.driver_major:
+            raise SkuFingerprintMismatch("live profile driver major mismatch")
         # Catalog architecture names and CUDA compilation targets use different spellings.
-        cuda_arch = {"sm103": "sm_103a", "sm100": "sm_100a", "sm90": "sm_90a",
-                     "sm89": "sm_89", "sm80": "sm_80", "sm75": "sm_75"}
-        if (self.arch not in (projected.arch, cuda_arch.get(projected.arch))
+        arches = {projected.arch}
+        if projected.arch in NVIDIA_ARCHES:
+            device_arch = "sm_" + projected.arch[2:]
+            arches.add(device_arch)
+            if projected.arch in ("sm90", "sm100", "sm103"):
+                arches.add(device_arch + "a")
+        if (self.arch not in arches
                 or (self.vendor, self.n_cores, self.l2_bytes) !=
                 (projected.vendor, projected.n_cores, projected.l2_bytes)):
             raise SkuFingerprintMismatch("profile geometry or architecture mismatch")
+        if self.norm_device_name != projected.norm_device_name:
+            # Live devices use descriptive names. Catalog keys, when supplied,
+            # also distinguish equal-geometry memory variants and TPU meshes.
+            name = NVIDIA_SKU_ALIASES.get(self.norm_device_name, self.norm_device_name)
+            target = NVIDIA_SKU_ALIASES.get(projected.norm_device_name, projected.norm_device_name)
+            if name != target and (name in TPU_HARDWARE_PROFILES or name in HARDWARE_PROFILES
+                                   or name in REFERENCE_TARGET_PROFILES or
+                                   (projected.arch in NVIDIA_ARCHES and
+                                    name in _nvidia_table(projected.arch)["profiles"])):
+                raise SkuFingerprintMismatch("catalog SKU mismatch")
 
     @classmethod
-    def from_target_profile(cls, profile: TargetProfile, *, driver_major: int = 0,
+    def from_target_profile(cls, profile: TargetProfile, *, driver_major: int | None = None,
                             norm_device_name: str | None = None,
                             vendor: str | None = None) -> "SkuFingerprint":
         key = profile.key
+        if driver_major is None:
+            # Native CUDA probes expose cuDriverGetVersion as digits or CUDA-<digits>.
+            version = key.driver.removeprefix("CUDA-")
+            driver_major = int(version) // 1000 if key.backend == "cuda_cute" and version.isdecimal() else 0
         if vendor is None:
             if key.arch in NVIDIA_ARCHES or key.backend == "cuda_cute":
                 vendor = "nvidia"
@@ -1221,10 +1241,13 @@ class PhysicalCalibrationOverlay:
         if self.accepted and reasons:
             raise ValueError("accepted overlay cannot have rejection reasons")
         object.__setattr__(self, "rejection_reasons", reasons)
-        state = CusumDriftState.from_dict({"driver_major": self.sku.driver_major,
-                                          **dict(_named_values(self.cusum_state))})
-        if state.driver_major is not None and state.driver_major != self.sku.driver_major:
+        state = CusumDriftState.from_dict(dict(_named_values(self.cusum_state)))
+        if state.driver_major is None:
+            state = replace(state, driver_major=self.sku.driver_major)
+        if state.driver_major != self.sku.driver_major:
             raise SkuFingerprintMismatch("CUSUM driver_major")
+        if self.accepted and state.status != "OK":
+            raise ValueError("cannot accept physical overlay during " + state.status)
         object.__setattr__(self, "cusum_state", _named_values(state.to_dict()))
         object.__setattr__(self, "payload_sha256", _digest_json(self._payload()))
 
@@ -1263,7 +1286,7 @@ class PhysicalCalibrationOverlay:
             raise SkuFingerprintMismatch("unexpected physical overlay SKU")
         if fingerprint != sku.device_key_sha256:
             raise SkuFingerprintMismatch("sku_fingerprint_sha256")
-        if "payload_sha256" in data and digest != _digest_json(payload):
+        if digest != _digest_json(payload):
             raise ValueError("physical overlay payload_sha256 mismatch")
         args["sku"] = sku
         args["regimes"] = tuple(RegimeCalibration.from_dict(r) for r in _sequence(args["regimes"]))

@@ -16,8 +16,8 @@ import struct
 import tempfile
 from typing import Any
 
-from ...counters import CaptureMode, CounterGranularity, KernelCounterRecord, normalize_record
-from ...target import CounterSample, SkuFingerprint
+from ...counters import CaptureMode, CounterGranularity, KernelCounterRecord, normalize_record, timing_quality
+from ...target import CounterSample, SkuFingerprint, SkuFingerprintMismatch
 
 __all__ = ("normalize_xprof_op", "parse_xprof_trace", "decode_xspace_pb",
            "capture_live_xprof_trace", "extract_host_stall_summary", "deduplicate_xprof_events",
@@ -161,6 +161,7 @@ def normalize_xprof_op(
 
     return normalize_record(
         "tpu_pallas", op_name=name, kernel_family=family, capture_mode=entry["capture_mode"],
+        capture_source="xprof",
         granularity=granularity, gpu_us=gpu_us, perturbation_pct=entry.get("perturbation_pct"),
         start_us=start_us, end_us=None if start_us is None else start_us + gpu_us,
         op_ids=tuple(op_ids),
@@ -386,18 +387,15 @@ def parse_xprof_trace(
     """Read a JSON document or an already decoded profile, without initializing JAX."""
     root = json.loads(payload) if isinstance(payload, str) else payload
     entries = list(_ops(root))
-    origins = {}
-    for entry in entries:
-        offset = _count(entry, "offset_ps", "offsetPs")
-        if offset is not None:
-            core = _count(entry, "tpu_core_id")
-            origins[core] = min(origins.get(core, offset), offset)
+    # Keep inter-core skew in a shared capture. Subtract integer timestamps
+    # before converting to microseconds to preserve sub-microsecond events.
+    origin = min((offset for entry in entries
+                  if (offset := _count(entry, "offset_ps", "offsetPs")) is not None), default=0)
     if deduplicate_overlaps:
         entries = deduplicate_xprof_events(entries)
     for i, entry in enumerate(entries):
         offset = _count(entry, "offset_ps", "offsetPs")
         if offset is not None:
-            origin = origins[_count(entry, "tpu_core_id")]
             entries[i] = dict(entry, offset_ps=offset - origin)
     return _with_copy_overhead([
         normalize_xprof_op(
@@ -415,14 +413,16 @@ def xprof_to_counter_samples(
 ) -> list[CounterSample]:
     samples = []
     for record in records:
+        diagnostic = (diagnostic_only or record.capture_source == "xprof"
+                      or record.capture_mode == "hot_isolated_invalid")
         attrs = dict(tpu_core_id=dict(record.extra_vendor_metrics).get("tpu_core_id"),
                      start_us=record.start_us, end_us=record.end_us,
                      memory_analysis=memory_analysis, cost_analysis=cost_analysis)
         samples.append(CounterSample(
-            "tier1_diagnostic" if diagnostic_only else "tier0_calibration",
+            "tier1_diagnostic" if diagnostic else "tier0_calibration",
             sku, kernel_class, group_id, candidate_id or record.op_name,
             duration_us=record.gpu_us, perturbation_pct=record.perturbation_pct,
-            diagnostic_only=diagnostic_only, static_attrs=attrs, record=record,
+            diagnostic_only=diagnostic, static_attrs=attrs, record=record,
         ))
     return samples
 
@@ -432,13 +432,18 @@ def tpu_compiled_sample(
     memory_analysis: Mapping[str, Any] | None = None, cost_analysis: Mapping[str, Any] | None = None,
     raw_us: Sequence[float] = (), perturbation_pct: float | None = 0.0,
     anchor_drift_pct: float | None = None, parity_ok: bool | None = None,
+    static_attrs: Mapping[str, Any] | None = None,
 ) -> CounterSample:
     """Attach compiler analyses to unprofiled, buffer-rotated device timing."""
+    if sku.vendor != "google":
+        raise SkuFingerprintMismatch("TPU timings require a Google SKU")
+    raw_us = tuple(raw_us)
     return CounterSample(
         "tier0_calibration", sku, kernel_class, group_id, candidate_id,
-        duration_us=duration_us, raw_us=tuple(raw_us), perturbation_pct=perturbation_pct,
+        duration_us=duration_us, raw_us=raw_us, perturbation_pct=perturbation_pct,
         anchor_drift_pct=anchor_drift_pct, parity_ok=parity_ok,
-        static_attrs=dict(memory_analysis=memory_analysis, cost_analysis=cost_analysis),
+        static_attrs=dict(static_attrs or {}, memory_analysis=memory_analysis, cost_analysis=cost_analysis),
+        **timing_quality(raw_us),
     )
 
 

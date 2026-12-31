@@ -138,7 +138,8 @@ def load_fusion_cost_profile(profile_or_hw: FusionCostProfile | TargetProfile | 
                              regime: str | None = None) -> FusionCostProfile:
     """Lift execution limits, then apply a cost block or an explicit table containing it."""
     p = profile_or_hw
-    if physical is not None and overlay is not None:
+    if overlay is not None and (physical is not None or
+                                isinstance(p, FusionCostProfile) and p.physical_overlay_sha256):
         raise ValueError("cannot combine physical and legacy overlays")
     if isinstance(overlay, PhysicalCalibrationOverlay) or (
             isinstance(overlay, dict) and overlay.get("schema") == "selkie.physical_calibration.v1"):
@@ -309,10 +310,14 @@ def load_fusion_cost_profile_from_table(table_path_or_dict: str | Path | dict,
         p = _pool_profile(raw)
     elif "mxu_dim" in raw:
         target = TPU_HARDWARE_PROFILES[sku or f"tpu_{raw['arch']}_1"]
+        if physical is not None and (target.key.arch != raw["arch"] or target.tpu.mxu_dim != raw["mxu_dim"]):
+            raise SkuFingerprintMismatch("TPU table architecture mismatch")
         p = load_fusion_cost_profile(target)
         p = replace(p, tg_mem_bytes=raw["max_vmem_limit_bytes"])
     elif "key" in raw:
         target = TargetProfile.from_dict(raw)
+        if physical is not None and sku is not None and sku != target.key.sku:
+            raise SkuFingerprintMismatch("target table SKU mismatch")
         p = load_fusion_cost_profile(target)
     else:
         p = load_fusion_cost_profile(HardwareKnowledge.from_dict(raw))

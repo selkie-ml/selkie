@@ -4,7 +4,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import InitVar, asdict, dataclass, field, fields, replace
 import json
 from math import fsum, isclose, isfinite
-from statistics import fmean, median
+from statistics import fmean, median, quantiles
 from typing import Any, Literal
 
 from .hw_knowledge import HardwareKnowledge
@@ -113,12 +113,15 @@ class KernelCounterRecord:
     hw_exec_us: float | None = None
     host_enqueue_us: float | None = None
     ane_sram_spill: bool | None = None
+    capture_source: str | None = None
 
     def __post_init__(self):
         if type(self.op_ids) is not tuple or type(self.extra_vendor_metrics) is not tuple:
             raise ValueError("expected immutable op IDs and vendor metrics")
         for value in (self.op_name, self.kernel_family, self.vendor, *self.op_ids):
             _name(value)
+        if self.capture_source is not None:
+            _name(self.capture_source)
         if (type(self.capture_mode) is not str or self.capture_mode not in CAPTURE_MODES
                 or type(self.granularity) is not str or self.granularity not in GRANULARITIES):
             raise ValueError("invalid capture_mode or granularity")
@@ -175,6 +178,8 @@ class KernelCounterRecord:
                 raise ValueError("duplicate vendor metric")
             seen.add(folded)
             name = _VENDOR_NAMES.get(folded, "")
+            if not name and self.capture_source == "ncu" and type(value) in (str, bool):
+                continue
             if name == "bound_by":
                 _validate_bound(value)
             elif name == "ane_sram_spill":
@@ -215,6 +220,11 @@ class KernelCounterRecord:
     def from_dict(cls, data: dict) -> "KernelCounterRecord":
         if not isinstance(data, dict):
             raise ValueError("expected a counter record")
+        # Older NCU exports retained categorical metrics but omitted the source.
+        if data.get("vendor") == "nvidia" and "capture_source" not in data and any(
+                isinstance(pair, (list, tuple)) and len(pair) == 2 and type(pair[1]) in (str, bool)
+                for pair in data.get("extra_vendor_metrics", ())):
+            data = dict(data, capture_source="ncu")
         return cls(**{key: _tuples(v) for key, v in data.items()})
 
 
@@ -1234,6 +1244,41 @@ class ResidualCalibrator:
             before, before if not clean else after, not reason, reason)
 
 
+def timing_quality(raw_us):
+    """Compute the same inclusive repeat statistics for every device timer."""
+    if not raw_us:
+        return {}
+    if any(type(t) not in (int, float) or t <= 0 or not isfinite(t) for t in raw_us):
+        raise ValueError("expected positive finite device timings")
+    mid = median(raw_us)
+    cuts = quantiles(raw_us, n=20, method="inclusive") if len(raw_us) > 1 else [mid] * 19
+    return dict(iqr_over_median=(cuts[14] - cuts[4]) / mid, p95_over_median=cuts[18] / mid)
+
+
+def _record_failures(sample):
+    if sample.static_attrs.get("rescaled") or sample.static_attrs.get("use_raw") is False:
+        yield "RESCALED_TIMING"
+    if sample.record is None:
+        return
+    if not isinstance(sample.record, Mapping):
+        yield "INVALID_RECORD"
+        return
+    try:
+        record = KernelCounterRecord.from_dict(dict(sample.record))
+    except (ValueError, TypeError):
+        yield "INVALID_RECORD"
+        return
+    if record.capture_source in ("ncu", "profile13", "xprof"):
+        yield "DIAGNOSTIC_ONLY"
+    if (record.vendor != sample.sku.vendor or record.gpu_us != sample.duration_us
+            or record.perturbation_pct != sample.perturbation_pct):
+        yield "RECORD_MISMATCH"
+    if record.capture_mode == "hot_isolated_invalid" or (
+            record.capture_mode == "cold_flushed_micro" and
+            (not record.per_iter_flush or record.flush_bytes < 2 * sample.sku.l2_bytes)):
+        yield "INVALID_CACHE_EVIDENCE"
+
+
 @dataclass(frozen=True, slots=True)
 class CounterBatchValidation:
     accepted: bool
@@ -1253,8 +1298,12 @@ def validate_counter_batch(samples: Iterable[CounterSample], *, expected_sku: Sk
             reasons.append("TIER1_NOT_ALLOWED")
         if sample.diagnostic_only:
             reasons.append("DIAGNOSTIC_ONLY")
-        if expected_sku is not None and not sample.sku.matches(expected_sku):
+        if expected_sku is None:
+            expected_sku = sample.sku
+        if not sample.sku.matches(expected_sku):
             reasons.append("SKU_MISMATCH")
+        if sample.tier == "tier0_calibration":
+            reasons.extend(_record_failures(sample))
         if require_measured_perturbation and sample.perturbation_pct is None:
             reasons.append("PERTURBATION_MISSING")
         for value, limit, reason in (
@@ -1308,6 +1357,9 @@ def update_cusum_drift(state: CusumDriftState, z_scores: Iterable[float], *,
     if not scores or not all(isfinite(x) for x in scores):
         raise ValueError("expected finite nonempty drift evidence")
     magnitude = float(median(map(abs, scores)))
+    if state.status == "REGIME_RECALIBRATE":
+        # Only a fresh calibration can clear an invalidated baseline.
+        return CusumDriftResult(state, "REGIME_RECALIBRATE", magnitude)
     z = float(median(scores))
     repeated = state.suspect_batches > 0 and state.suspect_z * z > 0 and abs(z) > k
     if magnitude > contention_threshold and not repeated:

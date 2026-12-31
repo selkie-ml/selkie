@@ -25,8 +25,8 @@ from typing import Any, Literal
 import xml.etree.ElementTree as ET
 
 from ...counters import (CaptureMode, CounterGranularity, GIB_TO_GB, KernelCounterRecord,
-                         extract_hw_knowledge, normalize_record)
-from ...target import CounterSample, SkuFingerprint
+                         extract_hw_knowledge, normalize_record, timing_quality)
+from ...target import CounterSample, SkuFingerprint, SkuFingerprintMismatch
 from ..base import RoundTicket
 
 __all__ = (
@@ -206,6 +206,7 @@ def normalize_xctrace_summary(
 
     return normalize_record(
         "metal4", op_name=op_name, kernel_family=kernel_family, capture_mode=capture_mode,
+        capture_source="profile13",
         granularity=granularity, op_ids=tuple(op_ids), dispatch_count=dispatch_count, gpu_us=gpu_us, grid=tuple(grid),
         threads=tuple(threads), perturbation_pct=perturbation_pct, sample_count=sample_count,
         flush_bytes=flush_bytes, per_iter_flush=per_iter_flush, working_set_bytes=working_set_bytes,
@@ -503,10 +504,13 @@ def stage_timestamp_to_counter_sample(
     diagnostic_only: bool = False, parity_ok: bool | None = None,
 ) -> CounterSample:
     """Convert a pair of stage-boundary GPUTimestamps using the device tick rate."""
+    if sku.vendor != "apple":
+        raise SkuFingerprintMismatch("Metal timestamps require an Apple SKU")
     if (not math.isfinite(tick_freq_hz) or tick_freq_hz <= 0 or type(start_ticks) is not int
             or type(end_ticks) is not int or end_ticks <= start_ticks):
         raise ValueError("expected positive finite tick span and frequency")
     duration_us = (end_ticks - start_ticks) * 1e6 / tick_freq_hz
+    raw_us = tuple(raw_us)
     attrs = dict(pipeline_attrs or {})
     for key, native in (("thread_execution_width", "threadExecutionWidth"),
                         ("max_total_threads_per_threadgroup", "maxTotalThreadsPerThreadgroup"),
@@ -520,7 +524,7 @@ def stage_timestamp_to_counter_sample(
         "tier1_diagnostic" if diagnostic_only else "tier0_calibration", sku, kernel_class,
         group_id, candidate_id, duration_us=duration_us, perturbation_pct=perturbation_pct,
         anchor_drift_pct=anchor_drift_pct, diagnostic_only=diagnostic_only, static_attrs=attrs,
-        raw_us=tuple(raw_us), parity_ok=parity_ok,
+        raw_us=raw_us, parity_ok=parity_ok, **timing_quality(raw_us),
     )
 
 

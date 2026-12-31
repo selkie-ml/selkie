@@ -1,5 +1,6 @@
 """Offline calibration against independent, positive GPU timings."""
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from itertools import product
@@ -421,7 +422,17 @@ def _weights(rows):
 
 
 def _column(attrs, *names, default=None):
-    values = [next((row[key] for key in names if key in row), default) for row in attrs]
+    def value(row):
+        # Compiler analyses remain nested in TPU envelopes. Explicit workload
+        # counts take precedence over inferred compiler work.
+        for source in (row, row.get("cost_analysis"), row.get("memory_analysis")):
+            if isinstance(source, Mapping):
+                for key in names:
+                    if key in source:
+                        return source[key]
+        return default
+
+    values = [value(row) for row in attrs]
     if any(type(v) not in (int, float) or not isfinite(v) or v < 0 for v in values):
         raise ValueError(f"missing or invalid physical attribute {names[0]}")
     return np.asarray(values, dtype=float)
@@ -469,9 +480,26 @@ def _tier_b_priors(profile):
                 tau_launch_us=profile.issue_us, raw_barrier_us=profile.serial_drain_us)
 
 
-def _stream_model(attrs, profile):
-    read = _column(attrs, "read_bytes", "shape_bytes", "bytes", "stream_bytes", default=0.)
+def _traffic(attrs):
+    # XLA's "bytes accessed" is a total. Never add output traffic twice.
+    rows = []
+    for row in attrs:
+        cost = row.get("cost_analysis")
+        if isinstance(cost, Mapping) and not row.keys() & {"read_bytes", "shape_bytes", "bytes", "stream_bytes"}:
+            total = cost.get("bytes accessed", cost.get("bytes_accessed"))
+            if total is not None and not cost.keys() & {"read_bytes", "shape_bytes", "bytes", "stream_bytes"}:
+                write = row.get("write_bytes", cost.get("write_bytes", 0))
+                if type(total) not in (int, float) or type(write) not in (int, float):
+                    raise ValueError("invalid compiler byte counts")
+                row = dict(row, read_bytes=total - write)
+        rows.append(row)
+    read = _column(rows, "read_bytes", "shape_bytes", "bytes", "stream_bytes", default=0.)
     write = _column(attrs, "write_bytes", default=0.)
+    return read, write
+
+
+def _stream_model(attrs, profile):
+    read, write = _traffic(attrs)
     launches = _column(attrs, "launches", default=0.)
     barriers = _column(attrs, "barriers", default=0.)
     priors = _tier_b_priors(profile)
@@ -504,8 +532,7 @@ def _regime_model(kind, attrs, tier_b, profile):
             ("tau_cta_wave_us", waves, 1, 1.5, .45, .05, 25.),
         ], fixed + merge, pipes=2, baseline=stock)
 
-    read = _column(attrs, "read_bytes", "shape_bytes", "bytes", "stream_bytes", default=0.)
-    write = _column(attrs, "write_bytes", default=0.)
+    read, write = _traffic(attrs)
     memory = (read / bw + write / tier_b["bw_write_gbs"]) / 1000
     wave = ("tau_cta_wave_us", waves, 1, 1.5, .45, .375, 6.)
     if kind == _FUSED:
@@ -716,11 +743,13 @@ class PhysicalCalibrator:
             raise SkuFingerprintMismatch("counter sample SKU mismatch")
         validation = validate_counter_batch(samples, expected_sku=sku,
                                             require_measured_perturbation=require_measured_perturbation)
-        if isinstance(cusum_state, CusumDriftState):
-            cusum_state = cusum_state.to_dict()
-        state = () if cusum_state is None else cusum_state
-        if not validation.accepted:
-            return PhysicalCalibrationOverlay(sku, (), (), False, validation.rejection_reasons, state)
+        state = cusum_state.to_dict() if isinstance(cusum_state, CusumDriftState) else dict(cusum_state or ())
+        reasons = validation.rejection_reasons
+        drift = CusumDriftState.from_dict(state)
+        if drift.status != "OK":
+            reasons += (drift.status,)
+        if reasons:
+            return PhysicalCalibrationOverlay(sku, (), (), False, reasons, state)
 
         sku.verify_profile(base_profile)
         by_class = defaultdict(list)
@@ -730,9 +759,7 @@ class PhysicalCalibrator:
                 streams.append(row)
             else:
                 by_class[row.kernel_class].append(row)
-        # Prefer dedicated streaming probes over fused work with additional costs.
-        if not streams:
-            streams = by_class.get(_FUSED, [])
+        # Fused timings include independent wave costs and cannot set global rates.
         tier_b, stream_mape = _fit_stream(streams, base_profile)
         regimes = tuple(_fit_regime(kind, rows, tier_b, streams, base_profile)
                         for kind, rows in sorted(by_class.items()))

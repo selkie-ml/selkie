@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import csv
-from dataclasses import fields
 import io
 import json
 import math
@@ -12,7 +11,7 @@ import re
 from typing import Any
 
 from ...counters import (CAPTURE_MODES, CaptureMode, GIB_TO_GB, KernelCounterRecord,
-                         extract_hw_knowledge, normalize_record)
+                         extract_hw_knowledge, normalize_record, timing_quality)
 from ...target import CounterSample, SkuFingerprint
 
 __all__ = ("parse_ncu_csv", "parse_ncu_json", "parse_cupti_records", "cuda_record_to_counter_sample")
@@ -90,7 +89,7 @@ def _op_ids(row):
     return ()
 
 
-_PROVENANCE = ("capture_mode", "per_iter_flush", "flush_bytes", "cache_control",
+_PROVENANCE = ("capture_mode", "per_iter_flush", "flush_bytes", "cache_control", "cache_control_all",
                "working_set_bytes", "graph_working_set_bytes", "perturbation_pct")
 
 
@@ -119,7 +118,7 @@ def _worst_perturbation(*values):
 def _merge_evidence(row, evidence):
     merged = {**row}
     for key, value in evidence.items():
-        if key == "per_iter_flush":
+        if key in ("per_iter_flush", "cache_control_all"):
             value = _boolean(value)
             if key in row:
                 merged[key] = _boolean(row[key])
@@ -181,31 +180,6 @@ def _csv_rows(csv_text):
 
 def _sum_known(a, b):
     return None if a is None or b is None else a + b
-
-
-class _NcuRecord(KernelCounterRecord):
-    """Retain NCU provenance and categorical metrics alongside validated numeric counters."""
-    __slots__ = ()
-
-    def __post_init__(self):
-        # Package A validates unknown vendor values as numbers. Validate the numeric
-        # portion there, keeping raw NCU labels and flags out of arithmetic.
-        if type(self.extra_vendor_metrics) is not tuple:
-            raise ValueError("expected immutable vendor metrics")
-        numeric = []
-        seen = set()
-        for pair in self.extra_vendor_metrics:
-            if type(pair) is not tuple or len(pair) != 2:
-                raise ValueError("expected vendor metric pairs")
-            key, value = pair
-            if not isinstance(key, str) or not key.strip() or key.casefold() in seen:
-                raise ValueError("invalid or duplicate NCU metric name")
-            seen.add(key.casefold())
-            if type(value) not in (str, bool):
-                numeric.append((key, value))
-        data = {f.name: getattr(self, f.name) for f in fields(self)}
-        data["extra_vendor_metrics"] = tuple(numeric)
-        normalize_record("cuda_cute", **data)
 
 
 _LAUNCH_FIELDS = frozenset({
@@ -416,9 +390,10 @@ def _record(row, *, capture_mode, per_iter_flush, flush_bytes, working_set_bytes
             eff_mode = "hot_isolated_invalid"
     eff_ws = working_set_bytes or int(row.get("working_set_bytes") or 0)
     eff_gws = graph_working_set_bytes or int(row.get("graph_working_set_bytes") or 0)
-    if passive_cupti and eff_mode == "cold_flushed_micro" and (eff_flush <= 0 or not eff_pif):
+    if eff_mode == "cold_flushed_micro" and (eff_flush <= 0 or not eff_pif):
         eff_mode = "hot_isolated_invalid"
-        eff_flush = 0
+        if passive_cupti:
+            eff_flush = 0
     if eff_mode != "cold_flushed_micro":
         eff_pif = False
 
@@ -443,9 +418,8 @@ def _record(row, *, capture_mode, per_iter_flush, flush_bytes, working_set_bytes
     stalls = {f"stall_{kind}_pct": pct(f"smsp__warp_issue_stalled_{kind}_per_warp_active.pct",
                                       f"stall_{kind}_pct")
               for kind in ("mio_throttle", "wait", "barrier", "short_scoreboard")}
-    record_type = KernelCounterRecord if passive_cupti else _NcuRecord
-    return record_type(
-        vendor="nvidia",
+    return normalize_record(
+        "cuda_cute", capture_source="cupti" if passive_cupti else "ncu",
         op_name=name, kernel_family=family_fn(name) if family_fn else row.get("kernel_family") or name,
         granularity="dispatch", capture_mode=eff_mode, gpu_us=gpu_us,
         op_ids=_op_ids(row),
@@ -477,25 +451,29 @@ def _parse(rows, *, capture_mode, cache_control_all, flush_bytes, working_set_by
     if manifest is not None and not isinstance(manifest, Mapping):
         raise ValueError("expected a CUDA manifest mapping")
     cache_control_all = _boolean(cache_control_all)
-    cold = capture_mode == "cold_flushed_micro"
-    if cold and not passive_cupti and not cache_control_all and not flush_bytes:
-        capture_mode = "hot_isolated_invalid"
-    inferred_flush = 0
-    if cache_control_all and not flush_bytes and hw_or_profile is not None:
-        cache = extract_hw_knowledge(hw_or_profile).memory.outer_cache()
-        if cache is not None:
-            inferred_flush = 2 * cache.full_hit_bytes
-    return [
-        _record(row, capture_mode=capture_mode,
-                per_iter_flush=cache_control_all or per_iter_flush or (not passive_cupti and bool(flush_bytes)),
-                flush_bytes=(inferred_flush if inferred_flush and row.get("capture_mode", capture_mode)
-                             == "cold_flushed_micro" else flush_bytes),
-                working_set_bytes=working_set_bytes,
-                graph_working_set_bytes=graph_working_set_bytes,
-                perturbation_pct=perturbation_pct, family_fn=family_fn, manifest=manifest,
-                passive_cupti=passive_cupti)
-        for row in _rows(rows)
-    ]
+    records = []
+    for row in _rows(rows):
+        # Decide after merging container, launch and metric evidence. An explicit
+        # zero byte count must survive even when the profiler requested a flush.
+        control = cache_control_all
+        if not passive_cupti:
+            if "cache_control" in row:
+                control = str(row["cache_control"]).strip().lower() == "all"
+            if "cache_control_all" in row:
+                control = _boolean(row["cache_control_all"])
+        size = flush_bytes
+        if (control and not size and "flush_bytes" not in row and hw_or_profile is not None
+                and row.get("capture_mode", capture_mode) == "cold_flushed_micro"):
+            cache = extract_hw_knowledge(hw_or_profile).memory.outer_cache()
+            if cache is not None:
+                size = 2 * cache.full_hit_bytes
+        records.append(_record(
+            row, capture_mode=capture_mode, flush_bytes=size,
+            per_iter_flush=control or per_iter_flush or (not passive_cupti and bool(flush_bytes)),
+            working_set_bytes=working_set_bytes, graph_working_set_bytes=graph_working_set_bytes,
+            perturbation_pct=perturbation_pct, family_fn=family_fn, manifest=manifest,
+            passive_cupti=passive_cupti))
+    return records
 
 
 def parse_ncu_csv(
@@ -563,14 +541,24 @@ def cuda_record_to_counter_sample(
     p95_over_median=None, parity_ok=None,
 ) -> CounterSample:
     """Adapt CUDA evidence while keeping profiler replay out of calibration."""
-    if isinstance(record, _NcuRecord) or record.capture_mode == "hot_isolated_invalid":
+    if record.capture_source == "ncu" or record.capture_mode == "hot_isolated_invalid":
         tier, diagnostic_only = "tier1_diagnostic", True
     if diagnostic_only is None:
         diagnostic_only = tier != "tier0_calibration"
+    raw_us = tuple(raw_us)
+    quality = timing_quality(raw_us)
+    attrs = dict(static_attrs or {})
+    if record.compulsory_read_bytes and not attrs.keys() & {"shape_bytes", "read_bytes", "bytes", "stream_bytes"}:
+        attrs["read_bytes"] = record.compulsory_read_bytes
+    if record.compulsory_write_bytes:
+        attrs.setdefault("write_bytes", record.compulsory_write_bytes)
+    if record.expected_ops:
+        attrs.setdefault("expected_ops", record.expected_ops)
     return CounterSample(
         tier, sku, kernel_class, group_id, candidate_id, duration_us=record.gpu_us,
         perturbation_pct=record.perturbation_pct, diagnostic_only=diagnostic_only,
-        static_attrs=static_attrs or {}, record=record, raw_us=tuple(raw_us),
-        anchor_drift_pct=anchor_drift_pct, iqr_over_median=iqr_over_median,
-        p95_over_median=p95_over_median, parity_ok=parity_ok,
+        static_attrs=attrs, record=record, raw_us=raw_us, anchor_drift_pct=anchor_drift_pct,
+        iqr_over_median=iqr_over_median if iqr_over_median is not None else quality.get("iqr_over_median"),
+        p95_over_median=p95_over_median if p95_over_median is not None else quality.get("p95_over_median"),
+        parity_ok=parity_ok,
     )

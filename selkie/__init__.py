@@ -470,17 +470,7 @@ def load_counter_trace(path, *, backend="auto", capture_mode="in_situ_whole_grap
         if not isinstance(items, list):
             raise ValueError("canonical records payload must be a record object or list")
 
-        def restore(item):
-            # NCU also exports categorical labels and flags alongside numeric counters.
-            if isinstance(item, dict) and item.get("vendor") == "nvidia" and any(
-                isinstance(pair, list) and len(pair) == 2 and type(pair[1]) in (str, bool)
-                for pair in item.get("extra_vendor_metrics", ()) or ()
-            ):
-                from .backends.cuda_cute.counter_capture import _NcuRecord
-                return _NcuRecord.from_dict(item)
-            return KernelCounterRecord.from_dict(item)
-
-        return [restore(item) for item in items]
+        return [KernelCounterRecord.from_dict(item) for item in items]
 
     if backend == "metal4":
         from .backends.metal4.counter_capture import (

@@ -329,7 +329,9 @@ class _Machine:
         scratch = hw.memory.scratchpad()
         self.eta = (scratch.dma_overlap_eff if scratch and scratch.dma_overlap_eff
                     else hw.sync.bw_concurrency_cap)
-        self.launch = (hw.sync.issue_us + hw.sync.serial_drain_us) / 1000
+        # Native atom geometry may come from a different reference device.
+        sync = profile.knowledge.sync
+        self.launch = (sync.issue_us + sync.serial_drain_us) / 1000
 
     def gemm(self, m, n, k):
         a = self.atom
@@ -551,9 +553,11 @@ def _tape(graph, profile, plan, imbalance, full, registry=None, physical_overlay
 
 
 def _forward_costs(graph, profile, sharding, *, moe_imbalance=.15, full_causal_attn=False,
-                   registry=None, physical_overlay_sha256=""):
+                   registry=None, physical_overlay_sha256=None):
+    if physical_overlay_sha256 is None:
+        physical_overlay_sha256 = _ACTIVE_PHYSICAL_SHA256.get()
     tape = _tape(graph, resolve_profile(profile), sharding or ShardingPlan(), moe_imbalance,
-                 full_causal_attn, registry, physical_overlay_sha256 or _ACTIVE_PHYSICAL_SHA256.get())
+                 full_causal_attn, registry, physical_overlay_sha256)
     return {name: (f.logical, f.ms) for name, (f, _) in tape.items()}
 
 
@@ -911,9 +915,10 @@ def _balance_breakdown(breakdown, step):
 
 
 def _simulate_graph(graph: TrainingGraph, profile, cfg, *, remat=None, sharding=None, interconnect=None,
-                    coeffs=_UNSET, registry=None, physical_overlay_sha256=""):
+                    coeffs=_UNSET, registry=None, physical_overlay_sha256=None):
     # Registered sharding and checkpoint solvers call back without extra kwargs.
-    physical_overlay_sha256 = physical_overlay_sha256 or _ACTIVE_PHYSICAL_SHA256.get()
+    if physical_overlay_sha256 is None:
+        physical_overlay_sha256 = _ACTIVE_PHYSICAL_SHA256.get()
     extensions = _Ref(registry) if registry is not None else None
     eff_coeffs = _ACTIVE_COEFFS.get() if coeffs is _UNSET else coeffs
     betas = _resolve_training_betas(eff_coeffs, profile) if eff_coeffs is not None else None

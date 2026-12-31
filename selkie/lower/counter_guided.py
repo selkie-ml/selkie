@@ -493,12 +493,16 @@ def verify_and_accept_rewrite(
     profile = hw_or_profile if isinstance(hw_or_profile, TargetProfile) else None
     if expected_sku is not None and profile is not None:
         expected_sku.verify_profile(profile)
+    digest = None
     for overlay in (physical_overlay, before_overlay, after_overlay):
         if overlay is None:
             continue
         if profile is None:
             raise SkuFingerprintMismatch("physical calibration requires a TargetProfile")
-        apply_tier_b_overlay(profile, overlay, expected_sku=expected_sku)
+        hw_or_profile = apply_tier_b_overlay(profile, overlay, expected_sku=expected_sku)
+        if digest is not None and digest != overlay.payload_sha256:
+            raise ValueError("rewrite captures use different physical overlays")
+        digest = overlay.payload_sha256
         # Pin the driver as well as the geometry across both captures.
         expected_sku = overlay.sku
     hw = extract_hw_knowledge(hw_or_profile)
@@ -511,6 +515,8 @@ def verify_and_accept_rewrite(
         reasons.append("teardown")
 
     reports = (before_report, after_report)
+    if digest and any(r.perturbation_pct is None for report in reports for r in report.records):
+        reasons.append("perturbation_missing")
     perturbation = max((report.perturbation_pct for report in reports), key=abs)
     if not all(abs(report.perturbation_pct) <= effective_max_pert for report in reports):
         reasons.append("perturbation")
