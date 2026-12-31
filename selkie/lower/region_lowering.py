@@ -566,17 +566,13 @@ def _projection_body(region, weights):
 
 def _attention_body(a, length, *, warp_size=32, hip=False):
     h, kv, d = a["H"], a["KV"], a["HD"]
-    require(warp_size in (32, 64) and d > 0 and d % warp_size == 0,
-            "attention head dimension must be a multiple of the warp size")
-    reduce = "__shfl_xor(dot, off)" if hip else "__shfl_xor_sync(0xffffffffu, dot, off)"
+    require(warp_size in (32, 64) and d > 0, "invalid warp size or attention head dimension")
     broadcast = "__shfl(" if hip else "__shfl_sync(0xffffffffu, "
     return f"""
     if (row>=a5[0] || a3[0]<0 || a3[0]>{length}) return;
     const int head=blockIdx.y, base=(row*{h}+head)*{d}, kvhead=head/{h//kv};
-    constexpr int warp={warp_size}, channels={d//warp_size};
-    float peak=-INFINITY, mass=0, acc[channels]={{}}, query[channels];
-    #pragma unroll
-    for (int j=0; j<channels; ++j) query[j]=float(a0[base+lane+j*warp]);
+    constexpr int warp={warp_size}, channels=({d}+warp-1)/warp;
+    float peak=-INFINITY, mass=0, acc[channels]={{}};
     for (int t=0; t<=a3[0]+row; ++t) {{
         int p=t-a3[0];
         if (p>=0) {{
@@ -584,15 +580,16 @@ def _attention_body(a, length, *, warp_size=32, hip=False):
             while (u>p && a4[u]<u) u=a4[u];
             if (u!=p) continue;
         }}
-        const int idx=((p<0?t:p)*{kv}+kvhead)*{d};
+        const size_t idx=(size_t(p<0?t:p)*{kv}+kvhead)*{d};
         const bf *key=(p<0?a6:a1)+idx, *value=(p<0?a6+{length*kv*d}:a2)+idx;
-        float dot=0;
-        #pragma unroll
-        for (int j=0; j<channels; ++j) dot=fmaf(query[j],float(key[lane+j*warp]),dot);
-        #pragma unroll
-        for (int off=warp/2; off; off>>=1) dot+={reduce};
-        // The XOR butterfly leaves the same score in every lane.
-        const float score=dot*rsqrtf({d}.0f);
+        // Preserve the ordered FP32 dot, sharing one score across all value channels.
+        float score=0;
+        if (!lane) {{
+            float dot=0;
+            for (int z=0; z<{d}; ++z) dot=fmaf(float(a0[base+z]),float(key[z]),dot);
+            score=dot*rsqrtf({d}.0f);
+        }}
+        score={broadcast}score, 0);
         if (score==-INFINITY) continue;
         float x=0, y=0;
         if (!lane) {{
@@ -605,10 +602,16 @@ def _attention_body(a, length, *, warp_size=32, hip=False):
         y={broadcast}y, 0);
         mass=mass*x+y;
         #pragma unroll
-        for (int j=0; j<channels; ++j) acc[j]=acc[j]*x+y*float(value[lane+j*warp]);
+        for (int j=0; j<channels; ++j) {{
+            int i=lane+j*warp;
+            if (i<{d}) acc[j]=acc[j]*x+y*float(value[i]);
+        }}
     }}
     #pragma unroll
-    for (int j=0; j<channels; ++j) a7[base+lane+j*warp]=bf(mass==0.f ? 0.f : acc[j]/mass);"""
+    for (int j=0; j<channels; ++j) {{
+        int i=lane+j*warp;
+        if (i<{d}) a7[base+i]=bf(mass==0.f ? 0.f : acc[j]/mass);
+    }}"""
 
 
 def commit_groups(model, *, read_state=False):
@@ -722,6 +725,7 @@ def gpu_dispatch(region, context, *, hip, bindings=None):
         args.append(("const " if i < len(reads) else "") + f"{scalar} *a{i}")
     source = f"""{header}
 #include <math.h>
+#include <stddef.h>
 extern "C" __global__ void {entry}({', '.join(args)}) {{
     const int row=blockIdx.x, lane=threadIdx.x;
     {body}

@@ -839,6 +839,18 @@ def verify_rewrite_certificate(cert, *, policy=None) -> None:
     require(type(policy) is EliminationPolicy and policy.admits(cert), "rewrite rejected by policy")
 
 
+def _shortlist_scan_bytes(matrix, static, ring, cohort, unproved_panels):
+    """Reconstruct the full panel, fetched union and savings for one cohort."""
+    panel = weight_spec_nbytes(matrix)
+    if not cohort:
+        return panel, 0, 0
+    if unproved_panels:
+        return panel, panel, 0
+    n, k = matrix.shape
+    union = codec_weight_nbytes((min(n, static + cohort * ring), k), matrix.codec, matrix.scale_dtype)
+    return panel, union, panel - union
+
+
 @_algebraic_checks
 def verify_scan_credit_receipt(spec, sliced_plan, certificate) -> ScanAccountingReport:
     """Replay the local proofs and independently count launches from source row intervals."""
@@ -855,18 +867,17 @@ def verify_scan_credit_receipt(spec, sliced_plan, certificate) -> ScanAccounting
         runs = len(contiguous_runs(rows[w.operand]))
         producer = producers[w.operand]
         matrix = weights[producer.weights[0]]
-        n, k = matrix.shape
         if w.rule_id is Rule.INDEX_BUDGET:
             retained = len(contiguous_runs(w.dimensions[0]))
-            panel = codec_weight_nbytes((producer.outputs[0].shape[-1], k), matrix.codec, matrix.scale_dtype)
+            panel = codec_weight_nbytes((producer.outputs[0].shape[-1], matrix.shape[-1]),
+                                        matrix.codec, matrix.scale_dtype)
             union = panel if retained else 0
             saved = max(0, runs - retained) * panel
         else:
             static, ring, _ = w.dimensions
             cohort = rows[w.operand].bit_count() * sliced_plan.contract.streams
-            panel = weight_spec_nbytes(matrix)
-            union = codec_weight_nbytes((min(n, static + cohort * ring), k), matrix.codec, matrix.scale_dtype)
-            saved = panel - union
+            panel, union, saved = _shortlist_scan_bytes(
+                matrix, static, ring, cohort, sliced_plan.contract.unproved_panels)
         require(credit.distinct_runs == runs and credit.panel_bytes == panel
                 and credit.cohort_union_bytes == union and credit.channel_first_scan_bytes == saved,
                 "channel-first scan mismatch")

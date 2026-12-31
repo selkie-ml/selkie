@@ -49,7 +49,8 @@ def test_full_decode(backend, adapter, target, dispatches, issued, att_issued, d
     if backend == "pallas":
         assert dispatch.attention.padded_shape == (1, 8, 8, 2304)
     if backend in ("cuda", "hip"):
-        assert "__shfl_xor" in dispatch.source and dispatch.attention.shared_scores
+        assert "score=__shfl" in dispatch.source and dispatch.attention.shared_scores
+        assert "__shfl_xor" not in dispatch.source
         logical = next(r for r in pipeline.fused_graph.ops if r.fused_id == "l0.attn")
         renamed = replace(dispatch, entry_name="arbitrary")
         scalar = replace(renamed, attention=AttentionWork(shared_scores=False))
@@ -142,13 +143,27 @@ def test_folded_tiles_and_invalid_wave():
     assert work.padded_shape == (2, 4, 192, 768)
     assert work.issued_flops(0, 256) == 4 * 2 * 4 * 192 * 768 * 256
     with pytest.raises(ValueError, match="warp size"):
-        _attention_body(dict(H=4, KV=2, HD=96), 8, warp_size=64, hip=True)
+        _attention_body(dict(H=4, KV=2, HD=96), 8, warp_size=16, hip=True)
+
+
+@pytest.mark.parametrize("backend,adapter,target,hd", [
+    ("cuda", CudaAdapter(), "h100_sm90", 48),
+    ("hip", HipAdapter(), None, 32),
+    ("hip", HipAdapter(), None, 96),
+])
+def test_partial_wave_decode(backend, adapter, target, hd):
+    result = _decode(backend, adapter, target, layers=1, d_model=4*hd, n_heads=4,
+                     kv_heads=2, head_dim=hd, ffn_dim=512, vocab=512).executable
+    attn = next(r for r in result.regions if r.region_id == "l0.attn")
+    assert attn.work.issued_flops == attn.work.logical_flops == 4 * 4 * hd * 2049
+    assert result.artifacts[attn.artifacts[0].source_key].attention.shared_scores
 
 
 # Two banks keep a lane's next shuffle from overwriting a previous result
 # until all its peers have consumed it. Run the emitted body unchanged.
 _HOST = r"""
 #include <math.h>
+#include <stddef.h>
 #include <cstdio>
 #include <condition_variable>
 #include <mutex>
@@ -172,8 +187,6 @@ float shuffle(float value, int src) {
     } else ready.wait(guard,[&]{return generation!=step;});
     return bank[step%2][src];
 }
-float __shfl_xor(float v,int off) {return shuffle(v,lane^off);}
-float __shfl_xor_sync(unsigned,float v,int off) {return shuffle(v,lane^off);}
 float __shfl(float v,int src) {return shuffle(v,src);}
 float __shfl_sync(unsigned,float v,int src) {return shuffle(v,src);}
 struct {int y;} blockIdx{3};
@@ -196,8 +209,8 @@ int main() {
 
 
 @pytest.mark.skipif(not shutil.which("g++"), reason="host C++ compiler unavailable")
-@pytest.mark.parametrize("hd", [128, 256])
-@pytest.mark.parametrize("warp", [32, 64])
+@pytest.mark.parametrize("warp,hd", [(32, 48), (32, 128), (32, 256),
+                                    (64, 32), (64, 96), (64, 128), (64, 256)])
 def test_emitted_attention_cpu(tmp_path, hd, warp):
     body = _attention_body(dict(H=4, KV=2, HD=hd), 9, warp_size=warp, hip=warp == 64)
     exe = tmp_path / "wave"
@@ -231,6 +244,13 @@ def test_emitted_attention_cpu(tmp_path, hd, warp):
 
     assert np.all(run(parents, -1) == -99) and np.all(run(parents, 10) == -99)
     q.fill(1)
+    # Ordered FP32 loses the 8 before cancellation. The XOR tree retained it.
+    k[:2, 1] = 0
+    k[0, 1, :3] = (2**28, 8, -(2**28))
+    v[0, 1], v[1, 1] = 1, 0
+    out = run(parents, 0)
+    np.testing.assert_array_equal(out[1, 3], .5)
+    assert np.all(out[:, :3] == -99) and np.all(out[5] == -99)
     k[0, 1, 0] = -np.inf
     v[0] = np.nan
     k[1, 1, 0] = np.nan

@@ -144,6 +144,26 @@ def test_mla_latent_and_expanded_kv_traffic():
         attention_io_floor(**args, cache="latent")
 
 
+def test_latent_materialization_uses_logical_query_width():
+    args = dict(batch=1, query_len=8, past_len=2040, n_q_heads=32, n_kv_heads=32,
+                head_dim_v=128, fast_memory_bytes=4096, cache="latent",
+                d_latent=512, d_nope=128, d_rope=64)
+    floor = attention_io_floor(head_dim_k=130, **args)
+    assert floor == attention_io_floor(head_dim_k=192, **args)
+    assert floor.hk_bytes == floor.io_floor_bytes == 16_906_289
+
+
+@pytest.mark.parametrize("window,fast", [(1, 64), (1, 4096), (None, 64)])
+def test_certified_attention_excludes_unproved_capacity(window, fast):
+    floor = attention_io_floor(batch=1, query_len=2048, past_len=0, n_q_heads=1, n_kv_heads=1,
+                               head_dim_k=128, head_dim_v=128, fast_memory_bytes=fast,
+                               window_size=window, certified=True)
+    assert floor.certified and floor.hk_bytes is None
+    assert floor.io_floor_bytes == floor.compulsory_bytes == 2_097_152
+    account_io(floor, fast_memory_bytes=fast, materialized_read_bytes=3 * 524288,
+               materialized_write_bytes=524288)
+
+
 @pytest.mark.parametrize("window,distinct", [(None, None), (100, None), (6, None), (2, None), (2, 9)])
 def test_causal_pairs_sliding_union_and_capacity_minimum(window, distinct):
     args = dict(batch=2, query_len=8, past_len=3, n_q_heads=4, n_kv_heads=2,

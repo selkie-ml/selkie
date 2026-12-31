@@ -292,8 +292,6 @@ using hip_bfloat16 = float;
 using __nv_bfloat16 = float;
 float __float2bfloat16_rn(float x) {return x;}
 float rsqrtf(float x) {return 1/std::sqrt(x);}
-float __shfl_xor_sync(unsigned, float x, int) {return x;}
-float __shfl_xor(float x, int) {return x;}
 float __shfl_sync(unsigned, float x, int) {return x;}
 float __shfl(float x, int) {return x;}
 void __syncwarp() {}

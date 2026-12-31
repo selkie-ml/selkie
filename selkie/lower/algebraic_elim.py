@@ -123,12 +123,17 @@ def _metrics(original, candidate, *, bf16=False):
     return ulp_distance(candidate, original, bf16=bf16), kl
 
 
+def _chain_operands(arrays, n):
+    a, b, c = map(np.asarray, arrays)
+    return a, b, c[:, None] if n == 1 and c.ndim == 1 else c
+
+
 def certify_matrix_chain(m, k, r, n, *, arrays=None, unit_bytes=4, private=True,
                          rounding_free=True, tile=1, cost_profile=None) -> RewriteCertificate:
     """Prove A(BC), including a final vector treated as a single column.
 
     The delta counts one logical intermediate. A write and read save twice that size.
-    Arrays enable a native componentwise check and a BF16 output observation.
+    Without arrays the analytical estimate is ineligible for bounded lowering.
     """
     dims = m, k, r, n
     order, delta = choose_chain(*dims, unit=unit_bytes, tile=tile, cost_profile=cost_profile)
@@ -143,9 +148,7 @@ def certify_matrix_chain(m, k, r, n, *, arrays=None, unit_bytes=4, private=True,
                 ("write_read_bytes", 2 * delta.intermediate_bytes), ("fp32_envelope", witness.envelope))
     metrics = None
     if arrays is not None:
-        a, b, c = map(np.asarray, arrays)
-        if n == 1 and c.ndim == 1:
-            c = c[:, None]
+        a, b, c = _chain_operands(arrays, n)
         require((a.shape, b.shape, c.shape) == shapes and a.dtype == b.dtype == c.dtype
                 and a.dtype in (np.float32, np.float64), "invalid chain bindings")
         with np.errstate(over="raise", invalid="raise"):
@@ -288,8 +291,8 @@ def _normal_scale(values, gain, dtype):
     return stored
 
 
-def _fold_matrix(w, gain, codec, mode, x, xg, scale_dtype, tensor_scale):
-    """Transform metadata with fixed codes, except for explicitly calibrated NVFP4."""
+def _fold_matrix(w, gain, codec, mode, x, xg, scale_dtype, tensor_scale, *, prefused=None):
+    """Replay offline replacement masters or transform the stored weight locally."""
     if codec == "w8a8":
         require(w.shape[1] * 128**2 < 2**31, "INT32 overflow")
         codes, scales = quantize_int8(w)
@@ -300,7 +303,11 @@ def _fold_matrix(w, gain, codec, mode, x, xg, scale_dtype, tensor_scale):
                 "activation quantization changed")
         return (codes * changed[:, None], _linear(xg, (codes, scales), codec),
                 _linear(x, (codes, changed), codec))
-    if codec == "q4_g64":
+    if prefused is not None:
+        master, policy = prefused
+        original = prefusion._quantized(w.astype(np.float64, copy=False), policy)
+        folded = prefusion._quantized(master, policy)
+    elif codec == "q4_g64":
         dtype = np.float16 if scale_dtype in ("fp16", "float16") else np.float32
         codes, scale, bias = pack_q4_g64(w, scale_dtype=dtype)
         original = unpack_q4_g64(codes, scale, bias)
@@ -322,7 +329,7 @@ def _fold_matrix(w, gain, codec, mode, x, xg, scale_dtype, tensor_scale):
     else:
         store = bf16_fence_np if codec == "bf16" else np.float32
         original = store(w)
-        folded = store(original * gain)
+        folded = store(w.astype(np.float64) * gain) if codec == "bf16" else store(original * gain)
     if mode != "master_calibration" and np.all(np.frexp(abs(gain))[0] == .5):
         require(np.array_equal(folded, _normal_scale(original, gain, np.float32)),
                 "weight rounding changed")
@@ -332,7 +339,8 @@ def _fold_matrix(w, gain, codec, mode, x, xg, scale_dtype, tensor_scale):
 def certify_rmsnorm_gamma_fold(gamma, weights, x_norm, *, codec="bf16", consumers=None,
                                tied=False, immutable=True, scale_offset=0., bf16_before_scale=False,
                                head_dim=None, rotary_dim=None, group_size=None, scale_dtype=None,
-                               tensor_scale=1., has_master_fp=False, allow_bounded=False, strict=False):
+                               tensor_scale=1., has_master_fp=False, allow_bounded=False, strict=False,
+                               _prefusion_result=None):
     """Certify one complete fanout on supplied normalized rows and read-only masters.
 
     Pass one output-major matrix or a tuple in consumer order. Packed formats return
@@ -375,9 +383,13 @@ def certify_rmsnorm_gamma_fold(gamma, weights, x_norm, *, codec="bf16", consumer
                         and np.array_equal(xg, _normal_scale(x, g, np.float32)),
                         "activation rounding changed")
             folded, observations = [], []
-            for w in matrices:
+            replacements = dict(_prefusion_result.replacements) if _prefusion_result is not None else None
+            for i, w in enumerate(matrices):
+                prefused = None
+                if replacements is not None:
+                    prefused = replacements[consumers[i].weights[0]], _prefusion_result.report.policy
                 new, ref, got = _fold_matrix(w, g, codec, result.transform_mode, x, xg,
-                                              scale_dtype, tensor_scale)
+                                              scale_dtype, tensor_scale, prefused=prefused)
                 require(np.isfinite(new).all(), "nonfinite folded weight")
                 if exact:
                     require(compare_tensors(got, ref, bit_exact=True)["passed"], "changed dot product")
@@ -448,7 +460,7 @@ def _graph_gamma_candidates(spec, plan, masters, policy):
         _, cert = certify_rmsnorm_gamma_fold(
             gain, weights, x, codec=w.codec, consumers=users, scale_dtype=w.scale_dtype,
             scale_offset=dict(norm.attrs).get("scale_offset", 0.), has_master_fp=True,
-            allow_bounded=policy.allow_bounded)
+            allow_bounded=policy.allow_bounded, _prefusion_result=result)
         if not cert.sound:
             continue
         region = (norm, *users)
@@ -509,6 +521,9 @@ def verify_elimination(cert, *, policy=None) -> None:
         dims = evidence.get("dimensions")
         require(type(dims) is tuple and len(dims) == 4 and cert.source_digest == digest_payload(dims),
                 "missing chain geometry")
+        bindings = evidence.get("bindings")
+        require(cert.numcheck_digest and type(bindings) is bytes and len(bindings) == 32,
+                "missing chain numerical evidence")
         m, k, r, n = dims
         require(cert.flops_eliminated == 2 * (m*k*r + m*r*n - k*r*n - m*k*n) > 0
                 and cert.io_bytes_eliminated == evidence.get("unit_bytes", 0) * (m*r - k*n) > 0
@@ -531,12 +546,17 @@ def verify_elimination(cert, *, policy=None) -> None:
                 and cert.numcheck_digest, "unknown or unchecked arithmetic rule")
 
 
-def lower_elimination(region, cert, *, capabilities=frozenset(), policy=None) -> EliminationIR | None:
-    """Require a matching region, rule capability and explicit observer admission."""
+def lower_elimination(region, cert, *, capabilities=frozenset(), policy=None,
+                      arrays=None) -> EliminationIR | None:
+    """Require matching region and chain operands, rule capability and observer admission."""
     try:
         verify_elimination(cert, policy=policy)
         if cert.rule not in capabilities or digest_payload(region) != cert.source_digest:
             return None
+        if cert.rule == "A.chain":
+            bindings = dict(cert.witnesses)["bindings"]
+            if arrays is None or digest_payload(*_chain_operands(arrays, region[-1])) != bindings:
+                return None
         ops = {
             "A.chain": ("BC", "A(BC)"), "A.mla": ("Q_N @ W_UK", "P @ C", "latent @ W_UV.T"),
             "E.diagonal": ("fold_diagonal",), "E.inverse_pair": ("identity",),

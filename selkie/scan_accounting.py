@@ -108,7 +108,7 @@ def compute_shortlist_scan_credit(op, matrix, *, mask, streams, static_n, ring_n
         require(all(type(i) is int and 0 <= i < n for i in ids)
                 and int(bool(rows)) <= len(ids) <= union, "invalid certified panel union")
         union = len(ids)
-    fetched = full if unproved_panels else packed(union)
+    fetched = full if rows and unproved_panels else packed(union)
     saved = full - fetched if rows else 0
     return ScanCredit(
         Rule.SHORTLIST_DOT, op.outputs[0].name, 2 * rows * (n - count) * k,

@@ -272,6 +272,8 @@ def attention_io_floor(
     The union of distinct KV rows controls compulsory reads. The causal
     pair count controls Flash traffic and materialized probability bytes.
     Take the cheaper capacity bound to allow either implementation.
+    Windowed attention and memories too small for a complete row pair
+    can stream channels outside this tiling model.
     """
     _counts(batch, query_len, past_len, d_latent, d_rope, d_nope, w_uk_bytes, w_uv_bytes)
     _counts(n_q_heads, n_kv_heads, head_dim_k, head_dim_v, fast_memory_bytes, minimum=1)
@@ -316,12 +318,14 @@ def attention_io_floor(
 
     fast = fast_memory_bytes
     qo_row = q_width * q + head_dim_v * o
+    model = "sound_lower_bound" if certified else f"attention_{cache}:v1"
+    if certified and (window_size is not None or fast < qo_row + kv_row):
+        return _floor(read, write, None, model, tier, certified, fast)
     flash = max(0, ceil(pairs * qo_row * kv_row / (2 * fast)) - 2 * fast)
     # Dense materialization computes QK and PV over the distinct key set.
-    qk = _heterogeneous_hk(rows * distinct * head_dim_k, q, kv, p, fast)
+    qk = _heterogeneous_hk(rows * distinct * q_width, q, kv, p, fast)
     pv = _heterogeneous_hk(rows * distinct * head_dim_v, p, kv, o, fast)
     materialized = 2 * ceil(pairs * p) + qk + pv
-    model = "sound_lower_bound" if certified else f"attention_{cache}:v1"
     return _floor(read, write, min(flash, materialized), model, tier, certified, fast)
 
 

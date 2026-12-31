@@ -15,7 +15,9 @@ from selkie.scan_accounting import (
     build_complete_weight_shapes, compute_index_budget_scan_credit, compute_shortlist_scan_credit,
     contiguous_runs, dispatch_run_count,
 )
-from selkie.verifier import causal_contractions_checked, validate_causal_shape_map, verify_scan_credit_receipt
+from selkie.verifier import (
+    _shortlist_scan_bytes, causal_contractions_checked, validate_causal_shape_map, verify_scan_credit_receipt,
+)
 
 
 def _compile(builder):
@@ -92,3 +94,15 @@ def test_shortlist_cohort_union():
     proved = account(panel_rows=tuple(range(192)))
     assert proved.row_stream_weight_bytes == 4 * (full - packed(128))
     assert proved.channel_first_scan_bytes == full - packed(192)
+
+
+@pytest.mark.parametrize("mask,unproved", [(0, False), (0, True), (1, True)])
+def test_shortlist_no_scan_credit(mask, unproved):
+    spec = models.shortlist_decoder()
+    op = next(o for o in spec.ops if o.op_id == "logits")
+    w = next(w for p in spec.weight_packs for w in p.weights if w.name == op.weights[0])
+    credit = compute_shortlist_scan_credit(op, w, mask=mask, streams=1, static_n=64, ring_n=64,
+                                            unproved_panels=unproved)
+    expected = _shortlist_scan_bytes(w, 64, 64, mask.bit_count(), unproved)
+    assert expected == (weight_spec_nbytes(w), weight_spec_nbytes(w) if mask else 0, 0)
+    assert expected == (credit.panel_bytes, credit.cohort_union_bytes, credit.channel_first_scan_bytes)
