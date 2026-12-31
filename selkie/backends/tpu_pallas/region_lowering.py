@@ -1,12 +1,12 @@
 """Offline Pallas linking with lazy binding to the runtime supplied by the caller."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from inspect import getsource
 from math import prod
 
 from ...algebra.layout import check_memory_bounds
 from ...contracts import require
 from ...lower.dsl import lower_overlay_to_target
-from ...lower.region_lowering import Dispatch, capabilities_for, decoder_guard, emit_graph
+from ...lower.region_lowering import Dispatch, capabilities_for, commit_groups, decoder_guard, emit_graph
 from ...lower.tpu_plan import verify_tpu_execution_plan
 from ...lower.tpu_schedule import load_tpu_v1
 from ...ops import OpKind
@@ -97,7 +97,10 @@ def decoder_row(bound, args, jax, jnp, pl, pltpu, interpret):
         return args[1][x]
     if kind == "RMSNorm":
         y = x.astype(jnp.float32)
-        return (y * jax.lax.rsqrt(jnp.mean(y*y, -1, keepdims=True) + a["eps"]) * args[1]).astype(x.dtype)
+        y = y * jax.lax.rsqrt(jnp.mean(y*y, -1, keepdims=True) + a["eps"])
+        if a["bf16_before_scale"]:
+            y = y.astype(jnp.bfloat16).astype(jnp.float32)
+        return (y * args[1]).astype(x.dtype)
     if kind == "ElementwiseAct":
         y = x.astype(jnp.float32)
         return ((y + args[1]) if a["op"] == "add" else (jax.nn.silu(y) * args[1])).astype(x.dtype)
@@ -181,12 +184,22 @@ def _emit(region, ctx, cap, by_op):
     check_memory_bounds(memory, configured=first.schedule.vmem_limit_bytes,
                         architecture=load_tpu_v1(arch).max_vmem_limit_bytes)
     program = PallasProgram(arch, stages, region.ops[0].attrs, len(region.state_writes), fn.__name__)
-    reads = region.inputs + region.weights + region.state_reads
-    if first.family == "TreeVerifyCommit":
-        reads += region.state_writes
+    inputs = region.ops[0].inputs if len(stages) == 1 else region.inputs
+    reads = inputs + region.weights + region.state_reads
     writes = tuple(t.name for t in region.outputs) + region.state_writes
-    return (Dispatch(fn.__name__, getsource(_ancestry) + getsource(fn), reads, writes,
-                     (prod(first.grid), 1, 1), (1, 1, 1), memory, program),)
+    s = first.schedule
+    dispatch = Dispatch(fn.__name__, getsource(_ancestry) + getsource(fn), reads, writes,
+                        (prod(first.grid), 1, 1), (1, 1, 1), memory, program,
+                        tile=(s.tile_m, s.tile_n, s.tile_k) if fn is dense_bf16 else None)
+    if first.family != "TreeVerifyCommit":
+        return (dispatch,)
+    groups = []
+    for group in commit_groups(model, read_state=True):
+        slots = tuple(b.slot for b in group)
+        pending = tuple(key for b in group for key in b.values)
+        groups.append(replace(dispatch, reads=inputs[:5] + pending + slots,
+                              writes=writes[:1] + slots, native=replace(program, states=len(group))))
+    return tuple(groups)
 
 
 class TpuAdapter:
@@ -204,4 +217,4 @@ class TpuAdapter:
             return _emit(region, ctx, cap, by_op)
 
         caps = capabilities_for(profile, ("dense_swiglu",), ("op:GQAAttention",))
-        return emit_graph(graph, report, profile, emit_stage, caps, report.tpu_plan)
+        return emit_graph(graph, report, profile, emit_stage, caps, report.tpu_plan, overlay)

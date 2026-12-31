@@ -6,16 +6,7 @@ from itertools import accumulate
 from math import isfinite
 from typing import Literal
 
-
-@dataclass(frozen=True, slots=True)
-class WorkDomain:
-    logical_elements: int
-    issued_elements: int
-    capacity_elements: int
-    expanded_bytes: int
-    reused_bytes: int
-    reduction_extent: int
-    exact_order: bool
+from .contracts import WorkDomain
 
 
 Mode = Literal["raw", "packed_chunks", "resident"]

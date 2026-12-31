@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from math import isfinite, prod
@@ -10,7 +11,7 @@ from types import MappingProxyType
 from typing import Literal, Protocol
 
 from ..contracts import OrderPolicy, require
-from ..dsl import DeploymentOverlay, _tensor_bytes
+from ..dsl import DeploymentOverlay, ExecutionMode, _tensor_bytes
 from ..ir import AccessMode
 from ..model_sim import resolve_profile, weight_nbytes
 from ..ops import OpKind
@@ -18,11 +19,12 @@ from ..schedule import schedule_arch, schedule_backend
 from ..target import cuda_resource_arch
 from .execution_ir import (
     BarrierKind, BufferBinding, BufferSlot, CudaResources, EpochStep, GridPolicy,
-    KernelArtifactRef, LaunchNode, StorageClass, expand_binding_effects,
+    KernelArtifactRef, LaunchNode, MAX_DATA_BINDINGS, StorageClass, expand_binding_effects,
 )
 from .execution_plan import ExecutionPlan, build_execution_plan, verify_execution_plan
 from .fusion import FusedOp, verify_fused_graph
 from .fusion_cost import KernelFootprint, estimate_kernel_body_us, load_fusion_cost_profile
+from .prefusion import _hash
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +100,8 @@ class Dispatch:
     local_bytes: int = 0
     native: object = None
     workspace: tuple[tuple[str, int], ...] = ()
+    tile: tuple[int, int, int] | None = None
+    reduction_flops: int = 0
 
     @property
     def source_key(self):
@@ -133,6 +137,7 @@ class ExecutableResult:
     regions: tuple[RegionLowering, ...]
     artifacts: Mapping[str, Dispatch]
     coverage: CoverageReport
+    source_digest: bytes
     native_payload: object = None
 
     @property
@@ -146,14 +151,35 @@ class BackendAdapter(Protocol):
     def realize(self, graph, profile, overlay) -> ExecutableResult: ...
 
 
-def realize_graph(graph, adapter: BackendAdapter, *, profile, overlay=None) -> ExecutableResult:
+def source_digest(graph, overlay):
+    return _hash("executable-v1", graph.model, graph.ops, graph.ar_inplace, graph.pack_state_slabs,
+                 graph.state_groups, graph.commit_bindings, graph.prefusion_digest, graph.observations, overlay)
+
+
+def realize_graph(graph, adapter: BackendAdapter, *, profile, overlay=None,
+                  contract=None, workload=None) -> ExecutableResult:
     verify_fused_graph(graph, proof_carrying=True)
     profile = resolve_profile(profile)
     require(schedule_backend(profile) == adapter.backend, "backend/profile mismatch")
     overlay = overlay or graph.overlay or DeploymentOverlay()
     require(graph.overlay is None or overlay == graph.overlay, "changed deployment overlay")
+    model = graph.model
+    for scope in (contract, overlay.observable_contract):
+        if scope is not None:
+            require(scope.n <= model.max_verify_m and scope.streams <= model.max_batch
+                    and scope.prefix + scope.n <= model.max_len
+                    and scope.mode in (ExecutionMode.DECODE_STEP, ExecutionMode.SPECULATIVE_VERIFY_TREE),
+                    "unsupported executable observation domain")
+    if workload is not None:
+        require(workload.active_m <= model.max_verify_m and workload.batch <= model.max_batch
+                and workload.streams <= model.max_batch and workload.context <= model.max_len
+                and workload.phase in ("decode", "decode_step", "speculative_verify_tree"),
+                "unsupported executable workload")
+    digest = source_digest(graph, overlay)
     result = adapter.realize(graph, profile, overlay)
     tape = result.execution_plan
+    require(result.source_digest == digest and (tape.physical is None or tape.physical.model == model),
+            "stale executable source or partition")
     verify_execution_plan(tape, profile=profile, cache_line_bytes=profile.knowledge.memory.cache_line_bytes)
     expected = tuple(o.op_id for o in graph.model.ops)
     actual = tuple(i for r in result.regions for i in r.member_ids)
@@ -200,44 +226,83 @@ def realize_graph(graph, adapter: BackendAdapter, *, profile, overlay=None) -> E
     return replace(result, coverage=CoverageReport(expected, actual, ()))
 
 
-def _footprint(op, slots, flops, dispatch):
+def _footprint(op, slots, flops, dispatch, *, lookup_bytes=0, commit_rows=None):
     read = write = 0
     for b in op.bindings:
-        for lo, hi, mode, _ in expand_binding_effects(slots[b.slot_id], b):
+        slot = slots[b.slot_id]
+        for lo, hi, mode, _ in expand_binding_effects(slot, b):
+            size = hi - lo
+            if lookup_bytes and slot.storage is StorageClass.WEIGHT_RO:
+                size = min(size, lookup_bytes)
+            if commit_rows and slot.storage is StorageClass.EPISODE_RW and mode is AccessMode.WRITE:
+                rows, capacity = commit_rows
+                size = min(size, slot.nbytes * rows // capacity)
             if mode is not AccessMode.WRITE:
-                read += hi - lo
+                read += size
             if mode is not AccessMode.READ:
-                write += hi - lo
+                write += size
     matrix = bool(flops) and not dispatch.entry_name.startswith(("selkie_hip_", "selkie_cuda_"))
     return KernelFootprint(prod(op.grid), prod(op.threads), dispatch.local_bytes, 0,
-                           read, write, 0, flops, matrix, name=op.kernel_id)
+                           read, write, 0, flops + dispatch.reduction_flops, matrix, name=op.kernel_id)
+
+
+def _work(region, weights, dispatch, max_len):
+    """Static launch bounds. Use full history when no runtime position is known."""
+    shape = region.outputs[0].shape if region.outputs else ()
+    issued_shape = shape
+    logical = issued = 0
+    for o in region.ops:
+        if o.op is OpKind.Linear and o.weights:
+            k = weights[o.weights[0]].shape[-1]
+            for t in o.outputs:
+                m, n = prod(t.shape[:-1]), t.shape[-1]
+                logical += 2*m*n*k
+                if dispatch.tile:
+                    m, n, padded_k = (x + -x % tile for x, tile in zip((m, n, k), dispatch.tile))
+                    if t == region.outputs[0]:
+                        issued_shape = (1, m, n)
+                else:
+                    padded_k = k
+                issued += 2*m*n*padded_k
+        elif o.op is OpKind.GQAAttention:
+            attrs = dict(o.attrs)
+            span = min(max_len, attrs["window"] or max_len)
+            terms = prod(o.outputs[0].shape) * span
+            logical += 4 * terms
+            # The scalar GPU loop recomputes the QK dot for each value channel.
+            scalar = dispatch.entry_name.startswith(("selkie_cuda_", "selkie_hip_"))
+            issued += (2 * (attrs["HD"] + 1) if scalar else 4) * terms
+    return shape, issued_shape, logical, issued
 
 
 def region_record(region, profile, slots, epochs, refs, keys, kind, reason=None, *,
-                  weights, artifacts, materialized=(), layout="row_major", children=()):
+                  weights, artifacts, max_len, materialized=(), layout="row_major", children=()):
     launches = tuple(op for e in epochs for op in e.ops if isinstance(op, LaunchNode))
     require(launches, f"empty realization: {region.fused_id}")
     outputs = tuple(t.name for t in region.outputs)
     members = tuple(o.op_id for o in region.ops)
-    shape = region.outputs[0].shape if outputs else ()
-    flops = sum(2 * prod(t.shape) * weights[o.weights[0]].shape[-1]
-                for o in region.ops if o.op is OpKind.Linear and o.weights
-                for t in o.outputs)
+    dispatches = tuple(artifacts[refs[op.kernel_id].source_key] for op in launches)
+    shape, issued_shape, logical, issued = _work(region, weights, dispatches[0], max_len)
     if children:
         # Preserve physical operand traffic, local memory and issue counts of
         # every leaf, including edges that the proposed fusion would remove.
         fps = tuple(fp for child in children for fp in child.footprints)
         cost = sum(child.estimated_us for child in children)
+        issued_shape = next((c.work.issued_shape for c in children if c.outputs and
+                             c.outputs[0] == outputs[0]), shape) if outputs else ()
     else:
-        fps = tuple(_footprint(op, slots, flops if i == 0 else 0,
-                               artifacts[refs[op.kernel_id].source_key])
+        lookup = _tensor_bytes(region.outputs[0]) if region.ops[0].op is OpKind.EmbeddingLookup else 0
+        commit = region.ops[0].op is OpKind.TreeVerifyCommit
+        fps = tuple(_footprint(op, slots, issued if i == 0 else 0, dispatches[i],
+                               lookup_bytes=lookup, commit_rows=(shape[-1], max_len) if commit else None)
                     for i, op in enumerate(launches))
         prices = load_fusion_cost_profile(profile)
         cost = sum(prices.issue_us + estimate_kernel_body_us(fp, prices) for fp in fps)
         require(isfinite(cost), "infeasible kernel resource footprint")
     used = {b.slot_id for op in launches for b in op.bindings}
     scratch = tuple(slots[i] for i in sorted(used) if slots[i].storage is StorageClass.SCRATCH_TEMP)
-    work = WorkProvenance(members, shape, shape, flops, flops, tuple(materialized))
+    work = WorkProvenance(members, shape, issued_shape, logical, sum(fp.flops for fp in fps),
+                          tuple(materialized))
     return RegionLowering(region.fused_id, members, schedule_backend(profile), schedule_arch(profile),
                           kind, keys, tuple(refs[op.kernel_id] for op in launches), epochs, scratch,
                           region.inputs, outputs, tuple((n, layout) for n in region.inputs + outputs),
@@ -322,6 +387,17 @@ class RegionContext(TapeBuilder):
         super().__init__(report.physical_plan, profile)
         self.report, self.emit = report, emit
 
+    def fork(self):
+        trial = copy(self)
+        trial.slots, trial.ids = self.slots.copy(), self.ids.copy()
+        trial.epochs, trial.refs = self.epochs.copy(), self.refs.copy()
+        trial.artifacts = self.artifacts.copy()
+        return trial
+
+    def adopt(self, trial):
+        self.slots, self.ids = trial.slots, trial.ids
+        self.epochs, self.refs, self.artifacts = trial.epochs, trial.refs, trial.artifacts
+
     def matches(self, region, cap):
         model = self.physical.model
         return (cap.backend == self.report.backend and cap.arch == schedule_arch(self.profile)
@@ -338,6 +414,24 @@ class RegionContext(TapeBuilder):
 
 
 def resolve_region(region, context, capabilities) -> RegionLowering:
+    if len(region.ops) > 1 and any(context.matches(region, c) for c in capabilities):
+        # Compare complete linked launches on isolated tapes, including casts,
+        # split reductions and intermediate traffic on the fallback path.
+        trial = context.fork()
+        fused = _resolve(region, trial, capabilities)
+        if fused.kind != "decomposed":
+            leaves = tuple(c for c in capabilities if c.pattern.startswith("op:"))
+            baseline = context.fork()
+            separate = _resolve(region, baseline, leaves)
+            if separate.estimated_us <= fused.estimated_us:
+                context.adopt(baseline)
+                return replace(separate, fallback_reason="separate dispatches cost less or tie")
+        context.adopt(trial)
+        return fused
+    return _resolve(region, context, capabilities)
+
+
+def _resolve(region, context, capabilities):
     start = len(context.epochs)
     keys, children, reason = (), (), None
     candidates = sorted((c for c in capabilities if context.matches(region, c)),
@@ -370,10 +464,10 @@ def resolve_region(region, context, capabilities) -> RegionLowering:
     edges = tuple(t.name for o in region.ops for t in o.outputs if t.name in context.ids)
     return region_record(region, context.profile, context.slots, tuple(context.epochs[start:]),
                          context.refs, keys, kind, reason, weights=context.weights, materialized=edges,
-                         artifacts=context.artifacts, children=children)
+                         artifacts=context.artifacts, max_len=context.physical.model.max_len, children=children)
 
 
-def emit_graph(graph, report, profile, emit, capabilities, native_payload):
+def emit_graph(graph, report, profile, emit, capabilities, native_payload, overlay):
     require(graph.model == report.physical_plan.model, "realization requires a specialized graph")
     context = RegionContext(report, profile, emit)
     regions = tuple(resolve_region(region, context, capabilities) for region in graph.ops)
@@ -382,7 +476,8 @@ def emit_graph(graph, report, profile, emit, capabilities, native_payload):
             "realized deployment exceeds device memory")
     regions = tuple(replace(r, epochs=tuple(plan.epochs[e.epoch_id] for e in r.epochs)) for r in regions)
     return ExecutableResult(plan, regions, MappingProxyType(context.artifacts),
-                            CoverageReport((), (), ()), native_payload)
+                            CoverageReport((), (), ()), source_digest(graph, overlay),
+                            native_payload)
 
 
 def decoder_guard(model, op):
@@ -394,7 +489,7 @@ def decoder_guard(model, op):
            for t in op.outputs):
         return False
     if kind is OpKind.RMSNorm:
-        return (not a["per_head"] and not a["rot128"] and not a["group_size"]
+        return (len(op.weights) == 1 and not a["per_head"] and not a["rot128"] and not a["group_size"]
                 and a["gate"] == "none" and not a["scale_offset"] and not a["defer_peak"]
                 and a["dim"] == op.outputs[0].shape[-1])
     if kind is OpKind.Linear:
@@ -410,9 +505,10 @@ def decoder_guard(model, op):
     if kind is OpKind.KVQuantCommit:
         return a["codec"] == "bf16" and not a["ring_cap"] and a["tree_path"]
     if kind is OpKind.ElementwiseAct:
-        return a["op"] in ("add", "swiglu") and not (a["gate_cap"] or a["up_cap"])
+        return (len(op.inputs) == 2 and a["op"] in ("add", "swiglu")
+                and not (a["gate_cap"] or a["up_cap"]))
     if kind is OpKind.StochasticSelect:
-        return a["mode"] == "greedy"
+        return a["mode"] == "greedy" and len(op.inputs) == 1
     if kind is OpKind.TreeVerifyCommit:
         return (not a["coupled"] and len(model.state_slots) == len(op.state_writes)
                 and tuple(b.slot for b in model.commit_bindings) == op.state_writes
@@ -462,16 +558,24 @@ def _attention_body(a, length):
     }}"""
 
 
-def _commit_body(model):
+def commit_groups(model, *, read_state=False):
+    # Five controls and one output. Each independent KV pair needs two
+    # pending planes and a destination, plus the old cache on functional TPU.
+    width = (MAX_DATA_BINDINGS - 6) // (4 if read_state else 3)
+    bindings = model.commit_bindings
+    return tuple(bindings[i:i+width] for i in range(0, len(bindings), width)) or ((),)
+
+
+def _commit_body(model, bindings):
     count, length = model.max_verify_m, model.max_len
     updates = []
     states = {s.name: s for s in model.state_slots}
-    for j, b in enumerate(model.commit_bindings):
+    for j, b in enumerate(bindings):
         width = prod(states[b.slot].shape[3:])
         for plane in range(2):
             updates.append(f"""
         for (int z=lane; z<{width}; z+=blockDim.x)
-            a{6+2*len(states)+j}[({plane*length}+pos+depth)*{width}+z]=a{5+2*j+plane}[i*{width}+z];""")
+            a{6+2*len(bindings)+j}[({plane*length}+pos+depth)*{width}+z]=a{5+2*j+plane}[i*{width}+z];""")
     return f"""
     if (row) return;
     int pos=a4[0], parent=-1, depth=0;
@@ -479,13 +583,13 @@ def _commit_body(model):
     for (int i=0; i<a3[0]; ++i) {{
         if (a2[i]!=parent || (i && (parent<0 || a1[i]!=a0[parent]))) continue;
         {''.join(updates)}
-        if (!lane) a{5+2*len(states)}[depth]=a0[i];
+        if (!lane) a{5+2*len(bindings)}[depth]=a0[i];
         parent=i; ++depth;
     }}
-    if (!lane) for (;depth<{count};++depth) a{5+2*len(states)}[depth]=-1;"""
+    if (!lane) for (;depth<{count};++depth) a{5+2*len(bindings)}[depth]=-1;"""
 
 
-def gpu_dispatch(region, context, *, hip):
+def gpu_dispatch(region, context, *, hip, bindings=None):
     """Generate a fixed-pointer, single-wave kernel for either GPU C++ dialect."""
     model = context.physical.model
     op = region.ops[0]
@@ -505,12 +609,19 @@ def gpu_dispatch(region, context, *, hip):
         body = f"""if (a0[row]<0 || a0[row]>={model.vocab}) return;
     for (int i=lane;i<{n};i+=blockDim.x) a2[row*{n}+i]=a1[a0[row]*{n}+i];"""
     elif kind is OpKind.RMSNorm:
+        value = f"float(a0[row*{n}+i])*inv"
+        if a["bf16_before_scale"]:
+            value = f"float(bf({value}))"
         body = f"""float s=0;
     for (int i=0;i<{n};++i) {{float v=float(a0[row*{n}+i]); s=fmaf(v,v,s);}}
     float inv=rsqrtf(s/{n}+{a['eps']}f);
     for (int i=lane;i<{n};i+=blockDim.x)
-        a2[row*{n}+i]=bf(float(a0[row*{n}+i])*inv*float(a1[i]));"""
+        a2[row*{n}+i]=bf({value}*float(a1[i]));"""
     elif kind is OpKind.ElementwiseAct:
+        reads = op.inputs
+        require(all(key in context.tensors and context.tensors[key].shape == op.outputs[0].shape
+                    for key in reads) and op.outputs[0].shape == (1, model.max_verify_m, n),
+                "unsupported GPU activation broadcast or shape")
         expr = "x+y" if a["op"] == "add" else "x/(1.f+expf(-x))*y"
         body = f"""for (int i=lane;i<{n};i+=blockDim.x) {{
         int j=row*{n}+i; float x=float(a0[j]), y=float(a1[j]); a2[j]=bf({expr});
@@ -542,7 +653,10 @@ def gpu_dispatch(region, context, *, hip):
         if(float(a0[row*{model.vocab}+i])>float(a0[row*{model.vocab}+best])) best=i;
     a1[row]=best;"""
     else:
-        body = _commit_body(model)
+        bindings = model.commit_bindings if bindings is None else bindings
+        reads = op.inputs[:5] + tuple(key for b in bindings for key in b.values)
+        writes = (op.outputs[0].name,) + tuple(b.slot for b in bindings)
+        body = _commit_body(model, bindings)
     entry = "selkie_" + ("hip_" if hip else "cuda_") + (
         "fanout_linear" if len(region.ops) > 1 else kind.value)
     header = ("#include <hip/hip_runtime.h>\n#include <hip/hip_bfloat16.h>\nusing bf=hip_bfloat16;"
@@ -572,7 +686,9 @@ def hip_deployment(physical, profile=None):
     builder = TapeBuilder(physical, profile)
     launches = {}
     for i, op in enumerate(model.ops):
-        d = gpu_dispatch(_leaf(op, i), builder, hip=True)
-        launches[op.op_id] = (d,)
-        builder.issue(op.op_id, d)
+        groups = commit_groups(model) if op.op is OpKind.TreeVerifyCommit else (None,)
+        launches[op.op_id] = tuple(gpu_dispatch(_leaf(op, i), builder, hip=True, bindings=g)
+                                   for g in groups)
+        for j, d in enumerate(launches[op.op_id]):
+            builder.issue(op.op_id if not j else f"{op.op_id}.{j}", d)
     return builder.finish(), MappingProxyType(launches)

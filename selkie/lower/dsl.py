@@ -33,7 +33,7 @@ from .hw_solver import select_attention_splits, select_moe_dispatch
 from .physical_ir import LaunchPolicy, PhysicalPlan, launch_policies, verify_sibling_state_order
 from .plan import CudaLaunch, cuda_launches, cuda_storage, lower, verify_plan
 from .region_lowering import hip_deployment
-from .scratch_arena import ScratchArenaPlanner
+from .scratch_arena import ScratchArenaPlanner, logical_storage_witness
 from .tpu_ir import TpuExecutionPlan
 from .tpu_plan import lower_tpu_execution_plan, verify_tpu_execution_plan
 
@@ -381,6 +381,7 @@ class TargetLoweringReport:
     cuda_storage: tuple | None = None
     tpu_plan: TpuExecutionPlan | None = None
     ctx: int | None = None
+    logical_storage_witness: tuple[tuple[int, int, int, int], ...] = ()
 
     def __post_init__(self):
         require(type(self.physical_plan) is PhysicalPlan and type(self.batch_isolation) is BatchIsolationProof,
@@ -416,6 +417,21 @@ class TargetLoweringReport:
             spans = tuple(WipeSpan(s.name, 0, s.nbytes) for s in self.execution_plan.slots
                           if s.storage is StorageClass.EPISODE_RW)
             require(spans == expected, "episode allocations disagree with the batch isolation proof")
+        witness = self.logical_storage_witness
+        require(type(witness) is tuple and (not witness or metal), "invalid scratch witness")
+        if metal:
+            slots = self.execution_plan.slots
+            arena = next((s for s in slots if s.name == "$scratch_arena"), None)
+            require(bool(witness) == (arena is not None), "missing or unrelated scratch witness")
+            seen = set()
+            for row in witness:
+                require(type(row) is tuple and len(row) == 4 and all(type(v) is int for v in row),
+                        "invalid scratch witness entry")
+                old, new, offset, size = row
+                require(0 <= old < len(slots) - 1 + len(witness) and old not in seen
+                        and new == arena.slot_id and 0 <= offset < offset + size <= arena.nbytes,
+                        "invalid scratch relocation")
+                seen.add(old)
         if cuda:
             require(isinstance(self.cuda_launches, MappingProxyType)
                     and tuple(self.cuda_launches) == tuple(o.op_id for o in self.physical_plan.model.ops)
@@ -618,6 +634,7 @@ def lower_overlay_to_target(model, overlay, profile_or_hw, *, ctx=2048, registry
             if not sync or all(a.pre_barrier == b.pre_barrier
                                for a, b in zip(tape.epochs, compact.plan.epochs, strict=True)):
                 tape = compact.plan
+                kwargs["logical_storage_witness"] = logical_storage_witness(compact)
         scheduled = {op.op_id: epoch.pre_barrier for epoch in tape.epochs for op in epoch.ops}
         for edge, decision in zip(overlay.sync_contracts, sync, strict=True):
             if decision.barrier is not BarrierKind.NONE:

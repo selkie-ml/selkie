@@ -4,16 +4,7 @@ from dataclasses import dataclass, replace
 from math import isfinite
 from typing import Literal, get_args
 
-
-@dataclass(frozen=True, slots=True)
-class WorkDomain:
-    logical_elements: int
-    issued_elements: int
-    capacity_elements: int
-    expanded_bytes: int
-    reused_bytes: int
-    reduction_extent: int
-    exact_order: bool
+from .contracts import WorkDomain
 
 
 @dataclass(frozen=True, slots=True)

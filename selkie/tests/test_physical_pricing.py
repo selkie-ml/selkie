@@ -129,6 +129,13 @@ def test_materialization_charged_once():
     assert price_realizations(baseline, candidate, P, noise_us=100).accepted is False
 
 
+def test_unscoped_decode_charges_logits_once(model):
+    def logits(work):
+        g = fusion.fuse_model(model, profile_or_hw=H100, cost_guided=True, workload=work)
+        return next(delta for name, _, delta, _ in g.cost_decisions if name == "logits")
+    assert logits(None) == logits(FusionWorkload())
+
+
 @dataclass(frozen=True, slots=True)
 class Calibrated(cost.FusionCostProfile):
     physical_overlay_sha256: str = ""
@@ -170,3 +177,21 @@ def test_joint_and_prepared_workload(model):
                                  contract=ObservableContract("prefill_chunk", 4))
     compact = tc.compile_prepared_fusion(prepared, materialize=False).compact_graph
     assert prepared.selection == joint.select_joint(compact.ops, H100, compact.cache_pressure, workload=work)
+
+
+def test_joint_uses_inferred_prefill_workload(model):
+    scope = ObservableContract("prefill_chunk", 2048)
+    prepared = tc.prepare_fusion(model, profile_or_hw=H100, optimize=True, contract=scope)
+    compact = tc.compile_prepared_fusion(prepared, materialize=False).compact_graph
+    work = FusionWorkload(active_m=2048, capacity_m=2048, context=2048, phase=scope.mode)
+    assert prepared.workload == work
+    assert prepared.selection == joint.select_joint(compact.ops, H100, compact.cache_pressure, workload=work)
+
+
+def test_distinct_moe_banks():
+    from selkie.models import sparse_decoder
+    model = sparse_decoder(tiny=True, experts=64, max_batch=33, max_verify_m=1)
+    r = next(r for r in fusion.fuse_model(model, enabled_rules=()).ops if r.pattern == "op:GroupedMoE")
+    for batch, banks in ((1, 2), (10, 20), (33, 64)):
+        fp = physical_footprint(r, FusionWorkload(batch=batch), None, P)
+        assert fp.io_accounting.compulsory_read_bytes == banks * 98304

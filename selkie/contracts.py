@@ -25,6 +25,17 @@ class OrderPolicy(Enum):
     BOUNDED = "bounded"
 
 
+@dataclass(frozen=True, slots=True)
+class WorkDomain:
+    """Counts use output elements for projections and route rows for segmented work."""
+    logical_elements: int
+    issued_elements: int
+    capacity_elements: int
+    expanded_bytes: int
+    reused_bytes: int
+    reduction_extent: int
+    exact_order: bool
+
 
 @dataclass(frozen=True)
 class PrefixInvariant:

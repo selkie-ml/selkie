@@ -76,6 +76,7 @@ class FusedOp:
     visit_id: int | None = None
     order: OrderPolicy = OrderPolicy.ORDERED
     weight_cost: tuple[int, float] = (0, 0.)  # decode-row bytes and FLOPs
+    expert_banks: tuple[tuple[int, int, int], ...] = ()  # bytes, experts, top-k
 
 
 @dataclass(frozen=True, slots=True)
@@ -549,7 +550,7 @@ def _region(g, pattern, match):
                    packs, g.bindings if commit else (), tuple(sorted(match.attrs.items())),
                    g.visits.get(nodes[0].op_id),
                    OrderPolicy.ORDERED if any(o.order is OrderPolicy.ORDERED for o in nodes)
-                   else OrderPolicy.EXACT, _weight_cost(g, nodes))
+                   else OrderPolicy.EXACT, _weight_cost(g, nodes), _expert_banks(g, nodes))
 
 
 _CLUSTERS = frozenset(("read_norm_quant", "post_qkv", "router_topk", "merge_quant",
@@ -748,6 +749,12 @@ def _weight_nbytes(w) -> int:
         if not layout.group_size or w.shape[-1] % layout.group_size == 0:
             return weight_spec_nbytes(w)
     return prod(w.shape) * _SCALAR_BYTES.get(w.codec, 2)
+
+
+def _expert_banks(g, ops):
+    return tuple((_weight_nbytes(g.weights[w]), g.attrs[o.op_id]["E"], g.attrs[o.op_id]["K"])
+                 for o in ops if o.op is OpKind.GroupedMoE for w in o.weights
+                 if len(g.weights[w].shape) == 3)
 
 
 def _weight_cost(g, ops):
@@ -953,7 +960,8 @@ class _Pricing:
 
     def footprint(self, ops, inputs, outputs) -> cost.KernelFootprint:
         return kernel_schedule(ops, outputs, _weight_cost(self.g, ops), self.workload,
-                               self.profile, self._input_bytes(inputs)).kernels[0]
+                               self.profile, self._input_bytes(inputs),
+                               expert_banks=_expert_banks(self.g, ops)).kernels[0]
 
     def _qkv(self, region, cliff):
         """Identify roles from attention ports without changing pack or output order."""
@@ -1011,11 +1019,18 @@ class _Pricing:
         internal = {t.name for o in region.ops for t in o.outputs if t.name not in exports}
         middle_row = self._input_bytes(internal)
         middle = middle_row * (self.prefill_rows or 1)
-        # Remove exactly the stores and reloads priced by the separate round trip.
-        # Keep the legacy unscoped decode estimate for existing calibrated callers.
-        omit = internal if self.workload else set()
-        parts = tuple(self.footprint((o,), (x for x in o.inputs if x not in omit),
-                                     (t for t in o.outputs if t.name not in omit)) for o in region.ops)
+        # The round trip pays for one store and one reload per internal edge.
+        # Leave additional consumers' reads in their standalone bodies.
+        prepaid = internal.copy()
+        def reads(op):
+            for name in op.inputs:
+                if name in prepaid:
+                    prepaid.remove(name)
+                else:
+                    yield name
+
+        parts = tuple(self.footprint((o,), reads(o), (t for t in o.outputs if t.name not in internal))
+                      for o in region.ops)
         base = max(parts, key=lambda fp: (fp.tg_mem_bytes, fp.regs_per_thread))
         cliff = cost.check_residency_cliff(base, fused, p)
         if not cliff.fused_occ.feasible:
@@ -1033,19 +1048,14 @@ class _Pricing:
             traffic = price_fusion_candidate(self.pressure, self.hw,
                                              partials_per_layer_bytes=partials * (self.prefill_rows or 1))
             extra = traffic.net_delta_us / traffic.layers
-        if self.workload is None:
-            # Unscoped callers retain the original one-row calibration convention.
-            bodies = [p.body_us(fp) for fp in parts]
-            delta = cost.delta_fuse_us(bodies[0], sum(bodies[1:]) + (len(parts) - 2) * p.issue_us,
-                                       p.body_us(fused) + extra, middle, p, sole_fence=bool(middle))
-        else:
-            io = replace(candidate.io_accounting,
-                         materialized_read_bytes=sum(fp.dram_read_bytes for fp in parts) + middle,
-                         materialized_write_bytes=sum(fp.dram_write_bytes for fp in parts) + middle)
-            baseline = replace(candidate, kernels=parts, intermediate_bytes=middle, io_accounting=io,
-                               peak_live_bytes=candidate.peak_live_bytes + middle_row * self.workload.capacity_rows)
-            delta = price_realizations(baseline, candidate, p, pressure_bytes=self.pressure_bytes,
-                                       candidate_extra_us=extra)
+        io = replace(candidate.io_accounting,
+                     materialized_read_bytes=sum(fp.dram_read_bytes for fp in parts) + middle,
+                     materialized_write_bytes=sum(fp.dram_write_bytes for fp in parts) + middle)
+        capacity = self.workload.capacity_rows if self.workload else 1
+        baseline = replace(candidate, kernels=parts, intermediate_bytes=middle, io_accounting=io,
+                           peak_live_bytes=candidate.peak_live_bytes + middle_row * capacity)
+        delta = price_realizations(baseline, candidate, p, pressure_bytes=self.pressure_bytes,
+                                   candidate_extra_us=extra)
         if cliff.rollback_recommended:
             return False, delta.delta_us, cliff.reason
         return delta.accepted, delta.delta_us, "profitable" if delta.accepted else "below saving threshold"
@@ -1163,6 +1173,16 @@ def fuse_model(spec, overlay=None, *, enabled_rules=None, disabled_rules=(),
                           prefill_rows=prefill_rows)
 
 
+def effective_workload(workload, contract, pressure):
+    if workload is None and isinstance(contract, ObservableContract):
+        workload = FusionWorkload(batch=contract.streams, active_m=contract.n, streams=contract.streams,
+                                  capacity_m=contract.n, context=contract.prefix + contract.n,
+                                  phase=contract.mode)
+    if pressure and not (workload and workload.external_pressure_bytes):
+        workload = replace(workload or FusionWorkload(), external_pressure_bytes=pressure)
+    return workload
+
+
 def _fuse_verified(spec, overlay=None, *, bindings, full_model=None, trace=None, contract=None,
                    enabled_rules=None, disabled_rules=(), ar_inplace=False, pack_state_slabs=True,
                    profile_or_hw=None, external_cache_pressure_bytes=None, registry=None,
@@ -1199,12 +1219,7 @@ def _fuse_verified(spec, overlay=None, *, bindings, full_model=None, trace=None,
                                                       external_cache_pressure_bytes=external_cache_pressure_bytes)
         contract = (getattr(prefusion, "contract", None) or contract
                     or getattr(overlay, "observable_contract", None))
-        if workload is None and isinstance(contract, ObservableContract):
-            workload = FusionWorkload(batch=contract.streams, active_m=contract.n, streams=contract.streams,
-                                      capacity_m=contract.n, context=contract.prefix + contract.n,
-                                      phase=contract.mode)
-        if external_cache_pressure_bytes:
-            workload = replace(workload or FusionWorkload(), external_pressure_bytes=external_cache_pressure_bytes)
+        workload = effective_workload(workload, contract, external_cache_pressure_bytes)
         pricing = _Pricing(g, profile, hw, pressure, workload=workload)
         if prefusion:
             variants = tuple(pricing.attention(r, prefusion) for r in prefusion.variant_choices

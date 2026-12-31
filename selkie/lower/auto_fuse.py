@@ -103,7 +103,7 @@ def run_auto_fusion_pipeline(
     dag_allow_reorder=True, emit_numcheck=True, numcheck_seed=0, materialize=True,
     contract=None, optimize=None, enabled_rules=None, disabled_rules=(), discover_clusters=None,
     external_cache_pressure_bytes=None, regime=None, allow_variants=None,
-    adapter: BackendAdapter | None = None,
+    adapter: BackendAdapter | None = None, workload=None,
 ) -> AutoFusionResult | TemplateProgram:
     """Emit explicit programs or a supported example from the verified graph.
 
@@ -132,7 +132,7 @@ def run_auto_fusion_pipeline(
                     cost_guided=cost_guided, allow_sibling_fusion=allow_sibling_fusion,
                     cost_profile=cost_profile, overlay=overlay, discover_clusters=discover_clusters,
                     external_cache_pressure_bytes=external_cache_pressure_bytes,
-                    regime=regime, allow_variants=allow_variants)
+                    regime=regime, allow_variants=allow_variants, workload=workload)
     options.update((k, v) for k, v in supplied.items() if v is not None)
     if enabled_rules is not None or disabled_rules:
         options["enabled_rules"] = _rules(enabled_rules, disabled_rules)
@@ -172,7 +172,8 @@ def run_auto_fusion_pipeline(
         if profile is None or adapter.backend != dict(msl="metal4_nax", cuda="cuda_cute",
                                                       hip="rocm_hip", pallas="tpu_pallas")[backend]:
             raise ValueError("realization requires a matching adapter and profile")
-        executable = realize_graph(graph, adapter, profile=profile, overlay=overlay)
+        executable = realize_graph(graph, adapter, profile=profile, overlay=overlay,
+                                   contract=prepared.contract, workload=prepared.workload)
         if execution_plan is None:
             execution_plan = executable.execution_plan
     return AutoFusionResult(prefusion, graph, programs, kernels, execution_plan, stats, moves,

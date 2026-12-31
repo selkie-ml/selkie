@@ -12,7 +12,7 @@ from selkie.backends.cuda_cute.region_lowering import CudaAdapter
 from selkie.backends.metal4.region_lowering import MetalAdapter
 from selkie.backends.rocm_hip.region_lowering import HipAdapter, mock_dispatch
 from selkie.backends.tpu_pallas.region_lowering import TpuAdapter
-from selkie.dsl import DeploymentOverlay
+from selkie.dsl import DeploymentOverlay, ObservableContract
 from selkie.hw_bayes import resolve_hardware, target_from_resolved_profile
 from selkie.hw_detect import HardwareProbeResult
 from selkie.hw_knowledge import reference_hw_knowledge
@@ -21,6 +21,7 @@ from selkie.lower.dsl import lower_overlay_to_target
 from selkie.lower.execution_ir import LaunchNode
 from selkie.lower.execution_plan import verify_execution_plan
 from selkie.lower.fusion import fuse_model
+from selkie.lower.physical_pricing import FusionWorkload
 from selkie.lower.region_lowering import (
     RegionContext, capabilities_for, realize_graph, resolve_region,
 )
@@ -75,6 +76,15 @@ def test_reference_coverage(backend, adapter, target):
         assert any("mma.sync" in d.source for d in x.artifacts.values())
         assert all(d.threads == (32, 1, 1) for d in x.artifacts.values())
         assert any(d.workspace for d in x.artifacts.values())
+        regions = {r.region_id: r for r in x.regions}
+        qkv = regions["l0.q_proj"]
+        assert qkv.estimated_us < sum(r.estimated_us for r in baseline.regions if r.region_id in qkv.member_ids)
+        assert "mma.sync" in x.artifacts[qkv.artifacts[0].source_key].source
+        assert qkv.work.issued_shape == (1, 16, 4096)
+        assert qkv.work.issued_flops == 2 * qkv.work.logical_flops
+        assert regions["embedding"].footprints[0].dram_read_bytes == 8 * (4 + 4096 * 2)
+        attn = regions["l0.attn"].work
+        assert attn.issued_flops > attn.logical_flops > 0
     if backend == "pallas":
         verify_tpu_execution_plan(x.native_payload, resolve_profile(profile))
         assert any("pl.pallas_call" in d.source and len(d.native.launches) == 3
@@ -160,6 +170,90 @@ def test_reject_unlinked_source_and_duplicate_coverage():
     adapter.result = replace(result, regions=result.regions + result.regions[:1])
     with pytest.raises(ValueError, match="duplicate"):
         realize_graph(graph, adapter, profile=profile)
+
+
+def test_broadcast_activation_rejected_before_gpu_emission():
+    m = llama3_8b(layers=1)
+    v, = m.visits
+    o = next(o for o in v.ops if o.op_id == "l0.o_proj")
+    out = replace(o.outputs[0], shape=(1, 8, 1), strides=(8, 1, 1))
+    scalar = replace(o, outputs=(out,), attrs=tuple(sorted(dict(o.attrs, segments=(1,)).items())))
+    packs = tuple(replace(p, weights=tuple(replace(w, shape=(1, 4096)) if w.name in o.weights else w
+                                           for w in p.weights)) for p in m.weight_packs)
+    v = replace(v, ops=tuple(scalar if node == o else node for node in v.ops))
+    graph = fuse_model(replace(m, weight_packs=packs, visits=(v,)), enabled_rules=())
+    for adapter, profile in ((CudaAdapter(), "h100_sm90"), (HipAdapter(), _mi300x())):
+        with pytest.raises(ValueError, match="activation broadcast"):
+            realize_graph(graph, adapter, profile=profile)
+
+
+def test_norm_fence_and_stale_receipt():
+    m = llama3_8b(layers=1)
+    norm = m.post_ops[0]
+    def graph(**options):
+        return fuse_model(replace(m, post_ops=(replace(norm, **options), *m.post_ops[1:])), enabled_rules=())
+
+    fenced = graph(attrs=tuple(sorted(dict(norm.attrs, bf16_before_scale=True).items())))
+    for adapter, profile in ((CudaAdapter(), "h100_sm90"), (TpuAdapter(), "tpu_v6e_1"),
+                             (HipAdapter(), _mi300x())):
+        result = realize_graph(fenced, adapter, profile=profile)
+        row = next(r for r in result.regions if r.region_id == "final_norm")
+        source = result.artifacts[row.artifacts[0].source_key].source
+        assert ("y.astype(jnp.bfloat16)" if profile == "tpu_v6e_1" else "float(bf(") in source
+        with pytest.raises(ValueError, match="unsupported"):
+            realize_graph(graph(weights=()), adapter, profile=profile)
+
+    class Replay:
+        backend = "rocm_hip"
+
+        def realize(self, *args):
+            return result
+
+    with pytest.raises(ValueError, match="stale executable"):
+        realize_graph(graph(), Replay(), profile=_mi300x())
+
+
+def test_reject_unexecutable_scope():
+    for options in (dict(contract=ObservableContract("prefill_chunk", 128)),
+                    dict(workload=FusionWorkload(active_m=128))):
+        with pytest.raises(ValueError, match="unsupported executable"):
+            run_auto_fusion_pipeline(llama3_8b(layers=1), backend="cuda", adapter=CudaAdapter(),
+                                     profile_or_hw=resolve_profile("h100_sm90"), **options)
+
+
+def test_compare_emitted_fanout_to_native_leaves(monkeypatch):
+    from selkie.backends.cuda_cute import region_lowering as cuda
+    from selkie.lower.region_lowering import gpu_dispatch
+
+    profile = resolve_profile("h100_sm90")
+    graph = fuse_model(llama3_8b(layers=1), profile_or_hw=profile, cost_guided=True)
+    original = cuda._emit
+    def scalar(region, ctx, cap):
+        if region.pattern == "fanout_linear":
+            return (gpu_dispatch(region, ctx, hip=False),)
+        return original(region, ctx, cap)
+
+    monkeypatch.setattr(cuda, "_emit", scalar)
+    x = realize_graph(graph, CudaAdapter(), profile=profile)
+    qkv = next(r for r in x.regions if r.region_id == "l0.q_proj")
+    assert qkv.kind == "decomposed" and qkv.dispatches == 6 and qkv.delta_fuse == 0
+    assert all("fanout" not in d.entry_name for d in x.artifacts.values())
+
+
+def test_large_commit_is_partitioned():
+    graph = fuse_model(llama3_8b(layers=9))
+    for adapter, profile in ((CudaAdapter(), "h100_sm90"), (TpuAdapter(), "tpu_v6e_1"),
+                             (HipAdapter(), _mi300x())):
+        x = realize_graph(graph, adapter, profile=profile)
+        commit = x.regions[-1]
+        assert x.coverage.percent == 100 and commit.dispatches == 2
+        assert all(len(op.bindings) <= 30 for e in commit.epochs for op in e.ops)
+        assert tuple(name for k in commit.artifacts for name in x.artifacts[k.source_key].writes[1:]) == (
+            graph.model.ops[-1].state_writes)
+        if isinstance(adapter, HipAdapter):
+            seen = []
+            mock_dispatch(x.native_payload, lambda d, args: seen.append(d))
+            assert len(seen) == len(graph.model.ops) + 1
 
 
 def test_no_accelerator_imports():

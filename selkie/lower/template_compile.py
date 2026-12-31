@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from importlib import import_module
+from inspect import signature
 from marshal import dumps
 from secrets import token_bytes
 from threading import RLock
@@ -23,7 +24,7 @@ from ..verifier import _check_pure_descriptor, derive_commit_bindings
 from .causal_slice import TemplateQuotient, _verified_quotient
 from .fusion import (CachePressureReport, FusedGraph, TemplateFusionResult, _Miss,
                      _expand_partition, _fuse_verified, _rules, _scoped_verified,
-                     estimate_model_cache_pressure)
+                     effective_workload, estimate_model_cache_pressure)
 from .fusion_cost import FusionCostProfile, load_fusion_cost_profile
 from .physical_pricing import FusionWorkload
 from .prefusion import (PrefusionPlan, _canonical, _check_partition, _consume, _make_plan,
@@ -106,6 +107,10 @@ class PreparedFusion:
     @property
     def contract(self) -> ObservableContract | None:
         return deepcopy(_facts(self).plan.contract)
+
+    @property
+    def workload(self) -> FusionWorkload | None:
+        return deepcopy(dict(_facts(self).policy)["workload"])
 
     @property
     def cache_pressure(self) -> CachePressureReport | None:
@@ -252,6 +257,8 @@ def prepare_fusion(spec: ModelSpec, *, contract: ObservableContract | None = Non
                           allow_static_gamma_fold=allow_static_gamma_fold)
     else:
         plan = deepcopy(prefusion)
+    scope = plan.contract or getattr(policy["overlay"], "observable_contract", None)
+    policy["workload"] = effective_workload(policy["workload"], scope, external_cache_pressure_bytes)
     result = _scoped_verified(q, bindings, materialize=False, prefusion=plan,
                               proof_carrying_verify=True, **policy)
     selection = None
@@ -262,8 +269,9 @@ def prepare_fusion(spec: ModelSpec, *, contract: ObservableContract | None = Non
             spec, profile, external_cache_pressure_bytes=external_cache_pressure_bytes)
         explicit = ({} if cost_profile is None else
                     {"cost_profile": load_fusion_cost_profile(cost_profile)})
-        if workload is not None:
-            explicit["workload"] = workload
+        # Legacy optional selectors accept only the three positional arguments.
+        if workload is not None or "workload" in signature(joint.select_joint).parameters:
+            explicit["workload"] = policy["workload"]
         selection = joint.select_joint(deepcopy(graph.ops), profile, deepcopy(pressure), **explicit)
     users = defaultdict(list)
     effects = []

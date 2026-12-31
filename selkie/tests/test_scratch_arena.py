@@ -57,8 +57,10 @@ def test_llama_16_portable_receipt():
     barriers = sum(e.pre_barrier is not NONE for e in plan.epochs)
     assert len(plan.epochs) <= 198 and barriers <= 197
     verify_execution_plan(plan, cache_line_bytes=128)
-    assert lower_overlay_to_target(model, overlay, profile).execution_plan == plan
+    report = lower_overlay_to_target(model, overlay, profile)
+    assert report.execution_plan == plan
     witness = logical_storage_witness(result)
+    assert report.logical_storage_witness == witness
     assert len(set(witness)) == len(result.bindings)
     print(f"llama3_8b 16L scratch=276/{result.reserved_before}B -> 1/{result.reserved_after}B "
           f"reduction={100*(1-result.reserved_after/result.reserved_before):.4f}% "

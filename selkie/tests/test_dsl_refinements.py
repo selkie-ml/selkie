@@ -595,7 +595,7 @@ def test_target_decision_field_rejections():
     _verify_mutations(plan, dict(backend="none", physical_plan=42, sync_decisions=(0,),
                                  batch_isolation=True, projection_splits=((),), attention_tiles=None,
                                  moe_dispatches=(None,), execution_plan=None, cuda_launches={},
-                                 cuda_storage=(), tpu_plan=True, ctx=0))
+                                 cuda_storage=(), tpu_plan=True, ctx=0, logical_storage_witness=((0, 1, 0, 1),)))
     _verify_mutations(plan.sync_decisions[0], dict(edge_id="", barrier=0, latency_delta_us=float("nan")))
     _verify_mutations(plan.attention_tiles[0], dict(tile_m=0, kv_splits=33, sram_bytes=-1, sram_alias_kv=1))
     _verify_mutations(plan.projection_splits[0], dict(views=(), sync_contract=overlay.sync_contracts[0]))

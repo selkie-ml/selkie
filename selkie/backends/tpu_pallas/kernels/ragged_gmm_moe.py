@@ -248,6 +248,8 @@ def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a1
     weights follow numpy_ref and accept a separate down projection.
     """
     if isinstance(weights, PackedTpuMoeWeights):
+        if tile_m is not None:
+            raise ValueError("raw tile_m cannot describe a packed MoE launch")
         if down is not None or mode != "w4a16":
             raise ValueError("packed weights include down and require w4a16 execution")
         return _packed_moe(x, weights, ids, probabilities, shared, interpret)

@@ -1,5 +1,5 @@
 """Route accounting and verified TPU launch geometry without a device."""
-from dataclasses import fields, replace
+from dataclasses import replace
 from math import comb, isfinite
 from pathlib import Path
 import sys
@@ -126,7 +126,7 @@ def test_verified_tile_binding(monkeypatch):
     from selkie.lower.tpu_plan import lower_tpu_execution_plan, verify_tpu_execution_plan
     from selkie.weight_residency import WorkDomain as WeightDomain
 
-    assert [f.name for f in fields(WeightDomain)] == [f.name for f in fields(WorkDomain)]
+    assert WeightDomain is WorkDomain
     root = Path(__file__).resolve().parents[2]
     assert "selkie/segmented_work.py" in stage_remote.collect_selkie_allowlist(root)
     plan, profile = _lower(66)
@@ -161,6 +161,10 @@ def test_raw_pallas_route_positions_and_tile_override(monkeypatch):
     pytest.importorskip("jax")
     import numpy as np
     from selkie.backends.tpu_pallas.kernels import ragged_gmm_moe as moe
+
+    packed = moe.PackedTpuMoeWeights("bf16", "v6e", 256, 256, (64, 256, 128), None)
+    with pytest.raises(ValueError, match="packed MoE"):
+        moe.ragged_gmm_moe(None, packed, None, None, tile_m=8)
 
     x = np.arange(33, dtype=np.float32)[:, None]
     weights = np.ones((64, 1, 1), dtype=np.float32)

@@ -6,7 +6,7 @@ from ...contracts import require
 from ...dsl import DeploymentOverlay
 from ...ir import AccessMode
 from ...lower.execution_ir import LaunchNode
-from ...lower.region_lowering import CoverageReport, Dispatch, ExecutableResult, region_record
+from ...lower.region_lowering import CoverageReport, Dispatch, ExecutableResult, region_record, source_digest
 from .compile_model import compile_model_metal4
 
 
@@ -57,6 +57,7 @@ class MetalAdapter:
             regions.append(region_record(region, profile, plan.slots, tuple(epochs), refs, keys,
                                          "decomposed" if reason else "native", reason,
                                          layout="metal4", weights=weights, artifacts=artifacts,
+                                         max_len=graph.model.max_len,
                                          materialized=tuple(t.name for t in region.outputs)))
         return ExecutableResult(plan, tuple(regions), MappingProxyType(artifacts),
-                                CoverageReport((), (), ()), native)
+                                CoverageReport((), (), ()), source_digest(graph, overlay), native)

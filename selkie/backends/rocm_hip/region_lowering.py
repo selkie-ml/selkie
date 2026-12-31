@@ -10,11 +10,11 @@ def mock_dispatch(report, launch):
     require(report.backend == "rocm_hip", "expected a HIP deployment")
     tape = report.execution_plan
     verify_execution_plan(tape)
-    stages = report.hip_launches
+    stages = {d.source_key: d for group in report.hip_launches.values() for d in group}
     refs = {k.kernel_id: k for k in tape.kernels}
     for epoch in tape.epochs:
         for op in epoch.ops:
-            stage, = stages[op.op_id]
+            stage = stages[refs[op.kernel_id].source_key]
             require(stage.source_key == refs[op.kernel_id].source_key and op.threads == (64, 1, 1),
                     "unlinked HIP dispatch")
             launch(stage, op.bindings)
@@ -32,4 +32,5 @@ class HipAdapter:
                 return leaves[region.ops[0].op_id]
             return (gpu_dispatch(region, context, hip=True),)
 
-        return emit_graph(graph, report, profile, emit, capabilities_for(profile, ("fanout_linear",)), report)
+        return emit_graph(graph, report, profile, emit, capabilities_for(profile, ("fanout_linear",)),
+                          report, overlay)

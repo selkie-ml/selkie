@@ -160,11 +160,12 @@ def physical_footprint(region, workload, schedule, profile, *, input_row_bytes=0
         schedule = {"footprint": schedule}
     return kernel_schedule(region.ops, region.outputs, region.weight_cost, workload, profile,
                            input_row_bytes, pattern=region.pattern, schedule=schedule,
+                           expert_banks=region.expert_banks,
                            explicit=dict(region.attrs).get("footprint"))
 
 
 def kernel_schedule(ops, outputs, weight_cost, workload, profile, input_row_bytes, *,
-                    pattern="", schedule=None, explicit=None):
+                    pattern="", schedule=None, explicit=None, expert_banks=()):
     """Construct either a standalone operation or the fused schedule on its external ports."""
     rows = workload.rows if workload else 1
     linear = [o for o in ops if o.op is OpKind.Linear]
@@ -202,6 +203,11 @@ def kernel_schedule(ops, outputs, weight_cost, workload, profile, input_row_byte
                 reuse = rows * (grid[0] - 1) * width * DTYPE_BYTES[op.outputs[0].dtype]
     output = sum(prod(t.shape[2:]) * DTYPE_BYTES[t.dtype] for t in outputs)
     weights, weight_flops = weight_cost
+    # Replace the single-token bank reads with the same distinct-expert
+    # upper bound as TPU lowering. Shared projections remain a single read.
+    for size, experts, top_k in expert_banks:
+        active = min(experts, rows * top_k)
+        weights += ceil(size * active / experts) - ceil(size * top_k / experts)
     vector = 4 * sum(prod(t.shape[2:]) for o in ops for t in o.outputs)
     fp = option("footprint", explicit)
     if fp is None:
