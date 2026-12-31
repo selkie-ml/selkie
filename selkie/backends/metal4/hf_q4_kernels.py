@@ -12,6 +12,15 @@ FLAG_SKIP_HEAD = 2
 MAX_PREFILL_CHUNK = 1024
 DECODE_BUCKETS = ((1, 32), (4, 8), (16, 4), (32, 4), (64, 4))
 MAX_BATCH = DECODE_BUCKETS[-1][0]
+BURST_SEED = struct.Struct("<10I88x")
+BURST_STATE = struct.Struct("<4I112x")
+BURST_RESULT = struct.Struct("<4I16I48x")
+MAX_STOPS = 256
+
+
+def burst_flash_splits(positions, k, capacity):
+    """Number of logical 256-token pages spanned, including the final iteration."""
+    return (min(capacity, max(positions) + k) + 255) // 256
 
 
 def decode_buckets(batch):
@@ -50,10 +59,20 @@ class HFQ4Config:
     embed_quantized: bool
     lm_head_quantized: bool
     rope_scaling: dict | None = None
+    num_experts: int = 0
+    num_experts_per_tok: int = 0
+    moe_intermediate_size: int = 0
+    norm_topk_prob: bool = False
+    shared_expert: bool = False
+    eos_token_ids: tuple[int, ...] = ()
 
     def __post_init__(self):
-        if self.model_type not in ("qwen3", "qwen2", "llama") or self.has_qk_norm != (self.model_type == "qwen3"):
+        if (self.model_type not in ("qwen3", "qwen3_moe", "qwen2", "llama")
+                or self.has_qk_norm != self.model_type.startswith("qwen3")):
             raise ValueError("Expected Qwen3 with QK norm or Qwen2/Llama without QK norm")
+        if self.model_type == "qwen3_moe":
+            from .hf_q4_moe import validate_moe
+            validate_moe(self)
         if (self.bits, self.group_size) != (4, 64):
             raise ValueError("Expected 4-bit affine weights with group size 64")
         dims = (self.vocab_size, self.hidden_size, self.intermediate_size, self.num_hidden_layers,
@@ -98,6 +117,7 @@ class HFQ4Ctrl:
     seq_len: int = 1
     flags: int = 0
     max_len: int = 2048
+    valid_vocab: int = 0
 
     def __post_init__(self):
         tokens, pos = tuple(self.tokens), tuple(self.pos)
@@ -114,15 +134,17 @@ class HFQ4Ctrl:
         # The packer clears unused tail bytes directly, even for B=1 decode.
         layout = _control_layout(width, len(self.tokens))
         return layout.pack(*self.tokens, *self.pos, self.batch_size, self.active_batch,
-                           self.batch_idx, self.start_pos, self.seq_len, self.flags, self.max_len, 0)
+                           self.batch_idx, self.start_pos, self.seq_len, self.flags, self.max_len, self.valid_vocab)
 
     @classmethod
-    def unpack(cls, data):
+    def unpack(cls, data, *, bursts=False):
+        if bursts:
+            data = data[:-MAX_BATCH*4]  # trailing device-owned row latches
         width, remainder = divmod(len(data) - 32, 8)
         if remainder or not 64 <= width <= MAX_PREFILL_CHUNK:
             raise ValueError("Invalid HFQ4Ctrl size")
         words = _control_layout(width).unpack(data)
-        return cls(words[:width], words[width:2*width], *words[2*width:-1])
+        return cls(words[:width], words[width:2*width], *words[2*width:])
 
 
 def _align(n):
@@ -170,8 +192,13 @@ def weight_layout(c):
         matrix("qkv", h, [(attn + "q_proj", c.q_dim), (attn + "k_proj", c.kv_dim),
                           (attn + "v_proj", c.kv_dim)])
         matrix("o_proj", c.q_dim, [(attn + "o_proj", h)])
-        matrix("gate_up", h, [(mlp + "gate_proj", f), (mlp + "up_proj", f)])
-        matrix("down_proj", f, [(mlp + "down_proj", h)])
+        if c.model_type == "qwen3_moe":
+            from .hf_q4_moe import expert_layout
+            matrix("router", h, [(mlp + "gate", c.num_experts)])
+            expert_layout(c, mlp, plane)
+        else:
+            matrix("gate_up", h, [(mlp + "gate_proj", f), (mlp + "up_proj", f)])
+            matrix("down_proj", f, [(mlp + "down_proj", h)])
     return sizes, tensors
 
 
@@ -202,7 +229,8 @@ struct alignas(128) RoundControlBlock {
 struct HFQ4Ctrl {
     int tokens[@ROWS];
     uint pos[@ROWS];
-    uint batch_size, active_batch, batch_idx, start_pos, seq_len, flags, max_len, _pad;
+    uint batch_size, active_batch, batch_idx, start_pos, seq_len, flags, max_len, valid_vocab;
+    @LATCHES
 };
 static_assert(sizeof(RoundControlBlock) == 256, "round ABI");
 static_assert(sizeof(HFQ4Ctrl) == @BYTES, "affine Q4 ABI");
@@ -234,6 +262,14 @@ inline AttnBF pack_attn(AttnF x) {
 inline uint batch_for(constant HFQ4Ctrl &c, uint row) {
     return c.batch_idx + (c.seq_len == 1 ? row : 0u);
 }
+inline bool active_row(constant HFQ4Ctrl &c, uint row) {
+    return @ACTIVE;
+}
+inline float candidate(constant HFQ4Ctrl &c, uint col, float v) {
+    if (col >= (c.valid_vocab ? c.valid_vocab : VOCAB)) return -INFINITY;
+    // Positive infinity wins every panel and propagates to the final reduction.
+    return isfinite(v) ? v : INFINITY;
+}
 inline bool fits(constant HFQ4Ctrl &c, uint row, uint batch_cap, uint kv_cap) {
     uint batch = batch_for(c, row);
     return row < @ROWS && c.active_batch > 0 && c.active_batch <= c.batch_size
@@ -243,6 +279,66 @@ inline bool fits(constant HFQ4Ctrl &c, uint row, uint batch_cap, uint kv_cap) {
 }
 """
 
+
+_BURST = """
+struct alignas(128) BurstSeed {
+    uint token, pos, rows, width, steps, limit, stops, eos_start, valid_vocab, capacity;
+};
+struct alignas(128) BurstState { uint token, pos, count, reason; };
+struct alignas(128) BurstResult { uint token, pos, count, reason, ids[16]; };
+static_assert(sizeof(BurstSeed)==128 && sizeof(BurstState)==128 && sizeof(BurstResult)==128);
+"""
+
+_INIT = """
+    if (tid >= seed->rows || tid >= BATCH) return;
+    if (tid == 0) {
+        ctrl->active_batch = seed->rows;
+        ctrl->batch_size = seed->width;
+        ctrl->max_len = seed->capacity;
+        ctrl->batch_idx = ctrl->start_pos = 0;
+        ctrl->seq_len = 1;
+        ctrl->flags = 4;
+        ctrl->valid_vocab = seed->valid_vocab;
+    }
+    uint pos=seed[tid].pos, token=seed[tid].token;
+    uint reason = !seed->limit ? 3u : pos >= CAP ? 4u : 0u;
+    state[tid].token = result[tid].token = token;
+    state[tid].pos = result[tid].pos = pos;
+    state[tid].count = result[tid].count = 0;
+    state[tid].reason = result[tid].reason = reason;
+    ctrl->done[tid] = reason;
+    ctrl->tokens[tid] = int(token);
+    ctrl->pos[tid] = pos;
+"""
+
+_ADVANCE = """
+    if (tid >= seed->rows || tid >= BATCH) return;
+    device BurstState &s = state[tid];
+    if (s.reason || s.count >= min(16u, seed->steps)) return;
+    uint token = uint(prediction[tid]);
+    if (token >= seed->valid_vocab) {
+        s.reason = 5;
+    } else {
+        result[tid].ids[s.count++] = token;
+        s.token = token;
+        ++s.pos;
+        for (uint i=0; i<min(seed->stops,256u); ++i) {
+            if (token == stops[i]) {
+                s.reason = i < seed->eos_start ? 1u : 2u;
+                break;
+            }
+        }
+        if (!s.reason && s.count >= seed->limit) s.reason = 3;
+        if (!s.reason && s.pos >= CAP) s.reason = 4;
+    }
+    result[tid].token = s.token;
+    result[tid].pos = s.pos;
+    result[tid].count = s.count;
+    result[tid].reason = s.reason;
+    ctrl->done[tid] = s.reason;
+    ctrl->tokens[tid] = int(s.token);
+    ctrl->pos[tid] = s.pos;
+"""
 
 _EMBED_Q4 = """
     uint t = c.tokens[row];
@@ -363,7 +459,9 @@ _ATTENTION = """
     constexpr uint HEADS = NQ/NK;
     uint first = tg.x*HEADS;
     uint base = (batch_for(c,row)*NK + tg.x)*CAP*WIDTH_KV;
-    uint last = c.pos[row];
+    // Fixed interleaved SIMD stripes visit every page. Mask the tail against
+    // this row's current position even when the burst spans another page.
+    uint last = (c.flags & 4u) ? min(c.pos[row], rcb.flash_splits*256u-1u) : c.pos[row];
     AttnF q[HEADS][V], acc[HEADS][V] = {};
     float m[HEADS], mass[HEADS] = {};
     #pragma unroll
@@ -443,10 +541,10 @@ _FLASH = """
         @EXTRA
     };
     threadgroup Tile t;
-    static_assert(sizeof(t) <= @LIMIT && D == 128 && NQ == NK*4);
+    static_assert(sizeof(t) <= @LIMIT && D == 128 && (NQ == NK*4 || NQ == NK*8));
     uint live=min(16u,rows-row);
     uint last=min(CAP-1,simd_max(lane<live ? c.pos[row+lane] : 0u));
-    uint base=(c.batch_idx*NK+tg.x/4)*CAP*32;
+    uint base=(c.batch_idx*NK+tg.x/(NQ/NK))*CAP*32;
     auto q=reinterpret_cast<threadgroup vec<F,4>*>(t.q);
     auto kv=reinterpret_cast<threadgroup vec<F,4>*>(t.kv);
     float peak[4]={}, mass[4]={};
@@ -504,10 +602,10 @@ _FLASH_NAX = """
         float s[16*64], decay[16];
     };
     threadgroup Tile t;
-    static_assert(sizeof(t)<=16384 && D==128 && NQ==4*NK);
+    static_assert(sizeof(t)<=16384 && D==128 && (NQ==4*NK || NQ==8*NK));
     uint live=min(16u,rows-row);
     uint last=min(CAP-1,simd_max(lane<live ? c.pos[row+lane] : 0u));
-    uint base=(c.batch_idx*NK+tg.x/4)*CAP*32;
+    uint base=(c.batch_idx*NK+tg.x/(NQ/NK))*CAP*32;
     auto q=reinterpret_cast<threadgroup bfloat4*>(t.q);
     for(uint i=tid;i<512;i+=256)
         q[i]=i/32<live ? as_type<bfloat4>(query[((row+i/32)*NQ+tg.x)*32+lane]) : bfloat4(0);
@@ -759,7 +857,7 @@ _NAX_BODY = """
         for (int j = 0; j < acc.get_capacity(); ++j) if (acc.is_valid_element(j)) {
             auto idx = acc.get_multidimensional_index(j);
             uint col = col0+idx[0], r = idx[1];
-            if (r < live && col < N) {
+            if (r < live && col < N && active_row(c,row+r)) {
                 uint dst = (row+r)*N+col;
                 float v = acc[j];
                 @STORE
@@ -785,7 +883,7 @@ _NAX_GATE_MEM = """
                 }
 """
 _NAX_HEAD = """
-                f[r*64+idx[0]] = v;
+                f[r*64+idx[0]] = candidate(c,col,v);
                 if (c.flags & 1u) logits[dst] = v;
 """
 _NAX_HEAD_STAGE = """
@@ -798,6 +896,7 @@ _NAX_REDUCE = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
     auto scores = reinterpret_cast<threadgroup float *>(t.ws);
     for (uint r = sg; r < live; r += SG) {
+        if (!active_row(c,row+r)) continue;
         float a = scores[r*64+lane], b = scores[r*64+lane+32];
         float peak = simd_max(max(a,b));
         uint id = simd_min(a == peak ? lane : (b == peak ? lane+32 : 64u));
@@ -931,7 +1030,7 @@ _SIMD_TILE = """
 _SIMD_WRITE = """
         #pragma unroll
         for (uint d=tid; d<M*16; d+=THREADS) {
-            if (d/16 >= live) continue;
+            if (d/16 >= live || !active_row(c,row+d/16)) continue;
             uint dst = (row+d/16)*(N/4)+col0/4+d%16;
             float4 v = tile[d];
             @STORE
@@ -939,11 +1038,14 @@ _SIMD_WRITE = """
 """
 _SIMD_HEAD = """
         for (uint r=sg; r<live; r+=4) {
+            if (!active_row(c,row+r)) continue;
             float a=t[r*64+lane], b=t[r*64+lane+32];
             if (c.flags & 1u) {
                 logits[(row+r)*N+col0+lane] = a;
                 logits[(row+r)*N+col0+lane+32] = b;
             }
+            a=candidate(c,col0+lane,a);
+            b=candidate(c,col0+lane+32,b);
             float peak=simd_max(max(a,b));
             uint id=simd_min(a==peak ? lane : (b==peak ? lane+32 : 64u));
             if (lane==0) candidates[(row+r)*(N/64)+tg.x] = uint2(as_type<uint>(peak),col0+id);
@@ -1107,16 +1209,16 @@ _HEAD = """
         uint col = col0+o;
         #pragma unroll
         for (uint r = 0; r < TILE; ++r) {
-            if (r >= live) continue;
+            if (r >= live || !active_row(c,row+r)) continue;
             float v = simd_sum(acc[o][r]);
             if (lane == 0) {
-                scores[r*PANEL+sg*R+o] = col < N ? v : -INFINITY;
+                scores[r*PANEL+sg*R+o] = candidate(c,col,v);
                 if ((c.flags & 1u) && col < N) logits[(row+r)*N+col] = v;
             }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < live) {
+    if (tid < live && active_row(c,row+tid)) {
         uint best = 0;
         for (uint j = 1; j < PANEL; ++j)
             if (scores[tid*PANEL+j] > scores[tid*PANEL+best]) best = j;
@@ -1147,7 +1249,7 @@ _ARGMAX = """
     if (sg == 0) {
         peak = simd_max(lane < 8 ? scores[lane] : -INFINITY);
         chosen = simd_min(lane < 8 && scores[lane] == peak ? ids[lane] : VOCAB);
-        if (lane == 0) result[row] = int(chosen);
+        if (lane == 0) result[row] = isfinite(peak) ? int(chosen) : -1;
     }
 """
 
@@ -1180,7 +1282,7 @@ def _projection(kind, k, n, tile, quantized, outputs, *, fuse_gate):
         if (N%(4*R) && col0+o >= N) continue;
         #pragma unroll
         for (uint r = 0; r < TILE; ++r) {
-            if (r >= live) continue;
+            if (r >= live || !active_row(c,row+r)) continue;
             uint dst = (row+r)*N + col0+o;
             float v = simd_sum(acc[o][r]);
             """ + epilogue + """
@@ -1203,8 +1305,11 @@ def _panel_width(kind, tile, k, n, use_nax=False, quantized=True):
 class _Program:
     """Use the same argument list for shader declarations and native bindings."""
 
-    def __init__(self, c, batch, capacity, chunk, use_nax=False):
+    def __init__(self, c, batch, capacity, chunk, use_nax=False, *, bursts=False, moe_dispatch="auto",
+                 grouped_min_rows=None):
         self.use_nax = use_nax
+        self.bursts, self.moe_dispatch = bursts, moe_dispatch
+        self.grouped_min_rows = grouped_min_rows
         self.c = c
         self.batch, self.capacity, self.chunk = batch, capacity, chunk
         self.kernels, self.sources, self.plans = {}, {}, {}
@@ -1215,7 +1320,8 @@ class _Program:
         for key, (family, offset, _, _) in tensors.items():
             self.locations[key] = (self.ids[family], offset)
         self.slot("rcb", 4, 256)
-        self.slot("ctrl", 4, _control_layout(chunk).size)
+        self.ctrl_size = _control_layout(chunk).size + (MAX_BATCH*4 if bursts else 0)
+        self.slot("ctrl", 4, self.ctrl_size)
         self.slot("out", 4, batch*4)
         self.slot("logits", 1, batch*c.vocab_size*4)
         self.layer_stride = _align(batch*capacity*c.kv_dim*2)
@@ -1223,6 +1329,9 @@ class _Program:
             self.slot(name, 1, self.layer_stride*c.num_hidden_layers)
 
         rows = max(batch, chunk)
+        if c.model_type == "qwen3_moe":
+            from .hf_q4_moe_kernels import allocate_routes
+            allocate_routes(self, rows)
         panels = [_panel_width("lm_head", width, c.hidden_size, c.vocab_size,
                                self.use_nax, c.lm_head_quantized)
                   for width, _ in self.decodes()]
@@ -1232,7 +1341,7 @@ class _Program:
             "qkv": rows*(c.q_dim+2*c.kv_dim)*2,
             "query": rows*c.q_dim*2,
             "attention": rows*c.q_dim*2,
-            "mlp": rows*c.intermediate_size*2,
+            "mlp": 0 if c.model_type == "qwen3_moe" else rows*c.intermediate_size*2,
             "partial": max(min(batch, width)*splits for width, splits in self.decodes())
                        * c.num_attention_heads*(c.head_dim+2)*4,
             "candidates": max(min(batch, width)*((c.vocab_size+p-1)//p)
@@ -1241,6 +1350,10 @@ class _Program:
             "nax_sk": 0,
         }
         self.slot("scratch", 2, sum(map(_align, scratch.values())))
+        if bursts:
+            for key, abi in (("seed", BURST_SEED), ("state", BURST_STATE), ("result", BURST_RESULT)):
+                self.slot("burst_"+key, 2 if key == "state" else 4, abi.size*batch)
+            self.slot("burst_stops", 4, MAX_STOPS*4)
         offset = 0
         for name, size in scratch.items():
             self.locations[name] = (self.ids["scratch"], offset)
@@ -1258,9 +1371,10 @@ class _Program:
 
     @property
     def flash(self):
-        return self.c.head_dim == 128 and self.c.num_attention_heads == 4*self.c.num_key_value_heads
+        return self.c.head_dim == 128 and self.c.num_attention_heads // self.c.num_key_value_heads in (4, 8)
 
-    def emit(self, name, grid, threads, args, body, row="tg.y", *, head=False):
+    def emit(self, name, grid, threads, args, body, row="tg.y", *, head=False,
+             tiled=False, control=False, indirect=None):
         signature, bindings = [], []
         for i, (var, dtype, key) in enumerate(args):
             # A leading * denotes a writable device pointer, including in-place residuals.
@@ -1271,12 +1385,22 @@ class _Program:
             bindings.append(dict(arg_index=i, slot_id=sid, byte_offset=off,
                                  access="write" if write else "read"))
         i = len(args)
-        signature.append(f"constant HFQ4Ctrl &c [[buffer({i})]]")
-        bindings.append(dict(arg_index=i, slot_id=self.ids["ctrl"], byte_offset=0, access="read"))
+        ctrl = "device HFQ4Ctrl *ctrl" if control else "constant HFQ4Ctrl &c"
+        signature.append(f"{ctrl} [[buffer({i})]]")
+        bindings.append(dict(arg_index=i, slot_id=self.ids["ctrl"], byte_offset=0,
+                             access="write" if control else "read"))
         if name not in self.kernels:
             self.kernels[name] = dict(name=name, threads=(threads, 1, 1))
             params = ",\n    ".join(signature)
             guard = "if (c.flags & 2u) return;\n    " if head else ""
+            if not control:
+                guard += "uint rows = max(c.active_batch, c.seq_len);\n    "
+            if row is not None:
+                # A tile can have a stopped leading row and live neighbours.
+                check = "" if tiled else " || !active_row(c,row) || !fits(c, row, BATCH, CAP)"
+                guard += f"""uint row = {row};
+    if (row >= rows{check} || c.seq_len > CHUNK
+        || !c.seq_len || (c.seq_len > 1 && c.active_batch != 1)) return;"""
             self.sources[name] = f"""
 kernel void {name}(
     {params},
@@ -1285,17 +1409,17 @@ kernel void {name}(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {{
-    {guard}uint rows = max(c.active_batch, c.seq_len);
-    uint row = {row};
-    if (row >= rows || !fits(c, row, BATCH, CAP) || c.seq_len > CHUNK
-        || !c.seq_len || (c.seq_len > 1 && c.active_batch != 1)) return;
+    {guard}
 {body}
 }}
 """
         op = dict(kind="launch", op_id=f"{len(self.epochs)}_{name}", kernel_id=name,
                   threads=(threads, 1, 1), grid=grid, bindings=bindings, uses_rcb=True,
                   tg_mem_bytes=0, tg_mem_index=0)
+        if indirect is not None:
+            op.update(grid_policy="indirect_threadgroups", indirect_grid=indirect)
         self.epochs.append(dict(pre_barrier=2 if self.epochs else 0, ops=[op]))
+        return op["op_id"]
 
     @staticmethod
     def matrix(key, quantized, packet="uint4"):
@@ -1346,11 +1470,12 @@ kernel void {name}(
                          else f"sk{split_k}_nax" if split_k > 1 else "nax" if nax else f"m{tile}")
         body = ""
         if name not in self.kernels:
+            fused_residual = self.row_norm and self.c.model_type != "qwen3_moe"
             if simd:
-                body = _simd_projection(kind, k, n, tile, self.row_norm, split_k)
+                body = _simd_projection(kind, k, n, tile, fused_residual, split_k)
             elif nax:
                 body = _nax_projection(kind, k, n, quantized, split_k,
-                                       rows=tile, fused_residual=self.row_norm and self.prefill)
+                                       rows=tile, fused_residual=fused_residual and self.prefill)
             else:
                 body = _projection(kind, k, n, tile, quantized, panel//4, fuse_gate=fuse_gate)
         # M=1 is shared with prefill (c.seq_len is always one on decode).
@@ -1358,7 +1483,7 @@ kernel void {name}(
         panels = (n+panel-1)//panel
         threads = (128 if tile == 64 else 256) if nax else (256 if wide else 128)
         self.emit(name, (panels, groups, planes*split_k), threads,
-                  args, body, row, head=head)
+                  args, body, row, head=head, tiled=tile > 1 and not self.prefill)
         if reduce:
             sid, offset = self.locations["nax_sk"]
             stride = 4*(self.chunk if self.prefill else min(self.rows, self.batch))
@@ -1433,13 +1558,20 @@ kernel void {name}(
         self.project("o_proj", attn+"o_proj", "attention", "hidden", c.q_dim, c.hidden_size, norm=after)
         if not self.row_norm:
             self.norm(after)
+        if c.model_type == "qwen3_moe":
+            from .hf_q4_moe_kernels import emit_moe
+            emit_moe(self, mlp, self.dispatch)
+            if self.row_norm:
+                self.norm(following, final=following == "model.norm")
+            return
         self.project("gate_up", mlp+"gate_proj", "normalized", "mlp", c.hidden_size, c.intermediate_size,
                      norm=after)
         self.project("down_proj", mlp+"down_proj", "mlp", "hidden", c.intermediate_size, c.hidden_size,
                      norm=following)
 
-    def plan(self, rows, splits, *, prefill=False):
+    def plan(self, rows, splits, *, prefill=False, dispatch="gather", suffix=""):
         self.epochs = []
+        self.dispatch = dispatch
         self.rows, self.prefill, self.tile = rows, prefill, 16 if prefill else rows
         c = self.c
         aligned = c.hidden_size % 1024 == 0 and c.hidden_size <= 4096
@@ -1464,6 +1596,9 @@ kernel void {name}(
         head = "model.embed_tokens" if c.tie_word_embeddings else "lm_head"
         self.project("lm_head", head, "normalized", None, c.hidden_size, c.vocab_size, c.lm_head_quantized)
         name = f"prefill_c{rows}" if prefill else f"decode_b{rows}"
+        self.save_plan(name + suffix)
+
+    def save_plan(self, name):
         self.plans[name, 1] = dict(
             bucket_m=1, slots=self.slots, rcb_slot=self.ids["rcb"], out_slot=self.ids["out"],
             wipe_slots=[s["slot_id"] for s in self.slots if s["storage"]], epochs=self.epochs,
@@ -1471,9 +1606,26 @@ kernel void {name}(
 
     def build(self):
         c = self.c
+        if self.bursts:
+            for name, body in (("init", _INIT), ("advance", _ADVANCE)):
+                self.epochs = []
+                args = [("seed", "BurstSeed", "burst_seed"), ("state", "*BurstState", "burst_state"),
+                        ("result", "*BurstResult", "burst_result")]
+                if name == "advance":
+                    args += [("prediction", "int", "out"), ("stops", "uint", "burst_stops")]
+                self.emit("hf_q4_burst_"+name, (1, 1, 1), 64, args, body, None, control=True)
+                self.save_plan("burst_"+name)
+        grouped = self.moe_dispatch == "grouped_indirect" and c.model_type == "qwen3_moe"
+        dispatch = "grouped_indirect" if grouped else "gather"
         for width, splits in self.decodes():
-            self.plan(width, splits)
-        self.plan(self.chunk, 1, prefill=True)
+            self.plan(width, splits, dispatch=dispatch)
+            if (self.moe_dispatch == "auto" and c.model_type == "qwen3_moe"
+                    and self.grouped_min_rows is not None and width >= self.grouped_min_rows):
+                self.plan(width, splits, dispatch="grouped_indirect", suffix="_grouped")
+        self.plan(self.chunk, 1, prefill=True, dispatch=dispatch)
+        if (self.moe_dispatch == "auto" and c.model_type == "qwen3_moe"
+                and self.grouped_min_rows is not None and self.chunk >= self.grouped_min_rows):
+            self.plan(self.chunk, 1, prefill=True, dispatch="grouped_indirect", suffix="_grouped")
         freqs = ", ".join(_rope_frequency(c, i) for i in range(c.head_dim//2))
         stage = min(4, c.num_attention_heads//c.num_key_value_heads, 16384//(16*(c.head_dim+2)))
         constants = f"""
@@ -1486,7 +1638,11 @@ constant constexpr uint BATCH = {self.batch}, CAP = {self.capacity}, CHUNK = {se
 """
         # Cache one library per family and isolate the tensor headers from SIMD kernels.
         header = (_HEADER.replace("@CONSTANTS", constants).replace("@ROWS", str(max(64, self.chunk)))
-                  .replace("@BYTES", str(_control_layout(self.chunk).size)))
+                  .replace("@BYTES", str(self.ctrl_size))
+                  .replace("@LATCHES", "uint done[64];" if self.bursts else "")
+                  .replace("@ACTIVE", "!(c.flags & 4u) || !c.done[row]" if self.bursts else "true"))
+        if self.bursts:
+            header += _BURST
         for nax in (False, True):
             names = [name for name in self.sources if name.endswith("_nax") == nax]
             source = header + (_NAX_HEADER if nax else "") + "".join(self.sources[name] for name in names)
@@ -1502,7 +1658,8 @@ def supports_nax(device_info: dict | None = None) -> bool:
 
 
 def build_hf_q4_program_spec(config, *, max_batch=16, max_seq_len=2048, prefill_chunk=64,
-                             use_nax: bool | None = None):
+                             use_nax: bool | None = None, bursts=False, moe_dispatch="auto",
+                             grouped_min_rows=None):
     """Build direct Metal plans with one runner lane and independent Q4 row controls."""
     if not (all(type(n) is int for n in (max_batch, max_seq_len, prefill_chunk))
             and 1 <= max_batch <= MAX_BATCH and 1 <= prefill_chunk <= MAX_PREFILL_CHUNK
@@ -1516,4 +1673,5 @@ def build_hf_q4_program_spec(config, *, max_batch=16, max_seq_len=2048, prefill_
             use_nax = supports_nax(load_metal4_ext().device_info())
         except (RuntimeError, OSError):
             use_nax = False
-    return _Program(config, max_batch, max_seq_len, prefill_chunk, bool(use_nax and supports_nax())).build()
+    return _Program(config, max_batch, max_seq_len, prefill_chunk, bool(use_nax and supports_nax()),
+                    bursts=bursts, moe_dispatch=moe_dispatch, grouped_min_rows=grouped_min_rows).build()

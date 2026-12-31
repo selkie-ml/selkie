@@ -1,8 +1,9 @@
-"""Local affine Q4 checkpoints and synchronous, episode-scoped Metal 4 inference."""
+"""Local affine Q4 checkpoints and episode-scoped Metal 4 inference."""
 from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import wraps
 import json
 import math
 from pathlib import Path
@@ -13,9 +14,11 @@ from time import perf_counter
 import numpy as np
 
 from .hf_q4_kernels import (
+    BURST_RESULT, BURST_SEED, MAX_STOPS, burst_flash_splits,
     FLAG_CAPTURE_LOGITS, FLAG_SKIP_HEAD, MAX_BATCH, MAX_PREFILL_CHUNK, HFQ4Config, HFQ4Ctrl,
     build_hf_q4_program_spec, decode_buckets, supports_nax, weight_layout,
 )
+from .hf_q4_moe import DEFAULT_GROUPED_MIN_ROWS, moe_config, select_dispatch
 
 
 @dataclass(frozen=True)
@@ -43,9 +46,57 @@ class HFQ4StepResult:
     elapsed_ms: float
 
 
+@dataclass(frozen=True)
+class BurstTicket:
+    ticket_id: int
+    positions: tuple[int, ...]
+    k: int
+    valid_vocab: int
+    encode_ms: float
+
+
+@dataclass(frozen=True)
+class BurstResult:
+    """Only the first produced_counts[row] entries are live. Batched padding is -1."""
+    token_ids: list[int] | list[list[int]]
+    produced_counts: tuple[int, ...]
+    next_positions: tuple[int, ...]
+    next_tokens: tuple[int, ...]
+    stop_reasons: tuple[str, ...]
+    gpu_ms: float | None
+    encode_ms: float
+    wait_ms: float
+    status: str
+    commit_count: int = 1
+    inter_step_waits: int = 0
+    readbacks: int = 0
+
+
+_REASONS = ("burst", "stop", "eos", "length", "context", "nonfinite")
+
+
+def counter_uniform(seed, row, pos):
+    """Stateless Philox draw for a sampled continuation at an absolute KV position."""
+    return np.random.Generator(np.random.Philox(key=seed, counter=(row << 64) | pos)).random()
+
+
+def _exclusive(method):
+    """Reject overlapping calls, including during a native GIL-releasing wait."""
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        if not self._operation.acquire(blocking=False):
+            raise RuntimeError("episode busy")
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._operation.release()
+    return guarded
+
+
 def is_hf_q4_checkpoint(raw_config: dict) -> bool:
     """Recognize the affine layout before opening any weight files."""
-    if not isinstance(raw_config, dict) or raw_config.get("model_type") not in ("qwen3", "qwen2", "llama"):
+    if (not isinstance(raw_config, dict)
+            or raw_config.get("model_type") not in ("qwen3", "qwen3_moe", "qwen2", "llama")):
         return False
     quant = raw_config.get("quantization") or raw_config.get("quantization_config")
     return (isinstance(quant, dict) and quant.get("group_size") == 64
@@ -54,8 +105,10 @@ def is_hf_q4_checkpoint(raw_config: dict) -> bool:
 
 
 def _config(raw, tensors):
-    qwen = raw["model_type"] == "qwen3"
+    qwen = raw["model_type"] in ("qwen3", "qwen3_moe")
+    moe = raw["model_type"] == "qwen3_moe"
     arch = {"qwen3": "Qwen3ForCausalLM", "qwen2": "Qwen2ForCausalLM",
+            "qwen3_moe": "Qwen3MoeForCausalLM",
             "llama": "LlamaForCausalLM"}[raw["model_type"]]
     if any(name.endswith(".bias") for name in tensors):
         raise ValueError("unsupported projection bias tensor")
@@ -65,7 +118,7 @@ def _config(raw, tensors):
             or raw.get("attention_bias") or raw.get("mlp_bias") or raw.get("rope_traditional")
             or raw.get("partial_rotary_factor", 1) != 1 or raw.get("qk_norm", qwen) != qwen
             or raw.get("use_qk_norm", qwen) != qwen):
-        raise ValueError("expected a dense SiLU decoder with full attention, full RoPE and no biases")
+        raise ValueError("expected a SiLU decoder with full attention, full RoPE and no biases")
     rope = raw.get("rope_parameters") or raw.get("rope_scaling") or {}
     if not isinstance(rope, dict) or rope.get("partial_rotary_factor", 1) != 1:
         raise ValueError("unsupported rotary parameters")
@@ -79,6 +132,8 @@ def _config(raw, tensors):
         raise ValueError("tie_word_embeddings must be boolean")
     embed_q4 = tensors["model.embed_tokens.weight"][1]["dtype"] == "U32"
     head_q4 = embed_q4 if tied else tensors["lm_head.weight"][1]["dtype"] == "U32"
+    eos = raw.get("eos_token_id")
+    eos = () if eos is None else (eos,) if isinstance(eos, int) else tuple(eos)
     return HFQ4Config(
         model_type=raw["model_type"], vocab_size=raw["vocab_size"], hidden_size=width,
         intermediate_size=raw["intermediate_size"], num_hidden_layers=raw["num_hidden_layers"],
@@ -88,6 +143,8 @@ def _config(raw, tensors):
         rope_scaling=rope or None, group_size=64, bits=4, has_qk_norm=qwen,
         tie_word_embeddings=tied, max_position_embeddings=raw.get("max_position_embeddings", 4096),
         embed_quantized=embed_q4, lm_head_quantized=head_q4,
+        eos_token_ids=tuple(_integer(i, 0, raw["vocab_size"]-1, "eos_token_id") for i in eos),
+        **(moe_config(raw) if moe else {}),
     )
 
 
@@ -181,6 +238,10 @@ def _load(directory, ext, stack):
                 or length != math.prod(shape) * (2 if dtype == "BF16" else 4)):
             raise ValueError(f"invalid dtype, shape or byte length for {name}, expected {dtype} {shape}")
 
+    if ext is not None and hasattr(ext, "device_info"):
+        limit = ext.device_info().get("max_buffer_length")
+        if limit is not None and max(sizes.values()) > limit:
+            raise ValueError("Q4 weight family exceeds Metal maxBufferLength")
     buffers = {key: (np.zeros(size, dtype=np.uint8) if ext is None else ext.alloc_weight_buffer(size))
                for key, size in sizes.items()}
     # Follow file offsets to keep sequential readahead effective across planes.
@@ -226,13 +287,19 @@ class HFQ4Metal4Engine:
     """Cache native programs by capacity and share only immutable weight buffers."""
 
     def __init__(self, weights, *, ext=None, max_batch=16, max_seq_len=2048, prefill_chunk=None,
-                 use_nax: bool | None = None):
+                 use_nax: bool | None = None, shared_kv=False, moe_dispatch="auto", grouped_min_rows=DEFAULT_GROUPED_MIN_ROWS):
         if ext is None:
             from .build_ext import load_metal4_ext
             ext = load_metal4_ext()
         self.ext = ext
         self.use_nax = use_nax is not False and supports_nax(ext.device_info())
         self.config = weights.config
+        select_dispatch(moe_dispatch, 0, grouped_min_rows)
+        self.moe_dispatch, self.grouped_min_rows = moe_dispatch, grouped_min_rows
+        self.shared_kv = shared_kv
+        self.router_readbacks = 0
+        self.moe_dispatch_counts = {"gather": 0, "grouped_indirect": 0}
+        self.last_burst_stats = None
         self.max_batch = _integer(max_batch, 1, MAX_BATCH, "max_batch")
         self.max_seq_len = _integer(max_seq_len, 1, self.config.max_position_embeddings, "max_seq_len")
         if prefill_chunk is None:
@@ -253,14 +320,16 @@ class HFQ4Metal4Engine:
     def _compile(self, batch, length):
         kernels, buckets, slots = build_hf_q4_program_spec(
             self.config, max_batch=batch, max_seq_len=length, prefill_chunk=self.prefill_chunk,
-            use_nax=self.use_nax)
+            use_nax=self.use_nax, bursts=hasattr(self.ext, "submit_burst"),
+            moe_dispatch=self.moe_dispatch, grouped_min_rows=self.grouped_min_rows)
         mutable = [s for s in next(iter(buckets.values()))["slots"] if s["storage"] != 0]
         wipe_slots = tuple(sorted(s["slot_id"] for s in mutable))
         wipe_bytes = sum(s["nbytes"] for s in mutable)
         bindings = {}
         for name, slot in slots.items():
             if slot in wipe_slots:
-                storage = "private" if name in ("kv_k", "kv_v", "scratch") else "shared"
+                shared = name in ("ctrl", "out", "rcb", "logits", "burst_seed", "burst_stops", "burst_result")
+                storage = "shared" if shared or (self.shared_kv and name in ("kv_k", "kv_v")) else "private"
                 bindings[slot] = ("owned", storage, None)
             else:
                 bindings[slot] = ("weight_buf", self._buffers[name], None)
@@ -292,6 +361,12 @@ class HFQ4Episode:
     """One native lease. Each batch row owns a contiguous, rewindable KV prefix."""
 
     def __init__(self, engine, batch, length, spec):
+        self._engine = engine
+        self._operation = Lock()
+        self._burst = None
+        self.router_readbacks = 0
+        self.moe_dispatch_counts = {"gather": 0, "grouped_indirect": 0}
+        self.last_burst_stats = None
         self._ext = engine.ext
         self._vocab = engine.config.vocab_size
         self._chunk = engine.prefill_chunk
@@ -313,11 +388,16 @@ class HFQ4Episode:
         self.close()
 
     def _live(self):
+        if self._burst is not None:
+            raise RuntimeError("outstanding burst")
         if self._episode is None:
             raise RuntimeError("episode is closed")
         return self._episode
 
+    @_exclusive
     def close(self):
+        if self._burst is not None:
+            raise RuntimeError("collect outstanding burst before close")
         if self._episode is not None:
             episode, self._episode = self._episode, None
             self._positions.clear()
@@ -331,6 +411,7 @@ class HFQ4Episode:
             raise RuntimeError("Metal episode wipe verification failed")
         return r
 
+    @_exclusive
     def reset_batch_pos(self, batch_idx=0, pos=0):
         self._live()
         row = _integer(batch_idx, 0, self.max_batch - 1, "batch_idx")
@@ -343,8 +424,19 @@ class HFQ4Episode:
             raise ValueError("expected at least one token")
         return values
 
+    def _dispatch(self, rows=0, steps=1):
+        engine = self._engine
+        if engine.config.model_type == "qwen3_moe":
+            mode = select_dispatch(engine.moe_dispatch, rows, engine.grouped_min_rows)
+            self.moe_dispatch_counts[mode] += steps
+            engine.moe_dispatch_counts[mode] += steps
+            if mode == "grouped_indirect" and engine.moe_dispatch == "auto":
+                return "_grouped"
+        return ""
+
     def _submit(self, kind, ctrl):
         ep = self._live()
+        kind += self._dispatch(ctrl.seq_len if kind.startswith("prefill") else ctrl.active_batch)
         self._ext.write_slot_range(ep, self._slots["ctrl"], 0, ctrl.pack(self._chunk))
         self._ext.submit(ep, 1, self._rcb, sync=True, plan_kind=kind)
 
@@ -358,8 +450,9 @@ class HFQ4Episode:
             logits = np.frombuffer(data, dtype="<f4").reshape(rows, self._vocab)
         return HFQ4StepResult(argmax, logits, (perf_counter() - started) * 1000)
 
+    @_exclusive
     def prefill(self, tokens, *, batch_idx=0, capture_logits=False, start_pos=None,
-                cancel_event=None) -> HFQ4StepResult | None:
+                cancel_event=None, valid_vocab_size=None) -> HFQ4StepResult | None:
         """Return the final prediction, or None on cancellation after any completed chunks."""
         started = perf_counter()
         values = self._tokens(tokens)
@@ -370,6 +463,7 @@ class HFQ4Episode:
         if pos + len(values) > self.max_len:
             raise ValueError("prefill exceeds max_len")
         final_flags = FLAG_CAPTURE_LOGITS if capture_logits else 0
+        valid = 0 if valid_vocab_size is None else _integer(valid_vocab_size, 1, self._vocab, "valid_vocab_size")
         for i in range(0, len(values), self._chunk):
             if cancel_event is not None and cancel_event.is_set():
                 return None
@@ -378,13 +472,14 @@ class HFQ4Episode:
             final = i + len(chunk) == len(values)
             ctrl = HFQ4Ctrl(tokens=chunk, pos=tuple(range(pos, end)), batch_size=1, active_batch=1,
                             batch_idx=row, start_pos=pos, seq_len=len(chunk), max_len=self.max_len,
-                            flags=final_flags if final else FLAG_SKIP_HEAD)
+                            flags=final_flags if final else FLAG_SKIP_HEAD, valid_vocab=valid)
             self._submit(f"prefill_c{self._chunk}", ctrl)
             self._positions[row] = pos = end
         if cancel_event is not None and cancel_event.is_set():
             return None
         return self._read(1, capture_logits, started)
 
+    @_exclusive
     def step_decode(self, tokens, *, positions=None, capture_logits=True, bucket=None) -> HFQ4StepResult:
         started = perf_counter()
         values = self._tokens(tokens)
@@ -414,3 +509,94 @@ class HFQ4Episode:
 
     def step_ar(self, token, *, capture_logits=True) -> HFQ4StepResult:
         return self.step_decode((token,), capture_logits=capture_logits)
+
+    @_exclusive
+    def submit_decode_burst(self, token_ids, *, k=8, stop_token_ids=(), max_new_tokens=None,
+                            ignore_eos=False, valid_vocab_size=None, profile=False) -> BurstTicket:
+        ep = self._live()
+        k = _integer(k, 1, 16, "k")
+        limit = (0xffffffff if max_new_tokens is None else
+                 _integer(max_new_tokens, 0, 0xffffffff, "max_new_tokens"))
+        valid = (self._vocab if valid_vocab_size is None else
+                 _integer(valid_vocab_size, 1, self._vocab, "valid_vocab_size"))
+        if isinstance(token_ids, (int, np.integer)):
+            token_ids = (token_ids,)
+        tokens = self._tokens(token_ids)
+        rows = _integer(len(tokens), 1, self.max_batch, "batch size")
+        width = next(w for w in self._widths if w >= rows)
+        positions = tuple(self._positions[:rows])
+        stops = tuple(dict.fromkeys(_integer(i, 0, self._vocab-1, "stop token") for i in stop_token_ids))
+        eos = () if ignore_eos else self._engine.config.eos_token_ids
+        all_stops = stops + tuple(i for i in eos if i not in stops)
+        if len(all_stops) > MAX_STOPS:
+            raise ValueError("too many burst stops")
+        if "burst_seed" not in self._slots:
+            raise RuntimeError("Metal runner lacks burst support")
+        seed = b"".join(BURST_SEED.pack(token, pos, rows, width, k, limit, len(all_stops),
+                                       len(stops), valid, self.max_len)
+                        for token, pos in zip(tokens, positions))
+        inputs = {self._slots["burst_seed"]: seed,
+                  self._slots["burst_stops"]: struct.pack(f"<{len(all_stops)}I", *all_stops)}
+        rcb = bytearray(self._rcb)
+        struct.pack_into("<I", rcb, 48, burst_flash_splits(positions, k, self.max_len))
+        plan_kind = f"decode_b{width}"
+        mode = select_dispatch(self._engine.moe_dispatch, rows, self._engine.grouped_min_rows) \
+if self._engine.config.model_type == "qwen3_moe" else "gather"
+        if mode == "grouped_indirect" and self._engine.moe_dispatch == "auto":
+            plan_kind += "_grouped"
+        receipt = self._ext.submit_burst(ep, 1, bytes(rcb), k, inputs, plan_kind,
+                                         "burst_init", "burst_advance", profile=profile)
+        self._burst = BurstTicket(receipt["ticket_id"], positions, k, valid, receipt["cpu_encode_us"]/1000)
+        if self._engine.config.model_type == "qwen3_moe":
+            self.moe_dispatch_counts[mode] += k
+            self._engine.moe_dispatch_counts[mode] += k
+        return self._burst
+
+    @_exclusive
+    def _collect(self, ticket, block):
+        if ticket is None or ticket is not self._burst:
+            raise ValueError("unknown or expired burst ticket")
+        collect = self._ext.wait_burst if block else self._ext.try_collect_burst
+        start = perf_counter()
+        try:
+            receipt = collect(self._episode, ticket.ticket_id)
+        except BaseException:
+            self._burst = None
+            raise
+        if receipt is None:
+            return None
+        wait_ms = (perf_counter()-start)*1000
+        self._burst = None
+        rows = len(ticket.positions)
+        data = self._ext.read_slot_range(self._episode, self._slots["burst_result"], 0, rows*BURST_RESULT.size)
+        generated, counts, positions, tokens, reasons = [], [], [], [], []
+        for row, (token, pos, count, reason, *ids) in enumerate(BURST_RESULT.iter_unpack(data)):
+            if (count > ticket.k or pos != ticket.positions[row]+count or pos > self.max_len
+                    or reason >= len(_REASONS) or (not reason and count != ticket.k)
+                    or any(i >= ticket.valid_vocab for i in ids[:count])
+                    or (count and token != ids[count-1])):
+                raise RuntimeError("inconsistent GPU burst publication")
+            generated.append(ids[:count])
+            counts.append(count)
+            positions.append(pos)
+            tokens.append(token)
+            reasons.append(_REASONS[reason])
+        if len(counts) != rows:
+            raise RuntimeError("truncated GPU burst publication")
+        self._positions[:rows] = positions
+        result = BurstResult(generated[0] if rows == 1 else
+                             [ids + [-1]*(ticket.k-len(ids)) for ids in generated],
+                             tuple(counts), tuple(positions), tuple(tokens), tuple(reasons),
+                             receipt["hw_gpu_ms"] or receipt.get("agx_gpu_ms"), ticket.encode_ms, wait_ms,
+                             "nonfinite" if "nonfinite" in reasons else "ok")
+        self.last_burst_stats = self._engine.last_burst_stats = result
+        return result
+
+    def try_collect_burst(self, ticket: BurstTicket) -> BurstResult | None:
+        return self._collect(ticket, False)
+
+    def wait_burst(self, ticket: BurstTicket) -> BurstResult:
+        return self._collect(ticket, True)
+
+    def step_decode_burst(self, token_ids, **kwargs) -> BurstResult:
+        return self.wait_burst(self.submit_decode_burst(token_ids, **kwargs))

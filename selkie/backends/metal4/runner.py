@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 from math import isfinite
 from statistics import median
 import struct
+import sys
 from time import perf_counter_ns
 from typing import Literal
 
@@ -184,8 +185,8 @@ def _bindings(plans, bindings):
             values[slot.slot_id] = ("owned", storage, None)
     arrays = [v for v in exports.values() if type(v).__module__.startswith("mlx")]
     if arrays:
-        import mlx.core as mx
-
+        # DLPack exporters have already loaded their producing runtime.
+        mx = sys.modules["mlx.core"]
         mx.eval(*arrays)
         mx.synchronize()
     for i, owner in exports.items():
@@ -256,10 +257,14 @@ class Metal4EpisodeSession:
         self.wipe_receipt = None
         self._pending = {}
         self._recent = {}
+        self._burst = None
+        self._collecting = False
 
     def _live(self):
         if self.closed:
             raise RuntimeError("episode is closed")
+        if self._burst is not None:
+            raise RuntimeError("outstanding burst")
         return self.episode_capsule
 
     def _complete(self, ticket, result, start):
@@ -293,6 +298,38 @@ class Metal4EpisodeSession:
         start = perf_counter_ns()
         result = self.ext.submit(ep, bucket_m, data, sync=sync, **options)
         return self._record(bucket_m, result, start)
+
+    def submit_burst(self, bucket_m, rcb, *, k=8, plan_kind="", inputs=None,
+                     init_kind="", advance_kind="", publish_kind="", profile=False):
+        control_m, data = _pack_control(rcb)
+        require(control_m == bucket_m, "RCB bucket_M disagrees with bucket_m")
+        start = perf_counter_ns()
+        result = self.ext.submit_burst(self._live(), bucket_m, data, k, inputs or {},
+                                       plan_kind, init_kind, advance_kind, publish_kind, profile)
+        self._burst = self._record(bucket_m, result, start)
+        return self._burst
+
+    def _collect_burst(self, ticket, block):
+        require(ticket is not None and ticket is self._burst and not self._collecting, "unknown or busy burst ticket")
+        collect = self.ext.wait_burst if block else self.ext.try_collect_burst
+        self._collecting = True
+        try:
+            result = collect(self.episode_capsule, ticket.sequence)
+        except BaseException:
+            self._burst = None
+            self._pending.pop(ticket.sequence, None)
+            raise
+        finally:
+            self._collecting = False
+        if result is not None:
+            self._burst = None
+            return self._complete(ticket, result, self._pending.pop(ticket.sequence)[1])
+
+    def try_collect_burst(self, ticket):
+        return self._collect_burst(ticket, False)
+
+    def wait_burst(self, ticket):
+        return self._collect_burst(ticket, True)
 
     def capture_window(self, bucket_m: int, rcb: bytes | RoundControlBlock, *,
                        start_op: int = 0, window_size: int = 32,
@@ -362,6 +399,7 @@ class Metal4EpisodeSession:
         return self.ext.episode_stats(self.episode_capsule)
 
     def close(self) -> WipeReceipt:
+        require(self._burst is None, "collect outstanding burst before close")
         if not self.closed:
             self.closed = True
             self._pending.clear()

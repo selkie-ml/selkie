@@ -121,7 +121,9 @@ struct Slot {
         return slot_id == s.slot_id && storage == s.storage && nbytes == s.nbytes && align == s.align;
     }
 };
-struct Arg { NSUInteger index, slot, offset; };
+struct IndirectGrid { uint32_t x, y, z; };
+static_assert(sizeof(IndirectGrid) == 12);
+struct Arg { NSUInteger index, slot, offset; bool writes = false, produces = false; };
 enum class Kind { Launch, Fill, Copy };
 enum Barrier { NONE, EXEC_WAR, DEVICE_RAW, BLIT_TO_DISPATCH, ORDER_BLIT };
 struct Op {
@@ -129,6 +131,8 @@ struct Op {
     std::string op_id;
     std::string kernel_id;
     std::string grid_policy = "default";
+    std::string grid_producer;
+    size_t grid_slot = 0, grid_offset = 0;
     Kernel kernel{};
     MTLSize grid{};
     std::vector<Arg> args;
@@ -279,6 +283,8 @@ struct Program {
         Op op{};
         op.op_id = stringOf(field(v, "op_id"));
         auto kind = stringOf(field(v, "kind"));
+        auto *grid_ref = field(v, "indirect_grid", Py_None);
+        require(!blit || grid_ref == Py_None, "indirect grid requires direct compute");
         if (blit) {
             require(kind == "fill" || kind == "copy", "expected blit op");
             bool fill = kind == "fill";
@@ -307,7 +313,18 @@ struct Program {
         op.kind = Kind::Launch;
         if (auto *policy = PyDict_GetItemString(v, "grid_policy"))
             op.grid_policy = stringOf(policy);
-        require(op.grid_policy == "default" || op.grid_policy == "fixed" ||
+        if (grid_ref != Py_None) {
+            require(op.grid_policy == "default" || op.grid_policy == "indirect_threadgroups",
+                    "conflicting indirect grid policy");
+            op.grid_policy = "indirect_threadgroups";
+            op.grid_slot = ref(grid_ref, "slot_id");
+            op.grid_offset = number(field(grid_ref, "byte_offset"));
+            op.grid_producer = stringOf(field(grid_ref, "producer_op_id"));
+            const auto &s = slots[op.grid_slot];
+            require(s.storage && op.grid_slot != rcb_slot && op.grid_slot != out_slot &&
+                    s.align >= 4 && !(op.grid_offset & 3) && op.grid_offset <= s.nbytes &&
+                    sizeof(IndirectGrid) <= s.nbytes - op.grid_offset, "invalid indirect grid storage");
+        } else require(op.grid_policy == "default" || op.grid_policy == "fixed" ||
                 op.grid_policy == "flash_splits_x" || op.grid_policy == "bounded_active_m_x" ||
                 op.grid_policy == "bounded_active_m_y" || op.grid_policy == "bounded_bma_groups_y",
                 "invalid grid policy");
@@ -324,6 +341,7 @@ struct Program {
                     "launch threads differ from kernel");
         }
         op.dispatch_threads = flag(v, "dispatch_threads", false);
+        require(op.grid_producer.empty() || !op.dispatch_threads, "indirect grid requires threadgroups");
         require(!indirect || (op.kernel.support_icb && !op.dispatch_threads), "unsupported indirect launch");
         op.grid = dimensions(field(v, "grid"));
         op.tg_mem_bytes = option(v, "tg_mem_bytes");
@@ -345,13 +363,16 @@ struct Program {
                 require(slots[s].storage == 4 && slots[s].nbytes >= 8 && !off && s != rcb_slot &&
                         s != out_slot && access != Py_None && stringOf(access) == "read",
                         "expected read-only BMA control at argument 2");
+            Arg binding{arg, s, off};
             if (access != Py_None) {
                 auto access_mode = stringOf(access);
                 require(access_mode == "read" || (slots[s].storage &&
                         (access_mode == "write" || access_mode == "atomic_add")),
                         "invalid access or write to read-only weight");
+                binding.writes = access_mode != "read";
+                binding.produces = access_mode == "write";
             }
-            op.args.push_back({arg, s, off});
+            op.args.push_back(binding);
         }
         if (flag(v, "uses_rcb", true)) op.args.push_back({30, rcb_slot, 0});
         return op;
@@ -361,6 +382,8 @@ struct Program {
         bucket.fixed_rows = flag(v, "fixed_rows", false);
         Seq spans(field(v, "segments")), epochs(field(v, "epochs"));
         std::set<std::string> names;
+        struct Writer { std::string id; Py_ssize_t epoch; NSUInteger offset; };
+        std::map<size_t, Writer> writers;
         Py_ssize_t cursor = 0;
         for (Py_ssize_t i = 0; i < spans.count; ++i) {
             auto *span = spans[i];
@@ -384,6 +407,22 @@ struct Program {
                 for (Py_ssize_t j = 0; j < ops.count; ++j) {
                     auto op = parseOp(ops[j], seg.indirect, kind == "blit");
                     require(names.insert(op.op_id).second, "duplicate op_id");
+                    if (!op.grid_producer.empty()) {
+                        auto it = writers.find(op.grid_slot);
+                        require(kind == "direct" && barrier == DEVICE_RAW && it != writers.end() &&
+                                it->second.epoch < cursor && it->second.id == op.grid_producer &&
+                                it->second.offset <= op.grid_offset,
+                                "indirect grid requires a dominating direct producer and DEVICE_RAW");
+                        bucket.fixed_grids.insert(op.grid_producer);
+                    }
+                    if (op.kind != Kind::Launch) writers.erase(op.dst);
+                    for (const auto &a : op.args) if (a.writes) {
+                        require(op.grid_producer.empty() || a.slot != op.grid_slot,
+                                "indirect grid aliases dispatch output");
+                        if (kind == "direct" && op.grid_producer.empty() && a.produces && ops.count == 1)
+                            writers[a.slot] = {op.op_id, cursor, a.offset};
+                        else writers.erase(a.slot);
+                    }
                     if (op.grid_policy == "bounded_bma_groups_y" || op.kernel_id == "ms_bma_mix_reduce") {
                         auto ctrl = std::find_if(op.args.begin(), op.args.end(), [](Arg a) { return a.index == 2; });
                         require(ctrl != op.args.end() && !op.dispatch_threads &&
@@ -392,7 +431,7 @@ struct Program {
                         bucket.bma_slot = int(ctrl->slot);
                     }
                     if (!seg.indirect && op.kind == Kind::Launch) {
-                        bucket.direct_limits.emplace(op.op_id, op.grid);
+                        if (op.grid_producer.empty()) bucket.direct_limits.emplace(op.op_id, op.grid);
                         bool legacy = op.grid_policy == "default";
                         bool uses_ltw_slab = false;
                         for (const auto &a : op.args)
@@ -457,6 +496,7 @@ struct GilRelease {
     ~GilRelease() { PyEval_RestoreThread(state); }
 };
 struct Feedback {
+    std::atomic<bool> ready{false};
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     NSError *failure = nil;
     double agx_ms = 0;
@@ -486,7 +526,7 @@ struct Receipt {
             "completed", completed ? Py_True : Py_False, "cpu_encode_us", encode_us,
             "allocator_bytes", U64(allocator_bytes),
             "hw_gpu_ms", completed && profile_mode ? PyFloat_FromDouble(hw_ms) : Py_NewRef(Py_None),
-            "agx_gpu_ms", completed && profile_mode == 1 && agx_ms > 0 ? PyFloat_FromDouble(agx_ms) : Py_NewRef(Py_None));
+            "agx_gpu_ms", completed && agx_ms > 0 ? PyFloat_FromDouble(agx_ms) : Py_NewRef(Py_None));
         if (result && prepare_encode_us >= 0) {
             auto *us = PyFloat_FromDouble(prepare_encode_us);
             if (!us || PyDict_SetItemString(result, "prepare_encode_us", us) < 0) Py_CLEAR(result);
@@ -570,6 +610,8 @@ struct BoundEpisode {
     Receipt recent[ringDepth]{};
     std::unordered_map<uint64_t, Receipt> pending;
     uint64_t next_ticket = 0, completed_ticket = 0, aux_ticket = 0;
+    uint64_t burst_ticket = 0;
+    bool collecting = false;
     NSUInteger icb_count = 0;
     bool resident = false, attached = false, wipe_required = false, uncertain = false;
     bool profile_failed = false;
@@ -674,6 +716,7 @@ struct BoundEpisode {
                         [info respondsToSelector:@selector(GPUEndTime)] && info.GPUStartTime > 0)
                         profile->agx_ms = (info.GPUEndTime - info.GPUStartTime) * 1000;
                     dispatch_semaphore_signal(profile->done);
+                    profile->ready.store(true);
                 }];
                 [q4 commit:&submitted count:1 options:options];
             } else {
@@ -813,7 +856,16 @@ struct BoundEpisode {
             if (initial[i]) transfer(i, 0, leases[i].nbytes, PyBytes_AS_STRING(initial[i]), true);
     }
 
-    static void dispatchGrid(Encoder enc, const Op &op, MTLSize grid) {
+    void dispatchGrid(Encoder enc, const Op &op, MTLSize grid, Table table) const {
+        [enc setComputePipelineState:op.kernel.pso];
+        [enc setArgumentTable:table];
+        if (op.tg_mem_bytes)
+            [enc setThreadgroupMemoryLength:op.tg_mem_bytes atIndex:op.tg_mem_index];
+        if (!op.grid_producer.empty()) {
+            [enc dispatchThreadgroupsWithIndirectBuffer:(leases[op.grid_slot].gpu_address + op.grid_offset)
+                                  threadsPerThreadgroup:op.kernel.threads];
+            return;
+        }
         // Zero groups is an internal skip marker. Keep the epoch barrier and
         // capture timestamps, but never pass a zero-sized grid to Metal.
         if (!grid.height) return;
@@ -844,13 +896,9 @@ struct BoundEpisode {
                 }
                 continue;
             }
-            [enc setComputePipelineState:op.kernel.pso];
-            [enc setArgumentTable:bound.tables[i]];
-            if (op.tg_mem_bytes)
-                [enc setThreadgroupMemoryLength:op.tg_mem_bytes atIndex:op.tg_mem_index];
             auto it = grids.find(op.op_id);
             auto grid = it == grids.end() ? op.grid : it->second;
-            dispatchGrid(enc, op, grid);
+            dispatchGrid(enc, op, grid, bound.tables[i]);
         }
     }
 
@@ -861,22 +909,25 @@ struct BoundEpisode {
             if (slot_tickets[i] == ticket) return i;
         throw std::invalid_argument("receipt already consumed");
     }
-    void retire(uint64_t ticket) {
+    void retire(uint64_t ticket, bool already_signaled = false) {
         if (ticket <= completed_ticket) return;
-        fence(event, ticket);
+        if (!already_signaled) fence(event, ticket);
         while (completed_ticket < ticket) {
             int i = ticketSlot(completed_ticket + 1);
             ++completed_ticket;
             auto &r = recent[i];
-            if (r.profile_mode) {
+            if (feedback[i]) {
                 // Once feedback has been consumed, neither the ring nor the
                 // pending map can retry this ticket. On error permit only close.
                 profile_failed = true;
-                if (r.profile_mode == 1) {
-                    auto f = std::move(feedback[i]);
-                    f->wait();
-                    r.agx_ms = f->agx_ms;
-                }
+                auto f = std::move(feedback[i]);
+                if (already_signaled) ensure(f->failure == nil, "Metal dispatch failed", f->failure);
+                else f->wait();
+                r.agx_ms = f->agx_ms;
+                profile_failed = false;
+            }
+            if (r.profile_mode) {
+                profile_failed = true;
                 NSData *raw = [heaps[i] resolveCounterRange:NSMakeRange(0, 2)];
                 auto *samples = static_cast<const MTL4TimestampHeapEntry *>(raw.bytes);
                 double hz = [device queryTimestampFrequency];
@@ -890,9 +941,9 @@ struct BoundEpisode {
             if (it != pending.end()) it->second = r;
         }
     }
-    Receipt wait(uint64_t ticket) {
+    Receipt wait(uint64_t ticket, bool already_signaled = false) {
         require(ticket && ticket <= next_ticket, "invalid ticket_id");
-        retire(ticket);
+        retire(ticket, already_signaled);
         auto it = pending.find(ticket);
         if (it != pending.end()) {
             auto r = it->second;
@@ -1006,7 +1057,22 @@ struct BoundEpisode {
         memcpy(dest, bytes, controlBytes);
         std::atomic_thread_fence(std::memory_order_release);
     }
-    void encodeRound(int ring_slot, PreparedSlot &round) {
+    using Tape = std::vector<BoundSegment>;
+    void encodeBurst(Encoder enc, const Tape &body, unsigned steps, const Tape *init,
+                     const Tape *advance, const Tape *publish) const {
+        auto run = [&](const Tape &tape) {
+            for (const auto &seg : tape) launch(enc, seg, {});
+            barrier(enc, DEVICE_RAW);
+        };
+        if (init) run(*init);
+        for (unsigned i = 0; i < steps; ++i) {
+            run(body);
+            if (advance) run(*advance);
+        }
+        if (publish) run(*publish);
+    }
+    void encodeRound(int ring_slot, PreparedSlot &round, unsigned steps = 0,
+                     const Tape *init = nullptr, const Tape *advance = nullptr, const Tape *publish = nullptr) {
         id<MTL4CounterHeap> heap = nil;
         if (round.profile_mode) {
             if (!heaps[ring_slot]) {
@@ -1029,7 +1095,8 @@ struct BoundEpisode {
                   destinationOffset:live.offset size:controlBytes];
                 barrier(enc, BLIT_TO_DISPATCH);
             }
-            for (const auto &seg : segments) launch(enc, seg, round.grid_overrides);
+            if (steps) encodeBurst(enc, segments, steps, init, advance, publish);
+            else for (const auto &seg : segments) launch(enc, seg, round.grid_overrides);
         });
         round.prepare_encode_us = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
         for (auto allocator : allocators) round.allocator_bytes += [allocator allocatedSize];
@@ -1057,6 +1124,56 @@ struct BoundEpisode {
         encodeRound(ring_slot, round);
         return commitRound(ring_slot, round, sync);
     }
+    Receipt submitBurst(int m, const char *bytes, unsigned steps, PyObject *inputs,
+                        const char *kind, const char *init, const char *advance, const char *publish,
+                        int profile_mode) {
+        require(steps >= 1 && steps <= 16 && PyDict_Check(inputs), "invalid burst steps or inputs");
+        require(program->mode == "direct_m4" && next_ticket == completed_ticket && !burst_ticket,
+                "burst requires idle direct episode");
+        auto tape = [&](const char *name, bool optional) -> const Tape * {
+            if (optional && !*name) return nullptr;
+            auto it = tapes.find({name, m});
+            require(it != tapes.end(), "unknown burst plan");
+            for (const auto &seg : it->second)
+                require(!seg.icb && seg.plan->ops.front().kind == Kind::Launch, "burst requires direct compute");
+            return &it->second;
+        };
+        tape(kind, false);
+        auto start = tape(init, true), next = tape(advance, true), end = tape(publish, true);
+        PreparedSlot round{false, kind, m, profile_mode, false};
+        validateRCB(round, bytes);
+        // Exclusive episode ownership fences the live control and publication slots.
+        // No transfer(), implicit retirement or staging blit in this path.
+        Py_ssize_t pos = 0;
+        PyObject *key, *data;
+        while (PyDict_Next(inputs, &pos, &key, &data)) {
+            size_t i = program->slot(indexOf(key));
+            const auto &s = leases[i];
+            require(s.owned && s.storage_class && i != program->rcb_slot && i != program->out_slot &&
+                    s.buffer.storageMode == MTLStorageModeShared && PyBytes_Check(data) &&
+                    NSUInteger(PyBytes_GET_SIZE(data)) <= s.nbytes, "invalid burst input");
+            memcpy(static_cast<char *>(s.buffer.contents) + s.offset, PyBytes_AS_STRING(data), PyBytes_GET_SIZE(data));
+        }
+        int slot = next_ticket % ringDepth;
+        prepared[slot].valid = false;
+        writeRCB(slot, bytes, false);
+        encodeRound(slot, round, steps, start, next, end);
+        auto r = commitRound(slot, round, false, nullptr, true);
+        burst_ticket = r.ticket;
+        return r;
+    }
+    PyObject *collectBurst(uint64_t ticket, bool block) {
+        require(ticket && ticket == burst_ticket && !collecting, "invalid or busy burst ticket");
+        if (!block && (event.signaledValue < ticket || !feedback[ticketSlot(ticket)]->ready.load()))
+            Py_RETURN_NONE;
+        collecting = true;
+        @try {
+            return wait(ticket, !block).dict(true);
+        } @finally {
+            collecting = false;
+            burst_ticket = 0;
+        }
+    }
     Receipt commitPrepared(int ring_slot, const char *bytes, bool sync) {
         auto &round = prepared[ring_slot];
         require(round.valid, "ring slot has no prepared round");
@@ -1065,14 +1182,15 @@ struct BoundEpisode {
         retire(round.use_rcb_copy ? slot_tickets[ring_slot] : next_ticket);
         return commitRound(ring_slot, round, sync, bytes);
     }
-    Receipt commitRound(int ring_slot, const PreparedSlot &round, bool sync, const char *late_rcb = nullptr) {
+    Receipt commitRound(int ring_slot, const PreparedSlot &round, bool sync, const char *late_rcb = nullptr,
+                        bool burst = false) {
         // submit measures encoding alone. Prepared commits measure the late
         // control write and queue submission, excluding both CPU waits.
         auto start = late_rcb ? Clock::now() : Clock::time_point{};
         if (late_rcb) writeRCB(ring_slot, late_rcb, round.use_rcb_copy);
         // A later async round reuses the same live control and scratch storage.
         if (round.use_rcb_copy && completed_ticket < next_ticket) [q4 waitForEvent:event value:next_ticket];
-        feedback[ring_slot] = round.profile_mode == 1 ? std::make_shared<Feedback>() : nullptr;
+        feedback[ring_slot] = (burst || round.profile_mode == 1) ? std::make_shared<Feedback>() : nullptr;
         uint64_t ticket = ++next_ticket;
         slot_tickets[ring_slot] = ticket;
         auto &result = recent[ring_slot];
@@ -1085,7 +1203,7 @@ struct BoundEpisode {
         }
         if (sync) {
             retire(ticket);
-        } else {
+        } else if (!burst) {
             // Retirement frees a ring slot. Only wait consumes its receipt.
             pending.emplace(ticket, result);
         }
@@ -1171,13 +1289,9 @@ struct BoundEpisode {
                                            toBuffer:dst.buffer destinationOffset:dst.offset + op.dst_off size:op.nbytes];
                             }
                         } else {
-                            [enc setComputePipelineState:op.kernel.pso];
-                            [enc setArgumentTable:seg.tables[i]];
-                            if (op.tg_mem_bytes)
-                                [enc setThreadgroupMemoryLength:op.tg_mem_bytes atIndex:op.tg_mem_index];
                             auto it = round.grid_overrides.find(op.op_id);
                             if (it != round.grid_overrides.end()) grid = it->second;
-                            dispatchGrid(enc, op, grid);
+                            dispatchGrid(enc, op, grid, seg.tables[i]);
                         }
                         if (in_win) {
                             NSUInteger offset = global_idx - start_op;
@@ -1266,6 +1380,7 @@ struct BoundEpisode {
         require(nbytes && offset <= size && nbytes <= size - offset, "slot range out of bounds or empty");
     }
     void transfer(size_t i, NSUInteger offset, NSUInteger nbytes, char *bytes, bool write) {
+        ensure(!burst_ticket, "outstanding burst");
         retire(next_ticket);
         const auto &s = leases[i];
         const auto start = s.offset + offset;
@@ -1387,9 +1502,10 @@ struct Session {
     uint64_t next = 0, completed = 0;
     WipeReceipt receipt;
     explicit Session(Compiled p) : bound(std::make_unique<BoundEpisode>(p)), mode(p->mode) {}
-    BoundEpisode &get() const {
+    BoundEpisode &get(bool burst = false) const {
         healthy();
         ensure(bool(bound), "episode is closed");
+        ensure(burst || !bound->burst_ticket, "outstanding burst");
         ensure(!bound->uncertain, "Metal command completion unknown");
         ensure(!bound->profile_failed, "profile retirement failed; close the episode");
         return *bound;
@@ -1660,6 +1776,24 @@ PyObject *submit(PyObject *args, PyObject *kw) {
     auto &ep = session(cap).get();
     return ep.submit(m, rcbBytes(bytes), sync, profileMode(profile), overrides, plan_kind).dict(sync);
 }
+PyObject *submit_burst(PyObject *args, PyObject *kw) {
+    PyObject *cap, *bytes, *steps, *inputs, *profile = Py_False;
+    const char *kind = "", *init = "", *advance = "", *publish = "";
+    int m;
+    if (!parse(args, kw, "OiOOO|ssssO", {"episode_capsule", "bucket_m", "rcb_bytes", "k", "inputs",
+               "plan_kind", "init_kind", "advance_kind", "publish_kind", "profile"},
+               &cap, &m, &bytes, &steps, &inputs, &kind, &init, &advance, &publish, &profile)) return nullptr;
+    return session(cap).get().submitBurst(m, rcbBytes(bytes), number(steps, 16), inputs,
+                                         kind, init, advance, publish, profileMode(profile)).dict(false);
+}
+template<bool block>
+PyObject *collect_burst(PyObject *args, PyObject *kw) {
+    PyObject *cap, *ticket;
+    if (!parse(args, kw, "OO", {"episode_capsule", "ticket_id"}, &cap, &ticket)) return nullptr;
+    return session(cap).get(true).collectBurst(number(ticket), block);
+}
+PyObject *wait_burst(PyObject *args, PyObject *kw) { return collect_burst<true>(args, kw); }
+PyObject *try_collect_burst(PyObject *args, PyObject *kw) { return collect_burst<false>(args, kw); }
 PyObject *capture_window(PyObject *args, PyObject *kw) {
     PyObject *cap, *bytes, *start_obj = nullptr, *win_obj = nullptr, *overrides = Py_None;
     const char *plan_kind = "";
@@ -1811,6 +1945,7 @@ PyObject *close_episode(PyObject *args, PyObject *kw) {
     PyObject *cap;
     if (!parse(args, kw, "O", {"episode_capsule"}, &cap)) return nullptr;
     auto &s = session(cap);
+    ensure(!s.bound || (!s.bound->burst_ticket && (!s.bound->uncertain || g_quarantined.load())), "episode busy");
     s.close();
     return s.receipt.dict();
 }
@@ -1820,6 +1955,7 @@ PyMethodDef methods[] = {
     METHOD(device_info), METHOD(is_quarantined), METHOD(_reset_quarantine_for_test),
     METHOD(device_counter_sets), METHOD(program_pipeline_info),
     METHOD(compile_program), METHOD(open_episode), METHOD(submit), METHOD(capture_window),
+    METHOD(submit_burst), METHOD(wait_burst), METHOD(try_collect_burst),
     METHOD(prepare_round), METHOD(commit_prepared),
     {"wait", (PyCFunction)(void(*)(void))entry<wait_ticket>, METH_VARARGS | METH_KEYWORDS, nullptr},
     METHOD(episode_stats), METHOD(read_output), METHOD(read_slot_bytes), METHOD(write_slot_bytes),

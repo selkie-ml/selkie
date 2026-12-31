@@ -273,20 +273,31 @@ class LogitsEngine:
         rng = np.random.default_rng(seed)
         start = time.perf_counter()
         token = None
-        with closing(self._logits(prompt, cancel)) as episode:
+        burst = getattr(self, "_greedy_stream", None)
+        greedy = (burst is not None and not request.stop_strings
+                  and (request.temperature == 0 or request.top_k == 1))
+        if greedy:
+            _validate_sampling(request.temperature, request.top_p, request.top_k)
+        stream = (burst(prompt, max_tokens=limit, stop_token_ids=tuple(stops), cancel_event=cancel)
+                  if greedy else self._logits(prompt, cancel))
+        with closing(stream) as episode:
             for number in range(1, limit + 1):
                 if cancel.is_set():
                     return
                 try:
-                    logits = episode.send(token)
+                    if greedy:
+                        token = next(episode)
+                    else:
+                        logits = episode.send(token)
                 except StopIteration as exc:
                     if cancel.is_set():
                         return
                     raise EngineError("Decoder ended without logits") from exc
                 if cancel.is_set():
                     return
-                token = sample_next_token(logits[:self.info.vocab_size], temperature=request.temperature,
-                                          top_p=request.top_p, top_k=request.top_k, rng=rng)
+                if not greedy:
+                    token = sample_next_token(logits[:self.info.vocab_size], temperature=request.temperature,
+                                              top_p=request.top_p, top_k=request.top_k, rng=rng)
                 elapsed = (time.perf_counter() - start) * 1000
                 if number == 1:
                     ttft = elapsed
