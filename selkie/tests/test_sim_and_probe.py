@@ -237,17 +237,20 @@ def test_realized_rates_wave_and_compute_equations():
                 M=17, N=1024, K=512, schedule=Schedule(split_k=2))
     c = s.op_cost(op)
     assert c.slc_hit == pytest.approx(.5)
-    assert c.memory_us == pytest.approx((400000/780+500000/840+200000/2200)/1000)
+    assert c.memory_us == pytest.approx(
+        (400000 / P.dram_rw_gbs + 500000 / P.dram_read_gbs + 200000 / P.cache_gbs) / 1000)
     assert c.matrix_ops == 2*32*512*1024
     assert c.eta_pipe == pytest.approx(1/2.5)
     assert c.compute_us == pytest.approx(c.matrix_ops/(1e6*24*c.eta_pipe))
     assert c.waves == 2
     assert c.us == pytest.approx(.43 + 160/81*max(c.compute_us, c.memory_us))
     assert s._drain(10) == pytest.approx(.065)
-    assert s.op_cost(OpSpec("read", 80, 840000)).us == pytest.approx(1.43)
-    assert s.op_cost(OpSpec("write", 80, 0, 760000)).us == pytest.approx(1.43)
+    read_bytes = round(1000 * P.dram_read_gbs)
+    write_bytes = round(1000 * P.dram_write_gbs)
+    assert s.op_cost(OpSpec("read", 80, read_bytes)).us == pytest.approx(1.43)
+    assert s.op_cost(OpSpec("write", 80, 0, write_bytes)).us == pytest.approx(1.43)
     assert SelkieSim(replace(P, cache_bytes=None, cache_gbs=None)).op_cost(op).slc_hit == 0
-    a, b = OpSpec("x", 80, 8400000), OpSpec("y", 80, 0, alu_ops=26e7)
+    a, b = OpSpec("x", 80, 10 * read_bytes), OpSpec("y", 80, 0, alu_ops=26e7)
     # Two full heavy waves cannot co-reside, even for disjoint resources.
     # Both 10 us bodies and both 0.43 us issues remain at full overlap.
     assert s.epoch_us((a, b), 0) == pytest.approx(20.86)
@@ -265,7 +268,7 @@ def test_realized_rates_wave_and_compute_equations():
     ("G3", dict(partial_width=33)), ("G4", dict(live_bytes=17 << 20)),
     ("G5", dict(bindings=P.max_bindings+1)), ("G6", dict(reassociate=True)),
     ("G6", dict(poison_safe=False)),
-    ("G7", dict(sibling_grids=(160, 160), combined_gbs=1100)),
+    ("G7", dict(sibling_grids=(160, 160), combined_gbs=1.15 * P.dram_read_gbs + 1)),
     ("G8", dict(sibling_grids=(87*4, 48*4), packed_grid=135*4)),
 ])
 def test_guardrail_rejection(gate, params):
@@ -274,6 +277,7 @@ def test_guardrail_rejection(gate, params):
 
 
 def test_guardrail_acceptance():
+    assert check_guardrails(P, sibling_grids=(160, 160), combined_gbs=1.15 * P.dram_read_gbs).passed
     assert check_guardrails(P, panels=128, consumer_planes=1, carrier_bytes=16,
                             eager_bytes=8, repeat_us=2.5, saved_us=5).passed
     assert check_guardrails(P, sibling_grids=(87*4, 48*4), packed_grid=135*4, split_win=True).passed

@@ -7,7 +7,9 @@ published from disjoint row tiles once the grid has completed.
 from math import prod
 from textwrap import indent
 
-from .common import PALLAS_TPU_V6E, make_kernel, schedule_program, shape_of, strides
+from .common import (
+    PALLAS_TPU_V6E, _ROUTE_TILE, _view_coords, _xor_address, make_kernel, schedule_program, shape_of, strides,
+)
 
 
 _DTYPE = dict(f32="float32", f16="float16", i32="int32", i8="int8",
@@ -88,6 +90,54 @@ def stable_rank(x, active, spans):
     if spans:
         return count(precedes), count(ids < ids[:, None]), count(ids == ids[:, None])
     return count(precedes)
+"""
+
+_TILED_RANK = """
+def tiled_rank(x, active, spans, experts, tile):
+    # The selection sentinel sorts after all valid keys. Never use its
+    # original int32 value as an index. Inactive lanes update no bin.
+    valid = jnp.broadcast_to(active[:, None], x.shape)
+    keys = jnp.where(valid, jnp.minimum(x, experts), -1).reshape(-1)
+    ids = jnp.pad(keys, (0, -keys.size % tile), constant_values=-1).reshape(-1, tile)
+    bins = jnp.arange(experts, dtype=jnp.int32)
+    # Keep the sentinel separate so a 128-wide histogram stays one tile wide.
+    state = (jnp.zeros((ids.shape[0], experts), dtype=jnp.int32),
+             jnp.zeros(ids.shape[0], dtype=jnp.int32))
+
+    def step(state, lane):
+        counts, missing = state
+        match = lane[:, None] == bins
+        earlier = jnp.sum(jnp.where(match, counts, 0), axis=1, dtype=jnp.int32)
+        absent = lane == experts
+        updated = counts + match.astype(jnp.int32), missing + absent.astype(jnp.int32)
+        return updated, jnp.where(absent, missing, earlier)
+
+    # Scan one lane of every tile at a time. No route-by-route matrix.
+    if getattr(jnp, 'bfloat16', jnp.float32) != jnp.float32:
+        from jax import lax
+        state, offsets = lax.scan(step, state, ids.T)
+    else:
+        local = []
+        for lane in ids.T:
+            state, earlier = step(state, lane)
+            local.append(earlier)
+        offsets = jnp.stack(local)
+    hist, missing = state
+    ends = jnp.cumsum(hist, axis=0, dtype=jnp.int32)
+    missing_ends = jnp.cumsum(missing, dtype=jnp.int32)
+    counts = ends[-1]
+    starts = jnp.cumsum(counts, dtype=jnp.int32) - counts
+    t = jnp.arange(keys.size, dtype=jnp.int32) // tile
+    e = jnp.clip(keys, 0, experts - 1)
+    absent = keys == experts
+    before = jnp.where(absent, missing_ends[t] - missing[t], ends[t, e] - hist[t, e])
+    start = jnp.where(absent, jnp.sum(counts, dtype=jnp.int32), starts[e])
+    rank = start + before + offsets.T.reshape(-1)[:keys.size]
+    def result(a):
+        return jnp.where(valid, a.reshape(x.shape), 0)
+    if spans:
+        return result(rank), result(start), result(jnp.where(absent, missing_ends[-1], counts[e]))
+    return result(rank)
 """
 
 _NIBBLES = """
@@ -193,6 +243,33 @@ def _ref(x):
     return "v_" + x if isinstance(x, str) else f"jnp.float32({float(x)!r})"
 
 
+def _storage_shape(t, d):
+    shape = shape_of(t.axes, d)
+    if t.dtype in _PACKED:
+        shape = (*shape[:-1], shape[-1] + shape[-1] % 2)
+    return shape
+
+
+def _check_hbm(program):
+    """BlockSpecs transfer entire physical rows. Only resident data can be gathered."""
+    d = dict(program.dims)
+    for n in program.ops:
+        view = getattr(n, "view", None)
+        if not hasattr(view, "base_layout"):
+            continue
+        t, base = n.tensor, view.base_layout
+        if not t.axes.startswith("m") or set(t.axes) - d.keys():
+            continue
+        pitch = prod(_storage_shape(t, d)[1:])
+        if type(n).__name__ == "Store":
+            if (base.offset or (view.swizzle and view.swizzle.b)
+                    or base.stride.steps != strides(view.logical.dims)
+                    or prod(view.logical.dims[1:]) != pitch):
+                raise ValueError("strided HBM view unsupported in Pallas emitter; expected dense output")
+        elif (d["m"] > 1 and base.stride.steps[0] != pitch) or not view.is_row_isolated():
+            raise ValueError("strided HBM view unsupported in Pallas emitter; expected row-local input")
+
+
 class _Emitter:
     def __init__(self, schedule):
         self.s = schedule
@@ -249,6 +326,8 @@ class _Emitter:
     def inputs(self):
         self.body.extend(["row_ids = active_mask[...][:, 0]", "valid = row_ids >= 0"])
         written = {n.tensor.name for n in self.stores}
+        physical = {n.tensor.name for n in self.ops if type(n).__name__ == "Load"
+                    and (getattr(n, "view", None) is not None or n.strides or n.offset)}
         for t in self.s.bindings:
             if t.name in written:
                 continue
@@ -269,7 +348,12 @@ class _Emitter:
                 view = f"jnp.where(valid[:, None], {view}, 0)"
             view += f".reshape({logical})"
             if t.dtype in _PACKED:
-                view = f"unpack({view}, {self.d[t.axes[-1]]})"
+                width = self.d[t.axes[-1]]
+                if width % 2 and t.name in physical:
+                    self.body.append(f"padded_{t.name} = unpack({view}, {width + 1})")
+                    view = f"padded_{t.name}[..., :{width}]"
+                else:
+                    view = f"unpack({view}, {width})"
             if t.dtype in ("f16", "bf16"):
                 view += ".astype(jnp.float32)"
             self.body.append(f"buf_{t.name} = {view}")
@@ -277,8 +361,55 @@ class _Emitter:
         self.ins.append(f"pl.BlockSpec(({self.rows}, {self.tile_k}), lambda i: (i, 0))")
         self.setup.append(f"active_mask = jnp.broadcast_to(active[:, None], ({self.padded_m}, {self.tile_k}))")
 
+    def gather_view(self, n, axes):
+        t, view = n.tensor, getattr(n, "view", None)
+        storage = _storage_shape(t, self.d)
+        sizes = self.shape(axes)
+        coords = []
+        for i, (a, size) in enumerate(zip(axes, sizes)):
+            dims = (1,) * i + (size,) + (1,) * (len(sizes) - i - 1)
+            pos = "jnp.maximum(row_ids, 0)" if a == "m" else f"jnp.arange({size})"
+            coords.append(f"{pos}.reshape({dims})")
+        if view is not None:
+            base = view.base_layout
+            off, steps = base.offset, base.stride.steps
+            coords = _view_coords(view, coords, "//")
+            dims = view.logical.dims
+        else:
+            off, steps = n.offset, n.strides or strides(storage)
+            dims = shape_of(axes, self.d)
+        sw = view.swizzle if view else None
+        if t.axes.startswith("m") and not (sw and sw.b):
+            # The BlockSpec already selected this row. Its global nibble
+            # offset can overflow int32 even when the logical tensor fits.
+            steps = (0, *steps[1:])
+        # Nonnegative strides bound every partial sum. Ignore singleton
+        # strides so even unused, arbitrarily large literals stay out of JAX.
+        last = off + sum((n - 1) * s for n, s in zip(dims, steps, strict=True))
+        if last > 2**31 - 1:
+            raise ValueError("Pallas view address exceeds signed int32")
+        terms = [f"{c} * {s}" for c, s, n in zip(coords, steps, dims, strict=True) if s and n > 1]
+        addr = " + ".join([str(off), *terms])
+        if sw and sw.b and (last * base.unit_bits) >> sw.s_bits:
+            # The reachable source field starts at or below element bit 30.
+            # The disjoint destination and every shifted mask lie below it.
+            addr = _xor_address(addr, sw, base.unit_bits.bit_length() - 1)
+        self.body.append(f"addr_{n.out} = jnp.broadcast_to({addr}, {sizes})")
+        buf = ("padded_" if t.dtype in _PACKED and self.d[t.axes[-1]] % 2 else "buf_") + t.name
+        if t.axes.startswith("m"):
+            local = f"jnp.arange({self.rows}).reshape({(self.rows,) + (1,) * (len(sizes) - 1)})"
+            x = f"{buf}.reshape({self.rows}, -1)[{local}, addr_{n.out} % {prod(storage[1:])}]"
+        else:
+            x = f"{buf}.reshape(-1)[addr_{n.out}]"
+        if axes.startswith("m"):
+            mask = (self.rows,) + (1,) * (len(sizes) - 1)
+            x = f"jnp.where(valid.reshape({mask}), {x}, 0)"
+        return x
+
     def load(self, n, axes):
         t = n.tensor
+        if getattr(n, "view", None) is not None or (t.dtype in _PACKED and (n.strides or n.offset)):
+            return self.gather_view(n, axes)
         x = "buf_" + t.name
         if n.broadcast_from:
             return f"jnp.broadcast_to({self.align(t.axes, axes, x)}, {self.shape(axes)})"
@@ -343,6 +474,9 @@ class _Emitter:
         index = src.index(n.axis)
         op, x = n.op, _ref(n.src)
         if op == "expert_runs":
+            plan = self.s.rankings.get(n.src)
+            if plan:
+                return f"tiled_rank({x}, valid, {bool(n.run_start)}, {plan.experts}, {_ROUTE_TILE})"
             return f"stable_rank({x}, valid, {bool(n.run_start)})"
         x = self.compute(n.src)
         if op == "prefix_scan":
@@ -452,7 +586,10 @@ class _Emitter:
             helpers.append(_SPLIT)
         if self.kinds & {"topk", "argmax"}:
             helpers.append(_TOPK)
-        if "expert_runs" in self.kinds:
+        if self.s.rankings:
+            helpers.append(_TILED_RANK)
+        if any(getattr(n, "op", "") == "expert_runs" and n.src not in self.s.rankings
+               for n in self.ops):
             helpers.append(_RANK)
         if set(_PACKED) & dtypes:
             helpers.append(_NIBBLES)
@@ -480,6 +617,7 @@ class _Emitter:
 
 def emit_pallas(program, target=PALLAS_TPU_V6E):
     """Generate a row-grid kernel and the exact physical layout used by its wrapper."""
+    _check_hbm(program)
     s = schedule_program(program, target)
     if s.target.backend != "pallas" or s.target.tile != (8, 128):
         raise ValueError("expected a Pallas target with native 8x128 tiles")
@@ -494,5 +632,6 @@ def emit_pallas(program, target=PALLAS_TPU_V6E):
                     padded_m=emitter.padded_m, padded_k=padded_k,
                     num_tiles=(emitter.padded_m // emitter.tile_m) * (padded_k // emitter.tile_k),
                     unpad_bounds=emitter.bounds, block_shapes=emitter.blocks,
+                    ranking_bytes=s.ranking_bytes,
                     vmem_bytes=s.vmem_bytes, vmem_limit_bytes=s.target.vmem_limit_bytes)
     return make_kernel(s, source, entry_points=(name,), metadata=metadata)

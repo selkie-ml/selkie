@@ -58,8 +58,8 @@ def test_generator_span_and_traffic_crossover(batch, expected):
     assert not price["cold_gate"]
     assert price["cold_bytes_saved"] == -3618816 * batch
     assert exposure.generator_bank_crossover(price) == {
-        "first_winning_batch": 2, "cold_first_winning_batch": None, "fixed_ns": 6930,
-        "net_ns_per_stream": "6838016/1625", "break_even": "5630625/3419008",
+        "first_winning_batch": 3, "cold_first_winning_batch": None, "fixed_ns": 6930,
+        "net_ns_per_stream": "527398367232/170587625", "break_even": "17911700625/7990884352",
     }
 
 

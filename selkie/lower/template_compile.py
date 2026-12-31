@@ -24,7 +24,7 @@ from .causal_slice import TemplateQuotient, _verified_quotient
 from .fusion import (CachePressureReport, FusedGraph, TemplateFusionResult, _Miss,
                      _expand_partition, _fuse_verified, _rules, _scoped_verified,
                      estimate_model_cache_pressure)
-from .fusion_cost import FusionCostProfile
+from .fusion_cost import FusionCostProfile, load_fusion_cost_profile
 from .prefusion import (PrefusionPlan, _canonical, _check_partition, _consume, _make_plan,
                         verify_prefusion)
 
@@ -245,7 +245,8 @@ def prepare_fusion(spec: ModelSpec, *, contract: ObservableContract | None = Non
         if table is None:
             table = base if spec.commit_bindings or not bindings else _index_verified_visits(spec, b"")
         plan = _make_plan(spec, table, contract, regime, allow_variants, digests, count,
-                          quotient=q, canonical_source=canonical)
+                          quotient=q, canonical_source=canonical,
+                          allow_static_gamma_fold=allow_static_gamma_fold)
     else:
         plan = deepcopy(prefusion)
     result = _scoped_verified(q, bindings, materialize=False, prefusion=plan,
@@ -256,7 +257,9 @@ def prepare_fusion(spec: ModelSpec, *, contract: ObservableContract | None = Non
         profile = profile_or_hw or SYNTHETIC_M5U_PROFILE
         pressure = graph.cache_pressure or estimate_model_cache_pressure(
             spec, profile, external_cache_pressure_bytes=external_cache_pressure_bytes)
-        selection = joint.select_joint(deepcopy(graph.ops), profile, deepcopy(pressure))
+        explicit = ({} if cost_profile is None else
+                    {"cost_profile": load_fusion_cost_profile(cost_profile)})
+        selection = joint.select_joint(deepcopy(graph.ops), profile, deepcopy(pressure), **explicit)
     users = defaultdict(list)
     effects = []
     for op in spec.ops:

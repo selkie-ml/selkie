@@ -3,9 +3,11 @@ import json
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, fields, replace
+from functools import lru_cache
 from math import ceil, fsum, inf, isfinite
 from pathlib import Path
 
+from ..hw_catalog import HardwareCatalog
 from ..hw_knowledge import HardwareKnowledge, HardwareProfile, hw_from_nvidia_table
 from ..schedule import load_metal4_overlay
 from ..target import (HARDWARE_PROFILES, NVIDIA_SKU_ALIASES, SYNTHETIC_M5U_PROFILE,
@@ -45,6 +47,20 @@ class FusionCostProfile:
     tmem_cols: int = 0
     serial_lane_penalty_factor: float = 1.
     overlay_v1: tuple[tuple[str, float | int | bool | None], ...] = ()
+    matrix_tops_by_dtype: tuple[tuple[str, float], ...] = ()
+    matrix_source: str = "hardware"
+
+
+def matrix_tops_for(p: FusionCostProfile, math_dtype: str = "bf16") -> float:
+    """Use the arithmetic operand type, independent of packed weight storage."""
+    dtype = {"bfloat16": "bf16", "float16": "fp16", "f32": "fp32", "float32": "fp32",
+             "fp8_e4m3fn": "fp8", "fp8_e4m3fnuz": "fp8", "nvfp4": "fp4"}.get(
+                 math_dtype, math_dtype)
+    if dtype == "fp32":
+        return p.vector_tflops
+    if dtype == "bf16":
+        return p.matrix_tops
+    return dict(p.matrix_tops_by_dtype).get(dtype, p.matrix_tops)
 
 
 def strip_fusion_cost_overlay(raw_table: dict) -> dict:
@@ -52,12 +68,23 @@ def strip_fusion_cost_overlay(raw_table: dict) -> dict:
     return {k: v for k, v in raw_table.items() if k != "fusion_cost_v1"}
 
 
-def _from_hardware(hw: HardwareKnowledge, sku: str, arch: str | None) -> FusionCostProfile:
+def _from_hardware(hw: HardwareKnowledge, sku: str, arch: str | None, *,
+                   projection_fixture=False) -> FusionCostProfile:
     ex, sync = hw.execution, hw.sync
     main, cache = hw.memory.main_level(), hw.memory.outer_cache()
     scratch = hw.memory.scratchpad()
     vector = max((a.sustained_tops for a in hw.atoms if a.tag == "fp32"), default=0.)
-    matrix = max((a.sustained_tops for a in hw.atoms if a.tag != "fp32"), default=vector)
+    rates = {}
+    for a in hw.atoms:
+        if a.tag == "fp32":
+            continue
+        # SM89 publishes the short projection BF16 rate as burst (121 on L4).
+        rate = a.burst_tops if arch == "sm89" and a.a_dtype == "bf16" else a.sustained_tops
+        if isfinite(rate) and rate > 0:
+            # Synthetic projection fixtures retain their measured tile keys.
+            dtype = a.tag if projection_fixture else a.a_dtype
+            rates[dtype] = max(rate, rates.get(dtype, 0.))
+    matrix = rates.get("bf16") or rates.get("fp16") or max(rates.values(), default=vector)
     # Older standalone records omit the architecture but retain the tensor-memory atom.
     tensor_memory = (arch == "sm103" or "b300" in sku.lower() or
                      (arch is None and any(a.tag == "fp4" and (a.atom_m, a.atom_n, a.atom_k)
@@ -78,7 +105,7 @@ def _from_hardware(hw: HardwareKnowledge, sku: str, arch: str | None) -> FusionC
         blit_us=sync.enc_switch_us, pdl_overlap_us=sync.pdl_saved_us, handoff_us=sync.event_us,
         graph_us=sync.graph_launch_us, has_pdl=sync.has_pdl, has_atomic_ltw=sync.has_atomic_ltw,
         has_intra_encoder_concurrency=sync.effective_has_intra_encoder_concurrency,
-        tmem_cols=512 if tensor_memory else 0)
+        tmem_cols=512 if tensor_memory else 0, matrix_tops_by_dtype=tuple(sorted(rates.items())))
 
 
 def load_fusion_cost_profile(profile_or_hw: FusionCostProfile | TargetProfile | HardwareKnowledge,
@@ -86,7 +113,8 @@ def load_fusion_cost_profile(profile_or_hw: FusionCostProfile | TargetProfile | 
     """Lift execution limits, then apply a cost block or an explicit table containing it."""
     p = profile_or_hw
     if isinstance(p, TargetProfile):
-        p = _from_hardware(p.knowledge, p.key.sku, p.schedule_arch or p.key.arch)
+        p = _from_hardware(p.knowledge, p.key.sku, p.schedule_arch or p.key.arch,
+                           projection_fixture=bool(p.projection_fixture))
     elif isinstance(p, HardwareKnowledge):
         p = _from_hardware(p, p.schedule_arch or "anonymous", p.schedule_arch)
     elif not isinstance(p, FusionCostProfile):
@@ -100,6 +128,9 @@ def load_fusion_cost_profile(profile_or_hw: FusionCostProfile | TargetProfile | 
     for field in fields(p):
         key = field.name
         value = overlay.get(key)
+        if key == "matrix_tops" and value is not None and (
+                type(value) not in (float, int) or not isfinite(value) or value <= 0):
+            raise ValueError("matrix_tops must be finite and positive")
         if field.type is bool:
             if isinstance(value, bool):
                 edits[key] = value
@@ -113,6 +144,9 @@ def load_fusion_cost_profile(profile_or_hw: FusionCostProfile | TargetProfile | 
     if not edits:
         return p
     recorded = dict(p.overlay_v1) | edits
+    if "matrix_tops" in edits:
+        rates = dict(p.matrix_tops_by_dtype, bf16=edits["matrix_tops"])
+        edits.update(matrix_source="overlay", matrix_tops_by_dtype=tuple(sorted(rates.items())))
     return replace(p, **edits, overlay_v1=tuple(sorted(recorded.items())))
 
 
@@ -135,11 +169,27 @@ def _pool_profile(raw: dict) -> FusionCostProfile:
         has_pdl=False, has_atomic_ltw=False, has_intra_encoder_concurrency=False)
 
 
+@lru_cache
+def _catalog_rates(sku: str) -> tuple[tuple[str, float], ...]:
+    row = next((r for r in HardwareCatalog.load_default().priors if r.id == sku), None)
+    if row is None or not row.calibrated or row.metadata.get("has_nax") is not True:
+        raise ValueError(f"missing calibrated NAX hardware for {sku!r}")
+    rates = tuple((dtype, param.mean) for dtype in ("bf16", "fp8", "fp4")
+                  if (param := row.params.get(dtype + "_tops")) is not None
+                  and isfinite(param.mean) and param.mean > 0)
+    if "bf16" not in dict(rates):
+        raise ValueError(f"missing BF16 rate for {sku!r}")
+    return rates
+
+
 def _direct_runtime(raw: dict) -> FusionCostProfile:
     row = raw["runtimes"]["m4_direct"]
+    rates = _catalog_rates(raw["sku"])
     # The sweep is an alternative RAW measurement. Keep the direct runtime's
     # measured WAR fallback separate, as in the simulator's epoch drain.
     return replace(load_fusion_cost_profile(SYNTHETIC_M5U_PROFILE),
+                   sku=raw["sku"], matrix_tops=dict(rates)["bf16"],
+                   matrix_tops_by_dtype=rates, matrix_source="catalog_bf16",
                    issue_us=row["issue_us"], raw_barrier_us=row["drain_us"],
                    war_barrier_us=row.get("exec_war_drain_us", 2.08),
                    graph_us=row["graph_us"], blit_us=0.,
@@ -204,6 +254,7 @@ class KernelFootprint:
     replicated_input_bytes: int = 0
     tmem_cols: int = 0
     name: str = ""
+    math_dtype: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,8 +313,9 @@ def check_residency_cliff(base_fp: KernelFootprint, fused_fp: KernelFootprint,
     elif profile.sku.lower().startswith(("m5", "apple10")) and (
             base_fp.tg_mem_bytes <= 16384 < fused_fp.tg_mem_bytes):
         reason = "threadgroup memory exceeds 16384 bytes"
-    elif fused.active_tgs_per_core < base.active_tgs_per_core:
-        reason = f"{fused.limited_by} reduced resident groups per core"
+    elif (fused.active_tgs_per_core < base.active_tgs_per_core
+          and fused.occupancy_fraction < base.occupancy_fraction):
+        reason = f"{fused.limited_by} reduced effective occupancy"
     return ResidencyCliffCheck(bool(reason), reason, bool(reason), base, fused)
 
 
@@ -276,7 +328,7 @@ def estimate_kernel_body_us(fp: KernelFootprint, profile: FusionCostProfile) -> 
     phi = occ.occupancy_fraction
     memory = (fp.dram_read_bytes / p.dram_read_gbs + fp.dram_write_bytes / p.dram_write_gbs
               + fp.l2_bytes / p.l2_gbs) / (1000 * phi)
-    rate = p.matrix_tops if fp.use_matrix else p.vector_tflops
+    rate = matrix_tops_for(p, fp.math_dtype or "bf16") if fp.use_matrix else p.vector_tflops
     body = max(memory, fp.flops / (1e6 * max(rate, 1e-9) * phi))
     if fp.serial_lanes > 0:
         lane_rate = p.vector_tflops * fp.serial_lanes / (p.n_cores * p.wave_size)
@@ -309,8 +361,89 @@ def delta_fuse_us(body_u_us: float, body_v_us: float, body_fused_us: float,
     drain = fences.get(fence_kind, 0.) if sole_fence else 0.
     baseline = body_u_us + body_v_us + p.issue_us + drain + _roundtrip_us(mid_bytes, p)
     delta = body_fused_us - baseline
-    threshold = max(.5, .03 * baseline, noise_us) if use_gate else 0.
+    # The unchanged projection can dominate both alternatives. Apply
+    # the noise floor to the net saving after cancelling that common work.
+    threshold = max(.5, noise_us) if use_gate else 0.
     return FusionCostDelta(baseline, body_fused_us, delta, -delta, threshold, -delta > threshold)
+
+
+@dataclass(frozen=True, slots=True)
+class AttnFlipDecision:
+    choice: str
+    baseline_us: float
+    candidate_us: float
+    saving_us: float
+    reason: str
+
+
+def _attention_rate(p, math_dtype, noise_us, *geometry):
+    rate = matrix_tops_for(p, math_dtype)
+    if (any(type(n) is not int or n <= 0 for n in geometry)
+            or not all(isfinite(v) and v > 0 for v in
+                       (rate, p.dram_read_gbs, p.dram_write_gbs, p.dram_rw_gbs, p.l2_gbs))
+            or not all(isfinite(v) and v >= 0 for v in (noise_us, p.issue_us, p.raw_barrier_us))):
+        raise ValueError("invalid attention geometry or rates")
+    return rate * 1e6
+
+
+def _flip(incumbent, alternative, baseline, candidate, noise, residency):
+    if not isfinite(baseline) or not isfinite(candidate):
+        raise ValueError("nonfinite attention cost")
+    saving = baseline - candidate
+    if residency is not None and (residency.crossed_cliff or not residency.fused_occ.feasible):
+        return AttnFlipDecision(incumbent, baseline, candidate, saving, residency.reason)
+    switch = saving > max(.5, .03 * baseline, noise)
+    return AttnFlipDecision(alternative if switch else incumbent, baseline, candidate, saving,
+                            "profitable" if switch else "below saving threshold")
+
+
+def select_qkv(p: FusionCostProfile, M: int, D: int, Nq: int, Nkv: int,
+               weight_bytes: tuple[int, int, int], *, act_bytes: int = 2,
+               math_dtype: str = "bf16", noise_us: float = 0.,
+               residency: ResidencyCliffCheck | None = None) -> AttnFlipDecision:
+    """Price independent projections. Supply residency when the launch tile changes."""
+    if len(weight_bytes) != 3:
+        raise ValueError("expected Q, K and V weight sizes")
+    rate = _attention_rate(p, math_dtype, noise_us, M, D, Nq, Nkv, act_bytes, *weight_bytes)
+    x = M * D * act_bytes
+    read_x = x / (p.l2_gbs if x <= p.l2_bytes else p.dram_read_gbs)
+
+    def body(n, size):
+        memory = size / p.dram_read_gbs + M * n * act_bytes / p.dram_write_gbs + read_x
+        return max(memory / 1000, 2 * M * D * n / rate)
+
+    split = sum(body(n, w) for n, w in zip((Nq, Nkv, Nkv), weight_bytes)) + 2 * p.issue_us
+    return _flip("split", "fused", split, body(Nq + 2 * Nkv, sum(weight_bytes)), noise_us, residency)
+
+
+def select_mla(p: FusionCostProfile, B: int, S: int, q: int, H: int, dc: int, dn: int,
+               dr: int, dv: int, *, cache: str, bpe: int = 2, math_dtype: str = "bf16",
+               noise_us: float = 0., residency: ResidencyCliffCheck | None = None) -> AttnFlipDecision:
+    """Compare streaming MLA paths for latent, expanded, or both cache layouts.
+
+    Latent-only starts absorbed. An available expanded cache is the incumbent.
+    Rotary channels remain separate and split latent outputs accumulate in FP32.
+    """
+    rate = _attention_rate(p, math_dtype, noise_us, B, S, q, H, dc, dn, dr, dv, bpe)
+    if cache not in ("latent", "expanded", "both"):
+        raise ValueError("unknown MLA cache layout")
+    width = dn + dv
+    weights = H * dc * width * bpe
+    latent = B * S * (dc + dr) * bpe
+    expanded = B * S * (H * width + dr) * bpe
+    score = 2 * B * q * S * H * (width + dr)
+    cached = max(expanded / (1000 * p.dram_read_gbs), score / rate)
+    if cache == "expanded":
+        return AttnFlipDecision("expanded", cached, cached, 0., "only expanded cache available")
+    read = (weights + latent) / (1000 * p.dram_read_gbs)
+    mid_bw = p.l2_gbs if expanded <= p.l2_bytes else p.dram_rw_gbs
+    expand = max(read + 2 * expanded / (1000 * mid_bw),
+                 (2 * B * S * H * dc * width + score) / rate) + p.issue_us + p.raw_barrier_us
+    absorb = max(read, 2 * B * q * H * (dc * width + S * (2 * dc + dr)) / rate)
+    if cache == "latent":
+        return _flip("absorb", "expand_latent", absorb, expand, noise_us, residency)
+    return _flip("expanded", "absorb" if absorb <= expand else "expand_latent",
+                 cached, min(absorb, expand), noise_us, residency)
 
 
 def split_cost_us(base_body_us: float, split_k: int, partial_bytes_per_split: int,
@@ -344,12 +477,17 @@ def delta_coschedule_us(footprints: Sequence[KernelFootprint], profile: FusionCo
     p = profile
     if len(footprints) < 2 or not p.has_intra_encoder_concurrency:
         return 0.
+    # Legacy direct-runtime overlap samples encode work in synthetic atom
+    # units. Compiler projections always supply an explicit arithmetic dtype.
+    if p.matrix_source == "catalog_bf16" and all(fp.math_dtype is None for fp in footprints):
+        p = replace(p, matrix_tops=load_fusion_cost_profile(SYNTHETIC_M5U_PROFILE).matrix_tops)
     bodies = [estimate_kernel_body_us(fp, p) for fp in footprints]
     if not all(map(isfinite, bodies)):
         return inf
     memory = fsum(fp.dram_read_bytes / p.dram_read_gbs + fp.dram_write_bytes / p.dram_write_gbs
                   + fp.l2_bytes / p.l2_gbs for fp in footprints) / 1000
-    matrix = fsum(fp.flops for fp in footprints if fp.use_matrix) / (1e6 * max(p.matrix_tops, 1e-9))
+    matrix = fsum(fp.flops / (1e6 * max(matrix_tops_for(p, fp.math_dtype or "bf16"), 1e-9))
+                  for fp in footprints if fp.use_matrix)
     vector = fsum(fp.flops for fp in footprints if not fp.use_matrix) / (1e6 * max(p.vector_tflops, 1e-9))
     # Charge newly displaced bytes only. Each body already includes L2 time.
     free = max(0, p.l2_bytes - base_hot_bytes)

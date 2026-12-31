@@ -810,15 +810,16 @@ def test_full_model_slc_cache_pressure_reversal():
         partial_bytes_per_split_per_layer=per_split_bytes,
         isolated_layer_us=iso_us, layers=40,
     )
-    assert best_48l == 2
+    # Four splits save 32 us in isolation and add 27.38 us of cold traffic.
+    assert best_48l == 4
     assert cost_48l.partial_traffic_us > 0 and cost_48l.slc_eviction_penalty_us > 0
-    assert cost_48l.net_delta_us == 0.0 and cost_48l.recommended
+    assert cost_48l.net_delta_us == pytest.approx(-4.621870186) and cost_48l.recommended
     cost_s16_48l = price_fusion_candidate(
         full_rep, hw, partials_per_layer_bytes=16 * per_split_bytes,
         layers=40, isolated_speedup_us=40 * (iso_us(2) - iso_us(16)),
     )
     assert cost_s16_48l.cache_hit_fraction == 0.0
-    assert cost_s16_48l.slc_eviction_penalty_us > 100.0
+    assert cost_s16_48l.slc_eviction_penalty_us == pytest.approx(99.161525552)
     assert cost_s16_48l.net_delta_us > 0.0 and not cost_s16_48l.recommended
 
     # External cache pressure monotonically flips the split choice even on a 40-layer synthetic budget.

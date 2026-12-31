@@ -1,11 +1,15 @@
 """Immutable, source-bound rewrite decisions before physical scheduling."""
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from enum import Enum
-from hashlib import sha256
+from hashlib import blake2b, sha256
 from marshal import dumps
 from math import gcd, isfinite, lcm, prod
+from secrets import token_bytes
 from typing import Literal
+
+import numpy as np
 
 from ..algebra.fidelity import FidelityTier
 from ..contracts import require
@@ -13,12 +17,15 @@ from ..dsl import (AlgebraicExposureCertificate, AlgebraicRewriteWitness, Algebr
                    ObservableContract, STAGE1_ALGEBRAIC_RULES, STAGE2_ALGEBRAIC_RULES,
                    algebraic_certificate_digest)
 from ..ir import (DTYPE_BYTES, LayerVisit, ModelSpec, VisitTemplateTable,
-                  _index_verified_visits, build_visit_template_table)
+                  _index_verified_visits, block_scale_dtype, build_visit_template_table)
 from ..model_sim import _ATTENTION
+from ..numeric import bf16_fence_np, swar_e4m3fnuz_unpack
 from ..ops import OpKind as K
+from ..pack import pack_q4_g64, unpack_q4_g64
 from ..verifier import (_check_pure_descriptor, derive_commit_bindings,
                         verify_algebraic_exposure_soundness)
 from .causal_slice import _verified_quotient, specialize_causal_slice
+from .subgraph_ir import _E2M1, _E4M3, _nearest, decode_codec, encode_codec
 
 __all__ = (
     "TemplateCacheKey", "template_family_key", "assignment_seal_key",
@@ -26,6 +33,8 @@ __all__ = (
     "precondition_covers", "check_rewrite_legality", "PrefusionRewrite",
     "RejectedRewrite", "PrefusionPlan", "build_prefusion_plan",
     "prefusion_digest", "verify_prefusion",
+    "GammaFoldPolicy", "GainFoldSummary", "GammaFoldReport", "GammaFoldResult",
+    "GammaMetrics", "BOUNDED_KL_0P1", "BOUNDED_KL_PRECONDITION", "calibrate_gamma", "fold_gamma",
 )
 
 
@@ -142,6 +151,61 @@ def precondition_covers(established: SemanticPrecondition, required: SemanticPre
             and all(dims.get(k, 1) % n == 0 for k, n in required.divisibility))
 
 
+BOUNDED_KL_0P1 = FidelityTier.BOUNDED_METRIC
+BOUNDED_KL_PRECONDITION = SemanticPrecondition(observations=frozenset({"bounded_kl_0p1"}))
+_BITWISE = SemanticPrecondition(observations=frozenset({"bitwise"}))
+_ROW_FP8 = ("fp8_e4m3fn", "fp8_e4m3fnuz")
+_GAMMA_KEY = token_bytes(32)
+
+
+@dataclass(frozen=True, slots=True)
+class GammaFoldPolicy:
+    fmt: str
+    group_size: int
+    scale_dtype: str
+    tensor_scale: float = 1.
+    has_master_fp: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class GainFoldSummary:
+    group_constant: bool
+    pow2: bool
+    max_group_dr: float
+    sign_pos: bool
+    scale_exp_ok: bool
+    has_master_fp: bool
+    unit_magnitude: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class GammaMetrics:
+    excess_mbpb: float
+    direct_mbpb: float
+
+    @property
+    def admitted(self) -> bool:
+        return isfinite(self.direct_mbpb) and isfinite(self.excess_mbpb) and self.excess_mbpb <= .1
+
+
+@dataclass(frozen=True, slots=True)
+class GammaFoldReport:
+    """Process-local proof for one entire fanout, with metrics in consumer/slice order."""
+    norm_id: str
+    policy: GammaFoldPolicy
+    summary: GainFoldSummary
+    precondition: SemanticPrecondition
+    metrics: tuple[tuple[str, tuple[GammaMetrics, ...]], ...]
+    replacement_digest: bytes
+    seal: bytes = b""
+
+
+@dataclass(frozen=True, slots=True)
+class GammaFoldResult:
+    replacements: tuple[tuple[str, np.ndarray], ...]
+    report: GammaFoldReport
+
+
 @dataclass(frozen=True, slots=True)
 class PrefusionRewrite:
     rewrite_id: str
@@ -180,12 +244,17 @@ class PrefusionPlan:
     contract: ObservableContract | None = None
     regime: str = "decode_m1"
     allow_variants: bool = True
+    allow_static_gamma_fold: bool = False
+    gamma_reports: tuple[GammaFoldReport, ...] = ()
 
 
 def check_rewrite_legality(rule, *, acc_dtype="f32", sticky_round=False, group_size=1,
                            codec="", scale_dtype="", gain_power_of_two=False,
                            gain_group_constant=False, crosses=(), established=None,
-                           required=None) -> tuple[bool, str]:
+                           required=None, contract=None, scale_exp_ok=False, sign_pos=False,
+                           symmetric=False, has_master_fp=False, max_group_dr=None,
+                           fidelity=FidelityTier.EXACT_0ULP, mode="commit",
+                           metrics=(), unit_magnitude=False) -> tuple[bool, str]:
     """Check the numerical barriers even when a caller opts in to a candidate."""
     if isinstance(rule, PrefusionRewrite):
         rewrite = rule
@@ -197,9 +266,15 @@ def check_rewrite_legality(rule, *, acc_dtype="f32", sticky_round=False, group_s
         scale_dtype = meta.get("scale_dtype", scale_dtype)
         gain_power_of_two = meta.get("gain_power_of_two", gain_power_of_two)
         gain_group_constant = meta.get("gain_group_constant", gain_group_constant)
+        unit_magnitude = meta.get("unit_magnitude", unit_magnitude)
         crosses = meta.get("crosses", crosses)
-        if rewrite.fidelity is not FidelityTier.EXACT_0ULP:
-            return False, "exact fidelity required"
+        fidelity, mode = rewrite.fidelity, rewrite.mode
+        scale_exp_ok = meta.get("scale_exp_ok", scale_exp_ok)
+        sign_pos = meta.get("sign_pos", sign_pos)
+        symmetric = meta.get("symmetric", symmetric)
+        has_master_fp = meta.get("has_master_fp", has_master_fp)
+        max_group_dr = meta.get("max_group_dr", max_group_dr)
+        metrics = meta.get("metrics", metrics)
         if rule == "unified_kv_range" and rewrite.mode != "variant":
             return False, "unified KV range is variant only"
     if required is not None and established is not None and not precondition_covers(established, required):
@@ -207,15 +282,50 @@ def check_rewrite_legality(rule, *, acc_dtype="f32", sticky_round=False, group_s
     if acc_dtype != "f32":
         return False, "reductions, norms, softmax and router dots require f32 accumulation"
     name = rule.lower()
+    bounded = fidelity is BOUNDED_KL_0P1
+    if fidelity is not FidelityTier.EXACT_0ULP and not (bounded and name == "static_gamma_fold"):
+        return False, "exact fidelity required"
     if "gamma" in name and "fold" in name:
-        if type(group_size) is not int or group_size < 0:
+        if type(group_size) is not int or group_size < 1:
             return False, "invalid group size"
-        if "mxfp8" in codec.lower() or "e8m0" in (codec + scale_dtype).lower():
-            return False, "MXFP8 E8M0 scale is not foldable"
-        if group_size > 1:
-            return False, "group_size > 1 forbids static gamma folding"
-        if gain_power_of_two is not True or gain_group_constant is not True:
-            return False, "gain must be a group-constant power of two"
+        if sticky_round:
+            return False, "cannot move a gain across sticky rounding"
+        if codec in _ROW_FP8:
+            return False, "FP8 weight storage has no row scale plane"
+        if bounded:
+            if (mode != "variant" or type(contract) is not ObservableContract
+                    or contract.finite_scope != "declared" or contract.full or contract.mode == "train_fwd_bwd"
+                    or any(type(f) is not SemanticPrecondition or "bitwise" in f.observations
+                           or not precondition_covers(f, BOUNDED_KL_PRECONDITION)
+                           for f in (established, required))):
+                return False, "bounded KL variant requires an explicit observation contract"
+            if (has_master_fp is not True or sign_pos is not True or not metrics
+                    or not all(type(m) is GammaMetrics and m.admitted for m in metrics)):
+                return False, "missing master, positive gain or calibration proof"
+            policy = GammaFoldPolicy(codec, group_size, scale_dtype, has_master_fp=True)
+            if (not _valid_policy(policy, group_size) or codec in ("q4_g64", "mxfp8")
+                    or codec == "nvfp4_e8m0" and not (
+                        type(max_group_dr) in (int, float) and 1 <= max_group_dr <= 3)):
+                return False, "unsupported requantization or gain spread"
+        else:
+            # Abstract, untyped scalar witnesses in rewrite search do not
+            # transform stored scales. Physical folds always need range proof.
+            abstract = (name == "gamma_fold" and not codec and not scale_dtype and group_size == 1
+                        and established is not None and required is not None and gain_group_constant is True)
+            if not abstract and unit_magnitude is not True:
+                return False, "unproved activation rounding across gain"
+            scalar = (group_size == 1 and codec != "q4_g64"
+                      and scale_dtype in ("float16", "fp16", "float32", "f32", "bf16"))
+            if (mode != "commit" or gain_power_of_two is not True
+                    or not scalar and gain_group_constant is not True):
+                return False, "gain must be a group-constant power of two"
+            signed = symmetric is True and codec != "q4_g64"
+            if not abstract and (scale_exp_ok is not True or not (scalar or signed or sign_pos is True)):
+                return False, "missing scale range or sign proof"
+            if "mxfp8" in codec.lower() or "e8m0" in (codec + scale_dtype).lower():
+                if not (codec == "mxfp8" and group_size == 32 and scale_dtype in ("e8m0", "ue8m0")
+                        and has_master_fp is True):
+                    return False, "unproved E8M0 scale transformation"
     barriers = (crosses,) if type(crosses) is str else crosses
     for barrier in ("tanh", "softmax", "inverse_rms"):
         if any(barrier in x.lower() for x in barriers) or ("reassoc" in name and barrier in name):
@@ -223,6 +333,287 @@ def check_rewrite_legality(rule, *, acc_dtype="f32", sticky_round=False, group_s
     if ("blend" in name or "mix" in name) and (sticky_round is not True or "unpreserved" in name):
         return False, "low precision blend and mix require sticky_round=True"
     return True, ""
+
+
+def _valid_policy(p, width):
+    if (type(p) is not GammaFoldPolicy or p.has_master_fp is not True
+            or type(p.group_size) is not int or p.group_size <= 0 or width % p.group_size
+            or type(p.tensor_scale) not in (float, int) or not isfinite(p.tensor_scale)
+            or p.tensor_scale <= 0 or p.fmt != "nvfp4_e4m3fn" and p.tensor_scale != 1):
+        return False
+    if p.fmt == "bf16":
+        return p.group_size == 1 and p.scale_dtype in ("bf16", "float32", "f32")
+    if p.fmt in _ROW_FP8:
+        return p.group_size == width and p.scale_dtype in ("float32", "f32", "float16", "fp16")
+    if p.fmt == "q4_g64":
+        return p.group_size == 64 and p.scale_dtype in ("float16", "fp16", "float32", "f32")
+    if p.fmt == "mxfp8":
+        return p.group_size == 32 and p.scale_dtype in ("e8m0", "ue8m0")
+    if p.fmt == "nvfp4_e4m3fn":
+        return p.group_size == 16 and p.scale_dtype in ("e4m3fn", "fp8_e4m3fn")
+    return p.fmt == "nvfp4_e8m0" and p.group_size == 16 and p.scale_dtype in ("e8m0", "ue8m0")
+
+
+def _quantized(w, policy, row_scales=None):
+    """Offline reference quantization of a floating master, in [output, input] order."""
+    fmt = policy.fmt
+    dtype = np.float16 if policy.scale_dtype in ("float16", "fp16") else np.float32
+    if fmt == "bf16":
+        return bf16_fence_np(w).astype(np.float64)
+    if fmt == "q4_g64":
+        return unpack_q4_g64(*pack_q4_g64(w, scale_dtype=dtype)).astype(np.float64)
+    if fmt == "mxfp8":
+        return decode_codec(*encode_codec(w, fmt), fmt)
+    if fmt == "nvfp4_e4m3fn":
+        packed = encode_codec(w, "nvfp4", tensor_scale=policy.tensor_scale)
+        return decode_codec(*packed, "nvfp4", tensor_scale=policy.tensor_scale)
+    if fmt == "nvfp4_e8m0":
+        # Simulation only. Selkie's nvfp4 wire format uses E4M3FN scales.
+        groups = w.reshape(-1, 16)
+        peak = np.max(abs(groups), axis=1, keepdims=True)
+        scale = np.exp2(np.ceil(np.log2(np.where(peak > 0, peak / 6, 1))).clip(-127, 127))
+        codes = _nearest(abs(groups) / scale, _E2M1)
+        return (np.copysign(_E2M1[codes], groups) * scale).reshape(w.shape)
+    grid = (_E4M3 if fmt == "fp8_e4m3fn" else
+            swar_e4m3fnuz_unpack(np.arange(128, dtype=np.uint8)).astype(np.float64))
+    if row_scales is None:
+        peak = np.max(abs(w), axis=1)
+        row_scales = np.where(peak > 0, peak / grid[-1], 1).astype(dtype)
+    require(isinstance(row_scales, np.ndarray) and row_scales.shape in ((len(w),), (len(w), 1))
+            and row_scales.dtype == dtype
+            and np.isfinite(row_scales).all() and (row_scales > 0).all(), "invalid FP8 row scales")
+    scales = row_scales.astype(np.float64).reshape(-1, 1)
+    return np.copysign(grid[_nearest(abs(w) / scales, grid)], w) * scales
+
+
+def _metrics(x, g, w, original, folded):
+    def log_softmax(z):
+        z -= np.max(z, axis=-1, keepdims=True)
+        return z - np.log(np.sum(np.exp(z), axis=-1, keepdims=True))
+
+    def kl(a, b):
+        return float(np.mean(np.sum(np.exp(a) * (a - b), axis=-1)))
+
+    xg = x * g
+    r = log_softmax(xg @ w.T)
+    u = log_softmax(xg @ original.T)
+    f = log_softmax(x @ folded.T)
+    return GammaMetrics(372.70415 * (kl(r, f) - kl(r, u)), 372.70415 * kl(u, f))
+
+
+def _simulate(policy, x_norm, master, gain, row_scales):
+    require(master.ndim == 2 and min(master.shape) > 0 and master.dtype.kind == "f"
+            and not master.flags.writeable and _valid_policy(policy, master.shape[1])
+            and np.isfinite(master).all(), "expected a read-only floating master and complete groups")
+    require(policy.fmt not in _ROW_FP8 or row_scales is not None, "missing FP8 row scales")
+    x = np.asarray(x_norm, np.float64)
+    g = np.asarray(gain, np.float64)
+    require(x.ndim in (2, 3) and x.size and x.shape[-1] == master.shape[1]
+            and g.shape == (master.shape[1],) and np.isfinite(x).all() and np.isfinite(g).all()
+            and (g != 0).all(), "invalid calibration rows or gain")
+    w = master.astype(np.float64, copy=False)
+    replacement = w * g
+    original = _quantized(w, policy, row_scales)
+    folded = _quantized(replacement, policy)
+    require(np.isfinite(replacement).all() and np.isfinite(original).all()
+            and np.isfinite(folded).all(), "nonfinite folded weights")
+    slices = x.reshape(-1, *x.shape[-2:])
+    metrics = tuple(_metrics(rows, g, w, original, folded) for rows in slices)
+    exact = np.array_equal(folded, original * g)
+    return replacement, metrics, exact
+
+
+def calibrate_gamma(policy: GammaFoldPolicy, x_norm: np.ndarray, master: np.ndarray,
+                    gain: np.ndarray, *, row_scales: np.ndarray | None = None
+                    ) -> tuple[GammaMetrics, ...]:
+    """Measure each [rows, K] slice, including rejected candidates. Grants no rewrite."""
+    return _simulate(policy, x_norm, master, gain, row_scales)[1]
+
+
+class _GammaGraph:
+    """Index the full source before any repeated visit is removed."""
+
+    def __init__(self, spec, contract):
+        self.weights = {w.name: w for p in spec.weight_packs for w in p.weights}
+        self.shared = {w.tied_to for w in self.weights.values() if w.tied_to}
+        self.shared.update(w.alias_group for w in self.weights.values() if w.alias_group)
+        self.shared.update(contract.trainable or ())
+        self.observed = {x for x, mask in contract.roots if mask}
+        self.observed.update(x for b in spec.commit_bindings for x in b.values)
+        self.observed.update(contract.coupled)
+        self.users = defaultdict(list)
+        self.weight_users = Counter()
+        self.scope = {}
+        for i, scope in enumerate((spec.pre_ops, *(v.ops for v in spec.visits), spec.post_ops)):
+            for op in scope:
+                self.scope[op.op_id] = i
+                self.weight_users.update(op.weights)
+                for x in op.inputs:
+                    self.users[x].append(op)
+
+    def fanout(self, norm, policy):
+        if norm.op is not K.RMSNorm or len(norm.outputs) != 1:
+            return ()
+        u = norm.outputs[0]
+        users = self.users[u.name]
+        width = u.shape[-1]
+        attrs = dict(norm.attrs)
+        if (not users or u.name in self.observed or attrs.get("gate", "none") != "none"
+                or not _valid_policy(policy, width)):
+            return ()
+        for op in (norm, *users):
+            a = dict(op.attrs)
+            if (len(op.weights) != 1 or len(op.inputs) != 1 or op.state_reads or op.state_writes
+                    or self.scope[op.op_id] != self.scope[norm.op_id]
+                    or any(a.get(k) for k in ("rot128", "defer_peak", "bf16_before_scale",
+                                              "sticky_round", "bias", "softcap"))):
+                return ()
+            w = self.weights.get(op.weights[0])
+            if (w is None or not w.read_only or w.tied_to or w.alias_group or w.name in self.shared
+                    or w.name in self.observed or self.weight_users[w.name] != 1):
+                return ()
+            if op is norm:
+                d = attrs.get("group_size") or (attrs.get("dim") if attrs.get("per_head") else width)
+                if not d or width % d or w.shape not in ((d,), (width,)):
+                    return ()
+                continue
+            segments = a.get("segments", ())
+            if (op.op is not K.Linear or len(w.shape) != 2 or w.shape[1] != width
+                    or a.get("codec", w.codec) != w.codec or len(op.outputs) != len(segments)
+                    or not segments or sum(segments) != w.shape[0]):
+                return ()
+            if policy.fmt in ("nvfp4_e4m3fn", "mxfp8"):
+                codec = "nvfp4" if policy.fmt == "nvfp4_e4m3fn" else "mxfp8"
+                if w.codec != codec or w.group_size != policy.group_size:
+                    return ()
+                try:
+                    block_scale_dtype(w.codec, w.scale_dtype)
+                except ValueError:
+                    return ()
+            elif policy.fmt == "nvfp4_e8m0":
+                # Only an explicitly labelled offline representation is eligible.
+                if w.codec != policy.fmt or w.group_size != 16 or w.scale_dtype != policy.scale_dtype:
+                    return ()
+            elif w.codec != policy.fmt:
+                return ()
+            elif policy.fmt != "bf16":
+                if w.group_size != (0 if policy.fmt in _ROW_FP8 else policy.group_size):
+                    return ()
+                if w.scale_dtype != policy.scale_dtype:
+                    return ()
+        return tuple(users)
+
+
+def _gamma_seal(source, report):
+    return blake2b(_hash(source, replace(report, seal=b"")), key=_GAMMA_KEY, digest_size=32).digest()
+
+
+def _gamma_rewrite(norm, users, report, contract):
+    p, s, facts = report.policy, report.summary, report.precondition
+    exact = "bitwise" in facts.observations
+    metadata = (("codec", p.fmt), ("group_size", p.group_size), ("scale_dtype", p.scale_dtype),
+                ("gain_power_of_two", s.pow2), ("gain_group_constant", s.group_constant),
+                ("unit_magnitude", s.unit_magnitude),
+                ("sign_pos", s.sign_pos), ("symmetric", p.fmt != "q4_g64"),
+                ("scale_exp_ok", s.scale_exp_ok), ("has_master_fp", s.has_master_fp),
+                ("max_group_dr", s.max_group_dr), ("metrics", tuple(
+                    m for _, rows in report.metrics for m in rows)),
+                ("replacement_digest", report.replacement_digest))
+    rewrite = PrefusionRewrite(
+        "static_gamma_fold:" + norm.op_id, "static_gamma_fold",
+        (norm.op_id, *(op.op_id for op in users)), tuple(t.name for op in users for t in op.outputs),
+        "commit" if exact else "variant", FidelityTier.EXACT_0ULP if exact else BOUNDED_KL_0P1,
+        precondition=facts, metadata=metadata)
+    ok, _ = check_rewrite_legality(rewrite, established=facts, contract=contract)
+    return rewrite if ok else None
+
+
+def fold_gamma(spec: ModelSpec, norm_id: str, *, contract: ObservableContract,
+               policy: GammaFoldPolicy, masters: Mapping[str, np.ndarray], x_norm: np.ndarray,
+               precondition: SemanticPrecondition = _BITWISE,
+               row_scales: Mapping[str, np.ndarray] | None = None) -> GammaFoldResult | None:
+    """Fold a complete RMSNorm fanout from original, read-only FP masters.
+
+    Supply BOUNDED_KL_PRECONDITION to request offline requantization. Row-scaled
+    FP8 is calibration-only until the packer stores scales. Calibration rows are
+    normalized before gain and may have a leading slice axis.
+    """
+    if (type(contract) is not ObservableContract or contract.finite_scope != "declared"
+            or contract.full or contract.mode == "train_fwd_bwd" or type(policy) is not GammaFoldPolicy
+            or type(precondition) is not SemanticPrecondition or not policy.has_master_fp
+            or policy.fmt in _ROW_FP8):
+        return None
+    bitwise = "bitwise" in precondition.observations
+    if not bitwise and (policy.fmt in ("q4_g64", "mxfp8")
+                        or not precondition_covers(precondition, BOUNDED_KL_PRECONDITION)):
+        return None
+    graph = _GammaGraph(spec, contract)
+    norm = next((o for o in spec.ops if o.op_id == norm_id), None)
+    users = graph.fanout(norm, policy) if norm else ()
+    if not users:
+        return None
+    names = tuple(o.weights[0] for o in (norm, *users))
+    for name in names:
+        a = masters.get(name)
+        if (not isinstance(a, np.ndarray) or a.dtype.kind != "f" or a.flags.writeable
+                or a.shape != graph.weights[name].shape or not np.isfinite(a).all()
+                or any(np.may_share_memory(a, b) for k, b in masters.items() if k != name)):
+            return None
+    offset = dict(norm.attrs).get("scale_offset", 0.)
+    gamma = masters[names[0]]
+    codec = graph.weights[names[0]].codec
+    if codec not in ("bf16", "fp16", "f32"):
+        return None
+
+    def effective_gain(master):
+        # RMSNorm widens the stored weight before adding the offset in FP32.
+        stored = bf16_fence_np(master) if codec == "bf16" else master.astype(
+            np.float16 if codec == "fp16" else np.float32)
+        return stored.astype(np.float32) + np.float32(offset)
+
+    neutral = np.full(gamma.shape, 1. - offset, dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        if not np.all(effective_gain(neutral) == 1.):
+            return None
+        g = np.tile(effective_gain(gamma).astype(np.float64), norm.outputs[0].shape[-1] // gamma.size)
+    if (not np.isfinite(g).all() or (g == 0).any()
+            or (g < 0).any() and (policy.fmt == "q4_g64" or not bitwise)):
+        return None
+    groups = g.reshape(-1, policy.group_size)
+    dr = float(np.max(abs(groups).max(1) / abs(groups).min(1)))
+    constant = bool(np.all(groups == groups[:, :1]))
+    pow2 = bool(np.all(np.frexp(abs(g))[0] == .5))
+    # Calibration samples cannot bound every activation. Only a sign change
+    # commutes with rounding across the entire finite range, including subnormals.
+    unit = bool(np.all(abs(g) == 1.))
+    if (not isfinite(dr) or bitwise and not (constant and unit)
+            or policy.fmt == "nvfp4_e8m0" and dr > 3):
+        return None
+    replacements = [(names[0], neutral)]
+    metrics = []
+    representable = True
+    for name in names[1:]:
+        try:
+            replacement, measures, exact = _simulate(
+                policy, x_norm, masters[name], g, (row_scales or {}).get(name))
+        except ValueError:
+            return None
+        if not all(m.admitted for m in measures):
+            return None
+        representable &= exact
+        metrics.append((name, measures))
+        replacements.append((name, replacement))
+    summary = GainFoldSummary(constant, pow2, dr, bool((g > 0).all()), representable, True, unit)
+    digest = sha256()
+    for name, array in replacements:
+        array.flags.writeable = False
+        digest.update(_hash(name, array.shape))
+        digest.update(array.tobytes())
+    report = GammaFoldReport(norm_id, policy, summary, precondition, tuple(metrics), digest.digest())
+    if _gamma_rewrite(norm, users, report, contract) is None:
+        return None
+    report = replace(report, seal=_gamma_seal(_hash(spec, contract), report))
+    return GammaFoldResult(tuple(replacements), report)
 
 
 def _consume(spec, evidence, table, contract):
@@ -283,7 +674,8 @@ def _consume(spec, evidence, table, contract):
 _MIX = (K.CrossBlockMix, K.GatedLowRankMix)
 
 
-def _discover(spec, contract, allow_variants, *, escaped=()):
+def _discover(spec, contract, allow_variants, *, escaped=(), allow_static_gamma_fold=False,
+              gamma_reports=()):
     """Only adjacent dataflow within a scope can remove an intermediate."""
     weights = {w.name: w for p in spec.weight_packs for w in p.weights}
     users = Counter(x for op in spec.ops for x in op.inputs)
@@ -293,6 +685,30 @@ def _discover(spec, contract, allow_variants, *, escaped=()):
     observed.update(x for x, mask in getattr(contract, "roots", ()) if mask)
     commits, variants, rejected = [], [], []
     owned = set()
+    folded = set()
+    require(type(gamma_reports) is tuple and (not gamma_reports or allow_static_gamma_fold),
+            "gamma reports require static folding opt-in")
+    if allow_static_gamma_fold and gamma_reports:
+        require(type(contract) is ObservableContract, "missing gamma contract")
+        graph = _GammaGraph(spec, contract)
+        source = _hash(spec, contract)
+        by_id = {o.op_id: o for o in norms.values()}
+        for report in gamma_reports:
+            require(type(report) is GammaFoldReport and report.norm_id in by_id
+                    and report.norm_id not in folded and report.seal == _gamma_seal(source, report),
+                    "stale or duplicate gamma proof")
+            norm = by_id[report.norm_id]
+            consumers = graph.fanout(norm, report.policy)
+            require(consumers and norm.outputs[0].name not in observed, "incomplete gamma fanout")
+            rewrite = _gamma_rewrite(norm, consumers, report, contract)
+            require(rewrite is not None and (allow_variants or rewrite.mode == "commit"),
+                    "unauthorized gamma fold")
+            if rewrite.mode == "commit":
+                commits.append(rewrite)
+                owned.update(rewrite.op_ids)
+            else:
+                variants.append(rewrite)
+            folded.add(norm.op_id)
 
     def emit(rule, nodes, *, variant=False, group=1):
         ids = tuple(n.op_id for n in nodes)
@@ -324,21 +740,22 @@ def _discover(spec, contract, allow_variants, *, escaped=()):
     for scope in (spec.pre_ops, *(v.ops for v in spec.visits), spec.post_ops):
         for i, op in enumerate(scope):
             attrs = dict(op.attrs)
-            # A norm may supply several non-adjacent projections. None
-            # carries a proof about the values of its learned gain.
-            if op.op is K.Linear and op.inputs[0] in norms:
+            if (op.op is K.Linear and op.inputs[0] in norms
+                    and norms[op.inputs[0]].op_id not in folded):
                 w = weights[op.weights[0]]
                 ids = (norms[op.inputs[0]].op_id, op.op_id)
                 _, reason = check_rewrite_legality("static_gamma_fold", codec=w.codec,
                                                    scale_dtype=w.scale_dtype, group_size=w.group_size)
-                rejected.append(RejectedRewrite("static_gamma_fold", ids, reason))
+                rejected.append(RejectedRewrite("static_gamma_fold", ids,
+                                "missing offline gamma proof" if allow_static_gamma_fold else reason))
             if op.op is K.GatedLowRankMix and attrs.get("rank") == 64:
                 rejected.append(RejectedRewrite("mix_reassoc_unpreserved", (op.op_id,),
                                                 "rank-64 reassociation crosses tanh and drops sticky_round"))
             if op.op_id in owned or op.state_writes:
                 continue
             other = scope[i + 1] if i + 1 < len(scope) else None
-            edge = (other is not None and op.outputs and other.inputs and not other.state_writes
+            edge = (other is not None and other.op_id not in owned
+                    and op.outputs and other.inputs and not other.state_writes
                     and op.outputs[0].name == other.inputs[0])
             if op.op.value in _ATTENTION:
                 if allow_variants:
@@ -362,10 +779,13 @@ def _discover(spec, contract, allow_variants, *, escaped=()):
     return tuple(commits), tuple(variants), tuple(rejected)
 
 
-def _discover_templates(q, contract, allow_variants):
+def _discover_templates(q, contract, allow_variants, *, allow_static_gamma_fold=False, gamma_reports=()):
     """Discover once per physical key and relocate only visit-local rewrites."""
-    if q.used_fallback:
-        return _discover(q.spec, contract, allow_variants)
+    # Gains, aliases and calibration evidence belong to individual weights.
+    # Never relocate a representative's proof onto a different visit.
+    if q.used_fallback or allow_static_gamma_fold or gamma_reports:
+        return _discover(q.spec, contract, allow_variants, allow_static_gamma_fold=allow_static_gamma_fold,
+                         gamma_reports=gamma_reports)
     table = q.table
     escaped = {p[0] for i in table.representatives for j, p in enumerate(q.visit_args[i].out_ports)
                if q.visit_args[i].escape_mask >> j & 1}
@@ -435,6 +855,7 @@ def _check_partition(spec, table, bindings=None, contract=None):
 
 def build_prefusion_plan(spec: ModelSpec, certificate=None, *, template_table=None, contract=None,
                          regime="decode_m1", allow_variants=True, allow_static_gamma_fold=False,
+                         gamma_reports: tuple[GammaFoldReport, ...] = (),
                          allow_unpreserved_mix_reassoc=False) -> PrefusionPlan:
     """Policy requests cannot override an unproved gain or a rounding barrier."""
     require(all(type(flag) is bool for flag in (allow_variants, allow_static_gamma_fold,
@@ -445,11 +866,12 @@ def build_prefusion_plan(spec: ModelSpec, certificate=None, *, template_table=No
         table = build_visit_template_table(spec)
     elif template_table is not None:
         _check_partition(spec, table, contract=contract)
-    return _make_plan(spec, table, contract, regime, allow_variants, digests, count)
+    return _make_plan(spec, table, contract, regime, allow_variants, digests, count,
+                      allow_static_gamma_fold=allow_static_gamma_fold, gamma_reports=gamma_reports)
 
 
 def _make_plan(spec, table, contract, regime, allow_variants, digests, count, *,
-               quotient=None, canonical_source=None):
+               quotient=None, canonical_source=None, allow_static_gamma_fold=False, gamma_reports=()):
     require(type(table) is VisitTemplateTable and table.visit_count == len(spec.visits)
             and type(regime) is str and regime, "invalid assignment scope")
     if canonical_source is None:
@@ -458,11 +880,13 @@ def _make_plan(spec, table, contract, regime, allow_variants, digests, count, *,
         # Same protocol-2 stream as assignment_seal_key, without another source walk.
         rest = _canonical((table, contract, digests, (count,) if digests else (), regime))
         key = sha256(dumps(("assignment", canonical_source, *rest), 2)).digest()
-    inventory = (_discover(spec, contract, allow_variants) if quotient is None else
-                 _discover_templates(quotient, contract, allow_variants))
+    discover = _discover if quotient is None else _discover_templates
+    inventory = discover(spec if quotient is None else quotient, contract, allow_variants,
+                         allow_static_gamma_fold=allow_static_gamma_fold, gamma_reports=gamma_reports)
     plan = PrefusionPlan(spec.name, key, *inventory, digests, count,
                          template_table=table, contract=contract, regime=regime,
-                         allow_variants=allow_variants)
+                         allow_variants=allow_variants, allow_static_gamma_fold=allow_static_gamma_fold,
+                         gamma_reports=gamma_reports)
     return replace(plan, digest=prefusion_digest(plan))
 
 
@@ -470,6 +894,7 @@ def verify_prefusion(spec: ModelSpec, plan: PrefusionPlan) -> None:
     """Replay the legal patterns from source. Rehashing a changed row cannot authorize it."""
     require(type(plan) is PrefusionPlan and plan.model_name == spec.name and type(plan.policy_version) is int
             and plan.policy_version == 1 and type(plan.allow_variants) is bool
+            and type(plan.allow_static_gamma_fold) is bool
             and type(plan.template_table) is VisitTemplateTable
             and plan.template_table.visit_count == len(spec.visits) and type(plan.regime) is str
             and plan.regime and type(plan.digest) is str and plan.digest == prefusion_digest(plan),
@@ -485,7 +910,9 @@ def verify_prefusion(spec: ModelSpec, plan: PrefusionPlan) -> None:
     _check_partition(spec, plan.template_table, contract=plan.contract)
     ids = {o.op_id for o in spec.ops}
     owned = set()
-    expected = _discover(spec, plan.contract, plan.allow_variants)
+    expected = _discover(spec, plan.contract, plan.allow_variants,
+                         allow_static_gamma_fold=plan.allow_static_gamma_fold,
+                         gamma_reports=plan.gamma_reports)
     for mode, rows, source in (("commit", plan.applied_rewrites, expected[0]),
                                ("variant", plan.variant_choices, expected[1])):
         require(type(rows) is tuple and len(rows) == len(source), "incorrect rewrite inventory")
@@ -497,7 +924,7 @@ def verify_prefusion(spec: ModelSpec, plan: PrefusionPlan) -> None:
                 require(owned.isdisjoint(r.op_ids), "duplicate commit ownership")
                 owned.update(r.op_ids)
             require(r.metadata == ref.metadata, "unproved rewrite metadata")
-            ok, reason = check_rewrite_legality(r, established=ref.precondition)
+            ok, reason = check_rewrite_legality(r, established=ref.precondition, contract=plan.contract)
             require(ok, reason)
             require(_hash(r) == _hash(ref), "rewrite does not match source")
     require(_hash(plan.rejected_rewrites) == _hash(expected[2]), "incorrect rejected rewrites")

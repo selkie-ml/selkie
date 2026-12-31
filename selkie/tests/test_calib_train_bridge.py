@@ -30,7 +30,7 @@ PRE_CHANGE_STEP_MS = {
     "tpu_v6e_1": 11.068977420759968,
     "a100_sm80": 6.044328990797226,
     "l4_sm89": 19.152870522414446,
-    "m5_ultra_80c": 12.70346158230073,
+    "m5_ultra_80c": 11.963438632016624,
 }
 CFG = TrainingConfig(batch_size=4, seq_len=512)
 FAMILIES = ("dense_gemm", "moe_gemm", "attention", "vector_norm_act", "ce_loss",

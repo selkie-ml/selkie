@@ -647,6 +647,8 @@ class _Layout:
         self.add("target_lengths", (4,), "int32")
         self.add("target_pending_hidden", (8, c.streams, c.d_model))
         self.add("debug_logits", (8, c.vocab))
+        # Direct host readback avoids a maintenance submission on ring zero.
+        self.bindings[self.ids["debug_logits"]] = ("owned", "shared", None)
         for j, scope in enumerate(("target", "draft") if self.draft else ("target",)):
             self.add(scope+"_wide_hidden", (c.streams, c.d_model))
             self.add(scope+"_rng", (2,), "uint64")
@@ -1170,10 +1172,10 @@ class Qwen4NativeMetal4Engine:
             logits = selected = None
             journal = 0
             if capture:
-                if ep.ring == 0:
+                slot = ep.bundle.slot_ids["debug_logits"]
+                if ep.ring == 0 and ep.bundle.bindings.get(slot, ())[:2] != ("owned", "shared"):
                     ep.prepared = None
-                raw = ep.session.read_slot_range(ep.bundle.slot_ids["debug_logits"], 0,
-                                                 len(tokens)*self.config.vocab*2)
+                raw = ep.session.read_slot_range(slot, 0, len(tokens)*self.config.vocab*2)
                 bits = np.frombuffer(raw, "<u2").astype(np.uint32) << 16
                 logits = bits.view(np.float32).reshape(1, len(tokens), self.config.vocab)
             if kind == "target_verify":

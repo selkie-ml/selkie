@@ -13,9 +13,11 @@ __device__ inline void store(void *p, size_t i, float value, bool fp32) {
 }
 
 // A null metadata pointer selects BF16. Q4 accepts separate or interleaved halves.
+template<bool RowsX>
 __global__ void embed(const int *ids, const bf *table, void *y, int vocab, int dim, bool fp32,
                       const __half *meta, const __half *bias) {
-    int col = blockIdx.x * blockDim.x + threadIdx.x, token = ids[blockIdx.y];
+    int row = RowsX ? blockIdx.x : blockIdx.y;
+    int col = (RowsX ? blockIdx.y : blockIdx.x) * blockDim.x + threadIdx.x, token = ids[row];
     if (col >= dim) return;
     float value = NAN;
     if (unsigned(token) < unsigned(vocab)) {
@@ -30,7 +32,7 @@ __global__ void embed(const int *ids, const bf *table, void *y, int vocab, int d
             value = mat_f32(table[idx]);
         }
     }
-    store(y, size_t(blockIdx.y) * dim + col, value, fp32);
+    store(y, size_t(row) * dim + col, value, fp32);
 }
 
 // Four wavefronts per row. All threads receive the sum.
@@ -84,11 +86,13 @@ struct Context {
 };
 
 // Each wave rotates a whole head. Pair the two halves, matching rotate_half.
+template<bool RowsX>
 __global__ void rotate(bf *q, const bf *k, const bf *v, const bf *qw, const bf *kw,
                        bf *kc, bf *vc, Context ctx, float theta, float eps) {
-    int row = blockIdx.y, lane = threadIdx.x, pos = ctx.position(row);
-    bool query = int(blockIdx.x) < ctx.heads;
-    int h = query ? blockIdx.x : blockIdx.x - ctx.heads;
+    int row = RowsX ? blockIdx.x : blockIdx.y, lane = threadIdx.x, pos = ctx.position(row);
+    int head = RowsX ? blockIdx.y : blockIdx.x;
+    bool query = head < ctx.heads;
+    int h = query ? head : head - ctx.heads;
     size_t i = (size_t(row) * (query ? ctx.heads : ctx.kv) + h) * 128 + lane;
     if (pos < 0) {
         if (query) q[i] = q[i + 64] = mat_bf16(NAN);
@@ -121,6 +125,50 @@ __device__ inline float4 unpack(u32 a, u32 b) {
 __device__ inline u64 pack(float4 x, float scale) {
     return u64(mat_bf16(x.x * scale)) | (u64(mat_bf16(x.y * scale)) << 16)
          | (u64(mat_bf16(x.z * scale)) << 32) | (u64(mat_bf16(x.w * scale)) << 48);
+}
+
+__device__ inline uint4 bf_vector(u64 lo, u64 hi) {
+    return make_uint4(u32(lo), u32(lo >> 32), u32(hi), u32(hi >> 32));
+}
+
+template<int Count>
+__global__ void norm_vec(const uint4 *x, const uint4 *w, uint4 *y, float eps, int vectors) {
+    int tid = threadIdx.x;
+    size_t base = size_t(blockIdx.x) * vectors + tid;
+    float4 lo[Count], hi[Count];
+    uint4 weights[Count];
+    float sum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < Count; ++i) {
+        bool live = tid + 256*i < vectors;
+        uint4 a = live ? x[base + 256*i] : uint4{};
+        weights[i] = live ? w[tid + 256*i] : uint4{};
+        lo[i] = unpack(a.x,a.y);
+        hi[i] = unpack(a.z,a.w);
+        sum += dot4(lo[i],lo[i]) + dot4(hi[i],hi[i]);
+    }
+    float scale = rsqrtf(block_sum(sum) / (vectors*8) + eps);
+    #pragma unroll
+    for (int i = 0; i < Count; ++i) {
+        if (tid + 256*i >= vectors) continue;
+        uint4 b = weights[i];
+        float4 a = lo[i], c = hi[i], u = unpack(b.x,b.y), v = unpack(b.z,b.w);
+        y[base + 256*i] = bf_vector(
+            pack({a.x*scale*u.x,a.y*scale*u.y,a.z*scale*u.z,a.w*scale*u.w}, 1.f),
+            pack({c.x*scale*v.x,c.y*scale*v.y,c.z*scale*v.z,c.w*scale*v.w}, 1.f));
+    }
+}
+
+__device__ inline u64 gated4(float4 a, float4 b) {
+    return pack({gated(a.x,b.x),gated(a.y,b.y),gated(a.z,b.z),gated(a.w,b.w)}, 1.f);
+}
+
+__global__ void silu_mul_vec(const uint4 *gate, const uint4 *up, uint4 *out, int vectors) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= vectors) return;
+    uint4 a = gate[i], b = up[i];
+    out[i] = bf_vector(gated4(unpack(a.x,a.y),unpack(b.x,b.y)),
+                       gated4(unpack(a.z,a.w),unpack(b.z,b.w)));
 }
 
 template<int Lanes>
@@ -182,6 +230,266 @@ __global__ void attn_split(const uint4 *q, const uint4 *kc, const uint4 *vc, u64
                 out[1 + 2 * lane] = a;
                 out[2 + 2 * lane] = b;
             }
+        }
+    }
+}
+
+// Cooperative eight-wave GQA decode for one KV-head group (Heads query
+// heads sharing every K/V load). All waves reduce deterministically in LDS
+// with zero split workspace and zero second-pass reduction launch.
+template<int Heads, int Waves>
+__global__ void gqa_cta_split(const uint4 *q, const uint4 *kc, const uint4 *vc, u64 *y,
+                              Context ctx) {
+    constexpr float Scale = 0.08838834764831845f * 1.4426950408889634f;
+    __shared__ float s_peak[Waves][Heads], s_mass[Waves][Heads];
+    __shared__ float4 s_acc[Waves][Heads][2][16];
+    int wave = threadIdx.x / 64, lane = threadIdx.x % 16, group = (threadIdx.x % 64) / 16;
+    int row = blockIdx.x * Heads, token = row / ctx.heads;
+    int kv_head = (row % ctx.heads) / (ctx.heads / ctx.kv);
+    int end = ctx.position(token) + 1;
+    float peak[Heads], mass[Heads] = {};
+    float4 query[Heads][2], acc[Heads][2] = {};
+    #pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+        uint4 x = q[size_t(row + h) * 16 + lane];
+        query[h][0] = unpack(x.x, x.y);
+        query[h][1] = unpack(x.z, x.w);
+        peak[h] = -INFINITY;
+    }
+    int t = wave * 4 + group;
+    size_t stride = size_t(4 * Waves * ctx.kv) * 16;
+    size_t off = ctx.slot(token, t, kv_head) * 16 + lane;
+    for (; t < end; t += 4 * Waves, off += stride) {
+        uint4 k = kc[off], v = vc[off];
+        float4 k0 = unpack(k.x, k.y), k1 = unpack(k.z, k.w);
+        float4 v0 = unpack(v.x, v.y), v1 = unpack(v.z, v.w);
+        #pragma unroll
+        for (int h = 0; h < Heads; ++h) {
+            float sc = sum_lanes<16>(dot4(query[h][0], k0, dot4(query[h][1], k1))) * Scale;
+            float nxt = fmaxf(peak[h], sc);
+            float kp = exp2f(peak[h] - nxt), ad = exp2f(sc - nxt);
+            mass[h] = mass[h] * kp + ad;
+            peak[h] = nxt;
+            acc[h][0] = weighted4(acc[h][0], kp, v0, ad);
+            acc[h][1] = weighted4(acc[h][1], kp, v1, ad);
+        }
+    }
+    #pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+        float old = peak[h];
+        #pragma unroll
+        for (int bit = 16; bit < 64; bit *= 2)
+            peak[h] = fmaxf(peak[h], __shfl_xor(peak[h], bit, 64));
+        float sc = mass[h] ? exp2f(old - peak[h]) : 0.f;
+        float sm = group_sum<16>(mass[h] * sc);
+        float4 a = merge<16>(acc[h][0], sc), b = merge<16>(acc[h][1], sc);
+        if (!group) {
+            if (!lane) {
+                s_peak[wave][h] = peak[h];
+                s_mass[wave][h] = sm;
+            }
+            s_acc[wave][h][0][lane] = a;
+            s_acc[wave][h][1][lane] = b;
+        }
+    }
+    __syncthreads();
+    if (!wave && !group) {
+        #pragma unroll
+        for (int h = 0; h < Heads; ++h) {
+            float p = -INFINITY, m = 0.f;
+            float4 a = {}, b = {};
+            #pragma unroll
+            for (int w = 0; w < Waves; ++w) {
+                float wm = s_mass[w][h];
+                if (!wm) continue;
+                float wp = s_peak[w][h];
+                float np = fmaxf(p, wp), kp = exp2f(p - np), ad = exp2f(wp - np);
+                m = m * kp + wm * ad;
+                p = np;
+                a = weighted4(a, kp, s_acc[w][h][0][lane], ad);
+                b = weighted4(b, kp, s_acc[w][h][1][lane], ad);
+            }
+            float inv = m > 0.f ? 1.f / m : 0.f;
+            y[size_t(row + h) * 32 + 2 * lane] = pack(a, inv);
+            y[size_t(row + h) * 32 + 2 * lane + 1] = pack(b, inv);
+        }
+    }
+}
+
+// Each group of 16 lanes strides over every fourth position. For one
+// or two heads, process two positions per iteration and rescale once.
+// Keep split statistics in natural log units for the existing reducer.
+template<int Heads>
+__global__ void attn_split_v2(const uint4 *q, const uint4 *kc, const uint4 *vc, u64 *y,
+                              float4 *tmp, Context ctx, int splits) {
+    constexpr float Log2E = 1.4426950408889634f;
+    int lane = threadIdx.x % 16, group = threadIdx.x / 16;
+    int row = blockIdx.x * Heads, token = row / ctx.heads;
+    int kv_head = (row % ctx.heads) / (ctx.heads / ctx.kv);
+    int end = ctx.position(token) + 1;
+    int first = size_t(end) * blockIdx.y / splits;
+    int last = size_t(end) * (blockIdx.y + 1) / splits;
+    float peak[Heads], mass[Heads] = {};
+    float4 query[Heads][2], acc[Heads][2] = {};
+    #pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+        uint4 x = q[size_t(row+h)*16 + lane];
+        query[h][0] = unpack(x.x, x.y);
+        query[h][1] = unpack(x.z, x.w);
+        peak[h] = -INFINITY;
+    }
+    int t = first + group;
+    size_t offset = ctx.slot(token, t, kv_head) * 16 + lane;
+    size_t stride = 64 * ctx.kv;
+    uint4 k = {}, v = {};
+    if (t < last) { k = kc[offset]; v = vc[offset]; }
+    if constexpr (Heads <= 2) {
+        uint4 k2 = {}, v2 = {};
+        if (t + 4 < last) { k2 = kc[offset+stride]; v2 = vc[offset+stride]; }
+        for (; t + 4 < last; t += 8) {
+            uint4 key = k, val = v, key2 = k2, val2 = v2;
+            offset += 2*stride;
+            if (t + 8 < last) { k = kc[offset]; v = vc[offset]; }
+            if (t + 12 < last) { k2 = kc[offset+stride]; v2 = vc[offset+stride]; }
+            float4 ka = unpack(key.x,key.y), kb = unpack(key.z,key.w);
+            float4 kc2 = unpack(key2.x,key2.y), kd = unpack(key2.z,key2.w);
+            #pragma unroll
+            for (int h = 0; h < Heads; ++h) {
+                float a = dot4(query[h][0], ka, dot4(query[h][1], kb));
+                float b = dot4(query[h][0], kc2, dot4(query[h][1], kd));
+                a = sum_lanes<16>(a) * rsqrtf(128.f);
+                b = sum_lanes<16>(b) * rsqrtf(128.f);
+                float next = fmaxf(peak[h], fmaxf(a,b));
+                float keep = exp2f((peak[h]-next)*Log2E);
+                float pa = exp2f((a-next)*Log2E), pb = exp2f((b-next)*Log2E);
+                mass[h] = mass[h] * keep + pa + pb;
+                peak[h] = next;
+                float4 lo = weighted4(acc[h][0], keep, unpack(val.x,val.y), pa);
+                float4 hi = weighted4(acc[h][1], keep, unpack(val.z,val.w), pa);
+                acc[h][0] = weighted4(lo, 1.f, unpack(val2.x,val2.y), pb);
+                acc[h][1] = weighted4(hi, 1.f, unpack(val2.z,val2.w), pb);
+            }
+        }
+    }
+    // At most one remaining position per group for the paired path.
+    for (; t < last; t += 4) {
+        uint4 key = k, val = v;
+        if constexpr (Heads > 2) {
+            offset += stride;
+            if (t + 4 < last) { k = kc[offset]; v = vc[offset]; }
+        }
+        float4 k0 = unpack(key.x,key.y), k1 = unpack(key.z,key.w);
+        float4 v0 = unpack(val.x,val.y), v1 = unpack(val.z,val.w);
+        #pragma unroll
+        for (int h = 0; h < Heads; ++h) {
+            float dot = dot4(query[h][0], k0, dot4(query[h][1], k1));
+            float score = sum_lanes<16>(dot) * rsqrtf(128.f);
+            float next = fmaxf(peak[h], score);
+            float keep = exp2f((peak[h]-next)*Log2E), add = exp2f((score-next)*Log2E);
+            mass[h] = mass[h] * keep + add;
+            peak[h] = next;
+            acc[h][0] = weighted4(acc[h][0], keep, v0, add);
+            acc[h][1] = weighted4(acc[h][1], keep, v1, add);
+        }
+    }
+    #pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+        float scale = group_scale<16>(peak[h], mass[h]);
+        float sum = group_sum<16>(mass[h] * scale);
+        float4 a = merge<16>(acc[h][0], scale), b = merge<16>(acc[h][1], scale);
+        if (!group) {
+            if (splits == 1) {
+                auto out = y + size_t(row+h)*32 + 2*lane;
+                out[0] = pack(a, 1.f / sum);
+                out[1] = pack(b, 1.f / sum);
+            } else {
+                auto out = tmp + (size_t(row+h)*splits + blockIdx.y)*33;
+                if (!lane) out[0] = {peak[h], sum, 0.f, 0.f};
+                out[1 + 2*lane] = a;
+                out[2 + 2*lane] = b;
+            }
+        }
+    }
+}
+
+// Four waves each own sixteen query rows. Compute K Q^T so that the
+// four scores in each lane are already a contiguous BF16 operand for
+// V^T P. Carry the BF16 rounding residual in a second MFMA. All waves
+// share each causal 16-position KV panel, including the last partial one.
+__global__ __launch_bounds__(256, 2)
+void gqa_prefill_attn_bf16(const u64 *q, const uint4 *kc, const u64 *vc, u64 *out, Context ctx) {
+    __shared__ u64 keys[2][16*32], values[2][16*32];
+    int tid = threadIdx.x, lane = tid % 64, part = lane / 16, col = lane % 16;
+    int head = blockIdx.x % ctx.heads, tile = blockIdx.x / ctx.heads;
+    int count = (ctx.tokens + 63) / 64, seq = tile / count, first = tile % count * 64;
+    int pos = first + tid / 64 * 16 + col;
+    int kv = head / (ctx.heads / ctx.kv);
+    int last = ctx.base + (first + 64 < ctx.tokens ? first + 64 : ctx.tokens);
+    size_t row = (size_t(seq) * ctx.tokens + pos) * ctx.heads + head;
+    u64 query[8];
+    f4 acc[8] = {};
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+        query[j] = pos < ctx.tokens ? q[row*32 + 4*j + part] : 0;
+    float peak = -INFINITY, mass = 0.f;
+    for (int base = 0, s = 0; base < last; base += 16, s ^= 1) {
+        int t = base + tid / 16, f = tid % 16;
+        size_t slot = ctx.slot(seq * ctx.tokens, t, kv);
+        uint4 key = t < last ? kc[slot*16 + f] : uint4{};
+        keys[s][dense_slot<128>(tid/16, 2*f)] = u64(key.x) | (u64(key.y) << 32);
+        keys[s][dense_slot<128>(tid/16, 2*f+1)] = u64(key.z) | (u64(key.w) << 32);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+            values[s][(tid/16)*32 + f + 16*i] = t < last ? vc[slot*32 + f + 16*i] : 0;
+        __syncthreads();
+        f4 score = {};
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            score = mma<BF16>(keys[s][dense_slot<128>(col, 4*j+part)], query[j], score);
+        float next = peak;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            score[i] = base + part*4+i <= ctx.base + pos
+                ? score[i] * (1.4426950408889634f * 0.08838834764831845f) : -INFINITY;
+            next = fmaxf(next, score[i]);
+        }
+        next = fmaxf(next, __shfl_xor(next,16,64));
+        next = fmaxf(next, __shfl_xor(next,32,64));
+        float keep = exp2f(peak-next), sum = 0.f;
+        peak = next;
+        u64 prob = 0, error = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float p = exp2f(score[i]-peak);
+            sum += p;
+            bf rounded = mat_bf16(p);
+            prob |= u64(rounded) << (16*i);
+            error |= u64(mat_bf16(p - mat_f32(rounded))) << (16*i);
+        }
+        mass = mass*keep + group_sum<16>(sum);
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            u64 v[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                v[i] = values[s][(4*part+i)*32 + 16*half + col];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                u64 a = 0;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) a |= u64(bf(v[i] >> (16*j))) << (16*i);
+                int index = 4*half+j;
+                f4 x = mma<BF16>(a, prob, acc[index]*keep);
+                acc[index] = mma<BF16>(a, error, x);
+            }
+        }
+    }
+    if (pos < ctx.tokens) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int a = (j / 4) * 4, r = j % 4;
+            out[row*32 + (j/4)*16 + 4*part + r] = pack(
+                {acc[a][r], acc[a+1][r], acc[a+2][r], acc[a+3][r]}, 1.f/mass);
         }
     }
 }
@@ -288,9 +596,48 @@ __global__ void router(const bf *x, const uint4 *w, int *ids, float *probs,
         for (int j = 0; j < top; ++j) probs[base + j] /= chosen;
 }
 
+__global__ void router_scores(const bf *x, const uint4 *w, float *logits, int experts, int dim) {
+    int e = blockIdx.x * 4 + threadIdx.x / 16;
+    if (e >= experts) return;
+    const bf *src[1] = {x + size_t(blockIdx.y)*dim};
+    float dot[1];
+    bf_dot<false,1>(src, w, nullptr, e, dim, dot);
+    if (!(threadIdx.x % 16)) logits[size_t(blockIdx.y)*experts + e] = dot[0];
+}
+
+__global__ void router_select(const float *scores, int *ids, float *probs, int experts, int top,
+                              bool renorm, int *trace, const int *cursor, int maxlen, int layer) {
+    const float *logits = scores + size_t(blockIdx.x)*experts;
+    int tid = threadIdx.x;
+    Candidate a = {tid < experts ? logits[tid] : -INFINITY, tid};
+    Candidate b = {tid + 64 < experts ? logits[tid + 64] : -INFINITY, tid + 64};
+    Candidate pick = wave_best(best(a, b));
+    float peak = pick.score;
+    float mass = sum_lanes(expf(a.score - peak) + expf(b.score - peak));
+    float chosen = 0.f;
+    int base = blockIdx.x * top;
+    for (int j = 0; j < top; ++j) {
+        if (j) pick = wave_best(best(a, b));
+        float prob = expf(pick.score - peak) / mass;
+        chosen += prob;
+        if (!tid) {
+            ids[base + j] = pick.id;
+            probs[base + j] = prob;
+            if (trace && unsigned(*cursor) < unsigned(maxlen)) {
+                size_t step = size_t(layer) * maxlen + *cursor;
+                trace[step * gridDim.x * top + base + j] = pick.id;
+            }
+        }
+        if (pick.id == a.id) a.score = -INFINITY;
+        if (pick.id == b.id) b.score = -INFINITY;
+    }
+    if (!tid && renorm)
+        for (int j = 0; j < top; ++j) probs[base + j] /= chosen;
+}
+
 using Panel = Packed<__half>;
 
-template<bool Gate, bool Q4, int Rows>
+template<bool Gate, bool Q4, int Rows, bool Fast>
 __device__ inline void expert_tile(const bf *x, Panel w, Panel up, void *out,
                                   int top, int n, int k, int expert, int col,
                                   int base, u64 mask) {
@@ -305,7 +652,7 @@ __device__ inline void expert_tile(const bf *x, Panel w, Panel up, void *out,
     size_t row = size_t(expert) * n + col;
     float result[Rows] = {};
     if constexpr (Q4)
-        q4_vec_dot<32, Gate, Rows, true>(src, w, up, row, row, k, result);
+        q4_vec_dot<32, Gate, Rows, true, Fast>(src, w, up, row, row, k, result);
     else
         bf_stream_dot<32, Gate, Rows>(src, w.words, up.words, row, k, result);
     if (!(threadIdx.x % 32)) {
@@ -317,7 +664,7 @@ __device__ inline void expert_tile(const bf *x, Panel w, Panel up, void *out,
 
 // A wave-wide ballot groups all matching routes within an eight-token
 // window. Only the first matching route issues loads for this expert.
-template<bool Gate, bool Q4>
+template<bool Gate, bool Q4, bool Fast>
 __global__ void experts(const bf *x, const int *ids, Panel w, Panel up, void *out,
                         int e, int top, int n, int k, int routes) {
     int route = blockIdx.y, expert = ids[route];
@@ -334,9 +681,9 @@ __global__ void experts(const bf *x, const int *ids, Panel w, Panel up, void *ou
     while (mask) {
         u64 rest = mask & (mask - 1);
         if (rest)
-            expert_tile<Gate, Q4, 2>(x, w, up, out, top, n, k, expert, col, base, mask);
+            expert_tile<Gate, Q4, 2, Fast>(x, w, up, out, top, n, k, expert, col, base, mask);
         else
-            expert_tile<Gate, Q4, 1>(x, w, up, out, top, n, k, expert, col, base, mask);
+            expert_tile<Gate, Q4, 1, Fast>(x, w, up, out, top, n, k, expert, col, base, mask);
         mask = rest & (rest - 1);
     }
 }
@@ -354,7 +701,7 @@ __global__ void combine(const float *partial, const float *probs, bf *out,
     out[idx] = mat_bf16(total + (res ? mat_f32(res[idx]) : 0.f));
 }
 
-template<bool Q4>
+template<bool Q4, bool Fast>
 int launch_experts(hipStream_t stream, void **p, const int *d) {
     int m = d[0], e = d[1], top = d[2], dim = d[3], hidden = d[4];
     if (hidden < 1 || hidden % 64 || !aligned4(p[3], p[4], p[5], p[6]) ||
@@ -367,9 +714,9 @@ int launch_experts(hipStream_t stream, void **p, const int *d) {
     auto ids = static_cast<int *>(p[1]);
     auto active = static_cast<bf *>(p[6]);
     auto partial = static_cast<float *>(p[7]);
-    RUN((experts<true, Q4>), dim3(blocks(hidden, 8), m * top), 256,
+    RUN((experts<true, Q4, Fast>), dim3(blocks(hidden, 8), m * top), 256,
         static_cast<bf *>(p[0]), ids, panel(0), panel(1), active, e, top, hidden, dim, m * top);
-    RUN((experts<false, Q4>), dim3(blocks(dim, 8), m * top), 256,
+    RUN((experts<false, Q4, Fast>), dim3(blocks(dim, 8), m * top), 256,
         active, ids, panel(2), Panel{}, partial, e, top, dim, hidden, m * top);
     RUN(combine, dim3(blocks(dim), m), 256, partial, static_cast<float *>(p[2]),
         static_cast<bf *>(p[8]), static_cast<bf *>(p[9]), top, dim);
@@ -452,7 +799,8 @@ __global__ void log_top5(const float *logits, int *ids, float *logp, int vocab) 
     }
 }
 
-int launch_attention(hipStream_t stream, void **p, Context ctx, int m, int splits) {
+template<bool Fast>
+int launch_attention(hipStream_t stream, void **p, Context ctx, int m, int splits, bool prefill) {
     if (splits < 1 || !p[3] || (splits > 1 && !p[5]) ||
         !aligned4(p[0], p[1], p[2], p[3], p[5])) return hipErrorInvalidValue;
     auto q = static_cast<uint4 *>(p[0]);
@@ -461,7 +809,23 @@ int launch_attention(hipStream_t stream, void **p, Context ctx, int m, int split
     auto y = static_cast<u64 *>(p[3]);
     auto tmp = static_cast<float4 *>(p[5]);
     // The prefill grid can exceed 65535 head groups. Keep those on the X axis.
-    if (ctx.heads / ctx.kv == 8) {
+    if (prefill) {
+        if (ctx.cursor || splits != 1) return hipErrorInvalidValue;
+        unsigned tiles = blocks(ctx.tokens, 64) * (m / ctx.tokens) * ctx.heads;
+        RUN(gqa_prefill_attn_bf16, tiles, 256, static_cast<u64 *>(p[0]), kc,
+            static_cast<u64 *>(p[2]), y, ctx);
+    } else if (Fast && ctx.tokens == 1 && (m > 1 || ctx.capacity >= 256)) {
+        int total = m * ctx.heads, ratio = ctx.heads / ctx.kv;
+        if (splits == 1 && total >= 1024 && ratio % 4 == 0) {
+            RUN((gqa_cta_split<4, 8>), total / 4, 512, q, kc, vc, y, ctx);
+        } else if (m == 1 && splits <= 32 && ratio % 4 == 0) {
+            RUN((attn_split_v2<4>), dim3(total / 4, splits), 64, q, kc, vc, y, tmp, ctx, splits);
+        } else if (m == 1 || total >= 1536 || ratio % 2) {
+            RUN((attn_split_v2<1>), dim3(total, splits), 64, q, kc, vc, y, tmp, ctx, splits);
+        } else {
+            RUN((attn_split_v2<2>), dim3(total / 2, splits), 64, q, kc, vc, y, tmp, ctx, splits);
+        }
+    } else if (ctx.heads / ctx.kv == 8) {
         RUN((attn_split<8>), dim3(m * ctx.heads / 8, splits), 64, q, kc, vc, y, tmp, ctx, splits);
     } else if ((ctx.heads / ctx.kv) % 4 == 0) {
         RUN((attn_split<4>), dim3(m * ctx.heads / 4, splits), 64, q, kc, vc, y, tmp, ctx, splits);
@@ -474,25 +838,43 @@ int launch_attention(hipStream_t stream, void **p, Context ctx, int m, int split
 }
 } // namespace transformer
 
+// Large prefill exceeds the Y grid limit.
+template<bool RowsX, bool Fast>
 int launch_transformer(const char *op, hipStream_t stream, void **p, const int *d, const float *f) {
     using namespace transformer;
     auto is = [op](const char *name) { return std::strcmp(op, name) == 0; };
     auto b = [p](int i) { return static_cast<bf *>(p[i]); };
     auto i32 = [p](int i) { return static_cast<int *>(p[i]); };
     auto fp = [p](int i) { return static_cast<float *>(p[i]); };
+    auto vec = [p](int i) { return static_cast<uint4 *>(p[i]); };
     auto basic = [&]() { return d[0] > 0 && d[1] > 0 && p[0] && p[1] && p[2]; };
     if (is("embed_bf16")) {
         if (!basic() || d[2] < 1 || (p[3] && d[2] % 64)) return hipErrorInvalidValue;
-        RUN(embed, dim3(blocks(d[2]), d[0]), 256, i32(0), b(1), p[2], d[1], d[2], d[3],
+        dim3 grid = RowsX ? dim3(d[0], blocks(d[2])) : dim3(blocks(d[2]), d[0]);
+        RUN(embed<RowsX>, grid, 256, i32(0), b(1), p[2], d[1], d[2], d[3],
             static_cast<__half *>(p[3]), static_cast<__half *>(p[4]));
     } else if (is("rmsnorm_bf16")) {
         if (d[0] < 1 || d[1] < 1 || !p[0] || !p[2] || !f || !(f[0] > 0))
             return hipErrorInvalidValue;
+        if (Fast && !d[2] && !d[3] && !d[4] && p[1] && !p[3] &&
+            aligned4(p[0],p[1],p[2]) && !(d[1] % 8) && d[1] <= 4096) {
+            if (d[1] <= 2048) {
+                RUN(norm_vec<1>, d[0], 256, vec(0), vec(1), vec(2), f[0], d[1]/8);
+            } else {
+                RUN(norm_vec<2>, d[0], 256, vec(0), vec(1), vec(2), f[0], d[1]/8);
+            }
+            return hipSuccess;
+        }
         RUN(norm, d[0], 256, p[0], p[1], p[2], p[3], d[1], f[0], d[2], d[3], d[4]);
     } else if (is("silu_mul_bf16")) {
         if (d[0] < 1 || !p[0] || !p[1] || !p[2]) return hipErrorInvalidValue;
+        if (Fast && !d[1] && !d[2] && !(d[0] % 8) && aligned4(p[0],p[1],p[2])) {
+            RUN(silu_mul_vec, blocks(d[0]/8), 256, vec(0), vec(1), vec(2), d[0]/8);
+            return hipSuccess;
+        }
         RUN(silu_mul, blocks(d[0]), 256, p[0], p[1], p[2], d[0], d[1], d[2]);
-    } else if (is("qk_norm_rope_kv_bf16") || is("gqa_decode_attn_bf16")) {
+    } else if (is("qk_norm_rope_kv_bf16") || is("gqa_decode_attn_bf16") ||
+               (Fast && is("gqa_prefill_attn_bf16"))) {
         bool rope = is("qk_norm_rope_kv_bf16");
         Context ctx{d[1], d[2], d[3], d[5], d[6], i32(rope ? 7 : 4)};
         if (!basic() || ctx.heads < 1 || ctx.kv < 1 || ctx.heads % ctx.kv ||
@@ -500,21 +882,28 @@ int launch_transformer(const char *op, hipStream_t stream, void **p, const int *
             (!ctx.cursor && (ctx.base < 0 || ctx.base > ctx.capacity - ctx.tokens)))
             return hipErrorInvalidValue;
         int m = d[0] * d[1];
-        if (!rope) return launch_attention(stream, p, ctx, m, d[7]);
+        if (!rope) return launch_attention<Fast>(stream, p, ctx, m, d[7], is("gqa_prefill_attn_bf16"));
         if (!p[5] || !p[6] || !f || !(f[0] > 0) || ((p[3] || p[4]) && !(f[1] > 0)))
             return hipErrorInvalidValue;
-        RUN(rotate, dim3(ctx.heads + ctx.kv, m), 64, b(0), b(1), b(2), b(3), b(4),
+        dim3 grid = RowsX ? dim3(m, ctx.heads + ctx.kv) : dim3(ctx.heads + ctx.kv, m);
+        RUN(rotate<RowsX>, grid, 64, b(0), b(1), b(2), b(3), b(4),
             b(5), b(6), ctx, f[0], f[1]);
     } else if (is("moe_router_topk") || is("moe_bf16_decode")) {
         if (!basic() || d[1] > 128 || d[2] < 1 || d[2] > 8 || d[2] > d[1] ||
             d[3] < 1 || d[3] % 64 || !p[3] || !aligned4(p[0])) return hipErrorInvalidValue;
         if (is("moe_bf16_decode")) {
-            if (d[5] == 1) return launch_experts<true>(stream, p, d);
-            if (d[5] == 0) return launch_experts<false>(stream, p, d);
+            if (d[5] == 1) return launch_experts<true, Fast>(stream, p, d);
+            if (d[5] == 0) return launch_experts<false, false>(stream, p, d);
             return hipErrorInvalidValue;
         }
         if (!aligned4(p[1]) || (p[4] && (!p[5] || d[0] > 8 || d[5] < 1 || d[6] < 0)))
             return hipErrorInvalidValue;
+        if (Fast && p[6] && d[0] <= 65535) {
+            RUN(router_scores, dim3(blocks(d[1],4), d[0]), 64, b(0), vec(1), fp(6), d[1], d[3]);
+            RUN(router_select, d[0], 64, fp(6), i32(2), fp(3), d[1], d[2], d[4],
+                i32(4), i32(5), d[5], d[6]);
+            return hipSuccess;
+        }
         RUN(router, d[0], 256, b(0), static_cast<uint4 *>(p[1]), i32(2), fp(3),
             d[1], d[2], d[3], d[4], i32(4), i32(5), d[5], d[6]);
     } else if (is("argmax_advance")) {

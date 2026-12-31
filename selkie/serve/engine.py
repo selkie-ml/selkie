@@ -167,6 +167,90 @@ def _validate_sampling(temperature, top_p, top_k):
         raise ValueError("top_k must be a non-negative integer")
 
 
+def _radix_order(keys):
+    # Stable 16-bit radix passes, least significant first.
+    digits = keys.view(np.uint16).reshape(keys.size, -1).T
+    return np.lexsort(digits if np.little_endian else digits[::-1])
+
+
+def _ordered_head(weights):
+    if weights.size < 256:
+        order = np.argsort(-weights, kind="stable")
+        return order, weights[order]
+
+    # Nonnegative doubles sort in unsigned bit order. Try two radix passes
+    # over the most significant varying bits. Equal probabilities always
+    # have equal keys. Any collision that disturbed the exact order shows
+    # up as an adjacent increase, in which case sort on all 64 bits.
+    bits = weights.view(np.uint64)
+    offsets = bits.max() - bits  # Descending without reversing ties.
+    offsets >>= max(0, int(offsets.max()).bit_length() - 32)
+    order = _radix_order(offsets.astype(np.uint32))
+    ordered = weights[order]
+    if (ordered[1:] > ordered[:-1]).any():
+        order = _radix_order(~bits)
+        ordered = weights[order]
+    return order, ordered
+
+
+def _nucleus(probs, top_p):
+    """Return stable indices and probabilities through the first crossing."""
+    if probs.size >= 4096 and probs.dtype == np.float64:
+        # Estimate the discardable tail from a small strided sample. Leave
+        # 15% margin and cap the threshold at the mean for very peaked rows.
+        # This estimate only determines how many candidates we try sorting.
+        stride = 128
+        sample = np.sort(probs[::stride])
+        tail = 1. - float(top_p)
+        boundary = np.searchsorted(sample.cumsum(), .85 * tail / stride)
+        cutoff = 1. / probs.size
+        if boundary < sample.size:
+            cutoff = min(cutoff, sample[boundary])
+        head = np.flatnonzero(probs >= cutoff)
+        weights = probs[head]
+        if weights.sum() < top_p:
+            # Even if every excluded entry were at this threshold, their
+            # total mass could not exceed the tail budget in exact arithmetic.
+            head = np.flatnonzero(probs >= tail / probs.size)
+            weights = probs[head]
+        if 0 < head.size < probs.size:
+            # >= admits complete ties and flatnonzero keeps their input order.
+            order, ordered = _ordered_head(weights)
+            crossing = np.searchsorted(ordered.cumsum(), top_p)
+            if crossing < order.size:
+                return head[order[:crossing + 1]], ordered[:crossing + 1]
+            # Only the ordered FP64 cumsum can certify the crossing.
+    order = np.argsort(-probs, kind="stable")
+    ordered = probs[order]
+    stop = np.searchsorted(ordered.cumsum(), top_p) + 1
+    return order[:stop], ordered[:stop]
+
+
+def _distribution(values, temperature, top_p, top_k):
+    ids = None
+    if 0 < top_k < values.size:
+        ids = np.argpartition(values, -top_k)[-top_k:]
+        values = values[ids]
+    with np.errstate(over="ignore", under="ignore"):
+        if values.dtype == np.float32:
+            # All FP32 values are exactly representable in FP64. Widen
+            # during subtraction instead of writing a separate cast buffer.
+            probs = np.subtract(values, values.max(), dtype=np.float64)
+        else:
+            probs = values.astype(np.float64)
+            probs -= probs.max()
+        if type(temperature) not in (int, float) or temperature != 1:
+            # Preserve NumPy's promotion rules for extended precision scalars.
+            probs = probs / temperature
+        np.exp(probs, out=probs)
+    probs /= probs.sum()
+    if top_p < 1:
+        keep, probs = _nucleus(probs, top_p)
+        ids = keep if ids is None else ids[keep]
+        probs /= probs.sum()
+    return ids, probs
+
+
 def sample_next_token(logits: np.ndarray, *, temperature: float = 0.0, top_p: float = 1.0,
                       top_k: int = 0, rng: np.random.Generator | None = None) -> int:
     """Sample a single row, retaining the token that crosses the nucleus threshold."""
@@ -176,20 +260,7 @@ def sample_next_token(logits: np.ndarray, *, temperature: float = 0.0, top_p: fl
         raise ValueError("logits must be a nonempty vector of finite values")
     if temperature == 0 or top_k == 1:
         return int(values.argmax())
-    ids = None
-    if 0 < top_k < values.size:
-        ids = np.argpartition(values, -top_k)[-top_k:]
-        values = values[ids]
-    values = values.astype(np.float64)
-    with np.errstate(over="ignore", under="ignore"):
-        probs = np.exp((values - values.max()) / temperature)
-    probs /= probs.sum()
-    if top_p < 1:
-        order = np.argsort(-probs, kind="stable")
-        keep = order[:np.searchsorted(np.cumsum(probs[order]), top_p) + 1]
-        ids = keep if ids is None else ids[keep]
-        probs = probs[keep]
-        probs /= probs.sum()
+    ids, probs = _distribution(values, temperature, top_p, top_k)
     rng = np.random.default_rng() if rng is None else rng
     index = rng.choice(probs.size, p=probs)
     return int(index if ids is None else ids[index])
@@ -226,7 +297,14 @@ class _StopBuffer:
 
 
 class LogitsEngine:
-    """A backend owns one episode from first next() through generator close()."""
+    """A backend owns one episode from first next() through generator close().
+
+    Optionally implement step_greedy_token(prompt_ids, cancel_event) as a
+    Generator[int, int, None] with the same protocol as _logits. On send(None)
+    prefill the prompt and yield the lowest argmax ID over the tokenizer
+    vocabulary. Subsequent sends supply the previous token. Check cancellation
+    during long operations and release episode resources in a finally block.
+    """
     _default_seed = None
 
     def __init__(self, tokenizer, model_path, *, backend, quant, max_model_len,
@@ -262,6 +340,12 @@ class LogitsEngine:
         if limit == 0:
             yield TokenEvent(None, "", "length", count, 0)
             return
+        _validate_sampling(request.temperature, request.top_p, request.top_k)
+        greedy = request.temperature == 0 or request.top_k == 1
+        burst = getattr(self, "_greedy_stream", None) if greedy and not request.stop_strings else None
+        use_burst = callable(burst)
+        step = getattr(self, "step_greedy_token", None) if greedy and not use_burst else None
+        on_device = callable(step)
         stops = set(request.stop_token_ids)
         if not request.ignore_eos:
             stops.update(self.info.eos_token_ids)
@@ -270,33 +354,34 @@ class LogitsEngine:
         seed = self._default_seed if request.seed is None else request.seed
         if seed is not None:
             seed %= 1 << 64
-        rng = np.random.default_rng(seed)
+        rng = None if greedy else np.random.default_rng(seed)
         start = time.perf_counter()
         token = None
-        burst = getattr(self, "_greedy_stream", None)
-        greedy = (burst is not None and not request.stop_strings
-                  and (request.temperature == 0 or request.top_k == 1))
-        if greedy:
-            _validate_sampling(request.temperature, request.top_p, request.top_k)
-        stream = (burst(prompt, max_tokens=limit, stop_token_ids=tuple(stops), cancel_event=cancel)
-                  if greedy else self._logits(prompt, cancel))
+        if use_burst:
+            stream = burst(prompt, max_tokens=limit, stop_token_ids=tuple(stops), cancel_event=cancel)
+        elif on_device:
+            stream = step(prompt, cancel)
+        else:
+            stream = self._logits(prompt, cancel)
         with closing(stream) as episode:
             for number in range(1, limit + 1):
                 if cancel.is_set():
                     return
                 try:
-                    if greedy:
-                        token = next(episode)
-                    else:
-                        logits = episode.send(token)
+                    result = next(episode) if use_burst else episode.send(token)
                 except StopIteration as exc:
                     if cancel.is_set():
                         return
-                    raise EngineError("Decoder ended without logits") from exc
+                    raise EngineError("Decoder ended without a token" if (use_burst or on_device)
+                                      else "Decoder ended without logits") from exc
                 if cancel.is_set():
                     return
-                if not greedy:
-                    token = sample_next_token(logits[:self.info.vocab_size], temperature=request.temperature,
+                if use_burst or on_device:
+                    if type(result) is not int or not 0 <= result < self.info.vocab_size:
+                        raise EngineError("Decoder returned an invalid greedy token")
+                    token = result
+                else:
+                    token = sample_next_token(result[:self.info.vocab_size], temperature=request.temperature,
                                               top_p=request.top_p, top_k=request.top_k, rng=rng)
                 elapsed = (time.perf_counter() - start) * 1000
                 if number == 1:

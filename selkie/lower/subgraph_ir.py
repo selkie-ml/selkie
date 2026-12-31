@@ -17,6 +17,7 @@ from typing import ClassVar
 
 import numpy as np
 
+from ..algebra.layout import LayoutView
 from ..numeric import bf16_fence_np, swar_e4m3fn_pack, swar_e4m3fn_unpack
 from ..numcheck.types import AtomicPolicy, CaseSpec
 
@@ -181,6 +182,7 @@ class Load:
     broadcast_from: str = ""
     layout: str = "row_major"
     codec: CodecPackLayout | None = None
+    view: LayoutView | None = None
 
     def __post_init__(self):
         if self.index and self.gather_index and self.index != self.gather_index:
@@ -283,6 +285,7 @@ class Store:
     active_mask: bool = True
     codec: CodecPackLayout | None = None
     layout: str = "row_major"
+    view: LayoutView | None = None
 
 
 Node = Load | Elementwise | EpilogueHook | RowOrBlockReduce | QuantDequant | Store
@@ -314,21 +317,69 @@ _REDUCE = ("sum", "max", "min", "sum_sq", "mean", "dot", "argmax", "topk",
            "lse", "softmax", "prefix_scan", "expert_runs")
 
 
+def _physical_dims(t, d):
+    """Extents in address units, including the high padding nibble on odd rows."""
+    shape = tuple(d[a] for a in t.axes)
+    if t.dtype in _PACKED:
+        if not shape:
+            raise ValueError("packed storage requires a row width")
+        shape = (*shape[:-1], shape[-1] + shape[-1] % 2)
+    return shape
+
+
+def _validate_view(n, axes, d):
+    t, view = n.tensor, n.view
+    if not isinstance(view, LayoutView) or n.index:
+        raise ValueError("invalid or indexed layout view")
+    base = view.base_layout
+    bits = 16 if t.dtype == "bf16" else np.dtype(_TYPES[t.dtype]).itemsize * 8
+    if t.dtype in _PACKED:
+        bits = 4
+    storage = _physical_dims(t, d)
+    if base.unit_bits != bits or view.storage_bits > prod(storage) * bits:
+        raise ValueError("view address unit or storage mismatch")
+    dims = tuple(d[a] for a in axes)
+    # A static panel table exposes just the populated prefix of its
+    # (panel, lane, column) domain. The row guard excludes padding.
+    mapped = t.axes.startswith("m")
+    panel = (isinstance(n, Load) and not mapped and len(dims) == 2
+             and view.logical.dims == ((dims[0] + 63) // 64, 64, dims[1])
+             and base.stride.steps == (64 * dims[1], 1, 64))
+    if not panel and dims != view.logical.dims:
+        raise ValueError("view shape mismatch")
+    if isinstance(n, Store):
+        if n.flatten or t.dtype in _PACKED:
+            raise ValueError("flattened or packed view stores unsupported")
+        if not view.is_injective():
+            raise ValueError("store view must be injective")
+    if mapped and (not axes.startswith("m") or (d["m"] > 1 and base.stride.steps[0] != prod(storage[1:]))):
+        raise ValueError("invalid dynamic row stride")
+    if axes.startswith("m") and not panel and base.stride.steps[0] and not view.is_row_isolated():
+        raise ValueError("view must isolate dynamic rows")
+
+
 def _load_axes(n, d):
     src = n.tensor.axes
     axes = n.axes if n.axes is not None else ("m" + src[1:] if n.index else src)
     if set(axes) - d.keys() or not _ints(n.offset, *n.strides, minimum=0):
         raise ValueError("invalid load view")
+    if n.tensor.dtype in _PACKED and (axes in ("", "m") or src in ("", "m")):
+        raise ValueError("packed loads require a distinct feature axis")
+    if n.view is not None:
+        if n.strides or n.offset or n.broadcast_from:
+            raise ValueError("conflicting load view addressing")
+        _validate_view(n, axes, d)
+        return axes
     if n.broadcast_from:
         if (n.broadcast_from != src or set(src) - set(axes)
                 or n.index or n.strides or n.offset):
             raise ValueError("invalid broadcast")
         return axes
-    if n.tensor.dtype in _PACKED and (n.strides or n.offset or axes != src):
-        raise ValueError("packed views require whole rows")
+    if n.tensor.dtype in _PACKED and n.index:
+        raise ValueError("indexed packed loads unsupported")
     if not n.strides and not n.index and axes != src:
         raise ValueError("renamed axes require an explicit view or broadcast")
-    shape = tuple(d[a] for a in src)
+    shape = _physical_dims(n.tensor, d)
     st = n.strides or strides(shape)
     if len(st) != len(axes):
         raise ValueError("inconsistent load strides")
@@ -445,6 +496,19 @@ class SubgraphProgram:
     reduction_type: ClassVar = ReductionStage
     dependencies: ClassVar = staticmethod(inputs)
 
+    def expert_bound(self, src):
+        """Only an SSA selection index proves a bounded expert domain.
+
+        A loaded i32 tensor has no such guarantee, regardless of its name
+        or the dimensions of other tensors in the program.
+        """
+        for op in self.ops:
+            if isinstance(op, RowOrBlockReduce) and (
+                    (op.op == "topk" and op.indices == src)
+                    or (op.op == "argmax" and op.out == src)):
+                return dict(self.dims)[op.axis]
+        return None
+
     def __post_init__(self):
         dims = _pairs(self.dims)
         ops = tuple(self.ops)
@@ -463,6 +527,11 @@ class SubgraphProgram:
         data["axes"] = sorted(self.axes)
         for node, op in zip(data["ops"], self.ops):
             node["kind"] = op.kind.value
+            if isinstance(op, (Load, Store)):
+                if op.view is None:
+                    del node["view"]
+                else:
+                    node["view"] = op.view.to_dict()
         return sha256(json.dumps(data, sort_keys=True, separators=(",", ":"),
                                  allow_nan=False).encode()).hexdigest()
 
@@ -476,7 +545,7 @@ class SubgraphProgram:
         for s in self.stages:
             if not isinstance(s, StageSpec) or s.barrier_guarded is not True:
                 raise ValueError("dynamic rows require a uniform barrier guard")
-            if (s.stage_id in seen or s.kind not in ("fused", "split_partials", "split_merge",
+            if (s.stage_id in seen or s.kind not in ("fused", "split_partials", "split_merge", "histogram",
                                                      "topk_select", "scatter_runs")
                     or not _ints(s.stage_id, s.shared_bytes, s.vmem_bytes, s.register_estimate,
                                                 minimum=0)
@@ -536,10 +605,13 @@ class SubgraphProgram:
                     src = values[n.src]
                     if n.active_mask is not True:
                         raise ValueError("uniform active row mask required")
+                    if n.view is not None:
+                        _validate_view(n, src.axes, d)
                     if (t.name in buffers or not src.axes.startswith("m") or not t.axes
                             or t.axes.startswith("m") == bool(n.index)
-                            or (t.dtype != src.dtype and (t.dtype not in _FLOAT or src.dtype not in _FLOAT))
-                            or (src.axes[1:] != t.axes[1:] and not n.flatten)
+                            or (t.dtype != src.dtype and (t.dtype not in _FLOAT or src.dtype not in _FLOAT))):
+                        raise ValueError(f"incompatible store layout, dtype or alias {t.name}")
+                    if n.view is None and ((src.axes[1:] != t.axes[1:] and not n.flatten)
                             or prod(d[a] for a in src.axes[1:]) != prod(d[a] for a in t.axes[1:])
                             or (t.dtype in _PACKED and src.axes[-1] != t.axes[-1])):
                         raise ValueError(f"incompatible store layout, dtype or alias {t.name}")
@@ -778,12 +850,17 @@ def _check_index(index, limit):
         raise ValueError("row or gather index out of bounds")
 
 
+def _view_indices(view, count):
+    bits = view.base_layout.unit_bits
+    return np.fromiter((view.bit_offset(i) // bits for i in range(count)), np.intp, count)
+
+
 def _load(n, data, env, a, d, full):
     t = n.tensor
     x = np.asarray(data[t.name])
     if x.shape != _shape(t.axes, full, t.dtype):
         raise ValueError(f"incorrect shape for {t.name}")
-    if t.axes.startswith("m"):
+    if t.axes.startswith("m") and n.view is None:
         x = x[:d["m"]]
     if n.index:
         idx = env[n.index]
@@ -792,6 +869,17 @@ def _load(n, data, env, a, d, full):
     if t.dtype == "i32" and (x.dtype.kind not in "iu" or np.any((x < -2**31) | (x >= 2**31))):
         raise ValueError("invalid integer indices")
     x = _storage(x, t.dtype)
+    if n.view is not None or (t.dtype in _PACKED and (n.strides or n.offset)):
+        shape = _shape(a, d)
+        if n.view is not None:
+            idx = _view_indices(n.view, prod(shape)).reshape(shape)
+        else:
+            st = n.strides or strides(_physical_dims(t, full))
+            idx = n.offset + sum(c * s for c, s in zip(np.indices(shape, sparse=True), st))
+        if t.dtype in _PACKED:
+            codes = (x.ravel()[idx >> 1] >> (4 * (idx & 1))) & 15
+            return pack_nvfp4_nibbles(codes)
+        return x.ravel()[idx]
     if n.broadcast_from:
         return np.broadcast_to(_align(x, t.axes, a), _shape(a, d))
     if not n.offset and not n.strides and (n.axes is None or t.axes == a):
@@ -806,6 +894,10 @@ def _store(n, env, m, full):
     t = n.tensor
     shape = _shape(t.axes, full, t.dtype)
     out = np.zeros(shape, _TYPES[t.dtype])
+    if n.view is not None:
+        src = _storage(env[n.src], t.dtype).ravel()
+        out.ravel()[_view_indices(n.view, src.size)] = src
+        return out
     rows = slice(0, m)
     if n.index:
         rows = env[n.index]

@@ -19,6 +19,7 @@ from ..model_sim import (
 )
 from ..ops import OpKind
 from ..regions import View
+from ..verifier_core import _verification_scope
 from ..schedule import schedule_arch, schedule_backend
 from ..verifier import (
     derive_commit_bindings, verify_static_isolation, verify_codec_provenance_overlay, verify_speculative_pair,
@@ -501,6 +502,7 @@ def _cuda_deployment_storage(physical):
     return (*spans, *activations), clears, rcb
 
 
+@_verification_scope
 def lower_overlay_to_target(model, overlay, profile_or_hw, *, ctx=2048, registry=None) -> TargetLoweringReport:
     profile = resolve_profile(profile_or_hw)
     verify_deployment_overlay(model, overlay, profile, registry=registry)

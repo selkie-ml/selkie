@@ -177,7 +177,8 @@ def build(read=source):
 
 
 def script(
-    tag, mode, variant=0, abba=False, write_table=False, *, abba_pair=None, models=MODELS, codecs=CODECS
+    tag, mode, variant=0, abba=False, write_table=False, *, abba_pair=None, models=MODELS, codecs=CODECS,
+    lm_head_bf16=False, include_8k1k=False,
 ):
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", tag) or mode not in MODES:
         raise ValueError("invalid remote parameters")
@@ -190,6 +191,11 @@ def script(
         args += ["--abba-pair", ",".join(map(str, variants))]
     if mode == "real-models":
         args += ["--models", ",".join(models), "--codecs", ",".join(codecs)]
+    if mode == "pass4-cert":
+        if lm_head_bf16:
+            args.append("--lm-head-bf16")
+        if include_8k1k:
+            args.append("--include-8k1k")
     if write_table:
         args += ["--write-table", "receipts/" + TABLE]
     return r"""
@@ -301,6 +307,7 @@ def main(argv=None):
     body = script(
         args.tag, args.mode, args.variant, args.abba, bool(args.write_table),
         abba_pair=args.abba_pair, models=args.models, codecs=args.codecs,
+        lm_head_bf16=args.lm_head_bf16, include_8k1k=args.include_8k1k,
     )
     if args.dry_run:
         print(json.dumps(audit))

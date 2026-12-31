@@ -64,7 +64,7 @@ __global__ void tick(uint32_t* value) { *value += 1; }
 
 extern "C" int tiny(hipStream_t stream, uint32_t* value, int count) {
     for (int i = 0; i < count; ++i) {
-        tick<<<1, 1, 0, stream>>>(value);
+        hipLaunchKernelGGL(tick, 1, 1, 0, stream, value);
         HIP_CHECK(hipGetLastError());
     }
     return 0;
@@ -134,11 +134,11 @@ template<Access mode>
 int run_bw(hipStream_t stream, uint4* a, uint4* b, uint4* out, unsigned n,
            unsigned grid, unsigned* errors, int count) {
     if (count == 0) {
-        stream_bw<mode, true><<<grid, 256, 0, stream>>>(a, b, out, n, errors);
+        hipLaunchKernelGGL((stream_bw<mode, true>), grid, 256, 0, stream, a, b, out, n, errors);
         HIP_CHECK(hipGetLastError());
     }
     for (int i = 0; i < count; ++i) {
-        stream_bw<mode, false><<<grid, 256, 0, stream>>>(a, b, out, n, errors);
+        hipLaunchKernelGGL((stream_bw<mode, false>), grid, 256, 0, stream, a, b, out, n, errors);
         HIP_CHECK(hipGetLastError());
     }
     return 0;
@@ -358,16 +358,16 @@ extern "C" int serve_op(const char* op, hipStream_t stream, void** ptrs, const i
     std::memcpy(a.f, params, sizeof(a.f));
     if (count <= 0 || dims[0] < 1) return hipErrorInvalidValue;
     if (!std::strcmp(op, "dense") || !std::strcmp(op, "dot")) {
-        row_dot<<<count, 64, 0, stream>>>(a, !std::strcmp(op, "dense"));
+        hipLaunchKernelGGL(row_dot, count, 64, 0, stream, a, !std::strcmp(op, "dense"));
     } else if (!std::strcmp(op, "select")) {
-        select_rows<<<count, 256, 0, stream>>>(a);
+        hipLaunchKernelGGL(select_rows, count, 256, 0, stream, a);
     } else if (!std::strcmp(op, "accept")) {
-        accept_prefix<<<1, 1, 0, stream>>>(a);
+        hipLaunchKernelGGL(accept_prefix, 1, 1, 0, stream, a);
     } else if (!std::strcmp(op, "commit")) {
-        commit_rows<<<(count + 255) / 256, 256, 0, stream>>>(a, count);
+        hipLaunchKernelGGL(commit_rows, (count + 255) / 256, 256, 0, stream, a, count);
     } else if (!std::strcmp(op, "table")) {
-        init_table<<<(count + 255) / 256, 256, 0, stream>>>(
-            static_cast<uint16_t*>(ptrs[0]), dims[0], count);
+        hipLaunchKernelGGL(init_table, (count + 255) / 256, 256, 0, stream,
+                           static_cast<uint16_t*>(ptrs[0]), dims[0], count);
     } else {
         constexpr const char* names[] = {
             "embed", "split", "sigmoid", "mul", "signed_sqrt", "swiglu", "tile", "inject",
@@ -380,7 +380,7 @@ extern "C" int serve_op(const char* op, hipStream_t stream, void** ptrs, const i
             ++mode;
         }
         if (mode > CopyRow) return hipErrorInvalidValue;
-        pointwise<<<(count + 255) / 256, 256, 0, stream>>>(a, mode, count);
+        hipLaunchKernelGGL(pointwise, (count + 255) / 256, 256, 0, stream, a, mode, count);
     }
     HIP_CHECK(hipGetLastError());
     return 0;

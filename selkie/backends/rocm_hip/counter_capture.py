@@ -10,6 +10,7 @@ from tempfile import mkdtemp
 
 from selkie.counters import normalize_record
 
+STALL_PMC = ("SQ_INSTS_VALU", "SQ_WAIT_INST_LDS", "SQ_WAIT_INST_VMEM")
 PMC = (
     "SQ_WAVES",
     "SQ_INSTS_MFMA",
@@ -51,6 +52,7 @@ def _sdk_rows(process):
             **info,
             "kernel_name": kernels[info["kernel_id"]],
             "vgpr_count": callback.get("arch_vgpr_count"),
+            "accum_vgpr_count": callback.get("accum_vgpr_count", info.get("accum_vgpr_count")),
         }
         for metric in callback["records"]:
             name = counters[_handle(metric["counter_id"])]
@@ -111,7 +113,12 @@ def _record(row, raw, capture_mode):
     # Instruction density is a proxy for tensor activity.
     density = pct(mfma, get("SQ_BUSY_CU_CYCLES", "GRBM_COUNT"))
     conflicts = get("SQ_LDS_BANK_CONFLICT", "SQ_LDS_ADDR_CONFLICT")
-    regs = row.get("vgpr_count")
+    regs = row.get("vgpr_count", row.get("arch_vgpr_count"))
+    # Preserve reported resource counts once per dispatch, even in long CSV.
+    resources = {}
+    for key in ("accum_vgpr_count", "agpr_count", "private_segment_size", "scratch_size"):
+        if row.get(key) not in (None, "N/A"):
+            resources[key.upper()] = int(row[key])
     cycles = get("GRBM_COUNT")
 
     # The SDK counts work items. The shared schema counts workgroups.
@@ -142,7 +149,7 @@ def _record(row, raw, capture_mode):
         dram_write_gbs=None if write is None else write / (1000 * us),
         smem_bank_conflict_pct=pct(conflicts, get("SQ_INSTS_LDS")),
         tensor_unit_pct=density,
-        extra_vendor_metrics=tuple(sorted(raw.items())),
+        extra_vendor_metrics=tuple(sorted({**resources, **raw}.items())),
     )
 
 
@@ -230,11 +237,14 @@ def _pass(bench, kernel, out, variant, iters, counters):
         for path in sorted(run.rglob("*counter_collection.csv"))
         for record in parse_rocprof_csv(path, capture_mode="hot_isolated_invalid")
     )
-    if not records or not any(r.extra_vendor_metrics for r in records):
+    requested = {counter.upper() for counter in counters}
+    if not any(name.upper() in requested for r in records for name, _ in r.extra_vendor_metrics):
         raise RuntimeError("rocprofv3 returned no counter measurements")
     # The executable issues one warm-up followed by exactly these dispatches.
     # Discard initialization kernels and the warm-up but retain all raw CSVs.
     per_step = {"cascade": 2, "cascade_prefetch": 2, "deltanet": 2, "moe": 3}.get(kernel, 1)
+    if kernel.endswith("_streamk"):
+        per_step = 3  # Both profile sizes launch a DP prefix, Stream-K tail and reduction.
     return records[-iters * per_step :]
 
 
@@ -247,7 +257,10 @@ def run_rocprof_capture(bench, kernel, out_dir, variant=0, iters=3):
         raise ValueError("invalid variant or iterations")
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    suffix = {"bf16_gemm": "BF16", "fp8_gemm": "F8", "i8_gemm": "I8"}.get(kernel)
+    kind = kernel.removeprefix("p3_").split("_gemm")[0]
+    suffix = {"bf16": "BF16", "fp8": "F8", "i8": "I8"}.get(kind)
+    if kernel.startswith(("q4_bf16_", "bf16_lmhead_")) and not kernel.endswith("_vec"):
+        suffix = "BF16"
     matrix = () if not suffix else ("SQ_INSTS_VALU_MFMA_" + suffix,)
     fallback = tuple("TCC_EA0_WRREQ" if c == "WRITE_SIZE" else c for c in PMC)
     for group in (PMC, fallback):
@@ -262,6 +275,17 @@ def run_rocprof_capture(bench, kernel, out_dir, variant=0, iters=3):
         ("FETCH_SIZE", "TCC_EA0_WRREQ", "TCC_EA0_RDREQ"),
     )
     return tuple(record for group in groups for record in _pass(bench, kernel, out, variant, iters, group))
+
+
+def capture_with_stalls(bench, kernel, out_dir, variant=2, iters=3):
+    """Isolate optional counters so an unsupported name cannot drop the main pass."""
+    records = list(run_rocprof_capture(bench, kernel, out_dir, variant, iters))
+    for counter in STALL_PMC:
+        try:
+            records.extend(_pass(bench, kernel, Path(out_dir), variant, iters, (counter,)))
+        except (subprocess.CalledProcessError, RuntimeError):
+            continue
+    return tuple(records)
 
 
 def diagnose_rocm_counters(records, profile):

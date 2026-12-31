@@ -132,6 +132,7 @@ class CudaGraphNode:
     conditional: BoundedConditional | None = field(default=None, repr=False)
     # Pointer factories need the renamed scratch offsets on optimized tapes.
     bindings: tuple[BufferBinding, ...] = field(default=(), repr=False)
+    device_flag: tuple[int, int] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -647,6 +648,40 @@ def emit_cuda_subgraph(program, target=None):
     return emit_cuda(program, "cuda" if target is None else target)
 
 
+def _device_flags(plan):
+    """Bind a compact IF to the classifier's flag, never to the private latch."""
+    published, flags = {}, {}
+    kernels = {k.kernel_id: k for k in plan.kernels}
+    for epoch in plan.epochs:
+        for op in epoch.ops:
+            if not isinstance(op, LaunchNode):
+                slot = op.slot_id if hasattr(op, "slot_id") else op.dst_slot
+                published.pop(slot, None)
+                continue
+            kernel = kernels[op.kernel_id]
+            effects = BufferEffects()
+            for binding in op.bindings:
+                effects.add_binding(plan.slots[binding.slot_id], binding)
+            c = op.conditional
+            if c and c.predicate == "device_counter":
+                owner = kernel.run_owner
+                layout = kernel.source_key.rsplit(":", 1)[0]
+                candidates = [slot for slot in published if published[slot] == layout
+                              and any(lo == 0 and hi >= 24 for lo, hi in effects.reads.get(slot, ()))]
+                if (c.kind != "IF" or c.first_row != 0 or owner not in (0, 1)
+                        or len(candidates) != 1):
+                    raise ValueError("device_counter requires a classified compact table and run owner")
+                flags[op.op_id] = (candidates[0], 16 + 4 * owner)
+            for slot, spans in effects.writes.items():
+                if any(lo < 24 for lo, hi in spans):
+                    published.pop(slot, None)
+                    if (kernel.classify_cutoff is not None and kernel.source_key.startswith("compact-v1:")
+                            and plan.slots[slot].name == "compact_tiles"
+                            and any(lo == 0 and hi >= 24 for lo, hi in spans)):
+                        published[slot] = kernel.source_key.rsplit(":", 1)[0]
+    return flags
+
+
 def build_cuda_graph_plan(plan, *, arch="sm89", bucket_m=None, pdl_overlap=False, pdl_raw: bool = False,
                           flash_splits: int | None = None,
                           causal_windows: Mapping[str, WorkWindow] | None = None,
@@ -657,6 +692,7 @@ def build_cuda_graph_plan(plan, *, arch="sm89", bucket_m=None, pdl_overlap=False
 
     if type(pdl_overlap) is not bool or type(pdl_raw) is not bool:
         raise ValueError("expected boolean PDL flags")
+    arch = arch.replace("sm_", "sm") if isinstance(arch, str) else arch
     deployment = deployment_storage = None
     if isinstance(plan, TargetLoweringReport):
         deployment = plan.cuda_launches
@@ -680,6 +716,7 @@ def build_cuda_graph_plan(plan, *, arch="sm89", bucket_m=None, pdl_overlap=False
         fingerprint = profile.key.fingerprint_sha256()
     tape = isinstance(plan, ExecutionPlan)
     artifacts = {}
+    device_flags = {}
     if tape:
         verify_execution_plan(plan, profile=profile)
         if schedule_dag_opt:
@@ -692,6 +729,7 @@ def build_cuda_graph_plan(plan, *, arch="sm89", bucket_m=None, pdl_overlap=False
         if any(getattr(op, "conditional", None) for e in plan.epochs for op in e.ops):
             if pdl_overlap or pdl_raw or pdl_proofs or causal_windows:
                 raise ValueError("conditional graph cannot use PDL or external work windows")
+            device_flags = _device_flags(plan)
     proofs = _proofs(plan, pdl_proofs)
     if proofs and (not explicit_dag or not pdl_overlap):
         raise ValueError("PDL proofs require explicit DAG and overlap")
@@ -853,6 +891,7 @@ def build_cuda_graph_plan(plan, *, arch="sm89", bucket_m=None, pdl_overlap=False
                                      src_slot=getattr(op, "src_slot", None), causal_guard=guard,
                                      cuda=artifacts.get(kernel),
                                      conditional=op.conditional if tape else None,
+                                     device_flag=device_flags.get(label),
                                      bindings=op.bindings if tape and schedule_dag_opt else ())
             if profile is not None and node.kind == kind.KERNEL:
                 verify_cuda_geometry(node.grid, node.threads, node.shared_bytes, profile)
@@ -1038,7 +1077,7 @@ def _host_views(plan, supplied):
 
 
 class MockCudaGraphDriver:
-    """One explicit, synchronously replayed graph. Timings are synthetic."""
+    """One explicit graph. Timings are synthetic and queued work drains at wait."""
 
     def __init__(self, *, inject_wipe_fault=False):
         self.inject_wipe_fault = inject_wipe_fault
@@ -1054,6 +1093,7 @@ class MockCudaGraphDriver:
         self.active = True
         self.ready = False
         self.nodes, self.edges = [], []
+        self._pending = []
         self.executed_causal_guards.clear()
         self.recaptures = self.exec_updates = self.offset = 0
         for slot, _, size in plan.wipe_spans:
@@ -1087,14 +1127,34 @@ class MockCudaGraphDriver:
             self.offset = offset
             self.exec_updates += 1
 
+    def enqueue(self, rcb):
+        if not self.ready or len(self._pending) >= 4:
+            raise RuntimeError("no free staging row")
+        self._pending.append(bytearray(rcb))
+
+    def wait(self):
+        if not self._pending:
+            raise RuntimeError("no queued rounds")
+        for rcb in self._pending:
+            self._replay(bytes(rcb))
+            rcb[:] = bytes(_RCB_BYTES)
+        self._pending.clear()
+
     def launch(self, rcb):
+        return self._replay(rcb)
+
+    def _replay(self, rcb):
         if not self.ready:
             raise RuntimeError("no executable graph")
         for node in self.nodes:
             if node.kind == CudaGraphNodeKind.KERNEL:
                 if node.conditional is not None:
                     c = node.conditional
-                    trip = c.trip_count(RoundControlBlock.unpack(rcb))
+                    if node.device_flag is None:
+                        trip = c.trip_count(RoundControlBlock.unpack(rcb))
+                    else:
+                        slot, offset = node.device_flag
+                        trip = int(self.buffers[slot][offset:offset+4].any())
                     self.buffers[c.counter_slot][:4] = np.frombuffer(trip.to_bytes(4, "little"), np.uint8)
                 guard = node.causal_guard
                 if guard is not None:
@@ -1121,6 +1181,9 @@ class MockCudaGraphDriver:
                 raise RuntimeError("canary write failed")
 
     def wipe_and_verify(self):
+        for rcb in self._pending:
+            rcb[:] = bytes(_RCB_BYTES)
+        self._pending.clear()
         status = _wipe_host(self.buffers, self.inject_wipe_fault)
         if status:
             self.quarantined = True
@@ -1192,10 +1255,13 @@ def _native_api(library):
         "check_resources": [ptr, ptr, u, u],
         "load_conditions": [ptr, ptr],
         "add_conditional": [ptr, ptr, pointer(ptr), *dims, u, u, u, u],
+        "add_device_if": [ptr, ptr, pointer(ptr), *dims, u, u, size],
         "add_dep": [ptr, u, u, i],
         "instantiate": [ptr],
         "exec_update": [ptr, size],
         "launch": [ptr, ptr, pointer(ct.c_float)],
+        "enqueue": [ptr, ptr],
+        "wait": [ptr, pointer(ct.c_float)],
         "check_eager": [ptr, pointer(i)],
         "stats": [ptr, pointer(u), pointer(u)],
         "wipe_and_destroy": [ptr, pointer(u), pointer(size)],
@@ -1216,6 +1282,7 @@ class LiveCudaGraphDriver:
     """Native API adapter. The loaded code survives close, the graph does not."""
 
     def __init__(self, arch="sm89", *, library: ct.CDLL | None = None):
+        arch = arch.replace("sm_", "sm")
         if library is None:
             from .probe_driver import cuda_available
 
@@ -1301,7 +1368,13 @@ class LiveCudaGraphDriver:
                 node.conv.check_args(args)
             params = (ct.c_void_p * len(args))(*(ct.addressof(arg) for arg in args))
             c = node.conditional
-            if c is not None:
+            if c is not None and c.predicate == "device_counter":
+                if self.arch not in ("sm100", "sm103") or node.device_flag is None:
+                    raise ValueError("missing device predicate or unsupported architecture")
+                slot, offset = node.device_flag
+                self._call("add_device_if", self._handle, fn, params, *dims,
+                           self.indices[c.counter_slot], self.indices[slot], offset)
+            elif c is not None:
                 self._call("add_conditional", self._handle, fn, params, *dims, c.kind == "WHILE",
                            c.first_row, c.max_iters, self.indices[c.counter_slot])
             else:
@@ -1321,6 +1394,12 @@ class LiveCudaGraphDriver:
         self._call("launch", self._handle, rcb, ct.byref(gpu))
         self._call("stats", self._handle, ct.byref(captures), ct.byref(updates))
         return gpu.value, captures.value, updates.value
+
+    def enqueue(self, rcb):
+        self._call("enqueue", self._handle, rcb)
+
+    def wait(self):
+        self._call("wait", self._handle, None)
 
     def check_eager(self):
         mismatches = ct.c_int()
@@ -1438,6 +1517,7 @@ class CudaGraphSession:
         self.quarantined = self._open = False
         self.wipe_receipt = None
         self.round_index = self._offset = self.recaptures = self.exec_updates = 0
+        self._pending = 0
 
     @_serialized
     def open_episode(self):
@@ -1495,9 +1575,14 @@ class CudaGraphSession:
             self.episode_buffers[slot] = self._buffers[slot].view()
         return self._buffers[slot]
 
+    def _require_drained(self):
+        if self._pending:
+            raise RuntimeError("wait for queued rounds first")
+
     @_serialized
     def write_slot(self, slot: Slot, data: np.ndarray | bytes | bytearray | memoryview) -> None:
         """Upload a borrowed byte prefix without changing the captured graph."""
+        self._require_drained()
         if not self._open or self.quarantined or self.driver.quarantined:
             raise RuntimeError("no active episode")
         if type(slot) not in (str, int) or slot not in self._slot_sizes:
@@ -1524,6 +1609,7 @@ class CudaGraphSession:
     @_serialized
     def read_slot(self, slot):
         """Return a detached snapshot for a reference check. Close scrubs it."""
+        self._require_drained()
         if not self._open or self.quarantined or not self.round_index:
             raise RuntimeError("expected a completed round")
         if isinstance(self.driver, LiveCudaGraphDriver):
@@ -1535,15 +1621,15 @@ class CudaGraphSession:
 
     @_serialized
     def write_canary(self, value=0xA5):
+        self._require_drained()
         if not self._open or self.quarantined:
             raise RuntimeError("no active episode")
         if type(value) is not int or not 1 <= value <= 255:
             raise ValueError("expected a nonzero canary byte")
         self.driver.canary(value)
 
-    @_serialized
-    def launch_round(self, rcb_bytes, *, staging_offset=0) -> CudaRoundReceipt:
-        if not self._open or self.quarantined:
+    def _controls(self, rcb_bytes, staging_offset):
+        if not self._open or self.quarantined or self.driver.quarantined:
             raise RuntimeError("no active episode")
         if not isinstance(rcb_bytes, bytes) or len(rcb_bytes) != _RCB_BYTES:
             raise ValueError("expected a 256-byte round control block")
@@ -1559,10 +1645,51 @@ class CudaGraphSession:
             raise ValueError("RCB row or context exceeds CUDA allocation")
         if type(staging_offset) is not int or staging_offset not in (0, 256, 512, 768):
             raise ValueError("expected one of four aligned RCB staging offsets")
-        start = perf_counter_ns()
+        return controls
+
+    def _stage(self, staging_offset):
         if staging_offset != self._offset:
             self.driver.exec_update(staging_offset)
             self._offset = staging_offset
+            self.exec_updates += 1
+
+    @_serialized
+    def enqueue(self, rcb_bytes, *, staging_offset=0) -> None:
+        """Queue up to four pinned RCB snapshots. Reusing a device row is stream ordered."""
+        self._controls(rcb_bytes, staging_offset)
+        if self._pending and staging_offset != self._offset:
+            raise RuntimeError("wait for queued rounds before changing staging_offset")
+        if self._pending >= 4:
+            raise RuntimeError("wait before reusing pinned staging rows")
+        self._stage(staging_offset)
+        try:
+            self.driver.enqueue(rcb_bytes)
+        except BaseException:
+            # A failed submission may already own the pinned row. Only close can drain it.
+            self.quarantined = True
+            raise
+        self._pending += 1
+
+    @_serialized
+    def wait(self) -> None:
+        """Drain the last completion event before host access or staging reuse."""
+        if not self._open or self.quarantined:
+            raise RuntimeError("no active episode")
+        if self._pending:
+            try:
+                self.driver.wait()
+            except BaseException:
+                self.quarantined = True
+                raise
+            self.round_index += self._pending
+            self._pending = 0
+
+    @_serialized
+    def launch_round(self, rcb_bytes, *, staging_offset=0) -> CudaRoundReceipt:
+        self._require_drained()
+        controls = self._controls(rcb_bytes, staging_offset)
+        start = perf_counter_ns()
+        self._stage(staging_offset)
         gpu, self.recaptures, self.exec_updates = self.driver.launch(rcb_bytes)
         wall = (perf_counter_ns() - start) / 1000
         receipt = CudaRoundReceipt(self.round_index, gpu, wall, self.recaptures, self.exec_updates,

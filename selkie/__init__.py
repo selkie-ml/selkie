@@ -2,6 +2,8 @@
 from functools import cache
 from importlib import import_module
 
+__version__ = "0.2.0"
+
 from ._schedule import Schedule
 from .autodiff import (
     InterconnectSpec, LossSpec, OptimizerSpec, RematPlan, ShardingPlan,

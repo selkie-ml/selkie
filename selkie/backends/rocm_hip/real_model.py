@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import mmap
+import os
 import struct
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -320,7 +321,7 @@ class Matrix:
 class Weights:
     """One allocation per projection, with experts contiguous in expert ID order."""
 
-    def __init__(self, driver, alloc, reader, shape, codec, variant, receipt):
+    def __init__(self, driver, alloc, reader, shape, codec, variant, receipt, *, lm_head_bf16=False):
         self.shape, self.variant = shape, variant
         self.q4 = codec == "q4_g64"
         c = shape
@@ -343,32 +344,41 @@ class Weights:
         self.layers = []
         with _storage(driver, receipt) as (temp, _):
             # A single reusable conversion span, bounded by the largest input matrix.
-            staging = temp(2 * c.d * max(c.vocab, c.f, q)) if self.q4 else None
+            largest = max(q, c.f, 0 if lm_head_bf16 else c.vocab)
+            staging = temp(2 * c.d * largest) if self.q4 else None
 
             def matrix(name, n, k, count=1):
                 size = n * k
                 stride = size // 2 if self.q4 else 2 * size
                 data = alloc(count * stride)
                 meta = alloc(count * size // 16) if self.q4 else None
-                for i in range(count):
-                    arr = view(name.format(i), (n, k))
-                    dest = data + i * stride
-                    # Offset copies place each expert directly into its final slab.
-                    driver.call(
-                        "hipMemcpyAsync", staging or dest, arr.ctypes.data, arr.nbytes, 1, driver.stream
-                    )
-                    if self.q4:
-                        driver.launch(
-                            "quantize_bf16_to_q4_g64",
-                            [staging, dest, meta + i * size // 16, None],
-                            [n, k],
-                            (),
-                            variant,
-                        )
-                    driver.sync()
+                # Copies and quantization share a stream, so a single staging
+                # span can be reused in order. Keep borrowed views until sync.
+                chunk = 16 if variant == 2 else 1
+                for first in range(0, count, chunk):
+                    views = [view(name.format(i), (n, k))
+                             for i in range(first, min(count, first + chunk))]
+                    try:
+                        for i, arr in enumerate(views, first):
+                            dest = data + i * stride
+                            driver.call(
+                                "hipMemcpyAsync", staging or dest, arr.ctypes.data,
+                                arr.nbytes, 1, driver.stream,
+                            )
+                            if self.q4:
+                                driver.launch(
+                                    "quantize_bf16_to_q4_g64",
+                                    [staging, dest, meta + i * size // 16, None],
+                                    [n, k], (), variant,
+                                )
+                    finally:
+                        driver.sync()
                 return Matrix(data, meta, n, k)
 
-            self.head = matrix("lm_head", c.vocab, c.d)
+            if self.q4 and lm_head_bf16:
+                self.head = Matrix(raw("lm_head", c.vocab, c.d), None, c.vocab, c.d)
+            else:
+                self.head = matrix("lm_head", c.vocab, c.d)
             for i in range(c.layers):
                 prefix = f"model.layers.{i}."
                 attn = prefix + "self_attn."
@@ -398,13 +408,24 @@ class Weights:
 class Session:
     """A fixed batch and cache capacity. Decode reads the current position from device RAM."""
 
-    def __init__(self, driver, alloc, weights, batch, prefix):
+    def __init__(self, driver, alloc, weights, batch, prefix, capacity=None):
         self.driver = driver
         self.w = weights
         c = weights.shape
         self.batch, self.prefix = batch, prefix
-        self.capacity = prefix + WARMUP + STEPS
+        self.capacity = prefix + WARMUP + STEPS if capacity is None else capacity
+        if batch < 1 or prefix < 1 or self.capacity < prefix:
+            raise ValueError("invalid batch, prefix or cache capacity")
         self.splits = 32 if prefix <= 512 else 64
+        self.pad_decode = os.getenv("GFX942_Q4_M4_MFMA") != "0"
+        if weights.variant == 2 and batch > 1:
+            # Match launch_attention. Large batches fill the device with
+            # independent heads and need no partial softmax buffers.
+            total = batch * c.heads
+            heads = 2 if (c.heads // c.kv) % 2 == 0 else 1
+            waves = total // heads
+            cap = 16 if batch >= 16 else 32
+            self.splits = 1 if total >= 1536 else min(cap, (2048 + waves - 1) // waves)
         rows = batch * prefix
         q, kv = c.heads * c.hd, c.kv * c.hd
         self.cache_stride = 2 * batch * self.capacity * kv
@@ -415,16 +436,23 @@ class Session:
         self.x, self.norm, self.mid = (alloc(2 * rows * c.d) for _ in range(3))
         self.q, self.attn = alloc(2 * rows * q), alloc(2 * rows * q)
         self.k, self.v = alloc(2 * rows * kv), alloc(2 * rows * kv)
-        self.split_tmp = alloc(4 * batch * c.heads * self.splits * 132)
+        self.split_tmp = alloc(4 * batch * c.heads * self.splits * 132) if self.splits > 1 else None
+        self.q4_partial = None
+        if weights.variant == 2 and weights.q4 and 16 <= batch <= 64:
+            self.q4_partial = alloc(4 * 8 * batch * c.d)
+        self.router_logits = None
         if c.experts:
+            if weights.variant == 2:
+                self.router_logits = alloc(4 * rows * c.experts)
             self.ids, self.probs = (alloc(4 * rows * c.top) for _ in range(2))
             self.active = alloc(2 * rows * c.top * c.f)
             self.partial = alloc(4 * rows * c.top * c.d)
             self.routes = alloc(4 * c.layers * self.capacity * batch * c.top)
         else:
             self.gate, self.up = (alloc(2 * rows * c.f) for _ in range(2))
-        if weights.q4 and rows >= 64:
-            self.expanded = alloc(2 * c.d * max(q, c.f))
+        if weights.q4 and (rows >= 64 or batch >= 64):
+            # The fallback also expands the vocabulary projection at large batch.
+            self.expanded = alloc(2 * c.d * max(q, c.f, c.vocab))
         self.logits = alloc(4 * batch * c.vocab)
         self.argmax_tmp = alloc(4 * batch * ((c.vocab + 1023) // 1024) * 3)
         self.top_ids, self.top_logprobs = (alloc(4 * batch * 5) for _ in range(2))
@@ -432,9 +460,32 @@ class Session:
     def op(self, name, ptrs, dims, floats=()):
         self.driver.launch(name, ptrs, dims, floats, self.w.variant)
 
-    def linear(self, x, matrix, y, rows, residual=None, logits=False):
+    def _use_q4_mfma(self, rows):
+        # Preserve the single-sequence short prompt reduction order.
+        padded = self.pad_decode and rows == self.batch and rows >= 4
+        return self.w.q4 and self.w.variant == 2 and (rows >= 16 or padded)
+
+    def linear(self, x, matrix, y, rows, residual=None, logits=False, *, prefill=False):
         w, meta, n, k = matrix.data, matrix.meta, matrix.n, matrix.k
-        dims = [rows, n, k, 1, int(not logits), int(residual is not None)]
+        flags = [int(not logits), int(residual is not None)]
+        expand = prefill and rows >= 256 and not (rows % 128 or n % 128 or k % 32)
+        if meta and self._use_q4_mfma(rows) and not expand:
+            if (not prefill and not logits and self.q4_partial and rows == self.batch
+                    and n == self.w.shape.d and k % 256 == 0):
+                splits = 8 if k >= 8192 and k % 512 == 0 else 4
+                self.op(
+                    "q4_g64_mfma_split",
+                    [x, w, meta, None, y, residual, self.q4_partial],
+                    [rows, n, k, 2, *flags, 6432 if rows == 64 else 32, splits],
+                )
+                return
+            self.op(
+                "q4_g64_mfma_gemm",
+                [x, w, meta, None, y, residual],
+                [rows, n, k, 2, *flags, 0],
+            )
+            return
+        dims = [rows, n, k, 1, *flags]
         if meta and rows < 64:
             self.op("q4_g64_gemv_bf16", [x, w, meta, None, y, residual], dims)
         else:
@@ -459,12 +510,12 @@ class Session:
             self.op("rmsnorm_bf16", [self.x, layer["pre"], self.norm, None], [m, c.d, 0, 0, 0], [c.eps])
             q, k, v = layer["q"], layer["k"], layer["v"]
             if prefill:
-                self.linear(self.norm, q, self.q, m)
-                self.linear(self.norm, k, self.k, m)
-                self.linear(self.norm, v, self.v, m)
+                self.linear(self.norm, q, self.q, m, prefill=prefill)
+                self.linear(self.norm, k, self.k, m, prefill=prefill)
+                self.linear(self.norm, v, self.v, m, prefill=prefill)
             elif self.w.q4:
                 self.op(
-                    "q4_g64_gemv_qkv",
+                    "q4_g64_mfma_qkv" if self._use_q4_mfma(m) else "q4_g64_gemv_qkv",
                     [self.norm, q.data, q.meta, k.data, k.meta, v.data, v.meta, self.q, self.k, self.v],
                     [m, q.n, k.n, c.d],
                 )
@@ -483,11 +534,12 @@ class Session:
                 [c.theta, c.eps],
             )
             self.op(
-                "gqa_decode_attn_bf16",
+                "gqa_prefill_attn_bf16" if self.w.variant == 2 and prefill and t >= 64
+                else "gqa_decode_attn_bf16",
                 [self.q, kc, vc, self.attn, pos, None if prefill else self.split_tmp],
                 [*attn_dims, 1 if prefill else self.splits],
             )
-            self.linear(self.attn, layer["o"], self.mid, m, self.x)
+            self.linear(self.attn, layer["o"], self.mid, m, self.x, prefill=prefill)
             self.op("rmsnorm_bf16", [self.mid, layer["post"], self.norm, None], [m, c.d, 0, 0, 0], [c.eps])
             gate, up, down = layer["gate"], layer["up"], layer["down"]
             if c.experts:
@@ -500,6 +552,7 @@ class Session:
                         self.probs,
                         None if prefill else self.routes,
                         pos,
+                        self.router_logits,
                     ],
                     [m, c.experts, c.top, c.d, 1, self.capacity, i],
                 )
@@ -523,9 +576,9 @@ class Session:
                     [m, c.experts, c.top, c.d, c.f, int(self.w.q4)],
                 )
             else:
-                if self.w.q4 and m <= 8:
+                if self.w.q4 and (m <= 8 or (not prefill and self._use_q4_mfma(m))):
                     self.op(
-                        "q4_g64_gemv_dual",
+                        "q4_g64_mfma_dual" if self._use_q4_mfma(m) else "q4_g64_gemv_dual",
                         [self.norm, gate.data, gate.meta, None, up.data, up.meta, None, self.gate],
                         [m, c.f, c.d, 1, 1],
                     )
@@ -536,10 +589,10 @@ class Session:
                         [m, c.f, c.d],
                     )
                 else:
-                    self.linear(self.norm, gate, self.gate, m)
-                    self.linear(self.norm, up, self.up, m)
+                    self.linear(self.norm, gate, self.gate, m, prefill=prefill)
+                    self.linear(self.norm, up, self.up, m, prefill=prefill)
                     self.op("silu_mul_bf16", [self.gate, self.up, self.gate], [m * c.f, 0, 0])
-                self.linear(self.gate, down, self.x, m, self.mid)
+                self.linear(self.gate, down, self.x, m, self.mid, prefill=prefill)
         # Only the final prompt row of each sequence is needed by the vocabulary projection.
         if prefill:
             for seq in range(b):
@@ -592,8 +645,9 @@ class Session:
         b = self.batch
         weights = resident - 2 * c.d * (c.vocab - b)
         if c.experts:
+            start = self.prefix + WARMUP
             ids = self.driver.download(self.routes, (c.layers, self.capacity, b * c.top), np.int32)[
-                :, -STEPS:
+                :, start : start + STEPS
             ]
             if ids.min() < 0 or ids.max() >= c.experts:
                 raise RuntimeError("invalid expert trace")
@@ -649,12 +703,17 @@ def compare_codecs(record, logits, baseline, bf_logits):
     }
 
 
-def _episode(driver, weights, prompt, resident, target=None):
+def _episode(driver, weights, prompt, resident, target=None, *, capacity=None, benchmark=False):
     b, prefix = prompt.shape
+    benchmark = benchmark or target is not None
+    expected = WARMUP + STEPS if benchmark else 15
+    if capacity is not None and capacity < prefix + expected:
+        raise ValueError("cache capacity too small for replay window")
     receipt, logits = {}, None
     before, captures = driver.leaked_bytes, driver.captures
     with _storage(driver, receipt) as (alloc, capture):
-        session = Session(driver, alloc, weights, b, prefix)
+        session = Session(driver, alloc, weights, b, prefix, capacity)
+        receipt.update(batch=b, prefix=prefix, capacity=session.capacity)
         session.begin(prompt)
         if target is not None and (b, prefix) == (1, 512):
             # Warm the GPU on the same stream before TTFT without advancing the KV cache.
@@ -662,13 +721,14 @@ def _episode(driver, weights, prompt, resident, target=None):
             for _ in range(8):
                 session.linear(session.norm, weights.head, session.logits, b, logits=True)
         receipt["ttft_ms"] = driver.time_ms(lambda: session.forward(True), iters=1)
+        if not math.isfinite(receipt["ttft_ms"]) or receipt["ttft_ms"] <= 0:
+            raise RuntimeError("invalid prefill timing")
         if session.integer(session.pos) != prefix:
             raise RuntimeError("prefill position did not advance")
         graph = capture(lambda: session.forward(False))
-        if target is None:
+        if not benchmark:
             record, logits = session.parity(graph)
             receipt.update(record)
-            expected = 15
         else:
             graph.replay(WARMUP)
             elapsed = driver.time_ms(lambda: graph.replay(STEPS), iters=1)
@@ -684,12 +744,11 @@ def _episode(driver, weights, prompt, resident, target=None):
                 effective_gbs=bandwidth,
                 compulsory_bytes_per_tok=compulsory / b,
                 hbm_ceiling_pct=100 * bandwidth / HBM_GBS,
-                vllm_decode_tok_s=target,
-                speedup_vs_vllm=rate / target,
                 warmup_steps=WARMUP,
                 decode_steps=STEPS,
             )
-            expected = WARMUP + STEPS
+            if target is not None:
+                receipt.update(vllm_decode_tok_s=target, speedup_vs_vllm=rate / target)
         if graph.launches != expected or session.integer(session.pos) != prefix + expected:
             raise RuntimeError("unexpected decode replay count or cache position")
         receipt.update(
@@ -699,6 +758,20 @@ def _episode(driver, weights, prompt, resident, target=None):
     if any(receipt[k] for k in ("leaked_bytes", "nonfinite_count", "recaptures", "verify_zero_u64")):
         raise RuntimeError(f"invalid decode run: {receipt}")
     return receipt, logits
+
+
+@contextmanager
+def _loaded_weights(reader, shape, codec, variant, receipt, *, lm_head_bf16=False):
+    with LiveHipGraphDriver() as driver:
+        with _storage(driver, receipt) as (alloc, _):
+            weights = Weights(
+                driver, alloc, reader, shape, codec, variant, receipt, lm_head_bf16=lm_head_bf16
+            )
+            resident = receipt["resident_weight_bytes"] = driver.leaked_bytes
+            yield driver, weights, resident
+        receipt.update(leaked_bytes=driver.leaked_bytes, recaptures=driver.recaptures)
+        if receipt["leaked_bytes"] or receipt["recaptures"] or receipt["verify_zero_u64"]:
+            raise RuntimeError("unclean model teardown")
 
 
 def run_real_models(models=tuple(MODELS), codecs=CODECS, variant=0):
@@ -725,28 +798,236 @@ def run_real_models(models=tuple(MODELS), codecs=CODECS, variant=0):
                 if codec == "q4_g64" and codec not in codecs:
                     continue
                 run = runs[codec] = {"benchmarks": {}}
-                with LiveHipGraphDriver() as driver:
-                    with _storage(driver, run) as (alloc, _):
-                        weights = Weights(driver, alloc, reader, c, codec, variant, run)
-                        resident = run["resident_weight_bytes"] = driver.leaked_bytes
-                        record, logits = _episode(driver, weights, prompt, resident)
-                        record.update(parity_metrics(record, logits, ref))
-                        record["exact_match"] = record["first_mismatch_pos"] is None
-                        record["prompt_ids"] = ref["prompt_ids"]
-                        run["parity"] = record
-                        if codec == "bf16":
-                            baseline, bf_logits = record, logits
-                        else:
-                            record.update(compare_codecs(record, logits, baseline, bf_logits))
-                        if codec in codecs:
-                            for label, target in ref["vllm_targets"].items():
-                                b, prefix = map(int, label[1:].split("_P"))
-                                tokens = np.random.default_rng(42).integers(
-                                    0, 120000, (b, prefix), dtype=np.int32
-                                )
-                                bench, _ = _episode(driver, weights, tokens, resident, target)
-                                run["benchmarks"][label] = bench
-                    run.update(leaked_bytes=driver.leaked_bytes, recaptures=driver.recaptures)
-                    if run["leaked_bytes"] or run["recaptures"] or run["verify_zero_u64"]:
-                        raise RuntimeError("unclean model teardown")
+                with _loaded_weights(reader, c, codec, variant, run) as (driver, weights, resident):
+                    record, logits = _episode(driver, weights, prompt, resident)
+                    record.update(parity_metrics(record, logits, ref))
+                    record["exact_match"] = record["first_mismatch_pos"] is None
+                    record["prompt_ids"] = ref["prompt_ids"]
+                    run["parity"] = record
+                    if codec == "bf16":
+                        baseline, bf_logits = record, logits
+                    else:
+                        record.update(compare_codecs(record, logits, baseline, bf_logits))
+                    if codec in codecs:
+                        for label, target in ref["vllm_targets"].items():
+                            b, prefix = map(int, label[1:].split("_P"))
+                            tokens = np.random.default_rng(42).integers(
+                                0, 120000, (b, prefix), dtype=np.int32
+                            )
+                            bench, _ = _episode(driver, weights, tokens, resident, target)
+                            run["benchmarks"][label] = bench
+    return result
+
+
+def logit_metrics(actual, reference):
+    """Compare a single vocabulary row. KL is reference to actual, in nats."""
+    x, y = np.asarray(actual, np.float64), np.asarray(reference, np.float64)
+    if x.ndim != 1 or x.shape != y.shape or not x.size:
+        raise ValueError("expected two aligned logit vectors")
+    denom = np.linalg.norm(x) * np.linalg.norm(y)
+    if not denom or not math.isfinite(denom):
+        raise ValueError("invalid logit norm")
+
+    def log_probs(values):
+        shifted = values - values.max()
+        return shifted - np.log(np.exp(shifted).sum())
+
+    p, q = log_probs(y), log_probs(x)
+    return {
+        "max_abs": float(np.max(np.abs(x - y))),
+        "kl": max(0.0, float(np.exp(p) @ (p - q))),
+        "cosine_corr": float(x @ y / denom),
+        "top1_match": bool(x.argmax() == y.argmax()),
+    }
+
+
+def _batched_parity(driver, weights, resident, prompt, batch, baselines):
+    # Keep row zero identical and use independent neighbors to expose cross-row reads.
+    tokens = np.random.default_rng(42).integers(0, 120000, (batch, prompt.size), dtype=np.int32)
+    tokens[0] = prompt[0]
+    record, logits = _episode(driver, weights, tokens, resident)
+    for name, (baseline, reference) in baselines.items():
+        record[name] = logit_metrics(logits[0], reference[0])
+        record[name]["decode_by_position"] = {
+            str(i): logit_metrics(logits[i], reference[i])
+            for i in CHECKS
+            if i and record["generated_ids"][:i] == baseline["generated_ids"][:i]
+        }
+    return record
+
+
+def _pareto_1k1k(benchmarks):
+    identity = dict(engine="selkie", model="Qwen3-8B-Q4", label="4bit")
+    results = []
+    for batch, bench in benchmarks.items():
+        tpot = bench["tpot_ms"]
+        results.append(
+            dict(
+                **identity,
+                host="mi300x",
+                profile="1k1k",
+                isl=1024,
+                osl=1024,
+                concurrency=int(batch),
+                failed_requests=0,
+                interactivity_tok_s_per_user=1000 / tpot,
+                output_throughput_tok_s=int(batch) * 1000 / tpot,
+                ttft_ms=bench["ttft_ms"],
+                tpot_ms=tpot,
+                effective_gbs=bench["effective_gbs"],
+                hbm_ceiling_pct=bench["hbm_ceiling_pct"],
+            )
+        )
+    return dict(
+        **identity, schema_version=1, host_tag="mi300x", engine_version="pass5-pareto", results=results
+    )
+
+
+def _compare_q4_variants(record, prior):
+    record["matches_vs_v1"] = sum(
+        a == b for a, b in zip(record["generated_ids"], prior["generated_ids"], strict=True)
+    )
+    record["exact_match_vs_v1"] = record["exact_match"] = record["matches_vs_v1"] == 16
+
+
+def _llama_q4_b1(storage, lm_head_bf16):
+    """Measure the matched Q4 reference locally. The vLLM timing is a separate comparison."""
+    name = "Llama-3-8B"
+    shape, ref = MODELS[name], REFERENCES[name]
+    prompt = np.array([ref["prompt_ids"]], np.int32)
+    tokens = np.random.default_rng(42).integers(0, 120000, (1, 512), dtype=np.int32)
+    result = {
+        "model": name,
+        "prompt_ids": ref["prompt_ids"],
+        "reference": "Matched Q4 variant 1 with the same output head, prompts and replay window",
+    }
+    with SafetensorsShardReader(ROOT / shape.folder) as reader:
+        for variant in (1, 2):
+            key = f"llama_q4_v{variant}"
+            storage[key] = {}
+            with _loaded_weights(
+                reader, shape, "q4_g64", variant, storage[key], lm_head_bf16=lm_head_bf16
+            ) as (driver, weights, resident):
+                record, logits = _episode(driver, weights, prompt, resident)
+                record.update(parity_metrics(record, logits, ref))
+                record["exact_match_vs_vllm"] = record["generated_ids"] == ref["generated_ids"]
+                bench, _ = _episode(driver, weights, tokens, resident, ref["vllm_targets"]["B1_P512"])
+                if variant == 1:
+                    result["q4_v1"] = {"parity": record, "B1_P512": bench}
+                else:
+                    _compare_q4_variants(record, result["q4_v1"]["parity"])
+                    result.update(parity=record, B1_P512=bench)
+    rate = result["B1_P512"]["decode_tok_s"]
+    baseline = result["q4_v1"]["B1_P512"]["decode_tok_s"]
+    result.update(speedup_vs_v1=rate / baseline, floor_tok_s=241.6,
+                  nonregression=rate >= max(241.6, baseline))
+    result["ok"] = result["parity"]["exact_match_vs_v1"] and result["nonregression"]
+    return result
+
+
+def _profile_benchmarks(driver, weights, resident, prefix, batches):
+    results = {}
+    for batch in batches:
+        tokens = np.random.default_rng(42).integers(0, 120000, (batch, prefix), dtype=np.int32)
+        results[str(batch)], _ = _episode(
+            driver, weights, tokens, resident, capacity=prefix + 1024, benchmark=True
+        )
+    return results
+
+
+def _check_batched_parity(parity):
+    """Gate row zero against Q4 B=1 at prefill and shared-prefix decode positions."""
+    prefill, decode = [], []
+
+    def passes(point, floor):
+        return point["cosine_corr"] >= floor and point["kl"] <= 0.0005 and point["top1_match"]
+
+    for row in parity["batched"].values():
+        metrics = row["vs_q4_b1"]
+        positions = metrics["decode_by_position"].values()
+        prefill.append(metrics)
+        decode.extend(positions)
+        row["ok"] = bool(positions) and passes(metrics, 0.99998) and all(
+            passes(point, 0.99995) for point in positions
+        )
+    parity.update(
+        min_prefill_cosine=min(point["cosine_corr"] for point in prefill),
+        min_decode_cosine=min((point["cosine_corr"] for point in decode), default=None),
+        max_kl=max(point["kl"] for point in prefill + decode),
+    )
+
+
+def run_pass4_cert(lm_head_bf16=False, include_8k1k=False):
+    """Certify greedy tokens and measure a fixed decode window with 1,024 output slots."""
+    name = "Qwen3-8B"
+    c, ref = MODELS[name], REFERENCES[name]
+    prompt = np.array([ref["prompt_ids"]], np.int32)
+    parity = {"prompt_ids": ref["prompt_ids"], "reference": "vLLM 0.32.1", "batched": {}}
+    storage = {}
+    with SafetensorsShardReader(ROOT / c.folder) as reader:
+        for key, codec, variant in (("bf16", "bf16", 2), ("q4_v1", "q4_g64", 1), ("q4_v2", "q4_g64", 2)):
+            storage[key] = {}
+            with _loaded_weights(
+                reader, c, codec, variant, storage[key], lm_head_bf16=lm_head_bf16
+            ) as (driver, weights, resident):
+                record, logits = _episode(driver, weights, prompt, resident)
+                parity[key] = record
+                record.update(parity_metrics(record, logits, ref))
+                record["exact_match_vs_vllm"] = record["generated_ids"] == ref["generated_ids"]
+                if codec == "bf16":
+                    record["exact_match"] = record["exact_match_vs_vllm"]
+                    baseline, bf_logits = record, logits
+                    continue
+                record.update(compare_codecs(record, logits, baseline, bf_logits))
+                if variant == 1:
+                    continue
+                _compare_q4_variants(record, parity["q4_v1"])
+                baselines = {"vs_q4_b1": (record, logits), "vs_bf16_b1": (baseline, bf_logits)}
+                for b in (4, 16, 64):
+                    parity["batched"][str(b)] = _batched_parity(
+                        driver, weights, resident, prompt, b, baselines
+                    )
+                benchmarks = _profile_benchmarks(driver, weights, resident, 1024, (1, 4, 16, 64))
+                if include_8k1k:
+                    long_benchmarks = _profile_benchmarks(
+                        driver, weights, resident, 8192, (1, 4, 16)
+                    )
+
+    moe_name = "Qwen3-30B-A3B"
+    c = MODELS[moe_name]
+    storage["moe"] = {}
+    with SafetensorsShardReader(ROOT / c.folder) as reader:
+        with _loaded_weights(
+            reader, c, "q4_g64", 2, storage["moe"], lm_head_bf16=lm_head_bf16
+        ) as (driver, weights, resident):
+            tokens = np.random.default_rng(42).integers(0, 120000, (4, 512), dtype=np.int32)
+            target = REFERENCES[moe_name]["vllm_targets"]["B4_P512"]
+            moe, _ = _episode(driver, weights, tokens, resident, target)
+    moe.update(model=moe_name, floor_tok_s=388.7)
+    moe["ok"] = moe["decode_tok_s"] >= moe["floor_tok_s"]
+    _check_batched_parity(parity)
+    parity["ok"] = (
+        parity["bf16"]["exact_match_vs_vllm"] and parity["q4_v2"]["exact_match_vs_v1"]
+        and all(row["ok"] for row in parity["batched"].values())
+    )
+    llama = _llama_q4_b1(storage, lm_head_bf16)
+    result = {
+        "ok": parity["ok"] and moe["ok"] and llama["ok"],
+        "model": name,
+        "codec": "q4_g64",
+        "lm_head_bf16": lm_head_bf16,
+        "include_8k1k": include_8k1k,
+        "variant": 2,
+        "scope": "1k1k reserves 1,024 output slots. Rates use 64 graph steps after 20 warmups. "
+        "Batched logit comparisons use row zero at prefill and shared-prefix decode positions.",
+        "hbm_read_gbs": HBM_GBS,
+        "parity": parity,
+        "storage": storage,
+        "benchmarks": benchmarks,
+        "pareto_1k1k": _pareto_1k1k(benchmarks),
+        "moe": moe,
+        "llama_q4_b1": llama,
+    }
+    if include_8k1k:
+        result["benchmarks_8k1k"] = long_benchmarks
     return result

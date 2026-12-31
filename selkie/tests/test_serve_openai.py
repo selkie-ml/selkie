@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -471,6 +472,8 @@ def test_cli(monkeypatch):
 ])
 def test_adapter_and_dispatch(adapter, name, platform, tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", None)
+    if adapter is cuda:
+        monkeypatch.setattr(cuda.native, "Driver", Mock(side_effect=OSError("no driver")))
     with pytest.raises(BackendUnavailableError, match="Metal 4|ROCm HIP|CUDA"):
         adapter.create_serve_engine(tmp_path)
     monkeypatch.setattr(hw_detect, "detect_hardware", lambda: hw_detect.HardwareProbeResult(platform=platform))
@@ -660,14 +663,10 @@ def test_metal_requirements(tmp_path, monkeypatch):
 
 def test_cuda_requirements(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", None)
-    _adapter_error(cuda, tmp_path, "pip install 'selkie-ml[cuda]'", "CUDA-enabled PyTorch wheel")
-    torch = SimpleNamespace(version=SimpleNamespace(cuda=None), float16=object(), float32=object(),
-                            bfloat16=object(), cuda=SimpleNamespace(is_available=lambda: False))
-    monkeypatch.setitem(sys.modules, "torch", torch)
-    _adapter_error(cuda, tmp_path, "CPU-only", "CUDA-enabled PyTorch")
-    torch.version.cuda = "12.4"
-    _adapter_error(cuda, tmp_path, "nvidia-smi", "WSL2", "NVIDIA", "12.4")
-    torch.cuda.is_available = lambda: True
+    driver = SimpleNamespace(compute_major=8, compute_minor=9)
+    monkeypatch.setattr(cuda.native, "Driver", Mock(side_effect=OSError("driver initialization failed")))
+    _adapter_error(cuda, tmp_path, "libcuda.so.1", "nvidia-smi", "WSL2", "NVIDIA", "initialization failed")
+    monkeypatch.setattr(cuda.native, "Driver", lambda stack: driver)
     _adapter_error(cuda, tmp_path, str(tmp_path / "config.json"))
     (tmp_path / "config.json").write_text("{")
     _adapter_error(cuda, tmp_path, "config.json", "line 1")
@@ -681,7 +680,7 @@ def test_cuda_requirements(tmp_path, monkeypatch):
     _adapter_error(cuda, tmp_path, "full attention")
     _write(tmp_path, "config.json", config)
     _adapter_error(cuda, tmp_path, "--max-model-len 4096", max_model_len=8192)
-    torch.cuda.is_bf16_supported = lambda: False
+    driver.compute_major = 7
     _adapter_error(cuda, tmp_path, "--quant fp16", quant="bf16")
     assert _adapter_error(cuda, tmp_path, "tokenizer.json").requirement == "tokenizer.json"
     _write(tmp_path, "tokenizer.json", {})

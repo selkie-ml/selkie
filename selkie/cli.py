@@ -817,12 +817,18 @@ def _hw_detect(args):
 
 
 def main(argv: list[str] | None = None, *, registry=None) -> int:
+    from importlib.metadata import PackageNotFoundError, version as _pkg_version
     from .numcheck.command import register_subparser
     from .serve.engine import BackendUnavailableError
 
     argv = sys.argv[1:] if argv is None else argv
     json_errors = "--json" in argv
     parser = _ArgumentParser(prog="python -m selkie", description=__doc__, json_errors=json_errors)
+    try:
+        selkie_version = _pkg_version("selkie-ml")
+    except PackageNotFoundError:
+        selkie_version = "0.2.0"
+    parser.add_argument("--version", action="version", version=selkie_version)
     commands = parser.add_subparsers(dest="command", required=True)
     numerical = register_subparser(commands, json_errors=json_errors)
     numerical.add_argument("--plugins", action="store_true", help="Load installed selkie.plugins entry points")

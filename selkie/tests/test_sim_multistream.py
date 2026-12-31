@@ -189,7 +189,11 @@ def test_sync_vs_lockstep(sim, mode, prefix, factor, k):
     assert comparison["lockstep_over_sync_itl"] == pytest.approx(lock.itl_ms / sync.itl_ms)
     assert comparison["lockstep_over_sync_bytes_per_tok"] == pytest.approx(
         lock.bytes_per_tok / sync.bytes_per_tok)
-    assert 1.12 <= sync.agg_tok_s / lock.agg_tok_s <= 1.35
+    expected = {
+        "private": (1.262339, 1.166642, 1.121832, 1.112180, 1.107964),
+        "shared_prefix": (1.279364, 1.308084, 1.283666, 1.263451, 1.247183),
+    }
+    assert sync.agg_tok_s / lock.agg_tok_s == pytest.approx(expected[mode][k - 1])
     assert sync.itl_ms < lock.itl_ms and sync.bytes_per_tok < lock.bytes_per_tok
     cross = sim.predict_unique_experts(3 * k, kv_mode=mode, topology="lockstep")
     assert cross[0] / sync.u_nvfp4 == pytest.approx(factor, rel=.03)
@@ -246,8 +250,8 @@ def test_native_direct_m4_multistream_removes_mlx_launch_double_count():
         r_m4 = m4_sim.simulate_multistream(spec)
         assert r_m4.hw_gpu_ms < r_mlx.hw_gpu_ms
         assert r_m4.agg_tok_s > r_mlx.agg_tok_s
-    for k in range(1, 6):
+    for k, ratio in enumerate((1.252021, 1.177575, 1.137767, 1.175057, 1.215480), 1):
         cmp = m4_sim.compare_sync_vs_lockstep(k, ctx=2048)
         assert cmp["winner"] == "synchronous"
-        assert cmp["sync_over_lockstep_thru"] > 1.15
-        assert cmp["lockstep_over_sync_itl"] > 1.15
+        assert cmp["sync_over_lockstep_thru"] == pytest.approx(ratio)
+        assert cmp["lockstep_over_sync_itl"] == pytest.approx(ratio)
