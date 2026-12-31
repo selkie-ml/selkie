@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="site/assets/og-card.png" alt="Selkie — Compile & serve models across Metal 4, CUDA, ROCm, and TPU" width="840">
+  <img src="site/assets/monograph-banner.png" alt="Selkie — Compile & serve models across Metal 4, CUDA, ROCm, and TPU" width="840">
 </p>
 
 **Selkie compiles model graphs to native accelerator kernels so they run fast across platforms.**
