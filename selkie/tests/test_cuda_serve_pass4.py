@@ -99,7 +99,7 @@ extern "C" int project_host(int index,int blocks,int threads,int n,int k,int kv,
 """
 
 _OPS = ("qkv", "gate_up", "gate_up_swiglu", "residual")
-_TILES = [(bm, profile) for bm in (4, 16, 64) for profile in ("p4", "v_wm1_fused")]
+_TILES = [(bm, profile) for bm in (4, 16, 64) for profile in ("s_wm1_fused", "v_wm1_fused")]
 _TILES += [(64, name) for name in ("s_grp_fused", "v_grp_fused", "s_wm2_fused", "v_wm2_fused")]
 _H2_OPS = ("qkv", "gate_up", "residual")
 
@@ -323,8 +323,14 @@ def test_grouped_attention(attention, g, splits):
 
 def test_sweep_profiles():
     assert kernels.DEFAULT_PROFILE == "p4"
-    assert kernels.PROFILES["p4"] == kernels.PROFILES["s_wm1_fused"]
     assert kernels.PROFILES["p4_wm1"] == kernels.PROFILES["v_wm1_fused"]
+    p4, p4_l4 = kernels.PROFILES["p4"], kernels.PROFILES["p4_l4"]
+    assert p4.direct_mma and p4.grouped_attn and p4.fused_b64 and not p4.fused_gate_up
+    assert (p4.b4_geo, p4.b16_geo, p4.b64_geo) == ((8, 2, 1, 1), (8, 2, 1, 1), (8, 1, 2, 1))
+    assert p4_l4.direct_mma and not p4_l4.grouped_attn and not p4_l4.fused_b64 and not p4_l4.fused_gate_up
+    assert (p4_l4.b4_geo, p4_l4.b16_geo, p4_l4.b64_geo) == ((4, 1, 2, 1), (4, 2, 1, 1), (8, 2, 1, 1))
+    assert 2 * kernels.mma_geometry_2d(64, "qkv", "p4")[2] * 64 * 17 * 16 <= 233472
+    assert 2 * kernels.mma_geometry_2d(64, "qkv", "p4_l4")[2] * 64 * 17 * 16 <= 48 * 1024
     for prefix in ("s", "v"):
         for variant in ("grp", "grp_fused", "wm1_fused", "wm1_nogrp", "wm2_fused", "fused", "wm1_nf"):
             if prefix == "v" and variant in ("fused", "wm1_nf"):
@@ -358,10 +364,12 @@ def test_module_and_graph(profile):
             assert f"__launch_bounds__(128,{8 if config.b4_h2w_opt else 5}) {name}" in src
         # Trace without allocating the long-context device buffer.
         d.alloc = lambda size, owner: 0x10000
+        d.sync = Mock()
         host = MockDriver(d.stack)
         d.pinned, d.lock = host.pinned, host.lock
         d.wipe, d.bind, d.launch, d.blas = Mock(), Mock(), Mock(), None
         with closing(native.BatchEpisode(d, cfg, weights, 1025, 1, 37, 64, kernel_profile=profile)) as ep:
+            d.launch.reset_mock()
             ep._record()
             calls = {c.args[0]: c.args[1:3] for c in d.launch.call_args_list}
             assert calls.keys() <= d.functions.keys()
@@ -370,15 +378,17 @@ def test_module_and_graph(profile):
             else:
                 assert calls["attention_decode_fast"] == (64*12*9, 256)
             assert calls["merge_fast"] == (64*12, 16)
-            assert ("swiglu" in calls) != config.fused_gate_up
-            width = 128 if config.wide_b64 else 64
+            fused64 = config.fused_gate_up or config.fused_b64
+            assert ("swiglu" in calls) != fused64
+            warps64, nt64, _, wm64 = kernels.mma_geometry_2d(64, "qkv", profile)
+            width = (warps64 // wm64) * nt64 * 8
             for op in ("gate_up", "gate_up_swiglu"):
                 name = kernels.linear_name("mma", op, 64)
-                active = (op == "gate_up_swiglu") == config.fused_gate_up
+                active = (op == "gate_up_swiglu") == fused64
                 assert (name in d.functions) == (name in src) == active
                 if active:
-                    assert calls[name] == (cfg.ffn//width*(1 if config.fused_gate_up else 2), 256)
-            assert calls[kernels.linear_name("mma", "qkv", 64)] == ((12+2*2)*128//width, 256)
+                    assert calls[name] == (cfg.ffn//width*(1 if fused64 else 2), warps64*32)
+            assert calls[kernels.linear_name("mma", "qkv", 64)] == ((12+2*2)*128//width, warps64*32)
         other = "p3" if profile != "p3" else "p4"
         with pytest.raises(ValueError, match="kernel profile"):
             native.Episode(d, cfg, weights, 2, 1, 37, kernel_profile=other)
@@ -442,12 +452,13 @@ def _check_cli(directory):
         assert all(row["kernel_profile"] == profile and not row["torch_in_sys_modules"] for row in rows)
         return rows
 
-    for profile in ("p4", "p3", "s_wm1_nf", "v_wm1_nogrp"):
+    for profile in ("p4", "p4_l4", "p3", "s_wm1_nf", "v_wm1_nogrp"):
         rows = run(profile, "--batches", "1,4", "--profile-ops")
         assert rows[0]["awq_mode"] == "h2_w" and "attention_decode_fast" in rows[0]["profile_ops"]
         ops = rows[1]["profile_ops"]
-        assert ("swiglu" in ops) == (profile in ("p3", "s_wm1_nf"))
-        assert ("attention_decode_grouped" in ops) == (profile in ("p4", "s_wm1_nf"))
+        cfg_p = kernels.PROFILES[profile]
+        assert ("swiglu" in ops) == cfg_p.separate_gate_up("mma", 4)
+        assert ("attention_decode_grouped" in ops) == cfg_p.grouped_attn
     for profile, config in kernels.PROFILES.items():
         if not config.b4_h2w_opt:
             continue
@@ -456,6 +467,132 @@ def _check_cli(directory):
         assert "swiglu" in row["kernel_attributes"]
         for op in _H2_OPS:
             assert kernels.linear_name("h2_w", op, 4) in row["kernel_attributes"]
+
+
+def test_direct_mma_repack_and_gemm(tmp_path):
+    """Verify repack_pair_to_mma + DIRECT_MMA=1 project_mma match dense FP32 reference."""
+    if not shutil.which("g++"):
+        pytest.skip("g++ not available")
+    host_src = (
+        "#define DIRECT_MMA 1\n#define B4_H2W_OPT 0\n#define WIDE_B64 1\n"
+        + _HOST_SHIM
+        + _MMA_HOST[:_MMA_HOST.index("thread_local const unsigned* expected")]
+        + _SHUFFLES
+        + _MMA_HOST[_MMA_HOST.index("void mma_m16n8k16_f32_f16"):]
+        + kernels._PROJECTION + kernels._MMA + kernels._REPACK_DIRECT_MMA
+        + """
+extern "C" void run_repack_and_direct(int bm, int op, int n, int k, int kv,
+        int warps, int nt, int kg, uint4* x,
+        unsigned* q0, unsigned* z0, unsigned* s0, B* b0,
+        unsigned* q1, unsigned* z1, unsigned* s1, B* b1,
+        unsigned* q2, unsigned* z2, unsigned* s2, B* b2,
+        B* y0, B* y1, B* y2) {
+    auto repack_mat = [&](unsigned* q, unsigned* z, unsigned* s, int width) {
+        int groups=k/128;
+        std::vector<uint4> pair(width/4*(k/8));
+        std::vector<unsigned> zeros(width/4*groups);
+        std::vector<uint2> scales(width/4*groups);
+        for(idx=0;idx<width*k/32;++idx) repack_awq_pair(q,pair.data(),width,k/8,0);
+        for(idx=0;idx<width*k/512;++idx) {
+            repack_awq(z,zeros.data(),width,groups,1);
+            repack_awq(s,scales.data(),width,groups,2);
+        }
+        std::vector<uint4> direct((width/8)*groups*32);
+        for(int i=0;i<(int)direct.size();++i) {
+            blockIdx.x=i/256; blockDim.x=256; threadIdx.x=i%256;
+            repack_pair_to_mma(pair.data(),direct.data(),width,groups);
+        }
+        return std::make_tuple(std::move(direct),std::move(zeros),std::move(scales));
+    };
+    auto m0=repack_mat(q0,z0,s0,n);
+    auto m1=repack_mat(q1,z1,s1,op==0 ? kv : n);
+    auto m2=repack_mat(q2,z2,s2,op==0 ? kv : n);
+    int widths[]={n, op==0 ? kv : (op==1 ? n : 0), op==0 ? kv : 0};
+    int blocks=0;
+    for(int i=0;i<3;++i) blocks+=(widths[i]+8*nt-1)/(8*nt);
+    blocks=(blocks+warps-1)/warps;
+    std::barrier sync(warps*32);
+    cta=&sync;
+    std::vector<std::thread> th(warps*32);
+    for(int t=0;t<warps*32;++t) th[t]=std::thread([&, t] {
+        threadIdx.x=t; blockDim.x=warps*32;
+        for(blockIdx.x=0;blockIdx.x<blocks;++blockIdx.x) {
+            if(bm==4 && op==0)
+                project_mma<4,QKV,8,2,1,1,false>(x,{std::get<0>(m0).data(),std::get<1>(m0).data(),std::get<2>(m0).data(),b0},
+                    {std::get<0>(m1).data(),std::get<1>(m1).data(),std::get<2>(m1).data(),b1},
+                    {std::get<0>(m2).data(),std::get<1>(m2).data(),std::get<2>(m2).data(),b2},y0,y1,y2,n,k,kv,1,1);
+            else if(bm==16 && op==3)
+                project_mma<16,RESIDUAL,8,2,1,1,false>(x,{std::get<0>(m0).data(),std::get<1>(m0).data(),std::get<2>(m0).data(),b0},
+                    {},{},y0,y1,y2,n,k,kv,1,1);
+            else if(bm==64 && op==2)
+                project_mma<64,GATE_UP_SWIGLU,8,1,2,1,false>(x,{std::get<0>(m0).data(),std::get<1>(m0).data(),std::get<2>(m0).data(),b0},
+                    {std::get<0>(m1).data(),std::get<1>(m1).data(),std::get<2>(m1).data(),b1},
+                    {},y0,y1,y2,n,k,kv,1,1);
+        }
+    });
+    for(auto& x:th) x.join();
+}
+"""
+    )
+    so = tmp_path / "direct_mma.so"
+    src = tmp_path / "direct_mma.cu"
+    src.write_text(host_src)
+    subprocess.run(["g++", "-std=c++20", "-shared", "-fPIC", "-O2", "-x", "c++", str(src), "-o", str(so), "-pthread"],
+                   check=True)
+    lib = ct.CDLL(str(so))
+    lib.run_repack_and_direct.argtypes = [ct.c_int]*8 + [ct.c_void_p]*16
+    lib.run_repack_and_direct.restype = None
+    rng = np.random.default_rng(7)
+    for bm, op, n, k, kv, warps, nt, kg in ((4, 0, 128, 256, 64, 8, 2, 1),
+                                             (16, 3, 128, 256, 0, 8, 2, 1),
+                                             (64, 2, 128, 256, 0, 8, 1, 2)):
+        x = rng.normal(0, 0.25, (bm, k)).astype(np.float16)
+        def make_w(width):
+            qw = rng.integers(0, 1 << 31, (k, width // 8), dtype=np.uint32)
+            qz = rng.integers(0, 1 << 31, (k // 128, width // 8), dtype=np.uint32)
+            sc = rng.uniform(0.01, 0.05, (k // 128, width)).astype(np.float16)
+            bi = rng.normal(0, 0.05, (width,)).astype(np.float16)
+            return qw, qz, sc, bi
+        m0 = make_w(n)
+        m1 = make_w(kv if op == 0 else n)
+        m2 = make_w(kv if op == 0 else n)
+        y0 = rng.normal(0, 0.1, (bm, n)).astype(np.float16)
+        y0_ref = y0.copy()
+        y1 = np.zeros((bm, kv if op == 0 else n), dtype=np.float16)
+        y2 = np.zeros((bm, kv if op == 0 else n), dtype=np.float16)
+        lib.run_repack_and_direct(bm, op, n, k, kv, warps, nt, kg,
+                                  ct.c_void_p(x.ctypes.data),
+                                  ct.c_void_p(m0[0].ctypes.data), ct.c_void_p(m0[1].ctypes.data), ct.c_void_p(m0[2].ctypes.data), ct.c_void_p(m0[3].ctypes.data),
+                                  ct.c_void_p(m1[0].ctypes.data), ct.c_void_p(m1[1].ctypes.data), ct.c_void_p(m1[2].ctypes.data), ct.c_void_p(m1[3].ctypes.data),
+                                  ct.c_void_p(m2[0].ctypes.data), ct.c_void_p(m2[1].ctypes.data), ct.c_void_p(m2[2].ctypes.data), ct.c_void_p(m2[3].ctypes.data),
+                                  ct.c_void_p(y0.ctypes.data), ct.c_void_p(y1.ctypes.data), ct.c_void_p(y2.ctypes.data))
+        def grouped_ref(mat):
+            qw, qz, sc, bi = mat
+            dq = native._dequant_awq(qw.view(np.int32), qz.view(np.int32), np.ones_like(sc))
+            acc = np.zeros((bm, sc.shape[1]), dtype=np.float32)
+            for g in range(k // 128):
+                part = x[:, 128*g:128*(g+1)].astype(np.float32) @ dq[128*g:128*(g+1)]
+                acc += part * sc[g].astype(np.float32)
+            return acc.astype(np.float16).astype(np.float32), bi.astype(np.float32)
+
+        ref0, bi0 = grouped_ref(m0)
+        if op == 0:
+            ref0 = (ref0 + bi0).astype(np.float16)
+            r1, b1 = grouped_ref(m1)
+            r2, b2 = grouped_ref(m2)
+            ref1 = (r1 + b1).astype(np.float16)
+            ref2 = (r2 + b2).astype(np.float16)
+            np.testing.assert_allclose(y0, ref0, rtol=1e-3, atol=5e-4)
+            np.testing.assert_allclose(y1, ref1, rtol=1e-3, atol=5e-4)
+            np.testing.assert_allclose(y2, ref2, rtol=1e-3, atol=5e-4)
+        elif op == 3:
+            ref0 = (y0_ref.astype(np.float32) + (ref0 + bi0)).astype(np.float16)
+            np.testing.assert_allclose(y0, ref0, rtol=1e-3, atol=5e-4)
+        else:
+            g = (ref0 + bi0).astype(np.float16).astype(np.float32)
+            r1, b1 = grouped_ref(m1)
+            u = (r1 + b1).astype(np.float16).astype(np.float32)
+            np.testing.assert_allclose(y0, (g / (1 + np.exp(-g)) * u).astype(np.float16), rtol=1e-3, atol=5e-4)
 
 
 def test_cli(tmp_path):

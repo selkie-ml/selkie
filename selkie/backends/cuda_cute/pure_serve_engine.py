@@ -1014,6 +1014,8 @@ class Episode:
                      gate=t*f*2, up=t*f*2, parts=4*parts*cfg.heads*batch_size,
                      logits=self.vocab_pad*4*batch_size, token=4*batch_size, candidates=64*8*batch_size,
                      expanded=expanded)
+        if self.awq_mode == "mma" and self.profile.direct_mma and batch_size > 1:
+            self._ensure_direct_mma()
         self.size = sum(_ceil(size, 256)*256 for size in sizes.values())
         self.host_size = max(8 + prompt_len*4, 8*batch_size, sizes["logits"])
         with ExitStack() as stack:
@@ -1030,6 +1032,25 @@ class Episode:
                 self.buf[name] = p
                 p += _ceil(size, 256)*256
             self.owner = stack.pop_all()
+
+    def _ensure_direct_mma(self):
+        c, w, d = self.cfg, self.weights, self.driver
+        for i in range(c.layers):
+            layer = f"model.layers.{i}."
+            for proj in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+                         "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"):
+                key = layer + proj + "."
+                mkey = key + "w_mma"
+                if mkey in w:
+                    continue
+                k, words = c.shapes[key + "qweight"]
+                n, groups = words * 8, k // c.group_size
+                total = (n // 8) * groups * 32
+                dst = d.alloc(total * 16, d.stack)
+                d.launch("repack_pair_to_mma", _ceil(total, 256), 256,
+                         (w[key + "qweight"], dst), (n, groups))
+                w[mkey] = dst
+        d.sync()
 
     def close(self):
         with self.driver.lock:
@@ -1200,7 +1221,8 @@ class Episode:
             for name in names:
                 key = prefix + name + "_proj."
                 if c.group_size:
-                    args.extend((w[key+"qweight"], w[key+"qzeros"], w[key+"scales"]))
+                    wptr = w[key+"w_mma"] if (mode == "mma" and self.profile.direct_mma) else w[key+"qweight"]
+                    args.extend((wptr, w[key+"qzeros"], w[key+"scales"]))
                 else:
                     args.extend((w[key+"weight"], None, None))
                 args.append(w.get(key+"bias"))

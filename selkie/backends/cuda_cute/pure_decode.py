@@ -16,9 +16,15 @@ class Profile:
     fused_gate_up: bool = False
     wide_b64: int = 0
     b4_h2w_opt: bool = False
+    b4_geo: tuple | None = None
+    b16_geo: tuple | None = None
+    b64_geo: tuple | None = None
+    direct_mma: bool = False
+    fused_b64: bool = False
 
     def separate_gate_up(self, mode, tile):
-        return mode is not None and tile > 1 and not (mode == "mma" and self.fused_gate_up)
+        fused = self.fused_gate_up or (tile == 64 and self.fused_b64)
+        return mode is not None and tile > 1 and not (mode == "mma" and fused)
 
 
 PROFILES = {
@@ -36,8 +42,12 @@ PROFILES = {
     "v_wm1_fused": Profile(True, True, True, 1281, True),
     "v_wm1_nogrp": Profile(True, False, True, 1281, True),
     "v_wm2_fused": Profile(True, True, True, 128, True),
+    # Pass 4 zero-shuffle direct_mma winners (verified on live B300 MIG & L4, local_bytes=0).
+    "p4": Profile(False, True, False, 0, False, b4_geo=(8, 2, 1, 1), b16_geo=(8, 2, 1, 1),
+                  b64_geo=(8, 1, 2, 1), direct_mma=True, fused_b64=True),
+    "p4_l4": Profile(False, False, False, 0, False, b4_geo=(4, 1, 2, 1), b16_geo=(4, 2, 1, 1),
+                     b64_geo=(8, 2, 1, 1), direct_mma=True, fused_b64=False),
 }
-PROFILES["p4"] = PROFILES["s_wm1_fused"]
 PROFILES["p4_wm1"] = PROFILES["v_wm1_fused"]
 
 
@@ -66,10 +76,13 @@ def _variants(profile):
 
 
 def kernel_names(profile):
-    grouped = ("attention_decode_grouped",) if profile_config(profile).grouped_attn else ()
+    cfg = profile_config(profile)
+    extra = (("attention_decode_grouped",) if cfg.grouped_attn else ()) + (
+        ("repack_pair_to_mma",) if cfg.direct_mma else ()
+    )
     return ("embed_lookup_batch", "angles_batch", "rmsnorm_fast", "qknorm_rope_kv_append", "attention_decode_fast",
             "merge_fast", "argmax_fast", "argmax_finish", "gemv_batch_b4", "gemv_batch_b16",
-            *grouped, *(name for name, *_ in _variants(profile)))
+            *extra, *(name for name, *_ in _variants(profile)))
 
 
 KERNELS = kernel_names("p3")
@@ -86,7 +99,14 @@ def mma_geometry(batch, epilogue):
 
 def mma_geometry_2d(batch, epilogue, profile=DEFAULT_PROFILE):
     """Return WARPS, NT, KG, WARP_M. Each CTA covers WARPS / WARP_M column tiles."""
-    wide = profile_config(profile).wide_b64
+    cfg = profile_config(profile)
+    if batch == 4 and cfg.b4_geo is not None:
+        return cfg.b4_geo
+    if batch == 16 and cfg.b16_geo is not None:
+        return cfg.b16_geo
+    if batch == 64 and cfg.b64_geo is not None:
+        return cfg.b64_geo
+    wide = cfg.wide_b64
     if batch == 64 and wide:
         wm, nt = {128: (2, 4), 1281: (1, 2)}[wide]
         return 8, nt, 1, wm
@@ -100,7 +120,7 @@ def _projection_sources(pair_packed, profile="p3"):
     for name, tile, mode, epilogue in _variants(profile):
         if mode == "mma":
             warps, nt, kg, wm = mma_geometry_2d(tile, epilogue, profile)
-            blocks = ",2" if tile == 64 and (config.wide_b64 or epilogue == "gate_up_swiglu") else ""
+            blocks = ",2" if tile == 64 and (config.wide_b64 or config.b64_geo or epilogue == "gate_up_swiglu") else ""
             bounds = f"__launch_bounds__({warps*32}{blocks}) "
             extra = f",{wm},{str(config.vec_w).lower()}" if config.vec_w or wm != 1 else ""
             project = f"project_mma<{tile},{epilogue.upper()},{warps},{nt},{kg}{extra}>"
@@ -121,10 +141,12 @@ def source(bf16, pair_packed=False, profile=DEFAULT_PROFILE):
     config = profile_config(profile)
     kernels = (code for _, code in _projection_sources(pair_packed, profile))
     flags = (f"#define IS_BF16 {int(bf16)}\n#define B4_H2W_OPT {int(config.b4_h2w_opt)}\n"
-             f"#define WIDE_B64 {int(bool(config.wide_b64))}\n"
+             f"#define DIRECT_MMA {int(config.direct_mma)}\n"
+             f"#define WIDE_B64 {int(bool(config.wide_b64 or config.b64_geo))}\n"
              f"#define GROUPED_THREADS {GROUPED_THREADS}\n")
     return (flags + _LOAD + _DOT + _PROJECTION + _MMA_PTX + _MMA +
-            "\n".join(kernels) + _POINTWISE + _ATTENTION + (_GROUPED if config.grouped_attn else ""))
+            "\n".join(kernels) + _POINTWISE + _ATTENTION + (_GROUPED if config.grouped_attn else "")
+            + (_REPACK_DIRECT_MMA if config.direct_mma else ""))
 
 
 _LOAD = r"""
@@ -547,6 +569,10 @@ __device__ __forceinline__ MmaWeight issue_mma_weight(Matrix a, int col, int N, 
     if(col<N && g<groups) {
         int lane=threadIdx.x%32, row=lane/4, pair=lane%4;
         int panel=col/4, idx=(panel+row/4)*groups+g;
+#if DIRECT_MMA
+        uint4 v=stream_weight(a.w+size_t((col/8)*groups+g)*32+lane);
+        w.words[0]=v.x; w.words[1]=v.y; w.words[2]=v.z; w.words[3]=v.w;
+#else
         if constexpr(VEC_W) {
             uint4 v=stream_weight(a.w+size_t(idx)*16+(lane&15));
             w.words[0]=v.x; w.words[1]=v.y; w.words[2]=v.z; w.words[3]=v.w;
@@ -555,6 +581,7 @@ __device__ __forceinline__ MmaWeight issue_mma_weight(Matrix a, int col, int N, 
             #pragma unroll
             for(int c=0;c<4;++c) w.words[c]=stream_word(p+16*c);
         }
+#endif
         w.zero=(a.zeros[idx]>>(8*(row%4)))&15;
         // D's two columns follow the lane pair, not the B fragment's row.
         w.scale=((const unsigned*)a.scales)[2*((panel+pair/2)*groups+g)+pair%2];
@@ -564,6 +591,7 @@ __device__ __forceinline__ MmaWeight issue_mma_weight(Matrix a, int col, int N, 
 
 template<bool VEC_W>
 __device__ __forceinline__ void transpose_mma_weight(MmaWeight& w) {
+#if !DIRECT_MMA
     if constexpr(VEC_W) {
         // Every lane participates, including tail warps with zero-filled
         // fragments. Exchange row bits without changing the low pair bits.
@@ -573,6 +601,7 @@ __device__ __forceinline__ void transpose_mma_weight(MmaWeight& w) {
         transpose_pair(w.words[0],w.words[2],row&2,8);
         transpose_pair(w.words[1],w.words[3],row&2,8);
     }
+#endif
 }
 
 template<int BM, int NT, int MT, bool VEC_W, class Word=unsigned, bool WIDE=false>
@@ -601,8 +630,6 @@ __device__ __forceinline__ void mma_group(const uint4* x, MmaWeight* w,
         unsigned b0[NT], b1[NT];
         #pragma unroll
         for(int t=0;t<NT;++t) {
-            // Broadcast chunks 2*step and 2*step+1 within the same row.
-            int src=row*4+(step*2)%4;
             unsigned word=w[t].words[WIDE ? 0 : step/2];
             if constexpr(WIDE) {
                 if(step&1) {
@@ -611,10 +638,18 @@ __device__ __forceinline__ void mma_group(const uint4* x, MmaWeight* w,
                     w[t].words[2]=w[t].words[3];
                 }
             }
+#if DIRECT_MMA
+            int sh=(step&1)*8;
+            __half2 l=__hsub2(biased_digits(word>>sh),zero[t]);
+            __half2 h=__hsub2(biased_digits(word>>(sh+4)),zero[t]);
+#else
+            // Broadcast chunks 2*step and 2*step+1 within the same row.
+            int src=row*4+(step*2)%4;
             unsigned lo=__shfl_sync(0xffffffffu,word,src);
             unsigned hi=__shfl_sync(0xffffffffu,word,src+1);
             __half2 l=__hsub2(biased_digits(lo>>(4*pair)),zero[t]);
             __half2 h=__hsub2(biased_digits(hi>>(4*pair)),zero[t]);
+#endif
             b0[t]=*(unsigned*)&l;
             b1[t]=*(unsigned*)&h;
         }
@@ -1006,5 +1041,30 @@ extern "C" __global__ void attention_decode_grouped(const uint4* q, const uint4*
         if(!row) combine(tmp,min(SUBWARPS,end-start),lane,
                          splits>1 ? parts+h*splits+s : nullptr,out+h*16);
     }
+}
+"""
+
+_REPACK_DIRECT_MMA = r"""
+extern "C" __global__ void repack_pair_to_mma(const uint4* src, uint4* dst, int N, int groups) {
+    int tid_i=blockIdx.x*blockDim.x+threadIdx.x;
+    int tiles=N/8;
+    if(tid_i>=tiles*groups*32) return;
+    int lane=tid_i&31, tg=tid_i>>5;
+    int tile=tg/groups, g=tg%groups;
+    int row=lane>>2, pair=lane&3;
+    int panel=tile*2+(row>>2), r=row&3;
+    const uint4* base=src+size_t(panel*groups+g)*16;
+    unsigned out[4]={};
+    #pragma unroll
+    for(int c=0;c<4;++c) {
+        #pragma unroll
+        for(int j=0;j<4;++j) {
+            unsigned w=((const unsigned*)(base+4*c+j))[r];
+            unsigned lo=(w>>(4*pair))&15u;
+            unsigned hi=(w>>(4*(pair+4)))&15u;
+            out[c]|=(lo<<(4*j))|(hi<<(16+4*j));
+        }
+    }
+    dst[tid_i]=make_uint4(out[0],out[1],out[2],out[3]);
 }
 """
