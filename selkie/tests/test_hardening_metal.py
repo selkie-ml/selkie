@@ -255,11 +255,12 @@ def test_runtime_native_pending_only_consumed_by_wait():
     from selkie.backends.metal4 import runner
 
     source = Path(runner.__file__).with_suffix(".cpp").read_text()
-    wait = source.split("Receipt wait(uint64_t ticket)", 1)[1].split("const Bucket &bucketFor", 1)[0]
-    commit = source.split("Receipt commitRound(", 1)[1].split("void helper(", 1)[0]
+    wait = source.split("Receipt wait(", 1)[1].split("\n    }", 1)[0]
+    commit = source.split("Receipt commitRound(", 1)[1].split("\n    }", 1)[0]
     assert "pending.emplace(ticket, result)" in commit
     assert "pending.erase" not in commit and "pending.clear" not in commit
-    assert "pending.find(ticket)" in wait and "pending.erase(it)" in wait
+    assert wait.index("retire(ticket") < wait.index("pending.find(ticket)") < wait.index("pending.erase(it)")
+    assert source.count("pending.erase") == 1 and "pending.clear" not in source
 
 
 def test_runtime_delayed_first_wait_across_ring_reuse():

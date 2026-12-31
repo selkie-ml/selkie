@@ -302,15 +302,17 @@ def test_solver_tpu_sparse_budget_survives_lowering():
                                       profile)
 
 
-@pytest.mark.parametrize("batch, width, tile", [(9, 7, 8), (8, 8, 8), (13, 5, 64)])
-def test_solver_tpu_expert_padded_gate_workspace(batch, width, tile):
+@pytest.mark.parametrize("batch, width", [(9, 7), (8, 8), (13, 5)])
+def test_solver_tpu_expert_padded_gate_workspace(batch, width):
     from selkie.lower.tpu_plan import lower_tpu_execution_plan
 
     model = s.qwen4_mtp(s.Qwen4Config.tiny(max_batch=batch, max_verify_m=width, budget=2048, top_k=1))
     plan = lower_tpu_execution_plan(model, s.resolve_profile("tpu_v6e_1"))
     launch = next(l for l in plan.launches if l.family == "ragged_gmm_moe")
-    assert launch.schedule.tile_m == tile
-    padded_rows = launch.grid[0] * tile
+    # Segmented routing keeps eight-row tiles on both sides of 64 routes.
+    assert launch.schedule.tile_m == 8
+    padded_rows = launch.grid[0] * launch.schedule.tile_m
+    assert padded_rows >= batch * width
     # Routed BF16 inputs must coexist with the padded FP32 gate/up result.
     assert plan.scratch_bytes >= padded_rows * (2*model.d_model + 4*256)
 

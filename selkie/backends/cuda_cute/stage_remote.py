@@ -69,7 +69,7 @@ def collect_selkie_cuda_allowlist(
         "selkie/models": {"*.py"},
         "selkie/backends": {"__init__.py", "base.py"},
         "selkie/backends/cuda_cute": {f"**/*{ext}" for ext in _CUDA_EXTS},
-        "selkie/tables": {"apple10_cpu_ane.json", "nvidia_sm103_mig1g.json",
+        "selkie/tables": {"apple9.json", "apple10_cpu_ane.json", "nvidia_sm103_mig1g.json",
                           *(f"nvidia_sm{sm}.json" for sm in (75, 80, 89, 90, 100))},
     }
     for directory, patterns in trees.items():

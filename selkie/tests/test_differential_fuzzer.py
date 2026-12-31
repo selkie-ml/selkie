@@ -157,6 +157,7 @@ def _native_cpu():
 def _run_cpu(case, cpu):
     from selkie import numpy_ref as ref
     from selkie.numeric import bf16_fence_np
+    from selkie.rope import RoPESpec, compute_inv_freq_f32
 
     rng = np.random.default_rng(case.seed)
     m, n, k = case.m, case.n, case.k
@@ -187,12 +188,13 @@ def _run_cpu(case, cpu):
 
     width = max(2, n)
     rotary = 2 * int(rng.integers(1, width // 2 + 1))
-    freq = 10000. ** (-np.arange(0, rotary, 2, dtype=np.float32) / rotary)
+    freq = compute_inv_freq_f32(RoPESpec("neox", rotary, rotary))
     seq = floats(m, int(rng.integers(1, 4)), width)
     boundary = int(rng.choice((16, 64, 256, 4096)))
     pos = np.arange(m, dtype=np.int32) + boundary - 1
-    _close(cpu.rope(seq, freq, pos, rotary), ref._rope(seq, pos, rotary, 10000.),
-           "rope", atol=5e-6, rtol=0)
+    rotated = cpu.rope(seq, freq, pos, rotary)
+    _close(rotated, ref._rope(seq, pos, rotary, 10000.), "rope", atol=5e-6, rtol=0)
+    _close(rotated[..., rotary:], seq[..., rotary:], "rope tail", atol=0, rtol=0)
 
     # NVFP4 needs whole groups. Keep at least one expert empty, with repeated
     # routes allowed among the others, including a nonzero expert index.
@@ -946,6 +948,13 @@ _METAL_MATH = {
     "embedding": ("rcb.tokens[", "table["), "rmsnorm": ("sqrt(simd_sum(",),
     "linear": ("fma(",), "fanout_linear": ("fma(",), "causal_conv": ("rcb.anc[", "fma("),
     "position_encode": ("rcb.row_pos[", "cos(", "sin("),
+    "post_qkv_glue": ("float2(float(q_in[base+i]),float(q_in[base+j]))",
+                      "float2(float(k_in[base+i]),float(k_in[base+j]))",
+                      "q_out[base+i]=bfloat(bf16_fence(ab.x))", "q_out[base+j]=bfloat(bf16_fence(ab.y))"),
+    "residual_rmsnorm": ("bf16_fence(float(x_in[base+i])+float(proj[base+i]))", "x_new[base+i]=r",
+                         "ss+=float(r)*float(r)", "ss=simd_sum(ss)", "total=simd_sum(",
+                         "rrms=rsqrt(total/float(D)+", "*rrms", "bf16_fence(v*(float(gamma[",
+                         "y_norm[base+i]=y"),
     "quantize_pending_kv": ("float(k[i])", "float(v[i])"),
     "gqa": ("rcb.anc[", "fma(float(q[", "flash_weight(prob[", "simd_sum(mass)",
             "fma(prob[", "y+=acc;", "out[qbase+c]=bfloat(y);"),
@@ -980,7 +989,21 @@ def _check_metal_kernel(kernel, bindings):
             break
     assert depth == 0 and source.count("kernel void ") == 1, name
     code = "".join(body.split())
-    for fragment in _METAL_MATH[name.removeprefix("selkie_")]:
+    op = name.removeprefix("selkie_")
+    required = _METAL_MATH[op]
+    if op == "post_qkv_glue":
+        # Q and K must each rotate. The shared helper alone cannot prove either call.
+        if code.count("if(p<R/2)ab=rotate_pair(ab,rcb.row_pos[row],p);") != 2:
+            raise _Mismatch(f"Metal {name}", "missing Q or K rotation")
+        if "uchar *pending_k" in signature:
+            required += ("pending_k[dst+i]=pack_e4m3fn(bf16_fence(ab.x)*16.f)",
+                         "pending_k[dst+j]=pack_e4m3fn(bf16_fence(ab.y)*16.f)",
+                         "pending_v[dst+i]=pack_e4m3fn(float(v_in[base+i])*32.f)")
+        else:
+            required += ("pending_k[dst+i]=bfloat(bf16_fence(ab.x))",
+                         "pending_k[dst+j]=bfloat(bf16_fence(ab.y))",
+                         "pending_v[dst+i]=bfloat(bf16_fence(float(v_in[base+i])))")
+    for fragment in required:
         if fragment not in code:
             raise _Mismatch(f"Metal {name}", f"missing computation {fragment}")
 
@@ -1141,6 +1164,26 @@ def test_inference_rejects_constant_metal_attention(monkeypatch, whole_body):
     c = _Inference(0, 3, 2, 3, 8, 1, 17, "f32", 1, 1, 1, ("gqa",), ())
     with pytest.raises(_Mismatch, match="Metal selkie_gqa"):
         _check(c, _run_inference)
+
+
+@pytest.mark.parametrize("kernel,expr", [
+    ("post_qkv_glue", "rotate_pair(ab, rcb.row_pos[row], p)"),
+    ("residual_rmsnorm", "float(r)*float(r)"),
+])
+def test_inference_rejects_broken_metal_glue(monkeypatch, kernel, expr):
+    from selkie.backends.metal4.qwen4_kernels import Tape
+
+    emit = Tape.emit
+
+    def corrupt(tape, name, grid, threads, args, body, *rest, **kwargs):
+        if name == kernel:
+            body = body.replace(expr, "0.f", 1)
+        return emit(tape, name, grid, threads, args, body, *rest, **kwargs)
+
+    monkeypatch.setattr(Tape, "emit", corrupt)
+    c = _Inference(0, 3, 2, 3, 8, 1, 17, "f32", 1, 1, 1, ("gqa",), ())
+    with pytest.raises(_Mismatch, match=f"Metal {kernel}"):
+        _run_inference(c)
 
 
 def test_inference_rejects_wrong_metal_offset(monkeypatch):

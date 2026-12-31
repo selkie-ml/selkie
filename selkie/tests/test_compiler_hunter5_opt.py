@@ -33,8 +33,9 @@ def _ms(fn, runs=3):
     return 1000 * median(repeat(fn, number=1, repeat=runs))
 
 
+# Metal also verifies the rescheduled tape and scratch arena before and after packing.
 @pytest.mark.parametrize("name,original_calls", [
-    ("h100_sm90", 9), ("tpu_v6e_1", 11), ("tpu_v5e_1", 11), ("m4_max_40c", 9)])
+    ("h100_sm90", 9), ("tpu_v6e_1", 11), ("tpu_v5e_1", 11), ("m4_max_40c", 13)])
 def test_lowering(name, original_calls):
     spec = sk.llama3_8b(max_len=1024)
 
@@ -276,7 +277,9 @@ def test_merge_and_head(name):
     if name == "m4_max_40c":
         graph = fusion.fuse_model(sk.llama3_8b(layers=1), cost_guided=True, profile_or_hw=P[name])
         head, = (d for d in graph.cost_decisions if d[0] == "logits")
-        assert head[1] and head[2] == pytest.approx(-61.76000798246787)
+        # The shared projection cancels. Only one BF16 logits round trip,
+        # dispatch, RAW fence and the net selection body are saved.
+        assert head[1] and head[2] == pytest.approx(-6.974422843148659)
 
 
 def test_fusion_cliff_and_noise():

@@ -122,23 +122,25 @@ def test_staging_wipe(tmp_path):
 #include <unistd.h>
 
 static int checked = 0;
-static int checked_unlink(const char *path) {
+static int checked_unlinkat(int parent, const char *path, int flags) {
     struct stat st{};
-    assert(::lstat(path, &st) == 0);
+    assert(::fstatat(parent, path, &st, AT_SYMLINK_NOFOLLOW) == 0);
     if (S_ISREG(st.st_mode)) {
-        FILE *f = std::fopen(path, "rb");
+        FILE *f = ::fdopen(::openat(parent, path, O_RDONLY | O_NOFOLLOW), "rb");
         assert(f);
         for (off_t i = 0; i < st.st_size; ++i) assert(std::fgetc(f) == 0);
         assert(std::fclose(f) == 0);
         ++checked;
     }
-    return ::unlink(path);
+    return ::unlinkat(parent, path, flags);
 }
-#define unlink checked_unlink
+#define unlink(path) checked_unlinkat(AT_FDCWD, path, 0)
+#define unlinkat checked_unlinkat
 namespace {
 """ + helpers + r"""
 }
 #undef unlink
+#undef unlinkat
 int main() {
     size_t files = 0, bytes = 0;
     assert(wipeRegularFileAndUnlink("stage/link", &files, &bytes) != 0);
@@ -154,7 +156,7 @@ int main() {
     assert(::mkfifo("mixed/fifo", 0600) == 0);
     assert(::close(::creat("mixed/file", 0600)) == 0);
     assert(wipeDirectoryContentsAndRemove("mixed", &files, &bytes) == EINVAL);
-    assert(files == 5 && ::access("mixed/fifo", F_OK) == 0);
+    assert(checked == 5 && files == 5 && ::access("mixed/fifo", F_OK) == 0);
 }
 """, "-O1")
     assert outside.read_bytes() == b"untouched"

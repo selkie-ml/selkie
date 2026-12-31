@@ -528,7 +528,7 @@ def test_invalid_counter_fields_fail_closed(key, value, source):
 
 CUDA_DIR = "selkie/backends/cuda_cute"
 SOURCES = (
-    "selkie/tables/apple10_cpu_ane.json",
+    "selkie/tables/apple10_cpu_ane.json", "selkie/tables/apple9.json",
     "selkie/__init__.py", "selkie/lower/plan.py", "selkie/backends/__init__.py",
     f"{CUDA_DIR}/live_cert.py", f"{CUDA_DIR}/probe.cu", f"{CUDA_DIR}/ops.cuh",
     *(f"selkie/tables/nvidia_{arch}.json" for arch in ARCHES),
@@ -592,6 +592,7 @@ def test_stage_default_deny_and_reproducible_archive(source_tree):
 @pytest.mark.skipif(not Path("/dev/shm").is_dir(), reason="standalone staging requires Linux tmpfs")
 def test_standalone_cert_import_from_default_archive():
     files, data = stage.pack_tarball_bytes()
+    assert "selkie/tables/apple9.json" in files
     assert "selkie/tables/apple10_cpu_ane.json" in files
     assert "selkie/tables/apple10.json" not in files
     with tempfile.TemporaryDirectory(dir=nvcc.ram_cache_root("test_archive")) as stage_dir:

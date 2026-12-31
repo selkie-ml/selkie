@@ -286,6 +286,10 @@ int main() {
         fail_after = fail;
         try {
             Pools p(fence);
+            // Four fast workers start eagerly. The sixth failure point is
+            // reached only when the first wide submission requests its pool.
+            assert(!p.wide_allocated());
+            p.select(max_workers);
             assert(false);
         } catch (const std::runtime_error&) {
             assert(fail_after == 0);

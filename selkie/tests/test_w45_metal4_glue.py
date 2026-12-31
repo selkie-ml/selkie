@@ -218,6 +218,16 @@ def _launches(plan):
     (models.qwen3_30b_a3b, ((778, 729), (490, 489)), ((773, 724), (485, 484))),
 ])
 def test_plans(builder, ar, verify):
+    # Other tests may have loaded an optional SDK in the parent interpreter.
+    script = f"""
+from {builder.__module__} import {builder.__name__} as builder
+from selkie.tests.test_w45_metal4_glue import _check_plans
+_check_plans(builder, {ar!r}, {verify!r})
+"""
+    subprocess.run([sys.executable, "-B", "-c", script], check=True, timeout=60)
+
+
+def _check_plans(builder, ar, verify):
     model = builder()
     old = compile_model_metal4(model, buckets=(1, 4), enable_glue=False)
     new = compile_model_metal4(model, buckets=(1, 4))

@@ -22,6 +22,7 @@ from selkie.lower import execution_plan as ep
 from selkie.numeric import bf16_fence_np
 from selkie.pack import pack_q4_g64, unpack_q4_g64
 from selkie.probe import ProbeDriver
+from selkie.rope import RoPESpec, compute_inv_freq_f32
 from selkie.target import TargetProfile
 
 
@@ -440,7 +441,7 @@ def test_rope_full_and_partial(runner):
     x[1, 2] = x[2, -1] = np.nan
     pos = np.array([0, 1, 2, 27, 52, 513, 4095], np.int32)
     for d in (66, 30):
-        freq = 10000. ** (-np.arange(0, d, 2, dtype=np.float32) / d)
+        freq = compute_inv_freq_f32(RoPESpec("neox", 66, d))
         expected = ref._rope(x[:, None, :], pos, d, 10000.)[:, 0]
         actual = runner.rope(x, freq, pos, rotary_dim=0 if d == 66 else d)
         print(f"RoPE width={d} max_abs={_error(actual, expected, 5e-6)}")
@@ -454,7 +455,7 @@ def test_batched_rope_sequence_positions(monkeypatch, fallback, heads):
     cpu = CpuSmeRunner()
     assert (cpu.ext is None) == fallback
     x = np.random.default_rng(601).standard_normal((3, 5, heads, 10), dtype=np.float32)
-    freq = 10000. ** (-np.arange(0, 8, 2, dtype=np.float32) / 8)
+    freq = compute_inv_freq_f32(RoPESpec("neox", 10, 8))
     seq = np.array([0, 2, 4, 13, 19], np.int32)
     for pos in (seq, seq[None, :], seq + np.arange(3)[:, None]):
         _error(cpu.rope(x, freq, pos, 8), ref._rope(x, pos, 8, 10000.), 5e-6)

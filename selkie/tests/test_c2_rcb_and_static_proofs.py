@@ -503,7 +503,11 @@ def test_lowering_and_overlay_lineage():
 def test_physical_alias_write_and_wipe_veto():
     state = StateSlot("out", (32,), "float32", "recurrent", "episode", "overwrite", "prefix")
     model = ModelSpec("test", 128, 64, 1, 4096, 8, (), (state,), (), (), ())
-    plan = _plan(physical=lower(model))
+    physical = lower(model)
+    with pytest.raises(VerificationError, match="read-only weight aliases writable storage"):
+        _plan(physical=physical)
+    # Forge the physical tie after construction to exercise the independent prefix checks.
+    plan = replace(_plan(), physical=physical)
     with pytest.raises(VerificationError, match="shared_prefix_ro"):
         ep.verify_execution_plan(plan, codec_receipts=(PREFIX,), wipe_contract=WIPE)
     # Remove the wipe to exercise the alias write check independently.

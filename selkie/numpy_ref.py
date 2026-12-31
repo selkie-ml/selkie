@@ -458,11 +458,14 @@ def _position(inputs, weights, p):
 
 
 def _rope(x, position, d, theta, scale=1.):
-    """Sparse indexer uses the decoder pairing and an explicit head axis."""
+    """Rotate the even prefix of each explicit head, preserving any unpaired tail."""
     if not d:
         return x
-    spec = rope_spec_from_scaling(scale, head_dim=x.shape[-1], rotary_dim=d, theta=theta, layout="neox")
-    return apply_rope_reference(x, np.asarray(position)[..., None], spec)
+    if d > x.shape[-1]:
+        raise ValueError("invalid rotary width")
+    spec = rope_spec_from_scaling(scale, head_dim=d, rotary_dim=d, theta=theta, layout="neox")
+    rotated = apply_rope_reference(x[..., :d], np.asarray(position)[..., None], spec)
+    return rotated if d == x.shape[-1] else np.concatenate((rotated, x[..., d:]), axis=-1)
 
 
 def _conv(inputs, weights, history, p):
