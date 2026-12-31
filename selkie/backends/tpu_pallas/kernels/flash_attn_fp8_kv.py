@@ -307,7 +307,8 @@ def _masked_attention(q, k, v, mask, bq, kv_tile, interpret, scales=None, fast=F
 
 
 def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_size=None,
-                             tile_kv=512, fp8_dot=False, interpret=False, layer_idx=None):
+                             tile_kv=512, fp8_dot=False, interpret=False, layer_idx=None,
+                             backend="pallas_decode"):
     """Decode [B,KV,G,D] against an inclusive prefix of [B,KV,S,D].
 
     For a carried bank pass k=[L,2,B,KV,S,D], v=None and layer_idx. DMA
@@ -345,6 +346,14 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
         return a.reshape(*a.shape[:-2], -1, bk, d)
 
     arrays = (panels(k),) if bank else (panels(k), panels(v))
+    control = jnp.stack((jnp.clip(jnp.asarray(pos, jnp.int32)+1, 0, s),
+                         jnp.asarray(layer_idx if bank else 0, jnp.int32)))
+    if backend != "pallas_decode":
+        if backend not in PIPELINED_DECODE or fp8_dot:
+            raise ValueError("invalid pipelined decode backend or dot type")
+        complete = isinstance(pos, int) and pos == s-1 and s % bk == 0
+        return _pipelined_decode(q, arrays, control, k_scale, v_scale, width, bank,
+                                 backend, interpret, complete)
     hbm = pl.BlockSpec(memory_space=pl.ANY)
     specs = (hbm,)*len(arrays)
     query = q.astype(jnp.float32) * d**-.5
@@ -442,8 +451,6 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
         _, mass, acc = lax.fori_loop(jnp.int32(0), steps, visit, initial)
         out[...] = (acc / jnp.maximum(mass, 1.))[:g]
 
-    control = jnp.stack((jnp.clip(jnp.asarray(pos, jnp.int32)+1, 0, s),
-                         jnp.asarray(layer_idx if bank else 0, jnp.int32)))
     spec = pl.BlockSpec((None, None, g, d), lambda i, j, ctl: (i, j, 0, 0))
     buf = pltpu.VMEM((2, bk, d), k.dtype)
     sem = pltpu.SemaphoreType.DMA((2,))
@@ -455,3 +462,194 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
                             compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)*2))(
                                 control, query.astype(dtype), *arrays)
     return result * v_scale if blocks == 1 else result
+
+
+PIPELINED_DECODE = ("v6e_pipelined_bf16", "v6e_pipelined_xla_block", "v6e_batched_kv",
+                    "v6e_batched_kv_exp2", "v6e_fp8_mxu_batched")
+
+
+def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpret, complete):
+    """Persistent DMA or Mosaic-buffered groups of contiguous heads.
+
+    Flatten only the two adjacent batch/head dimensions. In particular, never
+    transpose the layer bank or extract its active layer in XLA. A static final
+    position lets Mosaic specialize away the entire prefix epilogue.
+    """
+    import inspect
+
+    b, h, g, d = q.shape
+    n = b*h
+    tiles, bk = arrays[0].shape[-3:-1]
+    manual = backend == "v6e_pipelined_bf16"
+    native = backend == "v6e_fp8_mxu_batched"
+    base2 = native or backend == "v6e_batched_kv_exp2"
+    exp = jnp.exp2 if base2 else jnp.exp
+    dtype = jnp.float8_e4m3fn if native else jnp.bfloat16
+    group = 2 if backend == "v6e_batched_kv" and n % 2 == 0 else 1
+    if base2:
+        group = 4 if n % 4 == 0 else 2 if n % 2 == 0 else 1
+    blocks = ks.shape[-2]
+    # Keep one persistent owner for ordinary per-head scales. Very fine
+    # scale grids can otherwise consume more VMEM than the entire KV pipe.
+    size = n if manual else group
+    if manual:
+        row_bytes = 2*8*d*(2+4) + (2*blocks*8*128*4 if blocks > 1 else 0)
+        while size > 1 and (n % size or size*row_bytes + 4*bk*d > 14 << 20):
+            size -= 1
+    query = q.astype(jnp.float32) * (d**-.5 * (1.4426950408889634 if base2 else 1.))
+    if blocks == 1:
+        query *= ks
+    query = jnp.pad(query.reshape(n, g, d), ((0, 0), (0, 8-g), (0, 0)))
+    if native:
+        unit = jnp.maximum(jnp.abs(query).max(-1, keepdims=True), 1.e-12) / 448.
+        query = encode_fp8(query, unit)
+        if arrays[0].dtype == jnp.uint8:
+            arrays = tuple(lax.bitcast_convert_type(a, dtype) for a in arrays)
+    planes = tuple(a.reshape(*a.shape[:-5], n, tiles, bk, d) for a in arrays)
+    inputs = (query.astype(dtype), *planes)
+    if blocks > 1:
+        # Only multi-scale caches need VMEM factors. Rows 0/1 carry K/V.
+        factors = jnp.concatenate((ks, vs), -1).reshape(n, blocks, 2, 1)
+        inputs += (jnp.broadcast_to(jnp.tile(factors, (1, 1, 4, 1)), (n, blocks, 8, 128)),)
+    if native:
+        inputs += (jnp.broadcast_to(unit, (n, 8, 128)),)
+
+    def dot(a, w):
+        return jnp.dot(a.astype(dtype), w.astype(dtype),
+                       precision=lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
+
+    def head(lhs, load, factors, length, q_unit=None):
+        zero = jnp.zeros((8, 1), jnp.float32)
+        init = zero-jnp.inf, zero, jnp.zeros((8, d), jnp.float32)
+
+        def visit(t, state, tail=False, terminal=False):
+            key, val = load(t, terminal)
+            if key.dtype == jnp.uint8:
+                key, val = map(swar_e4m3fn_decode_jax, (key, val))
+            score = dot(lhs, key.T)
+            if native:
+                score *= q_unit
+            if blocks > 1:
+                scale = factors[lax.div(t, jnp.int32(width//bk))]
+                score *= scale[:1, :1]
+            if tail:
+                live = (t*bk + jnp.arange(bk))[None, :] < length
+                score = jnp.where(live, score, -jnp.inf)
+                # Future slots can contain NaNs even when probabilities are zero.
+                mask = jnp.broadcast_to(live, (128, bk)).T[:, :1]
+                val = jnp.where(mask, val, jnp.zeros_like(val))
+            peak, mass, acc = state
+            new = jnp.maximum(peak, jnp.max(score, axis=1, keepdims=True))
+            factor = exp(peak-new)
+            p = exp(score-new)
+            partial = dot(p * 448., val) / 448. if native else dot(p, val)
+            if blocks > 1:
+                partial *= scale[1:2, :1]
+            return new, mass*factor + p.sum(axis=1, keepdims=True), acc*factor + partial
+
+        if manual:
+            # Peel the last transfer so all earlier visits enqueue t+1
+            # unconditionally. Only the epilogue can advance to a new head.
+            end = jnp.int32(tiles-1) if complete else lax.div(jnp.maximum(length-1, 0), jnp.int32(bk))
+            state = init if tiles == 1 else lax.fori_loop(jnp.int32(0), end, visit, init)
+            if complete:
+                state = visit(end, state, terminal=True)
+            else:
+                def finish(a):
+                    return lax.cond((end+1)*bk == length,
+                                    lambda x: visit(end, x, terminal=True),
+                                    lambda x: visit(end, x, tail=True, terminal=True), a)
+                state = lax.cond(length > 0, finish, lambda a: a, state)
+        elif complete and tiles == 1:
+            state = visit(jnp.int32(0), init)
+        else:
+            full = jnp.int32(tiles) if complete else lax.div(length, jnp.int32(bk))
+            state = lax.fori_loop(jnp.int32(0), full, visit, init)
+            if not complete:
+                state = lax.cond(full*bk < length, lambda a: visit(full, a, True), lambda a: a, state)
+        return state[2] / jnp.maximum(state[1], 1.)
+
+    def persistent(ctl, qr, *refs):
+        *src, out, kb, vb, ksem, vsem = refs
+        length = ctl[0]
+        steps = jnp.int32(tiles) if complete else lax.div(length + bk-1, jnp.int32(bk))
+
+        def copies(i, t, slot):
+            if size != n:
+                i = pl.program_id(0)*size + i
+            if bank:
+                key, val = (src[0].at[ctl[1], plane, i, t] for plane in (0, 1))
+            else:
+                key, val = (a.at[i, t] for a in src[:2])
+            return (pltpu.make_async_copy(key, kb.at[slot], ksem.at[slot]),
+                    pltpu.make_async_copy(val, vb.at[slot], vsem.at[slot]))
+
+        @pl.when(steps > 0)
+        def prime():
+            for op in copies(jnp.int32(0), jnp.int32(0), jnp.int32(0)):
+                op.start()
+
+        def run(i, _, last=False):
+            def load(t, terminal):
+                # Continue alternating slots across odd-length prefixes.
+                flat = i*steps + t
+                slot = flat & 1
+                if not terminal or not last:
+                    next_i, next_t = (i+1, jnp.int32(0)) if terminal else (i, t+1)
+                    for op in copies(next_i, next_t, slot ^ 1):
+                        op.start()
+
+                key, val = copies(i, t, slot)
+                key.wait()
+                k = kb[slot].astype(jnp.bfloat16) if kb.dtype != jnp.uint8 else kb[slot]
+                val.wait()
+                return k, vb[slot]
+
+            factors = src[-1].at[i] if blocks > 1 else None
+            out[i] = head(qr[i], load, factors, length)
+
+        lax.fori_loop(0, size-1, run, None)
+        run(jnp.int32(size-1), None, last=True)
+
+    def buffered(ctl, qr, *refs):
+        *src, out = refs
+        for i in range(group):
+            def load(t, terminal):
+                if bank:
+                    return src[0][0, i, t], src[0][1, i, t]
+                return src[0][i, t], src[1][i, t]
+
+            factors = src[len(planes)].at[i] if blocks > 1 else None
+            unit_i = src[-1][i][:, :1] if native else None
+            out[i] = head(qr[i], load, factors, ctl[0], unit_i)
+
+    rows = pl.BlockSpec((size, 8, d), lambda i, ctl: (i, 0, 0))
+    scratch = ()
+    if manual:
+        specs = (pl.BlockSpec(memory_space=pl.ANY),)*len(planes)
+        buf = pltpu.VMEM((2, bk, d), planes[0].dtype)
+        sem = pltpu.SemaphoreType.DMA((2,))
+        scratch = (buf, buf, sem, sem)
+    else:
+        opts = {}
+        if hasattr(pl, "Buffered") and "pipeline_mode" in inspect.signature(pl.BlockSpec).parameters:
+            # Mosaic BlockSpec lowering in JAX 0.11.2 and 0.12.1 caps this at two.
+            opts["pipeline_mode"] = pl.Buffered(buffer_count=2)
+        shape = (group, tiles, bk, d)
+        if bank:
+            specs = (pl.BlockSpec((None, 2, *shape), lambda i, ctl: (ctl[1], 0, i, 0, 0, 0), **opts),)
+        else:
+            specs = (pl.BlockSpec(shape, lambda i, ctl: (i, 0, 0, 0), **opts),)*2
+    if blocks > 1:
+        specs += (pl.BlockSpec((size, blocks, 8, 128), lambda i, ctl: (i, 0, 0, 0)),)
+    if native:
+        specs += (pl.BlockSpec((size, 8, 128), lambda i, ctl: (i, 0, 0)),)
+    grid = pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=1, grid=(n//size,),
+                                       in_specs=(rows, *specs), out_specs=rows, scratch_shapes=scratch)
+    result = pl.pallas_call(
+        persistent if manual else buffered, grid_spec=grid, name=backend, interpret=interpret,
+        out_shape=jax.ShapeDtypeStruct(query.shape, jnp.float32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary" if manual else "parallel",))
+    )(control, *inputs)
+    result = result[:, :g].reshape(q.shape)
+    return result * vs if blocks == 1 else result
