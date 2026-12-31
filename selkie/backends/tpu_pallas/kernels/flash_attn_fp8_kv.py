@@ -8,6 +8,50 @@ import jax.numpy as jnp
 from .primitives import swar_e4m3fn_decode_jax, tile_size
 
 
+def _unpack_measurement(input_bytes, dev_ms, gbs):
+    # Same element count in each reduction, so compare time, not byte rates.
+    return dict(input_bytes=input_bytes, dev_ms=dev_ms, gbs=gbs,
+                speedup_vs_e4m3fn=.6526754 / dev_ms,
+                speedup_vs_bf16=.6896196000000001 / dev_ms,
+                source="pass8_run2_fp8_attn.json")
+
+
+TRILLIUM_V6E_KV_UNPACK_LAW = {
+    "bfloat16": _unpack_measurement(1 << 30, .6896196000000001, 1557.0059551671673),
+    "float8_e4m3fn": _unpack_measurement(1 << 29, .6526754, 822.5695529508237),
+    "float8_e5m2": _unpack_measurement(1 << 29, .3554716, 1510.306061018658),
+    "int8": _unpack_measurement(1 << 29, .36255180000000004, 1480.81160264547),
+}
+DEFAULT_FAST_KV_DTYPE = "int8"
+FAST_KV_DTYPES = (jnp.int8, jnp.float8_e5m2, jnp.float8_e4m3fn, jnp.uint8)
+_DTYPES = {t.__name__: t for t in (*FAST_KV_DTYPES, jnp.bfloat16)}
+_DTYPES.update(bf16=jnp.bfloat16, e4m3fn=jnp.float8_e4m3fn, e5m2=jnp.float8_e5m2)
+
+
+def resolve_kv_dtype(spec):
+    """Resolve a cache format without allocating a device array."""
+    if isinstance(spec, str):
+        if spec in _DTYPES:
+            return _DTYPES[spec]
+    elif spec in (*FAST_KV_DTYPES, jnp.bfloat16):
+        return jnp.dtype(spec).type
+    raise ValueError(f"unsupported KV dtype {spec!r}")
+
+
+def kv_dtype_max(dtype):
+    dtype = resolve_kv_dtype(dtype)
+    if dtype == jnp.bfloat16:
+        raise ValueError("expected a one-byte KV dtype")
+    return 127. if dtype == jnp.int8 else 57344. if dtype == jnp.float8_e5m2 else 448.
+
+
+def probability_gain(dtype):
+    """E5M2 and BF16 already cover the softmax range without rescaling."""
+    if dtype == jnp.int8:
+        return 127.
+    return 448. if dtype == jnp.float8_e4m3fn else 1.
+
+
 def _block_width(scale, shape, block_size):
     b, h, s, _ = shape
     if scale.ndim != 4 or scale.shape[:2] != (b, h) or not scale.shape[2] or scale.shape[3] != 1:
@@ -22,13 +66,32 @@ def _block_width(scale, shape, block_size):
     return block_size
 
 
-def encode_fp8(x, scale, *, as_bytes=False):
-    """Saturate before conversion. Scales are positive dequantization factors."""
-    codes = jnp.clip(x.astype(jnp.float32) / scale, -448., 448.).astype(jnp.float8_e4m3fn)
+def encode_kv(x, scale, dtype=jnp.float8_e4m3fn, *, as_bytes=False):
+    """Saturate before conversion. Only E4M3FN has a portable byte carrier."""
+    dtype = resolve_kv_dtype(dtype)
+    if dtype == jnp.uint8:
+        dtype, as_bytes = jnp.float8_e4m3fn, True
+    if as_bytes and dtype != jnp.float8_e4m3fn:
+        raise ValueError("as_bytes requires E4M3FN")
+    limit = kv_dtype_max(dtype)
+    scaled = jnp.clip(x.astype(jnp.float32) / scale, -limit, limit)
+    if dtype == jnp.int8:
+        return jnp.rint(jnp.where(jnp.isnan(scaled), 0., scaled)).astype(dtype)
+    codes = scaled.astype(dtype)
     return lax.bitcast_convert_type(codes, jnp.uint8) if as_bytes else codes
 
 
-def quantize_fp8_kv(x, *, block_size=None, scale=None, as_bytes=False):
+def encode_fp8(x, scale, *, as_bytes=False):
+    return encode_kv(x, scale, as_bytes=as_bytes)
+
+
+def quantize_query(query, dtype):
+    """Encode scaled query rows for a native low-precision contraction."""
+    unit = jnp.maximum(jnp.abs(query).max(-1, keepdims=True), 1.e-12) / kv_dtype_max(dtype)
+    return encode_kv(query, unit, dtype), unit
+
+
+def quantize_kv(x, *, dtype=jnp.float8_e4m3fn, block_size=None, scale=None, as_bytes=False):
     """Quantize one [B,KV,S,D] plane and return codes and [B,KV,blocks,1] scales."""
     b, h, s, d = x.shape
     if scale is None:
@@ -37,19 +100,27 @@ def quantize_fp8_kv(x, *, block_size=None, scale=None, as_bytes=False):
             raise ValueError("invalid block_size")
         padded = jnp.pad(x, ((0, 0), (0, 0), (0, -s % width), (0, 0)))
         peak = jnp.max(jnp.abs(padded.reshape(b, h, -1, width, d)), axis=(-2, -1))
-        scale = jnp.where(peak > 0, peak.astype(jnp.float32) / 448., 1.)[..., None]
+        scale = jnp.where(peak > 0, peak.astype(jnp.float32) / kv_dtype_max(dtype), 1.)[..., None]
     scale = jnp.asarray(scale, jnp.float32)
     width = _block_width(scale, x.shape, block_size)
     factors = scale if width >= s else jnp.repeat(scale, width, axis=2)[:, :, :s]
-    return encode_fp8(x, factors, as_bytes=as_bytes), scale
+    return encode_kv(x, factors, dtype, as_bytes=as_bytes), scale
 
 
-def dequantize_fp8_kv(x, scale, *, block_size=None):
-    """Decode native E4M3FN or its portable unsigned-byte representation."""
+def quantize_fp8_kv(x, *, block_size=None, scale=None, as_bytes=False):
+    return quantize_kv(x, block_size=block_size, scale=scale, as_bytes=as_bytes)
+
+
+def dequantize_kv(x, scale, *, block_size=None):
+    """Expand one cache plane to FP32. Only uint8 contains E4M3FN bits."""
     width = _block_width(scale, x.shape, block_size)
     factors = scale if width >= x.shape[2] else jnp.repeat(scale, width, axis=2)[:, :, :x.shape[2]]
     raw = swar_e4m3fn_decode_jax(x) if x.dtype == jnp.uint8 else x.astype(jnp.float32)
     return raw * factors
+
+
+def dequantize_fp8_kv(x, scale, *, block_size=None):
+    return dequantize_kv(x, scale, block_size=block_size)
 
 
 def _reset(maximum, mass, numerator):
@@ -191,8 +262,8 @@ def flash_attn_fp8_kv(q, k, v, mask=None, *, arch="v6e", interpret=False, tile_k
                       k_scale=None, v_scale=None, block_size=None, fast=False):
     """Return FP32 [B,M,H,D] for queries and [B,S,KV,D] cache planes.
 
-    Scales [B,KV,blocks,1] multiply native FP8 or uint8 codes in VMEM.
-    Without scales uint8 retains K*16 and V*32, native FP8 uses unity.
+    Scales [B,KV,blocks,1] multiply native FP8, INT8 or uint8 codes in VMEM.
+    Without scales uint8 retains K*16 and V*32, native types use unity.
     fast selects BF16 dots with FP32 accumulation.
     An explicit boolean [B,M,S] mask defines the entire visibility
     relation, including speculative ancestry. Default is suffix causal.
@@ -206,7 +277,7 @@ def flash_attn_fp8_kv(q, k, v, mask=None, *, arch="v6e", interpret=False, tile_k
     layout = (b, kv, s, d) if kv_heads_first else (b, s, kv, d)
     if (min(b, m, heads, s, kv) <= 0 or heads % kv or d not in (128, 256)
             or k.shape != v.shape or k.shape != layout or k.dtype != v.dtype
-            or k.dtype not in (jnp.uint8, jnp.float8_e4m3fn, jnp.bfloat16, jnp.float32)):
+            or k.dtype not in (*FAST_KV_DTYPES, jnp.bfloat16, jnp.float32)):
         raise ValueError("invalid grouped attention layout or cache dtype")
     if mask is None and not implicit_causal:
         causal = jnp.arange(s)[None, :] <= s - m + jnp.arange(m)[:, None]
@@ -238,7 +309,7 @@ def flash_attn_fp8_kv(q, k, v, mask=None, *, arch="v6e", interpret=False, tile_k
 
     if (k_scale is None) != (v_scale is None):
         raise ValueError("supply both k_scale and v_scale")
-    if k_scale is not None or fast or k.dtype == jnp.float8_e4m3fn:
+    if k_scale is not None or fast or k.dtype in (jnp.float8_e4m3fn, jnp.float8_e5m2, jnp.int8):
         if k_scale is None:
             unit = jnp.ones((b, kv, 1, 1), jnp.float32)
             k_scale, v_scale = (unit/16, unit/32) if k.dtype == jnp.uint8 else (unit, unit)
@@ -314,7 +385,7 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
     For a carried bank pass k=[L,2,B,KV,S,D], v=None and layer_idx. DMA
     indexes the bank directly, without a dynamic slice of the entire layer.
     Scales use the same conventions as flash_attn_fp8_kv. Empty prefixes
-    return zero. Native FP8 dots are an optional lower-precision probe.
+    return zero. Native FP8 and INT8 dots are optional lower-precision probes.
     """
     import math
 
@@ -322,12 +393,17 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
     bank = layer_idx is not None
     s = k.shape[-2]
     if (not 0 < g <= 8 or d not in (128, 256) or s < 1 or k.shape[-4:] != (b, h, s, d)
-            or k.dtype not in (jnp.uint8, jnp.float8_e4m3fn)
+            or k.dtype not in FAST_KV_DTYPES
             or bank and (k.ndim != 6 or k.shape[1] != 2 or v is not None)
             or not bank and (k.ndim != 4 or v is None or k.shape != v.shape or k.dtype != v.dtype)
             or type(tile_kv) is not int or tile_kv <= 0 or tile_kv % 128
-            or fp8_dot and k.dtype == jnp.uint8 or jnp.ndim(pos) != 0):
-        raise ValueError("invalid FP8 decode geometry or dtype")
+            or jnp.ndim(pos) != 0):
+        raise ValueError("invalid quantized decode geometry or dtype")
+    if backend == "v6e_int8_mxu_batched" and k.dtype != jnp.int8:
+        raise ValueError("native INT8 dots require int8 KV")
+    if (fp8_dot and k.dtype in (jnp.uint8, jnp.int8)
+            or backend == "v6e_fp8_mxu_batched" and k.dtype == jnp.int8):
+        raise ValueError("native FP8 dots require FP8 KV")
     if (k_scale is None) != (v_scale is None):
         raise ValueError("supply both k_scale and v_scale")
     if k_scale is None:
@@ -364,13 +440,16 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
         factors = jnp.broadcast_to(jnp.tile(factors, (1, 1, 1, 4, 1)), (b, h, blocks, 8, 128))
         arrays += (factors.astype(jnp.float32),)
         specs += (pl.BlockSpec((None, None, blocks, 8, 128), lambda i, j, ctl: (i, j, 0, 0, 0)),)
-    dtype = jnp.float8_e4m3fn if fp8_dot else jnp.bfloat16
+    # Align the BlockSpec itself, including GQA groups smaller than eight.
+    if g < 8:
+        query = jnp.pad(query, ((0, 0), (0, 0), (0, 8-g), (0, 0)))
+    dtype = k.dtype if fp8_dot else jnp.bfloat16
     if fp8_dot:
         # Row scaling also keeps small per-head dequant factors representable.
-        q_unit = jnp.maximum(jnp.abs(query).max(-1, keepdims=True), 1.e-12) / 448.
-        query = encode_fp8(query, q_unit)
-        arrays += (jnp.broadcast_to(q_unit, (b, h, g, 128)),)
-        specs += (pl.BlockSpec((None, None, g, 128), lambda i, j, ctl: (i, j, 0, 0)),)
+        query, q_unit = quantize_query(query, dtype)
+        gain = probability_gain(dtype)
+        arrays += (jnp.broadcast_to(q_unit, (b, h, 8, 128)),)
+        specs += (pl.BlockSpec((None, None, 8, 128), lambda i, j, ctl: (i, j, 0, 0)),)
 
     def kernel(ctl, qr, *refs):
         *src, out, kb, vb, ks, vs = refs
@@ -378,9 +457,6 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
         length = ctl[0]
         steps = lax.div(length+bk-1, jnp.int32(bk))
         full = lax.div(length, jnp.int32(bk))
-
-        def rows(a):
-            return a if g == 8 else jnp.pad(a, ((0, 8-g), (0, 0)))
 
         def copies(t):
             slot = t & 1
@@ -397,9 +473,9 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
             for op in copies(jnp.int32(0)):
                 op.start()
 
-        lhs = rows(qr[...])
+        lhs = qr[...]
         if fp8_dot:
-            unit = rows(src[-1][...])[:, :1]
+            unit = src[-1][...][:, :1]
 
         def unpack(a):
             if a.dtype == jnp.uint8:
@@ -439,7 +515,7 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
             rescale = jnp.exp(peak-new)
             prob = jnp.exp(score-new)
             if fp8_dot:
-                partial = dot((prob * 448.).astype(dtype), val) / 448.
+                partial = dot((prob * gain).astype(dtype), val) / gain
             else:
                 partial = dot(prob.astype(dtype), val)
             if blocks > 1:
@@ -449,23 +525,24 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
         zero = jnp.zeros((8, 1), jnp.float32)
         initial = (zero-jnp.inf, zero, jnp.zeros((8, d), jnp.float32))
         _, mass, acc = lax.fori_loop(jnp.int32(0), steps, visit, initial)
-        out[...] = (acc / jnp.maximum(mass, 1.))[:g]
+        out[...] = acc / jnp.maximum(mass, 1.)
 
-    spec = pl.BlockSpec((None, None, g, d), lambda i, j, ctl: (i, j, 0, 0))
+    spec = pl.BlockSpec((None, None, 8, d), lambda i, j, ctl: (i, j, 0, 0))
     buf = pltpu.VMEM((2, bk, d), k.dtype)
     sem = pltpu.SemaphoreType.DMA((2,))
     grid = pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=1, grid=(b, h),
                                        in_specs=(spec, *specs), out_specs=spec,
                                        scratch_shapes=(buf, buf, sem, sem))
     result = pl.pallas_call(kernel, grid_spec=grid, name="flash_attn_fp8_kv_decode",
-                            out_shape=jax.ShapeDtypeStruct(q.shape, jnp.float32), interpret=interpret,
+                            out_shape=jax.ShapeDtypeStruct(query.shape, jnp.float32), interpret=interpret,
                             compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)*2))(
                                 control, query.astype(dtype), *arrays)
+    result = result[:, :, :g]
     return result * v_scale if blocks == 1 else result
 
 
 PIPELINED_DECODE = ("v6e_pipelined_bf16", "v6e_pipelined_xla_block", "v6e_batched_kv",
-                    "v6e_batched_kv_exp2", "v6e_fp8_mxu_batched")
+                    "v6e_batched_kv_exp2", "v6e_fp8_mxu_batched", "v6e_int8_mxu_batched")
 
 
 def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpret, complete):
@@ -481,10 +558,16 @@ def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpre
     n = b*h
     tiles, bk = arrays[0].shape[-3:-1]
     manual = backend == "v6e_pipelined_bf16"
-    native = backend == "v6e_fp8_mxu_batched"
+    integer = backend == "v6e_int8_mxu_batched"
+    native = integer or backend == "v6e_fp8_mxu_batched"
     base2 = native or backend == "v6e_batched_kv_exp2"
     exp = jnp.exp2 if base2 else jnp.exp
-    dtype = jnp.float8_e4m3fn if native else jnp.bfloat16
+    dtype = arrays[0].dtype if native else jnp.bfloat16
+    if dtype == jnp.uint8:
+        dtype = jnp.float8_e4m3fn
+        arrays = tuple(lax.bitcast_convert_type(a, dtype) for a in arrays)
+    acc_dtype = jnp.int32 if integer else jnp.float32
+    gain = probability_gain(dtype)
     group = 2 if backend == "v6e_batched_kv" and n % 2 == 0 else 1
     if base2:
         group = 4 if n % 4 == 0 else 2 if n % 2 == 0 else 1
@@ -501,10 +584,7 @@ def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpre
         query *= ks
     query = jnp.pad(query.reshape(n, g, d), ((0, 0), (0, 8-g), (0, 0)))
     if native:
-        unit = jnp.maximum(jnp.abs(query).max(-1, keepdims=True), 1.e-12) / 448.
-        query = encode_fp8(query, unit)
-        if arrays[0].dtype == jnp.uint8:
-            arrays = tuple(lax.bitcast_convert_type(a, dtype) for a in arrays)
+        query, unit = quantize_query(query, dtype)
     planes = tuple(a.reshape(*a.shape[:-5], n, tiles, bk, d) for a in arrays)
     inputs = (query.astype(dtype), *planes)
     if blocks > 1:
@@ -515,8 +595,8 @@ def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpre
         inputs += (jnp.broadcast_to(unit, (n, 8, 128)),)
 
     def dot(a, w):
-        return jnp.dot(a.astype(dtype), w.astype(dtype),
-                       precision=lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
+        return jnp.dot(a.astype(dtype), w.astype(dtype), precision=lax.Precision.DEFAULT,
+                       preferred_element_type=acc_dtype).astype(jnp.float32)
 
     def head(lhs, load, factors, length, q_unit=None):
         zero = jnp.zeros((8, 1), jnp.float32)
@@ -542,7 +622,11 @@ def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpre
             new = jnp.maximum(peak, jnp.max(score, axis=1, keepdims=True))
             factor = exp(peak-new)
             p = exp(score-new)
-            partial = dot(p * 448., val) / 448. if native else dot(p, val)
+            if native:
+                prob = jnp.rint(p * gain) if integer else p * gain
+                partial = dot(prob, val) / gain
+            else:
+                partial = dot(p, val)
             if blocks > 1:
                 partial *= scale[1:2, :1]
             return new, mass*factor + p.sum(axis=1, keepdims=True), acc*factor + partial
