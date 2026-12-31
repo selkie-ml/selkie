@@ -18,7 +18,8 @@ from ..sim import (GuardrailReport, HeteroBoundary, HeteroOp, HeteroProgram, Het
                    _reuse_bytes, _scratchpad_capacity, _swizzle_fits, _tile_aligned,
                    _tile_quanta, chain_cout_shards, pool_supports_op, predict_chain_region,
                    predict_column_shard, predict_pool_op, simulate_heterogeneous)
-from ..target import TargetProfile
+from ..target import (PhysicalCalibrationOverlay, SkuFingerprint, SkuFingerprintMismatch,
+                      TargetProfile, apply_tier_b_overlay)
 
 __all__ = (
     "AttentionTilingPlan", "CommandBufferModePlan", "HardwareLoweringPlan", "MoeDispatchPlan",
@@ -266,10 +267,28 @@ def select_moe_dispatch(profile_or_hw: TargetProfile | HardwareKnowledge, *,
     return MoeDispatchPlan("pipelined_fused", precision)
 
 
+def _resolve_hw_profile(profile_or_hw, physical_overlay=None, expected_sku=None):
+    if physical_overlay is None:
+        return profile_or_hw
+    if not isinstance(profile_or_hw, TargetProfile):
+        raise SkuFingerprintMismatch("physical calibration requires a TargetProfile")
+    return apply_tier_b_overlay(profile_or_hw, physical_overlay, expected_sku=expected_sku)
+
+
+def _kv_read_gbs(overlay, default):
+    regime = overlay.regime("gqa_paged_decode") if overlay is not None else None
+    if regime is not None and regime.decision in ("enabled", "prediction_only"):
+        return regime.param("bw_gather_read_gbs", default)
+    return default
+
+
 def select_attention_splits(profile_or_hw: TargetProfile | HardwareKnowledge, *,
                             kv_heads: int, m: int, tile_m: int = 1, seq_len: int,
-                            kv_bytes_per_token: int = 256, has_sram_fold: bool = True) -> int:
+                            kv_bytes_per_token: int = 256, has_sram_fold: bool = True,
+                            physical_overlay: PhysicalCalibrationOverlay | None = None,
+                            expected_sku: SkuFingerprint | None = None) -> int:
     """Trade a wider first wave against materializing and merging attention partials."""
+    profile_or_hw = _resolve_hw_profile(profile_or_hw, physical_overlay, expected_sku)
     hw = profile_or_hw.knowledge if isinstance(profile_or_hw, TargetProfile) else profile_or_hw
     if any(type(v) is not int or v < 1 for v in (kv_heads, m, seq_len, kv_bytes_per_token)):
         raise ValueError("expected positive attention dimensions")
@@ -285,9 +304,11 @@ def select_attention_splits(profile_or_hw: TargetProfile | HardwareKnowledge, *,
             or history > cache.full_hit_bytes):
         return splits
 
+    gather = _kv_read_gbs(physical_overlay, cache.read_gbs)
+
     def stream_us(parts):
         groups = min(cores, grid * parts)
-        bandwidth = min(cache.read_gbs, groups * hw.memory.coherent_1tg_gbs)
+        bandwidth = min(gather, cache.read_gbs, groups * hw.memory.coherent_1tg_gbs)
         return history / (1000 * bandwidth)
 
     # Approximate one partial vector by the per-head KV footprint. Each
@@ -318,7 +339,9 @@ def select_attention_tiling(profile_or_hw: TargetProfile | HardwareKnowledge, *,
                             max_splits: int = 32, has_dram_sibling: bool = False,
                             sibling_dram_gbs: float = 0.0,
                             has_sram_fold: bool = True,
-                            external_cache_pressure_bytes: int = 0) -> AttentionTilingPlan:
+                            external_cache_pressure_bytes: int = 0,
+                            physical_overlay: PhysicalCalibrationOverlay | None = None,
+                            expected_sku: SkuFingerprint | None = None) -> AttentionTilingPlan:
     """Price one layer's KV visits, staged barriers and partial reductions."""
     _ints(kv_heads, q_heads, head_dim, m, seq_len, layers, kv_bytes_per_elem,
           sram_tile_keys, max_splits)
@@ -327,9 +350,11 @@ def select_attention_tiling(profile_or_hw: TargetProfile | HardwareKnowledge, *,
         raise ValueError(f"q_heads ({q_heads}) must be divisible by kv_heads ({kv_heads})")
     _flags(shared_kv_across_m, has_dram_sibling, has_sram_fold)
     _numbers(sibling_dram_gbs)
+    profile_or_hw = _resolve_hw_profile(profile_or_hw, physical_overlay, expected_sku)
     hw = profile_or_hw.knowledge if isinstance(profile_or_hw, TargetProfile) else profile_or_hw
     mem, e, sync = hw.memory, hw.execution, hw.sync
     main, cache = mem.main_level(), mem.outer_cache()
+    kv_read = _kv_read_gbs(physical_overlay, main.read_gbs)
     cap = _scratchpad_capacity(mem.scratchpad())
     opt = e.opt_warps_per_group
     visit_kv = 2 * kv_heads * seq_len * head_dim * kv_bytes_per_elem
@@ -372,13 +397,13 @@ def select_attention_tiling(profile_or_hw: TargetProfile | HardwareKnowledge, *,
             partials = 4 * (head_dim + 2) * q_heads * m * splits if two_pass else 0
             working_set = total_kv + 2 * layers * partials + external_cache_pressure_bytes
             slc_hit = min(1., cache_bytes / max(1, working_set)) if cache else 0.
-            read_time = (1 - slc_hit) / main.read_gbs + (slc_hit / cache.read_gbs if cache else 0.)
+            read_time = (1 - slc_hit) / kv_read + (slc_hit / cache.read_gbs if cache else 0.)
             reuse_time = (1 / cache.read_gbs) if (cache and visit_kv <= cache_bytes) else read_time
             if external_cache_pressure_bytes:
                 # Full-model weights stream through the outer cache, so only the
                 # DRAM fraction contends with a DRAM sibling while intra-visit
                 # row groups still reuse a cache-sized KV slice.
-                dram_read = (1 - slc_hit) * pressure / main.read_gbs + (slc_hit / cache.read_gbs if cache else 0.)
+                dram_read = (1 - slc_hit) * pressure / kv_read + (slc_hit / cache.read_gbs if cache else 0.)
                 eff_time = (visit_kv * dram_read
                             + visit_kv * (row_groups - 1) * (reuse_time if shared_kv_across_m else dram_read))
                 stream_us = max(eff_time, visit_kv * row_groups / (grid * mem.coherent_1tg_gbs)) / 1000
@@ -914,8 +939,11 @@ def _candidate(hw, profile, q, a, rejected, split, panel_width=64):
 
 
 def solve_hardware_plan(profile_or_hw: TargetProfile | HardwareKnowledge,
-                        query: WorkloadQuery = WorkloadQuery()) -> HardwareLoweringPlan:
+                        query: WorkloadQuery = WorkloadQuery(), *,
+                        physical_overlay: PhysicalCalibrationOverlay | None = None,
+                        expected_sku: SkuFingerprint | None = None) -> HardwareLoweringPlan:
     """Rank feasible atoms by end-to-end cost. The dtype policy names stored weights."""
+    profile_or_hw = _resolve_hw_profile(profile_or_hw, physical_overlay, expected_sku)
     profile = profile_or_hw if isinstance(profile_or_hw, TargetProfile) else None
     hw = profile.knowledge if profile is not None else profile_or_hw
     rejected = tuple(a.tag for a in hw.atoms if a.is_emulated and not query.allow_emulated

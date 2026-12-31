@@ -9,9 +9,11 @@ from pathlib import Path
 
 from ..hw_catalog import HardwareCatalog
 from ..hw_knowledge import HardwareKnowledge, HardwareProfile, hw_from_nvidia_table
+from ..model_sim import EXTENDED_HARDWARE_PROFILES
 from ..schedule import load_metal4_overlay
 from ..target import (HARDWARE_PROFILES, NVIDIA_SKU_ALIASES, SYNTHETIC_M5U_PROFILE,
-                      TPU_HARDWARE_PROFILES, TargetProfile)
+                      TPU_HARDWARE_PROFILES, PhysicalCalibrationOverlay, SkuFingerprint,
+                      SkuFingerprintMismatch, TargetProfile, apply_tier_b_overlay)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +51,21 @@ class FusionCostProfile:
     overlay_v1: tuple[tuple[str, float | int | bool | None], ...] = ()
     matrix_tops_by_dtype: tuple[tuple[str, float], ...] = ()
     matrix_source: str = "hardware"
+    physical_overlay_sha256: str = ""
+    physical_sku_fingerprint: str = ""
+    bw_gather_read_gbs: float | None = None
+    regime_params: tuple[tuple[str, tuple[tuple[str, float], ...]], ...] = ()
+    bw_stream_read_gbs: float | None = None
+
+    def regime_param_map(self, kernel_class: str) -> dict[str, float]:
+        return dict(dict(self.regime_params).get(kernel_class, ()))
+
+    def for_kernel_class(self, kernel_class: str) -> "FusionCostProfile":
+        """Opt into gather pricing for a single kernel. Keep the base profile for weights."""
+        read = self.bw_stream_read_gbs or self.dram_read_gbs
+        if kernel_class in ("gqa_paged_decode", "moe_gather"):
+            read = self.regime_param_map(kernel_class).get("bw_gather_read_gbs", read)
+        return self if read == self.dram_read_gbs else replace(self, dram_read_gbs=read)
 
 
 def matrix_tops_for(p: FusionCostProfile, math_dtype: str = "bf16") -> float:
@@ -86,9 +103,8 @@ def _from_hardware(hw: HardwareKnowledge, sku: str, arch: str | None, *,
             rates[dtype] = max(rate, rates.get(dtype, 0.))
     matrix = rates.get("bf16") or rates.get("fp16") or max(rates.values(), default=vector)
     # Older standalone records omit the architecture but retain the tensor-memory atom.
-    tensor_memory = (arch == "sm103" or "b300" in sku.lower() or
-                     (arch is None and any(a.tag == "fp4" and (a.atom_m, a.atom_n, a.atom_k)
-                                           == (128, 128, 64) for a in hw.atoms)))
+    tensor_memory = arch == "sm103" or any(
+        a.tag == "fp4" and (a.atom_m, a.atom_n, a.atom_k) == (128, 128, 64) for a in hw.atoms)
     return FusionCostProfile(
         sku=sku, n_cores=ex.cores, wave_size=ex.warp_size,
         max_threads_per_core=ex.max_threads_per_core, max_threads_per_group=ex.max_threads_per_group,
@@ -108,10 +124,33 @@ def _from_hardware(hw: HardwareKnowledge, sku: str, arch: str | None, *,
         tmem_cols=512 if tensor_memory else 0, matrix_tops_by_dtype=tuple(sorted(rates.items())))
 
 
+def _check_scoped_overlay(overlay):
+    if "fusion_cost_v1" in overlay:
+        raise ValueError("ambiguous legacy overlay: top-level fusion_cost_v1 cannot be combined with by_sku")
+    if not isinstance(overlay["by_sku"], dict):
+        raise ValueError("expected by_sku mapping")
+
+
 def load_fusion_cost_profile(profile_or_hw: FusionCostProfile | TargetProfile | HardwareKnowledge,
-                             *, overlay: dict | None = None) -> FusionCostProfile:
+                             *, overlay: dict | PhysicalCalibrationOverlay | None = None,
+                             physical: dict | PhysicalCalibrationOverlay | None = None,
+                             expected_sku: SkuFingerprint | None = None,
+                             regime: str | None = None) -> FusionCostProfile:
     """Lift execution limits, then apply a cost block or an explicit table containing it."""
     p = profile_or_hw
+    if physical is not None and overlay is not None:
+        raise ValueError("cannot combine physical and legacy overlays")
+    if isinstance(overlay, PhysicalCalibrationOverlay) or (
+            isinstance(overlay, dict) and overlay.get("schema") == "selkie.physical_calibration.v1"):
+        physical, overlay = overlay, None
+    if physical is not None:
+        if not isinstance(p, TargetProfile):
+            raise SkuFingerprintMismatch("physical calibration requires a TargetProfile")
+        if isinstance(physical, dict):
+            physical = PhysicalCalibrationOverlay.from_dict(physical, expected_sku=expected_sku)
+        if not isinstance(physical, PhysicalCalibrationOverlay):
+            raise TypeError("expected a PhysicalCalibrationOverlay or its serialized mapping")
+        p = apply_tier_b_overlay(p, physical, expected_sku=expected_sku)
     if isinstance(p, TargetProfile):
         p = _from_hardware(p.knowledge, p.key.sku, p.schedule_arch or p.key.arch,
                            projection_fixture=bool(p.projection_fixture))
@@ -119,13 +158,39 @@ def load_fusion_cost_profile(profile_or_hw: FusionCostProfile | TargetProfile | 
         p = _from_hardware(p, p.schedule_arch or "anonymous", p.schedule_arch)
     elif not isinstance(p, FusionCostProfile):
         raise TypeError("expected a cost profile, target profile or hardware knowledge")
-    if isinstance(overlay, dict):
-        overlay = overlay.get("fusion_cost_v1", overlay)
+    if physical is not None:
+        active = {r.kernel_class: r.params for r in physical.regimes
+                  if r.decision in ("enabled", "prediction_only")}
+        gather = active.get("gqa_paged_decode", active.get("moe_gather", ()))
+        p = replace(p, physical_overlay_sha256=physical.payload_sha256,
+                    physical_sku_fingerprint=physical.sku.device_key_sha256,
+                    bw_stream_read_gbs=p.dram_read_gbs,
+                    bw_gather_read_gbs=dict(gather).get("bw_gather_read_gbs"),
+                    regime_params=tuple(sorted(active.items())))
+    elif isinstance(overlay, dict):
+        p = _apply_legacy_overlay(p, overlay)
+    return p.for_kernel_class(regime) if regime is not None else p
+
+
+def _apply_legacy_overlay(p, overlay):
+    scoped = "by_sku" in overlay
+    if scoped:
+        _check_scoped_overlay(overlay)
+        if p.sku not in overlay["by_sku"]:
+            raise SkuFingerprintMismatch(f"SKU {p.sku!r} missing from by_sku overlay")
+        overlay = overlay["by_sku"][p.sku]
+        if not isinstance(overlay, dict):
+            raise ValueError("expected a SKU cost mapping")
+    overlay = overlay.get("fusion_cost_v1", overlay)
     if not isinstance(overlay, dict):
         return p
 
     edits = {}
     for field in fields(p):
+        # Only rates and timing parameters are floats. Limits and capabilities
+        # belong to the selected hardware row in a multi-device table.
+        if scoped and field.type is not float:
+            continue
         key = field.name
         value = overlay.get(key)
         if key == "matrix_tops" and value is not None and (
@@ -197,27 +262,44 @@ def _direct_runtime(raw: dict) -> FusionCostProfile:
 
 
 def load_fusion_cost_profile_from_table(table_path_or_dict: str | Path | dict,
-                                        *, sku: str | None = None) -> FusionCostProfile:
-    """Load a table offline. The first declared SKU is the default for multi-SKU tables."""
+                                        *, sku: str | None = None,
+                                        physical: dict | PhysicalCalibrationOverlay | None = None,
+                                        expected_sku: SkuFingerprint | None = None,
+                                        regime: str | None = None) -> FusionCostProfile:
+    """Load a table offline. Only unscoped stock tables default to their first SKU."""
     table = table_path_or_dict
     if not isinstance(table, dict):
         table = json.loads(Path(table).read_text(encoding="utf-8"))
+    if "by_sku" in table:
+        _check_scoped_overlay(table)
+        if "profiles" not in table or sku is None:
+            raise ValueError("by_sku requires profiles and an explicit SKU")
     raw = strip_fusion_cost_overlay(table)
     row = {}
+    target = None
     if "profiles" in raw:
         profiles = raw["profiles"]
         sku = NVIDIA_SKU_ALIASES.get(sku, sku) if sku else next(iter(profiles))
         if sku not in profiles:
             raise ValueError(f"unknown SKU {sku!r}")
         row = profiles[sku]
+        if physical is not None:
+            target = EXTENDED_HARDWARE_PROFILES.get(sku)
+            if (target is None or target.key.cores != row["cores"]
+                    or raw.get("arch", target.key.arch) != target.key.arch):
+                raise SkuFingerprintMismatch(f"no matching target profile for {sku!r}")
         if "mma_shapes" in raw:
             # Both discrete GPU families use the same table schema.
             hw = hw_from_nvidia_table(raw, strip_fusion_cost_overlay(row))
+            if target is not None:
+                if hw.memory.outer_cache().full_hit_bytes != target.cache_bytes:
+                    raise SkuFingerprintMismatch("table L2 geometry mismatch")
+                target = replace(target, hw=hw)
             p = _from_hardware(hw, sku, raw["arch"])
             p = replace(p, pdl_overlap_us=row.get("pdl_overlap_us", p.pdl_overlap_us))
         else:
             # Schedule-only rows share the generation's projection.
-            target = HARDWARE_PROFILES.get(sku, HARDWARE_PROFILES["m4_max_40c"])
+            target = target or HARDWARE_PROFILES.get(sku, HARDWARE_PROFILES["m4_max_40c"])
             p = replace(load_fusion_cost_profile(target), sku=sku, n_cores=row["cores"],
                         max_regs_per_thread=row.get("max_vgprs", target.max_vgprs))
     elif "runtimes" in raw:
@@ -226,14 +308,27 @@ def load_fusion_cost_profile_from_table(table_path_or_dict: str | Path | dict,
     elif "platform_id" in raw:
         p = _pool_profile(raw)
     elif "mxu_dim" in raw:
-        p = load_fusion_cost_profile(TPU_HARDWARE_PROFILES[sku or f"tpu_{raw['arch']}_1"])
+        target = TPU_HARDWARE_PROFILES[sku or f"tpu_{raw['arch']}_1"]
+        p = load_fusion_cost_profile(target)
         p = replace(p, tg_mem_bytes=raw["max_vmem_limit_bytes"])
     elif "key" in raw:
-        p = load_fusion_cost_profile(TargetProfile.from_dict(raw))
+        target = TargetProfile.from_dict(raw)
+        p = load_fusion_cost_profile(target)
     else:
         p = load_fusion_cost_profile(HardwareKnowledge.from_dict(raw))
+    if physical is not None:
+        if "by_sku" in table or "fusion_cost_v1" in table or "fusion_cost_v1" in row:
+            raise ValueError("cannot combine physical and legacy overlays")
+        if target is None:
+            raise SkuFingerprintMismatch("physical calibration requires a TargetProfile")
+        calibrated = load_fusion_cost_profile(target, physical=physical, expected_sku=expected_sku,
+                                              regime=regime)
+        return replace(calibrated, tg_mem_bytes=p.tg_mem_bytes, pdl_overlap_us=p.pdl_overlap_us,
+                       max_regs_per_thread=p.max_regs_per_thread)
+    if "by_sku" in table:
+        return load_fusion_cost_profile(p, overlay=table, regime=regime)
     p = load_fusion_cost_profile(p, overlay=table.get("fusion_cost_v1"))
-    return load_fusion_cost_profile(p, overlay=row.get("fusion_cost_v1"))
+    return load_fusion_cost_profile(p, overlay=row.get("fusion_cost_v1"), regime=regime)
 
 
 M5_ULTRA_CARBON_REFERENCE = load_fusion_cost_profile_from_table(load_metal4_overlay())
@@ -307,7 +402,7 @@ def check_residency_cliff(base_fp: KernelFootprint, fused_fp: KernelFootprint,
     reason = ""
     if not fused.feasible:
         reason = f"infeasible {fused.limited_by}"
-    elif ("b300" in profile.sku.lower() or "sm103" in profile.sku.lower()) and (
+    elif (profile.tmem_cols > 0 or profile.sku.split("_")[-1] == "sm103") and (
             fused_fp.tg_mem_bytes > 232448 or fused_fp.tmem_cols > 512):
         reason = "shared memory or tensor memory exceeds the hardware limit"
     elif profile.sku.lower().startswith(("m5", "apple10")) and (

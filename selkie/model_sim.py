@@ -10,6 +10,7 @@ from graphlib import TopologicalSorter
 from hashlib import sha256
 import json
 from math import ceil, isfinite, prod
+from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
 
@@ -25,11 +26,12 @@ from .hw_knowledge import HardwareKnowledge, harmonic_cache_hit_rate
 from .ir import _operation_parents, ModelSpec, OpNode, StateSlot, TensorSpec, WeightSpec
 from .probe import probe
 from .schedule import NVIDIA_ARCHES, is_schedule_arch, load_nvidia_table, schedule_arch, schedule_backend
-from .sim import (MoePrunePolicy, OpSpec, PlatformReport, SelkieSim, TpuStage,
+from .sim import (MoePrunePolicy, OpSpec, PlatformReport, SelkieSim, TpuStage, _coerce_physical_overlay,
                   expected_unique_experts, global_flash_splits, resolve_moe_prune_policy)
 from .target import (HARDWARE_PROFILES, NVIDIA_SKU_ALIASES, REFERENCE_TARGET_PROFILES,
                      TPU_HARDWARE_PROFILES, CalibrationCoeffs, DeviceKey, HardwareProfile,
-                     TargetProfile, TpuCapabilities, _projection, flat_drain_us,
+                     PhysicalCalibrationOverlay, SkuFingerprint, TargetProfile, TpuCapabilities,
+                     _projection, flat_drain_us,
                      load_hardware_profile, nvidia_profile_from_table, replace_profile_consistent)
 
 
@@ -848,6 +850,13 @@ def _gpu_schedule(tile_m, split):
     return Schedule(tile_m=tile_m, tile_k=128, split_k=split)
 
 
+def _derived_simulator(sim, profile, **options):
+    """Retain the verified calibration when specializing compute rates or runtime."""
+    overlay = sim.physical_overlay
+    return SelkieSim(profile, sim.coeffs, moe_prune=sim.moe_prune, physical_overlay=overlay,
+                     expected_sku=overlay.sku if overlay else None, **options)
+
+
 @lru_cache(128)
 def _gpu_engine(sim, rate_scale):
     """Use the same resource envelope in isolated dispatches and sibling epochs."""
@@ -883,7 +892,7 @@ def _gpu_engine(sim, rate_scale):
             key = f"{fmt}_{tm}x64x128"
             matrix.extend(((key, tile_rate), (key + "_reload", tile_rate * rel_f)))
     priced = replace_profile_consistent(p, matrix_tops=tuple(matrix), alu_f32_tops=tiers["f32_alu"])
-    return SelkieSim(priced, sim.coeffs, moe_prune=sim.moe_prune)
+    return _derived_simulator(sim, priced)
 
 
 def _stage_pruned_unique(num_experts, top_k, m, batch, policy, stage, *,
@@ -1329,8 +1338,7 @@ def _tpu_w4_engine(sim):
         return tuple((key, rate*factor if key.startswith("s8_") else rate) for key, rate in rates)
 
     caps = replace(p.tpu, small_m_rates=scale(p.tpu.small_m_rates))
-    return SelkieSim(replace_profile_consistent(p, matrix_tops=scale(p.matrix_tops), tpu=caps),
-                     sim.coeffs, moe_prune=sim.moe_prune)
+    return _derived_simulator(sim, replace_profile_consistent(p, matrix_tops=scale(p.matrix_tops), tpu=caps))
 
 
 def _tpu_stage(op, model, sim, m, ctx, codec, kv_codec, delta, split=1, carrier=None,
@@ -1683,8 +1691,9 @@ class ModelSimReport:
 
 
 @lru_cache(maxsize=64)
-def _simulator(profile, coeffs, moe_prune=None):
-    return SelkieSim(profile, coeffs, moe_prune=moe_prune)
+def _simulator(profile, coeffs, moe_prune=None, physical_overlay=None, expected_sku=None):
+    return SelkieSim(profile, coeffs, moe_prune=moe_prune,
+                     physical_overlay=physical_overlay, expected_sku=expected_sku)
 
 
 @lru_cache(maxsize=64)
@@ -1787,6 +1796,8 @@ def simulate_model(
     dynamic_k_in_loop: bool = False,
     allow_extrapolation: bool = False,
     overlay: DeploymentOverlay | None = None,
+    physical_overlay: PhysicalCalibrationOverlay | str | Path | None = None,
+    expected_sku: SkuFingerprint | None = None,
     moe_prune: str | MoePrunePolicy = "off",
     _summary_token: tuple[int, int] | None = None,
 ) -> ModelSimReport:
@@ -1848,7 +1859,10 @@ def simulate_model(
     if not 0 <= overlap_rho <= 1 or any(
             t is not None and (not isfinite(t) or t < 0) for t in (host_us, ple_overlap_us)):
         raise ValueError("Expected overlap in [0, 1] and finite nonnegative host times")
-    prof = resolve_profile(profile)
+    # Load paths before caching so replacing an artifact at the same path takes effect.
+    physical = _coerce_physical_overlay(physical_overlay, expected_sku)
+    sim = _simulator(resolve_profile(profile), coeffs, prune_policy, physical, expected_sku)
+    prof = sim.profile
     # Pairs are optional scheduling hints. Fall back before selecting a cost
     # path so unsupported overlap has exactly the serial schedule and price.
     sync = prof.knowledge.sync
@@ -1897,14 +1911,12 @@ def simulate_model(
     if calibrated and flash_splits is None:
         # Below the global flash threshold the calibrated kernel uses two splits.
         flash = global_flash_splits(ctx) or 2
-    sim = _simulator(prof, coeffs, prune_policy)
     if not calibrated and not prof.tpu:
         sim, policy = _gpu_policy(sim, laws, m, weight_layout, operand_staging, swizzle_2d,
                                   manual_k_loop, k_per_call, dynamic_k_in_loop, groups, accum_ilp)
     if runtime != "mlx":
         # SelkieSim applies the runtime overlay atomically to both representations.
-        sim = SelkieSim(sim.profile, coeffs, runtime=runtime, metal4_overlay=metal4_overlay,
-                        moe_prune=prune_policy)
+        sim = _derived_simulator(sim, sim.profile, runtime=runtime, metal4_overlay=metal4_overlay)
         prof = sim.profile
     if summary.custom_nodes:
         from copy import copy

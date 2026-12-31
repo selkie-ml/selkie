@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 from hashlib import sha256
 from math import ceil, fsum, isfinite, prod, sqrt, tanh
+from pathlib import Path
 from types import MappingProxyType
 
 from .autodiff import (InterconnectSpec, LossSpec, OptimizerSpec, RematPlan, ShardingPlan,
@@ -14,7 +15,8 @@ from .dsl import _tensor_bytes
 from .hw_knowledge import harmonic_cache_hit_rate
 from .model_sim import _geometry_hw, dtype_pair_tops, resolve_profile
 from .ops import OpKind
-from .target import CalibrationCoeffs
+from .sim import _resolve_physical_profile
+from .target import CalibrationCoeffs, PhysicalCalibrationOverlay, SkuFingerprint
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,10 +150,13 @@ def _register_auto_tuner(solver):
 def auto_tune_training(spec, target, cfg=TrainingConfig(), *, chips=None, interconnect=None,
                        remat_policies=("none", "selective_moe", "selective_attn", "loop_boundary", "auto"),
                        allow_offload=True, top_k=5,
-                       coeffs: CalibrationCoeffs | None = None) -> tuple[TrainingSimReport, ...]:
+                       coeffs: CalibrationCoeffs | None = None,
+                       physical_overlay: PhysicalCalibrationOverlay | str | Path | None = None,
+                       expected_sku: SkuFingerprint | None = None) -> tuple[TrainingSimReport, ...]:
     """Search legal layouts and microbatch counts, returning the fastest Pareto plans."""
-    profile = resolve_profile(target) if coeffs is not None else target
-    with _search_calibration(profile, coeffs):
+    profile = resolve_profile(target) if coeffs is not None or physical_overlay is not None else target
+    profile, overlay = _resolve_physical_profile(profile, physical_overlay, expected_sku)
+    with _search_calibration(profile, coeffs, overlay.payload_sha256 if overlay else ""):
         return _auto_tuner(spec, profile, cfg, chips=chips, interconnect=interconnect,
                            remat_policies=remat_policies, allow_offload=allow_offload, top_k=top_k)
 
@@ -252,17 +257,20 @@ def _resolve_training_betas(coeffs: CalibrationCoeffs, profile) -> dict[str, flo
 
 _UNSET = object()
 _ACTIVE_COEFFS: ContextVar[CalibrationCoeffs | None] = ContextVar("_ACTIVE_COEFFS", default=None)
+_ACTIVE_PHYSICAL_SHA256 = ContextVar("_ACTIVE_PHYSICAL_SHA256", default="")
 
 
 @contextmanager
-def _search_calibration(profile, coeffs):
+def _search_calibration(profile, coeffs, physical_overlay_sha256=""):
     """Scope calibration to candidate evaluations through the registered solvers."""
     if coeffs is not None:
         _resolve_training_betas(coeffs, profile)
     token = _ACTIVE_COEFFS.set(coeffs)
+    physical_token = _ACTIVE_PHYSICAL_SHA256.set(physical_overlay_sha256)
     try:
         yield
     finally:
+        _ACTIVE_PHYSICAL_SHA256.reset(physical_token)
         _ACTIVE_COEFFS.reset(token)
 
 
@@ -513,7 +521,8 @@ def _op_cost(machine, graph, op, shapes, sizes, residual, partitions, tp, ep, im
 
 
 @lru_cache(128)
-def _costs(ref, profile, partitions, tp, ep, cp, imbalance, full, extensions=None):
+def _costs(ref, profile, partitions, tp, ep, cp, imbalance, full, extensions=None,
+           physical_overlay_sha256=""):
     graph = ref.graph
     machine = _Machine(profile, graph.opt.param_dtype)
     shapes = {w.name: w.shape for pack in graph.spec.weight_packs for w in pack.weights}
@@ -535,13 +544,16 @@ def _costs(ref, profile, partitions, tp, ep, cp, imbalance, full, extensions=Non
             for op in graph.forward_ops}
 
 
-def _tape(graph, profile, plan, imbalance, full, registry=None):
+def _tape(graph, profile, plan, imbalance, full, registry=None, physical_overlay_sha256=""):
     return _costs(_Ref(graph), profile, plan.dp*plan.fsdp*plan.ep*plan.cp, plan.tp, plan.ep,
-                  plan.cp, imbalance, full, _Ref(registry) if registry is not None else None)
+                  plan.cp, imbalance, full, _Ref(registry) if registry is not None else None,
+                  physical_overlay_sha256)
 
 
-def _forward_costs(graph, profile, sharding, *, moe_imbalance=.15, full_causal_attn=False, registry=None):
-    tape = _tape(graph, resolve_profile(profile), sharding or ShardingPlan(), moe_imbalance, full_causal_attn, registry)
+def _forward_costs(graph, profile, sharding, *, moe_imbalance=.15, full_causal_attn=False,
+                   registry=None, physical_overlay_sha256=""):
+    tape = _tape(graph, resolve_profile(profile), sharding or ShardingPlan(), moe_imbalance,
+                 full_causal_attn, registry, physical_overlay_sha256 or _ACTIVE_PHYSICAL_SHA256.get())
     return {name: (f.logical, f.ms) for name, (f, _) in tape.items()}
 
 
@@ -871,10 +883,16 @@ def training_comm_components_ms(spec, target, cfg=TrainingConfig(), *,
 
 
 @lru_cache(512)
-def _plan(ref, profile, policy, budget, shard, imbalance, full, extensions=None):
-    return _remat_solver(ref.graph, profile, policy=policy, act_budget_bytes=budget,
-                         sharding=shard, moe_imbalance=imbalance, full_causal_attn=full,
-                         registry=extensions.graph if extensions else None)
+def _plan(ref, profile, policy, budget, shard, imbalance, full, extensions=None,
+          physical_overlay_sha256=""):
+    # The checkpoint solver calls _forward_costs without passing its cache key.
+    token = _ACTIVE_PHYSICAL_SHA256.set(physical_overlay_sha256)
+    try:
+        return _remat_solver(ref.graph, profile, policy=policy, act_budget_bytes=budget,
+                             sharding=shard, moe_imbalance=imbalance, full_causal_attn=full,
+                             registry=extensions.graph if extensions else None)
+    finally:
+        _ACTIVE_PHYSICAL_SHA256.reset(token)
 
 
 def _balance_breakdown(breakdown, step):
@@ -893,7 +911,9 @@ def _balance_breakdown(breakdown, step):
 
 
 def _simulate_graph(graph: TrainingGraph, profile, cfg, *, remat=None, sharding=None, interconnect=None,
-                    coeffs=_UNSET, registry=None):
+                    coeffs=_UNSET, registry=None, physical_overlay_sha256=""):
+    # Registered sharding and checkpoint solvers call back without extra kwargs.
+    physical_overlay_sha256 = physical_overlay_sha256 or _ACTIVE_PHYSICAL_SHA256.get()
     extensions = _Ref(registry) if registry is not None else None
     eff_coeffs = _ACTIVE_COEFFS.get() if coeffs is _UNSET else coeffs
     betas = _resolve_training_betas(eff_coeffs, profile) if eff_coeffs is not None else None
@@ -915,7 +935,7 @@ def _simulate_graph(graph: TrainingGraph, profile, cfg, *, remat=None, sharding=
     if remat is None:
         limit = max(0, (budget-fixed)//outstanding) if cfg.remat_policy == "auto" else None
         remat = _plan(_Ref(graph), profile, cfg.remat_policy, limit, p,
-                      cfg.moe_imbalance, cfg.full_causal_attn, extensions)
+                      cfg.moe_imbalance, cfg.full_causal_attn, extensions, physical_overlay_sha256)
     else:
         if (remat.batch_size != graph.batch_size or remat.seq_len != graph.seq_len
                 or remat.graph_fingerprint != _graph_fingerprint(_Ref(graph)) or remat.sharding != p):
@@ -923,11 +943,12 @@ def _simulate_graph(graph: TrainingGraph, profile, cfg, *, remat=None, sharding=
         # Reproduce custom budgets as well as fixed policies. A matching graph
         # alone cannot vouch for caller-supplied memory totals or replay regions.
         if remat != _plan(_Ref(graph), profile, remat.policy, remat.act_budget_bytes, p,
-                          cfg.moe_imbalance, cfg.full_causal_attn, extensions):
+                          cfg.moe_imbalance, cfg.full_causal_attn, extensions, physical_overlay_sha256):
             raise ValueError("checkpoint plan differs from the verified replay and memory estimates")
     act = remat.peak_act_bytes + (outstanding-1)*remat.saved_act_bytes
     peak = fixed + act
-    tape = _tape(graph, profile, p, cfg.moe_imbalance, cfg.full_causal_attn, registry)
+    tape = _tape(graph, profile, p, cfg.moe_imbalance, cfg.full_causal_attn, registry,
+                 physical_overlay_sha256)
     breakdown = Counter()
     scale = micro/p.pp
 
@@ -978,15 +999,18 @@ def _simulate_graph(graph: TrainingGraph, profile, cfg, *, remat=None, sharding=
 def simulate_training(spec, target, cfg=TrainingConfig(), *, remat: RematPlan | None = None,
                       sharding: ShardingPlan | None = None,
                       interconnect: InterconnectSpec | None = None,
-                      coeffs: CalibrationCoeffs | None = None, registry=None) -> TrainingSimReport:
+                      coeffs: CalibrationCoeffs | None = None, registry=None,
+                      physical_overlay: PhysicalCalibrationOverlay | str | Path | None = None,
+                      expected_sku: SkuFingerprint | None = None) -> TrainingSimReport:
     """Estimate one update. Explicit plans override the configured checkpoint policy."""
+    profile, overlay = _resolve_physical_profile(resolve_profile(target), physical_overlay, expected_sku)
+    digest = overlay.payload_sha256 if overlay else ""
     graph = _graph(spec, cfg, registry)
-    profile = resolve_profile(target)
     if interconnect and interconnect.chips > 1 and sharding is None:
-        with _search_calibration(profile, coeffs):
+        with _search_calibration(profile, coeffs, digest):
             rows = _sharding_solver(graph, profile, cfg, interconnect, top_k=1, remat_policy=cfg.remat_policy)
         if not rows:
             raise ValueError("no fitting training plan")
         sharding = rows[0].sharding_plan
     return _simulate_graph(graph, profile, cfg, remat=remat, sharding=sharding, interconnect=interconnect,
-                           coeffs=coeffs, registry=registry)
+                           coeffs=coeffs, registry=registry, physical_overlay_sha256=digest)
