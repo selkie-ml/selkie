@@ -152,7 +152,14 @@ def delta_reference(state, q, k, v, beta, gamma, accepted_m):
 
 GEMMS = ("bf16_gemm", "fp8_gemm", "i8_gemm")
 GEMM_SIZES = (512, 2048, 4096)
-PASS4_TARGETS = ("q4_bf16_m16", "q4_bf16_m64") + tuple(
+PASS5_TARGETS = (
+    "q4_bf16_m16", "q4_bf16_m64", "q4_bf16_m16_n1024", "q4_bf16_m64_n1024",
+    "q4_bf16_m64_bn64", "q4_bf16_dual_m16", "q4_bf16_dual_m64",
+    "q4_bf16_qkv_m16", "q4_bf16_qkv_m64", "bf16_lmhead_m16", "bf16_lmhead_m64",
+    "q4_bf16_m1_vec", "q4_bf16_m4_vec", "q4_bf16_m4_mfma",
+    "q4_bf16_m16_split", "q4_bf16_m64_split",
+)
+PASS4_TARGETS = PASS5_TARGETS[:2] + tuple(
     target
     for size in (4096, 8192)
     for op in GEMMS

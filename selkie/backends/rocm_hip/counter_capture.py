@@ -259,7 +259,7 @@ def run_rocprof_capture(bench, kernel, out_dir, variant=0, iters=3):
     out.mkdir(parents=True, exist_ok=True)
     kind = kernel.removeprefix("p3_").split("_gemm")[0]
     suffix = {"bf16": "BF16", "fp8": "F8", "i8": "I8"}.get(kind)
-    if kernel.startswith("q4_bf16_m"):
+    if kernel.startswith(("q4_bf16_", "bf16_lmhead_")) and not kernel.endswith("_vec"):
         suffix = "BF16"
     matrix = () if not suffix else ("SQ_INSTS_VALU_MFMA_" + suffix,)
     fallback = tuple("TCC_EA0_WRREQ" if c == "WRITE_SIZE" else c for c in PMC)

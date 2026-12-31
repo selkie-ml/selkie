@@ -699,9 +699,9 @@ def _run(mode, args, report):
     captures = {}
     targets = ("bf16_gemm", "fp8_gemm", "i8_gemm", "q4_m1", "q4_m4", "cascade", "deltanet", "moe")
     if args.variant == 2:
-        from .kernels import PASS4_TARGETS
+        from .kernels import PASS4_TARGETS, PASS5_TARGETS
 
-        targets += ("bf16_gemv_m1", "bf16_gemv_m4", "cascade_prefetch", *PASS4_TARGETS)
+        targets += ("bf16_gemv_m1", "bf16_gemv_m4", "cascade_prefetch", *PASS4_TARGETS, *PASS5_TARGETS[2:])
     for name in targets:
         try:
             records = run_rocprof_capture(bench, name, out / name, variant=args.variant)

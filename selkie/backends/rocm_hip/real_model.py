@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import mmap
+import os
 import struct
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -351,22 +352,27 @@ class Weights:
                 stride = size // 2 if self.q4 else 2 * size
                 data = alloc(count * stride)
                 meta = alloc(count * size // 16) if self.q4 else None
-                for i in range(count):
-                    arr = view(name.format(i), (n, k))
-                    dest = data + i * stride
-                    # Offset copies place each expert directly into its final slab.
-                    driver.call(
-                        "hipMemcpyAsync", staging or dest, arr.ctypes.data, arr.nbytes, 1, driver.stream
-                    )
-                    if self.q4:
-                        driver.launch(
-                            "quantize_bf16_to_q4_g64",
-                            [staging, dest, meta + i * size // 16, None],
-                            [n, k],
-                            (),
-                            variant,
-                        )
-                    driver.sync()
+                # Copies and quantization share a stream, so a single staging
+                # span can be reused in order. Keep borrowed views until sync.
+                chunk = 16 if variant == 2 else 1
+                for first in range(0, count, chunk):
+                    views = [view(name.format(i), (n, k))
+                             for i in range(first, min(count, first + chunk))]
+                    try:
+                        for i, arr in enumerate(views, first):
+                            dest = data + i * stride
+                            driver.call(
+                                "hipMemcpyAsync", staging or dest, arr.ctypes.data,
+                                arr.nbytes, 1, driver.stream,
+                            )
+                            if self.q4:
+                                driver.launch(
+                                    "quantize_bf16_to_q4_g64",
+                                    [staging, dest, meta + i * size // 16, None],
+                                    [n, k], (), variant,
+                                )
+                    finally:
+                        driver.sync()
                 return Matrix(data, meta, n, k)
 
             if self.q4 and lm_head_bf16:
@@ -411,6 +417,15 @@ class Session:
         if batch < 1 or prefix < 1 or self.capacity < prefix:
             raise ValueError("invalid batch, prefix or cache capacity")
         self.splits = 32 if prefix <= 512 else 64
+        self.pad_decode = os.getenv("GFX942_Q4_M4_MFMA") != "0"
+        if weights.variant == 2 and batch > 1:
+            # Match launch_attention. Large batches fill the device with
+            # independent heads and need no partial softmax buffers.
+            total = batch * c.heads
+            heads = 2 if (c.heads // c.kv) % 2 == 0 else 1
+            waves = total // heads
+            cap = 16 if batch >= 16 else 32
+            self.splits = 1 if total >= 1536 else min(cap, (2048 + waves - 1) // waves)
         rows = batch * prefix
         q, kv = c.heads * c.hd, c.kv * c.hd
         self.cache_stride = 2 * batch * self.capacity * kv
@@ -421,8 +436,14 @@ class Session:
         self.x, self.norm, self.mid = (alloc(2 * rows * c.d) for _ in range(3))
         self.q, self.attn = alloc(2 * rows * q), alloc(2 * rows * q)
         self.k, self.v = alloc(2 * rows * kv), alloc(2 * rows * kv)
-        self.split_tmp = alloc(4 * batch * c.heads * self.splits * 132)
+        self.split_tmp = alloc(4 * batch * c.heads * self.splits * 132) if self.splits > 1 else None
+        self.q4_partial = None
+        if weights.variant == 2 and weights.q4 and 16 <= batch <= 64:
+            self.q4_partial = alloc(4 * 8 * batch * c.d)
+        self.router_logits = None
         if c.experts:
+            if weights.variant == 2:
+                self.router_logits = alloc(4 * rows * c.experts)
             self.ids, self.probs = (alloc(4 * rows * c.top) for _ in range(2))
             self.active = alloc(2 * rows * c.top * c.f)
             self.partial = alloc(4 * rows * c.top * c.d)
@@ -440,12 +461,24 @@ class Session:
         self.driver.launch(name, ptrs, dims, floats, self.w.variant)
 
     def _use_q4_mfma(self, rows):
-        return self.w.q4 and self.w.variant == 2 and rows >= 16
+        # Preserve the single-sequence short prompt reduction order.
+        padded = self.pad_decode and rows == self.batch and rows >= 4
+        return self.w.q4 and self.w.variant == 2 and (rows >= 16 or padded)
 
-    def linear(self, x, matrix, y, rows, residual=None, logits=False):
+    def linear(self, x, matrix, y, rows, residual=None, logits=False, *, prefill=False):
         w, meta, n, k = matrix.data, matrix.meta, matrix.n, matrix.k
         flags = [int(not logits), int(residual is not None)]
-        if meta and self._use_q4_mfma(rows):
+        expand = prefill and rows >= 256 and not (rows % 128 or n % 128 or k % 32)
+        if meta and self._use_q4_mfma(rows) and not expand:
+            if (not prefill and not logits and self.q4_partial and rows == self.batch
+                    and n == self.w.shape.d and k % 256 == 0):
+                splits = 8 if k >= 8192 and k % 512 == 0 else 4
+                self.op(
+                    "q4_g64_mfma_split",
+                    [x, w, meta, None, y, residual, self.q4_partial],
+                    [rows, n, k, 2, *flags, 6432 if rows == 64 else 32, splits],
+                )
+                return
             self.op(
                 "q4_g64_mfma_gemm",
                 [x, w, meta, None, y, residual],
@@ -476,13 +509,13 @@ class Session:
         for i, layer in enumerate(self.w.layers):
             self.op("rmsnorm_bf16", [self.x, layer["pre"], self.norm, None], [m, c.d, 0, 0, 0], [c.eps])
             q, k, v = layer["q"], layer["k"], layer["v"]
-            if prefill or self._use_q4_mfma(m):
-                self.linear(self.norm, q, self.q, m)
-                self.linear(self.norm, k, self.k, m)
-                self.linear(self.norm, v, self.v, m)
+            if prefill:
+                self.linear(self.norm, q, self.q, m, prefill=prefill)
+                self.linear(self.norm, k, self.k, m, prefill=prefill)
+                self.linear(self.norm, v, self.v, m, prefill=prefill)
             elif self.w.q4:
                 self.op(
-                    "q4_g64_gemv_qkv",
+                    "q4_g64_mfma_qkv" if self._use_q4_mfma(m) else "q4_g64_gemv_qkv",
                     [self.norm, q.data, q.meta, k.data, k.meta, v.data, v.meta, self.q, self.k, self.v],
                     [m, q.n, k.n, c.d],
                 )
@@ -501,11 +534,12 @@ class Session:
                 [c.theta, c.eps],
             )
             self.op(
-                "gqa_decode_attn_bf16",
+                "gqa_prefill_attn_bf16" if self.w.variant == 2 and prefill and t >= 64
+                else "gqa_decode_attn_bf16",
                 [self.q, kc, vc, self.attn, pos, None if prefill else self.split_tmp],
                 [*attn_dims, 1 if prefill else self.splits],
             )
-            self.linear(self.attn, layer["o"], self.mid, m, self.x)
+            self.linear(self.attn, layer["o"], self.mid, m, self.x, prefill=prefill)
             self.op("rmsnorm_bf16", [self.mid, layer["post"], self.norm, None], [m, c.d, 0, 0, 0], [c.eps])
             gate, up, down = layer["gate"], layer["up"], layer["down"]
             if c.experts:
@@ -518,6 +552,7 @@ class Session:
                         self.probs,
                         None if prefill else self.routes,
                         pos,
+                        self.router_logits,
                     ],
                     [m, c.experts, c.top, c.d, 1, self.capacity, i],
                 )
@@ -541,9 +576,9 @@ class Session:
                     [m, c.experts, c.top, c.d, c.f, int(self.w.q4)],
                 )
             else:
-                if self.w.q4 and m <= 8:
+                if self.w.q4 and (m <= 8 or (not prefill and self._use_q4_mfma(m))):
                     self.op(
-                        "q4_g64_gemv_dual",
+                        "q4_g64_mfma_dual" if self._use_q4_mfma(m) else "q4_g64_gemv_dual",
                         [self.norm, gate.data, gate.meta, None, up.data, up.meta, None, self.gate],
                         [m, c.f, c.d, 1, 1],
                     )
@@ -554,10 +589,10 @@ class Session:
                         [m, c.f, c.d],
                     )
                 else:
-                    self.linear(self.norm, gate, self.gate, m)
-                    self.linear(self.norm, up, self.up, m)
+                    self.linear(self.norm, gate, self.gate, m, prefill=prefill)
+                    self.linear(self.norm, up, self.up, m, prefill=prefill)
                     self.op("silu_mul_bf16", [self.gate, self.up, self.gate], [m * c.f, 0, 0])
-                self.linear(self.gate, down, self.x, m, self.mid)
+                self.linear(self.gate, down, self.x, m, self.mid, prefill=prefill)
         # Only the final prompt row of each sequence is needed by the vocabulary projection.
         if prefill:
             for seq in range(b):
@@ -844,7 +879,7 @@ def _pareto_1k1k(benchmarks):
             )
         )
     return dict(
-        **identity, schema_version=1, host_tag="mi300x", engine_version="pass4-cdna3", results=results
+        **identity, schema_version=1, host_tag="mi300x", engine_version="pass5-pareto", results=results
     )
 
 
@@ -884,7 +919,8 @@ def _llama_q4_b1(storage, lm_head_bf16):
                     result.update(parity=record, B1_P512=bench)
     rate = result["B1_P512"]["decode_tok_s"]
     baseline = result["q4_v1"]["B1_P512"]["decode_tok_s"]
-    result.update(speedup_vs_v1=rate / baseline, nonregression=rate >= baseline)
+    result.update(speedup_vs_v1=rate / baseline, floor_tok_s=241.6,
+                  nonregression=rate >= max(241.6, baseline))
     result["ok"] = result["parity"]["exact_match_vs_v1"] and result["nonregression"]
     return result
 
@@ -897,6 +933,28 @@ def _profile_benchmarks(driver, weights, resident, prefix, batches):
             driver, weights, tokens, resident, capacity=prefix + 1024, benchmark=True
         )
     return results
+
+
+def _check_batched_parity(parity):
+    """Gate row zero against Q4 B=1 at prefill and shared-prefix decode positions."""
+    prefill, decode = [], []
+
+    def passes(point, floor):
+        return point["cosine_corr"] >= floor and point["kl"] <= 0.0005 and point["top1_match"]
+
+    for row in parity["batched"].values():
+        metrics = row["vs_q4_b1"]
+        positions = metrics["decode_by_position"].values()
+        prefill.append(metrics)
+        decode.extend(positions)
+        row["ok"] = bool(positions) and passes(metrics, 0.99998) and all(
+            passes(point, 0.99995) for point in positions
+        )
+    parity.update(
+        min_prefill_cosine=min(point["cosine_corr"] for point in prefill),
+        min_decode_cosine=min((point["cosine_corr"] for point in decode), default=None),
+        max_kl=max(point["kl"] for point in prefill + decode),
+    )
 
 
 def run_pass4_cert(lm_head_bf16=False, include_8k1k=False):
@@ -945,9 +1003,13 @@ def run_pass4_cert(lm_head_bf16=False, include_8k1k=False):
             tokens = np.random.default_rng(42).integers(0, 120000, (4, 512), dtype=np.int32)
             target = REFERENCES[moe_name]["vllm_targets"]["B4_P512"]
             moe, _ = _episode(driver, weights, tokens, resident, target)
-    moe.update(model=moe_name, floor_tok_s=385.1)
+    moe.update(model=moe_name, floor_tok_s=388.7)
     moe["ok"] = moe["decode_tok_s"] >= moe["floor_tok_s"]
-    parity["ok"] = parity["bf16"]["exact_match_vs_vllm"] and parity["q4_v2"]["exact_match_vs_v1"]
+    _check_batched_parity(parity)
+    parity["ok"] = (
+        parity["bf16"]["exact_match_vs_vllm"] and parity["q4_v2"]["exact_match_vs_v1"]
+        and all(row["ok"] for row in parity["batched"].values())
+    )
     llama = _llama_q4_b1(storage, lm_head_bf16)
     result = {
         "ok": parity["ok"] and moe["ok"] and llama["ok"],
