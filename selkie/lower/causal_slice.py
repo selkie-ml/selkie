@@ -9,7 +9,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field, fields, replace
 from functools import reduce
 from hashlib import blake2b, sha256
-from itertools import accumulate, takewhile
+from itertools import accumulate
 from marshal import dumps
 from operator import and_, or_
 from secrets import compare_digest, token_bytes
@@ -18,10 +18,12 @@ from ..autodiff import TrainingOp, build_training_graph
 from ..contracts import require
 from ..dsl import (CODEC_REGISTRY, CausalOpRecipe, CausalSlicePlan, DemandCertificate, ExecutionMode,
                    HistoryView, ObservableContract, ProjectionRectangle, SeqSpan, WorkWindow)
-from ..ir import (DTYPE_BYTES, ModelSpec, VisitArguments, VisitTemplateTable, WipeSpan,
-                  _index_verified_visits, _refine_visit_keys, _successor_norms, _visit_arguments)
+from ..ir import (DTYPE_BYTES, CommitBinding, ModelSpec, StateSlot, VisitArguments, VisitTemplateTable,
+                  WeightSpec, WipeSpan, _index_verified_visits, _refine_visit_keys, _successor_norms,
+                  _visit_arguments)
 from ..ops import OpKind as K
 from ..verifier import certify_causal_slice, derive_commit_bindings, verify_observations
+from ..verifier_core import _field_getter, _verification_scope
 
 _CE = TrainingOp.FusedLinearCrossEntropy
 _TRAIN = (ExecutionMode.TRAIN_FWD_BWD, ExecutionMode.EVAL_LOSS_ONLY)
@@ -368,15 +370,21 @@ def _rewrite(spec, c, cert, tape, mode):
                                   c.prefix, parents=c.parents))
         widths = ()
         if op.op is K.Linear:
-            rectangles.extend(_rectangles(op, tuple(rows[t.name] for t in op.outputs), mode))
+            rectangles.extend(_rectangles(op, [rows[t.name] for t in op.outputs], mode))
             # A bias (and any following byte transform) isn't a segment.
-            matrices = takewhile(lambda shape: len(shape) == 2, map(shapes.__getitem__, op.weights))
-            widths = tuple(shape[0] for shape in matrices)
+            matrices = []
+            for weight in op.weights:
+                shape = shapes[weight]
+                if len(shape) != 2:
+                    break
+                matrices.append(shape[0])
+            widths = tuple(matrices)
         ranks = tuple(range(dict(op.attrs)["K"])) if op.op is K.GroupedMoE else ()
         source = op.inputs[0] if op.op is K.Linear else ""
         recipes.append(CausalOpRecipe(op, reads[k], ranks, source, widths))
         if op.op is not _CE or c.active:
-            weights.extend((k, w) for w in op.weights)
+            for weight in op.weights:
+                weights.append((k, weight))
         if not tape and (c.prefix or c.parents or op.op is K.RecurrentCell):
             state_reads.extend((k, x) for x in op.state_reads)
         for t in op.outputs:
@@ -384,19 +392,22 @@ def _rewrite(spec, c, cert, tape, mode):
                 allocate("ssa:" + t.name, *_storage(t, op, mask, c, tape), True)
         for i, mask in enumerate(reads[k]):
             if mask:
-                transfers.append(((k, i), mask))
+                edge = (k, i)
+                transfers.append((edge, mask))
                 if op.inputs[i] in rows:
-                    barriers.append((k, i))
-        for x, mask in indirect[k]:
+                    barriers.append(edge)
+        for x, mask in indirect.get(k, ()):
             transfers.append(((k, x), mask))
             barriers.append((k, x))
     allocations = tuple((w.allocation, w.stop) for w in episode)
+    episode = tuple(episode)
     return CausalSlicePlan(c, cert, tuple(windows), tuple(rectangles), tuple(transfers),
                            tuple(barriers), tuple(state_reads), tuple(weights), allocations,
-                           tuple(round_wipe), tuple(episode), tuple(episode), history, mode,
+                           tuple(round_wipe), episode, episode, history, mode,
                            recipes=tuple(recipes), training_graph=tape)
 
 
+@_verification_scope
 def specialize_causal_slice(spec: ModelSpec, contract: ObservableContract, *,
                             split_mode="channel_first", registry=None) -> CausalSlicePlan:
     require(type(split_mode) is str and split_mode in ("channel_first", "row_first"),
@@ -421,15 +432,22 @@ def _columns(record):
 
 def _model_stamp(spec):
     """Stream exact source fields in bounded chunks, including names and port order."""
+    # Resolve the three repeated slotted layouts anew for every seal check.
+    # For substituted records preserve the original per-instance field lookup.
+    def reader(cls):
+        get = _field_getter(tuple(f.name for f in fields(cls)))
+        return lambda obj: get(obj) if type(obj) is cls else _columns(obj)
+
+    weight, slot, binding = map(reader, (WeightSpec, StateSlot, CommitBinding))
     h = blake2b(key=_SEAL, digest_size=32)
     h.update(dumps((spec.name, spec.schema_version, spec.vocab, spec.d_model, spec.max_batch,
                     spec.max_len, spec.max_verify_m, repr(spec.contract)), 2))
     for p in spec.weight_packs:
-        h.update(dumps((p.pack_id, p.scope, p.layout_tag, tuple(_columns(w) for w in p.weights)), 2))
+        h.update(dumps((p.pack_id, p.scope, p.layout_tag, tuple(map(weight, p.weights))), 2))
     for s in spec.state_slots:
-        h.update(dumps(_columns(s), 2))
+        h.update(dumps(slot(s), 2))
     for b in spec.commit_bindings:
-        h.update(dumps(_columns(b), 2))
+        h.update(dumps(binding(b), 2))
 
     def operations(ops):
         h.update(dumps(tuple((op.op_id, op.op.value, op.inputs, op.weights, op.order.value,
@@ -634,6 +652,7 @@ def _template_regions(spec, contract):
     return ((before, replace(contract, values=contract.values + roots)), (after, contract))
 
 
+@_verification_scope
 def specialize_causal_slice_templates(spec, contract, *, quotient=None, split_mode="channel_first"):
     """Return (proof domain, certified plan) pairs. No compact plan executes on the source."""
     require(quotient is None or type(quotient) is TemplateQuotient, "invalid template quotient")

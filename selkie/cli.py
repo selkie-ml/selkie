@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
-from ._audit import reserved_identifier
+from ._audit import reserved_identifier, reserved_in_batch
 from .registry import DEFAULT_REGISTRY
 from .contracts import VerificationError
 from .models import build_model_spec, qwen4_speculative_pair
@@ -644,11 +644,16 @@ def _imports(tree, package):
     # Collect aliases before matching calls, including inside function bodies.
     functions = {"importlib": "import_module", "builtins": "__import__"}
     loaders = set(functions.values())
+    candidates = []
+    relevant = (ast.Import, ast.ImportFrom, ast.Call)
     for node in ast.walk(tree):
+        if not isinstance(node, relevant):
+            continue
+        candidates.append(node)
         if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in functions:
             loaders.update(alias.asname for alias in node.names
                            if alias.name == functions[node.module] and alias.asname)
-    for node in ast.walk(tree):
+    for node in candidates:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 yield node.lineno, alias.name
@@ -669,9 +674,19 @@ _BINARY_MEDIA_SUFFIXES = frozenset({
 })
 
 
+def _source_imports(item):
+    name, (path, raw) = item
+    package = name if path.name == "__init__.py" else name.rpartition(".")[0]
+    return tuple(_imports(ast.parse(raw, filename=str(path)), package))
+
+
 def _source_checks(root):
+    from concurrent.futures import ProcessPoolExecutor
+    from contextlib import nullcontext
+    from multiprocessing import current_process
+
     paths = {}
-    identifiers = []
+    files = []
     # Include packaging, documentation and other top-level files in a checkout.
     # A wheel shares its parent directory with unrelated distributions.
     checkout = root.parent
@@ -680,39 +695,52 @@ def _source_checks(root):
         relative = path.relative_to(scope)
         if set(relative.parts) & {".git", "__pycache__", ".pytest_cache"}:
             continue
-        scan_content = path.is_file() and path.suffix.lower() not in _BINARY_MEDIA_SUFFIXES
-        if reserved_identifier(relative.as_posix().encode()) or (
-                scan_content and reserved_identifier(path.read_bytes())):
-            identifiers.append(str(relative))
-        if not path.is_relative_to(root) or path.suffix != ".py" or not path.is_file():
+        raw = path.read_bytes() if path.is_file() and path.suffix.lower() not in _BINARY_MEDIA_SUFFIXES else None
+        files.append((relative, relative.as_posix().encode(), raw))
+        if raw is None or not path.is_relative_to(root) or path.suffix != ".py":
             continue
         parts = path.relative_to(root.parent).with_suffix("").parts
-        paths[".".join(parts[:-1] if parts[-1] == "__init__" else parts)] = path
+        paths[".".join(parts[:-1] if parts[-1] == "__init__" else parts)] = path, raw
+    # Parse large checkouts alongside the byte scan. Ordered results retain
+    # the same diagnostics and graph insertion order as a serial walk.
+    parallel = len(paths) >= 100 and not current_process().daemon
+    with ProcessPoolExecutor(max_workers=3) if parallel else nullcontext() as pool:
+        imports = (pool.map(_source_imports, paths.items(), chunksize=16) if pool else
+                   map(_source_imports, paths.items()))
+        # Resolve any batch hits individually in traversal order.
+        identifiers = []
+        for start in range(0, len(files), 64):
+            batch = files[start:start + 64]
+            if reserved_in_batch(part for _, name, raw in batch for part in (name, raw) if part):
+                identifiers.extend(str(path) for path, name, raw in batch
+                                   if reserved_identifier(name) or raw is not None and reserved_identifier(raw))
+        imports = list(imports)
     graph = graphlib.TopologicalSorter()
     external, sdk, backends, layers, cycles = [], [], [], [], []
-    for name, path in paths.items():
-        package = name if path.name == "__init__.py" else name.rpartition(".")[0]
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for line, target in _imports(tree, package):
+    standard = sys.stdlib_module_names | {"selkie", "numpy"}
+    for (name, (path, _)), targets in zip(paths.items(), imports, strict=True):
+        relative = path.relative_to(root)
+        layer = _layer(name) if name != "selkie" else None
+        allowed = standard
+        if name.startswith("selkie.tests."):
+            allowed |= _GPU | {"pytest", "ml_dtypes"}
+        elif name.startswith(("selkie.backends.cuda_cute.", "selkie.backends.rocm_hip.")):
+            allowed |= {"torch"}
+        elif name.startswith("selkie.backends.tpu_pallas."):
+            allowed |= {"jax", "jaxlib", "ml_dtypes"}
+        elif name.startswith("selkie.backends.metal"):
+            allowed |= {"mlx"}
+        for line, target in targets:
             module = target.partition(".")[0]
-            detail = f"{path.relative_to(root)}:{line} imports {target}"
-            allowed = sys.stdlib_module_names | {"selkie", "numpy"}
-            if name.startswith("selkie.tests."):
-                allowed |= _GPU | {"pytest", "ml_dtypes"}
-            elif name.startswith(("selkie.backends.cuda_cute.", "selkie.backends.rocm_hip.")):
-                allowed |= {"torch"}
-            elif name.startswith("selkie.backends.tpu_pallas."):
-                allowed |= {"jax", "jaxlib", "ml_dtypes"}
-            elif name.startswith("selkie.backends.metal"):
-                allowed |= {"mlx"}
+            detail = f"{relative}:{line} imports {target}"
             if module not in allowed:
                 external.append(detail)
             if name == "selkie":
                 continue  # The composition root owns lazy backend registration.
-            if _layer(name) <= 3:
+            if layer <= 3:
                 if module in _GPU:
                     sdk.append(detail)
-                elif module not in sys.stdlib_module_names | {"numpy", "selkie"}:
+                elif module not in standard:
                     layers.append(detail)
             if any(name.startswith(prefix) and module in forbidden
                    for prefix, forbidden in _BACKEND_FORBIDDEN.items()):
@@ -723,7 +751,7 @@ def _source_checks(root):
                 target = target.rpartition(".")[0]
             if target == "selkie" and name.startswith("selkie.tests."):
                 continue
-            if not target or target == "selkie" or _layer(target) > _layer(name):
+            if not target or target == "selkie" or _layer(target) > layer:
                 layers.append(detail)
             if name.startswith("selkie.backends.") and target.startswith("selkie.backends."):
                 source, dest = name.split(".")[2], target.split(".")[2]

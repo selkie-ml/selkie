@@ -1,4 +1,5 @@
 """Exercise the legacy engines through the same native table used by serving."""
+from concurrent.futures import ThreadPoolExecutor
 import ctypes as ct
 import gc
 import importlib.util
@@ -506,10 +507,14 @@ def test_warning_clean_cpu():
     assert "[[maybe_unused]] const bool fast_;" in (root / "hot_pool.h").read_text()
     compilers = {Path(path).resolve() for c in ("c++", "g++", "clang++") if (path := shutil.which(c))}
     assert compilers
-    for compiler in compilers:
+
+    def check(compiler):
         subprocess.run([compiler, "-std=c++20", "-pthread", "-DSELKIE_PORTABLE", "-Wall", "-Wextra",
                         "-Werror", "-fsyntax-only", "-I" + sysconfig.get_path("include"),
                         root / "ext.cpp", root / "portable_kernels.cpp"], check=True)
+
+    with ThreadPoolExecutor(max_workers=len(compilers)) as pool:
+        list(pool.map(check, sorted(compilers)))
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="ELF local symbol binding")
@@ -519,12 +524,20 @@ def test_cpu_and_runtime_share_allocation_counter():
     root = BACKENDS / "cpu_sme"
     with tempfile.TemporaryDirectory() as tmp:
         image = Path(tmp) / "combined.so"
-        subprocess.run(["g++", "-std=c++20", "-shared", "-fPIC", "-pthread", "-O2",
-                        "-Wall", "-Wextra", "-Werror", "-Wl,-Bsymbolic-functions",
-                        "-DSELKIE_PORTABLE", "-DSELKIE_RT_COUNT_ALLOCS",
-                        "-I" + sysconfig.get_path("include"), root / "ext.cpp",
-                        root / "portable_kernels.cpp", BACKENDS / "selkie_rt/selkie_rt_ext.cpp",
-                        "-o", image], check=True)
+        sources = (root / "ext.cpp", root / "portable_kernels.cpp", BACKENDS / "selkie_rt/selkie_rt_ext.cpp")
+
+        def compile_object(source):
+            obj = image.parent / (source.stem + ".o")
+            subprocess.run(["g++", "-std=c++20", "-fPIC", "-pthread", "-O2",
+                            "-Wall", "-Wextra", "-Werror", "-DSELKIE_PORTABLE",
+                            "-DSELKIE_RT_COUNT_ALLOCS", "-I" + sysconfig.get_path("include"),
+                            "-c", source, "-o", obj], check=True)
+            return obj
+
+        with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+            objects = list(pool.map(compile_object, sources))
+        subprocess.run(["g++", "-shared", "-pthread", "-Wl,-Bsymbolic-functions",
+                        *objects, "-o", image], check=True)
 
         def load(name):
             spec = importlib.util.spec_from_file_location(name, image)

@@ -33,8 +33,18 @@ SCENARIOS = tuple(product(TARGETS, default_workloads()))
 
 
 @cache
+def _models():
+    return {DENSE: llama3_8b(codec="q4_g64"), MOE: qwen3_30b_a3b(), DELTA: qwen4_35b_a3b()}
+
+
 def _surface(target=UNIFIED):
-    specs = {DENSE: llama3_8b(codec="q4_g64"), MOE: qwen3_30b_a3b(), DELTA: qwen4_35b_a3b()}
+    # Normalize the default before caching so both spellings share one build.
+    return _target_surface(target)
+
+
+@cache
+def _target_surface(target):
+    specs = _models().copy()
     if target == UNIFIED:
         specs["replica"] = specs[DENSE]
     return CostSurface.from_models(target, specs, runtime="m4_direct" if target == UNIFIED else "mlx")
@@ -660,7 +670,7 @@ def test_cpu_selection_paced_wakeup_budget():
 def test_cpu_selection_stress():
     # Keep every cohort eligible for the fair pass, so no urgent short cut
     # can bypass the exclusion check. Each model splits 3 short + 1 long.
-    model = llama3_8b(codec="q4_g64")
+    model = _models()[DENSE]
     specs = {f"replica{i}": model for i in range(16)}
     surface = CostSurface.from_models(UNIFIED, specs, runtime="m4_direct")
     engines = tuple(EngineBudget(f"aux{i}", "other", 1., is_background=True) for i in range(24))

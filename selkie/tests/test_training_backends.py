@@ -287,11 +287,16 @@ def test_cuda_rejects_unsupported_features(arch, pdl):
         cute.emit_cuda_training_plan(_graph("llama3_8b"), arch=arch, codec="bf16", pdl=pdl)
 
 
+@cache
+def _cuda_training_graph(model):
+    return ad.build_training_graph(_graph(model).spec, batch_size=4, seq_len=8)
+
+
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("arch", ("sm80", "sm89", "sm90", "sm100"))
 @pytest.mark.parametrize("codec", ("bf16", "fp8"))
 def test_cuda_training_plan_and_source(model, arch, codec):
-    graph = ad.build_training_graph(_graph(model).spec, batch_size=4, seq_len=8)
+    graph = _cuda_training_graph(model)
     remat = _remat(graph)
     sharding = ad.ShardingPlan(fsdp=2, ep=1 if model == "llama3_8b" else 2)
     pdl = arch in ("sm90", "sm100")

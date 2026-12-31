@@ -1,7 +1,11 @@
 """Check reserved substrings without embedding restricted identifiers."""
 import re
+from bisect import bisect_left
 from functools import lru_cache
 from hashlib import sha256
+from itertools import accumulate
+
+import numpy as np
 
 # Index the full SHA-256 digests by a short hash of their first four bytes.
 # Only candidate windows need a full digest comparison.
@@ -166,19 +170,51 @@ for prefix, size in _RESERVED:
     _LENGTHS.setdefault(prefix, set()).add(size)
 
 
-@lru_cache(maxsize=131072)
-def _prefix(fragment):
-    return sha256(fragment).hexdigest()[:8]
+_TOKEN = re.compile(rb"\b[a-z0-9_]{3}\b")
 
 
-def reserved_identifier(data: bytes) -> bool:
+@lru_cache(maxsize=1)
+def _nonmatching_windows(prefixes):
+    # A change to the prefix index invalidates negative results.
+    return set()
+
+
+def reserved_in_batch(parts):
+    """Screen multiple byte strings, preserving token boundaries and short final windows."""
+    parts = tuple(parts)
+    ends = tuple(accumulate(map(len, parts)))
+    return reserved_identifier(b"\n".join(parts), _ends=tuple(n + i for i, n in enumerate(ends)))
+
+
+def reserved_identifier(data: bytes, *, _ends=()) -> bool:
     data = data.lower()
-    for token in re.findall(rb"[a-z0-9_]+", data):
-        if len(token) == 3 and sha256(token).hexdigest() in _RESERVED_TOKENS:
+    for token in _TOKEN.findall(data):
+        if sha256(token).hexdigest() in _RESERVED_TOKENS:
             return True
-    for i in range(len(data) - 3):
-        prefix = _prefix(data[i:i + 4])
-        for size in _LENGTHS.get(prefix, ()):
-            if sha256(data[i:i + size]).hexdigest() in _RESERVED[prefix, size]:
-                return True
+    misses = _nonmatching_windows(frozenset(_LENGTHS))
+    # A one-byte stride includes every overlapping window. Sort as integers
+    # but recover all four original bytes (including trailing zeros) for hashing.
+    block = 1 << 20
+    for start in range(0, len(data) - 3, block):
+        count = min(block, len(data) - 3 - start)
+        windows = np.ndarray((count,), np.uint32, buffer=data, offset=start, strides=(1,))
+        fragments = np.unique(windows).view("V4").tolist()
+        if len(misses) > 524288:
+            misses.clear()
+        for fragment in fragments:
+            if fragment in misses:
+                continue
+            prefix = sha256(fragment).hexdigest()[:8]
+            sizes = _LENGTHS.get(prefix)
+            if sizes is None:
+                misses.add(fragment)
+                continue
+            # A matching prefix can have multiple lengths and occurrences.
+            i = data.find(fragment, start, start + block + 3)
+            while i >= 0:
+                end = _ends[bisect_left(_ends, i)] if _ends else len(data)
+                for size in sizes:
+                    if sha256(data[i:min(i + size, end)]).hexdigest() in _RESERVED[prefix, size]:
+                        return True
+                i = data.find(fragment, i + 1, start + block + 3)
     return False

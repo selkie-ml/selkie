@@ -8,6 +8,7 @@ phases. It has no executable code or device handles.
 from dataclasses import astuple, dataclass, replace
 from enum import Enum
 from math import comb, inf, isclose, isfinite
+from operator import attrgetter
 
 from ..contracts import VerificationError, require
 from ..dsl import (BatchIsolationProof, BatchTopology, SyncContract, _tensor_bytes,
@@ -18,6 +19,7 @@ from ..model_sim import _deployment_shape, _slot_bytes, resolve_profile, weight_
 from ..ops import OpKind
 from ..regions import View
 from ..verifier import _slots, _weights
+from ..verifier_core import _verification_scope
 from .dsl import lower_sync_edge, verify_batch_isolation
 from .execution_plan import (
     BarrierKind, BufferBinding, BufferSlot, EpochStep, ExecutionPlan, GridPolicy,
@@ -300,6 +302,35 @@ def _visit_work(model, sizes, experts, history):
                          light, light_bytes)
 
 
+_tensor_name = attrgetter("name")
+
+
+def _per_row_live_phases(visit, boundary, model):
+    """Peak live SSA bytes on either side of the attention/FFN boundary."""
+    rows = model.max_batch * model.max_verify_m
+    ops = visit.ops
+    last_use = {}
+    for i, op in enumerate(ops):
+        for ref in op.inputs:
+            last_use[ref] = i
+    release = [0] * len(ops)
+    attn = ffn = live = 0
+    for i, op in enumerate(ops):
+        for t in op.outputs:
+            size = (_tensor_bytes(t) + rows - 1) // rows
+            live += size
+            release[last_use.get(_tensor_name(t), i)] += size
+        # Include last-use inputs and new outputs at the same instant.
+        if i < boundary:
+            attn = max(attn, live)
+        else:
+            ffn = max(ffn, live)
+        live -= release[i]
+    # Reserve BF16 residual, BF16 staging tile, and FP32 accumulator per row.
+    reserve = (2 + 2 + 4) * model.d_model
+    return attn + reserve, ffn + reserve
+
+
 def _per_row_live(visit, start, stop, model):
     """Peak simultaneously live SSA tensors in [start, stop) plus residual/tile/accum."""
     rows = model.max_batch * model.max_verify_m
@@ -316,7 +347,7 @@ def _per_row_live(visit, start, stop, model):
         for t in op.outputs:
             size = (_tensor_bytes(t) + rows - 1) // rows
             live += size
-            release[last_use.get(astuple(t)[0], i)] += size
+            release[last_use.get(_tensor_name(t), i)] += size
         # Include last-use inputs and new outputs at the same instant.
         if i >= start:
             peak = max(peak, live)
@@ -343,8 +374,7 @@ def _staging_fits(model, split, hw, layers):
 
     coalesced = batch = full = previous_ffn = 0
     for visit, layer in zip(model.visits, layers, strict=True):
-        attn = _per_row_live(visit, 0, layer.a_ops, model)
-        ffn = _per_row_live(visit, layer.a_ops, len(visit.ops), model)
+        attn, ffn = _per_row_live_phases(visit, layer.a_ops, model)
         coalesced = max(coalesced, (rows0 + rows1) * attn)
         batch = max(batch, (rows0 + rows1) * max(attn, ffn))
         # F0(i) overlaps A1(i), then F1(i) overlaps A0(i+1).
@@ -744,6 +774,22 @@ def _expand_context(model, ctx):
     return replace(model, max_len=ctx, state_slots=tuple(expanded))
 
 
+@_verification_scope
+def lower_stagger_contexts(model, profile_or_hw, contexts, **options):
+    """Lower one replay shape for several histories, with a separate tape per context."""
+    shaped = model
+    reports = []
+    for ctx in contexts:
+        extrapolate = ctx > model.max_len
+        report = lower_stagger_plan(shaped, profile_or_hw, ctx=ctx,
+                                    allow_extrapolation=extrapolate, **options)
+        reports.append(report)
+        if not extrapolate:
+            shaped = report.model
+    return tuple(reports)
+
+
+@_verification_scope
 def lower_stagger_plan(model, profile_or_hw, *, B: int, M: int = 1, ctx: int = 4096,
                        runtime: str = "mlx", shares_cold_weights: bool = True,
                        expert_counts: tuple[int, ...] = (), partials_per_layer_bytes: int = 0,

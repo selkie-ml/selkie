@@ -8,7 +8,7 @@ from math import inf, prod
 
 from ..dsl import BatchTopology, DeploymentOverlay
 from ..lower.stagger import (
-    StaggerMode, compute_cache_eviction_pressure, extract_weight_split, lower_stagger_plan,
+    StaggerMode, compute_cache_eviction_pressure, extract_weight_split, lower_stagger_contexts, lower_stagger_plan,
 )
 from ..model_sim import ModelSpec, dtype_pair_tiers, resolve_profile, simulate_model, state_slot_bytes
 from ..sim import SelkieSim
@@ -184,15 +184,14 @@ class CostSurface:
         for b in BUCKETS_B:
             for prior_m, m in zip((0, *BUCKETS_M), BUCKETS_M):
                 overlay = DeploymentOverlay(batch=BatchTopology(b, m))
-                for ctx in BUCKETS_CTX:
+                # Materialize the replay's static KV/index slots, stream ownership
+                # and tapes before pricing. Use the runtime partial size.
+                options = dict(B=b, M=m, runtime=runtime, build_tape=True,
+                               partials_per_layer_bytes=b * m * 2 * spec.d_model,
+                               external_cache_pressure_bytes=external)
+                for lowered in lower_stagger_contexts(spec, sim.profile, BUCKETS_CTX, **options):
+                    ctx = lowered.ctx
                     idx = name, b, m, ctx
-                    # Materialize the replay's static KV/index slots, stream ownership
-                    # and tape before pricing. Pass the same partial size used at runtime.
-                    options = dict(B=b, M=m, ctx=ctx, runtime=runtime, build_tape=True,
-                                   allow_extrapolation=ctx > spec.max_len,
-                                   partials_per_layer_bytes=b * m * 2 * spec.d_model,
-                                   external_cache_pressure_bytes=external)
-                    lowered = lower_stagger_plan(spec, sim.profile, **options)
                     cost = lowered.cost
                     report = simulate_model(lowered.model, profile, m=m, ctx=ctx,
                                             runtime=runtime, overlay=overlay)
@@ -212,7 +211,8 @@ class CostSurface:
                             self._prefill_fits[idx, chunk] = bool(
                                 prefill_peak <= report.ram_budget_bytes and staged_ok)
                     if cost.selected_mode != StaggerMode.LOCKSTEP and fits_ram:
-                        lower_stagger_plan(spec, sim.profile, **options, force_mode=StaggerMode.LOCKSTEP)
+                        lower_stagger_plan(lowered.model, sim.profile, ctx=ctx, **options,
+                                           force_mode=StaggerMode.LOCKSTEP)
                     # Sparse attention may scan only a subset of the stored history.
                     kv = min(history[ctx] * b, report.attention * peak * 1e6)
                     self._history[idx] = kv

@@ -25,6 +25,11 @@ from selkie.lower.execution_plan import BarrierKind, LaunchNode, StorageClass, v
 _MODELS = (qwen4_35b_a3b, qwen4_mtp, sparse_decoder, shortlist_decoder, llama3_8b, qwen3_30b_a3b)
 
 
+@pytest.fixture(scope="module")
+def tiny_qwen():
+    return qwen4_35b_a3b(Qwen4Config.tiny())
+
+
 def _check_plans(compiled):
     assert compiled.plans
     for plan in compiled.plans:
@@ -159,13 +164,13 @@ def test_structural_dispatch_only(path):
                            for v in (node.left, *node.comparators))
 
 
-def test_delta_gate_binding_follows_ssa():
+def test_delta_gate_binding_follows_ssa(tiny_qwen):
     from selkie.backends.metal4.qwen4_plan import pack_qwen4_native_weights
     from selkie.backends.metal4_nax.qwen4_engine import load_qwen4_weights_from_mapping
     from selkie.tests.test_qwen4_direct_m4 import _Allocator, _tensors
 
     config = Qwen4Config.tiny()
-    model = qwen4_35b_a3b(config)
+    model = tiny_qwen
     logical, _ = _tensors(config)
     native = pack_qwen4_native_weights(load_qwen4_weights_from_mapping(config, logical, xp=np),
                                        ext=_Allocator())
@@ -218,8 +223,8 @@ def test_tied_head_and_registry_extensions():
         compile_model_metal4(model, registry=ambiguous)
 
 
-def test_overlay_fallback_and_storage_controls():
-    model = qwen4_35b_a3b(Qwen4Config.tiny())
+def test_overlay_fallback_and_storage_controls(tiny_qwen):
+    model = tiny_qwen
     unsupported = dict(
         batch=dsl.BatchTopology(2, 4),
         sync_contracts=(dsl.SyncContract("input", "barrier_device", ("embedding",), ("init",)),),
@@ -891,11 +896,10 @@ def _cert_relabel(model, names):
     ("l0.delta_norm", "per_head", True),
     ("l0.delta_conv", "tap_order", "reverse"),
 ])
-def test_native_certification_checks_numerical_attributes(name, key, value):
+def test_native_certification_checks_numerical_attributes(name, key, value, tiny_qwen):
     from selkie.backends.metal4.registry import certified_layout
 
-    builder = qwen4_mtp if name.startswith("pre_fc") else qwen4_35b_a3b
-    model = builder(Qwen4Config.tiny())
+    model = qwen4_mtp(Qwen4Config.tiny()) if name.startswith("pre_fc") else tiny_qwen
     target, = (op for op in model.ops if op.op_id == name)
     assert dict(target.attrs)[key] != value
     attrs = tuple(sorted(dict(target.attrs, **{key: value}).items()))
@@ -926,12 +930,12 @@ def test_native_certification_delta_group_preserves_per_head_math():
 
 
 @pytest.mark.parametrize("edit", ["rename", "swap_names", "reorder", "rename_reorder", "swap_operands"])
-def test_native_certification_assembles_logical_rows_from_ssa(edit):
+def test_native_certification_assembles_logical_rows_from_ssa(edit, tiny_qwen):
     from selkie.backends.metal4.registry import certified_layout
     from selkie.tests.test_qwen4_direct_m4 import _tensors
 
     config = Qwen4Config.tiny()
-    model = qwen4_35b_a3b(config)
+    model = tiny_qwen
     logical, _ = _tensors(config)
     a, b = "l0.a.weight", "l0.b.weight"
     if edit in ("rename", "rename_reorder", "swap_names"):

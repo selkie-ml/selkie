@@ -54,12 +54,15 @@ def test_source_checks_reject_imports_and_reserved_substrings(tmp_path, monkeypa
     root = tmp_path / "selkie"
     root.mkdir()
     token = b"exampleblocked"
+    assert not _audit.reserved_identifier(token)
     prefix = sha256(token[:4]).hexdigest()[:8]
     monkeypatch.setitem(_audit._LENGTHS, prefix, {len(token)})
     other = b"exampleguarded"
     candidates = (sha256(token).hexdigest(), sha256(other).hexdigest())
     monkeypatch.setitem(_audit._RESERVED, (prefix, len(token)), candidates)
     assert _audit.reserved_identifier(other.upper())
+    assert _audit.reserved_identifier(b"exampleallowed" + token.upper())
+    assert _audit.reserved_identifier(b"\0" * ((1 << 20) - 2) + other)
     (root / "model.py").write_text("import numpy\nimport outside_package\nimport torch\n")
     (root / "table.json").write_text('{"myExampleBlockedKey": 1}')
     (root / "ExampleBlocked.cpp").touch()

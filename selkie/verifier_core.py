@@ -4,9 +4,11 @@ from collections import Counter
 from contextvars import ContextVar
 from dataclasses import fields, is_dataclass
 from enum import Enum
-from functools import wraps
+from functools import lru_cache, wraps
 from itertools import accumulate
+from marshal import dumps
 from math import isfinite, prod
+from operator import attrgetter
 import re
 
 from ._schedule import Schedule
@@ -21,6 +23,7 @@ from .ops import (OP_ATTR_SCHEMAS, V1_OP_ATTR_SCHEMAS, REDUCTION_RULES, OpKind,
 from .regions import Effect, View, verify_siblings
 
 
+_NAME_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_.]*")
 _DTYPES = DTYPE_BYTES.keys() - set(SCALE_ONLY_DTYPES)
 _INPUTS = frozenset(("tokens", "position", "ancestors", "active_M", "path", "rng",
                      "x", "q", "k", "v", "cursor", "features"))
@@ -42,12 +45,17 @@ _MODES = {
 }
 
 
+@lru_cache(maxsize=16384)
+def _valid_name(s):
+    return _NAME_RE.fullmatch(s) is not None
+
+
 def _name(s):
-    return type(s) is str and re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.]*", s) is not None
+    return type(s) is str and _valid_name(s)
 
 
 def _names(items):
-    return type(items) is tuple and all(_name(s) for s in items)
+    return type(items) is tuple and (not items or all(map(_name, items)))
 
 
 def _positive(x):
@@ -63,7 +71,9 @@ def nonoverlapping_strides(shape, strides, itemsize=1):
     if len(shape) != len(strides):
         return False
     span = itemsize
-    for stride, size in sorted((abs(s), n) for n, s in zip(shape, strides) if n > 1):
+    axes = [(abs(s), n) for n, s in zip(shape, strides) if n > 1]
+    axes.sort()
+    for stride, size in axes:
         if stride < span:
             return False
         span += (size - 1) * stride
@@ -96,23 +106,29 @@ def _mro_slots(cls):
     return names
 
 
-def _check_pure_descriptor(obj, _seen=None, _snapshot=None):
-    """Recursively prove no bound arrays, handles, or undeclared slots/attributes exist."""
-    if _seen is None:
-        _seen = set()
-    if obj is None or type(obj) in (bool, int, str, bytes):
-        return
-    if type(obj) is float:
-        require(isfinite(obj), "non-finite float in descriptor")
-        return
-    if type(obj) is tuple:
-        for item in obj:
-            _check_pure_descriptor(item, _seen, _snapshot)
-        return
-    oid = id(obj)
-    if oid in _seen:
-        return
-    _seen.add(oid)
+_LEAVES = (str, int, bool, bytes)
+# These frozen records use generated tuple hashes. Retain the original methods
+# so a replacement (including __hash__ = None) takes the normal hash path.
+_MODEL_RECORDS = (
+    ModelSpec, LayerVisit, WeightPack, WeightSpec, StateSlot, OpNode, TensorSpec,
+    CommitBinding, PrefixInvariant, CanonicalTarget, DraftKLNeutral,
+)
+_MODEL_FIELDS = {cls: tuple(f.name for f in fields(cls)) for cls in _MODEL_RECORDS}
+_MODEL_HASHES = {
+    cls: (cls.__hash__, getattr(cls.__hash__, "__code__", None))
+    for cls in (*_MODEL_RECORDS, OpKind, OrderPolicy)
+}
+_NEEDS_HASH = object()
+
+
+def _standard_hashes():
+    # Fall back also if a record already had a hand-written method at import.
+    return all(cls.__hash__ is method and code is not None and method.__code__ is code
+               and (method is Enum.__hash__ or code.co_filename == "<string>")
+               for cls, (method, code) in _MODEL_HASHES.items())
+
+
+def _descriptor_schema(obj):
     cls = type(obj)
     if issubclass(cls, Enum):
         require((cls is OpKind or cls.__module__ in _ALLOWED_DESCRIPTOR_MODULES)
@@ -120,9 +136,7 @@ def _check_pure_descriptor(obj, _seen=None, _snapshot=None):
                 and all(value is cls if key == "__objclass__" else _scalar(value)
                         for key, value in vars(obj).items()),
                 f"non-canonical enum or undeclared attributes on {cls.__name__}")
-        if _snapshot is not None:
-            _snapshot.dictionaries.append((obj, tuple(vars(obj).items())))
-        return
+        return None
     require(is_dataclass(obj) and not isinstance(obj, type) and obj.__dataclass_params__.frozen
             and (cls is View or cls.__module__ in _ALLOWED_DESCRIPTOR_MODULES),
             f"forbidden persistent handle or non-canonical descriptor: {cls.__module__}.{cls.__name__}")
@@ -130,18 +144,101 @@ def _check_pure_descriptor(obj, _seen=None, _snapshot=None):
     declared_set = set(declared)
     extra_slots = _mro_slots(cls) - declared_set - {"__weakref__", "__dict__"}
     require(not extra_slots, f"undeclared slots on {cls.__name__}: {sorted(extra_slots)}")
-    if hasattr(obj, "__dict__"):
-        extra = set(vars(obj).keys()) - declared_set
-        require(not extra and len(vars(obj)) == len(declared),
-                f"undeclared attributes on {cls.__name__}: {sorted(extra)}")
-        if _snapshot is not None:
-            _snapshot.dictionaries.append((obj, tuple(vars(obj).items())))
-    for name in declared:
-        require(hasattr(obj, name), f"missing field on {cls.__name__}: {name}")
-        value = getattr(obj, name)
-        if _snapshot is not None:
-            _snapshot.fields.append((obj, name, value))
-        _check_pure_descriptor(value, _seen, _snapshot)
+    # Plain slotted records have no instance dictionary. Preserve dynamic
+    # lookups for descriptors with custom attribute access.
+    check_dict = (cls.__getattribute__ is not object.__getattribute__ or hasattr(cls, "__getattr__")
+                  or any("__dict__" in vars(base) for base in cls.__mro__))
+    return declared, declared_set if check_dict else None
+
+
+def _field_getter(names):
+    # attrgetter returns a scalar for one field. Always expose a tuple.
+    if not names or any(type(name) is not str or "." in name for name in names):
+        return lambda obj: tuple(getattr(obj, name) for name in names)
+    get = attrgetter(*names)
+    return get if len(names) > 1 else lambda obj: (get(obj),)
+
+
+def _check_pure_descriptor(obj, _seen=None, _snapshot=None, _schemas=None):
+    """Prove no bound arrays, handles, or undeclared slots/attributes exist."""
+    if obj is None or type(obj) in _LEAVES:
+        return
+    # Class declarations can change between calls. Only share their layout
+    # during this traversal, never the values or checks on individual members.
+    _check_value(obj, set() if _seen is None else _seen, _snapshot, {} if _schemas is None else _schemas)
+
+
+def _check_value(obj, seen, snapshot, schemas):
+    cls = type(obj)
+    if cls is tuple:
+        for item in obj:
+            if type(item) not in _LEAVES and item is not None:
+                _check_value(item, seen, snapshot, schemas)
+        return
+    if cls is float:
+        if not isfinite(obj):
+            raise VerificationError("non-finite float in descriptor")
+        return
+    oid = id(obj)
+    if oid in seen:
+        if cls is not OpKind and cls is not OrderPolicy:
+            schemas[_NEEDS_HASH] = None  # A repeated record could close a cycle.
+        return
+    seen.add(oid)
+    # Custom metaclasses can override equality and hashing.
+    schema = schemas.get(cls) if type(cls) is type else None
+    if schema is None:
+        layout = _descriptor_schema(obj)
+        if isinstance(snapshot, _DescriptorSnapshot):
+            snapshot.schemas[id(cls)] = obj, layout
+        if layout is None:  # Enum dictionaries must be checked for every member.
+            if cls is not OpKind and cls is not OrderPolicy:
+                schemas[_NEEDS_HASH] = None
+            if snapshot is not None:
+                snapshot.dictionaries.append((obj, tuple(vars(obj).items())))
+            return
+        schema = (*layout, _field_getter(layout[0]))
+        if type(cls) is type and cls.__getattribute__ is object.__getattribute__:
+            schemas[cls] = schema
+        else:
+            schemas[_NEEDS_HASH] = None
+    declared, names, getter = schema
+    if names is not None and hasattr(obj, "__dict__"):
+        attrs = vars(obj)
+        if len(attrs) != len(declared) or attrs.keys() != names:
+            # An unexpected attribute can itself shadow dataclass metadata.
+            _descriptor_schema(obj)
+            extra = set(attrs.keys()) - names
+            raise VerificationError(f"undeclared attributes on {cls.__name__}: {sorted(extra)}")
+        if snapshot is not None:
+            # Keep the items of a private copy, without allocating one tuple per key.
+            items = attrs.copy().items() if type(attrs) is dict else tuple(attrs.items())
+            snapshot.dictionaries.append((obj, items))
+    try:
+        values = getter(obj)
+    except AttributeError:
+        # Replay in field order so an invalid earlier child still wins.
+        for name in declared:
+            try:
+                value = getattr(obj, name)
+            except AttributeError:
+                raise VerificationError(f"missing field on {cls.__name__}: {name}") from None
+            if value is not None and type(value) not in _LEAVES:
+                _check_value(value, seen, snapshot, schemas)
+        raise
+    if snapshot is not None:
+        snapshot.fields.extend((obj, getter, values))
+    for value in values:
+        # Tuple fields (shapes, operands, attributes) are predominantly leaves.
+        if type(value) is tuple:
+            for item in value:
+                # Attribute and inventory pairs have a primitive name.
+                if type(item) is tuple and len(item) == 2 and type(item[0]) is str:
+                    item = item[1]
+                if type(item) not in _LEAVES and item is not None:
+                    _check_value(item, seen, snapshot, schemas)
+        elif type(value) not in _LEAVES and value is not None:
+            _check_value(value, seen, snapshot, schemas)
 
 
 def _weights(packs):
@@ -211,21 +308,38 @@ def _slots(items, reserved):
     return slots, set(lifetimes)
 
 
+_SORTED_SCHEMA_KEYS = {version: {op: tuple(sorted(keys)) for op, keys in schemas.items()}
+                       for version, schemas in ((1, V1_OP_ATTR_SCHEMAS), (2, OP_ATTR_SCHEMAS))}
+_ORDERS = (OrderPolicy.EXACT, OrderPolicy.ORDERED)
+_GUARD_OFFSETS = {OpKind.GQAAttention: 4, OpKind.KVQuantCommit: 3, OpKind.GatedDeltaNet: 3,
+                  OpKind.SparseIndexerAttention: 6, OpKind.PositionalEncode: 2, OpKind.RecurrentCell: 1}
+_HYBRID_OPS = (OpKind.HyperConnection, OpKind.GatedDeltaNet, OpKind.SparseIndexerAttention)
+_HISTORY_OPS = (OpKind.GQAAttention, OpKind.SparseIndexerAttention, OpKind.GatedDeltaNet)
+_POSITION_OPS = (OpKind.PositionalEncode, OpKind.KVQuantCommit, OpKind.GQAAttention)
+
+
 def _attributes(node, spec):
     kind, items = node.op, node.attrs
-    require(type(kind) is OpKind and node.order in (OrderPolicy.EXACT, OrderPolicy.ORDERED),
+    require(type(kind) is OpKind and node.order in _ORDERS,
             "unknown op or uncertified order policy")
-    require(type(items) is tuple and all(type(p) is tuple and len(p) == 2 and _name(p[0])
-            and (_scalar(p[1]) or type(p[1]) is tuple and all(map(_scalar, p[1]))) for p in items),
-            "attributes must be immutable, finite primitive values")
+    invalid = "attributes must be immutable, finite primitive values"
+    require(type(items) is tuple, invalid)
+    names = []
+    for pair in items:
+        if type(pair) is not tuple or len(pair) != 2 or not _name(pair[0]):
+            raise VerificationError(invalid)
+        key, value = pair
+        if not (_scalar(value) or type(value) is tuple and all(map(_scalar, value))):
+            raise VerificationError(invalid)
+        names.append(key)
     if kind is OpKind.CustomOp:
         attrs = dict(items)
         require(spec.schema_version == 2 and tuple(sorted(attrs.items())) == items
                 and _name(attrs.get("op_type")), "CustomOp requires canonical attributes and op_type")
         return attrs
-    schema = V1_OP_ATTR_SCHEMAS if spec.schema_version == 1 else OP_ATTR_SCHEMAS
-    require(kind in schema and tuple(k for k, _ in items) == tuple(sorted(schema[kind])),
-            f"{kind.value} requires canonical attributes")
+    keys = _SORTED_SCHEMA_KEYS[spec.schema_version].get(kind)
+    if keys is None or tuple(names) != keys:
+        raise VerificationError(f"{kind.value} requires canonical attributes")
     attrs = normalize_op_attrs(kind, items, spec.schema_version)
     for key, value in attrs.items():
         if key in {"vocab", "d", "dim", "taps", "H", "KV", "HD", "S", "rank", "E", "K",
@@ -315,21 +429,41 @@ def _attributes(node, spec):
     if kind is OpKind.TreeVerifyCommit:
         require(attrs["max_M"] == spec.max_verify_m and node.inputs[:1] != ("tokens",) and node.inputs[1:5] ==
                 ("tokens", "ancestors", "active_M", "position"), "invalid commit or active_M bound")
+    return _check_guards(node, spec, attrs)
+
+
+def _node_attributes(node, spec, cache):
+    kind = node.op
+    if (type(kind) is not OpKind or type(node.order) is not OrderPolicy
+            or kind in (OpKind.CustomOp, OpKind.TreeVerifyCommit, OpKind.RowReduce)):
+        return _attributes(node, spec)
+    # Ordinary tuple equality conflates 1, True and 1.0, including in nested
+    # segments. Version 2 preserves their exact types without reference IDs.
+    try:
+        key = kind, node.order, dumps(node.attrs, 2)
+    except (ValueError, TypeError, OverflowError):
+        return _attributes(node, spec)
+    attrs = cache.get(key)
+    if attrs is None:
+        attrs = cache[key] = _attributes(node, spec)
+        return attrs
+    return _check_guards(node, spec, attrs)
+
+
+def _check_guards(node, spec, attrs):
+    kind = node.op
     # Guards must occupy the actual operand positions, even when the same
     # names occur elsewhere in an op's parameter list.
     if spec.max_verify_m > 1 or kind in (OpKind.GatedDeltaNet, OpKind.SparseIndexerAttention):
-        offsets = {OpKind.GQAAttention: 4, OpKind.KVQuantCommit: 3,
-                   OpKind.GatedDeltaNet: 3, OpKind.SparseIndexerAttention: 6,
-                   OpKind.CausalConv: 1 + int(attrs.get("dynamic_taps", False)),
-                   OpKind.PositionalEncode: 2, OpKind.RecurrentCell: 1}
-        if kind is OpKind.GroupedMoE and attrs["fused_conv"]:
-            offsets[kind] = 3
-        if kind in offsets:
-            start = offsets[kind]
+        start = _GUARD_OFFSETS.get(kind)
+        if kind is OpKind.CausalConv:
+            start = 1 + int(attrs.get("dynamic_taps", False))
+        elif kind is OpKind.GroupedMoE and attrs["fused_conv"]:
+            start = 3
+        if start is not None:
             require(node.inputs[start:start + 2] == ("ancestors", "active_M"),
                     "missing active_M or ancestor guard")
-            if kind in (OpKind.GQAAttention, OpKind.KVQuantCommit, OpKind.PositionalEncode,
-                        OpKind.SparseIndexerAttention):
+            if kind in _POSITION_OPS or kind is OpKind.SparseIndexerAttention:
                 require(node.inputs[start-1] == "position", "missing committed position")
     return attrs
 
@@ -517,7 +651,7 @@ def verify_feature_axes(node, attrs, shapes, spec=None, *, static=False):
     During model verification, external feature shapes are checked at binding.
     """
     kind = node.op
-    if kind in (OpKind.HyperConnection, OpKind.GatedDeltaNet, OpKind.SparseIndexerAttention):
+    if kind in _HYBRID_OPS:
         widths = _hybrid_input_widths(kind, attrs)
         rows = node.outputs[0].shape[:2]
         require(len(rows) == 2 and len(shapes) >= len(widths)
@@ -577,17 +711,15 @@ def verify_feature_axes(node, attrs, shapes, spec=None, *, static=False):
     start = _TREE_OPERANDS.get(kind)
     if kind is OpKind.CausalConv:
         start = 1 + int(attrs.get("dynamic_taps", False))
-    controls = ("ancestors", "active_M")
-    if kind in (OpKind.PositionalEncode, OpKind.KVQuantCommit, OpKind.GQAAttention):
-        controls = ("position", *controls)
+    controls = ("position", "ancestors", "active_M") if kind in _POSITION_OPS else ("ancestors", "active_M")
     for i, (name, shape) in enumerate(zip(node.inputs, shapes)):
         if start is not None and start <= i < start + len(controls) and name == controls[i - start]:
             continue
         if i and kind is OpKind.StochasticSelect and name == "rng":
             continue
         require(name in _FEATURE_INPUTS or name not in _INPUTS, "invalid external feature input")
-        require(shape is None or len(shape) > len(prefix) and shape[:len(prefix)] == prefix,
-                f"{kind.value} requires a feature axis distinct from batch and verification rows")
+        if shape is not None and (len(shape) <= len(prefix) or shape[:len(prefix)] != prefix):
+            raise VerificationError(f"{kind.value} requires a feature axis distinct from batch and verification rows")
 
     if kind is OpKind.ElementwiseAct or (kind is OpKind.RowReduce and attrs["monoid"] == "dot"):
         require(len(node.outputs) == 1, "row arithmetic requires one output")
@@ -595,8 +727,8 @@ def verify_feature_axes(node, attrs, shapes, spec=None, *, static=False):
     for i, tensor in enumerate(node.outputs):
         scalar = (kind is OpKind.StochasticSelect or kind is OpKind.RMSNorm and i == 1
                   or kind is OpKind.RowReduce and attrs["monoid"] != "softmax")
-        require(tensor.shape[:len(prefix)] == prefix and (scalar or len(tensor.shape) > len(prefix)),
-                f"{kind.value} must preserve batch and verification rows")
+        if tensor.shape[:len(prefix)] != prefix or not scalar and len(tensor.shape) <= len(prefix):
+            raise VerificationError(f"{kind.value} must preserve batch and verification rows")
         if kind is OpKind.Linear and shapes[0] is not None:
             require(tensor.shape[:-1] == shapes[0][:-1], "Linear must preserve all row axes")
 
@@ -805,7 +937,8 @@ def _verify(spec, registry, policy, *, _snapshot=None):
     require(type(spec) is ModelSpec and type(spec.name) is str and spec.name and type(spec.schema_version) is int
             and spec.schema_version in (1, 2) and all(map(_positive, (spec.max_batch, spec.max_len,
             spec.max_verify_m, spec.d_model, spec.vocab))) and spec.max_verify_m <= 8, "invalid model bounds")
-    _check_pure_descriptor(spec, _snapshot=_snapshot)
+    schemas = {}
+    _check_pure_descriptor(spec, _snapshot=_snapshot, _schemas=schemas)
     require(spec.eos_token_id is None or (type(spec.eos_token_id) is int
             and 0 <= spec.eos_token_id < spec.vocab), "invalid EOS token")
     require(type(spec.contract) in (PrefixInvariant, CanonicalTarget, DraftKLNeutral), "unknown prefix contract")
@@ -823,18 +956,24 @@ def _verify(spec, registry, policy, *, _snapshot=None):
     sources = {}
     bindings = ()
     histories = set()
+    attr_cache = {}
+    weight_names, slot_names = owners.keys(), slots.keys()
     for node in spec.ops:
-        require(type(node) is OpNode and _name(node.op_id) and node.op_id not in op_ids,
+        require(type(node) is OpNode and type(node.op_id) is str and _valid_name(node.op_id)
+                and node.op_id not in op_ids,
                 "unknown or duplicate operation")
         op_ids.add(node.op_id)
-        require(all(_names(t) for t in (node.inputs, node.weights, node.state_reads, node.state_writes))
+        require(_names(node.inputs) and _names(node.weights)
+                and _names(node.state_reads) and _names(node.state_writes)
                 and type(node.outputs) is tuple, "invalid operation bindings")
-        attrs = _attributes(node, spec)
+        attrs = _node_attributes(node, spec, attr_cache)
         require(set(node.inputs) <= defined, "undefined input or SSA dominance failure")
-        require(set(node.weights) <= owners.keys(), "undeclared weight")
-        require(not reserved.intersection(node.state_writes), "write to read-only weight")
-        require(set(node.state_reads + node.state_writes) <= slots.keys(), "undeclared state")
-        require(len(set(node.state_writes)) == len(node.state_writes), "duplicate state writes")
+        if node.weights:
+            require(set(node.weights) <= weight_names, "undeclared weight")
+        if node.state_reads or node.state_writes:
+            require(reserved.isdisjoint(node.state_writes), "write to read-only weight")
+            require(set(node.state_reads + node.state_writes) <= slot_names, "undeclared state")
+            require(len(set(node.state_writes)) == len(node.state_writes), "duplicate state writes")
         if node.op is OpKind.Linear:
             _linear(node, attrs, weights, spec.vocab)
         if node.op in _FEATURE_OPS:
@@ -849,6 +988,8 @@ def _verify(spec, registry, policy, *, _snapshot=None):
                 require(all(x not in sources for x in source[0].inputs),
                         "stacked layout forwarding is unsupported")
         if node.op is OpKind.CustomOp:
+            attr_cache.clear()
+            schemas[_NEEDS_HASH] = None  # Hooks may change the graph.
             name = attrs["op_type"]
             require(policy.allowed_custom_ops is None or name in policy.allowed_custom_ops,
                     f"CustomOp {name!r} excluded by isolation policy")
@@ -864,10 +1005,9 @@ def _verify(spec, registry, policy, *, _snapshot=None):
                     except Exception as exc:
                         raise VerificationError(f"CustomOp {name!r}: {exc}") from exc
                     require(verdict is None or verdict is True, f"CustomOp {name!r} rejected")
-        if node.op in (OpKind.HyperConnection, OpKind.GatedDeltaNet, OpKind.SparseIndexerAttention):
+        if node.op in _HYBRID_OPS:
             _hybrid_shapes(node, attrs, spec, weights, slots, sources)
-        if node.op in (OpKind.GQAAttention, OpKind.SparseIndexerAttention,
-                       OpKind.GatedDeltaNet) and node.state_reads:
+        if node.op in _HISTORY_OPS and node.state_reads:
             if node.op is OpKind.GQAAttention:
                 require(len(node.state_reads) == 1 and slots[node.state_reads[0]].kind in ("kv_ring", "kv_linear"),
                         "invalid attention KV history")
@@ -890,7 +1030,8 @@ def _verify(spec, registry, policy, *, _snapshot=None):
             require(slots[key].lifetime == "round_temp" or node.op is OpKind.TreeVerifyCommit,
                     "committed state write before TreeVerifyCommit")
         for out in node.outputs:
-            require(type(out) is TensorSpec and _name(out.name) and out.dtype in _DTYPES
+            require(type(out) is TensorSpec and type(out.name) is str and _valid_name(out.name)
+                    and out.dtype in _DTYPES
                     and _shape(out.shape) and _shape(out.strides) and len(out.strides) == len(out.shape)
                     and nonoverlapping_strides(out.shape, out.strides)
                     and out.layout in ("row_major", "col_panel64")
@@ -925,7 +1066,11 @@ def _verify(spec, registry, policy, *, _snapshot=None):
         _visit(visit, scopes, owners, slots)
     require(histories <= {b.slot for b in bindings}, "missing attention or delta history commit")
     require(not spec.commit_bindings or spec.commit_bindings == bindings, "invalid commit bindings")
-    hash(spec)
+    # In a tree of built-in leaves, tuples and these exact classes every
+    # subtree is hashable by induction. Preserve actual hash errors otherwise.
+    if (not _standard_hashes() or _NEEDS_HASH in schemas
+            or any(_MODEL_FIELDS.get(cls) != layout[0] for cls, layout in schemas.items())):
+        hash(spec)
     return bindings
 
 
@@ -938,13 +1083,24 @@ class _DescriptorSnapshot:
     def __init__(self):
         self.fields = []
         self.dictionaries = []
+        self.schemas = {}
+
+    def same_schemas(self):
+        # A class can be patched even if all instance identities still match.
+        try:
+            return _standard_hashes() and all(_descriptor_schema(obj) == schema
+                                              for obj, schema in self.schemas.values())
+        except (AttributeError, TypeError, ValueError):
+            return False  # Replay the verifier in its normal diagnostic order.
 
     def unchanged(self):
         # Tuple contents and primitive leaves are immutable. Comparing field
         # identities catches even equal-looking substitutions such as 1 -> True.
-        for obj, name, value in self.fields:
-            if getattr(obj, name) is not value:
-                return False
+        records = iter(self.fields)
+        for obj, getter, values in zip(records, records, records, strict=True):
+            for current, previous in zip(getter(obj), values, strict=True):
+                if current is not previous:
+                    return False
         for obj, items in self.dictionaries:
             current = vars(obj)
             if len(current) != len(items) or any(current[k] is not v for k, v in items):
@@ -986,7 +1142,7 @@ def derive_commit_bindings(spec: ModelSpec, *, registry=None, policy=None) -> tu
         cache = facts[0]
         if key in cache:
             _, _, snapshot, bindings = cache[key]
-            if snapshot.unchanged():
+            if snapshot.unchanged() and snapshot.same_schemas():
                 return bindings
             del cache[key]
         snapshot = _DescriptorSnapshot()
@@ -1017,18 +1173,25 @@ def _logical_allocations(spec):
 
 def _coverage(spans, required):
     """Check unions of half-open spans, including split and overlapping wipes."""
-    by_name = {name: [] for name in required}
+    complete, partial = set(), {}
     for span in spans:
         require(type(span) is WipeSpan and _name(span.allocation) and span.allocation in required
                 and type(span.start) is int and type(span.stop) is int
                 and 0 <= span.start < span.stop <= required[span.allocation], "invalid wipe span")
-        by_name[span.allocation].append((span.start, span.stop))
-    for name, ranges in by_name.items():
+        if span.start == 0 and span.stop == required[span.allocation]:
+            complete.add(span.allocation)
+        else:
+            partial.setdefault(span.allocation, []).append((span.start, span.stop))
+    for name, size in required.items():
+        if name in complete:
+            continue
         covered = 0
-        for start, stop in sorted(ranges):
-            require(start <= covered, f"wipe gap in {name}")
+        for start, stop in sorted(partial.get(name, ())):
+            if start > covered:
+                raise VerificationError(f"wipe gap in {name}")
             covered = max(covered, stop)
-        require(covered == required[name], f"incomplete wipe for {name}")
+        if covered != size:
+            raise VerificationError(f"incomplete wipe for {name}")
 
 
 def _check_storage(spec, storage, bindings):

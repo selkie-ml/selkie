@@ -11,7 +11,7 @@ import pytest
 from selkie.models.synthetic import training_decoder, training_moe
 from selkie import (
     OpKind, OptimizerSpec, Qwen4Config, ShardingPlan, TrainingConfig, auto_tune_training,
-    build_model_spec, build_training_graph, qwen4_35b_a3b, resolve_profile,
+    build_training_graph, qwen4_35b_a3b, resolve_profile,
     simulate_training, solve_remat, train_sim,
 )
 from selkie.autodiff import analytical_training_flops
@@ -206,15 +206,16 @@ def _check_frontier(reports, chips):
         assert left.step_ms < right.step_ms and left.peak_mem_bytes > right.peak_mem_bytes
 
 
+# Group targets by model while its training graph is still in the planner's cache.
 @pytest.mark.parametrize("model", [512, 768, 1024, 1536, 2048, "qwen4_35b_a3b",
-                                    "llama3_8b", "qwen3_30b_a3b", "qwen4_mtp"])
+                                    "llama3_8b", "qwen3_30b_a3b", "qwen4_mtp"], scope="module")
 @pytest.mark.parametrize("target,chip_counts", [
     (M5, (1,)), ("a100_sm80", (1, 8, 64)), ("h100_sm90", (1, 8, 64)),
     ("b200_sm100", (1, 8, 64)), ("tpu_v5e_1", (1, 4, 16, 64)), (V6, (1, 4, 16, 64)),
 ])
-def test_training_across_models_and_chip_counts(model, target, chip_counts):
+def test_training_across_models_and_chip_counts(model, target, chip_counts, reference_model):
     cfg = TrainingConfig(batch_size=1, seq_len=128)
-    spec = training_decoder(d_model=model) if isinstance(model, int) else build_model_spec(model)
+    spec = training_decoder(d_model=model) if isinstance(model, int) else reference_model(model)
     for chips in chip_counts:
         plain = simulate_training(spec, target, cfg, sharding=ShardingPlan(cp=chips))
         assert plain.chips == chips and plain.step_ms > 0 and plain.peak_mem_bytes > 0
