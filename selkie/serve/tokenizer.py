@@ -359,11 +359,13 @@ class Tokenizer:
 class StreamDecoder:
     """One UTF-8 decoder per output stream, including SentencePiece byte tokens."""
 
-    def __init__(self, tokenizer: Tokenizer, skip_special_tokens: bool = True):
+    def __init__(self, tokenizer: Tokenizer, skip_special_tokens: bool = True, *, prompt_ids=()):
         self.tokenizer = tokenizer
         self.skip_special_tokens = skip_special_tokens
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        self._first = True
+        has_visible_prompt = any(not skip_special_tokens or tid not in tokenizer._special
+                                 for tid in prompt_ids)
+        self._first = not has_visible_prompt
 
     def push(self, token_id: int) -> str:
         tok = self.tokenizer
