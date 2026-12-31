@@ -25,6 +25,7 @@ from .fusion import (CachePressureReport, FusedGraph, TemplateFusionResult, _Mis
                      _expand_partition, _fuse_verified, _rules, _scoped_verified,
                      estimate_model_cache_pressure)
 from .fusion_cost import FusionCostProfile, load_fusion_cost_profile
+from .physical_pricing import FusionWorkload
 from .prefusion import (PrefusionPlan, _canonical, _check_partition, _consume, _make_plan,
                         verify_prefusion)
 
@@ -177,6 +178,7 @@ def prepare_fusion(spec: ModelSpec, *, contract: ObservableContract | None = Non
                    ar_inplace=False, pack_state_slabs=True, enabled_rules=None, disabled_rules=(),
                    certificate=None, regime="decode_m1", allow_variants=True, discover_clusters=None,
                    external_cache_pressure_bytes=None, overlay=None, prefusion=None,
+                   workload: FusionWorkload | None = None,
                    template_table=None, allow_static_gamma_fold=False,
                    allow_unpreserved_mix_reassoc=False, target: TargetSpec | None = None) -> PreparedFusion:
     """Admit a source once, bind all policy inputs, and compile the physical keys."""
@@ -207,6 +209,7 @@ def prepare_fusion(spec: ModelSpec, *, contract: ObservableContract | None = Non
     env = _precision_env_key()
     rules = _rules(enabled_rules, disabled_rules)
     policy = dict(profile_or_hw=profile_or_hw, cost_guided=cost_guided, cost_profile=cost_profile,
+                  workload=workload,
                   allow_sibling_fusion=allow_sibling_fusion, ar_inplace=ar_inplace,
                   pack_state_slabs=pack_state_slabs, enabled_rules=rules, overlay=overlay,
                   discover_clusters=discover_clusters, external_cache_pressure_bytes=external_cache_pressure_bytes)
@@ -259,6 +262,8 @@ def prepare_fusion(spec: ModelSpec, *, contract: ObservableContract | None = Non
             spec, profile, external_cache_pressure_bytes=external_cache_pressure_bytes)
         explicit = ({} if cost_profile is None else
                     {"cost_profile": load_fusion_cost_profile(cost_profile)})
+        if workload is not None:
+            explicit["workload"] = workload
         selection = joint.select_joint(deepcopy(graph.ops), profile, deepcopy(pressure), **explicit)
     users = defaultdict(list)
     effects = []

@@ -1,13 +1,14 @@
 """Search whole training steps over legal chip meshes and activation policies."""
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from math import gcd, isqrt, prod
 
-from ..autodiff import InterconnectSpec, ShardingPlan, TrainingGraph
+from ..autodiff import InterconnectSpec, ShardingPlan, TrainingGraph, verify_training_graph
 from ..contracts import require
 from ..hw_knowledge import HardwareKnowledge
 from ..ops import OpKind
-from ..train_sim import TrainingSimReport, _Ref, _graph, _placement, _profile, _simulate_graph, _storage
+from ..train_sim import (TrainingSimReport, _Ref, _graph, _layout, _placement, _profile,
+                         _simulate_graph, _storage)
 
 
 def default_interconnect(profile, chips=None, mesh=None) -> InterconnectSpec:
@@ -82,6 +83,124 @@ def valid(graph: TrainingGraph, plan: ShardingPlan) -> bool:
             and plan.pe6_sharding_mode in ("expert_and_whole_matrix", "gram_allreduce"))
 
 
+@lru_cache(16)
+def _parameter_limits(ref):
+    """CUDA owns whole expert pairs even under AdamW. JAX uses optimizer buckets."""
+    graph = ref.graph
+    shapes = {w.name: w.shape for w in graph.canonical_weights}
+    cuda = gcd(*(shapes[t.canonical_weight][0] for op in graph.backward_ops
+                 if op.op is OpKind.GroupedMoE for t in op.grad_weights[:2]))
+    banks = gcd(*(shapes[w][0] for g in graph.optimizer_groups
+                  if g.bucket == "split256_banks" for w in g.weights))
+    long = gcd(*(max(shapes[w][:2]) for g in graph.optimizer_groups
+                 if g.bucket == "muon_2d" for w in g.weights))
+    return cuda, banks, long
+
+
+@lru_cache(16)
+def _graph_rejection(ref, backend):
+    """Both emitters require a verified tape. Check static constraints once per graph."""
+    graph = ref.graph
+    try:
+        verify_training_graph(graph)
+    except ValueError as exc:
+        return str(exc)
+    if backend == "cuda_cute":
+        # CuTe descriptors use positive int32 extents, including the flattened CE grid.
+        ce = (graph.batch_size * graph.seq_len, graph.spec.vocab, graph.spec.d_model)
+        shapes = [o.outputs[0].shape or ce for o in graph.forward_ops]
+        shapes.extend(w.shape for w in graph.canonical_weights)
+        if any(not shape or any(not 0 < n < 2**31 for n in shape) for shape in shapes):
+            return "expected positive int32 dimensions"
+        return None
+    if backend != "tpu_pallas":
+        return None
+    available = {"tokens", "labels", "position", "ancestors", "active_M", "features"}
+    shapes = {}
+    for op in graph.forward_ops:
+        attrs = dict(op.attrs)
+        if not available.issuperset(op.inputs):
+            return f"unsupported JAX training input for {op.op.value}"
+        if "features" in op.inputs and op.op is not OpKind.RMSNorm:
+            return "unsupported external feature consumer"
+        if op.op is OpKind.RecurrentCell and attrs["kind"] != "gru":
+            return "JAX recurrent training requires GRU"
+        if op.op is OpKind.GatedLowRankMix and attrs["act"] not in ("sigmoid", "silu", "tanh", "signed_sqrt"):
+            return "unsupported JAX GatedLowRankMix activation"
+        if op.op is OpKind.RowReduce:
+            if attrs["monoid"] != "dot":
+                return "unsupported JAX RowReduce monoid"
+            row = shapes.get(op.inputs[0])
+            shape = op.outputs[0].shape
+            if not row or row != shapes.get(op.inputs[1]):
+                return "RowReduce dot requires matching feature rows"
+            if shape != row[:-1] and (shape[:-1] != row[:-1] or row[-1] % shape[-1]):
+                return "invalid RowReduce dot grouping"
+        shapes.update((t.name, t.shape) for t in op.outputs)
+        available.update(t.name for t in op.outputs)
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class TrainingBackendCapabilities:
+    backend: str
+    arches: tuple[str, ...]
+    allowed_axes: frozenset[str]
+    fsdp_zero_stages: frozenset[int]
+    require_hoisted_fsdp: bool
+    allow_ema_offload: bool
+    pe6_modes: frozenset[str]
+    require_param_divisibility: bool
+
+    def rejection(self, graph, plan: ShardingPlan) -> str | None:
+        """Test a verified training tape and mesh, including implicit layout defaults."""
+        if type(plan.fsdp) is not int or type(plan.tp) is not int or type(plan.zero_stage) is not int:
+            return "invalid training mesh"
+        p = _layout(graph, plan)
+        if not valid(graph, p):
+            return "invalid training mesh"
+        for axis in ("dp", "fsdp", "tp", "ep", "pp", "cp"):
+            if axis not in self.allowed_axes and getattr(p, axis) != 1:
+                return f"{self.backend} does not support {axis}"
+        if p.fsdp > 1:
+            if p.zero_stage not in self.fsdp_zero_stages:
+                return "unsupported FSDP ZeRO stage"
+            if self.require_hoisted_fsdp and not p.hoist_loop_fsdp:
+                return "FSDP requires hoisted gathers"
+        if p.offload_ema_to_host and not self.allow_ema_offload:
+            return "unsupported EMA host offload"
+        if p.pe6_sharding_mode not in self.pe6_modes:
+            return "unsupported PE6 sharding mode"
+        if self.require_param_divisibility:
+            experts, banks, long = _parameter_limits(_Ref(graph))
+            if self.backend == "cuda_cute" and experts % (p.ep * p.fsdp):
+                return "EP and FSDP must divide each bank into whole experts"
+            if self.backend == "tpu_pallas":
+                if banks % p.ep:
+                    return "expert count must be divisible by ep"
+                if p.pe6_sharding_mode == "gram_allreduce" and long % p.tp:
+                    return "PE6 long axis must be divisible by tp"
+        return _graph_rejection(_Ref(graph), self.backend)
+
+
+# BF16 on pre-Hopper CUDA uses pdl=False. PDL is a launch option, not a mesh axis.
+_CUDA = TrainingBackendCapabilities(
+    "cuda_cute", ("sm80", "sm89", "sm90", "sm100", "sm103"), frozenset(("dp", "fsdp", "ep")),
+    frozenset((3,)), False, False, frozenset(("expert_and_whole_matrix",)), True)
+_TPU = TrainingBackendCapabilities(
+    "tpu_pallas", ("v5e", "v6e"), frozenset(("dp", "fsdp", "ep", "tp", "cp")),
+    frozenset((3,)), True, False, frozenset(("expert_and_whole_matrix", "gram_allreduce")), True)
+
+
+def capabilities_for_target(profile_or_target) -> TrainingBackendCapabilities:
+    profile = _profile(profile_or_target)
+    arch = profile.schedule_arch or profile.key.arch
+    for caps in (_CUDA, _TPU):
+        if arch in caps.arches:
+            return caps
+    raise ValueError(f"unsupported executable training target {arch!r}")
+
+
 def _layouts(graph, chips):
     tensor, experts, stages = _limits(graph)
     for data in _divisors(gcd(chips, graph.batch_size)):
@@ -120,46 +239,92 @@ def _persistent_floor(graph, plan):
                         plan.offload_ema_to_host)[:4])
 
 
-def _search(graphs, profile, interconnect, policies, allow_offload, top_k):
+def _select(rows, top_k, selection):
+    """Sweep in time order. Each new memory minimum starts a frontier point."""
+    remaining = sorted(rows, key=lambda r: (r.step_ms, r.peak_mem_bytes))
+    result, seen = [], set()
+    while remaining:
+        dominated = []
+        last = None
+        for row in remaining:
+            point = row.step_ms, row.peak_mem_bytes
+            if last and point[1] >= last[1] and point != last:
+                dominated.append(row)
+                continue
+            # Even a second policy for the same mesh can dominate later rows.
+            key = row.remat_plan.sharding
+            if (key not in seen if selection == "ranked" else point != last):
+                result.append(row)
+                seen.add(key)
+                if len(result) == top_k:
+                    return tuple(result)
+            last = point
+        if selection == "frontier":
+            break
+        remaining = dominated
+    return tuple(result)
+
+
+def _search(graphs, profile, interconnect, policies, allow_offload, top_k, mode, capabilities, selection):
     require(type(top_k) is int and top_k > 0, "expected positive top_k")
+    require(mode in ("emittable", "executable", "simulation_only"), "invalid training search mode")
+    require(selection in ("frontier", "ranked"), "invalid training selection")
+    constrained = mode != "simulation_only"
+    if capabilities is None:
+        try:
+            capabilities = capabilities_for_target(profile)
+        except ValueError:
+            if constrained:
+                raise
+    elif isinstance(capabilities, TrainingBackendCapabilities):
+        require((profile.schedule_arch or profile.key.arch) in capabilities.arches,
+                "training capabilities do not match target")
     allow_offload = allow_offload and not profile.knowledge.memory.unified_host_memory
-    frontier = []
+    rows = []
     for graph, cfg in graphs:
         configs = [replace(cfg, remat_policy=p) for p in dict.fromkeys(policies)]
         budget = int(profile.ram_bytes * cfg.hbm_headroom_frac)
         plans = enumerate_sharding_candidates(graph, interconnect.chips, allow_offload=allow_offload)
         for plan in plans:
+            plan = _layout(graph, plan)
+            if not valid(graph, plan):
+                continue
+            executable = capabilities is not None and capabilities.rejection(graph, plan) is None
+            if constrained and not executable:
+                continue
             if _persistent_floor(graph, plan) >= budget:
                 continue
             for config in configs:
                 # L2 computes the available activation budget for this plan
                 # before invoking the registered rematerialization solver.
                 row = _simulate_graph(graph, profile, config, sharding=plan, interconnect=interconnect)
-                if not row.fits_mem or any(r.step_ms <= row.step_ms and r.peak_mem_bytes <= row.peak_mem_bytes
-                                           for r in frontier):
-                    continue
-                frontier = [r for r in frontier
-                            if r.step_ms < row.step_ms or r.peak_mem_bytes < row.peak_mem_bytes]
-                frontier.append(row)
-    # Delay truncation since a later plan can dominate multiple earlier ones.
-    return tuple(sorted(frontier, key=lambda r: r.step_ms)[:top_k])
+                if row.fits_mem:
+                    rows.append(replace(row, executable_on_target=executable))
+    return _select(rows, top_k, selection)
 
 
 def solve_sharding(graph, profile, cfg, interconnect, *, top_k=5,
-                   remat_policy="auto") -> tuple[TrainingSimReport, ...]:
-    """Find the fastest memory-feasible frontier at a fixed microbatch count."""
+                   remat_policy="auto", mode="executable", capabilities=None,
+                   selection="frontier") -> tuple[TrainingSimReport, ...]:
+    """Find a feasible frontier at a fixed microbatch count.
+
+    "executable" and "emittable" enforce target constraints. "simulation_only"
+    retains research meshes. "ranked" fills top_k from successive Pareto fronts.
+    """
     profile = _profile(profile)
     if graph.batch_size == cfg.batch_size and cfg.micro_batches > 1:
         graph = _graph(graph.spec, cfg)
     require(graph.batch_size * cfg.micro_batches == cfg.batch_size and graph.seq_len == cfg.seq_len,
             "training graph dimensions disagree with the configured microbatch")
-    return _search(((graph, cfg),), profile, interconnect, (remat_policy,), True, top_k)
+    return _search(((graph, cfg),), profile, interconnect, (remat_policy,), True, top_k,
+                   mode, capabilities, selection)
 
 
 def auto_tune_training(spec, target, cfg, *, chips=None, interconnect=None,
                        remat_policies=("none", "selective_moe", "selective_attn", "loop_boundary", "auto"),
-                       allow_offload=True, top_k=5) -> tuple[TrainingSimReport, ...]:
-    """Explore every integral microbatch count and return a single global frontier."""
+                       allow_offload=True, top_k=5, mode="executable", capabilities=None,
+                       selection="frontier") -> tuple[TrainingSimReport, ...]:
+    """Explore integral microbatch counts using the same search modes as solve_sharding."""
     profile = _profile(target)
     if interconnect is None:
         interconnect = default_interconnect(profile, chips)
@@ -167,4 +332,5 @@ def auto_tune_training(spec, target, cfg, *, chips=None, interconnect=None,
             "interconnect chip count mismatch")
     configs = (replace(cfg, micro_batches=count) for count in _divisors(cfg.batch_size))
     graphs = ((_graph(spec, config), config) for config in configs)
-    return _search(graphs, profile, interconnect, tuple(remat_policies), allow_offload, top_k)
+    return _search(graphs, profile, interconnect, tuple(remat_policies), allow_offload, top_k,
+                   mode, capabilities, selection)
