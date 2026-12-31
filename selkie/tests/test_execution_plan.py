@@ -313,8 +313,6 @@ def test_pdl_visibility_is_local_to_one_opted_in_dispatch(access):
     producer = _epoch(0, replace(_launch("producer", BufferBinding(0, TEMP, 0, WRITE)), pdl_overlap=True))
     consumer = replace(_launch("consumer", BufferBinding(0, TEMP, 0, access)), pdl_overlap=True)
     step = replace(_epoch(1, consumer), pre_barrier=BarrierKind.PDL_OVERLAP)
-    plan = _build(producer, step, auto_barriers=False)
-    assert plan.epochs[1].pre_barrier is BarrierKind.PDL_OVERLAP
     with pytest.raises(VerificationError, match="device visibility"):
         _build(ordinary, step, auto_barriers=False)
     sibling = replace(_launch("sibling", BufferBinding(0, STATE, 0, WRITE)), pdl_overlap=True)
@@ -322,6 +320,12 @@ def test_pdl_visibility_is_local_to_one_opted_in_dispatch(access):
                 replace(step, concurrent=True, ops=(consumer, sibling))):
         with pytest.raises(VerificationError, match="device visibility"):
             _build(producer, bad, auto_barriers=False)
+    if access is WRITE:
+        with pytest.raises(VerificationError, match="device visibility"):
+            _build(producer, step, auto_barriers=False)
+        step = replace(step, pre_barrier=BarrierKind.DEVICE_RAW)
+    plan = _build(producer, step, auto_barriers=False)
+    assert plan.epochs[1].pre_barrier is step.pre_barrier
     later = _epoch(2, _launch("later", BufferBinding(0, TEMP, 0, READ)))
     assert _build(producer, step, later).epochs[-1].pre_barrier is BarrierKind.DEVICE_RAW
 

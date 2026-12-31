@@ -624,16 +624,15 @@ def test_pdl_history_tracks_overlapping_producers():
     plan = _pdl_plan(512, (
         (BarrierKind.NONE, ((read, 128, 128),)),
         (pdl, ((read, 256, 128),)),
-        (pdl, ((write, 64, 128), (write, 192, 64))),
+        (BarrierKind.DEVICE_RAW, ((write, 64, 128), (write, 192, 64))),
         (pdl, ((read, 96, 128),)),
-        (pdl, ((write, 192, 128),)),
+        (BarrierKind.DEVICE_RAW, ((write, 192, 128),)),
         (BarrierKind.DEVICE_RAW, ((write, 64, 256),)),
         (pdl, ((read, 128, 128),)),
     ))
     graph = tl.lift_execution_plan(plan)
     assert sorted((e.src_op, e.dst_op) for e in graph.edges if e.kind == "pdl") == [
-        ("op0", "op2"), ("op0", "op4"), ("op1", "op4"), ("op2", "op3"),
-        ("op2", "op4"), ("op3", "op4"), ("op5", "op6"),
+        ("op2", "op3"), ("op5", "op6"),
     ]
 
 

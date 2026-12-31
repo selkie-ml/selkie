@@ -236,7 +236,7 @@ def _launch_bindings(plan, op, kernels, *, expanded=None, profile=None):
     return effects
 
 
-def _blit_effects(plan, op, effects):
+def _blit_effects(plan, op, effects, *, backing=None):
     require(_positive(op.nbytes), "invalid blit length")
     if type(op) is FillNode:
         dst, offset = op.slot_id, op.offset
@@ -250,16 +250,22 @@ def _blit_effects(plan, op, effects):
     slot = _slot(plan, dst)
     require(slot.storage is not StorageClass.WEIGHT_RO and type(offset) is int
             and 0 <= offset <= slot.nbytes - op.nbytes, "invalid blit destination")
-    if type(op) is CopyNode and op.src_slot == dst:
-        require(abs(op.src_off - offset) >= op.nbytes, "overlapping copy")
+    if type(op) is CopyNode:
+        if backing is None:
+            backing = _plan_backing(plan)
+        if backing.get(op.src_slot, op.src_slot) == backing.get(dst, dst):
+            require(abs(op.src_off - offset) >= op.nbytes, "overlapping copy")
     effects.writes[dst] = [(offset, offset + op.nbytes)]
     return dst
 
 
-def _check_concurrent_ranges(plan, launches, proofs, line_bytes=None, *, pairs=(), epoch_id=None):
+def _check_concurrent_ranges(plan, launches, proofs, line_bytes=None, *, pairs=(), epoch_id=None,
+                             backing=None):
     """Sweep bytes (read/read exempt) or writer lines (atomic/atomic exempt)."""
     for pair in pairs:
         pair.check_scope(epoch_id, proofs)
+    if backing is None:
+        backing = _plan_backing(plan)
     events = {}
     for name, spans in launches:
         for slot_id, lo, hi, mode, part in spans:
@@ -276,9 +282,9 @@ def _check_concurrent_ranges(plan, launches, proofs, line_bytes=None, *, pairs=(
                     continue
                 first, stop = lo // line_bytes, (hi + line_bytes - 1) // line_bytes
                 shared = mode is AccessMode.ATOMIC_ADD
-            group = events.setdefault(slot_id, [])
+            group = events.setdefault(backing.get(slot_id, slot_id), [])
             # A unique index keeps repeated spans independent and avoids sorting tags.
-            entry = (len(group), name, shared, (lo, hi, part), pair)
+            entry = (len(group), name, shared, (slot_id, lo, hi, part), pair)
             group.append((first, True, entry))
             group.append((stop, False, entry))
 
@@ -291,8 +297,8 @@ def _check_concurrent_ranges(plan, launches, proofs, line_bytes=None, *, pairs=(
                     if other == name:
                         continue
                     for previous, prior_pair in prior.values():
-                        require(pair is not None and pair == prior_pair
-                                or _disjoint_by_proof(slot_id, *span, *previous, proofs),
+                        require(span[0] == previous[0] and (pair is not None and pair == prior_pair
+                                or _disjoint_by_proof(*span, *previous[1:], proofs)),
                                 "conflicting concurrent bindings" if line_bytes is None else
                                 f"concurrent writes share a cache line on {plan.slots[slot_id].name}")
             for table in ((active,) if shared else (active, exclusive)):
@@ -304,7 +310,7 @@ def _check_concurrent_ranges(plan, launches, proofs, line_bytes=None, *, pairs=(
                         del table[name]
 
 
-def _check_cache_lines(plan, epoch, line_bytes, proofs=None, *, pairs=()):
+def _check_cache_lines(plan, epoch, line_bytes, proofs=None, *, pairs=(), backing=None):
     """Disallow false sharing between distinct, non-disjoint writers."""
     if proofs is None:
         proofs = _epoch_partition_proofs(plan, epoch, line_bytes=line_bytes)
@@ -315,7 +321,7 @@ def _check_cache_lines(plan, epoch, line_bytes, proofs=None, *, pairs=()):
                 yield b.slot_id, *span
 
     _check_concurrent_ranges(plan, ((op.op_id, writers(op)) for op in epoch.ops), proofs,
-                             line_bytes, pairs=pairs, epoch_id=epoch.epoch_id)
+                             line_bytes, pairs=pairs, epoch_id=epoch.epoch_id, backing=backing)
 
 
 def _check_epoch(plan, epoch, op_ids):
@@ -343,7 +349,7 @@ def _check_epoch(plan, epoch, op_ids):
     return compute
 
 
-def _conditional_counters(plan, profile):
+def _conditional_counters(plan, profile, backing):
     counters = set()
     for epoch in plan.epochs:
         for op in epoch.ops:
@@ -368,14 +374,12 @@ def _conditional_counters(plan, profile):
                     and slot.slot_id not in counters, "expected dedicated wiped conditional counter")
             counters.add(slot.slot_id)
     if counters:
-        aliases, _ = _physical_alias_sets(plan)
-        require(plan.rcb_slot != plan.out_slot and all(
-            (counters | {plan.rcb_slot}).isdisjoint(group) for group in aliases),
+        require(plan.rcb_slot != plan.out_slot and (counters | {plan.rcb_slot}).isdisjoint(backing),
             "aliased conditional counter or RCB")
     return counters
 
 
-def _conditional_effects(plan, epoch, effects, counters, uninitialized):
+def _conditional_effects(plan, epoch, effects, counters, uninitialized, backing):
     require(counters.isdisjoint(effects.reads) and counters.isdisjoint(effects.writes)
             and plan.rcb_slot not in effects.writes, "conditional counter alias or RCB write")
     for op in epoch.ops:
@@ -387,22 +391,25 @@ def _conditional_effects(plan, epoch, effects, counters, uninitialized):
             # The counter is private to the latch. Body pointers never advance,
             # so checked spans are the union over every legal iteration.
             for b in op.bindings:
+                slot = backing.get(b.slot_id, b.slot_id)
                 for lo, hi, mode, part in expand_binding_effects(plan.slots[b.slot_id], b):
-                    missing = uninitialized.get(b.slot_id, True)
+                    missing = uninitialized.get(slot, True)
                     if op.conditional is not None:
                         require(b.slot_id != plan.ltw_slab_slot and mode is not AccessMode.ATOMIC_ADD
                                 and part is None, "conditional cannot use LTW or partitioned effects")
                         require(mode is AccessMode.READ or not _byte_ranges(missing, lo, hi),
                                 "uninitialized conditional zero-trip output")
                     elif mode is AccessMode.WRITE and part is None:
-                        uninitialized[b.slot_id] = _byte_ranges(missing, lo, hi, False)
+                        uninitialized[slot] = _byte_ranges(missing, lo, hi, False)
         else:
             if type(op) is FillNode:
                 dst, offset, missing = op.slot_id, op.offset, False
             else:
                 dst, offset = op.dst_slot, op.dst_off
-                missing = _byte_ranges(uninitialized.get(op.src_slot, True),
+                src = backing.get(op.src_slot, op.src_slot)
+                missing = _byte_ranges(uninitialized.get(src, True),
                                        op.src_off, op.src_off + op.nbytes)
+            dst = backing.get(dst, dst)
             uninitialized[dst] = _byte_ranges(uninitialized.get(dst, True), offset,
                                               offset + op.nbytes, missing)
 
@@ -413,26 +420,27 @@ def _schedule(plan, kernels, *, building=False, auto_barriers=False, cache_line_
     require(type(plan.epochs) is tuple and plan.epochs, "expected nonempty epoch tuple")
     require(cache_line_bytes is None or _positive(cache_line_bytes), "invalid cache line size")
     seen_op_ids = set()
-    owners = RuntimeOwners(plan.slots, kernels, cache_line_bytes or 128, rcb_slot=plan.rcb_slot)
+    backing = _plan_backing(plan)
+    owners = RuntimeOwners(plan.slots, kernels, cache_line_bytes or 128, rcb_slot=plan.rcb_slot,
+                           backing=backing)
     dispatches_for_compute, dispatches_for_blit = BufferEffects(), BufferEffects()
-    # Dependent launches only retire participating producers. Preserve byte
-    # ranges separately even when two launches share an allocation.
-    pdl_for_compute = BufferEffects()
+    # Only the immediately preceding serial dispatch can publish via PDL.
+    previous_pdl: BufferEffects | None = None
     blits_for_compute, blits_for_blit = BufferEffects(), BufferEffects()
     slab = plan.ltw_slab_slot
     slab_cleared = False
     used_counters = []
-    counters = _conditional_counters(plan, profile)
+    counters = _conditional_counters(plan, profile, backing)
     uninitialized = {}
     after_conditional = False
     for epoch in plan.epochs:
         epoch_ids = set()
         compute = _check_epoch(plan, epoch, epoch_ids)
+        eligible = compute and not epoch.concurrent and epoch.ops[0].pdl_overlap
         conditional = compute and epoch.ops[0].conditional is not None
         require(seen_op_ids.isdisjoint(epoch_ids), "invalid or duplicate operation")
         effects = BufferEffects()
         if compute:
-            launches = []
             ranges = []
             for op in epoch.ops:
                 expanded = [] if epoch.concurrent else None
@@ -440,7 +448,7 @@ def _schedule(plan, kernels, *, building=False, auto_barriers=False, cache_line_
                 if epoch.concurrent:
                     ranges.append((op.op_id, expanded))
                 effects.extend(current)
-                launches.append((op.pdl_overlap, current))
+            effects = effects.remap(backing)
             if slab >= 0 and (slab in effects.reads or slab in effects.writes):
                 # The blit hazard below independently proves visibility of this fill.
                 require(slab_cleared, "LTW slab requires a preceding full zero fill")
@@ -454,7 +462,8 @@ def _schedule(plan, kernels, *, building=False, auto_barriers=False, cache_line_
         else:
             for op in epoch.ops:
                 current = BufferEffects()
-                dst = _blit_effects(plan, op, current)
+                dst = _blit_effects(plan, op, current, backing=backing)
+                current = current.remap(backing)
                 require(not any(current.hazards(effects)), "conflicting blit operations in one epoch")
                 effects.extend(current)
                 if dst == slab:
@@ -471,7 +480,7 @@ def _schedule(plan, kernels, *, building=False, auto_barriers=False, cache_line_
                                          if a < b]
 
         if counters:
-            _conditional_effects(plan, epoch, effects, counters, uninitialized)
+            _conditional_effects(plan, epoch, effects, counters, uninitialized, backing)
         blit_w, blit_r = effects.hazards(blits_for_compute if compute else blits_for_blit)
         comp_w, comp_r = effects.hazards(dispatches_for_compute if compute else dispatches_for_blit)
         barrier = epoch.pre_barrier
@@ -489,13 +498,20 @@ def _schedule(plan, kernels, *, building=False, auto_barriers=False, cache_line_
             if compute:
                 require(not (blit_w or blit_r),
                         "PDL overlap cannot fence blit hazard; requires BLIT_TO_DISPATCH")
-            require(compute and not epoch.concurrent and all(op.pdl_overlap for op in epoch.ops)
-                    and not (comp_w or comp_r),
+            writes_only = BufferEffects()
+            writes_only.writes = effects.writes
+            require(eligible and previous_pdl is not None and not (comp_w or comp_r)
+                    and not any(writes_only.hazards(previous_pdl)),
                     "PDL overlap requires opted-in nonconcurrent producer and consumer for device visibility")
-        if compute:
-            pdl_w, pdl_r = effects.hazards(pdl_for_compute)
-            comp_w |= pdl_w
-            comp_r |= pdl_r
+        if previous_pdl is not None:
+            if compute:
+                pdl_w, pdl_r = effects.hazards(previous_pdl)
+                comp_w |= pdl_w
+                comp_r |= pdl_r
+            # Lose PDL eligibility even across a blit. Ordinary dispatch
+            # barriers below retire this history along with older accesses.
+            dispatches_for_compute.extend(previous_pdl)
+            previous_pdl = None
         if auto_barriers and barrier in (BarrierKind.NONE, BarrierKind.EXEC_WAR):
             if compute and (blit_w or blit_r):
                 barrier = BarrierKind.BLIT_TO_DISPATCH
@@ -504,14 +520,17 @@ def _schedule(plan, kernels, *, building=False, auto_barriers=False, cache_line_
             elif comp_r or blit_r:
                 barrier = BarrierKind.EXEC_WAR
             if barrier is not epoch.pre_barrier:
-                slots = tuple(sorted(set(epoch.barrier_slots) | blit_w | blit_r | comp_w | comp_r))
+                witnesses = {backing.get(s, s) for s in epoch.barrier_slots}
+                slots = tuple(sorted(witnesses | blit_w | blit_r | comp_w | comp_r))
                 epoch = replace(epoch, pre_barrier=barrier, barrier_slots=slots)
 
         pairs = owners.step(epoch)
         if compute and epoch.concurrent:
-            _check_concurrent_ranges(plan, ranges, owners.proofs, pairs=pairs, epoch_id=epoch.epoch_id)
+            _check_concurrent_ranges(plan, ranges, owners.proofs, pairs=pairs, epoch_id=epoch.epoch_id,
+                                     backing=backing)
             if cache_line_bytes is not None:
-                _check_cache_lines(plan, epoch, cache_line_bytes, owners.proofs, pairs=pairs)
+                _check_cache_lines(plan, epoch, cache_line_bytes, owners.proofs, pairs=pairs,
+                                   backing=backing)
             ordered = order_concurrent_ops(epoch.ops)
             require(building or ordered == epoch.ops, "concurrent launches must be small-grid-first")
             epoch = replace(epoch, ops=ordered)
@@ -519,9 +538,8 @@ def _schedule(plan, kernels, *, building=False, auto_barriers=False, cache_line_
         # PDL_OVERLAP grants visibility strictly to the single opted-in dispatch.
         # Keep outstanding accesses live for later non-PDL dispatches and blits
         # until their own fences.
-        visible = barrier in (BarrierKind.DEVICE_RAW, BarrierKind.BLIT_TO_DISPATCH) or (
-            barrier is BarrierKind.PDL_OVERLAP and compute and not epoch.concurrent
-            and all(op.pdl_overlap for op in epoch.ops) and not (blit_w or blit_r))
+        visible = barrier in (BarrierKind.DEVICE_RAW, BarrierKind.BLIT_TO_DISPATCH,
+                              BarrierKind.PDL_OVERLAP)
         if compute:
             require(not (blit_w or blit_r) or barrier is BarrierKind.BLIT_TO_DISPATCH,
                     "blit hazard requires BLIT_TO_DISPATCH")
@@ -533,12 +551,12 @@ def _schedule(plan, kernels, *, building=False, auto_barriers=False, cache_line_
                 blits_for_compute = BufferEffects()
             if barrier in (BarrierKind.DEVICE_RAW, BarrierKind.BLIT_TO_DISPATCH):
                 dispatches_for_compute = BufferEffects()
-                pdl_for_compute = BufferEffects()
             elif barrier is BarrierKind.EXEC_WAR:
                 dispatches_for_compute.reads.clear()
-                pdl_for_compute.reads.clear()
-            for opted_in, current in launches:
-                (pdl_for_compute if opted_in else dispatches_for_compute).extend(current)
+            if eligible:
+                previous_pdl = effects
+            else:
+                dispatches_for_compute.extend(effects)
             dispatches_for_blit.extend(effects)
         else:
             require(not (blit_w or comp_w) or visible, "RAW/WAW hazard requires device visibility")
@@ -578,6 +596,17 @@ def _check_segments(plan, kernels):
 
 
 _SHARED_PREFIX_NAMES = frozenset(("SHARED_PREFIX_RO", "shared_prefix_ro"))
+
+
+def _plan_backing(plan):
+    if getattr(plan, "physical", None) is None:
+        return {}
+    groups, _ = _physical_alias_sets(plan)
+    for group in groups:
+        require(plan.ltw_slab_slot not in group, "aliased LTW slab")
+        require(len({plan.slots[s].storage is StorageClass.WEIGHT_RO for s in group}) == 1,
+                "read-only weight aliases writable storage")
+    return {slot: group[0] for group in groups for slot in group}
 
 
 def _physical_alias_sets(plan):
@@ -795,7 +824,7 @@ def build_execution_plan(bucket_m, slots, epochs, kernels, *, rcb_slot, out_slot
         raise VerificationError(f"invalid execution plan: {exc}") from exc
 
 
-def _check_deleted_writes(actions):
+def _check_deleted_writes(actions, backing=None):
     """Check the last writer of every surviving read, including partial overwrites.
 
     Collect accesses in tape order per slot, without sorting, scanning prior
@@ -803,6 +832,7 @@ def _check_deleted_writes(actions):
     """
     events = {}
     for deleted, access in actions:
+        access = access.remap(backing)
         if not deleted:
             for slot, ranges in access.reads.items():
                 if slot in events:
@@ -960,6 +990,7 @@ def apply_causal_slice_to_plan(plan: ExecutionPlan, sliced_plan: CausalSlicePlan
     kernels = {k.kernel_id: k for k in plan.kernels}
     effects = dict(sliced_plan.certificate.effects)
     retained, pending = set(), set()
+    backing = _plan_backing(plan)
     actions, epochs = [], []
     removed = False
     for epoch in plan.epochs:
@@ -984,7 +1015,7 @@ def apply_causal_slice_to_plan(plan: ExecutionPlan, sliced_plan: CausalSlicePlan
                         access.reads.setdefault(slot_id, []).append((lo, hi))
             else:
                 access = BufferEffects()
-                _blit_effects(plan, op, access)
+                _blit_effects(plan, op, access, backing=backing)
             require(op is output or plan.out_slot not in access.writes and plan.out_slot not in access.reads,
                     "incorrect physical output writer")
             actions.append((dead, access))
@@ -1013,7 +1044,7 @@ def apply_causal_slice_to_plan(plan: ExecutionPlan, sliced_plan: CausalSlicePlan
     require(survivors == emitted_ops and
             {k.kernel_id: k for k in emitted.kernels} == {key: kernels[key] for key in retained},
             "specialization changed surviving actions or kernel artifacts")
-    _check_deleted_writes(actions)
+    _check_deleted_writes(actions, backing)
     return build_execution_plan(
         plan.bucket_m, emitted.slots, epochs, tuple(k for k in plan.kernels if k.kernel_id in retained),
         rcb_slot=plan.rcb_slot, out_slot=plan.out_slot, ltw_slab_slot=plan.ltw_slab_slot,
@@ -1177,6 +1208,7 @@ def _algebraic_slot_claims(dense, emitted, exposure, sliced_plan):
 def _algebraic_accesses(plan, old):
     """Normalize launch and blit intervals to dense slot IDs after compaction."""
     ids = {s.slot_id: old[s.name].slot_id for s in plan.slots}
+    backing = _plan_backing(plan)
     for epoch in plan.epochs:
         for op in epoch.ops:
             access = BufferEffects()
@@ -1199,7 +1231,7 @@ def _algebraic_accesses(plan, old):
                     if reads:
                         inputs[b.arg_index] = tuple(reads) if b.spans else reads[0][:3]
             else:
-                _blit_effects(plan, op, access)
+                _blit_effects(plan, op, access, backing=backing)
                 if type(op) is CopyNode:
                     inputs[0] = (ids[op.src_slot], access.reads[op.src_slot][0], AccessMode.READ)
             access.reads = {ids[i]: spans for i, spans in access.reads.items()}
@@ -1363,7 +1395,7 @@ def _check_algebraic_accesses(dense, emitted, old, claims, views):
             actions.append((False, writes))
     require(all(p.complete() for p in publications.values()),
             "incomplete final state publication")
-    _check_deleted_writes(actions)
+    _check_deleted_writes(actions, _plan_backing(dense))
 
 
 def _check_algebraic_source(plan, sliced_plan, exposure, allow_real_exact_bounded_fp, *, profile=None):

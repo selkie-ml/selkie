@@ -545,6 +545,16 @@ class BufferEffects:
             for slot, intervals in source.items():
                 target.setdefault(slot, _Ranges()).extend(intervals)
 
+    def remap(self, backing):
+        """Merge checked logical intervals by allocation, preserving access mode."""
+        if not backing:
+            return self
+        result = BufferEffects()
+        for target, source in ((result.reads, self.reads), (result.writes, self.writes)):
+            for slot, intervals in source.items():
+                target.setdefault(backing.get(slot, slot), _Ranges()).extend(intervals)
+        return result
+
     def hazards(self, prior):
         """Return slots with outstanding write and read hazards respectively."""
         def intersects(left, right):
@@ -629,14 +639,27 @@ def epoch_partition_proofs(slots, epoch, *, line_bytes=128, prior_op_ids=None):
     return proofs
 
 
+def _backing_proofs(proofs, backing):
+    """Index certified domains by allocation without extending their logical scope."""
+    if not backing or not proofs:
+        return proofs
+    result = {}
+    for (domain, slot), proof in proofs.items():
+        key = domain, backing.get(slot, slot)
+        require(key not in result, "duplicate partition proof on aliased slots")
+        result[key] = proof
+    return result
+
+
 class RuntimeOwners:
     """Track producer visibility and the lifetime of classified run metadata."""
 
-    def __init__(self, slots, kernels, line_bytes=128, *, rcb_slot=None):
+    def __init__(self, slots, kernels, line_bytes=128, *, rcb_slot=None, backing=None):
         self.slots = slots
         self.kernels = kernels if isinstance(kernels, Mapping) else {k.kernel_id: k for k in kernels}
         self.line_bytes = line_bytes
         self.rcb_slot = rcb_slot
+        self.backing = backing
         self.pending_compute = set()
         self.pending_blit = set()
         self.visible = set()
@@ -669,6 +692,7 @@ class RuntimeOwners:
                 require(type(op) in (FillNode, CopyNode), "mixed blit and launch epoch")
         self.proofs = epoch_partition_proofs(self.slots, epoch, line_bytes=self.line_bytes,
                                              prior_op_ids=self.visible)
+        self.backing_proofs = _backing_proofs(self.proofs, self.backing)
         runtime = {key: p for key, p in self.proofs.items() if p.run_length_owners}
         if not (runtime or self.classifiers or classifier):
             return frozenset()
@@ -694,7 +718,8 @@ class RuntimeOwners:
 
         # Invalidate on writes to any input or output, including a clobber
         # by a sibling of the two masked writers.
-        for slot, (_, _, classified) in tuple(self.classifiers.items()):
+        writes = writes.remap(self.backing)
+        for slot, (_, _, _, classified) in tuple(self.classifiers.items()):
             if any(writes.hazards(classified)):
                 del self.classifiers[slot]
         for op, current, _ in launches:
@@ -705,8 +730,11 @@ class RuntimeOwners:
                         and op.conditional is None
                         and not epoch.concurrent and len(epoch.ops) == 1 and current.reads and current.writes,
                         "expected a serial run classifier")
+                # Check writer provenance on the original slot, but invalidate
+                # the classifier on writes through any alias of its inputs or outputs.
+                classified = current.remap(self.backing)
                 for slot in current.writes:
-                    self.classifiers[slot] = op.op_id, cutoff, current
+                    self.classifiers[slot] = op.op_id, cutoff, current, classified
 
         pairs = set()
         for key, proof in runtime.items():

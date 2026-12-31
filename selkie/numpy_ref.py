@@ -224,10 +224,11 @@ def _weight(w, codec):
             levels = np.array([0., .5, 1., 1.5, 2., 3., 4., 6.], np.float32)
             values = np.concatenate((levels, -levels))[values]
             scales = swar_e4m3fn_unpack(scales)
-            gain = np.asarray(extra[0] if extra else 1., np.float32)
-            while gain.ndim < scales.ndim:
-                gain = gain[..., None]
-            scales *= gain / np.float32(2688)
+            if extra:
+                gain = np.asarray(extra[0], np.float32)
+                while gain.ndim < scales.ndim:
+                    gain = gain[..., None]
+                scales *= gain / np.float32(2688)
     elif codec == "w8a8":
         return words * np.asarray(scales, np.float32)[..., None]
     else:
@@ -395,6 +396,9 @@ def _moe(x, ids, probs, weights, p):
     for expert in np.unique(routes):
         def select(w):
             if isinstance(w, tuple):
+                # Expert planes use normalized scales even when gain is implicit.
+                if p["codec"] == "nvfp4" and len(w) == 2:
+                    w = (*w, np.float32(1))
                 return tuple(a[expert] if np.ndim(a) else a for a in w)
             return w[expert]
 
