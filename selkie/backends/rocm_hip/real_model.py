@@ -294,20 +294,52 @@ def _storage(driver, receipt):
         graphs.append(graph)
         return graph
 
+    body_exc = None
+    cleanup_errors = []
     try:
         yield alloc, capture
+    except BaseException as exc:
+        body_exc = exc
+        raise
     finally:
-        for graph in reversed(graphs):
-            graph.close()
-        flag = 0
-        for ptr, size in owned:
-            driver.fill(ptr, size)
-        for ptr, size in owned:
-            flag |= driver.verify_zero_u64(ptr, size)
-            driver.free(ptr)
-        receipt["verify_zero_u64"] = receipt.get("verify_zero_u64", 0) | flag
-        if flag:
-            raise RuntimeError("nonzero device memory after wipe")
+        try:
+            for graph in reversed(graphs):
+                try:
+                    graph.close()
+                except BaseException as exc:
+                    cleanup_errors.append(exc)
+        finally:
+            flag = 0
+            nonzero = 0
+            for ptr, size in owned:
+                try:
+                    driver.fill(ptr, size)
+                except BaseException as exc:
+                    flag |= 1
+                    cleanup_errors.append(exc)
+            for ptr, size in owned:
+                try:
+                    nonzero |= driver.verify_zero_u64(ptr, size)
+                except BaseException as exc:
+                    flag |= 1
+                    cleanup_errors.append(exc)
+                finally:
+                    try:
+                        driver.free(ptr)
+                    except BaseException as exc:
+                        cleanup_errors.append(exc)
+            flag |= nonzero
+            receipt["verify_zero_u64"] = receipt.get("verify_zero_u64", 0) | flag
+            if nonzero:
+                cleanup_errors.append(RuntimeError("nonzero device memory after wipe"))
+
+        if body_exc is not None:
+            for error in cleanup_errors:
+                body_exc.add_note(f"ROCm storage cleanup failed: {error!r}")
+        elif len(cleanup_errors) == 1:
+            raise cleanup_errors[0]
+        elif cleanup_errors:
+            raise BaseExceptionGroup("ROCm storage cleanup failed", cleanup_errors)
 
 
 @dataclass(frozen=True)
