@@ -20,12 +20,7 @@ def test_native_imports():
     _blocked("from selkie.backends.cuda_cute import bench_pure_serve, pure_decode\n")
 
 
-def test_panel_math(tmp_path):
-    """Run the device dot loops with 32 host lanes, including subgroup shuffles."""
-    compiler = shutil.which("c++")
-    if not compiler:
-        pytest.skip("needs host C++")
-    source = r"""
+_HOST_SHIM = r"""
 #include <cmath>
 #include <thread>
 #include <barrier>
@@ -73,7 +68,15 @@ __half2 __hadd2(__half2 a,__half2 b) { return {B(a.x+b.x),B(a.y+b.y)}; }
 __half2 __hfma2(__half2 a,__half2 b,__half2 c) {
     return {B(fmaf(a.x,b.x,c.x)),B(fmaf(a.y,b.y,c.y))};
 }
-""" + native._AWQ_PANEL.replace("AWQ_SHIFTS", ",".join(map(str, native._AWQ_SHIFTS))) + kernels._DOT + r"""
+""" + native._AWQ_PANEL.replace("AWQ_SHIFTS", ",".join(map(str, native._AWQ_SHIFTS))) + kernels._DOT
+
+
+def test_panel_math(tmp_path):
+    """Run the device dot loops with 32 host lanes, including subgroup shuffles."""
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("needs host C++")
+    source = _HOST_SHIM + r"""
 extern "C" void pack(unsigned* src,uint4* w,unsigned* z,uint2* sc,uint4* out,int k) {
     for(idx=0;idx<k/4;++idx) repack_awq_pair(src,w,8,k/8,0);
     for(idx=0;idx<k/4;++idx) expand_awq_panel(w,z,sc,out,8,k);
@@ -225,7 +228,8 @@ def test_batch_graph_and_wipe(batch, awq):
     c, w = _model(awq)
     with ExitStack() as stack:
         driver = BatchDriver(stack)
-        with closing(native.BatchEpisode(driver, c, w, 16, 4, 37, batch, kv_splits=2)) as ep:
+        with closing(native.BatchEpisode(driver, c, w, 16, 4, 37, batch, kv_splits=2,
+                                         awq_mode="h2_w" if awq else None)) as ep:
             prompts = [[1]*(2+i%3) for i in range(batch)]
             positions = list(map(len, prompts))
             got = ep.prefill(prompts)
@@ -258,7 +262,7 @@ def test_batch_graph_and_wipe(batch, awq):
             _, ptrs, dims = ep.graph[3]
             assert dims == (512, 512, 256, 1 if awq else max(1, batch//4), 2 if awq else 1)
             assert ptrs[4] == w["model.layers.0.self_attn.q_proj.bias"]
-            assert ep.graph[-3][2][0] == 37
+            assert ep.graph[-3][2][0] == (37 if batch == 1 else 128)
             with pytest.raises(ValueError):
                 ep.step(tokens, [15]*batch)
             with pytest.raises(ValueError):
@@ -305,7 +309,7 @@ def test_lt_capture_and_profile(awq, batch):
             # Prime once outside capture and record once. Replays issue no host GEMMs.
             assert len(calls) == 2*count and calls[:count] == calls[count:]
             assert calls[-1].args == (None, w["lm_head.weight"], ep.buf["norm"],
-                                      ep.buf["logits"], batch, 37, 512)
+                                      ep.buf["logits"], batch, 128, 512)
             assert calls[-1].kwargs == {"fp32": True}
             if not awq:
                 assert [call.args[-2:] for call in calls[:7]] == [
@@ -322,7 +326,7 @@ def test_lt_capture_and_profile(awq, batch):
         with closing(native.BatchEpisode(d, c, w, 4, 1, 37, batch)) as ep:
             ep.step([1]*batch, [0]*batch)
             assert ep.graph[-3][0] == f"gemv_batch_b{batch}"
-            assert ep.graph[-3][2] == (37, 512, 1)
+            assert ep.graph[-3][2] == (128, 512, 1)
 
 
 def test_lt_fp32_output_descriptor():

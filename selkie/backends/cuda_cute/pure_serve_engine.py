@@ -150,6 +150,15 @@ def _awq_panel(n: int, k: int) -> bool:
     return n % 4 == 0 and k % 8 == 0
 
 
+def _fast_layout(cfg, q4):
+    return (cfg.head_dim == 128 and cfg.width % 8 == cfg.ffn % 8 == 0
+            and not q4 and cfg.group_size % 8 == 0)
+
+
+def _vocab_stride(vocab):
+    return (vocab + 127) // 128 * 128
+
+
 def _upload_awq(driver, cfg: _Decoder, key: str, a: np.ndarray) -> int:
     """Repack each component independently, including when split across shards."""
     prefix, kind = key.rsplit(".", 1)
@@ -172,13 +181,23 @@ def _upload_awq(driver, cfg: _Decoder, key: str, a: np.ndarray) -> int:
 def load_weights(driver, path: Path, cfg: _Decoder, bf16: bool, q4: bool) -> dict[str, int]:
     weights = {}
     shards = _shards(path, cfg.shapes)
+    embed, head = "model.embed_tokens.weight", "lm_head.weight"
+    vocab = cfg.shapes[embed][0]
+    # Serial-only layouts always use GEMV and can retain tied storage.
+    pad = _vocab_stride(vocab) - vocab if _fast_layout(cfg, q4) else 0
+    head_source = head if head in cfg.shapes else embed
     if cfg.group_size:
         driver.load_kernels(cfg, bf16)
     for shard, entries in shards.items():
         with shard.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
             for key, dtype, offset in entries:
                 a = np.ndarray(cfg.shapes[key], dtype=dtype, buffer=data, offset=offset)
-                if cfg.group_size and key.endswith((".qweight", ".qzeros", ".scales")):
+                if pad and key == head_source:
+                    a = _cast(a, bf16)
+                    if key == embed:
+                        weights[embed] = driver.upload(a)
+                    weights[head] = driver.upload(np.pad(a, ((0, pad), (0, 0))))
+                elif cfg.group_size and key.endswith((".qweight", ".qzeros", ".scales")):
                     weights[key] = _upload_awq(driver, cfg, key, a if dtype == np.int32 else _cast(a, bf16))
                 elif q4 and key.endswith("_proj.weight"):
                     codes, pairs = _pack_panel(a)
@@ -188,7 +207,7 @@ def load_weights(driver, path: Path, cfg: _Decoder, bf16: bool, q4: bool) -> dic
                 else:
                     weights[key] = driver.upload(a if dtype == np.int32 else _cast(a, bf16))
                 del a
-    weights.setdefault("lm_head.weight", weights["model.embed_tokens.weight"])
+    weights.setdefault(head, weights[embed])
     freq = cfg.theta ** (-np.arange(0, cfg.head_dim, 2, dtype=np.float32) / cfg.head_dim)
     if isinstance(cfg.scaling, tuple):
         factor, low, high, context = cfg.scaling
@@ -214,6 +233,25 @@ def _check(fn, *args):
     status = fn(*args)
     if status:
         raise RuntimeError(f"{fn.__name__} returned {status}")
+
+
+def _optional_query(lib, name, *args):
+    fn = getattr(lib, name, None)
+    if fn is None:
+        return False
+    try:
+        return fn(*args) == 0
+    except (AttributeError, OSError, RuntimeError, TypeError, ct.ArgumentError):
+        return False
+
+
+def _attributes(lib, query, handle, fields):
+    result = {}
+    for name, index in fields.items():
+        value = ct.c_int()
+        if _optional_query(lib, query, _ref(value), index, handle):
+            result[name] = value.value
+    return result
 
 
 def _compile(source: str, major: int, minor: int) -> bytes:
@@ -297,6 +335,7 @@ class Driver:
         _check(lib.cuInit, 0)
         device = ct.c_int()
         _check(lib.cuDeviceGet, _ref(device), 0)
+        self.device = device
         self.ctx, self.stream = _P(), _P()
         _check(lib.cuDevicePrimaryCtxRetain, _ref(self.ctx), device)
         stack.callback(_check, lib.cuDevicePrimaryCtxRelease_v2, device)
@@ -318,12 +357,43 @@ class Driver:
         _check(self.lib.cuMemGetInfo_v2, _ref(free), _ref(total))
         return free.value, total.value
 
+    def device_telemetry(self):
+        lib, device = getattr(self, "lib", None), getattr(self, "device", 0)
+        info = _attributes(lib, "cuDeviceGetAttribute", device, dict(
+            compute_major=75, compute_minor=76, sm_count=16, l2_cache_bytes=38,
+            clock_khz=13, mem_clock_khz=36, bus_width_bits=37, max_threads_per_sm=39,
+            max_shared_bytes_per_sm=81, async_engine_count=40, warp_size=10, max_registers_per_sm=82))
+        name = ct.create_string_buffer(256)
+        if _optional_query(lib, "cuDeviceGetName", name, len(name), device):
+            info["device_name"] = name.value.decode(errors="replace")
+        free, total = _Z(), _Z()
+        if _optional_query(lib, "cuMemGetInfo_v2", _ref(free), _ref(total)):
+            info.update(free_mem_bytes=free.value, total_mem_bytes=total.value)
+        if info.get("mem_clock_khz") and info.get("bus_width_bits"):
+            info["theoretical_dram_gbs"] = 2.0 * info["mem_clock_khz"] * 1000 * (info["bus_width_bits"]/8) / 1e9
+        return info
+
+    def kernel_attributes(self, name, block_threads, dynamic_smem=0):
+        info = dict(block_threads=block_threads, dynamic_smem_bytes=dynamic_smem)
+        fn = getattr(self, "functions", {}).get(name)
+        if fn is None:
+            return info
+        lib = getattr(self, "lib", None)
+        info.update(_attributes(lib, "cuFuncGetAttribute", fn, dict(
+            max_threads_per_block=0, shared_bytes=1, const_bytes=2, local_bytes=3,
+            num_regs=4, ptx_version=5, binary_version=6, max_dynamic_shared_bytes=8)))
+        blocks = ct.c_int()
+        if _optional_query(lib, "cuOccupancyMaxActiveBlocksPerMultiprocessor",
+                           _ref(blocks), fn, block_threads, _Z(dynamic_smem)):
+            info["active_blocks_per_sm"] = blocks.value
+        return info
+
     def bind(self):
         _check(self.lib.cuCtxSetCurrent, self.ctx)
 
     def load_kernels(self, cfg: _Decoder, bf16: bool):
         self.bf16 = bf16
-        self.pair_packed = cfg.group_size == 128 and not bf16 and cfg.width >= 512
+        self.pair_packed = cfg.group_size == 128 and not bf16
         src = _source(cfg.head_dim, bf16, cfg.group_size or 128, pair_packed=self.pair_packed)
         binary = _compile(src, self.compute_major, self.compute_minor)
         module = _P()
@@ -882,7 +952,7 @@ class Episode:
     def __init__(self, driver: Driver, cfg: _Decoder, weights: dict[str, int], capacity: int,
                  prompt_len: int, vocab: int, *, fast_path=None, awq_mode=None, kv_splits=1,
                  batch_size=1):
-        if not 0 < prompt_len <= capacity or batch_size not in (1, 4, 16):
+        if not 0 < prompt_len <= capacity or batch_size not in pure_decode.BATCHES:
             raise ValueError("invalid KV cache range or batch size")
         if kv_splits not in (1, 2, 4):
             raise ValueError("expected 1, 2 or 4 KV splits")
@@ -899,28 +969,35 @@ class Episode:
         self.stride = 2 * capacity * kv
         self.q4 = "model.layers.0.self_attn.q_proj.weight.pairs" in weights
         group = cfg.group_size
-        supported = (cfg.head_dim == 128 and d % 8 == f % 8 == 0 and not self.q4
-                     and group % 8 == 0)
-        self.fast_path = supported and (d >= 512 if fast_path is None else fast_path)
+        supported = _fast_layout(cfg, self.q4)
+        self.vocab_pad = _vocab_stride(vocab) if supported else vocab
         if awq_mode is not None and awq_mode not in pure_decode.AWQ_MODES:
             raise ValueError("unknown AWQ math mode")
         half_ok = group == 128 and not getattr(driver, "bf16", False)
+        mma_ok = (half_ok and supported and d % 128 == f % 128 == q % 128 == 0
+                  and getattr(driver, "compute_major", 0) >= 8 and getattr(driver, "pair_packed", True))
+        self.fast_path = supported and ((d >= 512 or (batch_size > 1 and mma_ok))
+                                        if fast_path is None else fast_path)
+        if awq_mode == "mma" and not mma_ok:
+            raise ValueError("mma requires FP16 pair-packed G128 AWQ on SM80+ with compatible dimensions")
         if awq_mode is None:
-            awq_mode = "h2_w" if half_ok else "fp32_hoist"
+            awq_mode = "mma" if mma_ok else ("h2_w" if half_ok else "fp32_hoist")
+        if awq_mode == "mma" and batch_size == 1:
+            awq_mode = "h2_w"
         if awq_mode.startswith("h2") and not half_ok:
             raise ValueError("half2 AWQ requires FP16 and group size 128")
         self.awq_mode = awq_mode if group else None
-        self.kv_splits = kv_splits if group and kv <= 1024 else 1
+        self.kv_splits = kv_splits if group and kv <= 1024 and awq_mode != "mma" else 1
         expanded = 2 * d * max(q, f) if prompt_len > 1 and (group or self.q4) else 0
         parts = max(self.splits*(cfg.head_dim+2), self.fast_splits*132 if self.fast_path else 0)
         sizes = dict(slot=8*batch_size, ids=prompt_len*4, angles=t*cfg.head_dim*4,
                      cache=cfg.layers*2*self.stride*batch_size,
                      x=t*d*2, norm=t*d*2, q=t*q*2, k=t*kv*2, v=t*kv*2, context=t*q*2,
                      gate=t*f*2, up=t*f*2, parts=4*parts*cfg.heads*batch_size,
-                     logits=vocab*4*batch_size, token=4*batch_size, candidates=64*8*batch_size,
+                     logits=self.vocab_pad*4*batch_size, token=4*batch_size, candidates=64*8*batch_size,
                      expanded=expanded)
         self.size = sum(_ceil(size, 256)*256 for size in sizes.values())
-        self.host_size = max(8 + prompt_len*4, 8*batch_size, vocab*4*batch_size)
+        self.host_size = max(8 + prompt_len*4, 8*batch_size, sizes["logits"])
         with ExitStack() as stack:
             self.base = p = driver.alloc(self.size, stack)
             try:
@@ -996,7 +1073,7 @@ class Episode:
         c, w, b = self.cfg, self.weights, self.buf
         if seq:
             b = dict(b, slot=b["slot"]+8*seq, token=b["token"]+4*seq,
-                     logits=b["logits"]+4*self.vocab*seq)
+                     logits=b["logits"]+4*self.vocab_pad*seq)
         op = self.driver.launch
         h, kv, dim, d, f = c.heads, c.kv_heads, c.head_dim, c.width, c.ffn
         x, y = b["x"], b["norm"]
@@ -1071,7 +1148,7 @@ class Episode:
             if greedy:
                 d.read(self.host, b["token"]+4*seq, 4)
                 return ct.c_int32.from_address(self.host).value
-            d.read(self.host, b["logits"]+4*seq*self.vocab, self.vocab*4)
+            d.read(self.host, b["logits"]+4*seq*self.vocab_pad, self.vocab*4)
             return np.ctypeslib.as_array((ct.c_float*self.vocab).from_address(self.host)).copy()
 
     def _decode(self, batch, cancel=None, seq=0):
@@ -1082,8 +1159,10 @@ class Episode:
         qdim, kdim = h*c.head_dim, kv*c.head_dim
         x, y = b["x"], b["norm"]
         slot = b["slot"] + seq*8
-        logits = b["logits"] + seq*self.vocab*4
-        tile = batch if c.group_size else min(batch, 4)
+        logits = b["logits"] + seq*self.vocab_pad*4
+        # Single-token prompts in a batch also use the GEMV specialization.
+        mode = "h2_w" if batch == 1 and self.awq_mode == "mma" else self.awq_mode
+        tile = batch if mode == "mma" else min(batch, 16 if c.group_size else 4)
         tiles = batch // tile
         rows = 4 if c.group_size else 1
 
@@ -1116,14 +1195,18 @@ class Episode:
                 second, third = b["k"], b["v"]
                 outputs += 2*kdim*splits
             if separate:
-                # Independent warps keep only one matrix's accumulators live.
                 kind = "gate_up"
                 second = b["up"]
                 outputs += n
             args.extend((dst, second, third))
-            warps = outputs // rows
-            op(pure_decode.linear_name(self.awq_mode, kind, tile), _ceil(warps, 4)*tiles,
-               128, tuple(args), (n, k, kdim, tiles, splits))
+            if mode == "mma":
+                warps, nt, _ = pure_decode.mma_geometry(tile, kind)
+                # Round each matrix independently so a warp never straddles two.
+                count = sum(_ceil(kdim if name in ("k", "v") else n, 8*nt) for name in names)
+            else:
+                warps, count = 4, outputs // rows
+            op(pure_decode.linear_name(mode, kind, tile), _ceil(count, warps)*tiles,
+               32*warps, tuple(args), (n, k, kdim, tiles, splits))
             if separate:
                 op("swiglu", _ceil(batch*n, 256), 256, (b["gate"], b["up"]), (batch*n,))
 
@@ -1154,10 +1237,12 @@ class Episode:
         norm("model.norm")
         if batch == 1:
             op("gemv", _ceil(self.vocab, 4), 128, (y, w["lm_head.weight"], None, logits), (self.vocab, d))
-        elif not self._gemm(w["lm_head.weight"], y, logits, batch, self.vocab, d, True):
-            op(f"gemv_batch_b{batch}", _ceil(self.vocab, 4), 128,
-               (y, w["lm_head.weight"], logits), (self.vocab, d, 1))
-        op("argmax_fast", 64*batch, 256, (logits, b["candidates"]), (self.vocab,))
+        elif not self._gemm(w["lm_head.weight"], y, logits, batch, self.vocab_pad, d, True):
+            head_tile = min(batch, 16)
+            head_tiles = batch // head_tile
+            op(f"gemv_batch_b{head_tile}", _ceil(self.vocab_pad, 4)*head_tiles, 128,
+               (y, w["lm_head.weight"], logits), (self.vocab_pad, d, head_tiles))
+        op("argmax_fast", 64*batch, 256, (logits, b["candidates"]), (self.vocab, self.vocab_pad))
         op("argmax_finish", batch, 256, (b["candidates"], b["token"]+4*seq))
         return True
 
@@ -1217,9 +1302,16 @@ class BatchEpisode(Episode):
                 self._record()
             else:
                 d.replay(self.graph)
-            count = batch if greedy else batch*self.vocab
-            d.read(self.host, b["token" if greedy else "logits"], 4*count)
+            if greedy:
+                d.read(self.host, b["token"], 4*batch)
+                result = np.ctypeslib.as_array((ct.c_int32*batch).from_address(self.host)).copy()
+            else:
+                result = self._read_logits()
             self.lengths = [int(p)+1 for p in positions]
-            dtype = ct.c_int32 if greedy else ct.c_float
-            result = np.ctypeslib.as_array((dtype*count).from_address(self.host)).copy()
-            return result if greedy else result.reshape(batch, self.vocab)
+            return result
+
+    def _read_logits(self):
+        count = self.batch_size*self.vocab_pad
+        self.driver.read(self.host, self.buf["logits"], 4*count)
+        data = np.ctypeslib.as_array((ct.c_float*count).from_address(self.host))
+        return data.reshape(self.batch_size, self.vocab_pad)[:, :self.vocab].copy()

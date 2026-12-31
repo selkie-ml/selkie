@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack, closing
-import ctypes as ct
 import json
 from pathlib import Path
 from statistics import median
@@ -77,9 +76,7 @@ def _errors(ref, actual):
 
 
 def _logits(ep):
-    n = ep.batch_size*ep.vocab
-    ep.driver.read(ep.host, ep.buf["logits"], 4*n)
-    return np.ctypeslib.as_array((ct.c_float*n).from_address(ep.host)).reshape(ep.batch_size, -1).copy()
+    return ep._read_logits()
 
 
 def _generate(ep, prompts, count):
@@ -119,7 +116,7 @@ def _compare(reference, trajectory):
                 **prefill, decode0=first)
 
 
-def _profile(ep, enabled):
+def _profile(ep, enabled, telemetry=False):
     """Trace launch arguments without running. Time an eager replay using preallocated events."""
     driver, calls = ep.driver, []
     launch, gemm = driver.launch, ep._gemm
@@ -140,6 +137,20 @@ def _profile(ep, enabled):
         driver.launch = launch
         ep._gemm = gemm
     result = dict(total_ops=len(calls))
+    if enabled or telemetry:
+        device = getattr(driver, "device_telemetry", None)
+        attributes = getattr(driver, "kernel_attributes", None)
+        result["device_telemetry"] = device() if device else {}
+        # Lt calls are opaque. Only driver launches have CUfunction handles.
+        kernels = {}
+        for name, _, fn, args in calls:
+            if fn is launch:
+                kernels.setdefault(name, set()).add(args[2])
+        result["kernel_attributes"] = {
+            name if len(sizes) == 1 else f"{name}_{threads}":
+                attributes(name, threads) if attributes else dict(block_threads=threads)
+            for name, sizes in kernels.items() for threads in sorted(sizes)
+        }
     if not enabled:
         return result
     with ExitStack() as stack:
@@ -157,8 +168,10 @@ def _profile(ep, enabled):
             op = by_op.setdefault(name, dict(calls=0, gpu_ms=0.))
             op["calls"] += 1
             op["gpu_ms"] += driver.elapsed_ms(start, end)
+        total = sum(op["gpu_ms"] for op in by_op.values())
         for op in by_op.values():
             op["mean_us"] = 1000*op["gpu_ms"]/op["calls"]
+            op["pct_total_op_ms"] = 100*op["gpu_ms"]/total if total else 0.
         result["profile_ops"] = by_op
     return result
 
@@ -187,10 +200,14 @@ def _time(ep, prompts, trajectories, args):
         gpu = median(d.elapsed_ms(a, b) for a, b in zip(events, events[1:]))
     size = _bytes(ep.cfg, ep.vocab)
     gbs = size/1e6/gpu
+    profile = _profile(ep, args.profile_ops, args.telemetry)
+    device_roof = profile.get("device_telemetry", {}).get("theoretical_dram_gbs")
+    if device_roof:
+        profile["pct_roof_device"] = 100*gbs/device_roof
     return dict(graph_gpu_ms_med=gpu, graph_wall_ms_med=median(wall),
                 tok_s_gpu=1000*ep.batch_size/gpu, tok_s_gpu_per_seq=1000/gpu,
                 achieved_gbs_gpu=gbs, pct_roof_800=100*gbs/ROOF_GBS, bytes_per_step=size,
-                **_profile(ep, args.profile_ops))
+                roof_gbs=args.roof_gbs, pct_roof=100*gbs/args.roof_gbs, **profile)
 
 
 def benchmark(engine, args):
@@ -201,7 +218,7 @@ def benchmark(engine, args):
     if args.sweep_awq and not engine._decoder.group_size:
         raise ValueError("--sweep-awq requires an AWQ checkpoint")
     half_awq = engine._decoder.group_size == 128 and not engine._driver.bf16
-    modes = [args.awq_mode or ("h2_w" if half_awq else None)]
+    modes = [args.awq_mode]
     if args.sweep_awq:
         modes = ["baseline", "fp32_hoist"]
         if half_awq:
@@ -229,7 +246,7 @@ def benchmark(engine, args):
                 trajectory = _generate(ep, inputs, args.max_new)
                 checks = [_compare(refs[tuple(p)], t) for p, t in zip(inputs, trajectory)]
                 effective = ep.awq_mode if ep.fast_path or not ep.cfg.group_size else "baseline"
-                row = dict(batch=batch, awq_mode=effective, fast=ep.fast_path,
+                row = dict(batch=batch, awq_mode=effective, fast=ep.fast_path, vocab_pad=ep.vocab_pad,
                            kv_splits=ep.kv_splits, prompt_ids=inputs[0],
                            **_compare(base, trajectory[0]), **_time(ep, inputs, trajectory, args),
                            sequences=checks, torch_in_sys_modules="torch" in sys.modules)
@@ -242,8 +259,11 @@ def benchmark(engine, args):
                     row["step0_logits"] = trajectory[0][1].tolist()
                     row["decode0_logits"] = trajectory[0][2].tolist()
                 results.append(row)
-    return dict(quant=engine.info.quant, vocab=engine.info.vocab_size, results=results,
-                torch_in_sys_modules="torch" in sys.modules)
+    report = dict(quant=engine.info.quant, vocab=engine.info.vocab_size, results=results,
+                  torch_in_sys_modules="torch" in sys.modules)
+    if args.telemetry or args.profile_ops:
+        report["device_telemetry"] = results[0]["device_telemetry"]
+    return report
 
 
 def main(argv=None):
@@ -253,20 +273,24 @@ def main(argv=None):
     parser.add_argument("--quant", default="auto", choices=("auto", "bf16", "fp16", "awq"))
     parser.add_argument("--batches", default="1,4,16", type=lambda s: list(map(int, s.split(","))))
     parser.add_argument("--awq-mode", choices=pure_decode.AWQ_MODES,
-                        help="defaults to h2_w for FP16 G128 and fp32_hoist for other AWQ layouts")
+                        help="FP16 G128 defaults to batched mma on SM80+, otherwise h2_w. Other AWQ uses fp32_hoist")
     parser.add_argument("--sweep-awq", action="store_true")
     parser.add_argument("--fast", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--kv-splits", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--prompts-file", type=Path)
     parser.add_argument("--baseline-json", type=Path)
     parser.add_argument("--profile-ops", action="store_true")
+    parser.add_argument("--telemetry", action="store_true", help="include device and kernel attributes (implied by --profile-ops)")
+    parser.add_argument("--roof-gbs", type=float, default=ROOF_GBS, help="bandwidth for pct_roof (GB/s)")
     parser.add_argument("--max-new", type=int, default=16)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=30)
     parser.add_argument("--out-json", type=Path)
     args = parser.parse_args(argv)
-    if args.warmup < 0 or min(args.max_new, args.iters) < 1 or set(args.batches)-{1, 4, 16}:
-        parser.error("expected B=1,4,16, positive --max-new and --iters, and nonnegative --warmup")
+    if args.warmup < 0 or min(args.max_new, args.iters) < 1 or set(args.batches).difference(pure_decode.BATCHES):
+        parser.error("expected B=1,4,16,64, positive --max-new and --iters, and nonnegative --warmup")
+    if not np.isfinite(args.roof_gbs) or args.roof_gbs <= 0:
+        parser.error("expected a positive finite --roof-gbs")
     if args.sweep_awq and not args.fast:
         parser.error("--sweep-awq needs the fast projection kernels")
     with closing(serve_adapter.create_serve_engine(args.model, quant=args.quant)) as engine:

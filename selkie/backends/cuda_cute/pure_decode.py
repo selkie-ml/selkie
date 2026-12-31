@@ -1,6 +1,7 @@
 """NVRTC decode specializations. All pointers, including scratch, are graph arguments."""
 
-AWQ_MODES = ("baseline", "fp32_hoist", "h2_w", "h2", "h2_row")
+BATCHES = (1, 4, 16, 64)
+AWQ_MODES = ("baseline", "fp32_hoist", "h2_w", "h2", "h2_row", "mma")
 EPILOGUES = ("qkv", "gate_up_swiglu", "residual")
 
 
@@ -10,9 +11,10 @@ def linear_name(mode, epilogue, tile):
 
 
 def _variants():
-    for tile in (1, 4, 16):
+    for tile in BATCHES:
         for mode in (None, *AWQ_MODES):
-            if not mode and tile == 16:
+            # Larger batches reuse the existing dense and SIMT tiles.
+            if (not mode and tile > 4) or (tile == 64 and mode != "mma") or (tile == 1 and mode == "mma"):
                 continue
             for epilogue in EPILOGUES:
                 if mode and tile > 1 and epilogue == "gate_up_swiglu":
@@ -25,17 +27,35 @@ KERNELS = ("embed_lookup_batch", "angles_batch", "rmsnorm_fast", "qknorm_rope_kv
            *(name for name, *_ in _variants()))
 
 
-def source(bf16, pair_packed=False):
+def mma_geometry(batch, epilogue):
+    """Warps per CTA, eight-column tiles per warp, G128 groups per stage."""
+    if batch == 64:
+        return 8, 1, 1
+    if batch == 4:
+        return 4, (2 if epilogue == "gate_up" else 1), 2
+    return 4, 2, (2 if epilogue == "gate_up" else 1)
+
+
+def _projection_sources(pair_packed):
     # Instantiate named entry points so profiles identify both math and fusion.
-    kernels = []
     for name, tile, mode, epilogue in _variants():
-        math = mode.upper() if mode else "DENSE"
-        bounds = ""
-        if mode == "h2_w" and tile > 1 and pair_packed and (tile == 4 or epilogue != "qkv"):
-            bounds = f"__launch_bounds__(128,{5 if tile == 4 else 4}) "
-        kernels.append(f'extern "C" __global__ void {bounds}{name}(PROJECTION_ARGS) {{\n'
-                       f'    project<{tile},{math},{epilogue.upper()}>(PROJECTION_INPUTS);\n}}')
-    return (f"#define IS_BF16 {int(bf16)}\n" + _LOAD + _DOT + _PROJECTION +
+        if mode == "mma":
+            warps, nt, kg = mma_geometry(tile, epilogue)
+            bounds = f"__launch_bounds__({warps*32}) "
+            project = f"project_mma<{tile},{epilogue.upper()},{warps},{nt},{kg}>"
+        else:
+            math = mode.upper() if mode else "DENSE"
+            bounds = ""
+            if mode == "h2_w" and tile > 1 and pair_packed and (tile == 4 or epilogue != "qkv"):
+                bounds = f"__launch_bounds__(128,{5 if tile == 4 else 4}) "
+            project = f"project<{tile},{math},{epilogue.upper()}>"
+        yield name, (f'extern "C" __global__ void {bounds}{name}(PROJECTION_ARGS) {{\n'
+                     f'    {project}(PROJECTION_INPUTS);\n}}')
+
+
+def source(bf16, pair_packed=False):
+    kernels = (code for _, code in _projection_sources(pair_packed))
+    return (f"#define IS_BF16 {int(bf16)}\n" + _LOAD + _DOT + _PROJECTION + _MMA_PTX + _MMA +
             "\n".join(kernels) + _POINTWISE + _ATTENTION)
 
 
@@ -368,6 +388,198 @@ HEAD_KERNEL(4)
 HEAD_KERNEL(16)
 """
 
+_MMA_PTX = r"""
+__device__ __forceinline__ unsigned stream_word(const unsigned* p) {
+    unsigned v;
+    asm volatile("ld.global.cs.nc.u32 %0,[%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void mma_m16n8k16_f32_f16(float (&d)[4],
+        unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    asm volatile("trap;");
+#endif
+}
+"""
+
+_MMA = r"""
+// Pad X by one uint4 per row for four consecutive banks per lane group.
+template<int BM, int WARPS, int KG>
+__device__ __forceinline__ void stage_x(uint4* dst, const uint4* x, int groups, int base) {
+    #pragma unroll
+    for(int i=threadIdx.x;i<KG*BM*16;i+=WARPS*32) {
+        int g=base+i/(BM*16);
+        if(KG>1 && g>=groups) continue;
+        uint4* to=dst+(i/16)*17+i%16;
+        const uint4* from=x+((i/16)%BM*groups+g)*16+i%16;
+#if __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;"
+                     :: "r"((unsigned)__cvta_generic_to_shared(to)), "l"(from) : "memory");
+#else
+        *to=*from;
+#endif
+    }
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+
+struct MmaWeight {
+    unsigned words[4], zero, scale;
+};
+
+__device__ __forceinline__ MmaWeight load_mma_weight(Matrix a, int col, int N, int g, int groups) {
+    MmaWeight w={};
+    if(col<N && g<groups) {
+        int lane=threadIdx.x%32, row=lane/4, pair=lane%4;
+        int panel=col/4, idx=(panel+row/4)*groups+g;
+        // Each half warp reads 16 consecutive words per instruction. The
+        // four lanes of a given output row own four different K chunks.
+        const unsigned* p=(const unsigned*)(a.w+size_t(idx)*16+pair)+row%4;
+        #pragma unroll
+        for(int c=0;c<4;++c) w.words[c]=stream_word(p+16*c);
+        w.zero=(a.zeros[idx]>>(8*(row%4)))&15;
+        // D's two columns follow the lane pair, not the B fragment's row.
+        w.scale=((const unsigned*)a.scales)[2*((panel+pair/2)*groups+g)+pair%2];
+    }
+    return w;
+}
+
+template<int BM, int NT, int MT>
+__device__ __forceinline__ void mma_group(const uint4* x, const MmaWeight (&w)[NT],
+                                          float (&sum)[NT][MT][4]) {
+    int lane=threadIdx.x%32, row=lane/4, pair=lane%4;
+    __half2 zero[NT];
+    float2 scale[NT];
+    float acc[NT][MT][4]={};
+    #pragma unroll
+    for(int t=0;t<NT;++t) {
+        zero[t]=half_bits(0x64006400u+w[t].zero*0x10001u);
+        scale[t]=__half22float2(half_bits(w[t].scale));
+    }
+    #pragma unroll
+    for(int step=0;step<8;++step) {
+        unsigned b0[NT], b1[NT];
+        #pragma unroll
+        for(int t=0;t<NT;++t) {
+            // Broadcast chunks 2*step and 2*step+1 within the same row.
+            int src=row*4+(step*2)%4;
+            unsigned word=w[t].words[step/2];
+            unsigned lo=__shfl_sync(0xffffffffu,word,src);
+            unsigned hi=__shfl_sync(0xffffffffu,word,src+1);
+            __half2 l=__hsub2(biased_digits(lo>>(4*pair)),zero[t]);
+            __half2 h=__hsub2(biased_digits(hi>>(4*pair)),zero[t]);
+            b0[t]=*(unsigned*)&l;
+            b1[t]=*(unsigned*)&h;
+        }
+        #pragma unroll
+        for(int m=0;m<MT;++m) {
+            int r=m*16+row, u=r*68+step*8+pair;
+            const unsigned* ax=(const unsigned*)x;
+            unsigned a0=r<BM ? ax[u] : 0, a2=r<BM ? ax[u+4] : 0;
+            unsigned a1=0, a3=0;
+            if constexpr(BM>=16) {
+                a1=ax[u+8*68];
+                a3=ax[u+8*68+4];
+            }
+            #pragma unroll
+            for(int t=0;t<NT;++t)
+                mma_m16n8k16_f32_f16(acc[t][m],a0,a1,a2,a3,b0[t],b1[t]);
+        }
+    }
+    #pragma unroll
+    for(int t=0;t<NT;++t) {
+        #pragma unroll
+        for(int m=0;m<MT;++m) {
+            #pragma unroll
+            for(int i=0;i<4;++i)
+                sum[t][m][i]=fmaf(acc[t][m][i],i%2 ? scale[t].y : scale[t].x,sum[t][m][i]);
+        }
+    }
+}
+
+template<int BM, int OP, int WARPS, int NT, int KG>
+__device__ __forceinline__ void project_mma(const uint4* x, Matrix a, Matrix b, Matrix c,
+        B* out, B* k, B* v, int N, int K, int KV, int tiles, int splits) {
+    constexpr int MT=(BM+15)/16, W=NT*8;
+    __shared__ uint4 xs[2][KG*BM*17];
+    int lane=threadIdx.x%32, row=lane/4, pair=lane%4;
+    int p=blockIdx.x*WARPS+threadIdx.x/32, count=(N+W-1)/W;
+    if constexpr(OP==QKV) {
+        if(p>=count) {
+            p-=count;
+            int kv_count=(KV+W-1)/W;
+            bool value=p>=kv_count;
+            if(value) p-=kv_count;
+            a=value ? c : b;
+            out=value ? v : k;
+            N=KV;
+        }
+    } else if constexpr(OP==GATE_UP) {
+        if(p>=count) {
+            p-=count;
+            a=b;
+            out=k;
+        }
+    }
+    // Even tail warps must stage X and reach every CTA barrier.
+    int col=p*W, groups=K/128;
+    float sum[NT][MT][4]={};
+    // Keep one stage of weights in registers. Refill each slot before
+    // issuing the eight MMAs that consume its previous group.
+    MmaWeight pipe[KG][NT];
+    stage_x<BM,WARPS,KG>(xs[0],x,groups,0);
+    #pragma unroll
+    for(int s=0;s<KG;++s) {
+        #pragma unroll
+        for(int t=0;t<NT;++t) pipe[s][t]=load_mma_weight(a,col+8*t,N,s,groups);
+    }
+    #pragma unroll 1
+    for(int base=0;base<groups;base+=KG) {
+        int buf=(base/KG)&1;
+#if __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
+        __syncthreads();
+        if(base+KG<groups) stage_x<BM,WARPS,KG>(xs[buf^1],x,groups,base+KG);
+        #pragma unroll
+        for(int s=0;s<KG;++s) {
+            if(KG>1 && base+s>=groups) continue;
+            MmaWeight current[NT];
+            #pragma unroll
+            for(int t=0;t<NT;++t) {
+                current[t]=pipe[s][t];
+                pipe[s][t]=load_mma_weight(a,col+8*t,N,base+s+KG,groups);
+            }
+            mma_group<BM,NT,MT>(xs[buf]+s*BM*17,current,sum);
+        }
+    }
+    #pragma unroll
+    for(int t=0;t<NT;++t) {
+        if(col+8*t>=N) continue;
+        #pragma unroll
+        for(int m=0;m<MT;++m) {
+            #pragma unroll
+            for(int i=0;i<4;++i) {
+                int r=m*16+row+8*(i/2), n=col+8*t+2*pair+i%2;
+                if(r>=BM) continue;
+                int dst=r*N+n;
+                float y=sum[t][m][i];
+                if constexpr(OP==RESIDUAL)
+                    out[dst]=B(float(out[dst])+(float(B(y))+(a.bias ? float(a.bias[n]) : 0.f)));
+                else out[dst]=B(biased(y,a.bias,n));
+            }
+        }
+    }
+}
+"""
+
 _POINTWISE = r"""
 extern "C" __global__ void embed_lookup_batch(const uint4* w, const int* slot, uint4* x,
                                                int count, int cols) {
@@ -469,9 +681,9 @@ __device__ __forceinline__ Candidate best_block(Candidate a) {
     if(t<32) a=best_warp(best[t&7]);
     return a;
 }
-extern "C" __global__ void argmax_fast(const float* logits, Candidate* partial, int n) {
+extern "C" __global__ void argmax_fast(const float* logits, Candidate* partial, int n, int stride) {
     int b=blockIdx.x/64, t=threadIdx.x, i=(blockIdx.x%64)*256+t;
-    const float* x=logits+size_t(b)*n;
+    const float* x=logits+size_t(b)*stride;
     // Tokenizer vocabularies need not be multiples of four.
     int lead=min(n,int((0-size_t(x)/sizeof(float))&3));
     Candidate best={x[0],0};
