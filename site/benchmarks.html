@@ -395,10 +395,11 @@
                 <tr><th scope="row">W4A8 · c=1</th><td>268.07 tok/s · 268.07 tok/s/user · 3.730 ms/step</td></tr>
                 <tr><th scope="row">W4A8 · c=4</th><td>1,007.82 tok/s · 251.96 tok/s/user · 3.969 ms/step</td></tr>
                 <tr><th scope="row">W4A8 · c=16</th><td>2,976.98 tok/s · 186.06 tok/s/user · 5.375 ms/step</td></tr>
-                <tr><th scope="row">W4A16 · c=64</th><td>4,993.15 tok/s · 78.02 tok/s/user · 12.818 ms/step</td></tr>
-                <tr><th scope="row">Selkie W4A16 · ctx=1024</th><td>c=1/4/16/64 · 239.01 / 963.99 / 2,622.49 / 4,993.15 tok/s</td></tr>
+                <tr><th scope="row">W4A16 · c=64</th><td>5,892.07 tok/s · 92.06 tok/s/user · 10.862 ms/step · 756.95 GB/s · INT8-KV · folded mask · rel_l2=0.00424 · cos=0.999991</td></tr>
+                <tr><th scope="row">Selkie W4A16 · ctx=1024</th><td>c=1/4/16/64 · 239.01 / 963.99 / 2,622.49 / 5,892.07 tok/s</td></tr>
                 <tr><th scope="row">Selkie W8A8 · ctx=1024</th><td>c=1/4/16/64 · 153.53 / 576.17 / 1,887.07 / 4,438.91 tok/s</td></tr>
-                <tr><th scope="row">Precision</th><td>Q4 vs W8A8 · Synthetic 32L · FP8-KV enabled</td></tr>
+                <tr><th scope="row">Precision</th><td>Q4 vs W8A8 · Best Q4 uses FP8-KV at c=1/4/16 and INT8-KV at c=64.</td></tr>
+                <tr><th scope="row">4K INT8-KV · c=64 · ctx=4096</th><td>3,180.12 tok/s · +74.6% vs BF16-KV (1,821.53 tok/s) · 20.125 ms/step · 1,048.79 GB/s · rel_l2=0.00412 · cos=0.999992 · xla_int8_dot_pmask</td></tr>
               </tbody>
             </table>
             <table><caption>Qwen3-8B (Q4) · 36L shape decode · ctx=1024 · synthetic weights</caption>
@@ -406,20 +407,22 @@
                 <tr><th scope="row">W4A8 · c=1</th><td>262.83 tok/s · 262.83 tok/s/user · 3.805 ms/step</td></tr>
                 <tr><th scope="row">W4A8 · c=4</th><td>979.05 tok/s · 244.76 tok/s/user · 4.086 ms/step</td></tr>
                 <tr><th scope="row">W4A8 · c=16</th><td>2,838.57 tok/s · 177.41 tok/s/user · 5.637 ms/step</td></tr>
-                <tr><th scope="row">W4A16 · c=64</th><td>4,696.21 tok/s · 73.38 tok/s/user · 13.628 ms/step</td></tr>
-                <tr><th scope="row">Selkie W4A16 · ctx=1024</th><td>c=1/4/16/64 · 233.64 / 875.38 / 2,498.50 / 4,696.21 tok/s</td></tr>
+                <tr><th scope="row">W4A16 · c=64</th><td>5,582.59 tok/s · 87.23 tok/s/user · 11.464 ms/step · 762.39 GB/s · INT8-KV · folded mask · rel_l2=0.00490 · cos=0.999988</td></tr>
+                <tr><th scope="row">Selkie W4A16 · ctx=1024</th><td>c=1/4/16/64 · 233.64 / 875.38 / 2,498.50 / 5,582.59 tok/s</td></tr>
                 <tr><th scope="row">Selkie W8A8 · ctx=1024</th><td>c=1/4/16/64 · 153.71 / 578.20 / 1,860.79 / 4,156.33 tok/s</td></tr>
-                <tr><th scope="row">Precision</th><td>Q4 vs W8A8 · Synthetic 36L · FP8-KV enabled</td></tr>
+                <tr><th scope="row">Precision</th><td>Q4 vs W8A8 · Best Q4 uses FP8-KV at c=1/4/16 and INT8-KV at c=64.</td></tr>
+                <tr><th scope="row">4K INT8-KV · c=64 · ctx=4096</th><td>2,916.34 tok/s · +78.8% vs BF16-KV (1,631.21 tok/s) · 21.945 ms/step · 1,058.80 GB/s · rel_l2=0.00548 · cos=0.999985 · xla_int8_dot_pmask</td></tr>
               </tbody>
             </table>
             <table><caption>Qwen3-30B-A3B (MoE Q4) · 48L MoE shape decode · ctx=1024 · synthetic weights</caption>
               <tbody>
-                <tr><th scope="row">W4A8 · c=1</th><td>349.32 tok/s · 349.32 tok/s/user · 2.863 ms/step</td></tr>
-                <tr><th scope="row">W4A8 · c=4</th><td>801.13 tok/s · 200.28 tok/s/user · 4.993 ms/step</td></tr>
-                <tr><th scope="row">W4A8 · c=16</th><td>1,408.51 tok/s · 88.03 tok/s/user · 11.359 ms/step · FP8-KV</td></tr>
-                <tr><th scope="row">W4A8 · c=64</th><td>3,256.14 tok/s · 50.88 tok/s/user · 19.655 ms/step · FP8-KV</td></tr>
+                <tr><th scope="row">W4A8 · c=1</th><td>348.64 tok/s · 348.64 tok/s/user · 2.868 ms/step · 581.6 GB/s · BF16-KV · INT8-KV reached 344.0 tok/s (2.907 ms/step, cos=0.999979).</td></tr>
+                <tr><th scope="row">W4A8 · c=4</th><td>834.38 tok/s · 208.60 tok/s/user · 4.794 ms/step · 932.2 GB/s · INT8-KV · cos=0.999985</td></tr>
+                <tr><th scope="row">W4A8 · c=16</th><td>1,420.36 tok/s · 88.77 tok/s/user · 11.265 ms/step · 1,071.0 GB/s · INT8-KV · cos=0.999984</td></tr>
+                <tr><th scope="row">W4A8 · c=64</th><td>3,384.94 tok/s · 52.89 tok/s/user · 18.907 ms/step · 1,070.9 GB/s (98.5% of the HBM roof) · INT8-KV · cos=0.999985</td></tr>
                 <tr><th scope="row">Selkie W4A16 MoE · MXU pair</th><td>c=1/4/16/64 · 204.06 / 430.42 / 736.94 / 1,818.44 tok/s</td></tr>
-                <tr><th scope="row">Precision</th><td>W4A8 vs W4A16 · 4K FP8-KV: 2,104.2 tok/s (+29.4%)</td></tr>
+                <tr><th scope="row">Precision</th><td>W4A8 vs W4A16 · w4a8_split_u8 uses BF16-KV at c=1 and INT8-KV at c=4/16/64.</td></tr>
+                <tr><th scope="row">4K INT8-KV · c=64 · ctx=4096</th><td>2,314.82 tok/s · +42.3% vs BF16-KV (1,626.17 tok/s) · 27.648 ms/step · 1,081.7 GB/s · rel_l2=0.00535 · cos=0.999986 · xla_int8_dot_pmask</td></tr>
               </tbody>
             </table>
             <table><caption>Single-chip training</caption>
@@ -1018,20 +1021,20 @@
           "label": "Llama-3-8B (Q4)",
           "badge": "32L shape decode · ctx=1024 · synthetic weights",
           "precision": "Q4 vs W8A8",
-          "detail": "Synthetic 32L · FP8-KV enabled",
+          "detail": "4K INT8-KV · 3,180.1 tok/s (+74.6% vs BF16-KV)",
           "caution": true,
-          "note": "Best Q4 uses W4A8 through B=16 and W4A16 with a folded mask at B=64. Both Q4 curves share that peak.",
+          "note": "Best Q4 uses W4A8 with FP8-KV through B=16. At B=64 both Q4 curves use W4A16 with INT8-KV and a folded mask, raising throughput from 78.02 to 92.06 tok/s/user.",
           "series": [
             {
               "engine": "Selkie Best Q4",
               "precision": "W4A8/W4A16",
               "style": "selkie",
-              "context": "FP8-KV",
+              "context": "ctx=1024",
               "points": [
                 {"c": 1, "x": 268.07, "y": 268.07, "ms": 3.73, "gbs": 1070.7, "format": "W4A8 · FP8-KV"},
                 {"c": 4, "x": 251.96, "y": 1007.82, "ms": 3.969, "gbs": 1057.0, "format": "W4A8 · FP8-KV"},
                 {"c": 16, "x": 186.06, "y": 2976.98, "ms": 5.375, "gbs": 930.4, "format": "W4A8 · FP8-KV"},
-                {"c": 64, "x": 78.02, "y": 4993.15, "ms": 12.818, "gbs": 641.5, "format": "W4A16 · FP8-KV · folded mask"}
+                {"c": 64, "x": 92.06, "y": 5892.07, "ms": 10.862, "gbs": 756.9, "format": "W4A16 · INT8-KV · folded mask", "rel_l2": 0.00424}
               ]
             },
             {
@@ -1044,7 +1047,7 @@
                 {"c": 1, "x": 239.01, "y": 239.01, "ms": 4.184, "gbs": 970.7, "format": "BF16-KV"},
                 {"c": 4, "x": 241.0, "y": 963.99, "ms": 4.149, "gbs": 1075.8, "format": "BF16-KV · centered pair"},
                 {"c": 16, "x": 163.91, "y": 2622.49, "ms": 6.101, "gbs": 819.6, "format": "FP8-KV"},
-                {"c": 64, "x": 78.02, "y": 4993.15, "ms": 12.818, "gbs": 641.5, "format": "FP8-KV · folded mask"}
+                {"c": 64, "x": 92.06, "y": 5892.07, "ms": 10.862, "gbs": 756.9, "format": "INT8-KV · folded mask", "rel_l2": 0.00424}
               ]
             },
             {
@@ -1065,20 +1068,20 @@
           "label": "Qwen3-8B (Q4)",
           "badge": "36L shape decode · ctx=1024 · synthetic weights",
           "precision": "Q4 vs W8A8",
-          "detail": "Synthetic 36L · FP8-KV enabled",
+          "detail": "4K INT8-KV · 2,916.3 tok/s (+78.8% vs BF16-KV)",
           "caution": true,
-          "note": "Best Q4 uses W4A8 through B=16 and W4A16 with a folded mask at B=64. Both Q4 curves share that peak.",
+          "note": "Best Q4 uses W4A8 with FP8-KV through B=16. At B=64 both Q4 curves use W4A16 with INT8-KV and a folded mask.",
           "series": [
             {
               "engine": "Selkie Best Q4",
               "precision": "W4A8/W4A16",
               "style": "selkie",
-              "context": "FP8-KV",
+              "context": "ctx=1024",
               "points": [
                 {"c": 1, "x": 262.83, "y": 262.83, "ms": 3.805, "gbs": 1047.0, "format": "W4A8 · FP8-KV"},
                 {"c": 4, "x": 244.76, "y": 979.05, "ms": 4.086, "gbs": 1030.5, "format": "W4A8 · FP8-KV"},
                 {"c": 16, "x": 177.41, "y": 2838.57, "ms": 5.637, "gbs": 907.7, "format": "W4A8 · FP8-KV"},
-                {"c": 64, "x": 73.38, "y": 4696.21, "ms": 13.628, "gbs": 641.3, "format": "W4A16 · FP8-KV · folded mask"}
+                {"c": 64, "x": 87.23, "y": 5582.59, "ms": 11.464, "gbs": 762.4, "format": "W4A16 · INT8-KV · folded mask", "rel_l2": 0.00490}
               ]
             },
             {
@@ -1091,7 +1094,7 @@
                 {"c": 1, "x": 233.64, "y": 233.64, "ms": 4.28, "gbs": 948.4},
                 {"c": 4, "x": 218.85, "y": 875.38, "ms": 4.569, "gbs": 987.5},
                 {"c": 16, "x": 156.16, "y": 2498.5, "ms": 6.404, "gbs": 798.9},
-                {"c": 64, "x": 73.38, "y": 4696.21, "ms": 13.628, "gbs": 641.3, "format": "FP8-KV · folded mask"}
+                {"c": 64, "x": 87.23, "y": 5582.59, "ms": 11.464, "gbs": 762.4, "format": "INT8-KV · folded mask", "rel_l2": 0.00490}
               ]
             },
             {
@@ -1112,19 +1115,20 @@
           "label": "Qwen3-30B-A3B (MoE Q4)",
           "badge": "48L MoE shape decode · ctx=1024 · synthetic weights",
           "precision": "W4A8 vs W4A16",
-          "detail": "4K FP8-KV: 2,104.2 tok/s (+29.4%)",
+          "detail": "4K INT8-KV · 2,314.8 tok/s (+42.3% vs BF16-KV)",
           "caution": true,
+          "note": "At B=1, BF16-KV reached 348.64 tok/s and INT8-KV reached 344.0 tok/s (2.907 ms/step, cos=0.999979). W4A8 uses INT8-KV at B=4/16/64 and reaches 98.5% of the HBM roof at B=64.",
           "series": [
             {
               "engine": "Selkie W4A8 MoE",
               "precision": "W4A8",
               "style": "selkie",
-              "context": "split-byte, FP8-KV B=16/64",
+              "context": "w4a8_split_u8",
               "points": [
-                {"c": 1, "x": 349.32, "y": 349.32, "ms": 2.863, "gbs": 582.7},
-                {"c": 4, "x": 200.28, "y": 801.13, "ms": 4.993, "gbs": 936.0},
-                {"c": 16, "x": 88.03, "y": 1408.51, "ms": 11.359, "gbs": 1063.0},
-                {"c": 64, "x": 50.88, "y": 3256.14, "ms": 19.655, "gbs": 1029.7}
+                {"c": 1, "x": 348.64, "y": 348.64, "ms": 2.868, "gbs": 581.6, "format": "BF16-KV"},
+                {"c": 4, "x": 208.60, "y": 834.38, "ms": 4.794, "gbs": 932.2, "format": "INT8-KV"},
+                {"c": 16, "x": 88.77, "y": 1420.36, "ms": 11.265, "gbs": 1071.0, "format": "INT8-KV"},
+                {"c": 64, "x": 52.89, "y": 3384.94, "ms": 18.907, "gbs": 1070.9, "format": "INT8-KV", "roof_pct": 98.5}
               ]
             },
             {
@@ -1146,7 +1150,9 @@
         "Single-chip fused training: 7.50 ms/step",
         "419.5 TFLOP/s · 1.093M tok/s",
         "2.64× vs unfused JAX (19.74 ms)",
-        "4K FP8-KV MoE: 2,104.2 tok/s (+29.4%)"
+        "4K INT8-KV Llama-3-8B: 3,180.1 tok/s (+74.6%)",
+        "4K INT8-KV Qwen3-8B: 2,916.3 tok/s (+78.8%)",
+        "4K INT8-KV MoE: 2,314.8 tok/s (+42.3%)"
       ]
     }
   ]

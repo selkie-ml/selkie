@@ -27,9 +27,10 @@ On the InferenceX 1k/1k workload, Qwen3-8B Q4 used a BF16 KV cache and output he
 
 ### Google TPU v6e (Trillium)
 
-- The 48-layer Qwen3-30B-A3B decoder reached 3,256 tok/s, up 19% with 46% fewer operations. It delivered 349 tok/s at batch size 1 and 2,104 tok/s at 4K context.
-- FP8 KV-cache decode reached 4,993 and 2,366 tok/s for Llama and 4,696 and 2,154 tok/s for Qwen3 across the two benchmark settings. Batched FP8 decode on the matrix unit ran 3.75× faster in Pallas.
-- Vector-unit conversion to BF16 depended on the input format. E4M3FN reached 823 GB/s, E5M2 reached 1,510 GB/s and INT8 reached 1,481 GB/s.
+- TPU v6e now uses symmetric INT8-KV by default for quantized KV-cache decode. INT8-KV and E5M2-KV avoid Trillium’s slower E4M3FN VPU unpack path, reaching ~1,480–1,485 GB/s vs ~825 GB/s.
+- With synthetic weights at `B=64`, Llama-3-8B Q4 reached 5,892.1 tok/s at `ctx=1024` (`cos=0.999991`) and 3,180.1 tok/s at 4K (+74.6% vs BF16-KV).
+- Under the same conditions, Qwen3-8B Q4 reached 5,582.6 tok/s at `B=64`, `ctx=1024` (`cos=0.999988`) and 2,916.3 tok/s at 4K (+78.8% vs BF16-KV).
+- The 48-layer Qwen3-30B-A3B Q4 decoder reached 3,384.9 tok/s at `B=64`, `ctx=1024` with synthetic weights and INT8-KV (1,070.9 GB/s, 98.5% of the HBM roof, `cos=0.999985`). At `B=1`, BF16-KV delivered 348.6 tok/s and INT8-KV delivered 344.0 tok/s. INT8-KV reached 834.4 tok/s at `B=4`, 1,420.4 tok/s at `B=16` and 2,314.8 tok/s at `B=64` with 4K context (+42.3% vs BF16-KV).
 - Live tests of chunked Gated DeltaNet covered backward propagation and decode, with a reported 7.9× speedup. Segmented expert kernels delivered an 8.2× speedup in tests covering 64, 66 and 128 routes. Generated rotary embeddings now avoid strided slices and empty tails on Mosaic.
 - A training step took 7.50 ms at 419.5 TFLOP/s and 1.09 million tok/s. XProf calibration with Huber regression and leave-one-group-out validation reduced selection regret by a factor of 2.98. The new `byte_coverage` breakdown separates missing, zero and filtered byte counts from active traffic.
 
