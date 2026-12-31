@@ -119,9 +119,9 @@
   <div class="wrap">
     <div class="rule-title"><h2 class="kicker"><svg class="icon i-pulse" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12h6l3-9 4 18 3-9h6"/></svg> Silicon receipts</h2><a href="benchmarks.html">All benchmarks <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></div>
     <div class="stats">
-      <article id="receipt-amd"><h3><svg class="icon i-stack" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg> AMD MI300X</h3><p class="metric">1.60× <small>vs vLLM</small></p><p>Qwen3-30B-A3B B=4 · 385.1 vs 240.8 tok/s · vLLM 0.32.1</p></article>
-      <article id="receipt-apple"><h3><svg class="icon i-chip" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v14H5zM9 9h6v6H9zM8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3m14-8h3m-3 4h3m-3 4h3"/></svg> Apple M5 Ultra</h3><p class="metric">324 <small>tok/s</small></p><p>Inkling-2-Mini · B=1 · 0.0 mBPB KL speculation · 1,991 tok/s prefill</p></article>
-      <article id="receipt-blackwell"><h3><svg class="icon i-cube" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 20V12l9-5M3 7l9 5m-4.5-7.5 9 5v5"/></svg> B300 MIG</h3><p class="metric">1,844 <small>tok/s</small></p><p>Qwen4-MTP · sm_103a · 10.11× Qwen3-30B-A3B</p></article>
+      <article id="receipt-amd"><h3><svg class="icon i-stack" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg> AMD MI300X</h3><p class="metric">2.87× <small>vs SGLang</small></p><p>Qwen3-8B Q4 · 285.9–3,977.2 tok/s · 3.21× vLLM at B=1</p></article>
+      <article id="receipt-apple"><h3><svg class="icon i-chip" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v14H5zM9 9h6v6H9zM8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3m14-8h3m-3 4h3m-3 4h3"/></svg> Apple M5 Ultra</h3><p class="metric">2,109 <small>tok/s</small></p><p>Qwen3-30B-A3B 4-bit · 4-for-4 vs mlx_lm &amp; llama.cpp · 207.6–2,108.6 tok/s</p></article>
+      <article id="receipt-blackwell"><h3><svg class="icon i-cube" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 20V12l9-5M3 7l9 5m-4.5-7.5 9 5v5"/></svg> NVIDIA B300 MIG</h3><p class="metric">1,542 <small>tok/s</small></p><p>Qwen3-8B AWQ · 4-for-4 vs vLLM · 1.42×–1.64× (B=1, 16) · 0 spills</p></article>
     </div>
   </div>
 </section>
@@ -157,12 +157,12 @@
     <article id="pillar-unison">
       <div class="index-no">06 <svg class="icon i-flow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4h6v6H2zm14 10h6v6h-6zM8 7h8l-3-3m3 3-3 3M16 17H8l3 3m-3-3 3-3"/></svg></div>
       <h3>Every Compute Engine Working in Unison</h3>
-      <p>Stop leaving half your chip idle. Fine-grained dependency tracking overlaps independent work inside the GPU and co-schedules GPU, CPU, and Neural Engine together — sustaining 2.19× GPU-solo throughput on M5 Ultra.</p>
+      <p>On M5 Ultra, running GPU prefill alongside CPU decode gives a 1.70× speedup. Overlapping GPU verification with both Neural Engines gives 1.71×.</p>
     </article>
     <article id="pillar-speculation">
       <div class="index-no">07 <svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 6-6 6 6 6m10-12 6 6-6 6M14 3l-4 18"/></svg></div>
       <h3>Lossless Speculation &amp; Clean Extensibility</h3>
-      <p>Accelerate generation without altering output distributions (0.0 mBPB KL, up to 324 tok/s single-stream at batch 1 on M5 Ultra), and add custom models or kernels through a clean plugin boundary without forking the runtime.</p>
+      <p>Speculative decoding preserves the output distribution. Add custom models and kernels through the plugin interface while keeping the runtime unchanged.</p>
     </article>
   </div>
 </section>

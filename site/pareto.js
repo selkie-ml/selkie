@@ -19,8 +19,10 @@
     return node;
   }
 
-  const name = s => s.engine + ' (' + [s.precision, s.context].filter(Boolean).join(', ') + ')';
+  const precision = s => s.engine.includes(s.precision) ? '' : s.precision;
+  const name = s => s.engine + ' (' + [precision(s), s.context].filter(Boolean).join(', ') + ')';
   const rate = n => n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const mbits = n => (n === 0 ? '0.0' : n) + ' mbits';
   const multiple = ratio => ratio.toFixed(2) + '×';
   const primary = tab => tab.series.find(s => s.style === 'selkie');
 
@@ -28,16 +30,25 @@
   // is measured separately, so it must never be reconstructed from throughput.
   function ratios(tab, point) {
     if (tab.comparison === 'mixed') return [];
-    return tab.series.filter(s => s.style !== 'selkie').flatMap(s => {
+    return tab.series.filter(s => s.style !== 'selkie' && s.role !== 'variant').flatMap(s => {
       const other = s.points.find(p => p.c === point.c);
-      if (!other) return [];
-      const label = tab.comparison === 'p512' ? 'vLLM ' + s.precision + ' (1k/1k)' : s.engine;
+      if (!(other?.y > 0)) return [];
+      let label = s.engine;
+      if (tab.comparison === 'p512') label = 'vLLM ' + s.precision + ' (1k/1k)';
+      else if (precision(s) && s.precision !== primary(tab).precision) label += ' ' + s.precision;
       return [{ series: s, label, c: point.c, value: point.y / other.y, reference: other.y }];
     });
   }
 
   function caption(tab) {
     const points = primary(tab)?.points;
+    const failed = points?.find(p => p.parity_ok === false);
+    if (failed) {
+      let note = primary(tab).precision + ' failed the batched greedy check at c=' + failed.c + '.';
+      if (failed.kl_mbits != null) note += ' Reported KL was ' + mbits(failed.kl_mbits) + '.';
+      if (failed.decode0_kl_mbits != null) note += ' First-step KL was ' + mbits(failed.decode0_kl_mbits) + '.';
+      return [note, tab.note].filter(Boolean).join(' ');
+    }
     if (tab.comparison === 'sweep') {
       const sweep = points.map(p => multiple(ratios(tab, p)[0].value) + ' at c=' + p.c);
       return 'Selkie throughput vs SGLang · ' + sweep.join('  ·  ');
@@ -49,6 +60,7 @@
         ' vs the separate vLLM p512 run (' + p.vllm_p512_tok_s + ' tok/s) and ' +
         multiple(gptq.value) + ' vs the plotted ' + gptq.label + ' run (' + gptq.reference + ' tok/s).';
     }
+    return tab.note;
   }
 
   function stats(tab) {
@@ -79,8 +91,10 @@
       const p = samples[0];
       stat('Best Speedup', multiple(p.y / p.vllm_p512_tok_s), 'vs vLLM p512 · c=' + p.c);
     } else {
-      const best = samples.flatMap(p => ratios(tab, p)).reduce((a, b) => a.value > b.value ? a : b);
-      stat('Best Speedup', multiple(best.value), 'vs ' + best.label + ' · c=' + best.c);
+      const best = samples.flatMap(p => ratios(tab, p)).sort((a, b) => b.value - a.value)[0];
+      if (best) stat(best.value < 1 ? 'Best Throughput Ratio' : 'Best Speedup',
+        multiple(best.value), 'vs ' + best.label + ' · c=' + best.c);
+      else stat('Best Speedup', '—', 'No HTTP baseline');
     }
     stat('Parity / Precision', tab.precision, tab.detail);
     return strip;
@@ -88,18 +102,19 @@
 
   function details(tab, series, p) {
     const lines = [name(series) + ' · c=' + p.c, rate(p.y) + ' tok/s/device', rate(p.x) + ' tok/s/user'];
-    if (p.ms != null) lines.push(p.ms + ' ms/step');
+    if (p.format) lines.push(p.format);
+    if (p.ms != null) lines.push(p.ms.toFixed(3) + ' ms/step');
     const selkie = primary(tab);
     if (series === selkie) {
       for (const r of ratios(tab, p)) lines.push(multiple(r.value) + ' vs ' + r.label);
       if (p.vllm_p512_tok_s) lines.push(multiple(p.y / p.vllm_p512_tok_s) + ' vs vLLM p512');
       if (tab.comparison === 'mixed') lines.push('Mixed precision · Q4 vs BF16');
-      if (tab.comparison === 'sweep') lines.push('Certified · b126e0f');
-    } else if (selkie) {
+      if (tab.comparison === 'sweep') lines.push(tab.detail);
+    } else if (selkie && series.role !== 'variant') {
       const match = selkie.points.find(other => other.c === p.c);
       const ratio = match && ratios(tab, match).find(r => r.series === series);
       if (ratio) {
-        const engine = tab.comparison === 'p512' ? 'Selkie p512' : selkie.engine;
+        const engine = tab.comparison === 'p512' ? 'Selkie p512' : [selkie.engine, precision(selkie)].filter(Boolean).join(' ');
         lines.push(engine + ' · ' + multiple(ratio.value) + ' vs this baseline');
       }
     }
@@ -108,7 +123,8 @@
     if (p.matches_vs_v1) lines.push(p.matches_vs_v1 + '/16 exact vs v1');
     if (series.parity_exact) lines.push(series.parity_exact + ' exact greedy');
     const kl = p.kl_mbits ?? series.kl_mbits;
-    if (kl != null) lines.push('KL ' + kl + ' mbits');
+    if (kl != null) lines.push('KL ' + mbits(kl));
+    if (p.decode0_kl_mbits != null) lines.push('First-step KL ' + mbits(p.decode0_kl_mbits));
     if (p.roof_pct != null) lines.push(p.roof_pct + '% of bandwidth roof');
     if (p.hbm_pct != null) lines.push(p.hbm_pct + '% of HBM copy');
     if (p.rel_l2 != null) lines.push('Relative L2 ' + p.rel_l2);
@@ -117,7 +133,7 @@
     return lines;
   }
 
-  function marker(style) {
+  function marker({ style, role }) {
     const group = svg('g', { class: 'pareto-marker' });
     if (style === 'selkie') {
       group.append(svg('circle', { r: 12, fill: 'currentColor', opacity: 0.14, stroke: 'none' }),
@@ -126,7 +142,8 @@
     } else if (style === 'sky') {
       group.append(svg('path', { d: 'M0 -6.5 L6 5 -6 5 Z' }));
     } else if (style === 'amber') {
-      group.append(svg('rect', { x: -5, y: -5, width: 10, height: 10 }));
+      // Keep the primary diamond visible where a variant shares its point.
+      group.append(svg('rect', { x: -5, y: -5, width: 10, height: 10, fill: role === 'variant' ? 'none' : 'inherit' }));
     } else {
       group.append(svg('circle', { r: 5.5 }));
     }
@@ -138,7 +155,8 @@
     for (const s of tab.series) {
       const item = html('span', 'curve-' + s.style);
       const key = svg('svg', { viewBox: '-20 -12 40 24', width: 40, height: 24, 'aria-hidden': true });
-      key.append(svg('path', { class: 'pareto-line', d: 'M-20 0 H20' }), marker(s.style));
+      key.append(svg('path', { class: 'pareto-line', d: 'M-20 0 H20',
+        'stroke-dasharray': s.role === 'variant' ? '5 5' : 'none' }), marker(s));
       item.append(key, name(s));
       row.append(item);
     }
@@ -202,7 +220,7 @@
     for (const p of points) {
       const width = Math.ceil(p.label.length * 0.62 * 13) + 10, height = 20;
       let best, score = Infinity;
-      for (const gap of [13, 24, 36, 50, 68, 90]) {
+      for (const gap of [13, 24, 36, 50, 68, 90, 116, 144]) {
         for (const [dx, dy] of directions) {
           const x = Math.max(bounds.left + 2, Math.min(bounds.right - width - 2, p.x + dx * (width / 2 + gap) - width / 2));
           const y = Math.max(bounds.top, Math.min(bounds.bottom - height - 2, p.y + dy * (height / 2 + gap) - height / 2));
@@ -216,6 +234,20 @@
         }
         if (score <= gap + 7) break;
       }
+      // Coincident measurements can exhaust all eight directions on mobile.
+      // Search the interior for the closest free slot, off the radial grid.
+      if (!best) {
+        for (let y = bounds.top + 2; y <= bounds.bottom - height - 2; y += 4) {
+          for (let x = bounds.left + 2; x <= bounds.right - width - 2; x += 4) {
+            const box = { x, y, width, height };
+            const cost = Math.hypot(x + width / 2 - p.x, y + height / 2 - p.y);
+            if (cost >= score || occupied.some(b => overlap(b, box))) continue;
+            best = box;
+            score = cost;
+          }
+        }
+      }
+      if (!best) best = { x: bounds.left + 2, y: bounds.top + 2, width, height };
       p.box = best;
       occupied.push(best);
     }
@@ -242,6 +274,7 @@
       for (let i = 1; i < curve.length; i++) segments.push([curve[i - 1], curve[i]]);
       plot.append(svg('polyline', {
         class: 'pareto-line curve-' + series.style,
+        'stroke-dasharray': series.role === 'variant' ? '5 5' : 'none',
         points: curve.map(p => p.x + ',' + p.y).join(' ')
       }));
     }
@@ -263,7 +296,7 @@
         leaders.append(svg('line', { class: 'curve-' + p.series.style, x1: p.x, y1: p.y, x2: labelX, y2: labelY }));
       }
       const hit = svg('g', { transform: 'translate(' + p.x + ' ' + p.y + ')' });
-      hit.append(svg('circle', { r: 12, class: 'pareto-hit' }), marker(p.series.style));
+      hit.append(svg('circle', { r: 12, class: 'pareto-hit' }), marker(p.series));
       point.append(hit, svg('rect', { ...b, rx: 6, class: 'pareto-pill' }),
         svg('text', { x: labelX, y: labelY + 4.5 }, p.label));
       plot.append(point);
@@ -293,6 +326,11 @@
 
   function mount(platform) {
     const card = document.getElementById('pareto-' + platform.id);
+    if (platform.highlights?.length) {
+      const chips = html('div', 'pareto-chips');
+      for (const text of platform.highlights) chips.append(html('span', 'pareto-chip', text));
+      card.append(chips);
+    }
     const list = html('div', 'pareto-tabs');
     list.setAttribute('role', 'tablist');
     list.setAttribute('aria-label', platform.hardware + ' model');
