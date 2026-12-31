@@ -7,21 +7,25 @@ import math
 from pathlib import Path
 
 from selkie.serve.engine import BackendChecks, LogitsEngine
-from . import pure_decode, pure_serve_engine as native
+from . import pure_decode, pure_moe, pure_serve_engine as native
 from .pure_serve_engine import _Decoder, _unique
 
 
 def _layout(config: dict) -> _Decoder:
     kind = config["model_type"]
     architectures = {"llama": "LlamaForCausalLM", "qwen2": "Qwen2ForCausalLM",
-                     "qwen3": "Qwen3ForCausalLM"}
+                     "qwen3": "Qwen3ForCausalLM", "qwen3_moe": "Qwen3MoeForCausalLM"}
     if kind not in architectures or (
         config.get("architectures") and config["architectures"] != [architectures[kind]]
     ):
-        raise ValueError("expected a dense Llama, Qwen2 or Qwen3 causal LM")
+        raise ValueError("expected a Llama, Qwen2, Qwen3 or Qwen3MoE causal LM")
     quant = config.get("quantization_config") or config.get("quantization")
+    moe = kind == "qwen3_moe"
     group = 0
-    if quant:
+    if moe:
+        options = pure_moe.config_options(config, quant)
+        group = 128
+    elif quant:
         if not isinstance(quant, dict):
             raise ValueError("expected an AWQ quantization configuration")
         group = quant.get("group_size")
@@ -72,17 +76,23 @@ def _layout(config: dict) -> _Decoder:
             shapes[key + "weight"] = (n * dim, width)
             if kind == "qwen2" or config.get("attention_bias"):
                 shapes[key + "bias"] = (n * dim,)
-        if kind == "qwen3":
+        if kind in ("qwen3", "qwen3_moe"):
             shapes[prefix + "self_attn.q_norm.weight"] = (dim,)
             shapes[prefix + "self_attn.k_norm.weight"] = (dim,)
         shapes[prefix + "self_attn.o_proj.weight"] = (width, heads * dim)
         if config.get("attention_bias") and kind != "qwen2":
             shapes[prefix + "self_attn.o_proj.bias"] = (width,)
+        if moe:
+            pure_moe.add_experts(shapes, prefix, width, options)
+            continue
         for proj, shape in (("gate", (ffn, width)), ("up", (ffn, width)), ("down", (width, ffn))):
             key = prefix + f"mlp.{proj}_proj."
             shapes[key + "weight"] = shape
             if config.get("mlp_bias"):
                 shapes[key + "bias"] = (shape[0],)
+    if moe:
+        pure_moe.quantize_shapes(shapes, options["quant_format"])
+        return _Decoder(layers, heads, kv, dim, eps, theta, scaling, shapes, width, ffn, group, **options)
     if group:
         for key, shape in list(shapes.items()):
             if key.endswith("_proj.weight"):
@@ -93,7 +103,8 @@ def _layout(config: dict) -> _Decoder:
                 shapes[prefix+"qweight"] = (k, n // 8)
                 shapes[prefix+"qzeros"] = (k // group, n // 8)
                 shapes[prefix+"scales"] = (k // group, n)
-    return _Decoder(layers, heads, kv, dim, eps, theta, scaling, shapes, width, ffn, group)
+    return _Decoder(layers, heads, kv, dim, eps, theta, scaling, shapes, width, ffn, group,
+                    quant_format="awq" if group else "")
 
 
 _generation = ContextVar("cuda_generation", default=None)
@@ -178,8 +189,8 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
                         served_model_name=None, tokenizer=None, kernel_profile=pure_decode.DEFAULT_PROFILE):
     pure_decode.profile_config(kernel_profile)
     checks = BackendChecks("cuda_cute", "CUDA")
-    if quant not in ("auto", "bf16", "fp16", "q4", "q4_g64", "awq"):
-        raise checks.error(f"does not support --quant {quant}", "--quant auto, bf16, fp16, q4, q4_g64 or awq",
+    if quant not in ("auto", "bf16", "fp16", "q4", "q4_g64", "awq", "compressed_tensors", "gptq"):
+        raise checks.error(f"does not support --quant {quant}", "a supported CUDA checkpoint format",
                            "Use --quant auto to select the checkpoint format.")
     path = Path(model_path)
     with ExitStack() as resources:
@@ -193,12 +204,16 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
         with checks.require(
             f"cannot use config.json with model_type={config.get('model_type')!r}, "
             f"architectures={config.get('architectures')!r}",
-            "dense floating-point or AWQ llama, qwen2 or qwen3 with SiLU, full attention and full RoPE",
+            "dense floating-point or AWQ Llama/Qwen, or symmetric INT4 Qwen3MoE with full attention and RoPE",
             "Select a supported causal LM and a compatible --quant option.",
         ):
             decoder = _layout(config)
             checks.model_len(max_model_len, config.get("max_position_embeddings"))
-            if decoder.group_size and quant not in ("auto", "awq"):
+            if decoder.moe_experts:
+                quant = pure_moe.resolve_quant(decoder.quant_format, quant)
+            elif quant in ("compressed_tensors", "gptq"):
+                raise ValueError(f"--quant {quant} requires a matching Qwen3MoE checkpoint")
+            elif decoder.group_size and quant not in ("auto", "awq"):
                 raise ValueError("AWQ checkpoints require --quant auto or awq")
             if not decoder.group_size and quant == "awq":
                 raise ValueError("--quant awq requires an AWQ GEMM checkpoint")

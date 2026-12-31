@@ -20,7 +20,7 @@ import numpy as np
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from selkie.backends.cuda_cute import pure_decode, serve_adapter
+from selkie.backends.cuda_cute import pure_decode, pure_moe, serve_adapter
 from selkie.backends.cuda_cute.pure_serve_engine import _check
 
 ROOF_GBS = 800.75
@@ -53,6 +53,8 @@ def _prompts(engine, filename):
 
 def _bytes(cfg, vocab):
     # Compulsory matrix bytes, independent of the number of activation tiles.
+    if getattr(cfg, "moe_experts", 0):
+        return pure_moe.byte_counts(cfg, vocab)["active_bytes_per_step"]
     n = cfg.layers*cfg.width*(2*(cfg.heads+cfg.kv_heads)*cfg.head_dim + 3*cfg.ffn)
     weight = n//2 + 5*n//(2*cfg.group_size) if cfg.group_size else 2*n
     return weight + 2*vocab*cfg.width
@@ -143,6 +145,8 @@ def _profile(ep, enabled, telemetry=False):
         result["device_telemetry"] = device() if device else {}
         # Lt calls are opaque. Only driver launches have CUfunction handles.
         kernels = {}
+        if ep.cfg.moe_experts:
+            kernels.update({name: {threads} for name, threads in pure_moe.KERNELS.items()})
         for name, _, fn, args in calls:
             if fn is launch:
                 kernels.setdefault(name, set()).add(args[2])
@@ -180,6 +184,12 @@ def _time(ep, prompts, trajectories, args):
     d = ep.driver
     positions = list(map(len, prompts))
     tokens = [t[0][0] for t in trajectories]
+    if args.ctx is not None:
+        # The captured graph reads positions from the slot, so changing the
+        # position needs no recapture. KV was zeroed before prompt generation.
+        positions = [args.ctx-1]*ep.batch_size
+        ep.lengths = positions.copy()
+        ep.step(tokens, positions)
     # Overwrite the same valid KV position. No uninitialized gap or advancing
     # context length between samples. Graph construction already ran in _generate.
     for _ in range(args.warmup):
@@ -201,6 +211,10 @@ def _time(ep, prompts, trajectories, args):
     size = _bytes(ep.cfg, ep.vocab)
     gbs = size/1e6/gpu
     profile = _profile(ep, args.profile_ops, args.telemetry)
+    if ep.cfg.moe_experts:
+        profile.update(pure_moe.byte_counts(ep.cfg, ep.vocab), moe_b4_mode=ep.moe_b4_mode)
+    if args.ctx is not None:
+        profile["ctx"] = args.ctx
     device_roof = profile.get("device_telemetry", {}).get("theoretical_dram_gbs")
     if device_roof:
         profile["pct_roof_device"] = 100*gbs/device_roof
@@ -213,6 +227,8 @@ def _time(ep, prompts, trajectories, args):
 def benchmark(engine, args):
     prompts = _prompts(engine, args.prompts_file)
     capacity = max(map(len, prompts)) + args.max_new
+    if args.ctx is not None:
+        capacity = max(capacity, args.ctx)
     if engine.info.quant == "q4_g64":
         raise ValueError("benchmark requires dense or AWQ weights")
     if args.sweep_awq and not engine._decoder.group_size:
@@ -227,6 +243,7 @@ def benchmark(engine, args):
     def episode(batch, fast, mode):
         return engine.episode(max(map(len, prompts)), capacity, batch_size=batch,
                               fast_path=fast, awq_mode=mode, kv_splits=args.kv_splits,
+                              moe_b4_mode=args.moe_b4_mode,
                               kernel_profile=getattr(args, "kernel_profile", None))
 
     def single(prompt, fast, mode):
@@ -244,6 +261,8 @@ def benchmark(engine, args):
         for batch in args.batches:
             inputs = [prompts[i % len(prompts)] for i in range(batch)]
             with episode(batch, args.fast, mode) as ep:
+                if args.ctx is not None and args.ctx > min(map(len, inputs)):
+                    ep.driver.wipe(ep.buf["cache"], 2*ep.cfg.layers*ep.stride*batch)
                 trajectory = _generate(ep, inputs, args.max_new)
                 checks = [_compare(refs[tuple(p)], t) for p, t in zip(inputs, trajectory)]
                 effective = ep.awq_mode if ep.fast_path or not ep.cfg.group_size else "baseline"
@@ -256,6 +275,8 @@ def benchmark(engine, args):
                 row["parity_ok"] &= row["batch_parity_ok"]
                 if batch == 1:
                     row["prompt_greedy"] = [refs[tuple(p)][0][:16] for p in prompts]
+                    if args.ctx is not None or ep.cfg.moe_experts:
+                        row["prompt_greedy_text"] = [engine.tokenizer.decode(ids) for ids in row["prompt_greedy"]]
                 print(json.dumps(row, allow_nan=False), flush=True)
                 if args.out_json and not results and all(np.isfinite(x).all() for x in trajectory[0][1:]):
                     row["step0_logits"] = trajectory[0][1].tolist()
@@ -272,7 +293,10 @@ def main(argv=None):
     assert "torch" not in sys.modules
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
-    parser.add_argument("--quant", default="auto", choices=("auto", "bf16", "fp16", "awq"))
+    parser.add_argument("--quant", default="auto",
+                        choices=("auto", "bf16", "fp16", "awq", "compressed_tensors", "gptq"))
+    parser.add_argument("--ctx", type=int, help="time decode at this KV length after normal prompt parity")
+    parser.add_argument("--moe-b4-mode", choices=("mma", "gemv"), default="mma")
     parser.add_argument("--batches", default="1,4,16", type=lambda s: list(map(int, s.split(","))))
     parser.add_argument("--kernel-profile", choices=pure_decode.PROFILES,
                         help=f"compile and benchmark one decode profile (default: {pure_decode.DEFAULT_PROFILE})")
@@ -291,6 +315,8 @@ def main(argv=None):
     parser.add_argument("--iters", type=int, default=30)
     parser.add_argument("--out-json", type=Path)
     args = parser.parse_args(argv)
+    if args.ctx is not None and args.ctx < 1:
+        parser.error("expected a positive --ctx")
     if args.warmup < 0 or min(args.max_new, args.iters) < 1 or set(args.batches).difference(pure_decode.BATCHES):
         parser.error("expected B=1,4,16,64, positive --max-new and --iters, and nonnegative --warmup")
     if not np.isfinite(args.roof_gbs) or args.roof_gbs <= 0:

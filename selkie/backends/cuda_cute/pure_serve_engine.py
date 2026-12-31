@@ -15,7 +15,7 @@ from threading import RLock
 import numpy as np
 
 from selkie.pack import pack_q4_g64
-from . import pure_decode
+from . import pure_decode, pure_moe
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,11 @@ class _Decoder:
     width: int
     ffn: int
     group_size: int = 0
+    moe_experts: int = 0
+    moe_top_k: int = 0
+    moe_ffn: int = 0
+    norm_topk_prob: bool = False
+    quant_format: str = ""
 
 
 def _unique(pairs):
@@ -99,7 +104,7 @@ def _shards(path: Path, shapes: dict):
         names = [p.name for p in path.glob("*.safetensors")]
         if len(names) != 1:
             raise ValueError("provide a single .safetensors file or model.safetensors.index.json")
-    types = {"BF16": np.uint16, "F16": np.float16, "F32": np.float32, "I32": np.int32}
+    types = {"BF16": np.uint16, "F16": np.float16, "F32": np.float32, "I32": np.int32, "I64": np.int64}
     seen, shards = set(), {}
     for name in names:
         shard = path / name
@@ -129,8 +134,9 @@ def _shards(path: Path, shapes: dict):
             start, end = info["data_offsets"]
             dtype = types.get(info["dtype"])
             if (key not in shapes or key in seen or (files is not None and files[key] != name)
-                    or dtype is None or (dtype == np.int32) != key.endswith((".qweight", ".qzeros"))
-                    or (key.endswith(".scales") and dtype == np.float32)
+                    or dtype is None or (dtype == np.int64) != key.endswith(".weight_shape")
+                    or (dtype == np.int32) != key.endswith((".qweight", ".qzeros", ".weight_packed", ".g_idx"))
+                    or (key.endswith((".scales", ".weight_scale")) and dtype == np.float32)
                     or not all(type(i) is int for i in info["shape"]) or tuple(info["shape"]) != shapes[key]
                     or start != offset
                     or end - start != np.dtype(dtype).itemsize * math.prod(shapes[key])
@@ -188,6 +194,9 @@ def load_weights(driver, path: Path, cfg: _Decoder, bf16: bool, q4: bool) -> dic
     head_source = head if head in cfg.shapes else embed
     if cfg.group_size:
         driver.load_kernels(cfg, bf16)
+    if cfg.moe_experts:
+        weights = pure_moe.load_weights(driver, cfg, shards, pad)
+        shards = {}
     for shard, entries in shards.items():
         with shard.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
             for key, dtype, offset in entries:
@@ -399,17 +408,23 @@ class Driver:
         self.pair_packed = cfg.group_size == 128 and not bf16
         src = _source(cfg.head_dim, bf16, cfg.group_size or 128, pair_packed=self.pair_packed,
                       kernel_profile=kernel_profile)
+        self.functions = self._module(src, _BASE_KERNELS + pure_decode.kernel_names(kernel_profile))
+        if cfg.moe_experts:
+            self.moe_functions = self._module(pure_moe.source(), pure_moe.KERNELS)
+            self.functions.update(self.moe_functions)
+        self.kernel_profile = kernel_profile
+
+    def _module(self, src, names):
         binary = _compile(src, self.compute_major, self.compute_minor)
         module = _P()
         _check(self.lib.cuModuleLoadData, _ref(module), binary)
         self.stack.callback(_check, self.lib.cuModuleUnload, module)
         functions = {}
-        for name in _BASE_KERNELS + pure_decode.kernel_names(kernel_profile):
+        for name in names:
             fn = _P()
             _check(self.lib.cuModuleGetFunction, _ref(fn), module, name.encode())
             functions[name] = fn
-        self.functions = functions
-        self.kernel_profile = kernel_profile
+        return functions
 
     def prepare(self, cfg: _Decoder, bf16: bool):
         # Pageable uploads can return as soon as the driver has staged the bytes.
@@ -962,7 +977,7 @@ class Episode:
     """One aligned arena, including KV, all graph arguments and the prefill workspace."""
     def __init__(self, driver: Driver, cfg: _Decoder, weights: dict[str, int], capacity: int,
                  prompt_len: int, vocab: int, *, fast_path=None, awq_mode=None, kv_splits=1,
-                 batch_size=1, kernel_profile=None):
+                 batch_size=1, kernel_profile=None, moe_b4_mode="mma"):
         if not 0 < prompt_len <= capacity or batch_size not in pure_decode.BATCHES:
             raise ValueError("invalid KV cache range or batch size")
         if kv_splits not in (1, 2, 4):
@@ -982,7 +997,7 @@ class Episode:
         self.blas_shapes = {}
         self.splits = min(capacity, max(16, min(128, _ceil(capacity, 64))))
         self.fast_splits = 1 if capacity <= 512 else min(128, _ceil(capacity, 128))
-        t, d, f = max(prompt_len, batch_size), cfg.width, cfg.ffn
+        t, d, f = max(prompt_len, batch_size), cfg.width, cfg.moe_ffn or cfg.ffn
         q, kv = cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim
         self.stride = 2 * capacity * kv
         self.q4 = "model.layers.0.self_attn.q_proj.weight.pairs" in weights
@@ -1014,7 +1029,9 @@ class Episode:
                      gate=t*f*2, up=t*f*2, parts=4*parts*cfg.heads*batch_size,
                      logits=self.vocab_pad*4*batch_size, token=4*batch_size, candidates=64*8*batch_size,
                      expanded=expanded)
-        if self.awq_mode == "mma" and self.profile.direct_mma and batch_size > 1:
+        if cfg.moe_experts:
+            pure_moe.workspace(self, sizes, moe_b4_mode)
+        elif self.awq_mode == "mma" and self.profile.direct_mma and batch_size > 1:
             self._ensure_direct_mma()
         self.size = sum(_ceil(size, 256)*256 for size in sizes.values())
         self.host_size = max(8 + prompt_len*4, 8*batch_size, sizes["logits"])
@@ -1031,6 +1048,8 @@ class Episode:
             for name, size in sizes.items():
                 self.buf[name] = p
                 p += _ceil(size, 256)*256
+            if cfg.moe_experts:
+                pure_moe.prepare_attention(self)
             self.owner = stack.pop_all()
 
     def _ensure_direct_mma(self):
@@ -1142,6 +1161,9 @@ class Episode:
                        t, h, kv, self.capacity, self.splits if t == 1 else 0)
             self._linear(attn+"o_proj", b["context"], y, t, d, h*dim, residual=True)
             norm(x, y, layer+"post_attention_layernorm")
+            if c.moe_experts:
+                pure_moe.moe_reference_layer(self, mlp, t)
+                continue
             for p in ("gate", "up"):
                 self._linear(mlp+p+"_proj", y, b[p], t, f, d)
             op("swiglu", _ceil(t*f, 256), 256, (b["gate"], b["up"]), (t*f,))
@@ -1263,6 +1285,8 @@ class Episode:
                 return False
             layer = f"model.layers.{i}."
             attn, mlp = layer+"self_attn.", layer+"mlp."
+            if c.moe_experts and mode == "mma" and self.profile.direct_mma:
+                pure_moe.stage_attention(self, i)
             norm(layer+"input_layernorm")
             project("qkv", attn, ("q", "k", "v"), y, b["q"], qdim, d)
             keys = b["cache"] + (2*i*self.batch_size+seq)*self.stride
@@ -1270,16 +1294,22 @@ class Episode:
             op("qknorm_rope_kv_append", batch*(h+kv), 16,
                (b["q"], b["k"], b["v"], keys, values, b["angles"], slot,
                 w.get(attn+"q_norm.weight"), w.get(attn+"k_norm.weight")), (h, kv, self.capacity, c.eps))
-            splits = self.fast_splits
-            grouped = batch > 1 and self.profile.grouped_attn and h % kv == 0 and h > kv
-            heads = kv*_ceil(h//kv, 4) if grouped else h
-            op("attention_decode_grouped" if grouped else "attention_decode_fast", batch*heads*splits,
-               pure_decode.GROUPED_THREADS if grouped else 256,
-               (b["q"], keys, values, slot, b["context"], b["parts"]), (h, kv, self.capacity, splits))
-            if splits > 1:
-                op("merge_fast", batch*h, 16, (b["parts"], slot, b["context"]), (h, splits))
+            if c.moe_experts:
+                pure_moe.attention(self, batch, keys, values, slot)
+            else:
+                splits = self.fast_splits
+                grouped = batch > 1 and self.profile.grouped_attn and h % kv == 0 and h > kv
+                heads = kv*_ceil(h//kv, 4) if grouped else h
+                op("attention_decode_grouped" if grouped else "attention_decode_fast", batch*heads*splits,
+                   pure_decode.GROUPED_THREADS if grouped else 256,
+                   (b["q"], keys, values, slot, b["context"], b["parts"]), (h, kv, self.capacity, splits))
+                if splits > 1:
+                    op("merge_fast", batch*h, 16, (b["parts"], slot, b["context"]), (h, splits))
             project("residual", attn, ("o",), b["context"], x, d, qdim)
             norm(layer+"post_attention_layernorm")
+            if c.moe_experts:
+                pure_moe.decode(self, mlp, batch)
+                continue
             project("gate_up_swiglu", mlp, ("gate", "up"), y, b["gate"], f, d)
             project("residual", mlp, ("down",), b["gate"], x, d, f)
         norm("model.norm")
