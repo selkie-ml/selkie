@@ -10,6 +10,7 @@ from selkie.autodiff import (
 )
 from selkie.lower.sharding import valid as valid_sharding
 from selkie.train_sim import _graph_fingerprint, _layout, _Ref
+from .kernels.flash_attn_train import flash_attn_train
 
 
 def _partition(shape, bucket, plan):
@@ -145,16 +146,18 @@ def _program(graph, remat, sharding, arch):
 
 def build_jax_training_step(graph: TrainingGraph, remat: RematPlan, sharding: ShardingPlan,
                             *, arch="v6e", interpret=True, mesh=None, return_counts=False,
-                            router_prices=None):
+                            router_prices=None, use_flash_train=False):
     """Build step(params, tokens, labels, features=None, *, fjepa=None).
 
     The step returns loss and gradients, plus detached expert mass when
     return_counts=True. Pass FJEPAStep or a mapping of its fields (for JIT).
     Pass router_prices as a mapping of checkpoint balancer.bias names to
     frozen expert vectors. Omitting the mapping initializes prices to zero.
+    use_flash_train=True selects compensated BF16. Pass "bf16_fast" for
+    single-pass BF16 or "fp32" for the strict dot path.
     """
     return _build_step(_program(graph, remat, sharding, arch), interpret, mesh, return_counts,
-                       router_prices)
+                       router_prices, use_flash_train=use_flash_train)
 
 
 def hybrid_optimizer_step_jax(params, grads, opt_state, opt_cfg, counts=None, *,
@@ -184,10 +187,13 @@ def emit_jax_training_module(graph: TrainingGraph, remat: RematPlan, sharding: S
 _PE6_COEFFS = {_PE6_COEFFS!r}
 _CONTROLS = {_CONTROLS!r}
 PROGRAM = {program!r}
+{inspect.getsource(flash_attn_train)}
 {runtime}
 
-def build_jax_training_step(*, interpret=True, mesh=None, return_counts=False, router_prices=None):
-    return _build_step(PROGRAM, interpret, mesh, return_counts, router_prices)
+def build_jax_training_step(*, interpret=True, mesh=None, return_counts=False, router_prices=None,
+                            use_flash_train=False):
+    return _build_step(PROGRAM, interpret, mesh, return_counts, router_prices,
+                       use_flash_train=use_flash_train)
 
 
 def HybridOptimizer(params, grads, opt_state=None, counts=None, *, loss=0., lr=None, mesh=None):
@@ -458,7 +464,8 @@ def _signed_ids(ids):
     return ids.astype(jnp.int32)
 
 
-def _build_step(program, interpret, mesh, return_counts=False, router_prices=None):
+def _build_step(program, interpret, mesh, return_counts=False, router_prices=None, *,
+                use_flash_train=False):
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec
@@ -475,6 +482,10 @@ def _build_step(program, interpret, mesh, return_counts=False, router_prices=Non
     if router_prices:
         raise ValueError("external router prices are unsupported")
     tape = program["tape"]
+    if use_flash_train:
+        tape = [(*op[:4], dict(op[4], use_flash_train=True, flash_matmul=use_flash_train))
+                if op[0] == "GQAAttention" else op
+                for op in tape]
     last = {k: i for i, op in enumerate(tape) for k in op[1]}
     last["loss"] = len(tape)
     keep = set(program["checkpoints"])
@@ -660,7 +671,8 @@ def _window_gqa(q, k, v, heads, window, tile, *, remat=True, bf16_matmul=False):
     return y.transpose(1, 0, 3, 2, 4).reshape(b, t + tail, h*d)[:, :t]
 
 
-def _gqa(xs, a, mask=True, *, bounded=True, q_tile=256, remat=True, bf16_matmul=False):
+def _gqa(xs, a, mask=True, *, bounded=True, q_tile=256, remat=True, bf16_matmul=False,
+         use_flash_train=False, k_tile=128, interpret=False):
     import jax
     import jax.numpy as jnp
 
@@ -669,6 +681,12 @@ def _gqa(xs, a, mask=True, *, bounded=True, q_tile=256, remat=True, bf16_matmul=
     q, k, v = (y.reshape(b, t, -1, d).swapaxes(1, 2) for y in xs[:3])
     heads = jnp.arange(h) // (h // a["KV"])
     window = a.get("window")
+    if (use_flash_train and mask is True and not any(a.get(key) for key in
+            ("rel", "sinks", "o_gate", "context_parallel"))
+            and all(x.dtype in (jnp.float32, jnp.bfloat16) for x in (q, k, v))):
+        y = flash_attn_train(q, k, v, window=window or None, q_tile=q_tile, k_tile=k_tile,
+                             interpret=interpret, bf16_matmul=bf16_matmul)
+        return y.swapaxes(1, 2).reshape(b, t, h*d)
     if (bounded and mask is True and type(window) is int and 0 < window < t
             and not any(a.get(key) for key in ("rel", "sinks", "o_gate", "context_parallel"))):
         if type(q_tile) is not int or q_tile < 1:
@@ -1352,7 +1370,8 @@ def _run_op(kind, a, inputs, outputs, interpret, xs, ws, fjepa=None, live_tokens
     if kind == "KVQuantCommit":
         return xs[:2]
     if kind == "GQAAttention":
-        return _gqa(xs, a)
+        return _gqa(xs, a, interpret=interpret, use_flash_train=a.get("use_flash_train", False),
+                    bf16_matmul=a.get("flash_matmul", a.get("use_flash_train", False)))
     if kind == "CausalConv":
         return _conv_train(x, ws, a, xs[1] if a.get("dynamic_taps") else None)
     if kind == "CrossBlockMix":

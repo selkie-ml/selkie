@@ -454,7 +454,7 @@ def decode_xspace_pb(data: bytes) -> dict:
 
 def capture_live_xprof_trace(
     fn, *args, trace_root="/dev/shm", op_name=None, capture_mode="hot_isolated_invalid",
-    warmup_iters=1, profile_iters=3,
+    warmup_iters=1, profile_iters=3, include_metadata=False,
 ) -> dict:
     """Fence each call, retain only TPU counter records, and remove all raw traces."""
     root = Path(trace_root)
@@ -468,6 +468,7 @@ def capture_live_xprof_trace(
 
     directory = Path(tempfile.mkdtemp(dir=root, prefix="selkie_xprof_"))
     planes, records, errors = [], [], []
+    metadata = []
     host_planes = []
     total_bytes = 0
     tpu_found = False
@@ -495,6 +496,11 @@ def capture_live_xprof_trace(
             for plane in space["planes"]:
                 name = plane["name"]
                 planes.append(name)
+                if include_metadata:
+                    metadata.append(dict(plane=name, **{
+                        key: sorted({item["name"] for item in plane[key].values() if "name" in item})
+                        for key in ("event_metadata", "stat_metadata")
+                    }))
                 if name.lower().startswith("/host:"):
                     host_planes.append(plane)
                 if name.lower().startswith("/device:tpu:"):
@@ -506,4 +512,5 @@ def capture_live_xprof_trace(
             raise RuntimeError("failed to remove profiler traces")
     return dict(trace_dir_wiped=True, xplane_files=len(files), xplane_bytes=total_bytes,
                 planes=planes, records=records, errors=errors, tpu_plane_found=tpu_found,
-                host_stall_summary=extract_host_stall_summary(host_planes))
+                host_stall_summary=extract_host_stall_summary(host_planes),
+                **({"metadata": metadata} if include_metadata else {}))

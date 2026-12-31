@@ -40,6 +40,7 @@ _EXPLICIT_ALLOWLIST: tuple[str, ...] = (
     "selkie/backends/tpu_pallas/kernels/cascade_attn.py",
     "selkie/backends/tpu_pallas/kernels/chunked_gated_deltanet.py",
     "selkie/backends/tpu_pallas/kernels/flash_attn_fp8_kv.py",
+    "selkie/backends/tpu_pallas/kernels/flash_attn_train.py",
     "selkie/backends/tpu_pallas/kernels/primitives.py",
     "selkie/backends/tpu_pallas/kernels/ragged_gmm_moe.py",
     "selkie/backends/tpu_pallas/kernels/shortlist_w8a8.py",
