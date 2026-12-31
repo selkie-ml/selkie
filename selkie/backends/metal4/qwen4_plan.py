@@ -21,6 +21,7 @@ from ...lower.execution_plan import (
     build_execution_plan, make_rcb,
 )
 from ...models.qwen4 import Qwen4Config
+from ..metal_common.optional_sdk import checkpoint_backend
 from . import qwen4_kernels as kernels
 from .runner import Metal4Runner
 
@@ -520,11 +521,7 @@ def load_qwen4_native_weights(model_dir, *, ext=None, codec="q4_g64", quantize_l
     index = json.loads((directory / "model.safetensors.index.json").read_text())["weight_map"]
     c, kinds, ple = _weight_config(raw, codec, layer_types, ple_layer_idx)
     shapes = _source_shapes(c, kinds, ple)
-    try:
-        import mlx.core as mx
-        xp = mx if mx.metal.is_available() else np
-    except (ImportError, OSError, RuntimeError):
-        xp = np
+    xp = checkpoint_backend()
     if xp is np:
         has_draft = any(key.removeprefix("model.").removeprefix("language_model.").startswith("mtp.")
                         for key in index)

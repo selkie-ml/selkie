@@ -13,6 +13,7 @@ import numpy as np
 from selkie.backends.base import WipeReceipt as BaseWipeReceipt, wipe_buffers
 from selkie.backends.metal4_nax.emit_generalized import run_softmax_topk_router
 from selkie.backends.metal_common.headers import _HEADER
+from selkie.backends.metal_common.optional_sdk import checkpoint_backend
 from selkie.lower.execution_plan import resolve_index_budget_window
 from selkie.models.qwen4 import Qwen4Config
 from selkie.numeric import bf16_fence_np
@@ -1323,12 +1324,7 @@ def _load_weights(config, sources, xp, codec, quantize_lm_head, layer_types, ple
     import gc
 
     if xp is None:
-        try:
-            import mlx.core as xp
-            if not xp.metal.is_available():
-                xp = np
-        except (ImportError, OSError, RuntimeError):
-            xp = np
+        xp = checkpoint_backend()
     c, kinds, ple = _loader_config(config, codec, layer_types, ple_layer_idx)
     shapes = _weight_shapes(c, kinds, ple)
     aliases = []

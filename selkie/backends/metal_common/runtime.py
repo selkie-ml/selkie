@@ -2,13 +2,7 @@
 from functools import lru_cache
 from threading import RLock
 
-
-def metal_available():
-    try:
-        import mlx.core as mx
-        return mx.metal.is_available()
-    except (ImportError, OSError, RuntimeError):
-        return False
+from .optional_sdk import metal_available as metal_available
 
 
 class _PipelineCache:

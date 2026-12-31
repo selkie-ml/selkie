@@ -161,7 +161,9 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
                                     max_model_len=max_model_len, served_model_name=served_model_name)
     # The weight reader otherwise treats a broken MLX install as a NumPy fallback.
     with checks.require("cannot load MLX", "mlx.core", install):
-        importlib.import_module("mlx.core")
+        from ..metal_common.optional_sdk import require_mlx
+
+        require_mlx()
     with checks.require(f"cannot load Qwen4 weights from {directory}",
                         "model.safetensors.index.json and matching safetensors shards",
                         "Check that all Qwen4 text shards listed in the index are present and intact."):

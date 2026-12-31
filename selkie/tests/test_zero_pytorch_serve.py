@@ -50,15 +50,20 @@ import selkie.serve
 
 
 def test_no_framework_imports():
+    from selkie.cli import _imports
+
     root = Path(__file__).resolve().parents[1]
-    files = [root / "backends" / backend / "serve_adapter.py"
-             for backend in ("cuda_cute", "rocm_hip", "metal4")]
-    for path in [*files, Path(native.__file__), *(root / "serve").glob("*.py")]:
-        for node in ast.walk(ast.parse(path.read_text())):
-            if isinstance(node, ast.Import):
-                assert all(n.name.partition(".")[0] != "torch" for n in node.names), path
-            if isinstance(node, ast.ImportFrom):
-                assert (node.module or "").partition(".")[0] != "torch", path
+    patterns = (
+        "serve/**/*.py", "runtime/**/*.py", "counters.py", "backends/*/serve_adapter.py",
+        "backends/*/counter*.py", "backends/cuda_cute/pure*.py", "backends/rocm_hip/real_model.py",
+        "backends/metal4/hf_q4*.py", "backends/metal4/qwen4_plan.py",
+        "backends/metal4_nax/qwen4_engine.py", "backends/metal_common/runtime.py",
+    )
+    for pattern in patterns:
+        for path in root.glob(pattern):
+            package = ".".join(path.parent.relative_to(root.parent).parts)
+            for line, name in _imports(ast.parse(path.read_text()), package):
+                assert name.partition(".")[0] not in {"torch", "mlx"}, (path, line, name)
 
 
 class MockDriver:
