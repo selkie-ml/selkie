@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from bisect import bisect_left
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 import json
 from math import fsum, isfinite
@@ -15,9 +17,11 @@ import tempfile
 from typing import Any
 
 from ...counters import CaptureMode, CounterGranularity, KernelCounterRecord, normalize_record
+from ...target import CounterSample, SkuFingerprint
 
 __all__ = ("normalize_xprof_op", "parse_xprof_trace", "decode_xspace_pb",
-           "capture_live_xprof_trace", "extract_host_stall_summary")
+           "capture_live_xprof_trace", "extract_host_stall_summary", "deduplicate_xprof_events",
+           "xprof_non_overlapping_us", "xprof_to_counter_samples", "tpu_compiled_sample")
 
 
 def _number(entry, *keys):
@@ -99,7 +103,8 @@ def _capture_evidence(parent, row):
         merged["capture_mode"] = max(values, key=modes.index)
     for field, combine in (("perturbation_pct", lambda xs: max(xs, key=abs)),
                            ("flush_bytes", min), ("graph_working_set_bytes", min)):
-        values = [_number(item, field) for item in (parent, row) if field in item]
+        values = [_number(item, field) for item in (parent, row) if field in item
+                  and not (field == "perturbation_pct" and item[field] is None)]
         if values:
             if None in values:
                 raise ValueError(f"invalid XProf {field}")
@@ -112,7 +117,7 @@ def _capture_evidence(parent, row):
 
 def normalize_xprof_op(
     entry: Mapping[str, Any], *, capture_mode: CaptureMode = "in_situ_whole_graph",
-    granularity: CounterGranularity = "family", perturbation_pct: float = 0.0,
+    granularity: CounterGranularity = "family", perturbation_pct: float | None = None,
     graph_working_set_bytes: int = 0, family_fn=None,
 ) -> KernelCounterRecord:
     """Normalize one op. Times and byte counts cover all occurrences in the entry."""
@@ -127,6 +132,12 @@ def normalize_xprof_op(
         raise ValueError("missing XProf operation name")
     family = family_fn(name) if family_fn else entry.get("kernel_family") or entry.get("category") or name
     gpu_us = _duration_us(entry)
+    offset = _count(entry, "offset_ps", "offsetPs")
+    start_us = _number(entry, "start_us")
+    if offset is not None:
+        start_us = offset / 1e6
+    elif start_us is None and (ns := _number(entry, "start_ns")) is not None:
+        start_us = ns / 1e3
 
     read_bytes = _number(entry, "hbm_bytes_read", "read_bytes")
     write_bytes = _number(entry, "hbm_bytes_written", "write_bytes")
@@ -150,7 +161,8 @@ def normalize_xprof_op(
 
     return normalize_record(
         "tpu_pallas", op_name=name, kernel_family=family, capture_mode=entry["capture_mode"],
-        granularity=granularity, gpu_us=gpu_us, perturbation_pct=entry["perturbation_pct"],
+        granularity=granularity, gpu_us=gpu_us, perturbation_pct=entry.get("perturbation_pct"),
+        start_us=start_us, end_us=None if start_us is None else start_us + gpu_us,
         op_ids=tuple(op_ids),
         working_set_bytes=eff_ws, graph_working_set_bytes=eff_gws,
         flush_bytes=eff_flush, per_iter_flush=eff_pif,
@@ -203,6 +215,12 @@ def _events(plane):
             if dur is None or dur <= 0:
                 continue
             row = dict(event)
+            # XLine offsets are relative to the line's timestamp. Keep integer
+            # picoseconds until the common plane origin has been subtracted.
+            offset = _count(event, "offset_ps", "offsetPs")
+            if offset is not None:
+                stamp = _count(line, "timestamp_ns", "timestampNs") or 0
+                row["offset_ps"] = stamp * 1000 + offset
             row.setdefault("name", _metadata(names, event).get("name"))
             if plane_core is not None:
                 row.setdefault("tpu_core_id", plane_core)
@@ -299,20 +317,129 @@ def _with_copy_overhead(records):
     return records
 
 
+def deduplicate_xprof_events(entries: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Keep distinct timed leaves per core and all rows lacking offset evidence."""
+    by_core = defaultdict(list)
+    dropped, seen = set(), set()
+    for i, row in enumerate(entries):
+        start = _count(row, "offset_ps", "offsetPs")
+        if start is None:
+            continue
+        duration = _count(row, "duration_ps", "durationPs") or round(_duration_us(row) * 1e6)
+        name = row.get("name") or row.get("hlo_op")
+        core = _count(row, "tpu_core_id")
+        key = core, name, start, duration
+        if key in seen:
+            dropped.add(i)
+            continue
+        seen.add(key)
+        wrapper = str(name).strip().lower().startswith(("jit_", "selkie_profile"))
+        by_core[core].append((start, start + duration, i, wrapper))
+
+    for intervals in by_core.values():
+        # Prefix maxima answer whether any non-wrapper intersects a named wrapper.
+        starts, ends = [], []
+        for start, end, _, wrapper in sorted(intervals):
+            if not wrapper:
+                starts.append(start)
+                ends.append(max(ends[-1], end) if ends else end)
+        # Scan from latest start, shortest first on ties. A smaller enclosed
+        # interval proves the enclosing row represents another level of the trace.
+        min_end = None
+        for start, end, i, wrapper in sorted(intervals, key=lambda r: (-r[0], r[1])):
+            if wrapper:
+                j = bisect_left(starts, end)
+                if j and ends[j - 1] > start:
+                    dropped.add(i)
+                    continue
+            if min_end is not None and min_end <= end and (min_end < end or min_start > start):
+                dropped.add(i)
+            elif min_end is None or end < min_end:
+                min_end, min_start = end, start
+    return [row for i, row in enumerate(entries) if i not in dropped]
+
+
+def xprof_non_overlapping_us(records: Sequence[KernelCounterRecord]) -> float:
+    """Sum interval unions independently per core. Untimed summaries contribute once each."""
+    by_core = defaultdict(list)
+    durations = []
+    for record in records:
+        if record.start_us is None:
+            durations.append(record.gpu_us)
+        else:
+            core = dict(record.extra_vendor_metrics).get("tpu_core_id")
+            by_core[core].append((record.start_us, record.end_us))
+    for intervals in by_core.values():
+        previous = 0.
+        for start, end in sorted(intervals):
+            if end > previous:
+                durations.append(end - max(previous, start))
+                previous = end
+    return fsum(durations)
+
+
 def parse_xprof_trace(
     payload: str | Mapping[str, Any], *, capture_mode: CaptureMode = "in_situ_whole_graph",
-    granularity: CounterGranularity = "family", perturbation_pct: float = 0.0,
-    graph_working_set_bytes: int = 0, family_fn=None,
+    granularity: CounterGranularity = "family", perturbation_pct: float | None = None,
+    graph_working_set_bytes: int = 0, family_fn=None, deduplicate_overlaps: bool = True,
 ) -> list[KernelCounterRecord]:
     """Read a JSON document or an already decoded profile, without initializing JAX."""
     root = json.loads(payload) if isinstance(payload, str) else payload
+    entries = list(_ops(root))
+    origins = {}
+    for entry in entries:
+        offset = _count(entry, "offset_ps", "offsetPs")
+        if offset is not None:
+            core = _count(entry, "tpu_core_id")
+            origins[core] = min(origins.get(core, offset), offset)
+    if deduplicate_overlaps:
+        entries = deduplicate_xprof_events(entries)
+    for i, entry in enumerate(entries):
+        offset = _count(entry, "offset_ps", "offsetPs")
+        if offset is not None:
+            origin = origins[_count(entry, "tpu_core_id")]
+            entries[i] = dict(entry, offset_ps=offset - origin)
     return _with_copy_overhead([
         normalize_xprof_op(
             entry, capture_mode=capture_mode, granularity=granularity, family_fn=family_fn,
             perturbation_pct=perturbation_pct, graph_working_set_bytes=graph_working_set_bytes,
         )
-        for entry in _ops(root)
+        for entry in entries
     ])
+
+
+def xprof_to_counter_samples(
+    records, *, sku: SkuFingerprint, kernel_class: str = "xprof", group_id: str = "xprof",
+    candidate_id: str | None = None, memory_analysis=None, cost_analysis=None,
+    diagnostic_only: bool = True,
+) -> list[CounterSample]:
+    samples = []
+    for record in records:
+        attrs = dict(tpu_core_id=dict(record.extra_vendor_metrics).get("tpu_core_id"),
+                     start_us=record.start_us, end_us=record.end_us,
+                     memory_analysis=memory_analysis, cost_analysis=cost_analysis)
+        samples.append(CounterSample(
+            "tier1_diagnostic" if diagnostic_only else "tier0_calibration",
+            sku, kernel_class, group_id, candidate_id or record.op_name,
+            duration_us=record.gpu_us, perturbation_pct=record.perturbation_pct,
+            diagnostic_only=diagnostic_only, static_attrs=attrs, record=record,
+        ))
+    return samples
+
+
+def tpu_compiled_sample(
+    *, sku: SkuFingerprint, kernel_class: str, group_id: str, candidate_id: str, duration_us: float,
+    memory_analysis: Mapping[str, Any] | None = None, cost_analysis: Mapping[str, Any] | None = None,
+    raw_us: Sequence[float] = (), perturbation_pct: float | None = 0.0,
+    anchor_drift_pct: float | None = None, parity_ok: bool | None = None,
+) -> CounterSample:
+    """Attach compiler analyses to unprofiled, buffer-rotated device timing."""
+    return CounterSample(
+        "tier0_calibration", sku, kernel_class, group_id, candidate_id,
+        duration_us=duration_us, raw_us=tuple(raw_us), perturbation_pct=perturbation_pct,
+        anchor_drift_pct=anchor_drift_pct, parity_ok=parity_ok,
+        static_attrs=dict(memory_analysis=memory_analysis, cost_analysis=cost_analysis),
+    )
 
 
 def _varint(data, pos):
@@ -453,8 +580,8 @@ def decode_xspace_pb(data: bytes) -> dict:
 
 
 def capture_live_xprof_trace(
-    fn, *args, trace_root="/dev/shm", op_name=None, capture_mode="hot_isolated_invalid",
-    warmup_iters=1, profile_iters=3,
+    fn, *args, trace_root="/dev/shm", op_name=None, capture_mode="in_situ_whole_graph",
+    warmup_iters=1, profile_iters=3, perturbation_pct: float | None = None, buffer_rotation_fn=None,
 ) -> dict:
     """Fence each call, retain only TPU counter records, and remove all raw traces."""
     root = Path(trace_root)
@@ -469,6 +596,7 @@ def capture_live_xprof_trace(
     directory = Path(tempfile.mkdtemp(dir=root, prefix="selkie_xprof_"))
     planes, records, errors = [], [], []
     host_planes = []
+    non_overlapping_us = {}
     total_bytes = 0
     tpu_found = False
     try:
@@ -478,6 +606,8 @@ def capture_live_xprof_trace(
         jax.profiler.start_trace(str(directory))
         try:
             for _ in range(profile_iters):
+                if buffer_rotation_fn is not None:
+                    buffer_rotation_fn()
                 with jax.profiler.TraceAnnotation(op_name or "selkie_profile"):
                     jax.block_until_ready(fn(*args))
         finally:
@@ -499,11 +629,17 @@ def capture_live_xprof_trace(
                     host_planes.append(plane)
                 if name.lower().startswith("/device:tpu:"):
                     tpu_found = True
-                    records.extend(parse_xprof_trace(plane, capture_mode=capture_mode))
+                    rows = parse_xprof_trace(plane, capture_mode=capture_mode,
+                                             perturbation_pct=perturbation_pct, deduplicate_overlaps=True)
+                    non_overlapping_us[name] = non_overlapping_us.get(name, 0.) + xprof_non_overlapping_us(rows)
+                    records.extend(rows)
     finally:
         shutil.rmtree(directory)
         if os.path.lexists(directory):
             raise RuntimeError("failed to remove profiler traces")
     return dict(trace_dir_wiped=True, xplane_files=len(files), xplane_bytes=total_bytes,
                 planes=planes, records=records, errors=errors, tpu_plane_found=tpu_found,
+                tier="tier1_diagnostic", diagnostic_only=True, capture_mode=capture_mode,
+                buffer_rotated=buffer_rotation_fn is not None, perturbation_pct=perturbation_pct,
+                non_overlapping_us=non_overlapping_us,
                 host_stall_summary=extract_host_stall_summary(host_planes))

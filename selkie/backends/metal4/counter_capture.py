@@ -9,6 +9,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 import datetime as dt
 import io
 import math
@@ -25,6 +26,7 @@ import xml.etree.ElementTree as ET
 
 from ...counters import (CaptureMode, CounterGranularity, GIB_TO_GB, KernelCounterRecord,
                          extract_hw_knowledge, normalize_record)
+from ...target import CounterSample, SkuFingerprint
 from ..base import RoundTicket
 
 __all__ = (
@@ -32,6 +34,8 @@ __all__ = (
     "slice_xctrace_samples", "normalize_xctrace_summary", "select_window_size",
     "aggregate_dispatch_windows", "capture_session_dispatch_windows",
     "run_xctrace_profile13", "run_cold_flushed_micro_probe",
+    "profile13_to_counter_sample", "dispatch_windows_to_counter_samples",
+    "stage_timestamp_to_counter_sample",
 )
 
 
@@ -141,7 +145,7 @@ class _SISummary(dict):
 def normalize_xctrace_summary(
     counters: Mapping[str, Any], *, op_name: str, kernel_family: str, gpu_us: float,
     capture_mode: CaptureMode = "in_situ_whole_graph", granularity: CounterGranularity = "family",
-    dispatch_count: int = 1, grid=(1, 1, 1), threads=(1, 1, 1), perturbation_pct: float = 0.0,
+    dispatch_count: int = 1, grid=(1, 1, 1), threads=(1, 1, 1), perturbation_pct: float | None = None,
     sample_count: int = 1, flush_bytes: int = 0, per_iter_flush: bool = False,
     working_set_bytes: int = 0, graph_working_set_bytes: int = 0, compulsory_read_bytes: int = 0,
     compulsory_write_bytes: int = 0, expected_ops: int = 0, partials_bytes: int | None = None,
@@ -355,10 +359,12 @@ def _parse_samples(stream, threshold):
         groups[start, duration][name] = value
     rows = [dict(start_ns=s, duration_ns=d, counters=values) for (s, d), values in sorted(groups.items())]
     has_bw = any("GPU Bandwidth" in row["counters"] for row in rows)
+    start = rows[0]["start_ns"] if rows else None
+    end = max((r["start_ns"] + r["duration_ns"] for r in rows), default=None)
+    whole_span = end - start if rows else 0
     if not has_bw:
         sample_count = len(rows)
-        start = min((r["start_ns"] for r in rows), default=None)
-        end = max((r["start_ns"] + r["duration_ns"] for r in rows), default=None)
+        active_span = whole_span
         means = slice_xctrace_samples(rows, start, end) if rows else {}
     else:
         windows = _active_windows(rows, threshold)
@@ -390,10 +396,13 @@ def _parse_samples(stream, threshold):
             sample_count += contributed
         start = windows[0][0] if windows else None
         end = windows[-1][1] if windows else None
+        active_span = prefix[-1]
         means = {name: total / weights[name] for name, total in sums.items()}
     units = {key: "GB/s" for row in rows for key in row["counters"] if key.endswith("Bandwidth")}
     counters = {key: {"mean": value, "unit": units.get(key, "")} for key, value in means.items()}
     return dict(rows=rows, sample_count=sample_count, start_ns=start, end_ns=end,
+                active_window_ns=active_span, active_span_ns=active_span, whole_graph_span_ns=whole_span,
+                duration_scope="active_window" if has_bw else "whole_graph",
                 means=_SISummary(means, units), counters=counters, counter_units=units)
 
 
@@ -449,7 +458,8 @@ def run_xctrace_profile13(
             subprocess.run([*export, "--xpath", xpath], stdout=output, check=True, env=env)
         with xml.open("rb") as stream:
             result = _parse_samples(stream, 1.)
-        return dict(result, origin_ns=origin_ns, xml_path=str(xml),
+        return dict(result, origin_ns=origin_ns, xml_path=str(xml), diagnostic_only=True,
+                    tier="tier1_diagnostic",
                     trace_path=str(trace) if keep_trace else None)
     finally:
         if not keep_trace and trace.exists():
@@ -457,6 +467,61 @@ def run_xctrace_profile13(
                 shutil.rmtree(trace)
             else:
                 trace.unlink()
+
+
+def profile13_to_counter_sample(
+    trace_result, *, sku: SkuFingerprint, kernel_class: str = "profile13",
+    group_id: str = "profile13", candidate_id: str = "profile13",
+    perturbation_pct: float | None = None, op_name: str = "profile13",
+    kernel_family: str = "profile13", static_attrs=None,
+) -> CounterSample:
+    """Use only the duration represented by the counter means, excluding idle gaps."""
+    span = trace_result.get("active_span_ns", trace_result.get("active_window_ns"))
+    if span is None:
+        span = trace_result["end_ns"] - trace_result["start_ns"]
+    if perturbation_pct is None:
+        perturbation_pct = trace_result.get("perturbation_pct")
+    scope = trace_result.get("duration_scope", "active_window")
+    record = normalize_xctrace_summary(
+        trace_result["counters"], op_name=op_name, kernel_family=kernel_family,
+        gpu_us=span / 1000., sample_count=trace_result.get("sample_count", 1),
+        counter_units=trace_result.get("counter_units"), perturbation_pct=perturbation_pct,
+        granularity="whole_graph" if scope == "whole_graph" else "family",
+    )
+    attrs = dict(static_attrs or {}, active_window_ns=span, active_span_ns=span,
+                 whole_graph_span_ns=trace_result.get("whole_graph_span_ns"), duration_scope=scope)
+    return CounterSample("tier1_diagnostic", sku, kernel_class, group_id, candidate_id,
+                         duration_us=record.gpu_us, perturbation_pct=perturbation_pct,
+                         diagnostic_only=True, static_attrs=attrs, record=record)
+
+
+def stage_timestamp_to_counter_sample(
+    *, sku: SkuFingerprint, kernel_class: str, group_id: str, candidate_id: str,
+    start_ticks: int, end_ticks: int, tick_freq_hz: float,
+    pipeline_attrs: Mapping[str, Any] | None = None, perturbation_pct: float | None = None,
+    anchor_drift_pct: float | None = None, raw_us: Sequence[float] = (),
+    diagnostic_only: bool = False, parity_ok: bool | None = None,
+) -> CounterSample:
+    """Convert a pair of stage-boundary GPUTimestamps using the device tick rate."""
+    if (not math.isfinite(tick_freq_hz) or tick_freq_hz <= 0 or type(start_ticks) is not int
+            or type(end_ticks) is not int or end_ticks <= start_ticks):
+        raise ValueError("expected positive finite tick span and frequency")
+    duration_us = (end_ticks - start_ticks) * 1e6 / tick_freq_hz
+    attrs = dict(pipeline_attrs or {})
+    for key, native in (("thread_execution_width", "threadExecutionWidth"),
+                        ("max_total_threads_per_threadgroup", "maxTotalThreadsPerThreadgroup"),
+                        ("static_threadgroup_memory_length", "staticThreadgroupMemoryLength"),
+                        ("dynamic_threadgroup_memory_length", "dynamicThreadgroupMemoryLength")):
+        if native in attrs:
+            attrs.setdefault(key, attrs.pop(native))
+        if attrs.get(key) is not None:
+            attrs[key] = int(attrs[key])
+    return CounterSample(
+        "tier1_diagnostic" if diagnostic_only else "tier0_calibration", sku, kernel_class,
+        group_id, candidate_id, duration_us=duration_us, perturbation_pct=perturbation_pct,
+        anchor_drift_pct=anchor_drift_pct, diagnostic_only=diagnostic_only, static_attrs=attrs,
+        raw_us=tuple(raw_us), parity_ok=parity_ok,
+    )
 
 
 def select_window_size(n_ops: int, uninst_us: float, *, mark_cost_us: float = 3.8,
@@ -572,12 +637,34 @@ def aggregate_dispatch_windows(
             perturbation_pct=worst, **geometry,
         ))
     attributed = math.fsum(totals.values())
+    raw_records = [replace(r, gpu_us=raw_totals[r.kernel_family], perturbation_pct=raw_worst)
+                   for r in records]
     return dict(per_op=per_op, per_family=totals, raw_per_family=raw_totals, records=records,
+                raw_records=raw_records, rescaled=scale != 1.0, rescale_factor=scale,
                 total_ops=total_ops, total_attributed_us=attributed,
                 raw_attributed_us=raw_attributed, baseline_uninst_us=baseline_uninst_us,
                 unattributed_us=max(0., baseline_uninst_us - attributed),
                 max_perturbation_pct=worst, raw_max_perturbation_pct=raw_worst,
                 mean_perturbation_pct=mean_pert)
+
+
+def dispatch_windows_to_counter_samples(
+    report, *, sku: SkuFingerprint, group_id: str, candidate_id: str, use_raw: bool = True,
+    kernel_class: str | None = None, diagnostic_only: bool = True, static_attrs=None,
+) -> list[CounterSample]:
+    """Prefer measured family totals and the maximum observed instrumentation effect."""
+    samples = []
+    for record in report["raw_records" if use_raw else "records"]:
+        diagnostic = diagnostic_only or not use_raw or record.capture_mode == "hot_isolated_invalid"
+        attrs = dict(static_attrs or {}, rescaled=not use_raw and report["rescaled"],
+                     rescale_factor=report["rescale_factor"], use_raw=use_raw)
+        samples.append(CounterSample(
+            "tier1_diagnostic" if diagnostic else "tier0_calibration", sku,
+            kernel_class or record.kernel_family, group_id, candidate_id,
+            duration_us=record.gpu_us, perturbation_pct=record.perturbation_pct,
+            diagnostic_only=diagnostic, static_attrs=attrs, record=record,
+        ))
+    return samples
 
 
 def _submit_sync(session, bucket_m, rcb, **options):
