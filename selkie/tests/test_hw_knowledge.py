@@ -65,32 +65,30 @@ def test_mirrored_hardware_limits(field):
 def test_offline_cuda_import_keeps_auto_on_cpu():
     # Start without the imports or custom probes installed during test collection.
     subprocess.run([sys.executable, "-B", "-c", """
+import ctypes
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 sys.modules["mlx"] = sys.modules["jax"] = None
-sys.modules["torch"] = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
 import selkie.backends.cuda_cute.probe_driver
-from selkie.backends.cuda_cute import nvcc_probe
 from selkie.probe import _DRIVERS
-nvcc_probe.cuda_available = lambda: False
-assert "cuda_cute" not in _DRIVERS
-assert selkie.probe("auto").key.backend == "synthetic"
-assert "cuda_cute" not in _DRIVERS
-sys.modules["torch"].cuda.is_available = lambda: True
-nvcc_probe.nvcc_path = lambda: None
-assert selkie.probe("auto").key.backend == "synthetic"
-assert selkie.resolve_profile("auto").key.backend == "synthetic"
-assert "cuda_cute" not in _DRIVERS
-nvcc_probe.nvcc_path = lambda: "/mock/nvcc"
-nvcc_probe._nvcc_output = lambda compiler: "Cuda compilation tools, release 12.8"
-sys.modules["torch"].cuda.current_device = lambda: 1
-sys.modules["torch"].cuda.get_device_properties = lambda i: SimpleNamespace(major=8, minor=0)
-selkie._register_target("auto")
-assert "cuda_cute" in _DRIVERS
-sys.modules["torch"].cuda.is_available = lambda: False
-assert selkie.probe("auto").key.backend == "synthetic"
-nvcc_probe.cuda_available = lambda: True
-assert selkie._cuda_available()
+with patch.object(ctypes, "CDLL", side_effect=OSError("no driver")):
+    assert not selkie._cuda_available()
+    assert selkie.probe("auto").key.backend == "synthetic"
+    assert selkie.resolve_profile("auto").key.backend == "synthetic"
+    assert "cuda_cute" not in _DRIVERS
+count = 0
+cu = SimpleNamespace(cuInit=lambda flags: 0,
+                     cuDeviceGetCount=lambda out: setattr(out._obj, "value", count))
+with patch.object(ctypes, "CDLL", return_value=cu):
+    selkie._register_target("auto")
+    assert "cuda_cute" not in _DRIVERS
+    count = 1
+    selkie._register_target("auto")
+    assert "cuda_cute" in _DRIVERS
+    count = 0
+    assert selkie.probe("auto").key.backend == "synthetic"
+assert "torch" not in sys.modules
 """], check=True)
 
 

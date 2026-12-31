@@ -805,16 +805,18 @@ def test_live_causal_graph_bindings_with_mock_device(monkeypatch, fault):
 
 
 @pytest.mark.parametrize("where", ["row", "container"])
-@pytest.mark.parametrize("flush", [0, 2048])
+@pytest.mark.parametrize("flush", [None, 0, 2048])
 def test_passive_cupti_after_evidence_merge(where, flush):
     activity = dict(name="proj", gpu_us=1, launch_limiter_pct=45)
     payload = {"activities": [activity]}
     evidence = activity if where == "row" else payload
-    evidence.update(capture_mode="cold_flushed_micro", cache_control="all", per_iter_flush=True,
-                    flush_bytes=flush)
+    evidence.update(capture_mode="cold_flushed_micro", cache_control="all", per_iter_flush=True)
+    if flush is not None:
+        evidence["flush_bytes"] = flush
     row, = capture.parse_cupti_records(payload, manifest={"proj": METADATA})
     assert row.capture_mode == ("cold_flushed_micro" if flush else "hot_isolated_invalid")
-    assert row.per_iter_flush is False
+    assert row.per_iter_flush is bool(flush)
+    assert row.flush_bytes == (flush or 0)
     assert row.launch_limiter_pct is row.mmu_limiter_pct is None
     assert row.expected_ops == METADATA["expected_ops"]
 

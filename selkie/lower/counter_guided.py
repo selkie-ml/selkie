@@ -13,7 +13,8 @@ from ..counters import (CounterAttributionReport, KernelCounterRecord, _capture_
                         _smem_bank_conflict_components, detect_hot_cache_mirage, extract_hw_knowledge,
                         is_occ_collapse, pathology_flags)
 from ..hw_knowledge import HardwareKnowledge
-from ..target import TargetProfile
+from ..target import (PhysicalCalibrationOverlay, SkuFingerprint, SkuFingerprintMismatch,
+                      TargetProfile, apply_tier_b_overlay)
 
 
 class RewriteRuleId(Enum):
@@ -481,10 +482,29 @@ def verify_and_accept_rewrite(
     min_speedup_pct: float = 0.5, min_counter_drop_pct: float = 50.0,
     allow_neutral_timing_for_spill_cleanup: bool = False,
     allowed_removed_ops: Iterable[str] = (),
+    physical_overlay: PhysicalCalibrationOverlay | None = None,
+    before_overlay: PhysicalCalibrationOverlay | None = None,
+    after_overlay: PhysicalCalibrationOverlay | None = None,
+    expected_sku: SkuFingerprint | None = None,
 ) -> VerificationOutcome:
     """Check both captures. Speedup is the percent reduction in whole graph time."""
     if not isfinite(max_perturbation_pct) or max_perturbation_pct < 0:
         raise ValueError("max_perturbation_pct must be nonnegative and finite")
+    profile = hw_or_profile if isinstance(hw_or_profile, TargetProfile) else None
+    if expected_sku is not None and profile is not None:
+        expected_sku.verify_profile(profile)
+    digest = None
+    for overlay in (physical_overlay, before_overlay, after_overlay):
+        if overlay is None:
+            continue
+        if profile is None:
+            raise SkuFingerprintMismatch("physical calibration requires a TargetProfile")
+        hw_or_profile = apply_tier_b_overlay(profile, overlay, expected_sku=expected_sku)
+        if digest is not None and digest != overlay.payload_sha256:
+            raise ValueError("rewrite captures use different physical overlays")
+        digest = overlay.payload_sha256
+        # Pin the driver as well as the geometry across both captures.
+        expected_sku = overlay.sku
     hw = extract_hw_knowledge(hw_or_profile)
     # Hard 2.0% ceiling cannot be relaxed by callers.
     effective_max_pert = min(2.0, max_perturbation_pct)
@@ -495,6 +515,8 @@ def verify_and_accept_rewrite(
         reasons.append("teardown")
 
     reports = (before_report, after_report)
+    if digest and any(r.perturbation_pct is None for report in reports for r in report.records):
+        reasons.append("perturbation_missing")
     perturbation = max((report.perturbation_pct for report in reports), key=abs)
     if not all(abs(report.perturbation_pct) <= effective_max_pert for report in reports):
         reasons.append("perturbation")
@@ -504,7 +526,8 @@ def verify_and_accept_rewrite(
         reasons.append("mirage")
     if any(r.capture_mode != "in_situ_whole_graph" for report in reports for r in report.records):
         reasons.append("whole_graph_capture_required")
-    if before_report.target_sku != after_report.target_sku:
+    requested_sku = profile.key.sku if profile is not None else before_report.target_sku
+    if any(report.target_sku != requested_sku for report in reports):
         reasons.append("target_mismatch")
 
     before_counts = _coverage_counts(before_report.records)
@@ -607,6 +630,7 @@ class CounterGuidedRewriteLoop:
     """
 
     def __init__(self, hw_or_profile: HardwareKnowledge | TargetProfile, **verification_options):
+        self.hw_or_profile = hw_or_profile
         self.hw = extract_hw_knowledge(hw_or_profile)
         self.verification_options = verification_options
         self.state = None
@@ -669,7 +693,7 @@ class CounterGuidedRewriteLoop:
             else:
                 parity, ulp, teardown = evidence
             outcome = verify_and_accept_rewrite(
-                current, after, proposal, self.hw, parity_ok=parity, max_ulp=ulp,
+                current, after, proposal, self.hw_or_profile, parity_ok=parity, max_ulp=ulp,
                 teardown_ok=teardown, **options)
             if outcome.accepted:
                 cleanup = (options.get("allow_neutral_timing_for_spill_cleanup")

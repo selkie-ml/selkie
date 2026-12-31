@@ -297,24 +297,25 @@ if _model_sim is not None:
 
 @cache
 def _register_metal():
+    import sys
+    if sys.platform != "darwin":
+        return
     try:
         from .backends.metal_common.probe_driver import MetalProbeDriver, available
-        if not available():
-            return
     except (ImportError, OSError, RuntimeError):
         return
-    _hardware.register_probe_driver("metal4_nax", MetalProbeDriver)
+    _hardware.register_probe_driver("metal4_nax", MetalProbeDriver, available=available)
     try:
         from .backends.metal3_simdgroup.probe import Metal3ProbeDriver
-        _hardware.register_probe_driver("metal3_simdgroup", Metal3ProbeDriver)
+        _hardware.register_probe_driver("metal3_simdgroup", Metal3ProbeDriver, available=available)
     except (ImportError, OSError, RuntimeError):
         pass
 
 
 def _cuda_available():
     try:
-        from .backends.cuda_cute import CudaProbeDriver
-        return CudaProbeDriver().available()
+        from .backends.cuda_cute.counter_driver import cuda_driver_available
+        return cuda_driver_available()
     except (ImportError, OSError, RuntimeError):
         return False
 
@@ -323,18 +324,30 @@ def _register_cuda():
     if not _cuda_available():
         return False
     from .backends.cuda_cute import CudaProbeDriver
-    _hardware.register_probe_driver("cuda_cute", CudaProbeDriver, available=_cuda_available)
+
+    def driver():
+        probe = CudaProbeDriver()
+        # The default auto mode checks the active framework device in device_key().
+        if getattr(probe, "mode", None) == "auto":
+            probe.mode = "nvcc"
+        return probe
+
+    _hardware.register_probe_driver("cuda_cute", driver, available=_cuda_available)
     return True
 
 
 @cache
 def _register_tpu():
-    try:
-        from .backends.tpu_pallas.probe_driver import TpuProbeDriver, available
-    except (ImportError, OSError, RuntimeError):
-        return
-    _hardware.register_probe_driver("tpu_pallas", TpuProbeDriver,
-                                    available=available)
+    # The live probe module initializes JAX at import time.
+    def driver():
+        from .backends.tpu_pallas.probe_driver import TpuProbeDriver
+        return TpuProbeDriver()
+
+    def available():
+        from .backends.tpu_pallas.probe_driver import available as tpu_available
+        return tpu_available()
+
+    _hardware.register_probe_driver("tpu_pallas", driver, available=available)
 
 
 def _register_target(target):
@@ -451,11 +464,12 @@ def load_counter_trace(path, *, backend="auto", capture_mode="in_situ_whole_grap
 
     if backend == "records":
         raw = parsed if parsed is not None else json.loads(text)
-        if _is_canonical_record(raw):
-            return [KernelCounterRecord.from_dict(raw)]
-        items = raw.get("records", raw) if isinstance(raw, dict) else raw
+        items = [raw] if _is_canonical_record(raw) else raw
+        if isinstance(items, dict):
+            items = items.get("records")
         if not isinstance(items, list):
             raise ValueError("canonical records payload must be a record object or list")
+
         return [KernelCounterRecord.from_dict(item) for item in items]
 
     if backend == "metal4":
@@ -467,10 +481,12 @@ def load_counter_trace(path, *, backend="auto", capture_mode="in_situ_whole_grap
             if (xml_parsed["sample_count"] <= 0 or xml_parsed["start_ns"] is None
                     or xml_parsed["end_ns"] is None or xml_parsed["end_ns"] <= xml_parsed["start_ns"]):
                 raise ValueError("XML trace contains no active GPU counter samples")
-            gpu_us = (xml_parsed["end_ns"] - xml_parsed["start_ns"]) / 1000.0
+            gpu_us = xml_parsed["active_span_ns"] / 1000.0
+            scope = xml_parsed["duration_scope"]
             return [normalize_xctrace_summary(
                 xml_parsed["counters"], op_name=trace_path.stem, kernel_family=trace_path.stem,
-                gpu_us=gpu_us, capture_mode=capture_mode, granularity="whole_graph",
+                gpu_us=gpu_us, capture_mode=capture_mode,
+                granularity="family" if scope == "active_window" else "whole_graph",
                 sample_count=xml_parsed["sample_count"],
                 counter_units=xml_parsed["counter_units"], **options,
             )]
@@ -519,7 +535,7 @@ def load_counter_trace(path, *, backend="auto", capture_mode="in_situ_whole_grap
         raw = parsed if parsed is not None else json.loads(text)
         if isinstance(raw, dict) and "activities" in raw and not any(
                 k in raw for k in ("kernels", "records", "results", "rows")):
-            return parse_cupti_records(raw, capture_mode=capture_mode, **options)
+            return parse_cupti_records(raw, capture_mode=capture_mode, hw_or_profile=hw_or_profile, **options)
         cache_ctrl = _boolean(options.pop(
             "cache_control_all",
             isinstance(raw, dict) and str(raw.get("cache_control", "")).lower() == "all",

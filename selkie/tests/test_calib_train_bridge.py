@@ -343,7 +343,15 @@ def test_parse_validate_fit_and_replay_training(spec, sku, source):
         records = parse_cupti_records(payload, hw_or_profile=profile)
     elif source == "ncu":
         payload = json.dumps({"kernels": [dict(name=k, duration_us=t) for k, t in obs.items()]})
-        records = parse_ncu_json(payload, hw_or_profile=profile)
+        unproven = parse_ncu_json(payload, hw_or_profile=profile)
+        assert all(r.capture_mode == "hot_isolated_invalid" and r.perturbation_pct is None
+                   and not r.per_iter_flush and not r.flush_bytes for r in unproven)
+        accepted, rejected = validate_counter_records(unproven, profile)
+        assert not accepted and len(rejected) == len(obs)
+        records = parse_ncu_json(payload, hw_or_profile=profile, cache_control_all=True,
+                                 perturbation_pct=.5)
+        assert all(r.capture_mode == "cold_flushed_micro" and r.perturbation_pct == .5
+                   and r.per_iter_flush and r.flush_bytes == 2 * profile.cache_bytes for r in records)
     else:
         records = [KernelCounterRecord(k, k, "in_situ_whole_graph", t, vendor="apple") for k, t in obs.items()]
     accepted, rejected = validate_counter_records(records, profile)

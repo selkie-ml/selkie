@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from math import ceil, exp, gcd, isfinite, lcm, log2
+from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
 
@@ -18,8 +19,24 @@ from .hw_knowledge import (CalibrationPoint, EngineLink, EngineSpec, FabricSpec,
                            harmonic_cache_hit_rate, hw_with_runtime_overlay)
 from .schedule import (Runtime, TPU_MAX_VMEM_BYTES, TPU_STAGE_GUARD, load_metal4_overlay,
                        native_runtime as _native_runtime, schedule_arch, validate_runtime_overlay)
-from .target import (CalibrationCoeffs, SYNTHETIC_M5U_PROFILE, TargetProfile,
+from .target import (CalibrationCoeffs, PhysicalCalibrationOverlay, SYNTHETIC_M5U_PROFILE,
+                     SkuFingerprint, TargetProfile, apply_tier_b_overlay, load_physical_overlay,
                      replace_profile_consistent)
+
+
+def _coerce_physical_overlay(overlay, expected_sku=None):
+    if isinstance(overlay, (str, Path)):
+        return load_physical_overlay(overlay, expected_sku=expected_sku)
+    if overlay is not None and not isinstance(overlay, PhysicalCalibrationOverlay):
+        raise TypeError("expected a PhysicalCalibrationOverlay or path")
+    return overlay
+
+
+def _resolve_physical_profile(profile, physical_overlay, expected_sku=None):
+    overlay = _coerce_physical_overlay(physical_overlay, expected_sku)
+    if overlay is not None:
+        profile = apply_tier_b_overlay(profile, overlay, expected_sku=expected_sku)
+    return profile, overlay
 
 
 # Same prior as the analytical coherent fold in TargetProfile._join_model.
@@ -478,10 +495,14 @@ class _StageSequence:
 
 
 @lru_cache(maxsize=16)
-def _prepared_costs(profile, sequence):
+def _prepared_costs(profile, sequence, physical_overlay_sha256="", regime_key=()):
     # Only static hardware and work counts enter this cache. Keep host
     # overlap and round totals outside it, as they vary between invocations.
+    # The caller already applied Tier B. Preserve the remaining pricing inputs
+    # even when two artifacts yield identical hardware rates.
     sim = SelkieSim(profile)
+    sim.physical_overlay_sha256 = physical_overlay_sha256
+    sim._regime_key = regime_key
     # Dataclass equality aliases True, 1 and 1.0. Validate every stage
     # before reusing an equal geometry's price.
     unique = {}
@@ -1329,7 +1350,14 @@ class SelkieSim:
                  metal4_overlay: dict | None = None,
                  moe_prune: str | MoePrunePolicy = "off",
                  split_ogate_parallel_attn: bool = False, sliding_tilem_s16: bool = False,
-                 global_kpref: bool = False):
+                 global_kpref: bool = False,
+                 physical_overlay: PhysicalCalibrationOverlay | str | Path | None = None,
+                 expected_sku: SkuFingerprint | None = None):
+        profile, overlay = _resolve_physical_profile(profile, physical_overlay, expected_sku)
+        self.physical_overlay = overlay
+        self.physical_overlay_sha256 = overlay.payload_sha256 if overlay else ""
+        self._regime_key = tuple((r.kernel_class, r.params) for r in overlay.regimes
+                                 if r.decision in ("enabled", "prediction_only")) if overlay else ()
         if coeffs is not None and coeffs.key != profile.key:
             raise ValueError("calibration and target device keys differ")
         if not isfinite(moe_bytes) or moe_bytes <= 0:
@@ -1546,7 +1574,11 @@ class SelkieSim:
         p, caps = self.profile, self.profile.tpu
         r, w, steps = stage.read_bytes, stage.write_bytes, stage.sequential_steps
         paired = min(r, w)
-        hbm = steps * (2*paired/p.dram_rw_gbs + (r-paired)/p.dram_read_gbs
+        read_gbs = p.dram_read_gbs
+        if stage.family in ("moe_gather", "gqa_paged_decode"):
+            params = dict(dict(self._regime_key).get(stage.family, ()))
+            read_gbs = params.get("bw_gather_read_gbs", read_gbs)
+        hbm = steps * (2*paired/p.dram_rw_gbs + (r-paired)/read_gbs
                        + (w-paired)/p.dram_write_gbs) / 1000
         vmem = steps * stage.vmem_traffic_bytes / (1000 * caps.vmem_gbs)
         ops = steps * _tpu_ops(stage, caps.mxu_dim)
@@ -1573,7 +1605,8 @@ class SelkieSim:
 
     def prepare_tpu_stages(self, stages) -> tuple[TpuStageCost, ...]:
         """Check and price static launch geometries once at plan construction."""
-        return _prepared_costs(self.profile, _StageSequence(tuple(stages)))
+        return _prepared_costs(self.profile, _StageSequence(tuple(stages)),
+                               self.physical_overlay_sha256, self._regime_key)
 
     def simulate_tpu_stages(self, stages, *, ple_host_bytes=0, overlapped_l0_us=0.) -> dict:
         """Sum the prepared device spans and expose only unhidden host latency."""

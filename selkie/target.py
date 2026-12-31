@@ -1,13 +1,18 @@
 """Immutable, JSON-safe hardware measurements. Rates use bytes/ns and TOP/s."""
-from dataclasses import asdict, dataclass, fields, replace
+from collections.abc import Mapping
+from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from functools import lru_cache
 from hashlib import sha256
 from importlib.resources import files
 import json
 from math import ceil, isclose, isfinite, log2, prod
+import os
+from pathlib import Path
+import re
 from statistics import median
+import tempfile
 from types import MappingProxyType
-from typing import Literal
+from typing import Any, Literal
 
 from .hw_knowledge import (CalibrationPoint, ChainLaw, EngineBinding, EngineLink, EngineSpec,
                            FabricSpec, GatherLaw, HardwareKnowledge, HardwareProfile,
@@ -910,3 +915,455 @@ HETEROGENEOUS_PROFILES = MappingProxyType({
     "apple10_cpu_ane": _CPU_ANE_PROFILE,
     "m5_ultra_cpu_ane": _CPU_ANE_PROFILE,
 })
+
+
+# Physical calibration records are independent of the counter capture backends.
+def _digest_json(value):
+    payload = json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return sha256(payload.encode()).hexdigest()
+
+
+def _record_args(cls, data):
+    names = {f.name for f in fields(cls) if f.init}
+    required = {f.name for f in fields(cls) if f.init and f.default is MISSING
+                and f.default_factory is MISSING}
+    if not isinstance(data, Mapping) or not required <= data.keys() <= names:
+        raise ValueError(f"incorrect {cls.__name__} fields")
+    return dict(data)
+
+
+def _sequence(value):
+    if not isinstance(value, (tuple, list)):
+        raise ValueError("expected a sequence")
+    return tuple(value)
+
+
+def _named_values(value):
+    items = value.items() if isinstance(value, Mapping) else _sequence(value)
+    pairs = _pairs(tuple(_sequence(item) for item in items))
+    _strings(*(key for key, _ in pairs))
+    return tuple(sorted(pairs))
+
+
+def _physical_params(value):
+    pairs = _named_values(value)
+    if pairs:
+        _rates(*(v for _, v in pairs))
+    return tuple((k, float(v)) for k, v in pairs)
+
+
+def _json_tree(value, *, freeze):
+    """Copy JSON evidence recursively without coercing keys or nonfinite numbers."""
+    if isinstance(value, Mapping):
+        if any(type(key) is not str for key in value):
+            raise ValueError("expected string JSON keys")
+        result = {key: _json_tree(item, freeze=freeze) for key, item in value.items()}
+        return MappingProxyType(result) if freeze else result
+    if isinstance(value, (tuple, list)):
+        return (tuple if freeze else list)(_json_tree(item, freeze=freeze) for item in value)
+    if value is not None and type(value) not in (str, bool):
+        _numbers(value)
+    return value
+
+
+class SkuFingerprintMismatch(ValueError):
+    """Calibration evidence belongs to a different device or driver."""
+
+
+@dataclass(frozen=True, slots=True)
+class SkuFingerprint(_Record):
+    vendor: str
+    arch: str
+    norm_device_name: str
+    n_cores: int
+    l2_bytes: int
+    driver_major: int
+
+    def __post_init__(self):
+        for value in (self.vendor, self.arch, self.norm_device_name):
+            _strings(value)
+            if value != " ".join(value.lower().split()):
+                raise ValueError("expected lowercase, whitespace-normalized SKU fields")
+        _positive_int(self.n_cores)
+        if any(type(v) is not int or v < 0 for v in (self.l2_bytes, self.driver_major)):
+            raise ValueError("invalid L2 size or driver major")
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "SkuFingerprint":
+        return cls(**_record_args(cls, data))
+
+    @property
+    def device_key_sha256(self) -> str:
+        return _digest_json((self.vendor, self.arch, self.norm_device_name,
+                             self.n_cores, self.l2_bytes, self.driver_major))
+
+    @property
+    def sku_id(self) -> str:
+        label = re.sub("[^a-z0-9]+", "_", f"{self.vendor}_{self.arch}_{self.norm_device_name}")
+        return (f"{label}_{self.n_cores}c_l2-{self.l2_bytes}_d{self.driver_major}_"
+                f"{self.device_key_sha256[:12]}")
+
+    def matches(self, other: "SkuFingerprint") -> bool:
+        return type(other) is SkuFingerprint and self == other
+
+    def verify_profile(self, profile: TargetProfile) -> None:
+        """Check the physical fields available even on a synthetic projection."""
+        projected = SkuFingerprint.from_target_profile(profile)
+        if projected.driver_major and self.driver_major != projected.driver_major:
+            raise SkuFingerprintMismatch("live profile driver major mismatch")
+        # Catalog architecture names and CUDA compilation targets use different spellings.
+        arches = {projected.arch}
+        if projected.arch in NVIDIA_ARCHES:
+            device_arch = "sm_" + projected.arch[2:]
+            arches.add(device_arch)
+            if projected.arch in ("sm90", "sm100", "sm103"):
+                arches.add(device_arch + "a")
+        if (self.arch not in arches
+                or (self.vendor, self.n_cores, self.l2_bytes) !=
+                (projected.vendor, projected.n_cores, projected.l2_bytes)):
+            raise SkuFingerprintMismatch("profile geometry or architecture mismatch")
+        if self.norm_device_name != projected.norm_device_name:
+            # Live devices use descriptive names. Catalog keys, when supplied,
+            # also distinguish equal-geometry memory variants and TPU meshes.
+            name = NVIDIA_SKU_ALIASES.get(self.norm_device_name, self.norm_device_name)
+            target = NVIDIA_SKU_ALIASES.get(projected.norm_device_name, projected.norm_device_name)
+            if name != target and (name in TPU_HARDWARE_PROFILES or name in HARDWARE_PROFILES
+                                   or name in REFERENCE_TARGET_PROFILES or
+                                   (projected.arch in NVIDIA_ARCHES and
+                                    name in _nvidia_table(projected.arch)["profiles"])):
+                raise SkuFingerprintMismatch("catalog SKU mismatch")
+
+    @classmethod
+    def from_target_profile(cls, profile: TargetProfile, *, driver_major: int | None = None,
+                            norm_device_name: str | None = None,
+                            vendor: str | None = None) -> "SkuFingerprint":
+        key = profile.key
+        if driver_major is None:
+            # Native CUDA probes expose cuDriverGetVersion as digits or CUDA-<digits>.
+            version = key.driver.removeprefix("CUDA-")
+            driver_major = int(version) // 1000 if key.backend == "cuda_cute" and version.isdecimal() else 0
+        if vendor is None:
+            if key.arch in NVIDIA_ARCHES or key.backend == "cuda_cute":
+                vendor = "nvidia"
+            elif profile.tpu is not None:
+                vendor = "google"
+            elif key.arch in ("apple9", "apple10"):
+                vendor = "apple"
+            else:
+                vendor = key.backend.lower()
+        if norm_device_name is None:
+            norm_device_name = " ".join(key.sku.lower().split())
+        return cls(vendor, key.arch.lower(), norm_device_name, key.cores,
+                   profile.cache_bytes or 0, driver_major)
+
+
+@dataclass(frozen=True, slots=True)
+class CounterSample:
+    """Tiered evidence. IQR/median is a fraction (0.03 = 3%), p95/median a ratio.
+
+    Perturbation and anchor drift are in percentage points. Opaque records are
+    serialized as JSON evidence without importing their backend record types.
+    """
+    tier: Literal["tier0_calibration", "tier1_diagnostic"]
+    sku: SkuFingerprint
+    kernel_class: str
+    group_id: str
+    candidate_id: str
+    duration_us: float | None = None
+    perturbation_pct: float | None = None
+    anchor_drift_pct: float | None = None
+    iqr_over_median: float | None = None
+    p95_over_median: float | None = None
+    diagnostic_only: bool = False
+    static_attrs: Mapping[str, Any] = field(default_factory=dict)
+    record: Any = None
+    raw_us: tuple[float, ...] = ()
+    parity_ok: bool | None = None
+    schema: str = "selkie.counter_sample.v1"
+
+    def __post_init__(self):
+        _strings(self.schema, self.tier, self.kernel_class, self.group_id, self.candidate_id)
+        if (self.schema != "selkie.counter_sample.v1" or type(self.sku) is not SkuFingerprint
+                or self.tier not in ("tier0_calibration", "tier1_diagnostic")):
+            raise ValueError("invalid counter sample schema, SKU or tier")
+        if (type(self.diagnostic_only) is not bool
+                or self.parity_ok is not None and type(self.parity_ok) is not bool):
+            raise ValueError("expected boolean sample flags")
+        raw = _sequence(self.raw_us)
+        if raw:
+            _rates(*raw)
+        object.__setattr__(self, "raw_us", raw)
+        if self.duration_us is not None:
+            _rates(self.duration_us)
+        for value in (self.perturbation_pct, self.anchor_drift_pct):
+            if value is not None:
+                _numbers(value)
+        for value in (self.iqr_over_median, self.p95_over_median):
+            if value is not None:
+                _numbers(value, lower=0)
+        if not isinstance(self.static_attrs, Mapping):
+            raise ValueError("expected static attribute mapping")
+        object.__setattr__(self, "static_attrs", _json_tree(self.static_attrs, freeze=True))
+        if self.record is not None:
+            data = self.record.to_dict() if hasattr(self.record, "to_dict") else self.record
+            object.__setattr__(self, "record", _json_tree(data, freeze=True))
+
+    def to_dict(self) -> dict[str, Any]:
+        data = {f.name: getattr(self, f.name) for f in fields(self)}
+        data["sku"] = self.sku.to_dict()
+        return _json_tree(data, freeze=False)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "CounterSample":
+        args = _record_args(cls, data)
+        if "schema" not in args:
+            raise ValueError("missing sample schema")
+        args["sku"] = SkuFingerprint.from_dict(args["sku"])
+        return cls(**args)
+
+
+@dataclass(frozen=True, slots=True)
+class RegimeCalibration(_Record):
+    """One kernel class. All errors and regrets are fractions (0.015 = 1.5%)."""
+    kernel_class: str
+    decision: Literal["enabled", "prediction_only", "diagnostic"]
+    params: tuple[tuple[str, float], ...]
+    logo_mape: float | None = None
+    logo_regret: float | None = None
+    n_groups: int = 0
+    n_samples: int = 0
+    logo_smape: float | None = None
+    max_group_regret: float | None = None
+    baseline_logo_regret: float | None = None
+    baseline_logo_smape: float | None = None
+    n_fitted_dof: int = 0
+    pinned_params: tuple[str, ...] = ()
+    fisher_clamped: tuple[str, ...] = ()
+    rejection_reasons: tuple[str, ...] = ()
+    ci90: tuple[tuple[str, tuple[float, float]], ...] = ()
+
+    def __post_init__(self):
+        _strings(self.kernel_class, self.decision)
+        if self.decision not in ("enabled", "prediction_only", "diagnostic"):
+            raise ValueError("invalid regime decision")
+        object.__setattr__(self, "params", _physical_params(self.params))
+        for v in (self.logo_mape, self.logo_regret, self.logo_smape, self.max_group_regret,
+                  self.baseline_logo_regret, self.baseline_logo_smape):
+            if v is not None:
+                _numbers(v, lower=0)
+        if (any(type(n) is not int or n < 0 for n in (self.n_groups, self.n_samples, self.n_fitted_dof))
+                or self.n_groups > self.n_samples or self.n_fitted_dof > len(self.params)):
+            raise ValueError("invalid regime counts")
+        for key in ("pinned_params", "fisher_clamped", "rejection_reasons"):
+            names = _sequence(getattr(self, key))
+            _strings(*names)
+            object.__setattr__(self, key, names)
+        bounds = []
+        for name, interval in _named_values(self.ci90):
+            lo, hi = _sequence(interval)
+            _numbers(lo, hi)
+            if lo > hi or name not in self.params_map():
+                raise ValueError("invalid parameter interval")
+            bounds.append((name, (lo, hi)))
+        object.__setattr__(self, "ci90", tuple(bounds))
+
+    def param(self, name: str, default: float | None = None) -> float | None:
+        return self.params_map().get(name, default)
+
+    def params_map(self) -> dict[str, float]:
+        return dict(self.params)
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**_record_args(cls, data))
+
+
+@dataclass(frozen=True, slots=True)
+class CusumDriftState(_Record):
+    """Persisted drift statistics. A quarantined shift stays outside the sums."""
+    s_pos: float = 0.
+    s_neg: float = 0.
+    n_clean_batches: int = 0
+    suspect_batches: int = 0
+    driver_major: int | None = None
+    status: str = "OK"
+    suspect_z: float = 0.
+
+    def __post_init__(self):
+        _numbers(self.s_pos, self.s_neg, lower=0)
+        _numbers(self.suspect_z)
+        counts = (self.n_clean_batches, self.suspect_batches)
+        if self.driver_major is not None:
+            counts += (self.driver_major,)
+        if any(type(n) is not int or n < 0 for n in counts):
+            raise ValueError("invalid CUSUM counts or driver")
+        if self.status not in ("OK", "SUSPECT_CONTENTION", "REGIME_RECALIBRATE"):
+            raise ValueError("invalid CUSUM status")
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**_record_args(cls, data))
+
+
+_TIER_B_FIELDS = MappingProxyType({
+    "bw_stream_read_gbs": "dram_read_gbs", "bw_write_gbs": "dram_write_gbs",
+    "tau_launch_us": "issue_us", "raw_barrier_us": "serial_drain_us",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class PhysicalCalibrationOverlay:
+    sku: SkuFingerprint
+    tier_b_params: tuple[tuple[str, float], ...]
+    regimes: tuple[RegimeCalibration, ...]
+    accepted: bool
+    rejection_reasons: tuple[str, ...] = ()
+    cusum_state: tuple[tuple[str, Any], ...] = ()
+    created_utc: str = ""
+    schema: str = "selkie.physical_calibration.v1"
+    payload_sha256: str = field(init=False)
+
+    def __post_init__(self):
+        if (self.schema != "selkie.physical_calibration.v1" or type(self.sku) is not SkuFingerprint
+                or type(self.accepted) is not bool or type(self.created_utc) is not str):
+            raise ValueError("invalid physical calibration header")
+        params = _physical_params(self.tier_b_params)
+        if any(k not in _TIER_B_FIELDS for k, _ in params):
+            raise ValueError("unsupported Tier-B parameter")
+        object.__setattr__(self, "tier_b_params", params)
+        regimes = _sequence(self.regimes)
+        if (any(type(r) is not RegimeCalibration for r in regimes)
+                or len({r.kernel_class for r in regimes}) != len(regimes)):
+            raise ValueError("invalid or duplicate regime")
+        object.__setattr__(self, "regimes", regimes)
+        reasons = _sequence(self.rejection_reasons)
+        _strings(*reasons)
+        if self.accepted and reasons:
+            raise ValueError("accepted overlay cannot have rejection reasons")
+        object.__setattr__(self, "rejection_reasons", reasons)
+        state = CusumDriftState.from_dict(dict(_named_values(self.cusum_state)))
+        if state.driver_major is None:
+            state = replace(state, driver_major=self.sku.driver_major)
+        if state.driver_major != self.sku.driver_major:
+            raise SkuFingerprintMismatch("CUSUM driver_major")
+        if self.accepted and state.status != "OK":
+            raise ValueError("cannot accept physical overlay during " + state.status)
+        object.__setattr__(self, "cusum_state", _named_values(state.to_dict()))
+        object.__setattr__(self, "payload_sha256", _digest_json(self._payload()))
+
+    def regime(self, kernel_class: str) -> RegimeCalibration | None:
+        return next((r for r in self.regimes if r.kernel_class == kernel_class), None)
+
+    def tier_b_map(self) -> dict[str, float]:
+        return dict(self.tier_b_params)
+
+    def verify_sku(self, expected_sku: SkuFingerprint) -> None:
+        if not self.sku.matches(expected_sku):
+            raise SkuFingerprintMismatch(f"unexpected physical overlay SKU {self.sku.sku_id}")
+
+    def _payload(self):
+        return dict(schema=self.schema, sku=self.sku.to_dict(),
+                    sku_fingerprint_sha256=self.sku.device_key_sha256,
+                    tier_b_params=self.tier_b_map(), regimes=[r.to_dict() for r in self.regimes],
+                    accepted=self.accepted, rejection_reasons=list(self.rejection_reasons),
+                    cusum_state=dict(self.cusum_state), created_utc=self.created_utc)
+
+    def to_dict(self) -> dict[str, Any]:
+        return self._payload() | {"payload_sha256": self.payload_sha256}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], *, expected_sku: SkuFingerprint | None = None
+                  ) -> "PhysicalCalibrationOverlay":
+        if not isinstance(data, Mapping) or data.get("schema") != "selkie.physical_calibration.v1":
+            raise ValueError("incorrect physical calibration schema")
+        payload = dict(data)
+        digest = payload.pop("payload_sha256", None)
+        args = dict(payload)
+        fingerprint = args.pop("sku_fingerprint_sha256", None)
+        args = _record_args(cls, args)
+        sku = SkuFingerprint.from_dict(args["sku"])
+        if expected_sku is not None and not sku.matches(expected_sku):
+            raise SkuFingerprintMismatch("unexpected physical overlay SKU")
+        if fingerprint != sku.device_key_sha256:
+            raise SkuFingerprintMismatch("sku_fingerprint_sha256")
+        if digest != _digest_json(payload):
+            raise ValueError("physical overlay payload_sha256 mismatch")
+        args["sku"] = sku
+        args["regimes"] = tuple(RegimeCalibration.from_dict(r) for r in _sequence(args["regimes"]))
+        return cls(**args)
+
+
+def _atomic_json(path, data, validate=None):
+    """Sync a complete same-directory file before publishing its directory entry."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False,
+                                         encoding="utf-8") as stream:
+            temp = Path(stream.name)
+            json.dump(data, stream, allow_nan=False, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if validate is not None:
+            validate(temp)
+        temp.replace(path)
+        temp = None
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _reject_constant(value):
+    raise ValueError(f"nonfinite JSON number {value}")
+
+
+def _unique_object(pairs):
+    return dict(_pairs(tuple(pairs)))
+
+
+def load_physical_overlay(path: str | Path, expected_sku: SkuFingerprint | None = None
+                          ) -> PhysicalCalibrationOverlay:
+    with Path(path).expanduser().open(encoding="utf-8") as stream:
+        data = json.load(stream, parse_constant=_reject_constant, object_pairs_hook=_unique_object)
+    return PhysicalCalibrationOverlay.from_dict(data, expected_sku=expected_sku)
+
+
+def save_physical_overlay(overlay: PhysicalCalibrationOverlay, path: str | Path) -> Path:
+    original = Path(path).expanduser().absolute()
+    target = original.resolve()
+    protected = (Path(__file__).resolve().parent / "tables").resolve()
+    # A link can pass through a protected directory and then point back out.
+    # Check the intermediate link destinations as well as the final file.
+    pending, seen = [original], set()
+    while pending:
+        current = pending.pop()
+        for part in (current, *current.parents):
+            if part in seen:
+                continue
+            seen.add(part)
+            resolved = part.resolve()
+            if (resolved.is_relative_to(protected)
+                    or any(("selkie", "tables") in zip(p.parts, p.parts[1:]) for p in (part, resolved))):
+                raise ValueError("Refusing to write physical overlay inside protected selkie/tables/ directory")
+            if part.is_symlink():
+                pending.append(part.parent / part.readlink())
+    _atomic_json(target, overlay.to_dict(), lambda tmp: load_physical_overlay(tmp, expected_sku=overlay.sku))
+    return target
+
+
+def apply_tier_b_overlay(profile: TargetProfile, overlay: PhysicalCalibrationOverlay, *,
+                         expected_sku: SkuFingerprint | None = None) -> TargetProfile:
+    """An explicit live fingerprint may supply a device name absent from a table projection."""
+    if expected_sku is None:
+        expected_sku = SkuFingerprint.from_target_profile(profile, driver_major=overlay.sku.driver_major)
+    overlay.verify_sku(expected_sku)
+    overlay.sku.verify_profile(profile)
+    if not overlay.accepted:
+        raise ValueError("cannot apply rejected physical overlay")
+    edits = {_TIER_B_FIELDS[key]: value for key, value in overlay.tier_b_params}
+    return replace_profile_consistent(profile, **edits)

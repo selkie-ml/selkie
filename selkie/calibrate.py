@@ -1,7 +1,9 @@
 """Offline calibration against independent, positive GPU timings."""
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from hashlib import sha256
+from itertools import product
 import json
 from math import isfinite
 from pathlib import Path
@@ -10,8 +12,11 @@ from typing import Any
 
 import numpy as np
 
+from selkie.counters import validate_counter_batch
 from selkie.sim import SelkieSim
-from selkie.target import CalibrationCoeffs, PhysicsGapAlert
+from selkie.target import (CalibrationCoeffs, CusumDriftState, PhysicalCalibrationOverlay,
+                           PhysicsGapAlert, RegimeCalibration, SkuFingerprint,
+                           SkuFingerprintMismatch, TargetProfile)
 from selkie.train_sim import (TrainingConfig, _resolve_training_betas, canonical_training_family,
                               simulate_training)
 
@@ -397,3 +402,370 @@ def fit_training_hierarchy(profile, observations, *, revision="", ridge=.05) -> 
     return TrainingHierarchyFit(coeffs, revision, float(beta[0]), *effects, float(beta[-1]),
                                 family_betas, float(np.median(offsets)), mape(fitted), loo,
                                 baseline, committed, reason)
+
+
+_HUBER_DELTA = .12
+_STREAM = ("dense_stream", "stream")
+_GATHER = ("gqa_paged_decode", "moe_gather")
+_FUSED = "fused_epilogue_elemwise"
+_QUANT = "quant_gemm_w8a8"
+
+
+def _weights(rows):
+    # Variance of the mean log timing, with timer resolution and structural noise.
+    def variance(row):
+        n = len(row.raw_us)
+        return np.var(np.log(row.raw_us), ddof=1) / n if n > 1 else 0.
+
+    return np.array([1. / (max(variance(row), (.2 / row.duration_us)**2) + .015**2)
+                     for row in rows])
+
+
+def _column(attrs, *names, default=None):
+    def value(row):
+        # Compiler analyses remain nested in TPU envelopes. Explicit workload
+        # counts take precedence over inferred compiler work.
+        for source in (row, row.get("cost_analysis"), row.get("memory_analysis")):
+            if isinstance(source, Mapping):
+                for key in names:
+                    if key in source:
+                        return source[key]
+        return default
+
+    values = [value(row) for row in attrs]
+    if any(type(v) not in (int, float) or not isfinite(v) or v < 0 for v in values):
+        raise ValueError(f"missing or invalid physical attribute {names[0]}")
+    return np.asarray(values, dtype=float)
+
+
+class _PhysicalModel:
+    """A maximum of competing pipes followed by additive terms, all in µs.
+
+    Each column is work multiplied by a unit cost, or divided by a rate.
+    The first 'pipes' terms overlap each other and the fixed memory floor.
+    """
+
+    def __init__(self, specs, fixed, *, pipes=0, floor=0., baseline=None):
+        names, columns, powers, prior, sigma, lower, upper = zip(*specs)
+        self.names = names
+        self.work = np.stack(columns, axis=-1)
+        self.powers = np.array(powers)
+        self.prior = np.array(prior, dtype=float)
+        self.precision = 1. / np.square(sigma)
+        self.lo = np.log(lower / self.prior)
+        self.hi = np.log(upper / self.prior)
+        self.fixed, self.pipes, self.floor = fixed, pipes, floor
+        self.baseline = self.predict(self.prior) if baseline is None else baseline
+
+    def predict(self, theta, *, jacobian=False):
+        terms = self.work * np.power(theta, self.powers)[..., None, :]
+        pred = self.fixed + terms[..., self.pipes:].sum(axis=-1)
+        if self.pipes:
+            overlap = terms[..., :self.pipes]
+            peak = np.maximum(self.floor, overlap.max(axis=-1))
+            pred = pred + peak
+            if jacobian:
+                # Choose a single subgradient at exact ties.
+                winner = np.argmax(overlap, axis=-1)
+                overlap *= (winner[..., None] == np.arange(self.pipes)) & (overlap >= peak[..., None])
+        if not np.all(np.isfinite(pred) & (pred > 0)):
+            raise ValueError("invalid predicted physical duration")
+        if jacobian:
+            return pred, terms * self.powers / pred[..., None]
+        return pred
+
+
+def _tier_b_priors(profile):
+    return dict(bw_stream_read_gbs=profile.dram_read_gbs, bw_write_gbs=profile.dram_write_gbs,
+                tau_launch_us=profile.issue_us, raw_barrier_us=profile.serial_drain_us)
+
+
+def _traffic(attrs):
+    # XLA's "bytes accessed" is a total. Never add output traffic twice.
+    rows = []
+    for row in attrs:
+        cost = row.get("cost_analysis")
+        if isinstance(cost, Mapping) and not row.keys() & {"read_bytes", "shape_bytes", "bytes", "stream_bytes"}:
+            total = cost.get("bytes accessed", cost.get("bytes_accessed"))
+            if total is not None and not cost.keys() & {"read_bytes", "shape_bytes", "bytes", "stream_bytes"}:
+                write = row.get("write_bytes", cost.get("write_bytes", 0))
+                if type(total) not in (int, float) or type(write) not in (int, float):
+                    raise ValueError("invalid compiler byte counts")
+                row = dict(row, read_bytes=total - write)
+        rows.append(row)
+    read = _column(rows, "read_bytes", "shape_bytes", "bytes", "stream_bytes", default=0.)
+    write = _column(attrs, "write_bytes", default=0.)
+    return read, write
+
+
+def _stream_model(attrs, profile):
+    read, write = _traffic(attrs)
+    launches = _column(attrs, "launches", default=0.)
+    barriers = _column(attrs, "barriers", default=0.)
+    priors = _tier_b_priors(profile)
+    specs = []
+    for (key, prior), work, power in zip(priors.items(), (read/1000, write/1000, launches, barriers),
+                                         (-1, -1, 1, 1)):
+        sigma, lo, hi = (.15, .55, 1.05) if power < 0 else (.45, .25, 4.)
+        specs.append((key, work, power, prior, sigma, lo * prior, hi * prior))
+    return _PhysicalModel(specs, 0.)
+
+
+def _regime_model(kind, attrs, tier_b, profile):
+    if kind in _STREAM:
+        return _stream_model(attrs, profile)
+    bw = tier_b["bw_stream_read_gbs"]
+    waves = _column(attrs, "waves", default=1.)
+    launches = _column(attrs, "launches", default=1.)
+    # Tier B stores the two profile fields separately. A dependent launch
+    # pays both issue and RAW drain, as in the live decode measurements.
+    fixed = launches * (tier_b["tau_launch_us"] + tier_b["raw_barrier_us"])
+    if kind in _GATHER:
+        size = _column(attrs, "kv_bytes", "gather_bytes", "read_bytes", "bytes") / 1000
+        blocks = waves * _column(attrs, "ctx_per_split", default=0.) / 1000
+        merge = _column(attrs, "partial_rw_bytes", default=0.) / (1000 * (profile.cache_gbs or bw))
+        stock = size / profile.dram_read_gbs + merge + launches * profile.issue_us
+        # The live decode envelope permits multi-wave tails beyond 4 x 1.5 µs.
+        return _PhysicalModel([
+            ("bw_gather_read_gbs", size, -1, .55*bw, .60, .15*bw, 1.05*bw),
+            ("tau_kv_block_ns", blocks, 1, 100., .45, 5., 1000.),
+            ("tau_cta_wave_us", waves, 1, 1.5, .45, .05, 25.),
+        ], fixed + merge, pipes=2, baseline=stock)
+
+    read, write = _traffic(attrs)
+    memory = (read / bw + write / tier_b["bw_write_gbs"]) / 1000
+    wave = ("tau_cta_wave_us", waves, 1, 1.5, .45, .375, 6.)
+    if kind == _FUSED:
+        return _PhysicalModel([("eta_stream_bw", memory, -1, 1., .15, .55, 1.05), wave], fixed)
+    if kind not in (_QUANT, "dense_gemm"):
+        raise ValueError(f"unsupported physical regime {kind!r}")
+    prefix = "s8" if kind == _QUANT else "bf16"
+    peak = max((rate for key, rate in profile.matrix_tops if key.startswith(prefix)),
+               default=profile.alu_f32_tops)
+    ops = _column(attrs, "ops", "flops", "matrix_ops", "expected_ops", default=0.) / 1e6
+    matrix = ("eta_matrix_tops", ops, -1, peak, .15, .55*peak, 1.05*peak)
+    if kind == _QUANT:
+        unpack = _column(attrs, "elems", "elements", "unpack_elems") / 1000
+        dma = _column(attrs, "dma_count", "dma_transfers", "tiles", default=0.) / 1000
+        return _PhysicalModel([
+            matrix, ("vpu_unpack_ns_per_elem", unpack, 1, .01, .45, .0025, .04),
+            ("tau_dma_ns", dma, 1, 100., .45, 25., 400.),
+        ], fixed, pipes=2, floor=memory)
+    return _PhysicalModel([matrix, wave], fixed, pipes=1, floor=memory)
+
+
+def predict_regime_us(regime: RegimeCalibration, static_attrs, tier_b_params,
+                      base_profile: TargetProfile) -> float:
+    """Predict one candidate using the same byte, work and launch units as fitting.
+
+    Gather uses kv_bytes, waves, ctx_per_split, launches and partial_rw_bytes.
+    Streams use shape_bytes or read_bytes and optional write_bytes. GEMMs use
+    ops, and W8A8 additionally uses elems and dma_count. Decode launch latency
+    includes both the issue (tau_launch_us) and drain (raw_barrier_us) fields.
+    """
+    tier_b = _tier_b_priors(base_profile) | dict(tier_b_params)
+    model = _regime_model(regime.kernel_class, [static_attrs], tier_b, base_profile)
+    params = tier_b if regime.kernel_class in _STREAM else regime.params_map()
+    theta = np.array([params.get(k, v) for k, v in zip(model.names, model.prior)])
+    return float(model.predict(theta)[0])
+
+
+def _map_search(model, log_y, weights, active):
+    """Multi-start projected Huber MAP in log coordinates."""
+    dim = len(model.names)
+    if not active:
+        return np.zeros(dim)
+    lo, hi = model.lo[list(active)], model.hi[list(active)]
+    precision = model.precision[list(active)]
+    basis = np.eye(dim)[list(active)]
+
+    def theta(u):
+        return model.prior * np.exp(u @ basis)
+
+    def objective(u):
+        r = np.abs(np.log(model.predict(theta(u))) - log_y)
+        clipped = np.minimum(r, _HUBER_DELTA)
+        return ((clipped * (r - .5 * clipped)) @ weights
+                + .5 * np.sum(precision * u**2, axis=-1))
+
+    # Keep a start per rate slice so each side of a roofline can compete.
+    axes = [np.unique(np.r_[np.linspace(a, b, n), 0.])
+            for a, b, n in zip(lo, hi, (7, 14, 10))]
+    grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(len(axes[0]), -1, len(active))
+    starts = np.arange(len(grid))
+    u = grid[starts, objective(grid).argmin(axis=1)]
+
+    def choose(points):
+        candidates = np.clip(points, lo, hi)
+        return candidates[starts, objective(candidates).argmin(axis=1)]
+
+    # Diagonals include constant log(bandwidth) + log(block time) at a kink.
+    directions = np.array(list(product((0, -1, 1), repeat=len(active))))
+    for level in range(10):
+        steps = directions * (.32 * .5**level)
+        for _ in range(3):
+            updated = choose(u[:, None, :] + steps)
+            if np.array_equal(updated, u):
+                break
+            u = updated
+
+    scales = np.array([1., .5, .25, .125, .03125, 0.])[None, :, None]
+    for _ in range(12):
+        pred, jac = model.predict(theta(u), jacobian=True)
+        jac = jac[..., list(active)]
+        residual = np.log(pred) - log_y
+        effective = weights * _HUBER_DELTA / np.maximum(np.abs(residual), _HUBER_DELTA)
+        jt = (jac * effective[..., None]).swapaxes(-1, -2)
+        hessian = jt @ jac + np.diag(precision + 1e-6)
+        gradient = (jt @ residual[..., None])[..., 0] + precision * u
+        step = np.linalg.solve(hessian, gradient[..., None])[..., 0]
+        updated = choose(u[:, None, :] - scales * step[:, None, :])
+        change = np.max(np.abs(updated - u))
+        u = updated
+        if change < 1e-8:
+            break
+    return u[objective(u).argmin()] @ basis
+
+
+def _fit_physical(model, rows, pinned=()):
+    log_y = np.log([row.duration_us for row in rows])
+    weights = _weights(rows)
+    n = len(rows)
+    cap = 0 if n < 3 else 1 if n < 8 else min(3, n // 3)
+
+    def information(theta):
+        pred, jac = model.predict(theta, jacobian=True)
+        r = np.log(pred) - log_y
+        effective = weights * _HUBER_DELTA / np.maximum(np.abs(r), _HUBER_DELTA)
+        return effective @ (jac**2)
+
+    active = [i for i, name in enumerate(model.names) if name not in pinned]
+    if len(active) > cap:
+        fisher = information(model.prior)
+        active = sorted(sorted(active, key=lambda i: -fisher[i])[:cap])
+    clamped = set()
+    while True:
+        u = _map_search(model, log_y, weights, active)
+        theta = model.prior * np.exp(u)
+        weak = np.flatnonzero(information(theta) < .25 * model.precision)
+        clamped.update(weak)
+        remaining = [i for i in active if i not in clamped]
+        if remaining == active:
+            break
+        active = remaining
+    return (dict(zip(model.names, theta.tolist())),
+            tuple(k for i, k in enumerate(model.names) if i not in active),
+            tuple(k for i, k in enumerate(model.names) if i in clamped))
+
+
+def _fit_stream(rows, profile):
+    if not rows:
+        return _tier_b_priors(profile), None
+    model = _stream_model([r.static_attrs for r in rows], profile)
+    read, write, launches, barriers = model.work.T
+    pinned = set()
+    ratios = np.divide(write, read, out=np.full_like(read, np.inf), where=read > 0)
+    if not np.any(write) or not np.any(read) or ratios.max() <= ratios.min() or ratios.max() < 3*ratios.min():
+        pinned.add("bw_write_gbs")
+    if not np.ptp(launches):
+        pinned.add("tau_launch_us")
+    if not np.ptp(barriers):
+        pinned.add("raw_barrier_us")
+    params, _, _ = _fit_physical(model, rows, pinned)
+    pred = model.predict(np.array(list(params.values())))
+    return params, float(np.mean(np.abs(pred / [r.duration_us for r in rows] - 1)))
+
+
+def _logo_metrics(obs, stock, cv, groups):
+    def metrics(pred):
+        smape = float(np.mean(2 * np.abs(pred - obs) / (pred + obs)))
+        regrets = []
+        for ids in groups:
+            chosen = ids[np.argmin(pred[ids])]
+            regrets.append(obs[chosen] / obs[ids].min() - 1.)
+        return smape, float(np.mean(regrets)), float(max(regrets))
+
+    baseline, before, worst_before = metrics(stock)
+    smape, regret, worst = metrics(cv)
+    delta = regret - before
+    safe = delta <= .002 and worst <= max(worst_before, .05)
+    gain = delta <= -.005 or (baseline > 0 and (smape - baseline) / baseline <= -.02)
+    if safe and gain:
+        decision = "enabled"
+    elif smape < baseline:
+        decision = "prediction_only"
+    else:
+        decision = "diagnostic"
+    return dict(decision=decision, logo_mape=float(np.mean(np.abs(cv / obs - 1.))),
+                logo_regret=regret, logo_smape=smape, max_group_regret=worst,
+                baseline_logo_regret=before, baseline_logo_smape=baseline,
+                rejection_reasons=("LOGO_CV_REJECTED",) if decision == "diagnostic" else ())
+
+
+def _fit_regime(kind, rows, tier_b, stream_rows, profile):
+    groups = defaultdict(list)
+    for index, row in enumerate(rows):
+        groups[row.group_id].append(index)
+
+    def build(subset, rates):
+        return _regime_model(kind, [row.static_attrs for row in subset], rates, profile)
+
+    model = build(rows, tier_b)
+    params, pinned, clamped = _fit_physical(model, rows)
+    result = dict(decision="diagnostic", rejection_reasons=("INSUFFICIENT_GROUPS",))
+    if len(groups) >= 4:
+        cv = np.empty(len(rows))
+        stock = np.empty_like(cv)
+        for group, indices in groups.items():
+            # Remove held evidence before priors, grid construction, Fisher
+            # selection, search and polish. Never tune a fold on its answers.
+            train = [row for row in rows if row.group_id != group]
+            streams = [row for row in stream_rows if row.group_id != group]
+            rates = tier_b if len(streams) == len(stream_rows) else _fit_stream(streams, profile)[0]
+            fitted, _, _ = _fit_physical(build(train, rates), train)
+            held = build([rows[i] for i in indices], rates)
+            cv[indices] = held.predict(np.array([fitted[k] for k in held.names]))
+            stock[indices] = held.baseline
+        obs = np.array([row.duration_us for row in rows])
+        result = _logo_metrics(obs, stock, cv, list(groups.values()))
+    return RegimeCalibration(kernel_class=kind, params=params, n_groups=len(groups),
+                             n_samples=len(rows), n_fitted_dof=len(params) - len(pinned),
+                             pinned_params=pinned, fisher_clamped=clamped, **result)
+
+
+class PhysicalCalibrator:
+    """Fit one SKU from training evidence only. Keep unseen holdouts outside fit."""
+
+    def fit(self, samples, sku: SkuFingerprint, base_profile: TargetProfile, *, cusum_state=None,
+            require_measured_perturbation=True) -> PhysicalCalibrationOverlay:
+        samples = tuple(samples)
+        if any(not sku.matches(row.sku) for row in samples):
+            raise SkuFingerprintMismatch("counter sample SKU mismatch")
+        validation = validate_counter_batch(samples, expected_sku=sku,
+                                            require_measured_perturbation=require_measured_perturbation)
+        state = cusum_state.to_dict() if isinstance(cusum_state, CusumDriftState) else dict(cusum_state or ())
+        reasons = validation.rejection_reasons
+        drift = CusumDriftState.from_dict(state)
+        if drift.status != "OK":
+            reasons += (drift.status,)
+        if reasons:
+            return PhysicalCalibrationOverlay(sku, (), (), False, reasons, state)
+
+        sku.verify_profile(base_profile)
+        by_class = defaultdict(list)
+        streams = []
+        for row in samples:
+            if row.kernel_class in _STREAM:
+                streams.append(row)
+            else:
+                by_class[row.kernel_class].append(row)
+        # Fused timings include independent wave costs and cannot set global rates.
+        tier_b, stream_mape = _fit_stream(streams, base_profile)
+        regimes = tuple(_fit_regime(kind, rows, tier_b, streams, base_profile)
+                        for kind, rows in sorted(by_class.items()))
+        reasons = []
+        if stream_mape is not None and stream_mape > .03:
+            reasons.append("DENSE_STREAM_MAPE")
+        if any(r.decision == "diagnostic" for r in regimes):
+            reasons.append("LOGO_CV_REJECTED")
+        return PhysicalCalibrationOverlay(sku, tier_b, regimes, not reasons, tuple(reasons), state)

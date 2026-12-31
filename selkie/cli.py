@@ -17,6 +17,7 @@ from ._audit import reserved_identifier, reserved_in_batch
 from .registry import DEFAULT_REGISTRY
 from .contracts import VerificationError
 from .models import build_model_spec, qwen4_speculative_pair
+from .target import SkuFingerprintMismatch, apply_tier_b_overlay, load_physical_overlay
 from .verifier import verify_static_isolation, verify_speculative_pair
 
 
@@ -132,22 +133,144 @@ def _model_spec(args):
         ) from error
 
 
+def _offline_profile(target, sku=None):
+    """Resolve catalog targets without falling through to a probe driver."""
+    from .model_sim import EXTENDED_HARDWARE_PROFILES, resolve_profile
+    from .target import NVIDIA_SKU_ALIASES
+
+    def unknown(name):
+        raise ValueError(f"unknown offline target {name!r}")
+
+    if target == "auto":
+        if sku is None:
+            raise ValueError("a sample SKU or an explicit --target is required")
+        target = sku.norm_device_name
+        if target not in EXTENDED_HARDWARE_PROFILES:
+            # Live names can differ from catalog labels. Require unique geometry
+            # after deduplicating documented aliases.
+            matches = []
+            for name, profile in EXTENDED_HARDWARE_PROFILES.items():
+                if name in NVIDIA_SKU_ALIASES:
+                    continue
+                try:
+                    sku.verify_profile(profile)
+                except SkuFingerprintMismatch:
+                    continue
+                matches.append(name)
+            if len(matches) != 1:
+                raise SkuFingerprintMismatch("cannot infer a unique offline profile, specify --target")
+            target = matches[0]
+    profile = resolve_profile(target, probe_fn=unknown)
+    if sku is not None:
+        sku.verify_profile(profile)
+        name = sku.norm_device_name
+        if (name in EXTENDED_HARDWARE_PROFILES and
+                NVIDIA_SKU_ALIASES.get(name, name) != NVIDIA_SKU_ALIASES.get(profile.key.sku, profile.key.sku)):
+            raise SkuFingerprintMismatch("requested target differs from the catalog SKU")
+    return profile
+
+
+def _calibration_input(path, *, json_lines):
+    from .target import _reject_constant, _unique_object
+
+    text = path.expanduser().read_text(encoding="utf-8")
+
+    def parse(data):
+        return json.loads(data, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+
+    try:
+        return parse(text)
+    except json.JSONDecodeError:
+        if not json_lines:
+            raise
+        return [parse(line) for line in text.splitlines() if line.strip()]
+
+
+def _calibrate(args):
+    from .calibrate import PhysicalCalibrator
+    from .target import CounterSample, PhysicalCalibrationOverlay, SkuFingerprint, save_physical_overlay
+
+    if not args.validate_only and args.out is None:
+        raise ValueError("--out is required unless --validate-only is set")
+    if args.from_counters and not args.require_measured_perturbation:
+        raise ValueError("--allow-unmeasured-perturbation requires --from-receipts")
+    data = _calibration_input(args.from_counters or args.from_receipts, json_lines=bool(args.from_counters))
+    if (args.from_receipts and isinstance(data, dict)
+            and data.get("schema") == "selkie.physical_calibration.v1"):
+        overlay = PhysicalCalibrationOverlay.from_dict(data)
+        if args.target != "auto":
+            _offline_profile(args.target, overlay.sku)
+    else:
+        batch_sku = None
+        if isinstance(data, dict):
+            if data.get("schema") == "selkie.counter_sample.v1":
+                data = [data]
+            elif "samples" in data and "schema" not in data:
+                if (data.get("diagnostic_only", False) is not False
+                        or data.get("tier", "tier0_calibration") != "tier0_calibration"):
+                    raise ValueError("diagnostic batch cannot be calibrated")
+                if "sku" in data:
+                    batch_sku = SkuFingerprint.from_dict(data["sku"])
+                data = data["samples"]
+            else:
+                raise ValueError("unrecognized calibration input schema")
+        if not isinstance(data, list) or not data or not all(isinstance(row, dict) for row in data):
+            raise ValueError("expected a nonempty batch of counter samples")
+        if any("sku" not in row for row in data):
+            if batch_sku is None:
+                if args.target == "auto" or any("sku" in row for row in data):
+                    raise ValueError("samples need a consistent SKU or an explicit --target")
+                batch_sku = SkuFingerprint.from_target_profile(
+                    _offline_profile(args.target), driver_major=args.driver_major or 0)
+            data = [{"sku": batch_sku.to_dict(), **row} for row in data]
+        samples = [CounterSample.from_dict(row) for row in data]
+        sku = batch_sku or samples[0].sku
+        profile = _offline_profile(args.target, sku)
+        overlay = PhysicalCalibrator().fit(
+            samples, sku, profile, require_measured_perturbation=args.require_measured_perturbation)
+    if args.driver_major is not None and args.driver_major != overlay.sku.driver_major:
+        raise SkuFingerprintMismatch("driver major mismatch")
+    if overlay.accepted and not args.validate_only:
+        save_physical_overlay(overlay, args.out)
+    if args.json:
+        _json(overlay.to_dict())
+    elif overlay.accepted:
+        print(f"Accepted {overlay.sku.sku_id}  SHA-256 {overlay.payload_sha256}")
+    else:
+        print("Rejected " + ", ".join(overlay.rejection_reasons))
+    return 0 if overlay.accepted else 1
+
+
+def _simulation_target(args):
+    from .model_sim import resolve_profile
+
+    if args.physical_overlay is None:
+        return resolve_profile(args.target, probe_fn=_probe_fn()), None
+    overlay = load_physical_overlay(args.physical_overlay)
+    return _offline_profile(args.target, overlay.sku), overlay
+
+
 def _simulate(args):
-    from .model_sim import OP_FAMILIES, resolve_profile, simulate_model
+    from .model_sim import OP_FAMILIES, simulate_model
 
     if args.command == "sim":
         if args.platform:
+            if args.physical_overlay is not None:
+                raise ValueError("--platform cannot be combined with --physical-overlay")
             return _simulate_platform(args)
         if args.phase == "prefill" or args.promotion is not None:
             raise ValueError("Prefill and FP16 promotion require --platform")
     spec, extrapolate = _model_spec(args)
-    profile = resolve_profile(args.target, probe_fn=_probe_fn())
+    profile, physical = _simulation_target(args)
     options = dict(m=args.m, ctx=args.ctx, e_l=args.el, codec_override=args.codec,
                    kv_codec_override=args.kv_codec)
     if args.command == "sensitivity":
+        if physical is not None:
+            profile = apply_tier_b_overlay(profile, physical, expected_sku=physical.sku)
         return _sensitivity(args, spec, profile, options)
     start = time.perf_counter_ns()
-    report = simulate_model(spec, profile, allow_extrapolation=extrapolate, **options)
+    report = simulate_model(spec, profile, allow_extrapolation=extrapolate, physical_overlay=physical,
+                            expected_sku=physical.sku if physical else None, **options)
     elapsed_us = (time.perf_counter_ns() - start) / 1000
     if args.json:
         return _json(report.to_dict())
@@ -178,7 +301,6 @@ def _training_config(args):
 def _train_sim(args):
     from .autodiff import build_training_graph
     from .lower.sharding import default_interconnect, solve_sharding
-    from .model_sim import resolve_profile
     from .target import CalibrationCoeffs
     from .train_sim import auto_tune_training, simulate_training
 
@@ -198,17 +320,19 @@ def _train_sim(args):
             payload = cal_box["updated_coeffs"]
         coeffs = CalibrationCoeffs.from_dict(payload)
     spec = build_model_spec(args.model)
-    profile = resolve_profile(args.target, probe_fn=_probe_fn())
+    profile, physical = _simulation_target(args)
     link = default_interconnect(profile, args.chips)
+    calibration = dict(physical_overlay=physical, expected_sku=physical.sku) if physical else {}
     if args.auto_tune:
         options = {"remat_policies": (args.remat,)} if args.remat else {}
-        reports = auto_tune_training(spec, profile, cfg, interconnect=link, coeffs=coeffs, **options)
-    elif link.chips > 1 and coeffs is None:
+        reports = auto_tune_training(spec, profile, cfg, interconnect=link, coeffs=coeffs,
+                                     **calibration, **options)
+    elif link.chips > 1 and coeffs is None and physical is None:
         graph = build_training_graph(spec, batch_size=cfg.batch_size, seq_len=cfg.seq_len,
                                      loss=cfg.loss, opt=cfg.opt)
         reports = solve_sharding(graph, profile, cfg, link, top_k=1, remat_policy=cfg.remat_policy)
     else:
-        reports = (simulate_training(spec, profile, cfg, interconnect=link, coeffs=coeffs),)
+        reports = (simulate_training(spec, profile, cfg, interconnect=link, coeffs=coeffs, **calibration),)
     if not reports:
         raise ValueError("No training plan fits the memory budget for this chip count")
     if args.json:
@@ -303,7 +427,11 @@ def _optimize(args):
         from .optimize import optimize as opt_fn
     spec, _ = _model_spec(args)
     cap = None if args.max_ram_gib is None else int(round(args.max_ram_gib * _GIB))
-    result = opt_fn(spec, args.target, max_ram_bytes=cap, allow_bounded_reassoc=args.allow_bounded,
+    target = args.target
+    if args.physical_overlay is not None:
+        profile, physical = _simulation_target(args)
+        target = apply_tier_b_overlay(profile, physical, expected_sku=physical.sku)
+    result = opt_fn(spec, target, max_ram_bytes=cap, allow_bounded_reassoc=args.allow_bounded,
                     top_k=args.top_k, m=args.m, ctx=args.ctx, e_l=args.el,
                     allow_codec_search=not args.no_codec_search)
     default_m = args.m or spec.max_verify_m
@@ -867,6 +995,7 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
         ("train-sim", _train_sim, "Estimate training step time and peak memory"),
         ("sensitivity", _simulate, "Compare hardware and model changes"),
         ("optimize", _optimize, "Search schedules and report the Pareto frontier"),
+        ("calibrate", _calibrate, "Fit or validate a physical calibration overlay offline"),
         ("probe", _probe, "Inspect a device or list synthetic hardware profiles"),
         ("hw-detect", _hw_detect, "Detect hardware and estimate sustained performance"),
         ("profile", _profile, "Attribute hardware counters, calibrate physics residuals and diagnose rewrites"),
@@ -896,7 +1025,23 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
             cmd.add_argument("--no-cache", action="store_true", help="Disable profile cache reads and writes")
             continue
         device = cmd.add_mutually_exclusive_group()
-        device.add_argument("--target", default="auto", help="Hardware profile or probe driver (default auto)")
+        device.add_argument("--target", default="auto",
+                            help="Offline hardware profile (default infer from samples)" if name == "calibrate"
+                            else "Hardware profile or probe driver (default auto)")
+        if name == "calibrate":
+            source = cmd.add_mutually_exclusive_group(required=True)
+            source.add_argument("--from-counters", type=Path, help="CounterSample JSON or JSONL")
+            source.add_argument("--from-receipts", type=Path, help="Physical overlay or sample batch JSON")
+            cmd.add_argument("--out", type=Path, help="Destination for accepted overlays")
+            cmd.add_argument("--validate-only", action="store_true", help="Report without writing a file")
+            cmd.add_argument("--driver-major", type=int, help="Require this driver or supply it for missing SKUs")
+            perturbation = cmd.add_mutually_exclusive_group()
+            perturbation.add_argument("--require-measured-perturbation", action="store_true", default=True)
+            perturbation.add_argument("--allow-unmeasured-perturbation", action="store_false",
+                                      dest="require_measured_perturbation", help="Receipt replay only")
+            continue
+        if name in {"sim", "train-sim", "sensitivity", "optimize"}:
+            cmd.add_argument("--physical-overlay", type=Path, help="Accepted SKU-specific calibration JSON")
         if name in {"probe", "sim"}:
             device.add_argument("--platform", help="Offline heterogeneous profile, e.g. apple10_cpu_ane")
         if name == "sim":
@@ -974,8 +1119,9 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
         return 1
     except (ValueError, TypeError, KeyError, PermissionError, OSError, ImportError,
             RuntimeError, OverflowError, ET.ParseError, json.JSONDecodeError) as error:
+        message = f"SkuFingerprintMismatch: {error}" if isinstance(error, SkuFingerprintMismatch) else str(error)
         if args.json:
-            _json({"error": str(error)})
+            _json({"error": message})
         else:
-            print(f"{parser.prog} {args.command} failed — {error}", file=sys.stderr)
+            print(f"{parser.prog} {args.command} failed — {message}", file=sys.stderr)
         return 1
