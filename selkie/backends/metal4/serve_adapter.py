@@ -48,9 +48,28 @@ class _MetalEngine(LogitsEngine):
         self._native = None
 
 
+class _HFQ4MetalEngine(_MetalEngine):
+    def _logits(self, prompt_ids, cancel_event):
+        if cancel_event.is_set():
+            return
+        native = self._native
+        episode = native.open_episode(max_batch=1, max_len=self.info.max_model_len)
+        try:
+            result = episode.prefill(prompt_ids, capture_logits=True, cancel_event=cancel_event)
+            if result is None:
+                return
+            while not cancel_event.is_set():
+                token = yield result.logits[0]
+                if cancel_event.is_set():
+                    break
+                result = episode.step_ar(token, capture_logits=True)
+        finally:
+            episode.close()
+
+
 def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
                         served_model_name=None, tokenizer=None):
-    """Load indexed Qwen4 weights and use the native autoregressive path."""
+    """Serve native affine Q4 checkpoints or indexed Qwen4 weights."""
     checks = BackendChecks("metal4", "Metal 4", _host())
     codec = {"auto": "q4_g64", "q4": "q4_g64"}.get(quant, quant)
     if codec not in ("bf16", "q4_g64"):
@@ -63,28 +82,39 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
             "or `selkie serve demo --backend echo` for CPU testing.")
     directory = Path(model_path)
     raw = checks.config(directory)
-    with checks.require("cannot read the model layout in config.json", "a qwen4* checkpoint",
-                        "Use a Qwen4 checkpoint with a valid text configuration."):
+    from .hf_q4_engine import is_hf_q4_checkpoint
+
+    with checks.require("cannot read the model layout in config.json", "a qwen4* or affine Q4 checkpoint",
+                        "Use a Qwen4 or affine 4-bit (group size 64) Qwen3/Qwen2/Llama checkpoint."):
         config = raw.get("text_config", raw)
         family = config.get("model_type", raw.get("model_type"))
-        if not isinstance(family, str) or not family.startswith("qwen4"):
-            raise checks.error(f"found model_type={family!r} in config.json", "a qwen4* checkpoint",
-                               "Select a Qwen4 model directory.")
-        limit = min(4096, config.get("max_len", 4096), config.get("max_position_embeddings", 4096))
+        hf_q4 = is_hf_q4_checkpoint(raw)
+        if hf_q4 and codec != "q4_g64":
+            raise checks.error(
+                f"does not support --quant {quant} for affine Q4 checkpoints",
+                "--quant auto, q4 or q4_g64",
+                "Use --quant auto or --quant q4 for affine 4-bit checkpoints.")
+        if not hf_q4 and (not isinstance(family, str) or not family.startswith("qwen4")):
+            raise checks.error(
+                f"found model_type={family!r} in config.json", "a qwen4* checkpoint",
+                "Select a Qwen4 model directory or an affine 4-bit (group size 64) Qwen3/Qwen2/Llama checkpoint.")
+        limit = min(4096, config.get("max_position_embeddings", 4096))
+        if not hf_q4:
+            limit = min(limit, config.get("max_len", 4096))
         checks.model_len(max_model_len, limit)
-    index = directory / "model.safetensors.index.json"
-    if not index.is_file():
-        raise checks.error(f"cannot find {index}", index.name,
-                           "Restore the Qwen4 safetensors index and all matching text shards.")
     install = "Run `uv pip install 'selkie-ml[metal]'`."
-    with checks.require("cannot find MLX", "mlx", install):
-        if importlib.util.find_spec("mlx") is None:
-            raise ModuleNotFoundError("Missing mlx")
+    if not hf_q4:
+        index = directory / "model.safetensors.index.json"
+        if not index.is_file():
+            raise checks.error(f"cannot find {index}", index.name,
+                               "Restore the Qwen4 safetensors index and all matching text shards.")
+        with checks.require("cannot find MLX", "mlx", install):
+            if importlib.util.find_spec("mlx") is None:
+                raise ModuleNotFoundError("Missing mlx")
     with checks.require("extension unavailable", "a working Metal 4 device and native extension",
                         "Use macOS 26+ with Metal 4 and run `xcode-select --install`. "
                         "For shader version errors, run `export SELKIE_METAL_LANG_VERSION=4.0` and retry."):
         from .build_ext import load_metal4_ext
-        from .qwen4_plan import Qwen4NativeMetal4Engine, load_qwen4_native_weights
 
         ext = load_metal4_ext()
         if not ext.device_info()["supports_metal4"]:
@@ -93,12 +123,25 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
             raise RuntimeError("Metal 4 device is quarantined")
     if tokenizer is None:
         tokenizer = checks.tokenizer(directory)
+    if hf_q4:
+        with checks.require(f"cannot load affine Q4 weights from {directory}",
+                            "safetensors weights matching config.json",
+                            "Check that all checkpoint safetensors shards are present and intact."):
+            from .hf_q4_engine import HFQ4Metal4Engine, load_hf_q4_weights
+
+            weights = load_hf_q4_weights(directory, ext=ext)
+            checks.vocabulary(tokenizer, weights.config.vocab_size)
+            native = HFQ4Metal4Engine(weights, ext=ext, max_batch=1, max_seq_len=max_model_len)
+            return _HFQ4MetalEngine(tokenizer, model_path, native, quant=codec,
+                                    max_model_len=max_model_len, served_model_name=served_model_name)
     # The weight reader otherwise treats a broken MLX install as a NumPy fallback.
     with checks.require("cannot load MLX", "mlx.core", install):
         importlib.import_module("mlx.core")
     with checks.require(f"cannot load Qwen4 weights from {directory}",
                         "model.safetensors.index.json and matching safetensors shards",
                         "Check that all Qwen4 text shards listed in the index are present and intact."):
+        from .qwen4_plan import Qwen4NativeMetal4Engine, load_qwen4_native_weights
+
         weights = load_qwen4_native_weights(directory, ext=ext, codec=codec)
         checks.vocabulary(tokenizer, weights.config.vocab)
         native = Qwen4NativeMetal4Engine(weights, ext=ext)
