@@ -78,3 +78,24 @@ def load_tpu_v1(profile_or_arch: TargetProfile | str) -> TpuScheduleTable:
             and caps.mosaic_limit_bytes <= table.max_vmem_limit_bytes,
             "TPU profile disagrees with overlay")
     return table
+
+
+def resolve_vmem_limit(target: TargetProfile | str = "v6e", override_bytes: int | None = None) -> int:
+    """Resolve the exclusive Mosaic limit independently of any kernel reservation."""
+    if isinstance(target, str):
+        arch = target.removeprefix("tpu_")
+        family, sep, count = arch.rpartition("_")
+        if sep and count.isdecimal() and int(count) > 0:
+            arch = family
+        table = _table(arch)
+        cap = table.max_vmem_limit_bytes
+    else:
+        if not isinstance(target, TargetProfile) or target.tpu is None:
+            raise ValueError("expected a TPU target")
+        table = _table(schedule_arch(target))
+        cap = min(table.max_vmem_limit_bytes, target.tpu.mosaic_limit_bytes)
+    if override_bytes is None:
+        return min(table.default_vmem_limit_bytes, cap)
+    if type(override_bytes) is not int or not 0 < override_bytes <= cap:
+        raise ValueError(f"VMEM limit must be a positive integer <= {cap} bytes")
+    return override_bytes

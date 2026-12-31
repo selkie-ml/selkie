@@ -9,7 +9,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from ....algebra.layout import check_memory_bounds, tpu_dense_vmem_bytes
-from ....lower.tpu_schedule import load_tpu_v1
+from ....lower.tpu_schedule import load_tpu_v1, resolve_vmem_limit
 from .primitives import tile_size
 
 
@@ -95,7 +95,7 @@ def _int_dot(a, w):
     )
 
 
-def _split_dot(a, w, rows, split_k, interpret):
+def _split_dot(a, w, rows, split_k, interpret, arch):
     """Each split owns one plane of partial sums and reduces K in VMEM."""
     if w.ndim == 4:
         nt, kt, tk, tn = w.shape
@@ -123,6 +123,7 @@ def _split_dot(a, w, rows, split_k, interpret):
         out_shape=jax.ShapeDtypeStruct((split_k, a.shape[0], nt*tn), jnp.int32),
         scratch_shapes=(pltpu.VMEM((rows, tn), jnp.int32),), interpret=interpret,
         compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=resolve_vmem_limit(arch),
             dimension_semantics=("parallel", "parallel", "parallel", "arbitrary")),
     )(a, w)
     return jnp.sum(partials, axis=0, dtype=jnp.int32)
@@ -174,7 +175,7 @@ def _resolve_tiles(m, n, k, fused, arch, tile_m, tile_n, tile_k, split_k, vmem_b
             or rows % 8 or tn % 128 or tk % 128):
         raise ValueError("expected positive (8,128,128)-aligned dense TPU tiles")
     actual = tpu_dense_vmem_bytes(rows, tn, tk, k, split_k, scaled=scaled, fused=fused)
-    check_memory_bounds(actual, configured=table.max_vmem_limit_bytes, reservation=vmem_budget)
+    check_memory_bounds(actual, configured=resolve_vmem_limit(arch), reservation=vmem_budget)
     return rows, tn, tk
 
 
@@ -261,7 +262,7 @@ def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interp
     a = jnp.pad(jnp.asarray(x, jnp.float32 if fused and split_k == 1 else jnp.int8),
                 ((0, mp-m), (0, kp-k)))
     if split_k > 1:
-        result = _split_dot(a, w, rows, split_k, interpret)[:m, :n]
+        result = _split_dot(a, w, rows, split_k, interpret, arch)[:m, :n]
         if scaled:
             sx = jnp.asarray(x_scale, jnp.float32)[:, None]
             sw = jnp.asarray(weight_scale, jnp.float32)
@@ -314,7 +315,9 @@ def w8a8_dense(x, weight, x_scale=None, weight_scale=None, *, arch="v6e", interp
         out_specs=pl.BlockSpec((rows, tn), lambda i, j, p: (i, j)),
         out_shape=jax.ShapeDtypeStruct((mp, npad), jnp.float32 if scaled else jnp.int32),
         scratch_shapes=tuple(scratch), interpret=interpret,
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel", "arbitrary")),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=resolve_vmem_limit(arch),
+            dimension_semantics=("parallel", "parallel", "arbitrary")),
     )(*operands)
     return result[:m, :n]
 
