@@ -15,7 +15,27 @@ def _checkpoint_shape(directory, max_model_len, checks=None):
     from .real_model import MODELS
 
     checks = checks or BackendChecks("rocm_hip", "ROCm HIP")
-    config = checks.config(directory)
+    config = checks.config(directory).copy()
+    # Normalize all explicit theta values before matching the fixed kernel shapes.
+    thetas = [config.pop("rope_theta", None)]
+    for key in ("rope_parameters", "rope_scaling"):
+        rope = config.get(key)
+        if rope is not None:
+            if not isinstance(rope, dict):
+                raise ValueError(f"Expected an object for {key}")
+            if key == "rope_parameters" and any(
+                rope.get(field, "default") not in ("default", "base") for field in ("rope_type", "type")
+            ):
+                raise ValueError("Unsupported rope_parameters scaling")
+            thetas.append(rope.get("rope_theta"))
+    for value in thetas:
+        if value is not None:
+            if type(value) not in (int, float) or not 0 < value < float("inf"):
+                raise ValueError("Invalid rope_theta")
+            if "rope_theta" in config and value != config["rope_theta"]:
+                raise ValueError("Conflicting rope_theta values")
+            config["rope_theta"] = value
+
     matches = []
     for name, shape in MODELS.items():
         family = "qwen3_moe" if shape.experts else "qwen3" if shape.qk_norm else "llama"

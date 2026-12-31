@@ -875,6 +875,11 @@ class Episode:
         self.capacity, self.prompt_len, self.vocab = capacity, prompt_len, vocab
         self.graph = None
         self.closed = False
+        self._closing = False
+        self._device_wiped = False
+        self._device_quarantined = False
+        self._host_wiped = False
+        self._host_busy = False
         self.splits = min(capacity, max(16, min(128, _ceil(capacity, 64))))
         t, d, f = prompt_len, cfg.width, cfg.ffn
         q, kv = cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim
@@ -888,22 +893,56 @@ class Episode:
         self.size = sum(_ceil(size, 256)*256 for size in sizes.values())
         self.host_size = max(8 + t*4, vocab*4)
         with ExitStack() as stack:
-            self.base = p = driver.alloc(self.size, stack)
-            self.host = driver.pinned(self.host_size, stack)
+            self._device_stack = stack.enter_context(ExitStack())
+            self._host_stack = stack.enter_context(ExitStack())
+            self.owner = stack.enter_context(ExitStack())
+            self.base = p = driver.alloc(self.size, self._device_stack)
+            self.host = driver.pinned(self.host_size, self._host_stack)
             self.buf = {}
             for name, size in sizes.items():
                 self.buf[name] = p
                 p += _ceil(size, 256)*256
-            stack.callback(ct.memset, self.host, 0, self.host_size)
-            stack.callback(driver.wipe, self.base, self.size)
-            self.owner = stack.pop_all()
+            stack.pop_all()
+
+    def _zero_host_if_quiescent(self):
+        if not self._host_busy and self.host:
+            ct.memset(self.host, 0, self.host_size)
+            self._host_wiped = True
 
     def close(self):
         with self.driver.lock:
-            if not self.closed:
+            if self.closed:
+                return
+            self._closing = True
+            try:
                 self.driver.bind()
-                self.closed = True
+                if not self._device_wiped:
+                    try:
+                        self.driver.wipe(self.base, self.size)
+                    except BaseException:
+                        self._device_quarantined = True
+                        raise
+                    self._device_wiped = True
+                    self._device_quarantined = False
+                    # A successful wipe synchronized all pending host transfers.
+                    self._host_busy = False
                 self.owner.close()
+            except BaseException as error:
+                try:
+                    self._zero_host_if_quiescent()
+                except BaseException as host_error:
+                    raise error from host_error
+                raise
+
+            self._zero_host_if_quiescent()
+            # ExitStack consumes its callbacks even when a free raises.
+            try:
+                self._host_stack.close()
+            finally:
+                try:
+                    self._device_stack.close()
+                finally:
+                    self.closed = True
 
     def _linear(self, name: str, x: int, y: int, t: int, n: int, k: int, *, residual=False):
         w, d, b = self.weights, self.driver, self.buf
@@ -994,7 +1033,7 @@ class Episode:
             raise ValueError("token outside the checkpoint vocabulary")
         d, b = self.driver, self.buf
         with d.lock:
-            if self.closed:
+            if self.closed or self._closing:
                 raise RuntimeError("episode is closed")
             d.bind()
             if cancel is not None and cancel.is_set():
@@ -1003,6 +1042,7 @@ class Episode:
                 self.graph = d.capture(lambda: self._run(1), self.owner)
             slot = (ct.c_int32 * 2).from_address(self.host)
             slot[0], slot[1] = int(ids[0]), start
+            self._host_busy = True
             d.write(b["slot"], self.host, 8)
             if t > 1:
                 dst = self.host + 8
@@ -1014,6 +1054,8 @@ class Episode:
                 return None
             if greedy:
                 d.read(self.host, b["token"], 4)
+                self._host_busy = False
                 return ct.c_int32.from_address(self.host).value
             d.read(self.host, b["logits"], self.vocab*4)
+            self._host_busy = False
             return np.ctypeslib.as_array((ct.c_float*self.vocab).from_address(self.host)).copy()
