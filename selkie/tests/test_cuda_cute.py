@@ -21,7 +21,7 @@ from selkie.tests.graphs import stencil_block
 
 from selkie import numeric
 from selkie.lower import sku_planner as planner
-from selkie.models import build_model_spec, sparse_decoder, llama3_8b, qwen4_35b_a3b
+from selkie.models import sparse_decoder, llama3_8b, qwen4_35b_a3b
 from selkie.sim import SelkieSim
 from selkie.target import ProbeMeasurement, TargetProfile, detect_cache_knee
 from .test_dag_acyclic import _imports
@@ -139,10 +139,10 @@ def test_nvidia_table(sku):
     ("qwen3_30b_a3b", 16.39), ("qwen4_35b_a3b", 18.54),
 ])
 @pytest.mark.parametrize("sku", SKUS)
-def test_nvidia_model_admission(name, gib, sku):
+def test_nvidia_model_admission(name, gib, sku, reference_model):
     profile = planner.nvidia_profile_from_table(sku)
     options = {"codec": "q4_g64"} if name == "llama3_8b" else {}
-    spec = build_model_spec(name, max_len=4096, **options)
+    spec = reference_model(name, max_len=4096, **options)
     if sku == T4 and gib > .9 * SKUS[T4][0]:
         with pytest.raises(ValueError, match="OOM"):
             planner.plan_model_on_sku(profile, spec, ctx=4096, m=4)
@@ -878,7 +878,7 @@ def test_replay_cuda_measurements(sku, version):
         replay((replace(rows[0], checksum=0), *rows[1:]))
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def physical_round():
     from selkie.lower.plan import lower
     from selkie.schedule import Schedule

@@ -450,16 +450,18 @@ def _measure(run, samples):
     run()
     start_gc = gc.get_stats()[2]["collections"]
     times, fallbacks = [], 0
-    for _ in range(samples):
+    for i in range(samples):
         start = perf_counter_ns()
         exposure, fusion = run()
         times.append((perf_counter_ns() - start) / 1e6)
         fallbacks += int(getattr(exposure, "used_fallback", False))
         fallbacks += int(getattr(fusion, "used_fallback", False))
-        del exposure, fusion
+        if i + 1 < samples:
+            del exposure, fusion
     gen2 = gc.get_stats()[2]["collections"] - start_gc
     times.sort()
-    return median(times), times[math.ceil(.99 * samples)-1], times[-1], gen2, fallbacks
+    stats = median(times), times[math.ceil(.99 * samples)-1], times[-1], gen2, fallbacks
+    return stats, exposure, fusion
 
 
 def _bench_model(spec, samples, minimum_templates):
@@ -483,8 +485,10 @@ def _bench_model(spec, samples, minimum_templates):
         for root in roots:
             root.append(root)
         assert all(gc.is_tracked(x) for x in roots)
-        gc.collect()
-        expected, stock = reference()
+        # Check parity against the final timed reference, outside the timer.
+        # Release all graphs before the next path's GC and warmup.
+        ref_n, flat_n, expanded_n = samples
+        ref_stats, expected, stock = _measure(reference, ref_n)
         trial, partition = templates()
         expanded, materialized = templates(True)
         assert partition.region_labels == _labels(stock)
@@ -496,12 +500,10 @@ def _bench_model(spec, samples, minimum_templates):
         assert not leaks
         table, witnesses = trial.table, trial.witness_count
         del expected, stock, trial, partition, expanded, materialized
-        runs = (("reference", reference), ("flat", templates), ("expanded", lambda: templates(True)))
-        for (name, run), n in zip(runs, samples, strict=True):
-            mid, tail, worst, gen2, fallbacks = _measure(run, n)
-            if name == "reference":
-                baseline = mid
-            speedup = baseline / mid
+
+        def report(name, n, stats):
+            mid, tail, worst, gen2, fallbacks = stats
+            speedup = ref_stats[0] / mid
             print(f"{heap} {name} {n} {mid:.3f} {tail:.3f} {worst:.3f} {speedup:.2f}x "
                   f"{table.template_count} {table.key_count} {witnesses} {leaks} {fallbacks} {gen2}",
                   flush=True)
@@ -510,6 +512,10 @@ def _bench_model(spec, samples, minimum_templates):
                 # The full verifier runs even for dropped visits. Its allocations
                 # may collect generation 2, so test the observed end-to-end tail.
                 assert speedup >= 4 and tail < 2 * mid
+
+        report("reference", ref_n, ref_stats)
+        report("flat", flat_n, _measure(templates, flat_n)[0])
+        report("expanded", expanded_n, _measure(lambda: templates(True), expanded_n)[0])
 
 
 def _benchmarks(samples):

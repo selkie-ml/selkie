@@ -14,47 +14,36 @@ def _sim_mix_up(raw, msg, low, w, *, live, rows_cap, count, stride, row_batch, z
     """Exact lane/warp FP32 simulation of ms_mix_up for any row_batch."""
     d = raw.shape[-1]
     out = raw.copy()
-    groups_z = count
-    for gz in range(groups_z):
-        p = 3 if groups_z == 1 else gz
-        for gx in range((d + 7) // 8):
-            for warp in range(8):
-                col = gx * 8 + warp
-                if col >= d:
-                    continue
-                # Load per-lane weight slice once across row_batch rows.
-                for gy in range((rows_cap + row_batch - 1) // row_batch):
-                    row_base = gy * row_batch
-                    if row_base >= live:
-                        continue
-                    w4 = np.empty((32, 4), dtype=np.float32)
-                    for lane in range(32):
-                        k = (lane & 15) * 4
-                        fg_sel = lane // 16
-                        w4[lane] = w[p * 2 + fg_sel, col, k:k + 4]
-                    for i in range(row_batch):
-                        r = row_base + i
-                        if r >= live:
-                            break
-                        row = gz * stride + r
-                        sx = np.float32(0.0)
-                        sy = np.float32(0.0)
-                        for lane in range(32):
-                            k = (lane & 15) * 4
-                            a4 = low[row, k:k + 4]
-                            u = np.float32(
-                                np.float32(np.float32(a4[0] * w4[lane, 0]) + np.float32(a4[1] * w4[lane, 1]))
-                                + np.float32(np.float32(a4[2] * w4[lane, 2]) + np.float32(a4[3] * w4[lane, 3]))
-                            )
-                            if lane < 16:
-                                sx = np.float32(sx + u)
-                            else:
-                                sy = np.float32(sy + u)
-                        fx = np.float32(np.tanh(sx))
-                        fy = np.float32(np.tanh(sy))
+    for gz in range(count):
+        p = 3 if count == 1 else gz
+        # Each half-warp reads the same 16 groups of four inputs, with
+        # separate weights for the two gates. Batch only independent products.
+        weights = w[2 * p:2 * p + 2].reshape(2, d, 16, 4)
+        for base in range(0, rows_cap, row_batch):
+            if base >= live:
+                break
+            n = min(row_batch, live - base)
+            start = gz * stride + base
+            inputs = low[start:start + n].reshape(n, 1, 1, 16, 4)
+            products = inputs * weights
+            lanes = ((products[..., 0] + products[..., 1])
+                     + (products[..., 2] + products[..., 3]))
+            # Preserve the FP32 left fold from +0, including signed zero.
+            sums = np.zeros((n, 2, d), dtype=np.float32)
+            for lane in range(16):
+                sums += lanes[..., lane]
+            for i in range(n):
+                row = start + i
+                for gx in range((d + 7) // 8):
+                    for warp in range(8):
+                        col = gx * 8 + warp
+                        if col >= d:
+                            continue
+                        fx = np.float32(np.tanh(sums[i, 0, col]))
+                        fy = np.float32(np.tanh(sums[i, 1, col]))
                         out[row, col] = np.float32(
                             np.float32(np.float32(np.float32(1.0) - fx) * out[row, col])
-                            + np.float32(fy * msg[(z_msg + p) * stride + r, col])
+                            + np.float32(fy * msg[(z_msg + p) * stride + base + i, col])
                         )
     return out
 
