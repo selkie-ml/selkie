@@ -325,8 +325,13 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(exc.status, exc.envelope())
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 raise
-            except Exception:
-                error = _RequestError("Generation failed", status=500).envelope()
+            except Exception as exc:
+                detail = " ".join(str(exc).split())
+                if len(detail) > 1024:
+                    detail = detail[:1021] + "..."
+                message = (f"Generation failed: {detail}"
+                           if detail else f"Generation failed ({type(exc).__name__})")
+                error = _RequestError(message, status=500).envelope()
                 if self.streaming:
                     self._sse(error)
                     self._sse(None)

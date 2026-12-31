@@ -47,7 +47,7 @@ def _plan(cores):
 def _native(cores):
     # Specialize a private copy of the shared timing translation unit.
     source = _NATIVE
-    for token, value in (("((4 << 16) + 1)", "((3 << 16) + 2)"),
+    for token, value in (("static_cast<MTLLanguageVersion>((4u << 16) + minor)", "(MTLLanguageVersion)((3 << 16) + 2)"),
                          ("constexpr int cores = 80;", f"constexpr int cores = {cores};")):
         if source.count(token) != 1:
             raise RuntimeError("Shared native timing ABI changed")

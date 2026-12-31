@@ -366,9 +366,12 @@ _NATIVE = r"""
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 namespace m = mlx::core;
 using Buffer = id<MTLBuffer>;
@@ -393,13 +396,67 @@ extern "C" int run(const char *source, Trial *cases, int count, const float *see
         enc.synchronize();
         auto device = (__bridge id<MTLDevice>)m::metal::device(stream.device).mtl_device();
         id<MTLCommandQueue> queue = [device newCommandQueue];
-        MTLCompileOptions *options = [MTLCompileOptions new];
-        options.languageVersion = (MTLLanguageVersion)((4 << 16) + 1);
-        options.mathMode = MTLMathModeSafe;
+        NSString *ns_source = [NSString stringWithUTF8String:source];
+        check(ns_source != nil, @"MSL source is not valid UTF-8");
+        static std::mutex lang_mu;
+        static std::unordered_map<uint64_t, uint32_t> lang_cache;
+        const char *env_lang = std::getenv("SELKIE_METAL_LANG_VERSION");
+        int env_mode = -1;
+        if (env_lang && env_lang[0] && std::strcmp(env_lang, "auto") != 0) {
+            if (std::strcmp(env_lang, "4.0") == 0) env_mode = 0;
+            else if (std::strcmp(env_lang, "4.1") == 0) env_mode = 1;
+            else throw std::invalid_argument("SELKIE_METAL_LANG_VERSION must be 'auto', '4.0', or '4.1'");
+        }
+        auto try_compile = [&](uint32_t minor, std::string &err_out) -> id<MTLLibrary> {
+            MTLCompileOptions *options = [MTLCompileOptions new];
+            options.languageVersion = static_cast<MTLLanguageVersion>((4u << 16) + minor);
+            options.mathMode = MTLMathModeSafe;
+            NSError *lib_error = nil;
+            @try {
+                auto out = [device newLibraryWithSource:ns_source options:options error:&lib_error];
+                if (!out) {
+                    const char *msg = lib_error && lib_error.description ? lib_error.description.UTF8String : nullptr;
+                    err_out = msg && msg[0] ? msg : "unknown error";
+                }
+                return out;
+            } @catch (NSException *exc) {
+                const char *msg = exc.description ? exc.description.UTF8String : nullptr;
+                err_out = msg && msg[0] ? msg : "Objective-C exception";
+                return nil;
+            }
+        };
+        auto label = [](uint32_t minor) { return minor == 0u ? "MSL 4.0" : "MSL 4.1"; };
         NSError *error = nil;
-        auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source]
-                                        options:options error:&error];
-        check(lib != nil, error.description);
+        id<MTLLibrary> lib = nil;
+        if (env_mode == 0 || env_mode == 1) {
+            std::string compile_err;
+            lib = try_compile(static_cast<uint32_t>(env_mode), compile_err);
+            if (!lib) throw std::runtime_error(std::string(label(static_cast<uint32_t>(env_mode))) + " compilation failed: " + compile_err);
+        } else {
+            uint32_t primary;
+            {
+                std::lock_guard<std::mutex> lock(lang_mu);
+                auto it = lang_cache.find(device.registryID);
+                primary = it != lang_cache.end() ? it->second : ([device supportsFamily:(MTLGPUFamily)1010] ? 1u : 0u);
+            }
+            const uint32_t fallback = primary == 1u ? 0u : 1u;
+            std::string primary_err;
+            lib = try_compile(primary, primary_err);
+            if (lib) {
+                std::lock_guard<std::mutex> lock(lang_mu);
+                lang_cache[device.registryID] = primary;
+            } else {
+                std::string fallback_err;
+                lib = try_compile(fallback, fallback_err);
+                if (lib) {
+                    std::lock_guard<std::mutex> lock(lang_mu);
+                    lang_cache[device.registryID] = fallback;
+                } else {
+                    throw std::runtime_error(std::string(label(primary)) + " compilation failed: " + primary_err +
+                                             " (fallback " + label(fallback) + " failed: " + fallback_err + ")");
+                }
+            }
+        }
         NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipes = [NSMutableDictionary new];
         for (NSString *name in lib.functionNames) {
             auto ps = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&error];

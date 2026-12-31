@@ -526,3 +526,31 @@ def test_checkpoint_selection(tmp_path):
     _write(tmp_path, "config.json", dict(config, model_type="unsupported"))
     with pytest.raises(ValueError, match="checkpoint"):
         hip._checkpoint_shape(tmp_path, 128)
+
+
+def test_http_500_surfaces_actionable_detail():
+    class Failing(EchoServeEngine):
+        def __init__(self, msg):
+            super().__init__("test")
+            self._msg = msg
+
+        def generate(self, request, cancel_event=None):
+            raise RuntimeError(self._msg)
+
+    with _running(Failing("MSL 4.1 compilation failed:\n  language version unsupported")) as client:
+        err = client(TEXT, BODY, status=500)
+        assert err["error"]["type"] == "server_error"
+        assert "MSL 4.1 compilation failed: language version unsupported" in err["error"]["message"]
+        conn = client.connect()
+        try:
+            conn.request("POST", CHAT, json.dumps(dict(model="test", messages=MESSAGES, stream=True)))
+            raw = conn.getresponse().read().decode()
+            assert "MSL 4.1 compilation failed: language version unsupported" in raw
+            assert "data: [DONE]" in raw
+        finally:
+            conn.close()
+
+    with _running(Failing("x" * 2000)) as client:
+        msg = client(TEXT, BODY, status=500)["error"]["message"]
+        assert msg.startswith("Generation failed: ") and msg.endswith("...")
+        assert len(msg) <= len("Generation failed: ") + 1024

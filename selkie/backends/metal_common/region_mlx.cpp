@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -101,19 +103,75 @@ PyObject* counts(PyObject*, PyObject*) {
 
 // Parsing and pipeline creation run with the GIL during graph construction.
 // Only immutable pipelines survive the graph. No array goes into this cache.
+id<MTLLibrary> compile_msl_library(id<MTLDevice> device, const std::string& name,
+                                   const std::string& source) {
+    static std::mutex lang_mu;
+    static std::unordered_map<uint64_t, uint32_t> lang_cache;
+    NSString* ns_source = [NSString stringWithUTF8String:source.c_str()];
+    check(ns_source != nil, name + " compilation: MSL source is not valid UTF-8");
+    const char* raw = std::getenv("SELKIE_METAL_LANG_VERSION");
+    int env_mode = -1;
+    if (raw && raw[0] && std::strcmp(raw, "auto") != 0) {
+        if (std::strcmp(raw, "4.0") == 0) env_mode = 0;
+        else if (std::strcmp(raw, "4.1") == 0) env_mode = 1;
+        else throw std::invalid_argument("SELKIE_METAL_LANG_VERSION must be 'auto', '4.0', or '4.1'");
+    }
+    auto attempt = [&](uint32_t minor, std::string& err_out) -> id<MTLLibrary> {
+        MTLCompileOptions* o = [MTLCompileOptions new];
+        o.languageVersion = static_cast<MTLLanguageVersion>((4u << 16) + minor);
+        o.mathMode = MTLMathModeSafe;
+        NSError* error = nil;
+        @try {
+            auto lib = [device newLibraryWithSource:ns_source options:o error:&error];
+            if (!lib) {
+                const char* msg = error && error.description ? error.description.UTF8String : nullptr;
+                err_out = msg && msg[0] ? msg : "unknown error";
+            }
+            return lib;
+        } @catch (NSException* exc) {
+            const char* msg = exc.description ? exc.description.UTF8String : nullptr;
+            err_out = msg && msg[0] ? msg : "Objective-C exception";
+            return nil;
+        }
+    };
+    auto label = [](uint32_t minor) { return minor == 0u ? "MSL 4.0" : "MSL 4.1"; };
+    if (env_mode == 0 || env_mode == 1) {
+        const uint32_t minor = static_cast<uint32_t>(env_mode);
+        std::string err;
+        if (auto lib = attempt(minor, err)) return lib;
+        throw std::runtime_error(name + " " + label(minor) + " compilation: " + err);
+    }
+    uint32_t primary;
+    {
+        std::lock_guard<std::mutex> lock(lang_mu);
+        auto it = lang_cache.find(device.registryID);
+        primary = it != lang_cache.end() ? it->second : ([device supportsFamily:(MTLGPUFamily)1010] ? 1u : 0u);
+    }
+    const uint32_t fallback = primary == 1u ? 0u : 1u;
+    std::string primary_err;
+    if (auto lib = attempt(primary, primary_err)) {
+        std::lock_guard<std::mutex> lock(lang_mu);
+        lang_cache[device.registryID] = primary;
+        return lib;
+    }
+    std::string fallback_err;
+    if (auto lib = attempt(fallback, fallback_err)) {
+        std::lock_guard<std::mutex> lock(lang_mu);
+        lang_cache[device.registryID] = fallback;
+        return lib;
+    }
+    throw std::runtime_error(name + " " + label(primary) + " compilation: " + primary_err +
+                             " (fallback " + label(fallback) + " failed: " + fallback_err + ")");
+}
+
 PSO pipeline(m::Stream stream, const std::string& name, const std::string& source) {
     auto& dev = m::metal::device(stream.device);
     auto device = (__bridge id<MTLDevice>)dev.mtl_device();
     static std::map<std::tuple<uint64_t, std::string, std::string>, PSO> cache;
     auto key = std::make_tuple(device.registryID, name, source);
     if (auto it = cache.find(key); it != cache.end()) return it->second;
-    MTLCompileOptions* o = [MTLCompileOptions new];
-    o.languageVersion = (MTLLanguageVersion)((4 << 16) + 1);
-    o.mathMode = MTLMathModeSafe;
     NSError* error = nil;
-    auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()]
-                                    options:o error:&error];
-    if (!lib) throw std::runtime_error(name + " compilation: " + error.description.UTF8String);
+    auto lib = compile_msl_library(device, name, source);
     auto fun = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
     check(fun != nil, "missing MSL function " + name);
     PSO pso = [device newComputePipelineStateWithFunction:fun error:&error];

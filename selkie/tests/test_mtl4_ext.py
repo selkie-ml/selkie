@@ -71,6 +71,28 @@ def test_metal4_source_contract():
     assert re.search(r"if\s*\(profile\)\s*\{[^{}]*addFeedbackHandler:\^\(id<MTL4CommitFeedback>", runner)
 
 
+def test_metal4_msl_version_fallback_contract():
+    runner = (ROOT / "runner.cpp").read_text()
+    multi = (ROOT / "multi_cb_ext.cpp").read_text()
+    leases = (ROOT / "leases.h").read_text()
+    region = (ROOT.parent / "metal_common" / "region_mlx.cpp").read_text()
+    probe = (ROOT.parent / "metal_common" / "probe_driver.py").read_text()
+
+    assert "selkie_compile_msl4_library(device, compiler, source)" in runner
+    assert "selkie_compile_msl4_library(dev, compiler, source)" in multi
+    for name, src in (("runner.cpp", runner), ("multi_cb_ext.cpp", multi),
+                      ("region_mlx.cpp", region), ("probe_driver.py", probe)):
+        assert "(4 << 16) + 1" not in src, name
+
+    for token in ("SELKIE_METAL_LANG_VERSION", '"auto"', '"4.0"', '"4.1"',
+                  "g_msl_lang_cache", "supportsFamily:(MTLGPUFamily)1010",
+                  "selkie_record_msl_minor", "fallback"):
+        assert token in leases, token
+    for name, src in (("region_mlx.cpp", region), ("probe_driver.py", probe)):
+        for token in ("SELKIE_METAL_LANG_VERSION", "lang_cache", "supportsFamily:(MTLGPUFamily)1010"):
+            assert token in src, (name, token)
+
+
 @pytest.fixture(scope="module")
 def ext():
     if (sys.platform != "darwin" or platform.machine() != "arm64"

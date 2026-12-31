@@ -6,14 +6,103 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 static std::atomic<bool> g_quarantined{false};
+static std::mutex g_msl_lang_mu;
+static std::unordered_map<uint64_t, uint32_t> g_msl_lang_cache;
+
+static MTLLanguageVersion selkie_msl_version(uint32_t minor) {
+    return static_cast<MTLLanguageVersion>((4u << 16) + minor);
+}
+
+static const char *selkie_msl_label(uint32_t minor) {
+    return minor == 0u ? "MSL 4.0" : "MSL 4.1";
+}
+
+static int selkie_msl_env_mode() {
+    const char *raw = std::getenv("SELKIE_METAL_LANG_VERSION");
+    if (!raw || !raw[0] || std::strcmp(raw, "auto") == 0) return -1;
+    if (std::strcmp(raw, "4.0") == 0) return 0;
+    if (std::strcmp(raw, "4.1") == 0) return 1;
+    throw std::invalid_argument("SELKIE_METAL_LANG_VERSION must be 'auto', '4.0', or '4.1'");
+}
+
+static uint32_t selkie_preferred_msl_minor(id<MTLDevice> device) {
+    std::lock_guard<std::mutex> lock(g_msl_lang_mu);
+    auto it = g_msl_lang_cache.find(device.registryID);
+    if (it != g_msl_lang_cache.end()) return it->second;
+    // Prefer MSL 4.1 on Apple10 (M5+) and MSL 4.0 on Apple9 (M4) and earlier.
+    return [device supportsFamily:(MTLGPUFamily)1010] ? 1u : 0u;
+}
+
+static void selkie_record_msl_minor(id<MTLDevice> device, uint32_t minor) {
+    std::lock_guard<std::mutex> lock(g_msl_lang_mu);
+    g_msl_lang_cache[device.registryID] = minor;
+}
+
+static std::string selkie_nserror_text(NSError *error) {
+    const char *text = error && error.description ? error.description.UTF8String : nullptr;
+    return text && text[0] ? std::string(text) : std::string("unknown error");
+}
+
+static id<MTLLibrary> selkie_compile_msl4_library(id<MTLDevice> device,
+                                                  id<MTL4Compiler> compiler,
+                                                  const char *source) {
+    if (!device || !compiler || !source)
+        throw std::invalid_argument("missing Metal device, compiler, or MSL source");
+    NSString *ns_source = [NSString stringWithUTF8String:source];
+    if (!ns_source)
+        throw std::invalid_argument("MSL source is not valid UTF-8");
+    const int env_mode = selkie_msl_env_mode();
+    auto attempt = [&](uint32_t minor, std::string &err_out) -> id<MTLLibrary> {
+        auto options = [MTLCompileOptions new];
+        options.languageVersion = selkie_msl_version(minor);
+        options.mathMode = MTLMathModeSafe;
+        auto desc = [MTL4LibraryDescriptor new];
+        desc.source = ns_source;
+        desc.options = options;
+        NSError *error = nil;
+        @try {
+            id<MTLLibrary> lib = [compiler newLibraryWithDescriptor:desc error:&error];
+            if (!lib) err_out = selkie_nserror_text(error);
+            return lib;
+        } @catch (NSException *exc) {
+            const char *reason = exc.description ? exc.description.UTF8String : nullptr;
+            err_out = reason && reason[0] ? std::string(reason) : std::string("Objective-C exception");
+            return nil;
+        }
+    };
+    if (env_mode == 0 || env_mode == 1) {
+        const uint32_t minor = static_cast<uint32_t>(env_mode);
+        std::string err;
+        if (id<MTLLibrary> lib = attempt(minor, err)) return lib;
+        throw std::runtime_error(std::string(selkie_msl_label(minor)) + " compilation failed: " + err);
+    }
+    const uint32_t primary = selkie_preferred_msl_minor(device);
+    const uint32_t fallback = primary == 1u ? 0u : 1u;
+    std::string primary_err;
+    if (id<MTLLibrary> lib = attempt(primary, primary_err)) {
+        selkie_record_msl_minor(device, primary);
+        return lib;
+    }
+    std::string fallback_err;
+    if (id<MTLLibrary> lib = attempt(fallback, fallback_err)) {
+        selkie_record_msl_minor(device, fallback);
+        return lib;
+    }
+    throw std::runtime_error(
+        std::string(selkie_msl_label(primary)) + " compilation failed: " + primary_err +
+        " (fallback " + selkie_msl_label(fallback) + " failed: " + fallback_err + ")");
+}
 
 // Legacy DLPack C ABI. A versioned capsule has a different name and layout.
 enum DLDeviceType : int32_t { kDLMetal = 8 };

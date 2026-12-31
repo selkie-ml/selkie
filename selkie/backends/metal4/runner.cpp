@@ -178,16 +178,7 @@ struct Program {
     size_t ref(PyObject *d, const char *key) const { return slot(indexOf(field(d, key))); }
 
     id<MTLLibrary> library(const char *source) const {
-        auto options = [MTLCompileOptions new];
-        options.languageVersion = (MTLLanguageVersion)((4 << 16) + 1);
-        options.mathMode = MTLMathModeSafe;
-        auto desc = [MTL4LibraryDescriptor new];
-        desc.source = [NSString stringWithUTF8String:source];
-        desc.options = options;
-        NSError *error = nil;
-        auto lib = [compiler newLibraryWithDescriptor:desc error:&error];
-        ensure(lib != nil, "MSL 4.1 compilation failed", error);
-        return lib;
+        return selkie_compile_msl4_library(device, compiler, source);
     }
     Pipeline pipeline(id<MTLLibrary> lib, const char *name, MTLSize threads, bool support_icb) const {
         const auto limit = device.maxThreadsPerThreadgroup;

@@ -226,16 +226,7 @@ struct Program {
     Builtin builtin[2];
 
     id<MTLLibrary> library(const char *source) const {
-        auto opts = [MTLCompileOptions new];
-        opts.languageVersion = (MTLLanguageVersion)((4 << 16) + 1);
-        opts.mathMode = MTLMathModeSafe;
-        auto desc = [MTL4LibraryDescriptor new];
-        desc.source = [NSString stringWithUTF8String:source];
-        desc.options = opts;
-        NSError *error = nil;
-        auto lib = [compiler newLibraryWithDescriptor:desc error:&error];
-        ensure(lib != nil, "MSL 4.1 compilation failed", error);
-        return lib;
+        return selkie_compile_msl4_library(dev, compiler, source);
     }
     Pipeline pipeline(id<MTLLibrary> lib, const char *name, MTLSize threads) const {
         auto limit = dev.maxThreadsPerThreadgroup;
