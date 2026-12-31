@@ -207,11 +207,13 @@ class _CudaEngine(LogitsEngine):
     def _forward(self, ids, start, cache, cancel_event):
         from .real_decode import rope
 
+        end = start + len(ids)
+        if not 0 <= start < end <= cache.shape[-2]:
+            raise ValueError("invalid KV cache range")
         if start > 0 and len(ids) != 1:
             raise ValueError("non-zero KV cache offset requires single-token decode (len(ids) == 1)")
         torch, cfg, weights = self._torch, self._decoder, self._weights
         ops = torch.nn.functional
-        end = start + len(ids)
         pos = torch.arange(start, end, device=cache.device)
         embed = weights["model.embed_tokens.weight"]
         if any(not 0 <= token < len(embed) for token in ids):

@@ -222,3 +222,8 @@ def test_forward_prefill_and_decode(monkeypatch):
     with pytest.raises(ValueError, match="non-zero KV cache offset requires single-token decode"):
         engine._forward([5, 6], 4, cache, cancel)
     assert torch.equal(cache, before)
+    for ids, start in (([5, 6], -3), ([5], -1), ([], 0), ([5], 8), ([5] * 9, 0)):
+        with pytest.raises(ValueError, match="invalid KV cache range"):
+            engine._forward(ids, start, cache, cancel)
+        assert torch.equal(cache, before)
+    assert engine._forward([5], 7, cache, cancel).shape == (16,)

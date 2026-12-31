@@ -206,6 +206,40 @@ def test_strided_odd_nibbles(dtype, explicit):
     check_copy(replace(p, ops=(shifted, p.ops[1])), x, np.pad(codes[:, 1:], ((0, 0), (0, 1))))
 
 
+@pytest.mark.parametrize("dtype", ["nvfp4", "q4_g64"])
+def test_packed_views_need_a_feature_axis(dtype):
+    for src, axes, v in (("mf", "m", view((4,), (2,), 4)),
+                         ("m", "mf", view((4, 2), (1, 0), 4))):
+        load = Load("v", Tensor("x", src, dtype), axes=axes, view=v)
+        with pytest.raises(ValueError, match="distinct feature axis"):
+            copy_program(dict(m=4, f=2), load, axes).validate()
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_pallas_large_padded_nibble_address(explicit):
+    m, f, pitch = 65542, 32765, 32766
+    assert m * f < 2**31 <= (m - 1) * pitch
+    opts = dict(view=view((m, 2), (pitch, 1), 4)) if explicit else dict(strides=(pitch, 1))
+    load = Load("v", Tensor("x", "mf", "nvfp4"), axes="mk", **opts)
+    p = copy_program(dict(m=m, f=f, k=2), load)
+    source = emit_pallas(p).source
+    # Exercise the emitted last-tile address without allocating the whole cache.
+    expr = re.search(r"addr_v = (.*)", source)[1]
+    rows = np.arange(m - 8, m, dtype=np.int32)
+    assert "row_ids" not in expr
+    np.testing.assert_array_equal(eval(expr, dict(jnp=np, row_ids=rows)), np.tile([0, 1], (8, 1)))
+
+
+def test_pallas_rejects_overflowing_swizzle_address():
+    m, f = 65542, 32765
+    v = view((m, 2), (f + 1, 1), 4, sw=Swizzle(1, 2, 3))
+    load = Load("v", Tensor("x", "mf", "nvfp4"), axes="mk", view=v)
+    p = copy_program(dict(m=m, f=f, k=2), load)
+    p.validate()
+    with pytest.raises(ValueError, match="signed int32"):
+        emit_pallas(p)
+
+
 def test_swizzled_packed_rows():
     sw = Swizzle(3, 5, 10)
     v = view((16, 256), bits=4, sw=sw)
@@ -367,7 +401,7 @@ def test_tile_local_and_strided_hbm():
     p = copy_program(dims, Load("v", Tensor("x", "mf"), axes="mk", view=v),
                      store=Store(Tensor("y", "mk"), "v", view=view((17, 4))))
     source = check_pallas(p, x, 15)
-    assert "jnp.maximum(row_ids, 0)" in source and "jnp.where(valid" in source
+    assert "jnp.maximum(row_ids, 0)" not in source and "jnp.where(valid" in source
     for st in ((8, 1), (1, 17)):
         with pytest.raises(ValueError, match="strided HBM view unsupported"):
             emit_pallas(replace(p, ops=(replace(p.ops[0], view=view((17, 4), st)), p.ops[1])))

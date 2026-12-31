@@ -175,6 +175,7 @@ class GainFoldSummary:
     sign_pos: bool
     scale_exp_ok: bool
     has_master_fp: bool
+    unit_magnitude: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,7 +254,7 @@ def check_rewrite_legality(rule, *, acc_dtype="f32", sticky_round=False, group_s
                            required=None, contract=None, scale_exp_ok=False, sign_pos=False,
                            symmetric=False, has_master_fp=False, max_group_dr=None,
                            fidelity=FidelityTier.EXACT_0ULP, mode="commit",
-                           metrics=()) -> tuple[bool, str]:
+                           metrics=(), unit_magnitude=False) -> tuple[bool, str]:
     """Check the numerical barriers even when a caller opts in to a candidate."""
     if isinstance(rule, PrefusionRewrite):
         rewrite = rule
@@ -265,6 +266,7 @@ def check_rewrite_legality(rule, *, acc_dtype="f32", sticky_round=False, group_s
         scale_dtype = meta.get("scale_dtype", scale_dtype)
         gain_power_of_two = meta.get("gain_power_of_two", gain_power_of_two)
         gain_group_constant = meta.get("gain_group_constant", gain_group_constant)
+        unit_magnitude = meta.get("unit_magnitude", unit_magnitude)
         crosses = meta.get("crosses", crosses)
         fidelity, mode = rewrite.fidelity, rewrite.mode
         scale_exp_ok = meta.get("scale_exp_ok", scale_exp_ok)
@@ -288,6 +290,8 @@ def check_rewrite_legality(rule, *, acc_dtype="f32", sticky_round=False, group_s
             return False, "invalid group size"
         if sticky_round:
             return False, "cannot move a gain across sticky rounding"
+        if codec in _ROW_FP8:
+            return False, "FP8 weight storage has no row scale plane"
         if bounded:
             if (mode != "variant" or type(contract) is not ObservableContract
                     or contract.finite_scope != "declared" or contract.full or contract.mode == "train_fwd_bwd"
@@ -300,7 +304,6 @@ def check_rewrite_legality(rule, *, acc_dtype="f32", sticky_round=False, group_s
                 return False, "missing master, positive gain or calibration proof"
             policy = GammaFoldPolicy(codec, group_size, scale_dtype, has_master_fp=True)
             if (not _valid_policy(policy, group_size) or codec in ("q4_g64", "mxfp8")
-                    or codec in _ROW_FP8 and group_size == 1
                     or codec == "nvfp4_e8m0" and not (
                         type(max_group_dr) in (int, float) and 1 <= max_group_dr <= 3)):
                 return False, "unsupported requantization or gain spread"
@@ -309,6 +312,8 @@ def check_rewrite_legality(rule, *, acc_dtype="f32", sticky_round=False, group_s
             # transform stored scales. Physical folds always need range proof.
             abstract = (name == "gamma_fold" and not codec and not scale_dtype and group_size == 1
                         and established is not None and required is not None and gain_group_constant is True)
+            if not abstract and unit_magnitude is not True:
+                return False, "unproved activation rounding across gain"
             scalar = (group_size == 1 and codec != "q4_g64"
                       and scale_dtype in ("float16", "fp16", "float32", "f32", "bf16"))
             if (mode != "commit" or gain_power_of_two is not True
@@ -508,6 +513,7 @@ def _gamma_rewrite(norm, users, report, contract):
     exact = "bitwise" in facts.observations
     metadata = (("codec", p.fmt), ("group_size", p.group_size), ("scale_dtype", p.scale_dtype),
                 ("gain_power_of_two", s.pow2), ("gain_group_constant", s.group_constant),
+                ("unit_magnitude", s.unit_magnitude),
                 ("sign_pos", s.sign_pos), ("symmetric", p.fmt != "q4_g64"),
                 ("scale_exp_ok", s.scale_exp_ok), ("has_master_fp", s.has_master_fp),
                 ("max_group_dr", s.max_group_dr), ("metrics", tuple(
@@ -528,13 +534,14 @@ def fold_gamma(spec: ModelSpec, norm_id: str, *, contract: ObservableContract,
                row_scales: Mapping[str, np.ndarray] | None = None) -> GammaFoldResult | None:
     """Fold a complete RMSNorm fanout from original, read-only FP masters.
 
-    Supply BOUNDED_KL_PRECONDITION to request offline requantization. FP8
-    requires a real scale vector per source matrix. Calibration rows are
+    Supply BOUNDED_KL_PRECONDITION to request offline requantization. Row-scaled
+    FP8 is calibration-only until the packer stores scales. Calibration rows are
     normalized before gain and may have a leading slice axis.
     """
     if (type(contract) is not ObservableContract or contract.finite_scope != "declared"
             or contract.full or contract.mode == "train_fwd_bwd" or type(policy) is not GammaFoldPolicy
-            or type(precondition) is not SemanticPrecondition or not policy.has_master_fp):
+            or type(precondition) is not SemanticPrecondition or not policy.has_master_fp
+            or policy.fmt in _ROW_FP8):
         return None
     bitwise = "bitwise" in precondition.observations
     if not bitwise and (policy.fmt in ("q4_g64", "mxfp8")
@@ -554,7 +561,21 @@ def fold_gamma(spec: ModelSpec, norm_id: str, *, contract: ObservableContract,
             return None
     offset = dict(norm.attrs).get("scale_offset", 0.)
     gamma = masters[names[0]]
-    g = np.tile(gamma.astype(np.float64) + offset, norm.outputs[0].shape[-1] // gamma.size)
+    codec = graph.weights[names[0]].codec
+    if codec not in ("bf16", "fp16", "f32"):
+        return None
+
+    def effective_gain(master):
+        # RMSNorm widens the stored weight before adding the offset in FP32.
+        stored = bf16_fence_np(master) if codec == "bf16" else master.astype(
+            np.float16 if codec == "fp16" else np.float32)
+        return stored.astype(np.float32) + np.float32(offset)
+
+    neutral = np.full(gamma.shape, 1. - offset, dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        if not np.all(effective_gain(neutral) == 1.):
+            return None
+        g = np.tile(effective_gain(gamma).astype(np.float64), norm.outputs[0].shape[-1] // gamma.size)
     if (not np.isfinite(g).all() or (g == 0).any()
             or (g < 0).any() and (policy.fmt == "q4_g64" or not bitwise)):
         return None
@@ -562,10 +583,13 @@ def fold_gamma(spec: ModelSpec, norm_id: str, *, contract: ObservableContract,
     dr = float(np.max(abs(groups).max(1) / abs(groups).min(1)))
     constant = bool(np.all(groups == groups[:, :1]))
     pow2 = bool(np.all(np.frexp(abs(g))[0] == .5))
-    if (not isfinite(dr) or bitwise and not (constant and pow2)
+    # Calibration samples cannot bound every activation. Only a sign change
+    # commutes with rounding across the entire finite range, including subnormals.
+    unit = bool(np.all(abs(g) == 1.))
+    if (not isfinite(dr) or bitwise and not (constant and unit)
             or policy.fmt == "nvfp4_e8m0" and dr > 3):
         return None
-    replacements = [(names[0], np.full(gamma.shape, 1. - offset, dtype=np.float64))]
+    replacements = [(names[0], neutral)]
     metrics = []
     representable = True
     for name in names[1:]:
@@ -579,7 +603,7 @@ def fold_gamma(spec: ModelSpec, norm_id: str, *, contract: ObservableContract,
         representable &= exact
         metrics.append((name, measures))
         replacements.append((name, replacement))
-    summary = GainFoldSummary(constant, pow2, dr, bool((g > 0).all()), representable, True)
+    summary = GainFoldSummary(constant, pow2, dr, bool((g > 0).all()), representable, True, unit)
     digest = sha256()
     for name, array in replacements:
         array.flags.writeable = False

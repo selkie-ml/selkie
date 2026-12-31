@@ -326,14 +326,26 @@ class _Emitter:
             base = view.base_layout
             off, steps = base.offset, base.stride.steps
             coords = _view_coords(view, coords, "//")
+            dims = view.logical.dims
         else:
             off, steps = n.offset, n.strides or strides(storage)
-        terms = [f"{c} * {s}" for c, s in zip(coords, steps, strict=True) if s]
+            dims = shape_of(axes, self.d)
+        sw = view.swizzle if view else None
+        if t.axes.startswith("m") and not (sw and sw.b):
+            # The BlockSpec already selected this row. Its global nibble
+            # offset can overflow int32 even when the logical tensor fits.
+            steps = (0, *steps[1:])
+        # Nonnegative strides bound every partial sum. Ignore singleton
+        # strides so even unused, arbitrarily large literals stay out of JAX.
+        last = off + sum((n - 1) * s for n, s in zip(dims, steps, strict=True))
+        if last > 2**31 - 1:
+            raise ValueError("Pallas view address exceeds signed int32")
+        terms = [f"{c} * {s}" for c, s, n in zip(coords, steps, dims, strict=True) if s and n > 1]
         addr = " + ".join([str(off), *terms])
-        if view and view.swizzle and view.swizzle.b and (view.storage_bits - 1) >> view.swizzle.s_bits:
-            # TPU indices are int32. Drop the invariant sub-element bits
-            # from both fields instead of materializing a wider bit address.
-            addr = _xor_address(addr, view.swizzle, base.unit_bits.bit_length() - 1)
+        if sw and sw.b and (last * base.unit_bits) >> sw.s_bits:
+            # The reachable source field starts at or below element bit 30.
+            # The disjoint destination and every shifted mask lie below it.
+            addr = _xor_address(addr, sw, base.unit_bits.bit_length() - 1)
         self.body.append(f"addr_{n.out} = jnp.broadcast_to({addr}, {sizes})")
         buf = ("padded_" if t.dtype in _PACKED and self.d[t.axes[-1]] % 2 else "buf_") + t.name
         if t.axes.startswith("m"):

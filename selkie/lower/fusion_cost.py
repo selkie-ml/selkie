@@ -53,7 +53,7 @@ class FusionCostProfile:
 
 def matrix_tops_for(p: FusionCostProfile, math_dtype: str = "bf16") -> float:
     """Use the arithmetic operand type, independent of packed weight storage."""
-    dtype = {"bfloat16": "bf16", "float16": "fp16", "f32": "fp32",
+    dtype = {"bfloat16": "bf16", "float16": "fp16", "f32": "fp32", "float32": "fp32",
              "fp8_e4m3fn": "fp8", "fp8_e4m3fnuz": "fp8", "nvfp4": "fp4"}.get(
                  math_dtype, math_dtype)
     if dtype == "fp32":

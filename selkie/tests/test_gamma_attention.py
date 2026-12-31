@@ -13,7 +13,7 @@ from selkie.dsl import ObservableContract
 from selkie.lower import fusion, fusion_cost as cost, joint_selection, prefusion as pre, template_compile
 from selkie.lower.subgraph_ir import encode_codec
 from selkie.models.llama import decoder_fixture
-from selkie.numeric import bf16_fence_np
+from selkie.numeric import bf16_fence_np, swar_e4m3fn_pack, swar_e4m3fn_unpack
 from selkie.ops import OpKind
 from selkie.pack import pack_q4_g64, unpack_q4_g64
 from selkie.target import SYNTHETIC_M5U_PROFILE
@@ -49,11 +49,11 @@ def _fixture(codec="bf16", gain=2.):
 
 @pytest.mark.parametrize("policy,codec", [
     (BF16, "bf16"), (NV, "nvfp4"), (Q4, "q4_g64"), (MX, "mxfp8")])
-@pytest.mark.parametrize("gain", [-2., 2.])
+@pytest.mark.parametrize("gain", [-1., 1., -2., 2.])
 def test_exact_gain(policy, codec, gain):
     spec, kw = _fixture(codec, gain)
     result = pre.fold_gamma(spec, NORM, policy=policy, **kw)
-    if codec == "q4_g64" and gain < 0:
+    if abs(gain) != 1 or codec == "q4_g64" and gain < 0:
         assert result is None
         return
     assert result.report.summary.scale_exp_ok
@@ -83,10 +83,12 @@ def test_exact_gain(policy, codec, gain):
 def test_exact_proofs():
     legal = pre.check_rewrite_legality
     opts = dict(group_size=32, gain_power_of_two=True, gain_group_constant=True)
+    assert not legal("static_gamma_fold", **opts, scale_exp_ok=True, symmetric=True)[0]
+    opts["unit_magnitude"] = True
     assert not legal("static_gamma_fold", **opts)[0]
     assert legal("static_gamma_fold", **opts, scale_exp_ok=True, symmetric=True)[0]
     assert legal("static_gamma_fold", group_size=1, scale_dtype="float32", gain_power_of_two=True,
-                 scale_exp_ok=True)[0]
+                 scale_exp_ok=True, unit_magnitude=True)[0]
     for changes in (dict(gain_group_constant=False), dict(gain_power_of_two=False),
                     dict(scale_exp_ok=False), dict(codec="mxfp8"), dict(codec="q4_g64")):
         assert not legal("static_gamma_fold", **(dict(opts, scale_exp_ok=True, symmetric=True)
@@ -95,7 +97,7 @@ def test_exact_proofs():
 
 @pytest.mark.parametrize("bounded", [False, True])
 def test_report_replay_and_tampering(bounded):
-    spec, kw = _fixture(gain=np.linspace(.9, 1.1, 64) if bounded else 2.)
+    spec, kw = _fixture(gain=np.linspace(.9, 1.1, 64) if bounded else -1.)
     if bounded:
         assert pre.fold_gamma(spec, NORM, policy=BF16, **kw) is None
         kw["precondition"] = BOUNDED
@@ -118,6 +120,45 @@ def test_report_replay_and_tampering(bounded):
         assert not pre.check_rewrite_legality(row, established=replace(
             BOUNDED, observations=BOUNDED.observations | {"bitwise"}), contract=CONTRACT)[0]
         assert not pre.check_rewrite_legality(row, established=BOUNDED)[0]
+    else:
+        assert dict(row.metadata)["unit_magnitude"]
+        bad = replace(row, metadata=tuple((k, False if k == "unit_magnitude" else v)
+                                          for k, v in row.metadata))
+        assert not pre.check_rewrite_legality(bad)[0]
+        altered = replace(plan, applied_rewrites=tuple(bad if r is row else r for r in inventory))
+        with pytest.raises(VerificationError):
+            pre.verify_prefusion(spec, replace(altered, digest=pre.prefusion_digest(altered)))
+
+
+@pytest.mark.parametrize("gain,x0,weight", [(2.**-126, 2.**-9, 2.**126), (2.**127, 4., 2.**-127)])
+def test_activation_range_blocks_exact_gain(gain, x0, weight):
+    spec, kw = _fixture(gain=gain)
+    x = np.ones((4, 64), np.float32)
+    x[:, 0] = x0
+    x /= np.sqrt(np.mean(x*x, axis=1, keepdims=True) + 1e-5)
+    kw["x_norm"] = x
+    w = np.zeros((64, 64))
+    w[0, 0] = weight
+    for name in tuple(kw["masters"])[1:]:
+        kw["masters"][name] = _readonly(w.copy())
+    with np.errstate(over="ignore"):
+        original = bf16_fence_np(x[:, 0] * gain) * weight
+    folded = bf16_fence_np(x[:, 0]) * (gain * weight)
+    assert np.all(original != folded)
+    assert pre.fold_gamma(spec, NORM, policy=BF16, **kw) is None
+
+
+@pytest.mark.parametrize("offset,gamma", [(1., -1. + 2.**-10), (1024., -512.)])
+def test_stored_norm_gain_and_neutral_offset(offset, gamma):
+    spec, kw = _fixture(gain=gamma)
+    visit, = spec.visits
+    norm, *ops = visit.ops
+    norm = replace(norm, attrs=tuple((dict(norm.attrs) | {"scale_offset": offset}).items()))
+    spec = replace(spec, visits=(replace(visit, ops=(norm, *ops)),))
+    # Either the source gain or the intended neutral replacement rounds to zero.
+    assert 0. in bf16_fence_np(np.array([gamma, 1. - offset])) + offset
+    assert pre.fold_gamma(spec, NORM, policy=BF16, **kw) is None
+    assert pre.fold_gamma(spec, NORM, policy=BF16, precondition=BOUNDED, **kw) is None
 
 
 def test_repeated_gain_and_offset():
@@ -131,14 +172,14 @@ def test_repeated_gain_and_offset():
                    weight_packs=(replace(pack, weights=(replace(gamma, shape=(16,)), *weights)), head))
     g = np.tile([.5, 1., 2., 4.], 4)
     kw["masters"][gamma.name] = _readonly(g - 1)
-    result = pre.fold_gamma(spec, NORM, policy=BF16, **kw)
+    result = pre.fold_gamma(spec, NORM, policy=BF16, precondition=BOUNDED, **kw)
     assert (result.replacements[0][1] == 0).all()
     for name, w in result.replacements[1:]:
         np.testing.assert_array_equal(w, kw["masters"][name] * np.tile(g, 4))
 
 
 def test_master_and_codec_barriers():
-    spec, kw = _fixture()
+    spec, kw = _fixture(gain=1.)
     assert pre.fold_gamma(spec, NORM, policy=replace(BF16, has_master_fp=False), **kw) is None
     assert pre.fold_gamma(spec, NORM, policy=NV, **kw) is None
     w = "l0.q_proj.weight"
@@ -150,8 +191,14 @@ def test_master_and_codec_barriers():
     assert pre.fold_gamma(spec, NORM, policy=Q4, precondition=BOUNDED, **kw) is None
     spec, kw = _fixture("nvfp4", np.linspace(1., 1.01, 64))
     assert pre.fold_gamma(spec, NORM, policy=E8, precondition=BOUNDED, **kw) is None
-    result = pre.fold_gamma(spec, NORM, policy=replace(NV, tensor_scale=2.), precondition=BOUNDED, **kw)
+    scaled = replace(NV, tensor_scale=2.)
+    # Rounding this ramp to stored BF16 pushes two consumers over the KL limit.
+    assert pre.fold_gamma(spec, NORM, policy=scaled, precondition=BOUNDED, **kw) is None
+    spec, kw = _fixture("nvfp4", 1.007)
+    result = pre.fold_gamma(spec, NORM, policy=scaled, precondition=BOUNDED, **kw)
     assert result.report.policy.tensor_scale == 2.
+    for name, w in result.replacements[1:]:
+        np.testing.assert_array_equal(w, kw["masters"][name] * 1.0078125)
     for dr in (3., np.nextafter(3., 4.)):
         ok, _ = pre.check_rewrite_legality(
             "static_gamma_fold", fidelity=pre.BOUNDED_KL_0P1, mode="variant", contract=CONTRACT,
@@ -161,18 +208,32 @@ def test_master_and_codec_barriers():
         assert ok == (dr <= 3.)
 
 
-def test_row_scales_required():
+def test_row_scales_calibration_only():
     spec, kw = _fixture("fp8_e4m3fn", np.linspace(1., 1.01, 64))
     p = pre.GammaFoldPolicy("fp8_e4m3fn", 64, "float32", has_master_fp=True)
     assert pre.fold_gamma(spec, NORM, policy=p, precondition=BOUNDED, **kw) is None
     rows = {k: (abs(w).max(1) / 448).astype(np.float32)
             for k, w in kw["masters"].items() if w.ndim == 2}
     result = pre.fold_gamma(spec, NORM, policy=p, row_scales=rows, precondition=BOUNDED, **kw)
-    assert result is not None
+    assert result is None
     w = kw["masters"]["l0.q_proj.weight"]
     m, = pre.calibrate_gamma(replace(p, fmt="fp8_e4m3fnuz"), kw["x_norm"], w, np.ones(64),
                              row_scales=(abs(w).max(1) / 240).astype(np.float32))
     assert m.excess_mbpb == m.direct_mbpb == 0.
+
+
+def test_fp8_fold_cannot_store_replacement_scales():
+    spec, kw = _fixture("fp8_e4m3fn", 2.)
+    p = pre.GammaFoldPolicy("fp8_e4m3fn", 64, "float32", has_master_fp=True)
+    w = np.zeros((64, 64))
+    w[:, 0] = 448.
+    rows = {}
+    for name in tuple(kw["masters"])[1:]:
+        kw["masters"][name] = _readonly(w.copy())
+        rows[name] = np.ones(64, np.float32)
+    assert swar_e4m3fn_unpack(swar_e4m3fn_pack(2 * w))[0, 0] == 448.
+    assert pre.fold_gamma(spec, NORM, policy=p, row_scales=rows, **kw) is None
+    assert pre.fold_gamma(spec, NORM, policy=p, row_scales=rows, precondition=BOUNDED, **kw) is None
 
 
 def test_fanout_and_alias_closure():
@@ -300,6 +361,7 @@ def test_matrix_rates(table, rate):
     p = cost.load_fusion_cost_profile_from_table(TABLES / (table + ".json"))
     print(p.sku, p.matrix_tops, p.matrix_tops_by_dtype, p.matrix_source)
     assert cost.matrix_tops_for(p) == dict(p.matrix_tops_by_dtype)["bf16"] == p.matrix_tops == rate
+    assert cost.matrix_tops_for(p, "float32") == cost.matrix_tops_for(p, "f32") == p.vector_tflops
     fp = cost.KernelFootprint(4 * p.n_cores, 128, 0, 0, 0, 0, 0, 1e9, True)
     for dtype, tops in p.matrix_tops_by_dtype:
         body = cost.estimate_kernel_body_us(replace(fp, math_dtype=dtype), p)

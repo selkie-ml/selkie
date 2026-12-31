@@ -363,6 +363,8 @@ def _load_axes(n, d):
     axes = n.axes if n.axes is not None else ("m" + src[1:] if n.index else src)
     if set(axes) - d.keys() or not _ints(n.offset, *n.strides, minimum=0):
         raise ValueError("invalid load view")
+    if n.tensor.dtype in _PACKED and (axes in ("", "m") or src in ("", "m")):
+        raise ValueError("packed loads require a distinct feature axis")
     if n.view is not None:
         if n.strides or n.offset or n.broadcast_from:
             raise ValueError("conflicting load view addressing")
