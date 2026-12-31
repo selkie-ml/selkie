@@ -9,8 +9,9 @@ from pathlib import Path
 
 from ..hw_catalog import HardwareCatalog
 from ..hw_knowledge import HardwareKnowledge, HardwareProfile, hw_from_nvidia_table
+from ..model_sim import EXTENDED_HARDWARE_PROFILES
 from ..schedule import load_metal4_overlay
-from ..target import (HARDWARE_PROFILES, NVIDIA_SKU_ALIASES, SYNTHETIC_M5U_PROFILE,
+from ..target import (NVIDIA_SKU_ALIASES, SYNTHETIC_M5U_PROFILE,
                       TPU_HARDWARE_PROFILES, TargetProfile)
 
 
@@ -216,10 +217,13 @@ def load_fusion_cost_profile_from_table(table_path_or_dict: str | Path | dict,
             p = _from_hardware(hw, sku, raw["arch"])
             p = replace(p, pdl_overlap_us=row.get("pdl_overlap_us", p.pdl_overlap_us))
         else:
-            # Schedule-only rows share the generation's projection.
-            target = HARDWARE_PROFILES.get(sku, HARDWARE_PROFILES["m4_max_40c"])
-            p = replace(load_fusion_cost_profile(target), sku=sku, n_cores=row["cores"],
-                        max_regs_per_thread=row.get("max_vgprs", target.max_vgprs))
+            # Apple schedule rows omit bandwidth, cache and per-core register limits.
+            target = EXTENDED_HARDWARE_PROFILES.get(sku)
+            arch = "apple9" if row.get("matmul_engine") == "simdgroup" else "apple10"
+            if (target is None or target.key.arch != arch or raw.get("arch", arch) != arch
+                    or target.key.cores != row["cores"]):
+                raise ValueError(f"no matching {arch} hardware profile for SKU {sku!r}")
+            p = load_fusion_cost_profile(target)
     elif "runtimes" in raw:
         p = _direct_runtime(raw)
         row = raw["runtimes"]["m4_direct"]

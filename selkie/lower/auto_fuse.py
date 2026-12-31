@@ -1,13 +1,17 @@
 """Offline fusion, row-program emission and optional execution-tape scheduling."""
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import prod
 from time import perf_counter
 
 from ..codegen import BACKEND_TARGETS, EmittedKernel, TargetSpec, emit_program
+from ..hw_knowledge import HardwareKnowledge
 from ..ir import ModelSpec
+from ..model_sim import resolve_profile
 from ..numcheck.types import CaseSpec
 from ..ops import OpKind
+from ..schedule import schedule_arch
+from ..target import TargetProfile
 from .dag_scheduler import DagScheduleStats, WarRelocation, reschedule_execution_plan_with_stats
 from .execution_plan import ExecutionPlan, verify_execution_plan
 from .fusion import FusedGraph, _rules
@@ -54,6 +58,40 @@ def _representative_programs(graph):
     return ()
 
 
+_CUDA_TARGETS = {
+    "sm75": TargetSpec("sm_75", "cuda"), "sm80": TargetSpec("sm_80", "cuda"),
+    "sm89": BACKEND_TARGETS["sm_89"], "sm90": BACKEND_TARGETS["sm_90"],
+    "sm100": BACKEND_TARGETS["sm_100a"], "sm103": BACKEND_TARGETS["sm_103a"],
+}
+
+
+def _default_emission_target(backend, profile):
+    """Select an offline emitter without widening its memory budget."""
+    if profile is None:
+        return BACKEND_TARGETS[backend]
+    if isinstance(profile, HardwareKnowledge):
+        profile = resolve_profile(profile)
+    if not isinstance(profile, TargetProfile):
+        raise ValueError("expected a TargetProfile or HardwareKnowledge for offline emission")
+    arch = schedule_arch(profile)
+    if backend == "pallas" and arch in ("v5e", "v6e") and profile.tpu is not None:
+        base = BACKEND_TARGETS[arch]
+        return replace(base, vmem_limit_bytes=min(base.vmem_limit_bytes, profile.shared_bytes,
+                                                   profile.tpu.mosaic_limit_bytes))
+    if profile.tpu is None:
+        if backend == "cuda" and arch in _CUDA_TARGETS:
+            base = _CUDA_TARGETS[arch]
+            return replace(base, max_tg_mem_bytes=min(base.max_tg_mem_bytes, profile.shared_bytes),
+                           hard_tg_mem_bytes=min(base.hard_tg_mem_bytes, profile.shared_bytes))
+        if (backend == "msl" and arch in ("apple9", "apple10")
+                and profile.key.backend not in ("cpu_sme", "apple_ane")):
+            return BACKEND_TARGETS[backend]
+        if backend == "hip" and arch in ("rdna", "gfx942"):
+            return BACKEND_TARGETS[backend]
+    raise ValueError(f"unsupported profile architecture {arch!r} for {backend} emission, "
+                     "supply a compatible TargetProfile or set HardwareKnowledge.schedule_arch")
+
+
 def run_auto_fusion_pipeline(
     spec: ModelSpec | PreparedFusion, *, backend="msl", target=None, overlay=None, certificate=None,
     prefusion: PrefusionPlan | None = None, prefusion_kwargs=None, ar_inplace=None,
@@ -72,7 +110,12 @@ def run_auto_fusion_pipeline(
     if backend not in ("msl", "cuda", "hip", "pallas"):
         raise ValueError(f"unsupported backend {backend!r}")
     if target is None:
-        target = BACKEND_TARGETS[backend]
+        profile = profile_or_hw
+        if profile is None and type(spec) is PreparedFusion:
+            profile = spec.profile_or_hw
+        if profile is None and prefusion_kwargs:
+            profile = prefusion_kwargs.get("profile_or_hw")
+        target = _default_emission_target(backend, profile)
     elif isinstance(target, str):
         target = BACKEND_TARGETS.get(target)
     if not isinstance(target, TargetSpec) or target.backend != backend:

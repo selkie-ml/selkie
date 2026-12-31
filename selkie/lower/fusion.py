@@ -10,8 +10,8 @@ from math import ceil, isfinite, prod
 from typing import Literal
 
 from ..contracts import OrderPolicy, require
-from ..dsl import (CODEC_REGISTRY, DeploymentOverlay, ObservableContract, codec_weight_nbytes,
-                   verify_overlay_structure)
+from ..dsl import (CODEC_REGISTRY, DeploymentOverlay, ObservableContract, verify_overlay_structure,
+                   weight_spec_nbytes)
 from ..hw_knowledge import HardwareKnowledge
 from ..ir import CommitBinding, ModelSpec, OpNode, Param, TensorSpec
 from ..ops import OpKind, normalize_op_attrs
@@ -744,8 +744,7 @@ def _weight_nbytes(w) -> int:
     if w.codec in CODEC_REGISTRY:
         layout = CODEC_REGISTRY[w.codec]
         if not layout.group_size or w.shape[-1] % layout.group_size == 0:
-            gains = 4 * w.shape[0] if w.codec == "nvfp4" else 0
-            return codec_weight_nbytes(w.shape, w.codec, w.scale_dtype) + gains
+            return weight_spec_nbytes(w)
     return prod(w.shape) * _SCALAR_BYTES.get(w.codec, 2)
 
 

@@ -458,7 +458,9 @@ def test_hw_nvfp4_expert_gains(planner):
     calc = _packed_bytes if planner == "sku" else _weight_nbytes
     weight = WeightSpec("down", (3, 8, 32), "nvfp4", 16)
     assert calc(replace(weight, codec="mxfp8", group_size=32)) == 3 * 8 * 33
-    assert calc(weight) == 3 * (8 * (16 + 2) + 4)
+    assert calc(replace(weight, repack_role="moe_nvfp4_down")) == 3 * (8 * (16 + 2) + 4)
+    assert calc(weight) == 3 * 8 * (16 + 2)
+    assert calc(replace(weight, shape=(8, 32))) == 8 * (16 + 2)
 
 
 def test_hw_repeated_projection_work():

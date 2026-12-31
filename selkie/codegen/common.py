@@ -436,7 +436,7 @@ def schedule_program(program, target):
                _Dispatch((), tuple(sorted(external)), None, tuple(partials), tuple(after)))
     if len(program.stages) > len(stages):
         raise ValueError("too many requested stages for this graph")
-    if not pallas and len(bindings) + len(workspace) + 1 > target.max_args:
+    if not pallas and target.backend != "msl" and len(bindings) + len(workspace) + 1 > target.max_args:
         raise ValueError("kernel argument budget exceeded")
     digest = (program.canonical_digest(), asdict(target), vector,
               [asdict(s) for s in stages], asdict(program.numeric_contract))
@@ -1191,6 +1191,8 @@ class _CEmitter:
         for key, (dtype, _) in self.s.workspace.items():
             bind("work_" + key, dtype, key in readonly)
         names.append("active_M")
+        if self.metal and len(names) > self.t.max_args:
+            raise ValueError("kernel argument budget exceeded")
         self.signature.append(tuple(names))
         if self.metal:
             args += [f"constant uint &active_M [[buffer({len(args)})]]",
