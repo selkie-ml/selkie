@@ -1,6 +1,6 @@
 """Resource, coherence and bandwidth contracts in bytes, GB/s and microseconds."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from fractions import Fraction
 from heapq import heappop, heappush, heappushpop
@@ -14,7 +14,9 @@ from selkie.hw_knowledge import HardwareKnowledge, PlatformKnowledge, harmonic_c
 
 __all__ = (
     "Scope", "MemoryTier", "EngineNode", "SharedBus", "HandoffLink",
-    "ResourceFabricGraph", "from_hardware",
+    "ResourceFabricGraph", "from_hardware", "ProtocolCost", "ArbitrationProfile",
+    "FabricCalibration", "m5u_wave47_calibration", "ane_fp16_memory_expansion",
+    "iosurface_us",
 )
 
 
@@ -127,11 +129,16 @@ class EngineNode:
     supports_indirect_cb: bool = False
     peak_read_gbs: float = 0.0
     retention: float = 1.0
+    max_homogeneous_cores: int | None = None
 
     def __post_init__(self):
         require(_name(self.engine_id) and self.kind in get_args(_EngineKind)
-                and all(_uint(n) and n > 0 for n in (self.instances, self.cores_each)),
+                and _uint(self.instances) and self.instances > 0 and _uint(self.cores_each)
+                and (self.cores_each > 0 or self.kind == "pool"),
                 "invalid engine")
+        require(self.max_homogeneous_cores is None or
+                (_uint(self.max_homogeneous_cores) and self.max_homogeneous_cores > 0),
+                "invalid homogeneous core cap")
         require(type(self.barrier_isolation_scope) is Scope and type(self.forward_progress_scope) is Scope
                 and self.forward_progress_scope in (Scope.NONE, Scope.TG, Scope.DEVICE),
                 "invalid engine scope")
@@ -332,6 +339,138 @@ class HandoffLink:
 
 
 @dataclass(frozen=True, slots=True)
+class ProtocolCost:
+    """Measured boundary in microseconds. Endpoints are roles or local engine IDs."""
+
+    protocol: str
+    src: str
+    dst: str
+    median_us: float
+    p95_us: float
+    max_us: float
+    includes_payload: bool
+    includes_return: bool
+    provenance: str
+
+    def __post_init__(self):
+        require(all(map(_name, (self.protocol, self.src, self.dst, self.provenance)))
+                and all(map(_amount, (self.median_us, self.p95_us, self.max_us)))
+                and self.median_us <= self.p95_us <= self.max_us
+                and type(self.includes_payload) is type(self.includes_return) is bool,
+                "invalid protocol cost")
+
+
+@dataclass(frozen=True, slots=True)
+class ArbitrationProfile:
+    """Override one factor at an exact victim shape and contender worker count."""
+
+    victim_class: str
+    contender_class: str
+    shape_bucket: int
+    workers: int
+    beta_arb: float
+    provenance: str
+
+    def __post_init__(self):
+        require(all(map(_name, (self.victim_class, self.contender_class, self.provenance)))
+                and _uint(self.shape_bucket) and _uint(self.workers)
+                and _positive(self.beta_arb) and self.beta_arb >= 1, "invalid arbitration profile")
+
+
+@dataclass(frozen=True, slots=True)
+class FabricCalibration:
+    """Immutable runtime overlay. Rates are decimal GB/s per physical port."""
+
+    identity: str
+    cap_gbs: float
+    gpu_gbs: float
+    cpu_gbs: float
+    ane_gbs: float
+    max_homogeneous_cores: int
+    protocol_costs: tuple[ProtocolCost, ...] = ()
+    arbitration_profiles: tuple[ArbitrationProfile, ...] = ()
+    alpha_cpu: tuple[tuple[str, float], ...] = ()
+    alpha_ane: float = 0.0
+    spin_curve: tuple[tuple[int, float], ...] = ()
+
+    def __post_init__(self):
+        require(_name(self.identity) and _uint(self.max_homogeneous_cores)
+                and self.max_homogeneous_cores > 0 and _amount(self.alpha_ane)
+                and all(map(_positive, (self.cap_gbs, self.gpu_gbs, self.cpu_gbs, self.ane_gbs))),
+                "invalid fabric calibration")
+        for items, kind in ((self.protocol_costs, ProtocolCost),
+                            (self.arbitration_profiles, ArbitrationProfile),
+                            (self.alpha_cpu, tuple), (self.spin_curve, tuple)):
+            require(type(items) is tuple and all(type(x) is kind for x in items),
+                    "expected immutable calibration records")
+        require(all(_name(k) and _amount(v) for k, v in self.alpha_cpu)
+                and len(dict(self.alpha_cpu)) == len(self.alpha_cpu)
+                and all(_uint(n) and _positive(v) for n, v in self.spin_curve)
+                and list(dict(self.spin_curve)) == sorted(n for n, _ in self.spin_curve),
+                "invalid calibration curve")
+        require(len({(p.protocol, p.src, p.dst) for p in self.protocol_costs}) == len(self.protocol_costs)
+                and len({(p.victim_class, p.contender_class, p.shape_bucket, p.workers)
+                         for p in self.arbitration_profiles}) == len(self.arbitration_profiles),
+                "duplicate calibration key")
+
+    def beta_arb(self, victim_class: str, u_cpu: int = 0, u_ane: int = 0, *,
+                 shape_bucket: int = 0, cpu_class: str = "cpu_super",
+                 ane_class: str = "fp16_ane") -> float:
+        """Multiply independent non-DRAM factors, replacing exact matches only."""
+        require(_uint(u_cpu) and _uint(u_ane), "invalid contender counts")
+        cpu = 1 + dict(self.alpha_cpu).get(victim_class, 0.0) * min(1., u_cpu / 12.)
+        chain = 1 + self.alpha_ane if u_ane else 1.
+        for p in self.arbitration_profiles:
+            if (p.victim_class, p.shape_bucket) != (victim_class, shape_bucket):
+                continue
+            if u_cpu and p.contender_class == cpu_class and p.workers == u_cpu:
+                cpu = p.beta_arb
+            if u_ane and p.contender_class == ane_class and p.workers == u_ane:
+                chain = p.beta_arb
+        return cpu * chain
+
+    def spin_gbs(self, workers: int) -> float:
+        """Linearly interpolate the stream-read sweep, clamping at its endpoints."""
+        if not self.spin_curve:
+            return 0.25 * self.cpu_gbs
+        n, rate = self.spin_curve[0]
+        for end, peak in self.spin_curve[1:]:
+            if workers < end:
+                return rate + (peak - rate) * max(0, workers - n) / (end - n)
+            n, rate = end, peak
+        return rate
+
+
+def m5u_wave47_calibration() -> FabricCalibration:
+    """Stage-1 runtime overlay. Fixed costs repeat the estimate for unknown tails."""
+    source = "wave47/icb_probe"
+    return FabricCalibration(
+        "m5u/wave47", 836.9, 800., 427.7, 305., 12,
+        protocol_costs=(
+            ProtocolCost("direct_m4_barrier", "gpu", "gpu", 1.23, 1.23, 1.23, False, False, source),
+            ProtocolCost("host_cb_sync", "gpu", "cpu_sme2", 162.5, 175., 175., False, False, source),
+            ProtocolCost("shared_event_1way", "cpu_sme2", "gpu", 147.4, 185.125, 5200., True, False, source),
+            ProtocolCost("shared_event_rt", "gpu", "cpu_sme2", 342.4, 777.583, 6050., True, True, source),
+            ProtocolCost("listener_rt", "gpu", "cpu_sme2", 388., 799.834, 6157.958, True, True, source),
+        ),
+        alpha_cpu=(("bf16_dense", 0.55), ("q4_affine", 0.004)), alpha_ane=0.02,
+        spin_curve=((12, 427.67), (24, 384.12), (36, 155.03)),
+    )
+
+
+def iosurface_us(payload_bytes: int) -> float:
+    """One IOSurface copy in µs. 180 decimal GB/s moves 180,000 bytes/µs."""
+    require(_uint(payload_bytes), "invalid IOSurface byte count")
+    return min(28.6, 2.1 + payload_bytes / 180_000.)
+
+
+def ane_fp16_memory_expansion(salted_duplicates: int = 1) -> float:
+    """FP16/Q4_g64 byte ratio, counting copies of the same resident model."""
+    require(_uint(salted_duplicates) and salted_duplicates > 0, "invalid copy count")
+    return salted_duplicates * 16 / 4.5
+
+
+@dataclass(frozen=True, slots=True)
 class ResourceFabricGraph:
     """Memory views, execution capabilities and directed handoffs on one bus."""
 
@@ -341,9 +480,25 @@ class ResourceFabricGraph:
     bus: SharedBus
     links: tuple[HandoffLink, ...] = ()
     unified_memory: bool = False
+    calibration: FabricCalibration | None = None
+
+    def with_calibration(self, calibration: FabricCalibration) -> "ResourceFabricGraph":
+        """Project the measured aggregate cap directly, without legacy derating."""
+        rates = {"gpu": calibration.gpu_gbs, "pool": calibration.cpu_gbs, "chain": calibration.ane_gbs}
+        engines = []
+        for engine in self.engines:
+            if engine.kind == "pool":
+                cap = calibration.max_homogeneous_cores
+                engine = replace(engine, max_homogeneous_cores=cap,
+                                 cores_each=min(engine.cores_each, max(1, cap // engine.instances)))
+            engines.append(replace(engine, peak_read_gbs=rates.get(engine.kind, engine.peak_read_gbs)))
+        return replace(self, engines=tuple(engines), bus=SharedBus(self.bus.bus_id, calibration.cap_gbs),
+                       calibration=calibration)
 
     def __post_init__(self):
         require(type(self.bus) is SharedBus and isinstance(self.unified_memory, bool), "invalid fabric")
+        require(self.calibration is None or type(self.calibration) is FabricCalibration,
+                "invalid fabric calibration")
         require(type(self.tiers) is tuple and all(type(t) is MemoryTier for t in self.tiers)
                 and sum(t.kind == "main" for t in self.tiers) == 1
                 and len({t.tier_id for t in self.tiers}) == len(self.tiers),
