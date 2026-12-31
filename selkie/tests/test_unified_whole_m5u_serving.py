@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 from threading import Barrier, Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -138,23 +139,187 @@ def test_invalid_chunk(chunk, kwargs):
         replace(chunk, **kwargs)
 
 
-def test_ragged_cohort_and_credit_follow_emitted_tokens_only():
+def _ragged_server(alpha=1.):
     point = RaggedPricePoint("model", 2, 16, 1024, False, 3., 4., 400_000_000., True)
     server = UnifiedWholeChipServer(default_m5u_whole_chip_fabric(),
                                     ragged_table=RaggedPriceTable.from_points([point]))
     sla = SLAConfig("interactive", target_tok_s=50)
-    jobs = [Job(str(i), "model", sla, SpecCurve(1.), 0., 8, 0, 8, 64) for i in range(2)]
+    jobs = [Job(str(i), "model", sla, SpecCurve(alpha), 0., 8, 0, 8, 64) for i in range(2)]
     for job in jobs:
         server.register_job(job, 0.)
+    return server, jobs, point
+
+
+def _reject_tick(server, plan, receipt, now=4., error=ValueError):
+    issued, last = server._issued_plan, server._last_recorded_tick_id
+    jobs = server.jobs.copy()
+    before = {jid: asdict(job) for jid, job in jobs.items()}
+    metrics = asdict(server.metrics)
+    with pytest.raises(error):
+        server.record_tick(plan, receipt, now)
+    assert server._issued_plan is issued and server._last_recorded_tick_id == last
+    assert asdict(server.metrics) == metrics
+    assert {jid: asdict(job) for jid, job in server.jobs.items()} == before
+    assert all(server.jobs[jid] is job for jid, job in jobs.items())
+
+
+def test_ragged_cohort_and_credit_follow_emitted_tokens_only():
+    server, jobs, point = _ragged_server()
     plan = server.plan_tick(0., use_ragged_kkt=True, allow_branching=False)
     p = plan.primary
     assert p.mode == "ragged_spec" and p.ragged_price == point
     assert p.stream_widths == p.ragged_plan.stream_widths == (8, 8)
     assert (p.demand.solo_ms, p.demand.dram_gbs) == (4., 100.)
-    server.record_tick(plan, _receipt(plan, {"0": 3, "1": 1}), 4.)
+    _reject_tick(server, plan, _receipt(plan, {"0": 3, "1": 65}))
+    receipt = _receipt(plan, {"0": 3, "1": 1})
+    server.record_tick(plan, receipt, 4.)
+    _reject_tick(server, plan, receipt)
+    assert server._issued_plan is None and server._last_recorded_tick_id == plan.tick_id
+    assert all(server.jobs[j.job_id] is j for j in jobs)
     assert [(j.generated, j.ctx_len, j.client_drain_ms) for j in jobs] == [(3, 11, 44.), (1, 9, 4.)]
     assert server.metrics.ttft_samples_ms == [4., 4.]
-    assert server.metrics.total_accepted_tokens == 4
+    assert (server.metrics.total_accepted_tokens, server.metrics.total_ticks) == (4, 1)
+
+
+def test_tick_requires_latest_issued_object_and_matching_integer_id():
+    fabric = default_m5u_whole_chip_fabric()
+    server = UnifiedWholeChipServer(fabric)
+    first = server.plan_tick(0.)
+    foreign = UnifiedWholeChipServer(fabric).plan_tick(0.)
+    assert first == foreign
+    _reject_tick(server, foreign, _receipt(foreign))
+    _reject_tick(server, replace(first), _receipt(first))
+    for tick_id in (True, 1., 2):
+        _reject_tick(server, first, replace(_receipt(first), tick_id=tick_id))
+    latest = server.plan_tick(0.)
+    _reject_tick(server, first, _receipt(first))
+    server.record_tick(latest, _receipt(latest), 4.)
+    _reject_tick(server, first, _receipt(first))
+
+
+@pytest.mark.parametrize("field", ["now_ms", "primary_ms", "union_ms", "serial_ms", "realized_stretch"])
+@pytest.mark.parametrize("bad", [-1, inf, -inf, float("nan"), True, "1"])
+def test_invalid_tick_timing(field, bad):
+    server = UnifiedWholeChipServer(default_m5u_whole_chip_fabric())
+    plan = server.plan_tick(0., primary_demand=M1, bg_candidates=(CPU,))
+    receipt = _receipt(plan)
+    if field == "now_ms":
+        _reject_tick(server, plan, receipt, bad)
+    else:
+        _reject_tick(server, plan, replace(receipt, **{field: bad}), 15.)
+
+
+@pytest.mark.parametrize("field", ["accepted_tokens", "prefilled_tokens"])
+def test_token_types_and_failed_tick_accounting(field):
+    server, jobs, _ = _ragged_server()
+    plan = server.plan_tick(1., primary_demand=M1, sibling_demand=replace(M1, name="other"),
+                            sibling_jobs=jobs)
+    assert plan.primary.mode == "sibling_pair"
+    receipt = _receipt(plan)
+    _reject_tick(server, plan, receipt, 0.)
+    for count in (True, 1., -1):
+        _reject_tick(server, plan, replace(receipt, **{field: {"0": count}}))
+    failed = replace(receipt, error="dispatch failed", serial_ms=12., union_ms=10.)
+    for count in (0, 1):
+        _reject_tick(server, plan, replace(failed, **{field: {"0": count}}), 11.)
+    _reject_tick(server, plan, replace(failed, primary_ms=inf), 11.)
+    server.record_tick(plan, failed, 11.)
+    assert server.metrics == ServerMetrics(arrival_ms={"0": 0., "1": 0.}, total_ticks=1,
+                                           serial_ms_sum=12., union_ms_sum=10.)
+    assert server._issued_plan is None and server._last_recorded_tick_id == plan.tick_id
+    _reject_tick(server, plan, failed, 11.)
+
+
+def test_ragged_keys_width_remaining_generation_and_tree_path():
+    server, jobs, _ = _ragged_server()
+    plan = server.plan_tick(0., use_ragged_kkt=True)
+    for accepted in ({"0": 9, "1": 1, "unused": 7}, {"unused": 0}, {"unused": 7}, {"0": 9}):
+        _reject_tick(server, plan, _receipt(plan, accepted))
+    _reject_tick(server, plan, _receipt(plan, {"0": 2}, {"1": 0}))
+    jobs[1].gen_target = 1
+    _reject_tick(server, plan, _receipt(plan, {"0": 2, "1": 2}))
+    server.record_tick(plan, _receipt(plan, {"0": 8, "1": 0}), 4.)
+    assert server.metrics.first_token_ms == {"0": 4.}
+
+    server, jobs, _ = _ragged_server(.5)
+    plan = server.plan_tick(0., use_ragged_kkt=True)
+    tree = plan.primary.ragged_plan
+    limit = 1 + max(node.depth for node in tree.nodes_by_stream[0])
+    assert limit < tree.stream_widths[0]
+    _reject_tick(server, plan, _receipt(plan, {"0": limit + 1}))
+    server.record_tick(plan, _receipt(plan, {"0": limit}), 4.)
+    assert jobs[0].generated == limit
+
+
+@pytest.mark.parametrize("change", [dict(active=False), dict(prefill_rem=1), dict(model_id="other")])
+def test_ragged_rechecks_even_unreported_streams(change):
+    server, jobs, _ = _ragged_server()
+    plan = server.plan_tick(0., use_ragged_kkt=True)
+    server.jobs["1"] = replace(jobs[1], **change)
+    _reject_tick(server, plan, _receipt(plan, {"0": 3}))
+    del server.jobs["1"]
+    _reject_tick(server, plan, _receipt(plan, {"0": 3}))
+
+
+def test_ragged_credit_exception_discards_all_staged_updates(monkeypatch):
+    from selkie.runtime import unified_serving
+
+    server, jobs, _ = _ragged_server()
+    plan = server.plan_tick(0., use_ragged_kkt=True)
+    receipt = _receipt(plan, {"0": 3, "1": 1})
+    update = unified_serving.update_realized_credit
+
+    def fail_after_credit(job, now, count):
+        assert job.ctx_len == 8
+        update(job, now, count)
+        if job.job_id == "1":
+            raise RuntimeError("credit failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(unified_serving, "update_realized_credit", fail_after_credit)
+        _reject_tick(server, plan, receipt, error=RuntimeError)
+    server.record_tick(plan, receipt, 4.)
+    assert [j.generated for j in jobs] == [3, 1]
+
+
+def test_only_scheduled_jobs_can_report_tokens_without_scheduler():
+    server, jobs, _ = _ragged_server()
+    for options in ({}, dict(primary_demand=M1),
+                    dict(primary_demand=M1, sibling_demand=replace(M1, name="other"),
+                         sibling_jobs=jobs[:1])):
+        plan = server.plan_tick(0., **options)
+        _reject_tick(server, plan, _receipt(plan, {"1": 1}))
+        _reject_tick(server, plan, _receipt(plan, prefilled={"1": 0}))
+    server.record_tick(plan, _receipt(plan, {"0": 2}), 10.)
+    assert server.metrics.first_token_ms == {"0": 10.}
+    assert server.metrics.total_accepted_tokens == 2
+
+
+def test_mixed_receipt_limits_checked_before_scheduler_commit(monkeypatch):
+    surface = CostSurface.from_models("m5_ultra_80c", {"model": llama3_8b(codec="q4_g64")},
+                                      runtime="m4_direct")
+    scheduler = DynamicHeterogeneousScheduler(surface)
+    server = UnifiedWholeChipServer(default_m5u_whole_chip_fabric(), scheduler=scheduler)
+    sla = SLAConfig("interactive", ttft_cap_ms=16., p99_itl_cap_ms=16.)
+    server.register_job(Job("d", "model", sla, SpecCurve(.9), 0., 0, 0, 1024, 64), 0.)
+    server.register_job(Job("p", "model", SLAConfig(), SpecCurve(.9), 0., 64, 64, 1024, 64), 0.)
+    plan = server.plan_tick(0.)
+    step = plan.primary.step_decision
+    assert step.decode_job_ids == ("d",) and step.prefill_alloc == (("p", 8),)
+    commit = Mock(wraps=scheduler.commit_step)
+    monkeypatch.setattr(scheduler, "commit_step", commit)
+    for accepted, prefilled in (({"p": 0}, {}), ({}, {"d": 0}),
+                                ({"d": step.stream_verify_m[0] + 1}, {"p": 8}),
+                                ({"d": 1}, {"p": 9})):
+        _reject_tick(server, plan, _receipt(plan, accepted, prefilled), 16.)
+    commit.assert_not_called()
+    receipt = _receipt(plan, {"d": 1}, {"p": 8})
+    _reject_tick(server, plan, receipt, 0.)  # The scheduler enforces elapsed dispatch time.
+    commit.assert_called_once()
+    server.record_tick(plan, receipt, 16.)
+    assert server.jobs["d"].generated == 1 and server.jobs["p"].prefill_rem == 56
+    assert server.metrics.first_token_ms == {"d": 16.}
+    assert (server.metrics.total_accepted_tokens, server.metrics.total_prefilled_tokens) == (1, 8)
 
 
 def test_scheduler_prefill_and_delivery_metrics():
@@ -333,6 +498,7 @@ def test_generic_teardown_runs_every_hook_and_blocks_quarantined_server():
         healthy,
     )
     assert server.quarantined
+    _reject_tick(server, plan, result, 10., RuntimeError)
     with pytest.raises(RuntimeError):
         server.plan_tick(0.)
 

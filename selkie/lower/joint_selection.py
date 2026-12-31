@@ -17,6 +17,7 @@ from ..target import SYNTHETIC_M5U_PROFILE, TargetProfile
 from . import algebraic_exposure, fusion_cost as cost, hw_solver
 from .hw_solver import (SyncEdgeQuery, SyncStrategy, SyncStrategyDecision,
                         enumerate_sync_strategies as _fallback_sync_strategies)
+from .physical_pricing import FusionWorkload, physical_footprint, roundtrip_us
 from .rewrite_search import MAX_NODES, MAX_PROPOSALS_PER_KEY
 
 __all__ = ("Choice", "expose", "select_joint", "ParetoPoint", "merge_template_pareto",
@@ -156,8 +157,8 @@ class _Stage:
                 / (1000 * max(self.body, 1e-12)))
 
 
-def _stage(region, p, pressure, row_bytes):
-    """Estimate one decode row. An explicit footprint overrides inferred tile resources."""
+def _stage(region, p, pressure, row_bytes, workload=None):
+    """An explicit footprint overrides inferred tile resources and issued work."""
     attrs = dict(region.attrs)
     ops = region.ops
     require(ops and all(isinstance(o.op, K) for o in ops)
@@ -174,30 +175,34 @@ def _stage(region, p, pressure, row_bytes):
             "missing region ports or effects")
     reads = frozenset((*region.inputs, *region.weights, *region.state_reads))
     writes = frozenset((*(t.name for t in region.outputs), *region.state_writes))
-    size = sum(row_bytes[t.name] for t in region.outputs)
-    columns = sum(sum(dict(o.attrs)["segments"]) for o in ops if o.op is K.Linear)
-    grid = max(1, ceil(columns / 128))
     inputs = sum(row_bytes.get(x, 0) for x in region.inputs)
-    flops = 4 * sum(prod(t.shape[2:]) for o in ops for t in o.outputs)
+    if workload is not None:
+        fp, = physical_footprint(region, workload, None, p, input_row_bytes=inputs).kernels
+    else:
+        size = sum(row_bytes[t.name] for t in region.outputs)
+        columns = sum(sum(dict(o.attrs)["segments"]) for o in ops if o.op is K.Linear)
+        grid = max(1, ceil(columns / 128))
+        flops = 4 * sum(prod(t.shape[2:]) for o in ops for t in o.outputs)
+        weight_bytes, weight_flops = region.weight_cost
+        threads = min(4 * p.wave_size, p.max_threads_per_group)
+        dtype = next((o.outputs[0].dtype for o in ops if o.op is K.Linear), "bf16")
+        fp = cost.KernelFootprint(grid, threads, 0, (32 if columns else 16) if p.regs_per_core else 0,
+                                  inputs + weight_bytes, size, 0, flops + weight_flops, bool(columns),
+                                  name=region.fused_id, math_dtype=dtype)
     extent, partial = 1, 0
     if len(ops) == 1 and ops[0].op is K.GQAAttention:
         a = dict(ops[0].attrs)
-        grid, dim, kv = a["H"], a["HD"], a["KV"]
+        grid, dim, kv = a["H"] * (workload.rows if workload else 1), a["HD"], a["KV"]
         # Use the average resident KV span only as a cost estimate.
         per_row = 4 * dim * kv
         rows = max(1, pressure.total_kv_bytes // max(1, pressure.attention_layers) // per_row)
+        if workload and workload.context:
+            rows = workload.context
         extent = a["window"] or rows
-        inputs += per_row * min(rows, extent)
-        flops += 4 * dim * grid * min(rows, extent)
+        span = min(rows, extent)
+        fp = replace(fp, grid_tgs=grid, flops=fp.flops + 4 * dim * grid * span,
+                     dram_read_bytes=fp.dram_read_bytes + per_row * span * (workload.batch if workload else 1))
         partial = 4 * (dim + 2) * grid
-    weight_bytes, weight_flops = region.weight_cost
-    inputs += weight_bytes
-    flops += weight_flops
-    threads = min(4 * p.wave_size, p.max_threads_per_group)
-    dtype = next((o.outputs[0].dtype for o in ops if o.op is K.Linear), "bf16")
-    fp = cost.KernelFootprint(grid, threads, 0, (32 if columns else 16) if p.regs_per_core else 0,
-                              inputs, size, 0, flops, bool(columns), name=region.fused_id,
-                              math_dtype=dtype)
     fp = attrs.get("footprint", fp)
     base = attrs.get("base_footprint", fp)
     overrides = {k: attrs[k] for k in ("tg_mem_bytes", "regs_per_thread", "tmem_cols",
@@ -296,7 +301,8 @@ def _edge(stages, index, split, p):
 
 
 def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pressure, *,
-                 cost_profile: cost.FusionCostProfile | None = None) -> Choice | None:
+                 cost_profile: cost.FusionCostProfile | None = None,
+                 workload: FusionWorkload | None = None) -> Choice | None:
     """Choose a shared split factor for eligible regions and a sync for their reduction.
 
     Unsplit templates consider the first dependent edge. Other ordered boundaries
@@ -333,7 +339,7 @@ def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pre
     for r in regions:
         require(unseen.isdisjoint(r.inputs), "unordered SSA input")
         unseen.difference_update(t.name for t in r.outputs)
-    stages = tuple(_stage(r, p, pressure, rows) for r in regions)
+    stages = tuple(_stage(r, p, pressure, rows, workload) for r in regions)
     sequential = tuple((i,) for i in range(len(stages)))
     eligible = [i for i, s in enumerate(stages) if s.limit > 1 and s.extent > 1]
     # CUDA Flash partitions [s*L/S, (s+1)*L/S). Other launch ABIs
@@ -342,6 +348,8 @@ def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pre
               and schedule_backend(profile) == "cuda_cute"}
     layers = max(1, pressure.attention_layers)
     hot = max(0, p.l2_bytes - pressure.headroom_bytes)
+    if workload:
+        hot = pressure.total_kv_bytes + (workload.external_pressure_bytes or pressure.external_cache_pressure_bytes)
     # A split reduction is priced as an explicit launch and drain. Pass zero
     # partials to split_cost_us because cumulative traffic is priced below.
     drains = sum(p.raw_barrier_us if a.writes & (b.reads | b.writes) else p.war_barrier_us
@@ -370,7 +378,8 @@ def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pre
                 partials += split * s.partial
                 reduction = split * s.partial / (4e6 * max(p.vector_tflops, 1e-9))
                 total += body - s.body + p.issue_us + p.raw_barrier_us + reduction
-            traffic_us = _traffic_us(2 * layers * partials, pressure, hw) / layers
+            traffic_us = (roundtrip_us(layers * partials, p, pressure_bytes=hot) if workload else
+                          _traffic_us(2 * layers * partials, pressure, hw)) / layers
             total += traffic_us
         menus = [{_BARRIER: 0.}]
         if split > 1:

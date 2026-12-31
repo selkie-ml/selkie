@@ -22,7 +22,8 @@ from .bytespan_annotator import Arena, annotate_epochs_bytespans
 from .execution_ir import (
     BarrierKind, BufferSlot, CopyNode, EpochStep,
     FillNode, KernelArtifactRef, LaunchNode, PartitionProof, RuntimeOwners, RuntimePair, StorageClass,
-    _disjoint_by_proof, _span_partition_certified, expand_binding_effects, verify_partition_proof,
+    _backing_proofs, _disjoint_by_proof, _span_partition_certified, expand_binding_effects,
+    verify_partition_proof,
 )
 from .hw_solver import SyncEdgeQuery, SyncStrategy, select_sync_strategy
 
@@ -109,7 +110,7 @@ def _proofs(epoch: EpochStep, slots: Slots, line: int, prior: set[str] | None,
     return proofs
 
 
-def _runtime_owners(slots, kernels, line, rcb):
+def _runtime_owners(slots, kernels, line, rcb, backing):
     if kernels is None:
         return None
     artifacts = {}
@@ -119,7 +120,7 @@ def _runtime_owners(slots, kernels, line, rcb):
         artifacts[kernel.kernel_id] = kernel
     if isinstance(kernels, Mapping) and artifacts != kernels:
         raise ValueError("inconsistent kernel artifact mapping")
-    return RuntimeOwners(slots, artifacts, line, rcb_slot=rcb if rcb >= 0 else None)
+    return RuntimeOwners(slots, artifacts, line, rcb_slot=rcb if rcb >= 0 else None, backing=backing)
 
 
 def _certify_span(op_id, s, lo, hi, mode, tag, proofs, pairs):
@@ -132,16 +133,18 @@ def _certify_span(op_id, s, lo, hi, mode, tag, proofs, pairs):
 
 
 def _conflict(left: Sequence[Effect], right: Sequence[Effect], line: int, proofs: Proofs,
-              pairs: Pairs = (), *, epoch_id=None, left_id=None, right_id=None) -> bool:
+              pairs: Pairs = (), *, backing, epoch_id=None, left_id=None, right_id=None) -> bool:
     for pair in pairs:
         pair.check_scope(epoch_id, proofs)
     for s, lo, hi, m, t in left:
         for v, a, b, n, u in right:
-            if s != v or m is n is _READ:
+            if backing.get(s, s) != backing.get(v, v) or m is n is _READ:
                 continue
             if (lo < b and a < hi or
                     m is not _READ and n is not _READ and lo // line < (b + line - 1) // line
                     and a // line < (hi + line - 1) // line):
+                if s != v:
+                    return True  # Proofs authorize only their declared logical slot.
                 if left_id != right_id and any(
                         p.matches(left_id, s, lo, hi, m, t) and p.matches(right_id, v, a, b, n, u)
                         for p in pairs):
@@ -153,6 +156,7 @@ def _conflict(left: Sequence[Effect], right: Sequence[Effect], line: int, proofs
 
 def split_aliased_quotient_epoch(
     epoch: EpochStep, slots: Slots, *, cache_line_bytes: int = 128, pairs: Pairs = (),
+    backing: Mapping[int, int] | None = None,
 ) -> tuple[tuple[EpochStep, ...], int]:
     """Split conflicts, contracting certified co-writers into indivisible groups."""
     if cache_line_bytes < 1:
@@ -163,15 +167,17 @@ def split_aliased_quotient_epoch(
         return (epoch,), 0
     if not epoch.ops:
         raise ValueError("empty epoch")
+    backing = backing or {}
     proofs = _proofs(epoch, slots, cache_line_bytes, None, pairs)
+    physical_proofs = _backing_proofs(proofs, backing)
     rows = [tuple(_effects(op, slots)) for op in epoch.ops]
     owners: dict[tuple[str, int], set[int]] = defaultdict(set)
     for i, row in enumerate(rows):
         for s, lo, hi, mode, tag in row:
             if tag is not None:
                 _certify_span(epoch.ops[i].op_id, s, lo, hi, mode, tag, proofs, pairs)
-                owners[tag[0], s].add(i)
-    if owners.keys() != proofs.keys():
+                owners[tag[0], backing.get(s, s)].add(i)
+    if owners.keys() != physical_proofs.keys():
         raise ValueError("missing partition owner")
     groups = [{i} for i in range(len(rows))]
     for members in owners.values():
@@ -182,7 +188,7 @@ def split_aliased_quotient_epoch(
     edges: dict[int, set[int]] = {k: set() for k in roots}
     for i, row in enumerate(rows):
         for j in range(i):
-            if _conflict(row, rows[j], cache_line_bytes, proofs, pairs,
+            if _conflict(row, rows[j], cache_line_bytes, proofs, pairs, backing=backing,
                          epoch_id=epoch.epoch_id, left_id=epoch.ops[i].op_id, right_id=epoch.ops[j].op_id):
                 edges[roots[i]].add(roots[j])
     if not any(edges.values()) and len(rows) > 1:
@@ -193,7 +199,7 @@ def split_aliased_quotient_epoch(
         if not ready:
             raise ValueError("conflicting partition group")
         ops = tuple(op for op, k in zip(epoch.ops, roots) if k in ready)
-        certificates = tuple(p for key, p in proofs.items() if roots[min(owners[key])] in ready)
+        certificates = tuple(p for key, p in physical_proofs.items() if roots[min(owners[key])] in ready)
         result.append(EpochStep(epoch.epoch_id + len(result), len(ops) > 1,
                                 _NONE if result else epoch.pre_barrier,
                                 () if result else epoch.barrier_slots, ops, certificates))
@@ -203,10 +209,13 @@ def split_aliased_quotient_epoch(
 
 def guard_concurrent_quotient_splits(
     epochs: Iterable[EpochStep], slots: Slots, *, cache_line_bytes: int = 128, pairs: Pairs = (),
+    alias_groups: AliasGroups = (), backing: Mapping[int, int] | None = None,
 ) -> tuple[tuple[EpochStep, ...], int]:
     """Recheck physical aliases after allocation, before rebuilding barriers."""
     if cache_line_bytes < 1:
         raise ValueError("invalid cache line size")
+    if backing is None:
+        backing = _backing_slots(alias_groups)
     out: list[EpochStep] = []
     count = 0
     by_epoch = defaultdict(list)
@@ -214,7 +223,8 @@ def guard_concurrent_quotient_splits(
         by_epoch[pair.epoch_id].append(pair)
     for epoch in epochs:
         pieces, extra = split_aliased_quotient_epoch(
-            epoch, slots, cache_line_bytes=cache_line_bytes, pairs=tuple(by_epoch.pop(epoch.epoch_id, ())))
+            epoch, slots, cache_line_bytes=cache_line_bytes, backing=backing,
+            pairs=tuple(by_epoch.pop(epoch.epoch_id, ())))
         count += extra
         for piece in pieces:
             out.append(piece if piece.epoch_id == len(out) else replace(piece, epoch_id=len(out)))
@@ -265,7 +275,25 @@ def _plan_alias_groups(plan) -> AliasGroups:
 
 
 def _backing_slots(groups: AliasGroups) -> dict[int, int]:
-    return {slot: group[0] for group in groups for slot in group}
+    """Use the minimum slot of each connected component, independent of input order."""
+    parent = {}
+
+    def root(slot):
+        parent.setdefault(slot, slot)
+        while parent[slot] != slot:
+            parent[slot] = parent[parent[slot]]
+            slot = parent[slot]
+        return slot
+
+    for group in groups:
+        if not group:
+            continue
+        leader = root(group[0])
+        for slot in group[1:]:
+            peer = root(slot)
+            parent[max(leader, peer)] = min(leader, peer)
+            leader = min(leader, peer)
+    return {slot: root(slot) for slot in parent}
 
 
 def _coordinates(ops: tuple[Op, ...], slots: tuple[BufferSlot, ...], rcb: int,
@@ -437,9 +465,10 @@ def _prepare(source: tuple[EpochStep, ...], slots: tuple[BufferSlot, ...], rcb: 
     if cached is not None:
         return cached
     # Authorize against original IDs and barriers before splitting renumbers epochs.
-    runtime = _runtime_owners(slots, kernels, line, rcb)
+    runtime = _runtime_owners(slots, kernels, line, rcb, backing)
     pairs = tuple(pair for epoch in source for pair in runtime.step(epoch)) if runtime else ()
-    epochs, splits = guard_concurrent_quotient_splits(source, slots, cache_line_bytes=line, pairs=pairs)
+    epochs, splits = guard_concurrent_quotient_splits(source, slots, cache_line_bytes=line,
+                                                      pairs=pairs, backing=backing)
     ops = tuple(op for epoch in epochs for op in epoch.ops)
     result = epochs, splits, ops, _coordinates(ops, slots, rcb, line, backing)
     _session.put(key, (source, slots), result)
@@ -896,7 +925,7 @@ def verify_dag_schedule(
     if len(ids) != len(ops):
         raise ValueError("duplicate input op")
     positions = [-1] * len(ops)
-    runtime = _runtime_owners(slots, kernels, cache_line_bytes, rcb_slot)
+    runtime = _runtime_owners(slots, kernels, cache_line_bytes, rcb_slot, backing)
     # For each destination stage record the last fence before each epoch.
     # Dispatch-facing barriers do not retire hazards facing later blits.
     raw = [-1, -1]
@@ -908,6 +937,7 @@ def verify_dag_schedule(
     intervals: dict[int, list[tuple[int, int, int, AccessMode, Tag, RuntimePair | None]]] = defaultdict(list)
     mutable = set()
     scheduled = []
+    previous_pdl = False
     for k, epoch in enumerate(scheduled_epochs):
         if not epoch.ops:
             raise ValueError("empty epoch")
@@ -922,6 +952,10 @@ def verify_dag_schedule(
             raise ValueError("BLIT_TO_DISPATCH requires a dispatch")
         if epoch.pre_barrier is _PDL and not epoch.ops[0].pdl_overlap:
             raise ValueError("PDL requires an opted-in dispatch")
+        if epoch.pre_barrier is _PDL and not previous_pdl:
+            raise ValueError("missing device visibility or execution barrier: "
+                             "PDL requires an immediately preceding opted-in dispatch")
+        previous_pdl = compute and not epoch.concurrent and epoch.ops[0].pdl_overlap
         if epoch.pre_barrier in (_RAW, _BLIT):
             raw[compute] = war[compute] = k
             if compute and epoch.pre_barrier is _BLIT:
@@ -934,6 +968,7 @@ def verify_dag_schedule(
         if runtime is not None:
             pairs = runtime.step(epoch)
             proofs = runtime.proofs
+            physical_proofs = runtime.backing_proofs
             for pair in pairs:
                 pair.check_scope(epoch.epoch_id, proofs)
         else:
@@ -945,7 +980,8 @@ def verify_dag_schedule(
                         raw[compute] if isinstance(ops[src], LaunchNode) else blit):
                     visible.add(p.source_op_id)
             proofs = _proofs(epoch, slots, cache_line_bytes, visible)
-        certs.append(proofs)
+            physical_proofs = _backing_proofs(proofs, backing)
+        certs.append(physical_proofs)
         owners: dict[tuple[str, int], set[int]] = defaultdict(set)
         lines: dict[int, list[tuple[int, int, int, int, Tag, RuntimePair | None]]] = defaultdict(list)
         for op in epoch.ops:
@@ -959,8 +995,10 @@ def verify_dag_schedule(
                     raise ValueError("invalid byte interval")
                 pair = None
                 if tag is not None:
+                    # Certify the original slot first. Each backing/domain key
+                    # below then identifies exactly one authorized logical slot.
                     pair = _certify_span(op.op_id, s, lo, hi, m, tag, proofs, pairs)
-                    owners[tag[0], s].add(tag[1])
+                    owners[tag[0], backing.get(s, s)].add(tag[1])
                 s = backing.get(s, s)
                 intervals[s].append((lo, hi, i, m, tag, pair))
                 if m is _READ:
@@ -972,10 +1010,10 @@ def verify_dag_schedule(
                     for j, a, b, end, part, prior_pair in lines[s]:
                         if (i != j and first < end and a // cache_line_bytes < stop
                                 and not (pair is not None and pair == prior_pair)
-                                and not _disjoint_by_proof(s, lo, hi, tag, a, b, part, proofs)):
+                                and not _disjoint_by_proof(s, lo, hi, tag, a, b, part, physical_proofs)):
                             raise ValueError("concurrent writes share a cache line")
                     lines[s].append((i, lo, hi, stop, tag, pair))
-        for key, p in proofs.items():
+        for key, p in physical_proofs.items():
             if owners[key] != set(p.partition_ids):
                 raise ValueError("incomplete partition")
     if -1 in positions:
@@ -1218,7 +1256,7 @@ def _scratch_colors(rows: dict[int, list[_Use]], starts: list[int], capacity: in
 
 def eliminate_scratch_war_aliases(
     epochs: Iterable[EpochStep], slots: Slots, *, cache_line_bytes: int = 128,
-    max_extra_bytes: int = 0,
+    max_extra_bytes: int = 0, alias_groups: AliasGroups = (),
 ) -> tuple[tuple[EpochStep, ...], tuple[WarRelocation, ...]]:
     """Rename bounded scratch values causing execution waits, within existing capacity.
 
@@ -1229,7 +1267,12 @@ def eliminate_scratch_war_aliases(
         raise ValueError("invalid relocation budget or alignment")
     original = tuple(epochs)
     slots = tuple(slots)
-    key = _session.key("war", (original, slots), line=cache_line_bytes, budget=max_extra_bytes)
+    # A logical slot's local liveness index cannot prove free space in an
+    # aliased allocation. Pin every member, including the representative.
+    pinned = {member for slot, root in _backing_slots(alias_groups).items() if slot != root
+              for member in (slot, root)}
+    key = _session.key("war", (original, slots), line=cache_line_bytes, budget=max_extra_bytes,
+                       pinned=tuple(sorted(pinned)))
     cached = _session.get(key)
     if cached is not None:
         return cached if cached[1] else (original, ())
@@ -1238,7 +1281,7 @@ def eliminate_scratch_war_aliases(
     moves = []
     for slot in slots:
         rows = by_slot.get(slot.slot_id)
-        if not rows:
+        if not rows or slot.slot_id in pinned:
             continue
         for producer, uses, offset in _scratch_colors(rows, starts, slot.nbytes, cache_line_bytes):
             names = []
@@ -1291,7 +1334,8 @@ def schedule_annotated_epochs(
         epochs = annotate_epochs_bytespans(epochs, slots, kernels=kernels, bucket_m=bucket_m,
                                            layout_map=layout_map, arena=arena)
     if eliminate_war:
-        epochs, moves = eliminate_scratch_war_aliases(epochs, slots, cache_line_bytes=cache_line_bytes)
+        epochs, moves = eliminate_scratch_war_aliases(epochs, slots, cache_line_bytes=cache_line_bytes,
+                                                     alias_groups=alias_groups)
     result = schedule_dag(epochs, slots, kernels=kernels, **bounds, **schedule_options)
     verify_dag_schedule(result.orig_ops, result.epochs, slots, kernels=kernels,
                         fixed_deps=result.dependencies, **bounds)

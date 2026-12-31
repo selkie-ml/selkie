@@ -115,6 +115,10 @@ def _kind(n):
     return type(n).__name__
 
 
+def _has_indexed_load(ops, ids):
+    return any(_kind(ops[i]) == "Load" and ops[i].index for i in ids)
+
+
 def _defs(n):
     if _kind(n) == "Store":
         return ()
@@ -135,6 +139,8 @@ class _Dispatch:
     merge: tuple = ()
     stores: tuple = ()
     histogram: str = ""
+    validation: tuple = ()
+    invalid_rows: str = ""
 
 
 _ROUTE_TILE = 128
@@ -181,6 +187,7 @@ class SubgraphSchedule:
     exported_buffers: dict
     rankings: dict
     ranking_bytes: int
+    scatter_status: dict
 
 
 def _vmem(d, bindings, values, live, batch, outputs):
@@ -331,6 +338,7 @@ def schedule_program(program, target):
         vmem += ranking_bytes
     stages, dispatches, workspace = [], [], {}
     external, partials, exported = set(), {}, {}
+    has_scatter = any(ops[j].index for j in stores)
 
     def closure(keys):
         pending, seen = list(keys), set()
@@ -372,7 +380,11 @@ def schedule_program(program, target):
         grid_y = spec.split_factor if kind == "split_partials" else 1
         if heads and not pallas:
             grid_y = ceil((d["h"] + 2 * d["k"]) / 4)
-        grid_x = 1 if dispatch.histogram else d["m"]
+        grid_x = 1 if dispatch.histogram or dispatch.validation else d["m"]
+        if has_scatter and not pallas and dispatch.partial is not None and _has_indexed_load(ops, ids):
+            flag = _aux(values.keys() | workspace.keys(), ops[dispatch.partial].out, "invalid_rows")
+            workspace[flag] = ("i32", d["m"])
+            dispatch = replace(dispatch, invalid_rows=flag)
         stage = program.stage_type(stage_id=sid, name=f"stage_{sid}", kind=kind,
             op_ids=tuple(sorted(ids)), grid_dims=(grid_x, grid_y, 1), block_dims=(threads, 1, 1),
             vector_width=vector, shared_bytes=shared, vmem_bytes=vmem, barrier_guarded=True,
@@ -429,9 +441,45 @@ def schedule_program(program, target):
     if splits:
         single = replace(next(reversed(splits.values())), stage_index=1)
 
+    scatter_status, domains = {}, {}
+
+    def prepare_scatter(store_ids):
+        # Validate once per index vector and capacity, across the entire
+        # active batch. Computed indices must survive the dispatch boundary.
+        if pallas:
+            return
+        checks, materialize = [], set()
+        for j in store_ids:
+            store = ops[j]
+            key = store.index
+            if not key:
+                continue
+            capacity = d[store.tensor.axes[0]]
+            domain = key, capacity
+            if domain not in domains:
+                status = _aux(values.keys() | workspace.keys(), key, "scatter_status")
+                domains[domain] = status
+                workspace[status] = ("i32", 1)
+                checks.append((key, capacity, status))
+                src = ops[producers[key]]
+                direct = (_kind(src) == "Load" and src.tensor.axes == "m" and not src.view
+                          and not src.offset and not src.strides and not src.broadcast_from)
+                if not direct and key not in external:
+                    reserve(key)
+                    materialize.add(key)
+            scatter_status[store.tensor.name] = domains[domain]
+        if materialize:
+            append("split_merge" if splits else "fused", closure(materialize), single,
+                   _Dispatch(tuple(sorted(materialize)), tuple(sorted(external)), merge=tuple(partials)))
+            external.update(materialize)
+        if checks:
+            append("scatter_validate", (), program.reduction_type(threads_per_group=threads),
+                   _Dispatch(imports=tuple(sorted(external)), validation=tuple(checks)))
+
     run_keys = tuple(dict.fromkeys(ops[i].src for i in runs))
     after = [j for j in stores if closure(deps[j]).intersection(runs)]
     before = tuple(j for j in stores if j not in after)
+    prepare_scatter(before)
     keys = list(run_keys) + [k for j in before for k in deps[j]]
     if keys:
         append("split_merge" if splits else "fused", closure(keys) | set(before), single,
@@ -445,12 +493,13 @@ def schedule_program(program, target):
                 workspace[rank.buffer] = ("i32", (rank.tiles + 2) * (rank.experts + 1))
                 append("histogram", (), program.reduction_type(threads_per_group=threads),
                        _Dispatch(imports=(key,), histogram=key))
+        prepare_scatter(after)
         ids = closure(k for j in after for k in deps[j]) | set(after)
         append("scatter_runs", ids, program.reduction_type(threads_per_group=threads),
                _Dispatch((), tuple(sorted(external)), None, tuple(partials), tuple(after)))
     if len(program.stages) > len(stages):
         raise ValueError("too many requested stages for this graph")
-    if not pallas and len(bindings) + len(workspace) + 1 > target.max_args:
+    if not pallas and target.backend != "msl" and len(bindings) + len(workspace) + 1 > target.max_args:
         raise ValueError("kernel argument budget exceeded")
     digest = (program.canonical_digest(), asdict(target), vector,
               [asdict(s) for s in stages], asdict(program.numeric_contract))
@@ -458,7 +507,8 @@ def schedule_program(program, target):
     return SubgraphSchedule(program, target, d, values, tuple(bindings.values()),
                             {k: (first[k], last[k]) for k in first}, tuple(levels), vector,
                             tuple(stages), max(s.shared_bytes for s in stages),
-                            vmem, regs, key, tuple(dispatches), workspace, exported, rankings, ranking_bytes)
+                            vmem, regs, key, tuple(dispatches), workspace, exported, rankings, ranking_bytes,
+                            scatter_status)
 
 
 def make_kernel(s, source, entry_points, metadata):
@@ -482,8 +532,16 @@ def _helpers(t):
     f = "" if metal else "f"
     w = t.wave_size
     code = []
-    if not metal:
+    if metal:
+        code.append("inline uint bits_abs(float x) { return as_type<uint>(x) & 0x7fffffffu; }")
+    else:
         code.append(f"""
+#include <string.h>
+{prefix} uint32_t bits_abs(float x) {{
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    return u & 0x7fffffffu;
+}}
 struct alignas(8) bf16x4 {{ {bf} x, y, z, w; }};
 {prefix} float4 load_bf16x4(bf16x4 a) {{
     return make_float4(float(a.x), float(a.y), float(a.z), float(a.w));
@@ -496,7 +554,11 @@ struct alignas(8) bf16x4 {{ {bf} x, y, z, w; }};
 using wave_mask = uint{w}_t;
 {prefix} int lds_padded_stride(int j) {{ return j + j / {t.lds_banks}; }}
 {prefix} wave_mask wave_ballot(bool test) {{ return wave_mask(__ballot(test)); }}""")
-    for op, typ in (("sum", "float"), ("max", "float"), ("min", "float"), ("first", "int")):
+    code.append(f"""{prefix} float peak_max(float x, float y) {{
+    return (isnan(x) || isnan(y)) ? NAN : fmax{f}(x, y);
+}}""")
+    for op, typ in (("sum", "float"), ("max", "float"), ("min", "float"),
+                    ("first", "int"), ("peak", "float")):
         code.append(f"{prefix} {typ} wave_{op}({typ} v) {{")
         step = w // 2
         while step:
@@ -508,6 +570,8 @@ using wave_mask = uint{w}_t;
                 other = f"__shfl_xor_sync(0xffffffffu, v, {step})"
             if op == "sum":
                 code.append(f"    v += {other};")
+            elif op == "peak":
+                code.append(f"    v = peak_max(v, {other});")
             elif op == "first":
                 code.append(f"    int peer{step} = {other};")
                 code.append(f"    if (peer{step} < v) v = peer{step};")
@@ -526,6 +590,7 @@ using wave_mask = uint{w}_t;
     return (1.0f + float(q % unit) / float(unit)) * exp2{f}(float(q/unit-bias));
 }}
 {prefix} int nearest_code(float x, int unit, int bias, int limit) {{
+    if (isnan(x)) return limit == 126 ? 0x7f : 0;
     int lo = 0, hi = limit;
     while (lo < hi) {{
         int a = (lo + hi) / 2;
@@ -541,10 +606,14 @@ using wave_mask = uint{w}_t;
     return nearest_code(fabs{f}(x), 2, 1, 7) | (signbit(x) ? 8 : 0);
 }}
 {prefix} int encode_mxfp8(float x) {{
+    if (isnan(x)) return 0x7f;
     return nearest_code(fabs{f}(x), 8, 7, 126) | (signbit(x) ? 128 : 0);
 }}
 {prefix} float decode_nvfp4(int q) {{ return (q & 8 ? -1.0f : 1.0f) * magnitude(q & 7, 2, 1); }}
-{prefix} float decode_mxfp8(int q) {{ return (q & 128 ? -1.0f : 1.0f) * magnitude(q & 127, 8, 7); }}
+{prefix} float decode_mxfp8(int q) {{
+    if ((q & 127) == 127) return NAN;
+    return (q & 128 ? -1.0f : 1.0f) * magnitude(q & 127, 8, 7);
+}}
 """)
     return "\n".join(code)
 
@@ -584,6 +653,7 @@ class _CEmitter:
         self.t = t = schedule.target
         self.w = t.wave_size
         self.metal, self.hip = t.backend == "msl", t.backend == "hip"
+        self.wide = "long" if self.metal else "int64_t"
         self.f = "" if self.metal else "f"
         self.sync = ("threadgroup_barrier(mem_flags::mem_threadgroup);"
                      if self.metal else "__syncthreads();")
@@ -659,6 +729,8 @@ class _CEmitter:
             addr = self._view_elem_addr(view, axes, ctx)
         else:
             st, indices = n.strides, ctx
+            if n.index and not st:
+                st = strides(shape_of(n.tensor.axes, self.d))
             if dtype in _PACKED and (n.strides or n.offset):
                 shape = shape_of(axes, self.d)
                 st = st or strides((*shape[:-1], shape[-1] + shape[-1] % 2))
@@ -702,7 +774,7 @@ class _CEmitter:
             base = f"({self.offset(axes, ctx)}) * {width}"
             col = ctx[n.axis]
             x = self.temp(f"work_{key}[{base} + {col}]")
-            self.begin(f"for (int p = 1; p < {count} && p * {width} / {count} <= {col}; ++p)")
+            self.begin(f"for ({self.wide} p = 1; p < {count} && p * {width} / {count} <= {col}; ++p)")
             self.put(f"{x} += work_{key}[{base} + p * {width} / {count} - 1];")
             self.end()
         elif key in self.slots:
@@ -710,14 +782,15 @@ class _CEmitter:
             x = self.local(key, pos)
             if getattr(n, "op", None) == "softmax":
                 mass = self.local(key, pos, "mass")
-                x = f"exp{self.f}({self.expr(n.src, ctx)} - {x}) / {mass}"
+                src = self.expr(n.src, ctx)
+                x = f"({x} == -INFINITY ? 0.0f : exp{self.f}({src} - {x}) / {mass})"
         elif _kind(n) == "Load":
             x = self.load(n, ctx)
         elif _kind(n) == "QuantDequant":
             x = self.codec(n, ctx)
         else:
             x = self.expression(n, ctx)
-            if n.dtype != "f32" and n.op not in ("cast", "pack_e4m3"):
+            if n.dtype in ("bf16", "f16") and n.op != "cast":
                 x = f"float({self.types[n.dtype]}({x}))"
         result = self.temp(x, typ)
         self.cache[tag] = result
@@ -728,8 +801,12 @@ class _CEmitter:
         if op == "gather":
             axis = self.v[args[0]].axes[-1]
             j = self.expr(args[1], ctx)
-            val = self.expr(args[0], {**ctx, axis: f"(({j} >= 0 && {j} < {self.d[axis]}) ? {j} : 0)"})
-            return val
+            result = self.temp("0", "int") if n.dtype == "i32" else self.temp("0.0f")
+            self.begin(f"if ({j} >= 0 && {j} < {self.d[axis]})")
+            val = self.expr(args[0], {**ctx, axis: j})
+            self.put(f"{result} = {val};")
+            self.end()
+            return result
         if op == "rope":
             a = self.v[n.out].axes[-1]
             j = ctx[a]
@@ -804,9 +881,9 @@ class _CEmitter:
         s = self.expr(n.scale, ctx)
         codec = n.codec
         if codec == "mxfp8":
-            s = self.temp(f"exp2{self.f}(float({s}) - 127.0f)")
+            s = self.temp(f"{s} == 255 ? NAN : exp2{self.f}(float({s}) - 127.0f)")
         elif codec == "nvfp4":
-            s = self.temp(f"magnitude({s}, 8, 7) * {_literal(n.tensor_scale)}")
+            s = self.temp(f"decode_mxfp8({s}) * {_literal(n.tensor_scale)}")
         bias = self.expr(n.bias, ctx) if n.bias else "0.0f"
         if n.decode:
             if codec in ("mxfp8", "nvfp4"):
@@ -824,7 +901,7 @@ class _CEmitter:
                 legal = (axis in axes and len(axes) == view.logical.rank and
                          prove_vector(view, axis=axes.index(axis), lanes=4, start_multiple=4).legal)
             else:
-                st = n.strides or strides(shape_of(axes, self.d))
+                st = n.strides or strides(shape_of(n.tensor.axes, self.d))
                 legal = (axes.endswith(axis) and st[-1] == 1 and not n.offset % 4
                          and all(s % 4 == 0 for s in st[:-1]))
             if legal:
@@ -844,7 +921,7 @@ class _CEmitter:
         self.begin(f"for (int rank = 0; rank < {k}; ++rank)")
         self.put("float best = -INFINITY;")
         self.put(f"int id = {extent};")
-        self.begin(f"for (int col = lane; col < {extent}; col += {self.w})")
+        self.begin(f"for ({self.wide} col = lane; col < {extent}; col += {self.w})")
         val = self.expr(n.src, {**self.coords(axes, "r"), n.axis: "col"})
         self.begin(f"if (({val} < upper || ({val} == upper && col > previous)) && "
                    f"({val} > best || ({val} == best && col < id)))")
@@ -937,11 +1014,11 @@ class _CEmitter:
                     self.put(f"{self.local(key, 'j')} = {var};")
         else:
             rest = axes.replace(n.axis, "")
-            self.begin(f"for (int r = tid; r < {self.size(rest)}; r += {self.threads})")
+            self.begin(f"for ({self.wide} r = tid; r < {self.size(rest)}; r += {self.threads})")
             self.put("float total = 0.0f;")
             if partial:
                 count = self.stage.reduction_stage.split_factor
-                self.begin(f"for (int j = part * {width} / {count}; "
+                self.begin(f"for ({self.wide} j = part * {width} / {count}; "
                            f"j < (part + 1) * {width} / {count}; ++j)")
             else:
                 self.begin(f"for (int j = 0; j < {width}; ++j)")
@@ -964,35 +1041,35 @@ class _CEmitter:
         merge = i in self.dispatch.merge
         if merge:
             factor = self.s.workspace[n.scale][1] // self.d["m"]
-            self.begin(f"for (int j = lane; j < {factor}; j += {self.w})")
-            self.put(f"peak = fmax{f}(peak, work_{n.scale}[row * {factor} + j]);")
+            self.begin(f"for ({self.wide} j = lane; j < {factor}; j += {self.w})")
+            self.put(f"peak = peak_max(peak, work_{n.scale}[row * {factor} + j]);")
             self.end()
-            self.put("peak = wave_max(peak);")
+            self.put("peak = wave_peak(peak);")
             self.put(f"if (lane == 0) {self.local(n.scale, 'r')} = peak / 127.0f;")
             self.end()
             return
         if group:
             ctx = self.coords(scale_axes, "r")
-            self.put(f"int base = {ctx['b']} * {group};")
-            self.begin(f"for (int j = base + lane; j < base + {group} && j < {self.d[a[-1]]}; j += {self.w})")
+            self.put(f"{self.wide} base = {ctx['b']} * {group};")
+            self.begin(f"for ({self.wide} j = base + lane; j < base + {group} && j < {self.d[a[-1]]}; j += {self.w})")
             ctx[a[-1]] = "j"
         elif partial:
             size = self.size(a)
             factor = self.stage.reduction_stage.split_factor
-            self.begin(f"for (int j = part * {size} / {factor} + lane; "
+            self.begin(f"for ({self.wide} j = part * {size} / {factor} + lane; "
                        f"j < (part + 1) * {size} / {factor}; j += {self.w})")
             ctx = self.coords(a, "j")
         else:
-            self.begin(f"for (int j = lane; j < {self.size(a)}; j += {self.w})")
+            self.begin(f"for ({self.wide} j = lane; j < {self.size(a)}; j += {self.w})")
             ctx = self.coords(a, "j")
         x = self.expr(n.src, ctx)
         if n.codec == "q4_g64":
             value = f"{x} - {self.expr(n.bias, ctx)}" if n.bias else x
         else:
             value = f"fabs{f}({x})"
-        self.put(f"peak = fmax{f}(peak, {value});")
+        self.put(f"peak = peak_max(peak, {value});")
         self.end()
-        self.put("peak = wave_max(peak);")
+        self.put("peak = wave_peak(peak);")
         if partial:
             self.put(f"if (lane == 0) work_{n.scale}[row * {factor} + part] = peak;")
             self.end()
@@ -1004,7 +1081,8 @@ class _CEmitter:
             result = (f"peak <= {_literal(10*unit)} ? int(peak > {_literal(0.25*unit)}) : "
                       f"nearest_code(peak / {_literal(6*n.tensor_scale)}, 8, 7, 126)")
         elif n.codec == "mxfp8":
-            result = f"fmax{f}(0.0f, floor{f}(log2{f}(fmax{f}(peak, 1.17549435e-38f))) + 119.0f)"
+            self.put("int er = int(bits_abs(peak) >> 23);")
+            result = "er == 255 ? 255 : (er > 8 ? er - 8 : 0)"
         else:
             result = "peak / 15.0f"
         self.put(f"if (lane == 0) {self.local(n.scale, 'r')} = {result};")
@@ -1026,7 +1104,7 @@ class _CEmitter:
         if merge:
             factor = self.s.workspace[n.out][1] // (self.d["m"] * outer)
         offset = f"(row * {outer} + r) * {factor}"
-        self.begin(f"for (int r = wave; r < {outer}; r += {self.waves})")
+        self.begin(f"for ({self.wide} r = wave; r < {outer}; r += {self.waves})")
         ctx = self.coords(axes, "r")
         if n.out in self.dispatch.exports and self.dispatch.partial is not None:
             self.strip_guard(ctx)
@@ -1043,7 +1121,7 @@ class _CEmitter:
             self.put(f"int id = {size};")
         vector = not merge and self.s.vector_width == 4 and n.op in ("sum_sq", "dot")
         if vector:
-            self.begin(f"for (int j = {low} + 4 * lane; j + 3 < {high}; j += {4*self.w})")
+            self.begin(f"for ({self.wide} j = {low} + 4 * lane; j + 3 < {high}; j += {4*self.w})")
             vctx = {**ctx, axis: "j"}
             x = self.vector(n.src, vctx, axis, not partial)
             y = self.vector(n.weight, vctx, axis, not partial) if n.weight else x
@@ -1056,7 +1134,7 @@ class _CEmitter:
                 return self.temp(f"work_{n.out}[{offset} + j]")
             return self.expr(n.src, {**ctx, axis: "j"})
 
-        self.begin(f"for (int j = {low} + lane; j < {high}; j += {self.w})")
+        self.begin(f"for ({self.wide} j = {low} + lane; j < {high}; j += {self.w})")
         x = read()
         if arg:
             index = self.temp(f"work_{aux}[{offset} + j]", "int") if merge else "j"
@@ -1064,6 +1142,8 @@ class _CEmitter:
             self.put(f"acc = {x};")
             self.put(f"id = {index};")
             self.end()
+        elif lse:
+            self.put(f"acc = peak_max(acc, {x});")
         elif op != "sum":
             self.put(f"acc = f{op}{f}(acc, {x});")
         elif vector or (not merge and n.op in ("sum_sq", "dot")):
@@ -1077,16 +1157,16 @@ class _CEmitter:
             self.put(f"id = wave_first(acc == high ? id : {size});")
             self.put("acc = high;")
         else:
-            self.put(f"acc = wave_{op}(acc);")
+            self.put(f"acc = wave_{'peak' if lse else op}(acc);")
         if lse:
             self.put("float mass = 0.0f;")
-            self.begin(f"for (int j = {low} + lane; j < {high}; j += {self.w})")
+            self.begin(f"for ({self.wide} j = {low} + lane; j < {high}; j += {self.w})")
             scale = f"work_{aux}[{offset} + j] * " if merge else ""
-            self.put(f"mass += {scale}exp{f}({read()} - acc);")
+            self.put(f"mass += {scale}exp{f}({read()} - (acc == -INFINITY ? 0.0f : acc));")
             self.end()
             self.put("mass = wave_sum(mass);")
             if not partial and n.op == "lse":
-                self.put(f"acc += log{f}(mass);")
+                self.put(f"acc = acc == -INFINITY ? -INFINITY : acc + log{f}(mass);")
         if n.op == "mean" and not partial:
             self.put(f"acc /= {size}.0f;")
         self.begin("if (lane == 0)")
@@ -1112,6 +1192,27 @@ class _CEmitter:
         self.put(f"if ({j} < part * {size} / {spec.split_factor} || "
                  f"{j} >= (part + 1) * {size} / {spec.split_factor}) continue;")
 
+    def validate_scatter(self, checks, invalid_rows):
+        """Write one status per domain. 0 is valid, 1 is out of bounds, 2 is a collision."""
+        self.put(f"if (tid != 0 || active_M > {self.d['m']}u) return;")
+        for key, capacity, status in checks:
+            word = f"work_{status}[0]"
+            self.put(f"{word} = 0;")
+            self.begin("for (int i = 0; i < int(active_M); ++i)")
+            for flag in invalid_rows:
+                self.put(f"if (work_{flag}[i]) {{ {word} = 1; break; }}")
+            slot = self.expr(key, {"m": "i"})
+            self.begin(f"if ({slot} < 0 || {slot} >= {capacity})")
+            self.put(f"{word} = 1;")
+            self.put("break;")
+            self.end()
+            # Keep checking bounds after a duplicate, as in the oracle.
+            self.begin(f"for (int j = 0; j < i && {word} == 0; ++j)")
+            prev = self.expr(key, {"m": "j"})
+            self.put(f"if ({prev} == {slot}) {word} = 2;")
+            self.end()
+            self.end()
+
     def write(self, key, store=None):
         t = self.v[key]
         axes = t.axes
@@ -1120,14 +1221,15 @@ class _CEmitter:
         if packed:
             width = self.d[axes[-1]]
             size = size // width * ceil(width / 2)
-        self.begin(f"for (int i = tid; i < {size}; i += {self.threads})")
+        self.begin(f"for ({self.wide} i = tid; i < {size}; i += {self.threads})")
         ctx = self.coords(axes, "i", packed)
         if self.dispatch.partial is not None:
             self.strip_guard(ctx)
         row = "row"
         if store is not None and store.index:
+            status = self.s.scatter_status[store.tensor.name]
+            self.put(f"if (work_{status}[0] != 0) continue;")
             row = self.expr(store.index, ctx)
-            self.put(f"if ({row} < 0 || {row} >= {self.d[store.tensor.axes[0]]}) continue;")
         x = self.expr(key, ctx)
         if packed:
             axis = axes[-1]
@@ -1295,6 +1397,10 @@ class _CEmitter:
         self.lines, self.depth, self.slots, self.cache, self.scans = [], 1, {}, {}, {}
         self.scopes = []
         group = "tg" if self.metal else "blockIdx"
+        invalid_rows = [p.invalid_rows for p in self.s.dispatches[:stage.stage_id] if p.invalid_rows]
+        if dispatch.validation:
+            self.validate_scatter(dispatch.validation, invalid_rows)
+            return self.function(name)
         self.put(f"int row = int({group}.x);")
         self.put(f"if (active_M > {self.d['m']}u || row >= int(active_M)) return;")
         if self.s.program.row_schedule == "head_local":
@@ -1307,9 +1413,21 @@ class _CEmitter:
             self.histogram(dispatch.histogram)
             return self.function(name)
         if dispatch.partial is not None:
-            self.put(f"int part = int({group}.y);")
+            self.put(f"{self.wide} part = {self.wide}({group}.y);")
         ids = stage.op_ids
         used = set(dispatch.exports)
+        # An invalid indexed load can return before exporting a scatter
+        # index. Leave an invalid slot for the validator in that case.
+        if dispatch.exports and (invalid_rows or _has_indexed_load(self.ops, ids)):
+            for key in dispatch.exports:
+                if self.v[key].axes == "m" and self.v[key].dtype == "i32":
+                    self.put(f"if (tid == 0) work_{self.s.exported_buffers[key]}[row] = -1;")
+        # Row indices are uniform across splits. One writer publishes failure
+        # on early return, so later passes never consume stale partials.
+        if dispatch.invalid_rows:
+            self.put(f"if (part == 0 && tid == 0) work_{dispatch.invalid_rows}[row] = 1;")
+        for flag in invalid_rows:
+            self.put(f"if (work_{flag}[row]) return;")
         for j in ids:
             used.update(self.s.program.dependencies(self.ops[j]))
         for i in ids:
@@ -1351,6 +1469,8 @@ class _CEmitter:
             self.write(k)
         for i in dispatch.stores:
             self.write(self.ops[i].src, self.ops[i])
+        if dispatch.invalid_rows:
+            self.put(f"if (part == 0 && tid == 0) work_{dispatch.invalid_rows}[row] = 0;")
         return self.function(name)
 
 
@@ -1374,6 +1494,8 @@ class _CEmitter:
         for key, (dtype, _) in self.s.workspace.items():
             bind("work_" + key, dtype, key in readonly)
         names.append("active_M")
+        if self.metal and len(names) > self.t.max_args:
+            raise ValueError("kernel argument budget exceeded")
         self.signature.append(tuple(names))
         if self.metal:
             args += [f"constant uint &active_M [[buffer({len(args)})]]",
@@ -1403,6 +1525,7 @@ class _CEmitter:
         source = "\n\n".join([header, _helpers(self.t), *tables, *kernels]) + "\n"
         return make_kernel(self.s, source, entries, dict(
             bindings=tuple(self.signature), workspace=self.s.workspace,
+            scatter_status=self.s.scatter_status,
             exported_buffers=self.s.exported_buffers,
             vector_width=self.s.vector_width, wave_size=self.w,
             language=self.t.language, math_mode=self.t.math_mode,

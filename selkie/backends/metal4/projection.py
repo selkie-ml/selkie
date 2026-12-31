@@ -9,6 +9,7 @@ from ...contracts import require
 from ...ir import TensorSpec
 from ...lower.fusion import FusedGraph, fuse_model
 from ...ops import normalize_op_attrs
+from ...weight_residency import direct_packed
 from ..metal_common import headers
 from . import qwen4_kernels as kernels
 
@@ -130,10 +131,32 @@ def _g_helpers(args):
     return _G_MATH + (_G_PACK if any(a[1] == "uchar" for a in args) else "")
 
 
+def projection_residency(desc):
+    """Describe direct reads of the compiler-bound planes, including optional bias."""
+    codec = desc.physical_codec
+    if codec not in ("q4_g64", "nvfp4", "w4a8", "mxfp8", "w8a8") or len(desc.slot_names) < 2:
+        return None
+    size = prod(desc.shape)
+    if codec == "q4_g64":
+        width = 2 if _g_type(desc.scale_dtype) == "half" else 4
+        group, codes, meta = 64, size//2, size//64*width*(len(desc.slot_names)-1)
+    elif codec in ("nvfp4", "w4a8"):
+        gains = 4 * desc.shape[0] if codec == "nvfp4" and len(desc.slot_names) == 3 else 0
+        group, codes, meta = 16, size//2, size//16 + gains
+    elif codec == "mxfp8":
+        group, codes, meta = 32, size, size//32
+    else:
+        n, k = prod(desc.shape[:-1]), desc.shape[-1]
+        group, codes, meta = 1, (n+63)//64*64*k if desc.layout == "col_panel64" else size, 4*n
+    return direct_packed(codec, codec=codec, layout=desc.layout, align_k=group,
+                         packed_bytes=codes, metadata_bytes=meta)
+
+
 def _weight_read(ctx, name, var, index):
     """Bind stored planes and return a float load at a logical flat index."""
     desc = ctx.weights[name]
-    codec, k = desc.physical_codec, desc.shape[-1]
+    packed = projection_residency(desc)
+    codec, k = packed.kernel_key if packed else desc.physical_codec, desc.shape[-1]
     keys = ctx.weight_args(name)
     i = f"ulong({index})"
     args = []

@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from math import prod
 
 from ..contracts import require
-from ..dsl import codec_weight_nbytes
+from ..dsl import weight_spec_nbytes
 from ..ir import ModelSpec, WeightSpec
 from ..schedule import (PROJECTION_WIDTHS, canonical_model_name, load_nvidia_table, load_v4,
                         schedule_arch, schedule_backend)
@@ -137,9 +137,7 @@ def _packed_bytes(w: WeightSpec) -> int:
         rows = prod(w.shape[:-1])
         return ((rows + 63) // 64) * 64 * w.shape[-1] + 4 * rows
     if w.codec == "nvfp4":
-        # Interleaved rows include the padded half record. Expert gains
-        # are a separate FP32 array, outside the codec's row layout.
-        return codec_weight_nbytes(w.shape, w.codec, w.scale_dtype) + 4 * w.shape[0]
+        return weight_spec_nbytes(w)
     if w.codec in ("mxfp8", "q4_g64"):
         group = w.group_size or {"mxfp8": 32, "q4_g64": 64}[w.codec]
         codes = count if w.codec == "mxfp8" else (count + 1) // 2

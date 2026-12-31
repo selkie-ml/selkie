@@ -22,7 +22,7 @@ from ...lower.execution_plan import (
     BarrierKind, BufferSlot, EpochStep, FillNode, StorageClass,
     build_execution_plan, verify_execution_plan,
 )
-from ...lower.fusion import FusedGraph, FusedOp, fuse_model
+from ...lower.fusion import FusedGraph, FusedOp, fuse_model, verify_fused_graph
 from ...model_sim import _deployment_shape
 from ...numeric import swar_e4m3fn_pack
 from ...numpy_ref import unpack_nvfp4_down_aligned, unpack_nvfp4_interleaved_gu
@@ -112,7 +112,9 @@ def _encode(w, value):
             specs.append((".global_scale", (shape[0],), "float32"))
             if arrays:
                 require(len(arrays) in (2, 3), "expected codes, scales and optional expert gains")
-                source = np.asarray(arrays[2] if len(arrays) == 3 else 1., np.float32)
+                # Cancel the projection's /2688 for raw dense block scales.
+                default_gain = 2688. if len(shape) == 2 else 1.
+                source = np.asarray(arrays[2] if len(arrays) == 3 else default_gain, np.float32)
                 arrays = (*arrays[:2], np.broadcast_to(source, (shape[0],)))
         return codec, "signed_int4" if codec == "w4a8" else "row_major", parts(*specs)
     if codec in ("w8a8", "nvfp4", "mxfp8", "w4a8"):
@@ -659,7 +661,7 @@ def _glue_regions(ctx, registry):
     return tuple(replaced.get(i, r) for i, r in enumerate(regions) if i not in skipped)
 
 
-def _emit(ctx, registry, *, enable_glue=True):
+def _emit(ctx, registry, record_region=None, *, enable_glue=True, fixed_partition=False):
     t = ctx.tape
     if not ctx.certified:
         t.legacy_rope = not enable_glue
@@ -672,18 +674,21 @@ def _emit(ctx, registry, *, enable_glue=True):
                 t.temp(name, elements * _dtype(tensor.dtype).itemsize)
     spans = {}
     regions = ctx.graph.ops
-    if enable_glue and not ctx.certified and ctx.kind != "target_commit":
+    if enable_glue and not fixed_partition and not ctx.certified and ctx.kind != "target_commit":
         regions = _glue_regions(ctx, registry)
     for region in regions:
         if ctx.kind == "target_commit" and region.ops[-1].op is not OpKind.TreeVerifyCommit:
             continue
         start = len(t.ops)
-        for op, entry in registry.resolve_region(region, ctx):
+        resolved = registry.resolve_region(region, ctx)
+        for op, entry in resolved:
             first = len(t.ops)
             entry.emitter(op, ctx)
             if entry.supports_icb:
                 for _, kid, *_ in t.ops[first:]:
                     t.artifacts[kid] = replace(t.artifacts[kid], support_icb=True)
+        if record_region is not None:
+            record_region(ctx, region, resolved, start, len(t.ops))
         if len(region.ops) == 1:
             spans[region.ops[0].op_id] = range(start, len(t.ops))
     model = ctx.graph.model
@@ -753,7 +758,8 @@ def compile_model_metal4(spec, overlay=None, *, weights=None, mode="direct_m4", 
                          ext=None, pipelined=True, custom_registry=None, prefusion=None,
                          cost_guided=False, allow_sibling_fusion=None, cost_profile=None,
                          proof_carrying_verify=False, schedule_dag_opt: bool = False,
-                         eliminate_war_aliases: bool = True, enable_glue: bool = True) -> CompiledMetal4Model:
+                         eliminate_war_aliases: bool = True, enable_glue: bool = True,
+                         fused_graph=None, record_region=None) -> CompiledMetal4Model:
     """Materialize all bucket descriptors without loading Metal or allocating device memory.
 
     Disable glue for unfused replay, including the original full-width NeoX source.
@@ -771,10 +777,15 @@ def compile_model_metal4(spec, overlay=None, *, weights=None, mode="direct_m4", 
     registry = emitters.DEFAULT_REGISTRY if registry is None else registry
     profile = profile_or_hw or reference_hw_knowledge("m5_ultra_80c")
     report = lower_overlay_to_target(spec, overlay or DeploymentOverlay(), profile, ctx=length, registry=custom_registry)
-    require(report.execution_plan is not None, "a Metal target is required")
+    require(report.backend in ("metal4_nax", "metal3_simdgroup"), "a Metal target is required")
     if overlay and overlay.batch:
         spec = _deployment_shape(spec, overlay.batch.max_streams, overlay.batch.verify_width_per_stream)
-    graph = fuse_model(spec, overlay, enabled_rules=enabled_rules, disabled_rules=disabled_rules,
+    if fused_graph is not None:
+        verify_fused_graph(fused_graph, proof_carrying=True, registry=custom_registry)
+        require(fused_graph.model == spec and fused_graph.overlay == overlay
+                and fused_graph.ar_inplace == ar_inplace and fused_graph.pack_state_slabs == pack_state_slabs,
+                "incompatible Metal region partition")
+    graph = fused_graph or fuse_model(spec, overlay, enabled_rules=enabled_rules, disabled_rules=disabled_rules,
                        ar_inplace=ar_inplace, pack_state_slabs=pack_state_slabs,
                        profile_or_hw=profile, registry=custom_registry, prefusion=prefusion,
                        cost_guided=cost_guided, allow_sibling_fusion=allow_sibling_fusion,
@@ -807,7 +818,9 @@ def compile_model_metal4(spec, overlay=None, *, weights=None, mode="direct_m4", 
         tape_cls = emitters.TapeView if certified else kernels.Tape
         tape = tape_cls(layout, width, "ar" if effective == "target_ar" else "verify")
         ctx = EmitContext(graph, layout, tape, effective, certified, tensors, states, debug_logits, profile, custom_registry)
-        proposed[id(ctx)] = _emit(ctx, registry, enable_glue=enable_glue)
+        # A supplied partition must retain one trace entry per verified region.
+        proposed[id(ctx)] = _emit(ctx, registry, record_region, enable_glue=enable_glue,
+                                  fixed_partition=fused_graph is not None)
         contexts.append((kind, ctx))
     if certified and not pack_state_slabs:
         _unstack_native(layout, states, contexts)

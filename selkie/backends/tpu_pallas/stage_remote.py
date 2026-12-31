@@ -101,6 +101,7 @@ _EXPLICIT_ALLOWLIST: tuple[str, ...] = (
     "selkie/regions.py",
     "selkie/registry.py",
     "selkie/schedule.py",
+    "selkie/segmented_work.py",
     "selkie/sim.py",
     "selkie/tables/tpu_v5e.json",
     "selkie/tables/tpu_v6e.json",

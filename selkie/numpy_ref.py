@@ -225,10 +225,12 @@ def _weight(w, codec):
             levels = np.array([0., .5, 1., 1.5, 2., 3., 4., 6.], np.float32)
             values = np.concatenate((levels, -levels))[values]
             scales = swar_e4m3fn_unpack(scales)
-            gain = np.asarray(extra[0] if extra else 1., np.float32)
-            while gain.ndim < scales.ndim:
-                gain = gain[..., None]
-            scales *= gain / np.float32(2688)
+            # Only dense two-plane weights carry raw block scales.
+            if extra or words.ndim > 2:
+                gain = np.asarray(extra[0] if extra else 1., np.float32)
+                while gain.ndim < scales.ndim:
+                    gain = gain[..., None]
+                scales *= gain / np.float32(2688)
     elif codec == "w8a8":
         return words * np.asarray(scales, np.float32)[..., None]
     else:
@@ -396,6 +398,9 @@ def _moe(x, ids, probs, weights, p):
     for expert in np.unique(routes):
         def select(w):
             if isinstance(w, tuple):
+                # Expert planes use normalized scales even when gain is implicit.
+                if p["codec"] == "nvfp4" and len(w) == 2:
+                    w = (*w, np.float32(1))
                 return tuple(a[expert] if np.ndim(a) else a for a in w)
             return w[expert]
 
@@ -977,6 +982,10 @@ def _execute(node, args, weights, state, slots, p, block_sizes, active_m=None):
             if np.any((x < 0) | (x >= p["vocab"])):
                 raise ValueError("Invalid token")
             w = weights[0]
+            if p["codec"] == "nvfp4" and isinstance(w, tuple) and len(w) == 2:
+                # Batch and token axes must not turn a dense table into an expert bank.
+                rows = tuple(a[x.ravel()] for a in w)
+                return _weight(rows, p["codec"]).reshape(*x.shape, -1)
             rows = tuple(a[x] for a in w) if isinstance(w, tuple) else w[x]
             return _weight(rows, p["codec"])
         case OpKind.RMSNorm:

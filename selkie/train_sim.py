@@ -2,7 +2,7 @@
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from functools import lru_cache
 from hashlib import sha256
@@ -79,6 +79,8 @@ class TrainingSimReport:
     remat_plan: RematPlan
     sharding_plan: ShardingPlan
     bottlenecks: tuple[str, ...]
+    # Search provenance is independent of the numerical simulation result.
+    executable_on_target: bool | None = field(default=None, compare=False)
 
     @property
     def weight_gib(self):
@@ -127,6 +129,8 @@ class TrainingSimReport:
             return value
 
         data = encode(asdict(self))
+        if self.executable_on_target is None:
+            del data["executable_on_target"]
         data.update({name.removesuffix("_bytes") + "_gib": value / (1 << 30)
                      for name, value in data.items() if name.endswith("_bytes")})
         return data
@@ -159,16 +163,18 @@ def _register_auto_tuner(solver):
 
 def auto_tune_training(spec, target, cfg=TrainingConfig(), *, chips=None, interconnect=None,
                        remat_policies=("none", "selective_moe", "selective_attn", "loop_boundary", "auto"),
-                       allow_offload=True, top_k=5,
+                       allow_offload=True, top_k=5, mode="simulation_only", capabilities=None,
+                       selection="frontier",
                        coeffs: CalibrationCoeffs | None = None,
                        physical_overlay: PhysicalCalibrationOverlay | str | Path | None = None,
                        expected_sku: SkuFingerprint | None = None) -> tuple[TrainingSimReport, ...]:
-    """Search legal layouts and microbatch counts, returning the fastest Pareto plans."""
+    """Search simulated meshes by default. Use mode="executable" for emitter constraints."""
     profile = resolve_profile(target) if coeffs is not None or physical_overlay is not None else target
     profile, overlay = _resolve_physical_profile(profile, physical_overlay, expected_sku)
     with _search_calibration(profile, coeffs, overlay.payload_sha256 if overlay else ""):
         return _auto_tuner(spec, profile, cfg, chips=chips, interconnect=interconnect,
-                           remat_policies=remat_policies, allow_offload=allow_offload, top_k=top_k)
+                           remat_policies=remat_policies, allow_offload=allow_offload, top_k=top_k,
+                           mode=mode, capabilities=capabilities, selection=selection)
 
 
 _profile = resolve_profile
@@ -1023,7 +1029,8 @@ def simulate_training(spec, target, cfg=TrainingConfig(), *, remat: RematPlan | 
     graph = _graph(spec, cfg, registry)
     if interconnect and interconnect.chips > 1 and sharding is None:
         with _search_calibration(profile, coeffs, digest):
-            rows = _sharding_solver(graph, profile, cfg, interconnect, top_k=1, remat_policy=cfg.remat_policy)
+            rows = _sharding_solver(graph, profile, cfg, interconnect, top_k=1,
+                                    remat_policy=cfg.remat_policy, mode="simulation_only")
         if not rows:
             raise ValueError("no fitting training plan")
         sharding = rows[0].sharding_plan

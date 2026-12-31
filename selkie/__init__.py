@@ -52,7 +52,7 @@ _register_sharding_solver(solve_sharding, default_interconnect, _valid_sharding)
 _register_auto_tuner(_auto_tune_training)
 
 _NUMCHECK_BACKENDS = ("cuda", "cuda_cute", "tpu", "tpu_pallas", "metal4", "metal4_nax",
-                      "cpu_sme", "apple_ane")
+                      "cpu_sme", "apple_ane", "rocm_hip")
 
 
 def _probe_backend_blocker(name, device):
@@ -218,6 +218,10 @@ def _dispatch_numcheck_backend(backend, *, args, names, output, repro_text=None)
         elif repro_text is not None:
             registry = replace(adapter.default_cuda_registry(),
                                cases=default_registry().cases + adapter.cuda_cases(Tier.EXHAUSTIVE))
+    elif module == "rocm_hip":
+        registry = adapter.registry()
+        if args.list:
+            result = dict(backends=registry.list_backends(), cases=registry.list_cases())
     else:
         if backend == "metal4_nax":
             specs, factory = adapter.metal4_nax_cases(), adapter.make_nax_adapter

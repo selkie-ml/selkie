@@ -162,7 +162,7 @@ def validate_tpu_receipt(metadata, mxu_dim):
 
 
 def is_schedule_arch(arch) -> bool:
-    return isinstance(arch, str) and (arch in ("apple9", "apple10") or arch in TPU_MXU_DIMS
+    return isinstance(arch, str) and (arch in ("apple9", "apple10", "gfx942") or arch in TPU_MXU_DIMS
                                      or (arch.startswith("sm") and arch[2:].isdigit()))
 
 
@@ -213,6 +213,8 @@ def schedule_backend(profile) -> str | None:
     arch = schedule_arch(profile)
     if arch in (*NVIDIA_ARCHES, "sm120"):
         return "cuda_cute"
+    if arch == "gfx942":
+        return "rocm_hip"
     if arch in ("apple9", "apple10"):
         return "metal4_nax" if arch == "apple10" else "metal3_simdgroup"
     if arch in TPU_MXU_DIMS:

@@ -10,6 +10,7 @@ from ..dsl import _tensor_bytes as _bytes
 from ..ir import LastTileWins, TensorSpec
 from ..model_sim import weight_nbytes
 from ..ops import OpKind
+from ..segmented_work import capacity_tiles, plan_segmented_work, raw_tiles
 from ..sim import SelkieSim, TpuStage
 from ..verifier import verify_static_isolation
 from ..verifier_core import _verification_scope
@@ -41,7 +42,17 @@ def lower_tpu_model(model, profile, choices=(), *, registry=None) -> PhysicalPla
     ops = model.ops
     require(type(choices) is tuple, "expected immutable schedule choices")
     d = table.mxu_dim
-    choices = choices or (Schedule(tile_m=8, tile_n=d, tile_k=d, matmul_engine="mxu"),) * len(ops)
+    if not choices:
+        def default_choice(op):
+            tm = 8
+            if op.op is OpKind.GroupedMoE:
+                attrs = dict(op.attrs)
+                routes = model.max_batch * model.max_verify_m * attrs["K"]
+                tm = plan_segmented_work(routes, attrs["E"], attrs["K"],
+                                         supported_tiles=raw_tiles(d)).tile_m
+            return Schedule(tile_m=tm, tile_n=d, tile_k=d, matmul_engine="mxu")
+
+        choices = tuple(map(default_choice, ops))
     require(len(choices) == len(ops), "one schedule required per operation")
     for op, choice in zip(ops, choices, strict=True):
         require(not isinstance(choice, LastTileWins) and type(choice) is Schedule,
@@ -227,10 +238,9 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy, *
         routes = rows * attrs["K"]
         active = min(routes, attrs["E"])
         weight_bytes = ceil(weight_bytes * active / attrs["E"])
-        tm = 8 if routes <= 64 else d//4
+        require(tm in raw_tiles(d), "unsupported raw MoE tile_m")
         f = attrs["f"]
-        # The route packer rounds each nonempty expert independently.
-        row_tiles = min(routes, ceil(routes / tm) + attrs["E"] - 1)
+        row_tiles = capacity_tiles(routes, attrs["E"], tm)
         grid = (row_tiles, ceil(2*f/d), ceil(model.d_model/d))
         # Each projection writes padded FP32 rows while its BF16 input
         # remains live. The two projections reuse the same workspace.
@@ -246,6 +256,8 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy, *
         reduction_axes = 1
         blocks = ((tm, d), (d, d), (8, d))
         live = buffers*(6*tm*d + 4*8*d) + 4*tm*d + 6*d*d
+        check_memory_bounds(live, configured=caps.mosaic_limit_bytes,
+                            architecture=load_tpu_v1(profile).max_vmem_limit_bytes)
         basis = "bf16"
         ops = 6 * row_tiles * tm * ceil(f/d)*d * ceil(model.d_model/d)*d
         phases += ("group_routes", "gate_up", "swiglu", "down", "inverse_route")

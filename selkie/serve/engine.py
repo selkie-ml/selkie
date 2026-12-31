@@ -348,7 +348,7 @@ class LogitsEngine:
         if not request.ignore_eos:
             stops.update(self.info.eos_token_ids)
         buffer = _StopBuffer(request.stop_strings)
-        decoder = StreamDecoder(self.tokenizer)
+        decoder = StreamDecoder(self.tokenizer, prompt_ids=request.prompt_ids)
         seed = self._default_seed if request.seed is None else request.seed
         if seed is not None:
             seed %= 1 << 64

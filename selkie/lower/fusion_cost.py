@@ -11,9 +11,10 @@ from ..hw_catalog import HardwareCatalog
 from ..hw_knowledge import HardwareKnowledge, HardwareProfile, hw_from_nvidia_table
 from ..model_sim import EXTENDED_HARDWARE_PROFILES
 from ..schedule import load_metal4_overlay
-from ..target import (HARDWARE_PROFILES, NVIDIA_SKU_ALIASES, SYNTHETIC_M5U_PROFILE,
+from ..target import (NVIDIA_SKU_ALIASES, SYNTHETIC_M5U_PROFILE,
                       TPU_HARDWARE_PROFILES, PhysicalCalibrationOverlay, SkuFingerprint,
                       SkuFingerprintMismatch, TargetProfile, apply_tier_b_overlay)
+from .physical_pricing import FusionCostDelta, KernelFootprint, read_bandwidth_gbs, roundtrip_us
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +67,10 @@ class FusionCostProfile:
         if kernel_class in ("gqa_paged_decode", "moe_gather"):
             read = self.regime_param_map(kernel_class).get("bw_gather_read_gbs", read)
         return self if read == self.dram_read_gbs else replace(self, dram_read_gbs=read)
+
+    def body_us(self, fp: KernelFootprint) -> float:
+        """Apply this calibrated profile's occupancy and throughput limits."""
+        return estimate_kernel_body_us(fp, self)
 
 
 def matrix_tops_for(p: FusionCostProfile, math_dtype: str = "bf16") -> float:
@@ -299,10 +304,13 @@ def load_fusion_cost_profile_from_table(table_path_or_dict: str | Path | dict,
             p = _from_hardware(hw, sku, raw["arch"])
             p = replace(p, pdl_overlap_us=row.get("pdl_overlap_us", p.pdl_overlap_us))
         else:
-            # Schedule-only rows share the generation's projection.
-            target = target or HARDWARE_PROFILES.get(sku, HARDWARE_PROFILES["m4_max_40c"])
-            p = replace(load_fusion_cost_profile(target), sku=sku, n_cores=row["cores"],
-                        max_regs_per_thread=row.get("max_vgprs", target.max_vgprs))
+            # Apple schedule rows omit bandwidth, cache and per-core register limits.
+            target = EXTENDED_HARDWARE_PROFILES.get(sku)
+            arch = "apple9" if row.get("matmul_engine") == "simdgroup" else "apple10"
+            if (target is None or target.key.arch != arch or raw.get("arch", arch) != arch
+                    or target.key.cores != row["cores"]):
+                raise ValueError(f"no matching {arch} hardware profile for SKU {sku!r}")
+            p = load_fusion_cost_profile(target)
     elif "runtimes" in raw:
         p = _direct_runtime(raw)
         row = raw["runtimes"]["m4_direct"]
@@ -337,24 +345,6 @@ def load_fusion_cost_profile_from_table(table_path_or_dict: str | Path | dict,
 
 
 M5_ULTRA_CARBON_REFERENCE = load_fusion_cost_profile_from_table(load_metal4_overlay())
-
-
-@dataclass(frozen=True, slots=True)
-class KernelFootprint:
-    grid_tgs: int
-    threads_per_tg: int
-    tg_mem_bytes: int
-    regs_per_thread: int
-    dram_read_bytes: int
-    dram_write_bytes: int
-    l2_bytes: int
-    flops: float
-    use_matrix: bool
-    serial_lanes: int = 0
-    replicated_input_bytes: int = 0
-    tmem_cols: int = 0
-    name: str = ""
-    math_dtype: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,34 +427,24 @@ def estimate_kernel_body_us(fp: KernelFootprint, profile: FusionCostProfile) -> 
         1000 * max(p.l2_gbs, p.dram_read_gbs) * max(phi, 1e-9))
 
 
-@dataclass(frozen=True, slots=True)
-class FusionCostDelta:
-    baseline_us: float
-    fused_us: float
-    delta_us: float
-    saving_us: float
-    threshold_us: float
-    accepted: bool
-
-
-def _roundtrip_us(size: int, p: FusionCostProfile) -> float:
-    rate = p.dram_rw_gbs if size > p.l2_bytes > 0 else p.l2_gbs
-    return 2 * size / (1000 * rate)
+def _roundtrip_us(size: int, p: FusionCostProfile, *, pressure_bytes=0) -> float:
+    return roundtrip_us(size, p, pressure_bytes=pressure_bytes)
 
 
 def delta_fuse_us(body_u_us: float, body_v_us: float, body_fused_us: float,
                   mid_bytes: int, profile: FusionCostProfile, *, sole_fence: bool = True,
-                  fence_kind: str = "raw", noise_us: float = 0., use_gate: bool = True) -> FusionCostDelta:
+                  fence_kind: str = "raw", noise_us: float = 0., use_gate: bool = True,
+                  sigma_delta_us: float = 0., pressure_bytes: int = 0) -> FusionCostDelta:
     """Cancel the common dispatch. A surviving fence cannot contribute to savings."""
     p = profile
     fences = {"raw": p.raw_barrier_us, "war": p.war_barrier_us, "blit": p.blit_us}
     drain = fences.get(fence_kind, 0.) if sole_fence else 0.
-    baseline = body_u_us + body_v_us + p.issue_us + drain + _roundtrip_us(mid_bytes, p)
-    delta = body_fused_us - baseline
+    baseline = body_u_us + body_v_us + p.issue_us + drain + _roundtrip_us(
+        mid_bytes, p, pressure_bytes=pressure_bytes)
     # The unchanged projection can dominate both alternatives. Apply
     # the noise floor to the net saving after cancelling that common work.
-    threshold = max(.5, noise_us) if use_gate else 0.
-    return FusionCostDelta(baseline, body_fused_us, delta, -delta, threshold, -delta > threshold)
+    threshold = max(.5, noise_us, 2 * sigma_delta_us) if use_gate else 0.
+    return FusionCostDelta.compare(baseline, body_fused_us, threshold)
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,13 +480,13 @@ def _flip(incumbent, alternative, baseline, candidate, noise, residency):
 def select_qkv(p: FusionCostProfile, M: int, D: int, Nq: int, Nkv: int,
                weight_bytes: tuple[int, int, int], *, act_bytes: int = 2,
                math_dtype: str = "bf16", noise_us: float = 0.,
-               residency: ResidencyCliffCheck | None = None) -> AttnFlipDecision:
+               residency: ResidencyCliffCheck | None = None, pressure_bytes: int = 0) -> AttnFlipDecision:
     """Price independent projections. Supply residency when the launch tile changes."""
     if len(weight_bytes) != 3:
         raise ValueError("expected Q, K and V weight sizes")
     rate = _attention_rate(p, math_dtype, noise_us, M, D, Nq, Nkv, act_bytes, *weight_bytes)
     x = M * D * act_bytes
-    read_x = x / (p.l2_gbs if x <= p.l2_bytes else p.dram_read_gbs)
+    read_x = x / read_bandwidth_gbs(x, p, pressure_bytes=pressure_bytes)
 
     def body(n, size):
         memory = size / p.dram_read_gbs + M * n * act_bytes / p.dram_write_gbs + read_x
@@ -518,7 +498,8 @@ def select_qkv(p: FusionCostProfile, M: int, D: int, Nq: int, Nkv: int,
 
 def select_mla(p: FusionCostProfile, B: int, S: int, q: int, H: int, dc: int, dn: int,
                dr: int, dv: int, *, cache: str, bpe: int = 2, math_dtype: str = "bf16",
-               noise_us: float = 0., residency: ResidencyCliffCheck | None = None) -> AttnFlipDecision:
+               noise_us: float = 0., residency: ResidencyCliffCheck | None = None,
+               pressure_bytes: int = 0) -> AttnFlipDecision:
     """Compare streaming MLA paths for latent, expanded, or both cache layouts.
 
     Latent-only starts absorbed. An available expanded cache is the incumbent.
@@ -536,8 +517,7 @@ def select_mla(p: FusionCostProfile, B: int, S: int, q: int, H: int, dc: int, dn
     if cache == "expanded":
         return AttnFlipDecision("expanded", cached, cached, 0., "only expanded cache available")
     read = (weights + latent) / (1000 * p.dram_read_gbs)
-    mid_bw = p.l2_gbs if expanded <= p.l2_bytes else p.dram_rw_gbs
-    expand = max(read + 2 * expanded / (1000 * mid_bw),
+    expand = max(read + _roundtrip_us(expanded, p, pressure_bytes=pressure_bytes),
                  (2 * B * S * H * dc * width + score) / rate) + p.issue_us + p.raw_barrier_us
     absorb = max(read, 2 * B * q * H * (dc * width + S * (2 * dc + dr)) / rate)
     if cache == "latent":

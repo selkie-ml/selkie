@@ -178,11 +178,29 @@ def _dims(names, values):
     return f"constexpr int {fields};"
 
 
-def _dense(arch, codec, split, dims=()):
+def _dense(arch, codec, split, dims=(), *, fanout=()):
     scalar = {"w8a8": "int8_t", "bf16": "__nv_bfloat16", "fp16": "__half", "fp8": "uint8_t"}[codec]
     acc = "int32_t" if codec == "w8a8" else "float"
     name = "selkie_dense_" + codec
     params = "" if dims else ", int M, int N, int K"
+    ports = f"const {scalar}* B, {acc}* out{params}"
+    dimensions, route, store = _dims("MNK", dims), "", "c[i]"
+    if fanout:
+        # Route whole N tiles to independent matrices. Keep the same MMA
+        # reduction and round once at each original BF16 output boundary.
+        if codec != "bf16" or split != 1 or any(n <= 0 or n % 8 for n in fanout) or sum(fanout) != dims[1]:
+            raise ValueError("unsupported dense fanout geometry")
+        name = "selkie_dense_bf16_fanout"
+        dimensions = _dims("MK", (dims[0], dims[2]))
+        ports = ", ".join(f"{qual}{scalar}* {key}{j}" for qual, key in (("const ", "B"), ("", "out"))
+                          for j in range(len(fanout)))
+        route = f"const {scalar}* B; {scalar}* out; int N;\n"
+        offset = 0
+        for j, width in enumerate(fanout):
+            route += (f"    if (n < {offset+width}) {{ B=B{j}; out=out{j}; N={width}; n-={offset}; }} else ")
+            offset += width
+        route += "return;"
+        store = "__float2bfloat16_rn(c[i])"
     mma = _mma(arch, codec)
     if codec == "fp8":
         mma = f'''#if {_FP8_GUARD}
@@ -192,12 +210,12 @@ def _dense(arch, codec, split, dims=()):
 #endif'''
     return f"""
 // Grid (ceil(N/8),ceil(M/16),{split}) x 32. Partial output [{split},M,N].
-extern "C" __global__ void {name}(const {scalar}* A, const {scalar}* B, {acc}* out{params}) {{
-    {_dims("MNK", dims)}
+extern "C" __global__ void {name}(const {scalar}* A, {ports}) {{
+    {dimensions}
     constexpr int pack = 4 / sizeof({scalar}), step = 8 * pack;
     __shared__ uint32_t panel[24 * 8];
     int lane = threadIdx.x, group = lane >> 2, j = lane % 4;
-    int m = blockIdx.y * 16, n = blockIdx.x * 8;
+    int m = blockIdx.y * 16, n = blockIdx.x * 8;{route}
     const unsigned long long tiles = (static_cast<unsigned long long>(K) + step - 1) / step;
     const int start = tiles * blockIdx.z / {split}, end = tiles * (blockIdx.z + 1ULL) / {split};
     {acc} c[4] = {{}};
@@ -228,7 +246,7 @@ extern "C" __global__ void {name}(const {scalar}* A, const {scalar}* B, {acc}* o
     }}
     for (int i = 0; i < 4; ++i) {{
         int row = m + group + 8*(i/2), col = n + 2*j + i%2;
-        if (row < M && col < N) out[(size_t(blockIdx.z)*M + row)*N + col] = c[i];
+        if (row < M && col < N) out[(size_t(blockIdx.z)*M + row)*N + col] = {store};
     }}
 @trigger
 }}
@@ -263,11 +281,11 @@ def emit_dense_fp16_kernel(arch: str, m: int, n: int, k: int, *,
 
 
 def emit_dense_bf16_kernel(arch: str, m: int, n: int, k: int, *,
-                           split_k: int = 1, pdl_overlap: bool = False) -> str:
+                           split_k: int = 1, pdl_overlap: bool = False, fanout: tuple[int, ...] = ()) -> str:
     _check(arch, pdl_overlap, m, n, k, split_k)
     if not arch_supports_bf16(arch):
         raise ValueError("native BF16 MMA requires sm80 or later")
-    return _source(arch, pdl_overlap, _dense(arch, "bf16", split_k, (m, n, k)))
+    return _source(arch, pdl_overlap, _dense(arch, "bf16", split_k, (m, n, k), fanout=fanout))
 
 
 def emit_dense_fp8_kernel(arch: str, m: int, n: int, k: int, *,

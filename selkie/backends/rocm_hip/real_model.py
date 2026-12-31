@@ -10,9 +10,13 @@ import struct
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 
+from ...weight_residency import (
+    QuantizedResidencyPlanner, WeightResidencyCandidate, WeightUse, direct_packed,
+)
 from .graph_runner import LiveHipGraphDriver
 from .kernels import CODECS, selections
 
@@ -294,20 +298,52 @@ def _storage(driver, receipt):
         graphs.append(graph)
         return graph
 
+    body_exc = None
+    cleanup_errors = []
     try:
         yield alloc, capture
+    except BaseException as exc:
+        body_exc = exc
+        raise
     finally:
-        for graph in reversed(graphs):
-            graph.close()
-        flag = 0
-        for ptr, size in owned:
-            driver.fill(ptr, size)
-        for ptr, size in owned:
-            flag |= driver.verify_zero_u64(ptr, size)
-            driver.free(ptr)
-        receipt["verify_zero_u64"] = receipt.get("verify_zero_u64", 0) | flag
-        if flag:
-            raise RuntimeError("nonzero device memory after wipe")
+        try:
+            for graph in reversed(graphs):
+                try:
+                    graph.close()
+                except BaseException as exc:
+                    cleanup_errors.append(exc)
+        finally:
+            flag = 0
+            nonzero = 0
+            for ptr, size in owned:
+                try:
+                    driver.fill(ptr, size)
+                except BaseException as exc:
+                    flag |= 1
+                    cleanup_errors.append(exc)
+            for ptr, size in owned:
+                try:
+                    nonzero |= driver.verify_zero_u64(ptr, size)
+                except BaseException as exc:
+                    flag |= 1
+                    cleanup_errors.append(exc)
+                finally:
+                    try:
+                        driver.free(ptr)
+                    except BaseException as exc:
+                        cleanup_errors.append(exc)
+            flag |= nonzero
+            receipt["verify_zero_u64"] = receipt.get("verify_zero_u64", 0) | flag
+            if nonzero:
+                cleanup_errors.append(RuntimeError("nonzero device memory after wipe"))
+
+        if body_exc is not None:
+            for error in cleanup_errors:
+                body_exc.add_note(f"ROCm storage cleanup failed: {error!r}")
+        elif len(cleanup_errors) == 1:
+            raise cleanup_errors[0]
+        elif cleanup_errors:
+            raise BaseExceptionGroup("ROCm storage cleanup failed", cleanup_errors)
 
 
 @dataclass(frozen=True)
@@ -459,9 +495,10 @@ class Session:
             self.routes = alloc(4 * c.layers * self.capacity * batch * c.top)
         else:
             self.gate, self.up = (alloc(2 * rows * c.f) for _ in range(2))
-        if weights.q4 and (rows >= 64 or batch >= 64):
-            # The fallback also expands the vocabulary projection at large batch.
-            self.expanded = alloc(2 * c.d * max(q, c.f, c.vocab))
+        self._planned_variant = weights.variant
+        self.residency_plan, self._dispatch = self._plan_residency()
+        self.expanded_bytes = self.residency_plan.workspace_bytes
+        self.expanded = alloc(self.expanded_bytes) if self.expanded_bytes else None
         self.logits = alloc(4 * batch * c.vocab)
         self.argmax_tmp = alloc(4 * batch * ((c.vocab + 1023) // 1024) * 3)
         self.top_ids, self.top_logprobs = (alloc(4 * batch * 5) for _ in range(2))
@@ -474,10 +511,69 @@ class Session:
         padded = self.pad_decode and rows == self.batch and rows >= 4
         return self.w.q4 and self.w.variant == 2 and (rows >= 16 or padded)
 
+    def _plan_residency(self):
+        """Inventory the two fixed passes. All generic projections share one stream."""
+        uses, candidates, keys = [], {}, {}
+
+        def add(phase, name, matrix, m, fused=None):
+            if not matrix.meta:  # A BF16 vocabulary head needs no Q4 workspace.
+                return
+            n, k = matrix.n, matrix.k
+            index = len(uses)
+            key = f"{phase}.{name}"
+            uses.append(WeightUse(key, "rocm_hip", "gfx942", "q4_g64", "interleaved_fp16",
+                                  m, n, k, phase, 2 if phase == "logits" else 1,
+                                  "exact", index, index, 2 * n * k))
+            storage = dict(codec="q4_g64", layout="interleaved_fp16", align_k=64,
+                           packed_bytes=n*k//2, metadata_bytes=n*k//16)
+            mfma = self._use_q4_mfma(m)
+            kernel = fused or ("q4_g64_mfma_gemm" if mfma else "q4_g64_gemv_bf16")
+            if (not fused and phase == "decode" and self.q4_partial
+                    and n == self.w.shape.d and k % 256 == 0):
+                kernel = "q4_g64_mfma_split"
+            tile = (16 if m < 64 else 64) if mfma else 1
+            options = []
+            if fused or mfma or m < 64:
+                options.append(direct_packed(kernel, tile_m=tile, **storage))
+            if not fused:
+                keys[phase == "prefill", id(matrix), m, n, k, phase == "logits"] = key
+                if m >= 64:
+                    # The scalar variant's native order is dequantize then BF16.
+                    options.append(WeightResidencyCandidate(
+                        "transient_expanded", "bf16_matmul_bf16w", tile_m=16,
+                        exact_order=not mfma, **storage))
+            candidates[key] = tuple(options)
+
+        if self.w.q4:
+            for phase, m in (("prefill", self.batch * self.prefix), ("decode", self.batch)):
+                decode = phase == "decode"
+                family = "mfma" if self._use_q4_mfma(m) else "gemv"
+                qkv = f"q4_g64_{family}_qkv" if decode else None
+                dual = m <= 8 or (decode and self._use_q4_mfma(m))
+                for i, layer in enumerate(self.w.layers):
+                    for name in ("q", "k", "v", "o"):
+                        add(phase, f"{i}.{name}", layer[name], m, qkv if name != "o" else None)
+                    if not self.w.shape.experts:
+                        for name in ("gate", "up", "down"):
+                            fused = f"q4_g64_{family}_dual" if dual and name != "down" else None
+                            add(phase, f"{i}.{name}", layer[name], m, fused)
+            # Both passes project only the last token of each sequence.
+            add("logits", "head", self.w.head, self.batch)
+        plan = QuantizedResidencyPlanner.inventory(uses, candidate_fn=lambda u: candidates[u.weight_id])
+        selected = dict(plan.realizations)
+        return plan, MappingProxyType({key: selected[name] for key, name in keys.items()})
+
     def linear(self, x, matrix, y, rows, residual=None, logits=False, *, prefill=False):
         w, meta, n, k = matrix.data, matrix.meta, matrix.n, matrix.k
         flags = [int(not logits), int(residual is not None)]
-        expand = prefill and rows >= 256 and not (rows % 128 or n % 128 or k % 32)
+        expand = False
+        if self.w.variant != self._planned_variant:
+            raise ValueError("projection variant changed since residency planning")
+        if meta:
+            choice = self._dispatch.get((prefill and not logits, id(matrix), rows, n, k, logits))
+            if choice is None:
+                raise ValueError("Q4 projection or shape absent from residency plan")
+            expand = choice.mode == "transient_expanded"
         if meta and self._use_q4_mfma(rows) and not expand:
             if (not prefill and not logits and self.q4_partial and rows == self.batch
                     and n == self.w.shape.d and k % 256 == 0):
@@ -499,6 +595,9 @@ class Session:
             self.op("q4_g64_gemv_bf16", [x, w, meta, None, y, residual], dims)
         else:
             if meta:
+                if (not expand or not self.expanded or self.expanded_bytes < 2 * n * k
+                        or choice.workspace_bytes < 2 * n * k):
+                    raise ValueError("missing or undersized planned Q4 expansion workspace")
                 self.op("dequantize_q4_g64_to_bf16", [w, meta, self.expanded], [n, k])
                 w = self.expanded
             name = "bf16_gemv_vec" if rows <= 8 else "bf16_matmul_bf16w"

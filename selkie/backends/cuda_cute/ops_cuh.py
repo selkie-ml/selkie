@@ -1,13 +1,12 @@
 """Host-side control ABI, codec models, and device primitives for CUDA decode."""
 from operator import index
-import struct
 
 import numpy as np
 
+from ...lower.execution_ir import RCB_SIZE, RoundControlBlock
 
-ROUND_CONTROL_BLOCK_BYTES = 256
-_CONTROL_FORMAT = "<QQQIIIIIIIIII8i8i8I8H20I"
-assert struct.calcsize(_CONTROL_FORMAT) == ROUND_CONTROL_BLOCK_BYTES
+
+ROUND_CONTROL_BLOCK_BYTES = RCB_SIZE
 
 
 def pack_round_control_block(*, pos=0, seed=0, ltw_epoch=0, active_m=1, bucket_m=1,
@@ -23,17 +22,21 @@ def pack_round_control_block(*, pos=0, seed=0, ltw_epoch=0, active_m=1, bucket_m
         values = tuple(values)
         if len(values) > 8:
             raise ValueError("at most eight control rows")
-        return (values + (default,) * 8)[:active_m] + (inactive,) * (8 - active_m)
+        prefix = tuple(map(index, values[:active_m]))
+        return prefix + (default,) * (active_m - len(prefix)) + (inactive,) * (8 - active_m)
 
     positions = rows(row_pos, 0, 0)
+    kv_span = index(kv_span)
     if max_ctx is None:
         max_ctx = max(active_m, kv_span, max(positions) + 1)
-    return struct.pack(
-        _CONTROL_FORMAT, pos, seed, ltw_epoch, active_m, bucket_m, tree_depth,
-        conv_cursor, ring_cursor, kv_span, flash_splits, flags, max_ctx, 0,
-        *rows(tokens, -1, -1), *rows(anc, -1, -2), *positions,
-        *rows(tree_mask, 0, 0), *([0] * 20),
-    )
+    return RoundControlBlock(
+        pos=index(pos), seed=index(seed), ltw_epoch=index(ltw_epoch),
+        active_M=active_m, bucket_M=bucket_m, tree_depth=index(tree_depth),
+        conv_cursor=index(conv_cursor), ring_cursor=index(ring_cursor), kv_span=kv_span,
+        flash_splits=index(flash_splits), flags=index(flags), max_ctx=index(max_ctx),
+        tokens=rows(tokens, -1, -1), anc=rows(anc, -1, -2), row_pos=positions,
+        tree_mask=rows(tree_mask, 0, 0),
+    ).pack()
 
 
 def prmt_swar_e4m3fn_unpack_ref(codes) -> np.ndarray:

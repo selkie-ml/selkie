@@ -1190,7 +1190,9 @@ def test_pass5_session_storage_and_dispatch(batch, monkeypatch):
     session = real.Session(driver, alloc, weights, batch, 1024, capacity=2048)
     assert session.capacity == 2048
     assert session.gqa_b4_t4 and session.gqa_heads == (2 if batch == 16 else 4)
-    assert spans[session.expanded] == 2 * c.d * c.vocab
+    plan = session.residency_plan
+    assert plan.workspace_bytes == plan.dequant_count == 0 and session.expanded is None
+    assert all(r.mode == "direct_packed" for _, r in plan.realizations)
     assert spans[session.cache] == 4 * c.layers * batch * 2048 * kv
     for prefill in (True, False):
         calls.clear()
@@ -1203,8 +1205,8 @@ def test_pass5_session_storage_and_dispatch(batch, monkeypatch):
         assert (session.split_tmp is None) == (splits == 1)
         if splits > 1:
             assert spans[session.split_tmp] == batch * c.heads * splits * 528
-        assert names.count("dequantize_q4_g64_to_bf16") == (7 if prefill else 0)
-        assert names.count("bf16_matmul_bf16w") == (7 if prefill else 0)
+        assert names.count("dequantize_q4_g64_to_bf16") == plan.dequant_count
+        assert names.count("bf16_matmul_bf16w") == plan.dequant_count
         assert names.count("silu_mul_bf16") == int(prefill)
         large = batch >= 16
         if not prefill:
@@ -1215,7 +1217,9 @@ def test_pass5_session_storage_and_dispatch(batch, monkeypatch):
                 assert d[3:6] == [2, 1, 1] and spans[p[6]] >= 4 * batch * c.d * d[7]
         fused = [d for op, _, d, *_ in calls if op == "q4_g64_mfma_gemm"]
         assert fused[-1] == [batch, c.vocab, c.d, 2, 0, 0, 0]
-        assert len(fused) == (1 if prefill or large else 3)
+        assert len(fused) == (8 if prefill else 1 if large else 3)
+        if prefill:
+            assert [d[5] for d in fused] == [0, 0, 0, 1, 0, 0, 1, 0]
     short = real.Session(driver, alloc, weights, 1, 14)
     assert (short.splits, short.gqa_heads) == (32, 4) and not short._use_q4_mfma(14)
     long = real.Session(driver, alloc, weights, 1, 1024)
@@ -1224,10 +1228,26 @@ def test_pass5_session_storage_and_dispatch(batch, monkeypatch):
     assert not real.Session(driver, alloc, weights, 4, 14)._use_q4_mfma(4)
     weights.variant = 1
     calls.clear()
+    with pytest.raises(ValueError, match="variant changed"):
+        session.linear(session.norm, weights.head, session.logits, batch, logits=True)
+    assert not calls
+    assert real.Session(driver, alloc, weights, 1, 14).capacity == 14 + real.WARMUP + real.STEPS
+
+
+def test_pass5_fallback_head_workspace():
+    from types import SimpleNamespace
+
+    c = real.MODELS["Qwen3-8B"]
+    calls = []
+    weights = SimpleNamespace(shape=c, variant=1, q4=True, layers=[],
+                              head=real.Matrix(128, 256, c.vocab, c.d))
+    driver = SimpleNamespace(launch=lambda *args: calls.append(args))
+    session = real.Session(driver, lambda size: size, weights, 64, 1)
+    assert session.expanded == session.residency_plan.workspace_bytes == 2 * c.vocab * c.d
+    assert session.residency_plan.for_weight("logits.head").mode == "transient_expanded"
     session.linear(session.norm, weights.head, session.logits, 64, logits=True)
     assert [op for op, *_ in calls] == ["dequantize_q4_g64_to_bf16", "bf16_matmul_bf16w"]
     assert calls[0][1][-1] == session.expanded
-    assert real.Session(driver, alloc, weights, 1, 14).capacity == 14 + real.WARMUP + real.STEPS
 
 
 def test_gqa_decode_head_groups(monkeypatch):

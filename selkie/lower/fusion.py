@@ -10,14 +10,16 @@ from math import ceil, isfinite, prod
 from typing import Literal
 
 from ..contracts import OrderPolicy, require
-from ..dsl import (CODEC_REGISTRY, DeploymentOverlay, ObservableContract, codec_weight_nbytes,
-                   verify_overlay_structure)
+from ..dsl import (CODEC_REGISTRY, DeploymentOverlay, ObservableContract, verify_overlay_structure,
+                   weight_spec_nbytes)
 from ..hw_knowledge import HardwareKnowledge
 from ..ir import CommitBinding, ModelSpec, OpNode, Param, TensorSpec
 from ..ops import OpKind, normalize_op_attrs
 from ..target import SYNTHETIC_M5U_PROFILE, TargetProfile
 from ..verifier import _check_pure_descriptor, derive_commit_bindings
 from . import fusion_cost as cost
+from .physical_pricing import (FusionWorkload, kernel_schedule, physical_footprint,
+                               price_realizations, pricing_cache_key)
 from .prefusion import PrefusionPlan, verify_prefusion
 
 
@@ -74,6 +76,7 @@ class FusedOp:
     visit_id: int | None = None
     order: OrderPolicy = OrderPolicy.ORDERED
     weight_cost: tuple[int, float] = (0, 0.)  # decode-row bytes and FLOPs
+    expert_banks: tuple[tuple[int, int, int], ...] = ()  # bytes, experts, top-k
 
 
 @dataclass(frozen=True, slots=True)
@@ -547,7 +550,7 @@ def _region(g, pattern, match):
                    packs, g.bindings if commit else (), tuple(sorted(match.attrs.items())),
                    g.visits.get(nodes[0].op_id),
                    OrderPolicy.ORDERED if any(o.order is OrderPolicy.ORDERED for o in nodes)
-                   else OrderPolicy.EXACT, _weight_cost(g, nodes))
+                   else OrderPolicy.EXACT, _weight_cost(g, nodes), _expert_banks(g, nodes))
 
 
 _CLUSTERS = frozenset(("read_norm_quant", "post_qkv", "router_topk", "merge_quant",
@@ -744,9 +747,14 @@ def _weight_nbytes(w) -> int:
     if w.codec in CODEC_REGISTRY:
         layout = CODEC_REGISTRY[w.codec]
         if not layout.group_size or w.shape[-1] % layout.group_size == 0:
-            gains = 4 * w.shape[0] if w.codec == "nvfp4" else 0
-            return codec_weight_nbytes(w.shape, w.codec, w.scale_dtype) + gains
+            return weight_spec_nbytes(w)
     return prod(w.shape) * _SCALAR_BYTES.get(w.codec, 2)
+
+
+def _expert_banks(g, ops):
+    return tuple((_weight_nbytes(g.weights[w]), g.attrs[o.op_id]["E"], g.attrs[o.op_id]["K"])
+                 for o in ops if o.op is OpKind.GroupedMoE for w in o.weights
+                 if len(g.weights[w].shape) == 3)
 
 
 def _weight_cost(g, ops):
@@ -933,9 +941,12 @@ class _Pricing:
     """Price structural proposals before backend tile selection."""
 
     def __init__(self, g: _Graph, profile: cost.FusionCostProfile, hw, pressure: CachePressureReport | None,
-                 prefill_rows=None):
+                 prefill_rows=None, *, workload: FusionWorkload | None = None):
         self.g, self.profile, self.hw, self.pressure = g, profile, hw, pressure
-        self.prefill_rows = prefill_rows
+        self.workload = workload or (FusionWorkload(active_m=prefill_rows, phase="prefill")
+                                     if prefill_rows is not None else None)
+        self.prefill_rows = self.workload.rows if self.workload else None
+        self.pressure_bytes = self.workload.external_pressure_bytes if self.workload else 0
         self.decisions = []
         self.attention_costs = {}
         self.tensors = {t.name: t for o in g.ops for t in o.outputs}
@@ -944,36 +955,13 @@ class _Pricing:
     def row_bytes(t: TensorSpec) -> int:
         return prod(t.shape[2:]) * _SCALAR_BYTES.get(t.dtype, 2)
 
+    def _input_bytes(self, inputs):
+        return sum(self.row_bytes(self.tensors[x]) for x in inputs if x in self.tensors)
+
     def footprint(self, ops, inputs, outputs) -> cost.KernelFootprint:
-        # One decode row. Projection tiles cover 128 output columns,
-        # while reductions use one row per group and four waves per group.
-        p = self.profile
-        linear = [o for o in ops if o.op is OpKind.Linear]
-        columns = sum(sum(self.g.attrs[o.op_id]["segments"]) for o in linear)
-        grid = max(1, ceil(columns / 128))
-        reads = sum(self.row_bytes(self.tensors[x]) for x in inputs if x in self.tensors)
-        writes = sum(self.row_bytes(t) for t in outputs)
-        flops = sum(4 * prod(t.shape[2:]) for o in ops for t in o.outputs)
-        weight_bytes, weight_flops = _weight_cost(self.g, ops)
-        reads += weight_bytes
-        flops += weight_flops
-        threads = min(4 * p.wave_size, p.max_threads_per_group)
-        scratch = replicated = 0
-        for i, o in enumerate(ops):
-            if o.op is OpKind.RMSNorm:
-                # One FP32 partial per wave. Conservatively retain a merged
-                # row until a backend proves a register-only implementation.
-                live = ceil(threads / p.wave_size) + (o.outputs[0].shape[-1] if i else 0)
-                scratch = max(scratch, 4 * live)
-                if linear:
-                    replicated = self.row_bytes(o.outputs[0])
-        # Scalar host/array-engine projections have no GPU register file.
-        registers = (32 if linear else 16) if p.wave_size > 1 else 0
-        return cost.KernelFootprint(grid, threads, scratch, registers,
-                                    reads, writes, 0, flops, bool(linear),
-                                    tmem_cols=min(columns, 128) if p.tmem_cols else 0,
-                                    replicated_input_bytes=replicated, name=ops[0].op_id,
-                                    math_dtype=linear[0].outputs[0].dtype if linear else "bf16")
+        return kernel_schedule(ops, outputs, _weight_cost(self.g, ops), self.workload,
+                               self.profile, self._input_bytes(inputs),
+                               expert_banks=_expert_banks(self.g, ops)).kernels[0]
 
     def _qkv(self, region, cliff):
         """Identify roles from attention ports without changing pack or output order."""
@@ -1018,35 +1006,56 @@ class _Pricing:
                         or x.dtype != region.ops[0].outputs[0].dtype):
                     return None
                 return cost.select_qkv(self.profile, self.prefill_rows, q.shape[1], q.shape[0],
-                                       key.shape[0], sizes, math_dtype=x.dtype, residency=cliff)
+                                       key.shape[0], sizes, math_dtype=x.dtype, residency=cliff,
+                                       pressure_bytes=self.pressure_bytes)
         return None
 
     def price(self, region: FusedOp) -> tuple[bool, float, str]:
         p = self.profile
-        parts = [self.footprint((o,), o.inputs, o.outputs) for o in region.ops]
-        fused = self.footprint(region.ops, region.inputs, region.outputs)
+        candidate = physical_footprint(region, self.workload, None, p,
+                                       input_row_bytes=self._input_bytes(region.inputs))
+        fused, = candidate.kernels
+        exports = {t.name for t in region.outputs}
+        internal = {t.name for o in region.ops for t in o.outputs if t.name not in exports}
+        middle_row = self._input_bytes(internal)
+        middle = middle_row * (self.prefill_rows or 1)
+        # The round trip pays for one store and one reload per internal edge.
+        # Leave additional consumers' reads in their standalone bodies.
+        prepaid = internal.copy()
+        def reads(op):
+            for name in op.inputs:
+                if name in prepaid:
+                    prepaid.remove(name)
+                else:
+                    yield name
+
+        parts = tuple(self.footprint((o,), reads(o), (t for t in o.outputs if t.name not in internal))
+                      for o in region.ops)
         base = max(parts, key=lambda fp: (fp.tg_mem_bytes, fp.regs_per_thread))
         cliff = cost.check_residency_cliff(base, fused, p)
         if not cliff.fused_occ.feasible:
             # Infinite times are forbidden in immutable descriptors.
             return False, 0., cliff.reason
-        bodies = [cost.estimate_kernel_body_us(fp, p) for fp in parts]
-        if not all(map(isfinite, bodies)):
+        if not all(cost.compute_occupancy(fp, p).feasible for fp in parts):
             return False, 0., "infeasible standalone launch"
         if self.prefill_rows and region.pattern == "fanout_linear" and len(region.ops) == 3:
             decision = self._qkv(region, cliff)
             if decision is not None:
                 return decision.choice == "fused", -decision.saving_us, decision.reason
-        exports = {t.name for t in region.outputs}
-        middle = sum(self.row_bytes(t) for o in region.ops for t in o.outputs if t.name not in exports)
-        fused_us = cost.estimate_kernel_body_us(fused, p)
+        extra = 0.
         if any(o.op in _ATTN_OPS for o in region.ops) and self.pressure:
             partials = sum(self.row_bytes(t) for o in region.ops if o.op in _ATTN_OPS for t in o.outputs)
             traffic = price_fusion_candidate(self.pressure, self.hw,
-                                             partials_per_layer_bytes=partials)
-            fused_us += traffic.net_delta_us / traffic.layers
-        delta = cost.delta_fuse_us(bodies[0], sum(bodies[1:]) + (len(parts) - 2) * p.issue_us,
-                                   fused_us, middle, p, sole_fence=bool(middle))
+                                             partials_per_layer_bytes=partials * (self.prefill_rows or 1))
+            extra = traffic.net_delta_us / traffic.layers
+        io = replace(candidate.io_accounting,
+                     materialized_read_bytes=sum(fp.dram_read_bytes for fp in parts) + middle,
+                     materialized_write_bytes=sum(fp.dram_write_bytes for fp in parts) + middle)
+        capacity = self.workload.capacity_rows if self.workload else 1
+        baseline = replace(candidate, kernels=parts, intermediate_bytes=middle, io_accounting=io,
+                           peak_live_bytes=candidate.peak_live_bytes + middle_row * capacity)
+        delta = price_realizations(baseline, candidate, p, pressure_bytes=self.pressure_bytes,
+                                   candidate_extra_us=extra)
         if cliff.rollback_recommended:
             return False, delta.delta_us, cliff.reason
         return delta.accepted, delta.delta_us, "profitable" if delta.accepted else "below saving threshold"
@@ -1109,8 +1118,11 @@ class _Pricing:
         if isinstance(plan.contract, ObservableContract):
             rows = plan.contract.n * plan.contract.streams
             context = plan.contract.prefix + plan.contract.n
+        if self.workload:
+            rows = self.workload.rows
+            context = self.workload.context or context
         context = min(attrs.get("window") or context, context)
-        shape = heads, dim, context, attrs.get("KV", heads)
+        shape = pricing_cache_key((heads, dim, rows, context, attrs.get("KV", heads)), p, self.workload)
         if shape in self.attention_costs:
             return self.attention_costs[shape]
         work = max(4 * context * dim * attrs.get("KV", heads) / (1000 * p.dram_read_gbs),
@@ -1139,12 +1151,14 @@ def fuse_model(spec, overlay=None, *, enabled_rules=None, disabled_rules=(),
                ar_inplace=False, pack_state_slabs=True, profile_or_hw=None,
                external_cache_pressure_bytes=None, registry=None, allow_sibling_fusion=None,
                cost_guided=False, prefusion: PrefusionPlan | None = None, discover_clusters=None,
-               cost_profile=None, proof_carrying_verify=False) -> FusedGraph:
+               cost_profile=None, proof_carrying_verify=False, workload: FusionWorkload | None = None,
+               prefill_rows=None) -> FusedGraph:
     """Select disjoint matches by priority, then emit in dependency order.
 
     In-place execution permits a consumer to elide already-applied updates.
     Keep the logical commit edges intact for expansion and provenance checks.
     When profile_or_hw is supplied, attach full-model multi-layer outer-cache pressure.
+    Supply workload for explicit pricing, or prefill_rows for a single prefill cohort.
     """
     if prefusion is not None:
         verify_prefusion(spec, prefusion)
@@ -1155,14 +1169,26 @@ def fuse_model(spec, overlay=None, *, enabled_rules=None, disabled_rules=(),
                           registry=registry, allow_sibling_fusion=allow_sibling_fusion,
                           cost_guided=cost_guided, prefusion=prefusion,
                           discover_clusters=discover_clusters, cost_profile=cost_profile,
-                          proof_carrying_verify=proof_carrying_verify)
+                          proof_carrying_verify=proof_carrying_verify, workload=workload,
+                          prefill_rows=prefill_rows)
+
+
+def effective_workload(workload, contract, pressure):
+    if workload is None and isinstance(contract, ObservableContract):
+        workload = FusionWorkload(batch=contract.streams, active_m=contract.n, streams=contract.streams,
+                                  capacity_m=contract.n, context=contract.prefix + contract.n,
+                                  phase=contract.mode)
+    if pressure and not (workload and workload.external_pressure_bytes):
+        workload = replace(workload or FusionWorkload(), external_pressure_bytes=pressure)
+    return workload
 
 
 def _fuse_verified(spec, overlay=None, *, bindings, full_model=None, trace=None, contract=None,
                    enabled_rules=None, disabled_rules=(), ar_inplace=False, pack_state_slabs=True,
                    profile_or_hw=None, external_cache_pressure_bytes=None, registry=None,
                    allow_sibling_fusion=None, cost_guided=False, prefusion=None,
-                   discover_clusters=None, cost_profile=None, proof_carrying_verify=False):
+                   discover_clusters=None, cost_profile=None, proof_carrying_verify=False,
+                   workload=None, prefill_rows=None):
     if allow_sibling_fusion is None:
         allow_sibling_fusion = cost_guided
     if discover_clusters is None:
@@ -1176,6 +1202,11 @@ def _fuse_verified(spec, overlay=None, *, bindings, full_model=None, trace=None,
     source = full_model or spec
     pressure = pricing = None
     variants = ()
+    if prefill_rows is not None:
+        require(workload is None, "conflicting workload and prefill_rows")
+        workload = FusionWorkload(active_m=prefill_rows, phase="prefill")
+    if workload and workload.external_pressure_bytes:
+        external_cache_pressure_bytes = workload.external_pressure_bytes
     if profile_or_hw is not None:
         pressure = estimate_model_cache_pressure(
             source, profile_or_hw, external_cache_pressure_bytes=external_cache_pressure_bytes)
@@ -1188,9 +1219,8 @@ def _fuse_verified(spec, overlay=None, *, bindings, full_model=None, trace=None,
                                                       external_cache_pressure_bytes=external_cache_pressure_bytes)
         contract = (getattr(prefusion, "contract", None) or contract
                     or getattr(overlay, "observable_contract", None))
-        rows = (contract.n * contract.streams if isinstance(contract, ObservableContract)
-                and contract.mode in ("prefill_chunk", "prefill_for_decode") else None)
-        pricing = _Pricing(g, profile, hw, pressure, rows)
+        workload = effective_workload(workload, contract, external_cache_pressure_bytes)
+        pricing = _Pricing(g, profile, hw, pressure, workload=workload)
         if prefusion:
             variants = tuple(pricing.attention(r, prefusion) for r in prefusion.variant_choices
                              if r.rule == "unified_kv_range" and r.op_ids[0] in g.index)
@@ -1418,7 +1448,8 @@ def fuse_model_template_scoped(spec, overlay=None, *, enabled_rules=None, disabl
                                external_cache_pressure_bytes=None, quotient=None, contract=None,
                                materialize=False, cost_guided=False, discover_clusters=None,
                                allow_sibling_fusion=None, cost_profile=None, prefusion=None,
-                               proof_carrying_verify=False, allow_pack_closure=False) -> TemplateFusionResult:
+                               proof_carrying_verify=False, allow_pack_closure=False,
+                               workload: FusionWorkload | None = None) -> TemplateFusionResult:
     """Validate public inputs before entering the shared template planner."""
     from .causal_slice import TemplateQuotient, _verified_quotient
 
@@ -1461,7 +1492,7 @@ def fuse_model_template_scoped(spec, overlay=None, *, enabled_rules=None, disabl
                             external_cache_pressure_bytes=external_cache_pressure_bytes,
                             allow_sibling_fusion=allow_sibling_fusion, cost_profile=cost_profile,
                             discover_clusters=discover_clusters, prefusion=prefusion,
-                            proof_carrying_verify=proof_carrying_verify)
+                            proof_carrying_verify=proof_carrying_verify, workload=workload)
 
 
 def _pure(value, seen=None):

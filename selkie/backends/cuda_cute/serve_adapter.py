@@ -108,6 +108,7 @@ class _CudaEngine(LogitsEngine):
         self._resources = resources.pop_all()
         self._episodes: set[native.Episode] = set()
         self._closed = False
+        self._resources_closed = False
 
     def generate(self, request, cancel_event=None):
         # The parent resolves BOS/EOS and opens the episode on first next().
@@ -137,8 +138,11 @@ class _CudaEngine(LogitsEngine):
             yield session
         finally:
             with self._driver.lock:
-                self._episodes.discard(session)
-                session.close()
+                try:
+                    session.close()
+                finally:
+                    if session.closed:
+                        self._episodes.discard(session)
 
     def _logits(self, prompt_ids, cancel_event, max_new_tokens=None):
         if cancel_event.is_set():
@@ -163,14 +167,29 @@ class _CudaEngine(LogitsEngine):
 
     def close(self):
         with self._driver.lock:
-            if not self._closed:
-                self._driver.bind()
-                self._closed = True
-                with self._resources:
-                    for session in self._episodes:
-                        self._resources.callback(session.close)
-                    self._episodes.clear()
-                    self._weights.clear()
+            if self._resources_closed:
+                return
+            self._closed = True
+            errors = []
+            for session in tuple(self._episodes):
+                try:
+                    session.close()
+                except BaseException as error:
+                    errors.append(error)
+                finally:
+                    if session.closed:
+                        self._episodes.discard(session)
+            if errors:
+                raise errors[0]
+            if self._episodes:
+                raise RuntimeError("CUDA episodes still open")
+
+            self._driver.bind()
+            try:
+                self._resources.close()
+            finally:
+                self._weights.clear()
+                self._resources_closed = True
 
 
 def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,

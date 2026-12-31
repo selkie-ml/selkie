@@ -50,6 +50,7 @@ CORE = (
     "ir.py",
     "lower/gqa_flash_decode.py",
     "numeric.py",
+    "weight_residency.py",
     "models/llama.py",
     "models/qwen3.py",
     "models/qwen4.py",

@@ -32,6 +32,8 @@ from .execution_plan import (
 from .hw_solver import select_attention_splits, select_moe_dispatch
 from .physical_ir import LaunchPolicy, PhysicalPlan, launch_policies, verify_sibling_state_order
 from .plan import CudaLaunch, cuda_launches, cuda_storage, lower, verify_plan
+from .region_lowering import hip_deployment
+from .scratch_arena import ScratchArenaPlanner, logical_storage_witness
 from .tpu_ir import TpuExecutionPlan
 from .tpu_plan import lower_tpu_execution_plan, verify_tpu_execution_plan
 
@@ -379,6 +381,7 @@ class TargetLoweringReport:
     cuda_storage: tuple | None = None
     tpu_plan: TpuExecutionPlan | None = None
     ctx: int | None = None
+    logical_storage_witness: tuple[tuple[int, int, int, int], ...] = ()
 
     def __post_init__(self):
         require(type(self.physical_plan) is PhysicalPlan and type(self.batch_isolation) is BatchIsolationProof,
@@ -400,15 +403,35 @@ class TargetLoweringReport:
         cuda = self.backend == "cuda_cute"
         tpu = self.backend == "tpu_pallas"
         metal = self.backend in ("metal4_nax", "metal3_simdgroup")
-        require((cuda or metal or tpu) and (self.execution_plan is not None) == metal
+        hip = self.backend == "rocm_hip"
+        require((cuda or metal or tpu or hip) and (self.execution_plan is not None) == (metal or hip)
                 and (self.cuda_launches is not None) == (self.cuda_storage is not None) == cuda
                 and (self.tpu_plan is not None) == tpu, "wrong execution plan for backend")
-        if metal:
+        if hip:
+            require(not (self.sync_decisions or self.projection_splits or self.attention_tiles
+                         or self.moe_dispatches) and self.execution_plan == hip_deployment(self.physical_plan)[0],
+                    "noncanonical HIP deployment")
+        if metal or hip:
             require(type(self.execution_plan) is ExecutionPlan
-                    and self.execution_plan.physical == self.physical_plan, "wrong Metal tape")
+                    and self.execution_plan.physical == self.physical_plan, "wrong deployment tape")
             spans = tuple(WipeSpan(s.name, 0, s.nbytes) for s in self.execution_plan.slots
                           if s.storage is StorageClass.EPISODE_RW)
             require(spans == expected, "episode allocations disagree with the batch isolation proof")
+        witness = self.logical_storage_witness
+        require(type(witness) is tuple and (not witness or metal), "invalid scratch witness")
+        if metal:
+            slots = self.execution_plan.slots
+            arena = next((s for s in slots if s.name == "$scratch_arena"), None)
+            require(bool(witness) == (arena is not None), "missing or unrelated scratch witness")
+            seen = set()
+            for row in witness:
+                require(type(row) is tuple and len(row) == 4 and all(type(v) is int for v in row),
+                        "invalid scratch witness entry")
+                old, new, offset, size = row
+                require(0 <= old < len(slots) - 1 + len(witness) and old not in seen
+                        and new == arena.slot_id and 0 <= offset < offset + size <= arena.nbytes,
+                        "invalid scratch relocation")
+                seen.add(old)
         if cuda:
             require(isinstance(self.cuda_launches, MappingProxyType)
                     and tuple(self.cuda_launches) == tuple(o.op_id for o in self.physical_plan.model.ops)
@@ -426,6 +449,10 @@ class TargetLoweringReport:
         if tpu:
             require(type(self.tpu_plan) is TpuExecutionPlan
                     and self.tpu_plan.portable == self.physical_plan, "wrong TPU plan")
+
+    @property
+    def hip_launches(self):
+        return hip_deployment(self.physical_plan)[1] if self.backend == "rocm_hip" else None
 
     @property
     def flash_splits(self):
@@ -508,7 +535,7 @@ def lower_overlay_to_target(model, overlay, profile_or_hw, *, ctx=2048, registry
     verify_deployment_overlay(model, overlay, profile, registry=registry)
     require(_positive(ctx) and ctx <= model.max_len, "context exceeds model bounds")
     backend = schedule_backend(profile)
-    require(backend in ("tpu_pallas", "cuda_cute", "metal4_nax", "metal3_simdgroup"),
+    require(backend in ("tpu_pallas", "cuda_cute", "metal4_nax", "metal3_simdgroup", "rocm_hip"),
             "unsupported deployment backend")
     require(overlay.speculation is None, "speculation requires a target and draft pair")
     require(overlay.precision.weight_transform == "none", "unmaterialized weight transform")
@@ -516,7 +543,7 @@ def lower_overlay_to_target(model, overlay, profile_or_hw, *, ctx=2048, registry
     width = batch.verify_width_per_stream if batch else model.max_verify_m
     if batch:
         model = _deployment_shape(model, batch.max_streams, width)
-    if backend in ("tpu_pallas", "cuda_cute"):
+    if backend in ("tpu_pallas", "cuda_cute", "rocm_hip"):
         model = _specialize_weights(model, overlay, backend)
     rows = width * (batch.max_streams if batch else model.max_batch)
     nodes = {o.op_id: o for o in model.ops}
@@ -566,6 +593,17 @@ def lower_overlay_to_target(model, overlay, profile_or_hw, *, ctx=2048, registry
         require(host <= 9 * profile.tpu.host_ram_bytes // 10, "TPU host memory exceeded")
         device += proof.episode_slot_bytes + plan.scratch_bytes
         kwargs["tpu_plan"] = plan
+    elif backend == "rocm_hip":
+        require(schedule_arch(profile) == "gfx942" and profile.warp_size == 64
+                and profile.max_threads >= 64, "HIP requires gfx942 Wave64")
+        require(not (tiles or dispatches or sync or projections)
+                and (not batch or batch.prefix_mode == "none" and not batch.heterogeneous_pos),
+                "unsupported HIP deployment policy")
+        tape, _ = hip_deployment(physical, profile)
+        require(all(len(op.bindings) <= profile.max_bindings for e in tape.epochs for op in e.ops),
+                "HIP argument limit exceeded")
+        device = sum(s.nbytes for s in tape.slots)
+        kwargs["execution_plan"] = tape
     elif backend == "cuda_cute":
         arch = schedule_arch(profile)
         launches = cuda_launches(physical, arch, width, flash, profile,
@@ -584,6 +622,19 @@ def lower_overlay_to_target(model, overlay, profile_or_hw, *, ctx=2048, registry
         require(len({t.kv_splits for t in tiles}) <= 1, "Metal requires one shared flash split count")
         tape = _metal_tape(physical, overlay, width, rows, flash=flash, registry=registry,
                            cache_line_bytes=memory.cache_line_bytes)
+        if not (overlay.sync_contracts or overlay.projection_splits) and registry is None:
+            tape = tape.with_epochs(tape.epochs, schedule_dag_opt=True,
+                                    cache_line_bytes=memory.cache_line_bytes)
+        # The split-projection materializer identifies arguments by logical
+        # slot name and requires offset zero throughout the bucket.
+        if not overlay.projection_splits:
+            compact = ScratchArenaPlanner.plan(tape, cache_line_bytes=memory.cache_line_bytes,
+                                               verification={"registry": registry})
+            # A stronger barrier can still violate a specifically requested WAR.
+            if not sync or all(a.pre_barrier == b.pre_barrier
+                               for a, b in zip(tape.epochs, compact.plan.epochs, strict=True)):
+                tape = compact.plan
+                kwargs["logical_storage_witness"] = logical_storage_witness(compact)
         scheduled = {op.op_id: epoch.pre_barrier for epoch in tape.epochs for op in epoch.ops}
         for edge, decision in zip(overlay.sync_contracts, sync, strict=True):
             if decision.barrier is not BarrierKind.NONE:

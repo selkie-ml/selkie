@@ -11,6 +11,7 @@ from ...dsl import MoeRoutingContract
 from ...lower.physical_ir import LaunchPolicy
 from ...lower.tpu_ir import TpuKernelLaunch
 from ...lower.tpu_schedule import load_tpu_v1
+from ...segmented_work import raw_tiles
 
 
 @cache
@@ -123,6 +124,9 @@ def emit(launch: TpuKernelLaunch | str, *, arch="v6e", interpret=False, **option
                                 vmem_budget=launch.vmem_bytes))
         else:
             require(schedule.split_k == 1, "only dense TPU launches support split_k")
+        if family == "ragged_gmm_moe":
+            require(schedule.tile_m in raw_tiles(table.mxu_dim), "unsupported raw MoE tile_m")
+            _bind(options, dict(tile_m=schedule.tile_m))
         if family == "sparse_indexer_attn" and launch.budget is not None:
             _bind(options, dict(budget=launch.budget))
     kernels = _kernels()

@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from importlib import import_module
+from inspect import signature
 from marshal import dumps
 from secrets import token_bytes
 from threading import RLock
@@ -23,8 +24,9 @@ from ..verifier import _check_pure_descriptor, derive_commit_bindings
 from .causal_slice import TemplateQuotient, _verified_quotient
 from .fusion import (CachePressureReport, FusedGraph, TemplateFusionResult, _Miss,
                      _expand_partition, _fuse_verified, _rules, _scoped_verified,
-                     estimate_model_cache_pressure)
+                     effective_workload, estimate_model_cache_pressure)
 from .fusion_cost import FusionCostProfile, load_fusion_cost_profile
+from .physical_pricing import FusionWorkload
 from .prefusion import (PrefusionPlan, _canonical, _check_partition, _consume, _make_plan,
                         verify_prefusion)
 
@@ -107,6 +109,10 @@ class PreparedFusion:
         return deepcopy(_facts(self).plan.contract)
 
     @property
+    def workload(self) -> FusionWorkload | None:
+        return deepcopy(dict(_facts(self).policy)["workload"])
+
+    @property
     def cache_pressure(self) -> CachePressureReport | None:
         return deepcopy(_facts(self).partition.compact_graph.cache_pressure)
 
@@ -177,6 +183,7 @@ def prepare_fusion(spec: ModelSpec, *, contract: ObservableContract | None = Non
                    ar_inplace=False, pack_state_slabs=True, enabled_rules=None, disabled_rules=(),
                    certificate=None, regime="decode_m1", allow_variants=True, discover_clusters=None,
                    external_cache_pressure_bytes=None, overlay=None, prefusion=None,
+                   workload: FusionWorkload | None = None,
                    template_table=None, allow_static_gamma_fold=False,
                    allow_unpreserved_mix_reassoc=False, target: TargetSpec | None = None) -> PreparedFusion:
     """Admit a source once, bind all policy inputs, and compile the physical keys."""
@@ -207,6 +214,7 @@ def prepare_fusion(spec: ModelSpec, *, contract: ObservableContract | None = Non
     env = _precision_env_key()
     rules = _rules(enabled_rules, disabled_rules)
     policy = dict(profile_or_hw=profile_or_hw, cost_guided=cost_guided, cost_profile=cost_profile,
+                  workload=workload,
                   allow_sibling_fusion=allow_sibling_fusion, ar_inplace=ar_inplace,
                   pack_state_slabs=pack_state_slabs, enabled_rules=rules, overlay=overlay,
                   discover_clusters=discover_clusters, external_cache_pressure_bytes=external_cache_pressure_bytes)
@@ -249,6 +257,8 @@ def prepare_fusion(spec: ModelSpec, *, contract: ObservableContract | None = Non
                           allow_static_gamma_fold=allow_static_gamma_fold)
     else:
         plan = deepcopy(prefusion)
+    scope = plan.contract or getattr(policy["overlay"], "observable_contract", None)
+    policy["workload"] = effective_workload(policy["workload"], scope, external_cache_pressure_bytes)
     result = _scoped_verified(q, bindings, materialize=False, prefusion=plan,
                               proof_carrying_verify=True, **policy)
     selection = None
@@ -259,6 +269,9 @@ def prepare_fusion(spec: ModelSpec, *, contract: ObservableContract | None = Non
             spec, profile, external_cache_pressure_bytes=external_cache_pressure_bytes)
         explicit = ({} if cost_profile is None else
                     {"cost_profile": load_fusion_cost_profile(cost_profile)})
+        # Legacy optional selectors accept only the three positional arguments.
+        if workload is not None or "workload" in signature(joint.select_joint).parameters:
+            explicit["workload"] = policy["workload"]
         selection = joint.select_joint(deepcopy(graph.ops), profile, deepcopy(pressure), **explicit)
     users = defaultdict(list)
     effects = []
