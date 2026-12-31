@@ -296,6 +296,8 @@ def _attributes(node, spec):
         require(attrs["H"] % attrs["KV"] == 0, "invalid grouped attention")
     if kind is OpKind.PositionalEncode:
         size, rotary = attrs["head_dim"], attrs["rotary_dim"]
+        if spec.schema_version == 2 and attrs["mode"] == "rope":
+            require(rotary > 0, "invalid rotary dimensions")
         require(not rotary % 2 and rotary <= size and size % 2 == 0, "invalid rotary dimensions")
     if kind is OpKind.SparseIndexerAttention:
         require(attrs["rope_dim"] % 2 == 0 and attrs["rope_dim"] <= min(attrs["index_dim"], attrs["HD"])

@@ -27,7 +27,7 @@ def _validate_hip_rope(config, shape):
             continue
         if not isinstance(values, dict):
             raise ValueError(f"{name} must be an object or null")
-        for key in ("rope_type", "type"):
+        for key in ("rope_type", "type", "schedule_kind"):
             if values.get(key, "default") not in ("default", "base"):
                 raise ValueError(f"HIP requires unscaled RoPE, got {name}.{key}={values[key]!r}")
         if values.get("rope_traditional", False) is not False:
@@ -41,7 +41,8 @@ def _validate_hip_rope(config, shape):
             if type(value) not in types or value != target:
                 raise ValueError(f"{name}.{key} must match {target} for this HIP checkpoint")
         for key in ("low_freq_factor", "high_freq_factor", "beta_fast", "beta_slow",
-                    "original_max_position_embeddings", "mrope_section", "truncate"):
+                    "original_max_position_embeddings", "mrope_section", "mrope_sections",
+                    "schedule_params", "truncate", "trig_mode", "frequency_version"):
             if key in values:
                 raise ValueError(f"{name}.{key} is unsupported for unscaled HIP RoPE")
         if name != "config":

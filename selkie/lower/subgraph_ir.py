@@ -423,7 +423,7 @@ def _expression_axes(n, values, d):
         if not a or a == "m" or not _ints(n.width) or n.width % 2 or n.width > d[a[-1]]:
             raise ValueError("invalid rotary width")
         spec = n.rope_spec
-        if spec and spec.head_dim != d[a[-1]]:
+        if spec and (spec.head_dim != d[a[-1]] or args[0].dtype not in _FLOAT):
             raise ValueError("rotary input requires an explicit head axis")
         if inline:
             if spec.trig_mode != "inline_f32" or len(args) != 2 or not a.startswith("m"):
@@ -434,6 +434,8 @@ def _expression_axes(n, values, d):
             elif args[1].axes != "m":
                 raise ValueError("expected per-row positions")
             return a
+        if spec and (spec.trig_mode != "step_f32_table" or len(args) != 3):
+            raise ValueError("expected rotary step tables")
         for angle in args[1:]:
             if ((spec and angle.dtype != "f32") or not angle.axes or d[angle.axes[-1]] != n.width // 2
                     or set(angle.axes[:-1]) - set(a[:-1]) or angle.axes[-1] in a[:-1]):

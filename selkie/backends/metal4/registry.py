@@ -669,10 +669,9 @@ def _emit_position(ctx, node, p):
         """
     else:
         # Legacy schema v1 omitted both dimensions.
-        if not p.get("head_dim") or not p.get("rotary_dim"):
-            hd = p.get("head_dim") or (src.shape[-1] if len(src.shape) == 4 else min(128, src.shape[-1]))
-            node = replace(node, attrs=tuple(dict(node.attrs, head_dim=hd,
-                                                   rotary_dim=p.get("rotary_dim") or hd).items()))
+        if ctx.graph.model.schema_version == 1:
+            hd = src.shape[-1] if len(src.shape) == 4 else min(128, src.shape[-1])
+            node = replace(node, attrs=tuple(dict(node.attrs, head_dim=hd, rotary_dim=hd).items()))
         spec = rope_spec_from_op(node, default_layout="neox")
         require(width % spec.head_dim == 0, "invalid rotary dimensions")
         if (getattr(ctx.tape, "legacy_rope", False) and spec.layout == "neox"

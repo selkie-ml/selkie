@@ -191,9 +191,21 @@ def rope_spec_from_op(op_or_attrs, *, layout=None, default_layout=None):
     if p.get("mode", "rope") != "rope":
         raise ValueError("expected rotary positional encoding")
     explicit = [v for v in (layout, p.get("rope_layout"), p.get("rope_pairing")) if v is not None]
+    if "rope_traditional" in p:
+        if type(p["rope_traditional"]) is not bool:
+            raise ValueError("rope_traditional must be boolean")
+        explicit.append("interleaved" if p["rope_traditional"] else "neox")
     if len(set(explicit)) > 1:
         raise ValueError("conflicting rotary layouts")
     hd = p.get("head_dim")
-    return rope_spec_from_scaling(p.get("scaling", 1.), head_dim=hd,
-                                  rotary_dim=p.get("rotary_dim", hd), theta=p.get("theta", 10000.),
-                                  layout=explicit[0] if explicit else default_layout)
+    options = {k: p[k] for k in ("trig_mode", "attention_factor", "frequency_version", "truncate",
+                                 "mrope_sections") if k in p}
+    spec = rope_spec_from_scaling(p.get("scaling", 1.), head_dim=hd,
+                                 rotary_dim=p.get("rotary_dim", hd), theta=p.get("theta", 10000.),
+                                 layout=explicit[0] if explicit else default_layout, **options)
+    for key in ("schedule_kind", "rope_type"):
+        if key in p and p[key] != spec.schedule_kind:
+            raise ValueError(f"inconsistent RoPE {key}={p[key]!r}")
+    if "schedule_params" in p and p["schedule_params"] != spec.schedule_params:
+        raise ValueError("inconsistent RoPE schedule_params")
+    return spec

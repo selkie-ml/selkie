@@ -488,13 +488,17 @@ def select_island_intervals(n_ops, candidates_by_end, *, allowed_lengths=DEFAULT
         lower = floors[j]
         for c in rows[j + shift]:
             i = c.start
-            if i < lower or c.stop != j:
+            try:
+                value = gain[i] + c.saving_ns
+            except IndexError:
+                # A misplaced interval can start beyond the end of this tape.
                 continue
-            value = gain[i] + c.saving_ns
-            # The singleton inherits best. A nonpositive saving cannot improve it.
+            # gain is nondecreasing. Only positive savings can beat the
+            # inherited singleton, so check eligibility only for contenders.
             if value < best or (value == best and pick is None):
                 continue
-            if not c.is_convex or j - i not in lengths or c.tier == tier2 or c.saving_ns <= 0:
+            if (c.stop != j or i < lower or not c.is_convex or j - i not in lengths
+                    or c.tier == tier2 or c.saving_ns <= 0):
                 continue
             if value > best or (c.tier, -i, c.variant_id) < (pick.tier, -pick.start, pick.variant_id):
                 best = value

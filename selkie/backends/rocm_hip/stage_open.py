@@ -46,6 +46,7 @@ CORE = (
     "algebra/ring.py",
     "contracts.py",
     "ops.py",
+    "rope.py",
     "ir.py",
     "numeric.py",
     "models/llama.py",

@@ -442,9 +442,11 @@ def _position(inputs, weights, p):
     row = np.zeros((batch, m), np.float32)
     for b, i, path in _paths(batch, m, *tree):
         row[b, i] = pos[b] + len(path) - 1
-    hd = p.get("head_dim") or (x.shape[-1] if x.ndim == 4 else min(128, x.shape[-1]))
-    d = p.get("rotary_dim") or hd
-    spec = rope_spec_from_op(dict(p, head_dim=hd, rotary_dim=d), default_layout="neox")
+    # Only schema v1 omits both dimensions. An explicit R=0 is not full rotation.
+    if "head_dim" not in p and "rotary_dim" not in p:
+        hd = x.shape[-1] if x.ndim == 4 else min(128, x.shape[-1])
+        p = dict(p, head_dim=hd, rotary_dim=hd)
+    spec = rope_spec_from_op(p, default_layout="neox")
     if x.ndim == 4:
         row = row[..., None]
     return apply_rope_reference(x, row, spec, q_scale=p.get("q_scale", 1.))
@@ -1124,8 +1126,11 @@ def eval_op(node, inputs, weights=None, state=None, *, slots=None, schema_versio
     # Standalone numerical fixtures may carry a pairing alongside the logical ABI.
     pairing = {}
     if spec is None and node.op is OpKind.PositionalEncode:
-        pairing = {k: raw.pop(k) for k in ("rope_layout", "rope_pairing") if k in raw}
+        pairing = {k: raw.pop(k) for k in ("rope_layout", "rope_pairing", "rope_traditional") if k in raw}
     attrs = normalize_op_attrs(node.op, raw, schema_version)
+    if schema_version == 1 and node.op is OpKind.PositionalEncode:
+        # Preserve omission for legacy dimension inference in _position.
+        attrs = raw
     attrs.update(pairing)
     weights = {} if weights is None else weights
     state = {} if state is None else state

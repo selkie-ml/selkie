@@ -17,7 +17,7 @@ from .micro_islands import (IntervalCandidate, IslandOccupancy, IslandPartitionP
                             MicroIslandTier, SmemUnionAllocation, SyncScope, TileAccess,
                             partition_micro_islands, sink_commutative_frontier)
 from .subgraph_ir import (Elementwise, EpilogueHook, Load, QuantDequant, ReductionStage,
-                          RowOrBlockReduce, Store, SubgraphProgram, Tensor)
+                          RowOrBlockReduce, Store, SubgraphProgram, Tensor, strides)
 
 
 class KVDestinationMode(str, Enum):
@@ -57,9 +57,10 @@ def estimate_post_proj_smem_bytes(d, threads=256):
 
 def can_fold_norm_gamma(*, activation_codec=None, weight_codec=None, dynamic_quant=False,
                         prepacked_weights=False, consumers=(), heterogeneous_fanout=False):
-    if dynamic_quant or activation_codec in ("w8a8", "mxfp8", "nvfp4", "i8"):
+    """Pre-screen only. Actual folding requires a verified Wave 39 gamma report."""
+    if dynamic_quant or activation_codec in ("w8a8", "w4a8", "mxfp8", "nvfp4", "i8"):
         return False, "dynamic activation quantization"
-    if prepacked_weights or weight_codec in ("q4_g64", "awq", "awq_panel_gemv", "nvfp4", "mxfp8"):
+    if prepacked_weights or weight_codec not in (None, "bf16", "f32", "fp16"):
         return False, "prepacked weights"
     if heterogeneous_fanout or len(set(consumers)) > 1:
         return False, "heterogeneous norm consumers"
@@ -72,7 +73,7 @@ class PendingKVBinding:
     v: str = "pending_v"
 
     def __post_init__(self):
-        if not self.k or not self.v or self.k == self.v:
+        if not all(isinstance(k, str) and k.strip() for k in (self.k, self.v)) or self.k == self.v:
             raise ValueError("distinct pending KV buffers required")
 
 
@@ -134,7 +135,8 @@ class PostQKVGlue:
                 or not isinstance(self.commit_bindings, tuple)
                 or any(k not in ("q", "k", "v") for k in self.bias)):
             raise ValueError("unsupported KV codec or bias")
-        if not all(map(isfinite, (self.eps, self.q_scale, self.k_scale))) or self.eps <= 0:
+        if not all(type(x) in (int, float) and isfinite(x) and x > 0
+                   for x in (self.eps, self.q_scale, self.k_scale)):
             raise ValueError("invalid RMSNorm epsilon or rotary scale")
         b = self.binding
         if self.destination is KVDestinationMode.DIRECT_APPEND:
@@ -176,7 +178,8 @@ class PostProjGlue:
     immediate_norm: bool = True
 
     def __post_init__(self):
-        if min(self.m, self.d) < 1 or not isfinite(self.eps) or self.eps <= 0:
+        if (not all(type(n) is int and n > 0 for n in (self.m, self.d))
+                or type(self.eps) not in (int, float) or not isfinite(self.eps) or self.eps <= 0):
             raise ValueError("invalid row geometry or epsilon")
         if not isinstance(self.variant, PostProjVariant):
             raise ValueError("invalid projection variant")
@@ -333,10 +336,13 @@ class GluePlan:
         return self.partition.islands
 
 
-def _plain_norm(node, width, head):
+def _plain_norm(node, width, head, weights):
     p = dict(node.attrs)
     return (node.op is OpKind.RMSNorm and p.get("per_head") == head and p["dim"] == width
             and len(node.weights) == len(node.inputs) == len(node.outputs) == 1
+            and (gamma := weights.get(node.weights[0])) is not None
+            and gamma.shape == (width,) and gamma.codec == "bf16"
+            and node.outputs[0].dtype == "bf16"
             and not any(p.get(k) for k in ("rot128", "defer_peak", "scale_offset", "bf16_before_scale"))
             and p.get("group_size", 0) in (0, width) and p.get("gate", "none") == "none")
 
@@ -344,6 +350,8 @@ def _plain_norm(node, width, head):
 def _discover(spec, ops, rejected, *, m=None, destination=KVDestinationMode.PENDING_KV,
               binding=None, tree_verify=False, requires_grad=False, quant=False, **policy):
     producers = {t.name: op for op in ops for t in op.outputs}
+    tensors = {t.name: t for op in ops for t in op.outputs}
+    weights = {w.name: w for pack in spec.weight_packs for w in pack.weights}
     indices = {op.op_id: i for i, op in enumerate(ops)}
     uses = Counter(k for op in ops for k in op.inputs)
     consumers = {}
@@ -358,6 +366,14 @@ def _discover(spec, ops, rejected, *, m=None, destination=KVDestinationMode.PEND
         if (len(nodes) != len(group) or {n.op_id for n in nodes} != {n.op_id for n in group}
                 or any(o.state_writes or o.state_reads for o in group)):
             raise ValueError("non-contiguous or stateful island")
+        # The local programs flatten exactly the batch and verification axes.
+        for key, name in bindings.items():
+            if name in tensors:
+                t = tensors[name]
+                if (t.layout != "row_major" or t.strides != strides(t.shape)
+                        or (not key.endswith("_bias")
+                            and t.shape[:-1] != (spec.max_batch, spec.max_verify_m))):
+                    raise ValueError("glue requires dense row-major rows")
         return GlueCandidate(start, stop, tuple(o.op_id for o in group), descriptor, tuple(bindings.items()))
 
     def head(attn):
@@ -368,22 +384,31 @@ def _discover(spec, ops, rejected, *, m=None, destination=KVDestinationMode.PEND
                 or tuple(t.name for t in commit.outputs) != (k, v)):
             raise ValueError("expected paired KV publication")
         p = dict(commit.attrs)
+        positions = commit.inputs[2:]
+        if (not positions or attn.inputs[3:3+len(positions)] != positions
+                or p["tree_path"] != a["tree"]):
+            raise ValueError("incompatible attention positions or tree path")
         nodes, ropes, norms, bias = [commit], [], [], []
         bindings = dict(q_out=q)
         if destination is KVDestinationMode.PENDING_KV:
+            if binding is not None and binding != PendingKVBinding(k, v):
+                raise ValueError("pending KV binding disagrees with SSA publication")
             bindings.update(pending_k=k, pending_v=v)
         else:
             bindings.update(k_out=k, v_out=v)
         for label, value, count in zip("qkv", (q, *commit.inputs[:2]), (a["H"], a["KV"], a["KV"])):
+            shape = (*commit.outputs[0].shape[:-1], count * a["HD"])
             op = producers.get(value)
             if label != "v":
-                if not op or op.op is not OpKind.PositionalEncode or op.inputs[1:] != commit.inputs[2:]:
+                if (not op or op.op is not OpKind.PositionalEncode or op.inputs[1:] != positions
+                        or len(op.outputs) != 1 or op.outputs[0].shape != shape
+                        or op.outputs[0].dtype != "bf16"):
                     raise ValueError("incompatible rotary positions")
                 ropes.append(rope_spec_from_node(op, default_layout="neox"))
                 nodes.append(op)
                 value = op.inputs[0]
                 op = producers.get(value)
-                if op and _plain_norm(op, a["HD"], True):
+                if op and _plain_norm(op, a["HD"], True, weights) and op.outputs[0].shape == shape:
                     nodes.append(op)
                     norms.append(dict(op.attrs)["eps"])
                     bindings[label + "_gamma"] = op.weights[0]
@@ -395,7 +420,7 @@ def _discover(spec, ops, rejected, *, m=None, destination=KVDestinationMode.PEND
                 value, bindings[label + "_bias"] = op.inputs
                 op = producers.get(value)
             if (not op or op.op is not OpKind.Linear or len(op.outputs) != 1
-                    or op.outputs[0].shape != (*commit.outputs[0].shape[:-1], count * a["HD"])
+                    or op.outputs[0].shape != shape
                     or op.outputs[0].dtype != "bf16"):
                 raise ValueError("incompatible projection geometry")
             bindings[label + "_in"] = value
@@ -428,9 +453,8 @@ def _discover(spec, ops, rejected, *, m=None, destination=KVDestinationMode.PEND
                 continue
             d = out.shape[-1]
             norm = ops[i + 1] if i + 1 < len(ops) else None
-            immediate = bool(norm and _plain_norm(norm, d, False) and norm.inputs == (out.name,))
-            if (out.dtype != "bf16" or (immediate and (norm.outputs[0].dtype != "bf16"
-                                                       or norm.outputs[0].shape != out.shape))
+            immediate = bool(norm and _plain_norm(norm, d, False, weights) and norm.inputs == (out.name,))
+            if (out.dtype != "bf16" or (immediate and norm.outputs[0].shape != out.shape)
                     or any(k not in producers or not any(t.name == k and t.shape == out.shape
                            and t.dtype == out.dtype for t in producers[k].outputs) for k in op.inputs)):
                 continue
@@ -460,8 +484,9 @@ def _discover(spec, ops, rejected, *, m=None, destination=KVDestinationMode.PEND
                 fanout = consumers.get(bindings["y_norm"], ())
                 codecs = {dict(n.attrs).get("codec") for n in fanout}
                 guard = can_fold_norm_gamma(
-                    dynamic_quant=quant or "w8a8" in codecs,
-                    prepacked_weights=bool(codecs & {"q4_g64", "awq", "nvfp4", "mxfp8"}),
+                    dynamic_quant=quant or bool(codecs & {"w8a8", "w4a8"}),
+                    prepacked_weights=not codecs <= {"bf16", "f32", "fp16"},
+                    heterogeneous_fanout=not fanout or any(n.op is not OpKind.Linear for n in fanout),
                     consumers=tuple((n.op, dict(n.attrs).get("codec")) for n in fanout))
             desc = PostProjGlue(m, d, variant, dict(norm.attrs)["eps"] if immediate else 1e-6,
                                 requires_grad, quant=quant, immediate_norm=immediate)

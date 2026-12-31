@@ -44,9 +44,12 @@ def _emit(ctx, name, grid, threads, args, body, helpers, *, smem=0, site=None):
 
 def rope_helpers(spec):
     """One scalar position per row in the Metal decoder control block."""
+    if spec.mrope_sections or spec.trig_mode != "inline_f32":
+        raise ValueError("Metal decoder requires inline RoPE with one position per row")
     bits = ", ".join(f"0x{b:08x}u" for b in compute_inv_freq_f32(spec).view(np.uint32))
     scale = np.float32(compute_rope_mscale_f32(spec)).view(np.uint32)
     return f"""
+// RoPESpec {spec.digest()}
 constant uint inv_freq_bits[] = {{ {bits} }};
 inline float2 rotate_pair(float2 ab, uint position, uint pair_idx) {{
     float phase=float(position)*as_type<float>(inv_freq_bits[pair_idx]);
@@ -188,6 +191,11 @@ def build_post_qkv_glue(site: PostQKVGlue, *, ctx: EmitContext | None = None,
             }}
         }}
     """
+    # Include gamma planes added by rotary() when checking for write aliases.
+    reads = {arg[2] for arg in args if len(arg) == 3}
+    writes = [arg[2] for arg in args if len(arg) == 4]
+    if len(set(writes)) != len(writes) or reads.intersection(writes):
+        raise ValueError("Q and KV destinations must be distinct and out of place")
     return _emit(ctx, "post_qkv_glue", site.grid, site.threads, args, body,
                  _g_helpers(args) + helpers, site=site)
 

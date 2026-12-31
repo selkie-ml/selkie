@@ -55,9 +55,12 @@ def _rope_declarations(cfg):
             if key in _ROPE_NUMBERS:
                 if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
                     raise ValueError(f"{source}.{key} must be finite and positive")
-            elif key == "rotary_dim":
+            elif key in ("rotary_dim", "head_dim"):
                 _positive_int(key, value)
-            elif key in ("rope_type", "type"):
+            elif key in ("mrope_section", "mrope_sections", "schedule_params", "frequency_version",
+                         "trig_mode"):
+                raise ValueError(f"unsupported CUDA RoPE field {source}.{key}")
+            elif key in ("rope_type", "type", "schedule_kind"):
                 field = "rope_type"
                 if not isinstance(value, str):
                     raise ValueError(f"{source}.{key} must be a schedule name")
@@ -101,6 +104,8 @@ def validate_cuda_rope_config(cfg: dict, *, allow_interleaved: bool = False,
         raise ValueError("head_dim must be even and at most 256")
 
     p = _rope_declarations(cfg)
+    if p.get("head_dim", dim) != dim:
+        raise ValueError("conflicting head_dim for CUDA RoPE")
     layout = p.get("rope_layout", "neox")
     if layout == "interleaved" and not allow_interleaved:
         raise ValueError("rope_traditional=True or interleaved pairing requires allow_interleaved")
@@ -189,7 +194,8 @@ __device__ __forceinline__ void post_qkv(B* q,const B* k,const B* v,const B* qw,
     if (h>=H+KV) return;
     bool key=h>=H;
     int src=(key ? row*KV+h-H : row*H+h)*HD;
-    int dst=key ? ((h-H)*cap+cache_slot[row])*HD : src;
+    if (key && (cache_slot[row]<0 || cache_slot[row]>=cap)) return;
+    long long dst=key ? ((long long)(h-H)*cap+cache_slot[row])*HD : src;
     const B* x=(key ? k : q)+src;
     const B* w=key ? kw : qw;
     B* y=(key ? keys : q)+dst;
@@ -367,7 +373,8 @@ extern "C" __global__ void rope_kv_append_unfused(B* q,const B* k,const B* v,B* 
     if (row>=T) return;
     bool key=h>=H;
     int src=(key ? row*KV+h-H : row*H+h)*128+j;
-    int dst=key ? ((h-H)*cap+slot[1]+row)*128+j : src;
+    if (key && (slot[1]<0 || slot[1]>=cap || row>=cap-slot[1])) return;
+    long long dst=key ? ((long long)(h-H)*cap+slot[1]+row)*128+j : src;
     const B* x=key ? k : q;
     B* y=key ? keys : q;
     rotate_pair(x[src],x[src+64],table[row*64+j],y[dst],y[dst+64]);
@@ -397,6 +404,8 @@ def _geometry(spec):
         raise TypeError("expected a RoPESpec")
     if spec.schedule_kind == "mrope":
         raise ValueError("mrope needs section-specific positions")
+    if spec.trig_mode != "inline_f32":
+        raise ValueError("native CUDA glue computes inline angles from per-pair frequencies")
     return spec.head_dim, spec.rotary_dim, int(spec.layout == "interleaved")
 
 

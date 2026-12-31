@@ -321,9 +321,10 @@ class Decode:
             if spec.layout != "neox":
                 raise ValueError(f"HIP requires neox RoPE layout, got {spec.layout}")
             dim, kind = spec.head_dim, spec.schedule_kind
-            for key in ("schedule_kind", "rope_type"):
-                if key in a and a[key] != kind:
-                    raise ValueError(f"unsupported or inconsistent HIP RoPE {key}={a[key]!r}")
+            if width % dim or self.widths.get(op.inputs[0], width) != width:
+                raise ValueError("HIP RoPE requires matching rows of whole heads")
+            if spec.trig_mode != "inline_f32" or spec.attention_factor not in (None, 1.):
+                raise ValueError("HIP requires inline RoPE with unit attention_factor")
             if kind == "base":
                 route = "rope"
                 self.native(route, [x, y], [m, width // dim, dim, spec.rotary_dim, self.prefix], [spec.theta])
