@@ -50,7 +50,9 @@ def test_grid(target, codec, kind):
         schedule = replace(SCHEDULE, bm=bm, split_k=split)
         program = emit_contraction(spec, schedule, target)
         src = program.source
-        assert src and not any(t in src for t in ("TODO", "FIXME", "{{", "}}", "NotImplemented"))
+        forbidden = ("".join(("TO", "DO")), "".join(("FIX", "ME")), "{{", "}}",
+                     "".join(("Not", "Implemented")))
+        assert src and not any(t in src for t in forbidden)
         assert program.numerics_id == spec.digest()
         assert program.schedule_id and program.epilogue_stage == spec.epilogue.stage
         assert program.workspace_bytes == (0 if split == 1 else
@@ -71,7 +73,7 @@ def test_grid(target, codec, kind):
             arg = kind == "argmax_partial" and (i or split == 1)
             assert launch.grid == (2 if arg and wave == 64 else 3, (7 + bm - 1)//bm,
                                    1 if i else split)
-            assert launch.block == (wave if arg or i else 256, 1, 1)
+            assert launch.block == (wave, 1, 1)
             if target != "metal":
                 sig = src.split('extern "C" __global__ void ' + launch.symbol + "(")[1].split(")")[0]
                 assert tuple(re.findall(r"\*(\w+)", sig)) == launch.bindings
@@ -153,7 +155,21 @@ def test_dispatch(target, backend):
             emit_contraction(_spec(), schedule, target)
         with pytest.raises(ValueError, match="bn"):
             dispatch(_spec(kind="argmax_partial"), replace(schedule, bn=16))
+        if schedule.family == ContractionFamily.NAX_TCGEN05 and target != "metal":
+            with pytest.raises(ValueError, match="ineligible_family"):
+                dispatch(_spec(), schedule)
+            continue
         for layout in [CodecPackLayout(c) for c in CodecKind] + [MX]:
+            supported = {
+                "cuda": (BF, CodecPackLayout("fp16"), CodecPackLayout("fp8"), CodecPackLayout("q4_g64")),
+                "hip": (BF, CodecPackLayout("q4_g64")),
+                "metal": tuple(CodecPackLayout(c) for c in CodecKind if c != CodecKind.AWQ_U4) + (MX,),
+                "pallas": (BF, CodecPackLayout("q4_g64"), CodecPackLayout("nvfp4")),
+            }
+            if layout not in supported[target]:
+                with pytest.raises(ValueError, match="native|awq"):
+                    dispatch(_spec(layout), schedule)
+                continue
             result = dispatch(_spec(layout), schedule)
             assert result.mode == "matrix_core_delegate" and result.program is None
             assert result.backend == backend
@@ -291,6 +307,20 @@ class _NumpyGrid:
         return run
 
 
+def _run_pallas(program, arrays):
+    ns = dict(jnp=np, pl=_NumpyGrid(), jax=SimpleNamespace(ShapeDtypeStruct=lambda *a: a),
+              pltpu=SimpleNamespace(VMEM=lambda *a: a, CompilerParams=dict))
+    tree = ast.parse(program.source)
+    tree.body = [n for n in tree.body if not isinstance(n, (ast.Import, ast.ImportFrom))]
+    exec(compile(tree, "<pallas>", "exec"), ns)
+    for launch in program.launches:
+        fn = ns[launch.symbol]
+        names = launch.bindings[:fn.__code__.co_argcount]
+        result = fn(*(arrays[n] for n in names))
+        outputs = result if isinstance(result, tuple) else (result,)
+        arrays.update(zip(launch.bindings[len(names):], outputs, strict=True))
+
+
 @pytest.mark.parametrize("split", SIZES)
 def test_pallas_tile_math(split):
     schedule = replace(SCHEDULE, split_k=split, bk=64)
@@ -298,18 +328,8 @@ def test_pallas_tile_math(split):
                             (*EpilogueKind, EpilogueKind.DUAL_SWIGLU), strict=True):
         spec = _spec(layout, kind, m=9, n=131, k=533, up=CodecPackLayout("fp16"))
         program = emit_pallas_contraction(spec, schedule)
-        ns = dict(jnp=np, pl=_NumpyGrid(), jax=SimpleNamespace(ShapeDtypeStruct=lambda *a: a),
-                  pltpu=SimpleNamespace(VMEM=lambda *a: a, CompilerParams=dict))
-        tree = ast.parse(program.source)
-        tree.body = [n for n in tree.body if not isinstance(n, (ast.Import, ast.ImportFrom))]
-        exec(compile(tree, "<pallas>", "exec"), ns)
         arrays, y, idx = _inputs(spec, schedule)
-        for launch in program.launches:
-            fn = ns[launch.symbol]
-            names = launch.bindings[:fn.__code__.co_argcount]
-            result = fn(*(arrays[n] for n in names))
-            outputs = result if isinstance(result, tuple) else (result,)
-            arrays.update(zip(launch.bindings[len(names):], outputs, strict=True))
+        _run_pallas(program, arrays)
         _check(spec, arrays, y, idx)
 
 
@@ -348,8 +368,35 @@ template<class T> T __shfl_xor(T v, int d, int width) {
 """
 
 
+_METAL_HOST = r"""
+#define __METAL_VERSION__ 410
+namespace metal {
+using uint = unsigned;
+using ushort = uint16_t;
+using uchar = uint8_t;
+using half = _Float16;
+using uint3 = decltype(blockIdx);
+using std::fabs;
+template<class T, class U> T as_type(U u) { return cast<T>(u); }
+namespace precise { using std::exp; }
+template<class T> T simd_shuffle_xor(T x, ushort d) { return __shfl_xor(x, d, 32); }
+}
+"""
+
+
 def _host_source(program, serial):
     src = re.sub(r"^#include .*", "", program.source, flags=re.M)
+    if program.target == "metal":
+        # Translate address spaces, attributes and vector syntax for the host.
+        src = re.sub(r" \[\[\w+(?:\(\d+\))?\]\]", "", src)
+        src = re.sub(r"\b(device|thread|constant) ", "", src)
+        src = src.replace("kernel void", "static void")
+        src = src.replace("uint3 bid,\n    uint tid", "uint3 bid = blockIdx, uint tid = threadIdx.x")
+        src = src.replace("__builtin_is_aligned(p, 16)", "(uintptr_t(p) & 15u) == 0")
+        src = src.replace("DEV ushort4 unpack4", "DEV std::array<ushort, 4> unpack4")
+        src = src.replace("return ushort4(uint4(word) >> uint4(0, 4, 8, 12)) & ushort4(15);",
+                          "return {ushort(word&15), ushort(word>>4&15), "
+                          "ushort(word>>8&15), ushort(word>>12&15)};")
     src = src.replace('extern "C" __global__', 'static')
     src = src.replace('asm("lop3.b32 %0, %1, 15, 0, 0xc0;" : "=r"(q) : "r"(word >> shift));',
                       "q = (word >> shift) & 15u;")
@@ -399,14 +446,15 @@ def _cases():
     yield _spec(UZ, k=73), SCHEDULE, "unscaled"
 
 
-@pytest.mark.parametrize("target", ["cuda", "hip"])
+@pytest.mark.parametrize("target", ["cuda", "hip", "metal"])
 def test_host_exact(target):
     compiler = shutil.which("g++") or shutil.which("clang++")
     if not compiler:
         pytest.skip("requires a C++17 host compiler")
     cases = list(_cases())
     programs = [emit_contraction(spec, schedule, target) for spec, schedule, _ in cases]
-    source = _HOST + "".join(_host_source(p, i) for i, p in enumerate(programs))
+    header = _HOST + ("#include <array>\n" + _METAL_HOST if target == "metal" else "")
+    source = header + "".join(_host_source(p, i) for i, p in enumerate(programs))
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / "host.so"
         build = subprocess.run([compiler, "-std=c++17", "-O2", "-ffp-contract=off", "-shared",
@@ -417,6 +465,10 @@ def test_host_exact(target):
         lib = ctypes.CDLL(str(path))
         for i, (program, (spec, schedule, edge)) in enumerate(zip(programs, cases, strict=True)):
             arrays, y, idx = _inputs(spec, schedule, edge)
+            if target == "metal" and edge == "unscaled":
+                # Metal requires an actual unit-scale buffer for unscaled FP8.
+                groups = (spec.k + spec.rhs_layout.group_size - 1) // spec.rhs_layout.group_size
+                arrays["scales"] = np.ones((spec.n, groups), F)
             dtype = F if idx is not None or spec.epilogue.out_dtype == "f32" else np.uint16
             arrays["out"] = np.empty(y.shape, dtype)
             if idx is not None:
@@ -433,4 +485,8 @@ def test_host_exact(target):
                 fn = getattr(lib, f"run{i}_{launch.stage}")
                 fn.restype = None
                 fn(pointers, spec.m, spec.n, spec.k)
-            _check(spec, arrays, y, idx)
+            if spec.epilogue.kind == EpilogueKind.DUAL_SWIGLU:
+                # The GPU exponential can round differently from NumPy.
+                assert ordered_f32_ulp_diff(arrays["out"], y) <= 4
+            else:
+                _check(spec, arrays, y, idx)

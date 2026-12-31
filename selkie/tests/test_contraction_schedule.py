@@ -17,12 +17,12 @@ from selkie.lower.contraction_ir import (
 
 
 VEC, MMA, NAX = ContractionFamily
-MI = cs.get_target_descriptor("mi300x_gfx942")
+MI = cs.get_target_descriptor("gfx942")
 L4 = cs.get_target_descriptor("l4_sm89")
 FULL = cs.get_target_descriptor("b300_full_sm103")
 MIG = cs.get_target_descriptor("b300_mig_sm103")
 M5 = cs.get_target_descriptor("m5_ultra_apple10")
-TAG = "mi300x_pass4_q4_tg8"
+TAG = "gfx942_pass4_q4_tg8"
 LAYOUT = CodecPackLayout(CodecKind.Q4_G64)
 SPEC = ContractionSpec(4, 4096, 4096, LAYOUT)
 VECTOR = ContractionSchedule(VEC, 4, 64, 32, 1, 4)
@@ -36,7 +36,7 @@ def digest(data):
 
 def test_profiles():
     expected = {
-        "mi300x_gfx942": ("gfx942", 304, 32, 64, 4, 256),
+        "gfx942": ("gfx942", 304, 32, 64, 4, 256),
         "l4_sm89": ("sm89", 58, 48, 32, 8, 255),
         "b300_mig_sm103": ("sm103", 40, 100, 32, 8, 255),
         "b300_full_sm103": ("sm103", 160, 227, 32, 8, 255),
@@ -131,7 +131,7 @@ def test_split_workspace_and_shared_pipeline(dual, split):
     if dual:
         spec = replace(spec, epilogue=EpilogueSpec(EpilogueKind.DUAL_SWIGLU), rhs_up_layout=LAYOUT)
     cost = cs.estimate_schedule_cost(spec, replace(VECTOR, split_k=split), L4)
-    expected = 8 * 9 * (2 if dual else 1) * spec.m * spec.n if split > 1 else 0
+    expected = 8 * split * (2 if dual else 1) * spec.m * spec.n if split > 1 else 0
     assert cost.split_k_traffic_bytes == expected
     assert (cost.t_merge_us > 0) == (split > 1)
     assert cost.lds_bytes == cost.t_lds_us == 0
@@ -184,7 +184,9 @@ def test_enumeration_argmax_and_cap():
     assert {s.bm for s in vector} == {1, 2, 4, 8}
     assert {s.bn for s in vector} == {s.bk for s in vector} == {32, 64}
     assert {s.split_k for s in vector} == {1, 2, 4, 8}
-    assert {c.schedule.bm for c in all_choices if c.schedule.family == MMA} == {4, 8, 16}
+    assert len(vector) == len(all_choices)
+    plain = cs.enumerate_default_candidates(SPEC, FULL)
+    assert {c.schedule.bm for c in plain if c.schedule.family == MMA} == {4, 8, 16}
     invalid = [cs.ScheduleCandidate(replace(VECTOR, bn=16)), cs.ScheduleCandidate(replace(VECTOR, split_k=2))]
     assert not cs.build_stratified_shortlist(spec, FULL, invalid)
     assert not cs.build_stratified_shortlist(spec, L4, [cs.ScheduleCandidate(replace(MATRIX, family=NAX))])
@@ -273,7 +275,7 @@ def test_compiler_residency_feedback():
 def test_cache_key_canonical_and_isolated():
     spec = replace(SPEC, rhs_layout=CodecPackLayout(CodecKind.FP8), approx_firewall=False)
     key, payload = cs.build_cache_key(spec, FULL)
-    assert payload == dict(arch="sm103", active_cores=160, full_vs_mig="full", codec="fp8",
+    assert payload == dict(numerics_id=spec.digest(), arch="sm103", active_cores=160, full_vs_mig="full", codec="fp8",
                            fp8_format="e4m3fn", m_bucket=4, n=4096, k=4096, epilogue="none",
                            strict_ulp=True, split_policy="default_1248",
                            toolchain_id=FULL.default_toolchain_id)
@@ -295,7 +297,7 @@ def test_cache_key_canonical_and_isolated():
     assert len({key, cs.build_cache_key(spec, MIG)[0], *(other for other, _ in changed)}) == 14
     for other, data in changed:
         assert other == digest(data)
-        assert len(data.items() - payload.items()) == 1
+        assert len((data.items() - payload.items()) - {("numerics_id", data["numerics_id"])}) == 1
     assert cs.build_cache_key(SPEC, L4)[1]["fp8_format"] is None
     assert [cs.m_bucket(i) for i in range(1, 66)] == list(range(1, 66))
     for invalid in (True, 0, -1, 1.5, "1"):

@@ -8,15 +8,14 @@ the same range and finiteness preconditions as decode_weights.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from hashlib import sha256
-import json
+from dataclasses import dataclass
 from textwrap import indent
 
 from selkie.lower.contraction_ir import (
     CodecKind, CodecPackLayout, ContractionFamily, ContractionSchedule,
     ContractionSpec, EpilogueKind, FP8Format,
 )
+from selkie.lower.contraction_schedule import ScheduleCandidate, native_rejection
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,28 +50,32 @@ class ContractionProgram:
 
 @dataclass(frozen=True, slots=True)
 class DispatchResult:
-    """A compiled-source plan or a lazy, fully qualified backend entry point."""
+    """Source or a lazy entry point with static arguments for its native ABI."""
     mode: str
     backend: str
     target_symbol: str
     program: ContractionProgram | None
     delegate_ref: str | None
+    delegate_kwargs: tuple[tuple[str, str | int], ...] = ()
+
+
+def use_reg_vec(spec: ContractionSpec, schedule: ContractionSchedule, arch: str) -> bool:
+    spec.validate_schedule(schedule)
+    if schedule.dispatch_family == ContractionFamily.REG_VEC:
+        return True
+    reason = native_rejection(spec, schedule, arch)
+    if reason:
+        raise ValueError(reason)
+    return False
 
 
 def _ceil(n, d):
     return (n + d - 1) // d
 
 
-def _partition(spec, schedule):
-    leaves = _ceil(spec.k, 32)
-    padded = 1 << (leaves - 1).bit_length()
-    active = min(schedule.split_k, padded)
-    return active, padded // active
-
-
 def _validate(spec, schedule):
     spec.validate_schedule(schedule)
-    if schedule.family != ContractionFamily.REG_VEC or schedule.bm > 8:
+    if schedule.dispatch_family != ContractionFamily.REG_VEC:
         raise ValueError("REG_VEC requires bm <= 8. Use backend contraction_dispatch for matrix cores")
 
 
@@ -133,13 +136,9 @@ def make_bindings(spec: ContractionSpec, schedule: ContractionSchedule, *,
 
 
 def _program(spec, schedule, target, arch, source, launches, flags=()):
-    active, _ = _partition(spec, schedule)
-    planes = 2 if spec.rhs_up_layout else 1
-    workspace = active * spec.m * spec.n * planes * 4 if schedule.split_k > 1 else 0
-    key = json.dumps(asdict(schedule), sort_keys=True, separators=(",", ":"))
     return ContractionProgram(
-        target, source, flags, tuple(launches), workspace,
-        sha256(key.encode()).hexdigest(), spec.digest(), arch,
+        target, source, flags, tuple(launches), spec.workspace_bytes(schedule),
+        ScheduleCandidate(schedule).schedule_id, spec.digest(), arch,
         strict_ulp=target != "pallas", vgpr_hint=60 if target == "hip" else None,
         epilogue_stage=spec.epilogue.stage,
     )
@@ -381,7 +380,7 @@ def _signature(launch, spec, schedule, metal):
 
 
 def _reduce(spec, schedule, merge, metal):
-    active, chunk = _partition(spec, schedule)
+    active, chunk = spec.split_partition(schedule)
     suffixes = ("", "_up") if spec.rhs_up_layout else ("",)
     count = active if merge else chunk
     depth = max(1, count.bit_length() - 1)
@@ -514,13 +513,15 @@ def _kernel(launch, spec, schedule, metal):
 
 def _gpu_launch(spec, schedule, wave, stage):
     merge = stage == "merge"
-    active, _ = _partition(spec, schedule)
+    active, _ = spec.split_partition(schedule)
     argmax = spec.epilogue.kind == EpilogueKind.ARGMAX_PARTIAL
     if argmax and (merge or schedule.split_k == 1):
-        threads = width = wave
+        threads = width = wave if merge else schedule.waves_tg * wave
     else:
         width = schedule.bn
-        threads = min(256, _ceil(width * (1 if merge else 8), wave) * wave)
+        threads = min(256, _ceil(width, wave) * wave) if merge else schedule.waves_tg * wave
+    if threads > 1024:
+        raise ValueError("waves_tg exceeds the threadgroup limit")
     grid = (_ceil(spec.n, width), _ceil(spec.m, schedule.bm), 1 if merge else active)
     return KernelLaunch("contraction_" + stage, grid, (threads, 1, 1), 0,
                         make_bindings(spec, schedule, stage=stage), stage)
@@ -535,12 +536,16 @@ def emit_contraction(spec: ContractionSpec, schedule: ContractionSchedule, targe
     metal = target == "metal"
     if target == "cuda":
         arch = arch or "sm_89"
+        if arch.startswith("sm") and arch[2:].isdigit():
+            arch = "sm_" + arch[2:]
         header = _CUDA + _DEVICE_BITS
     elif target == "hip":
         arch = arch or "gfx942"
         header = _HIP + _DEVICE_BITS
     elif metal:
         arch = arch or "metal40"
+        if arch in ("apple9", "apple10"):
+            arch = "metal40"
         if arch not in ("metal40", "metal41"):
             raise ValueError("expected metal40 or metal41")
         version = 410 if arch == "metal41" else 400
@@ -548,7 +553,7 @@ def emit_contraction(spec: ContractionSpec, schedule: ContractionSchedule, targe
     else:
         raise ValueError(f"unsupported contraction target {target!r}")
     wave = 64 if target == "hip" and arch.startswith("gfx9") else 32
-    active, chunk = _partition(spec, schedule)
+    active, chunk = spec.split_partition(schedule)
     pieces = [header, _COMMON, _fold("fold_leaves", chunk, metal)]
     formats = {layout.fp8_format for layout in (spec.rhs_layout, spec.rhs_up_layout) if layout}
     for fmt in FP8Format:
@@ -731,7 +736,8 @@ def emit_pallas_contraction(spec: ContractionSpec, schedule: ContractionSchedule
                             arch: str = "v6e") -> ContractionProgram:
     """Emit callable Python stages. Pass input bindings, receive output buffers by return."""
     _validate(spec, schedule)
-    active, chunk = _partition(spec, schedule)
+    arch = arch.removeprefix("tpu_")
+    active, chunk = spec.split_partition(schedule)
     # Bound live products to 8 * 32 native tiles, even for unusually large BK.
     batch = 1 << (min(chunk, schedule.bk // 32, 8).bit_length() - 1)
     rows, cols = _ceil(spec.m, 8), _ceil(spec.n, 128)

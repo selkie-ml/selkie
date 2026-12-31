@@ -141,7 +141,7 @@ class ContractionSchedule:
     def __post_init__(self):
         object.__setattr__(self, "family", ContractionFamily(self.family))
         _positive(bm=self.bm, bn=self.bn, bk=self.bk, split_k=self.split_k, waves_tg=self.waves_tg)
-        if self.bm not in (1, 2, 4, 8, 16):
+        if self.bm & (self.bm - 1):
             raise ValueError("invalid bm")
         if self.bn & (self.bn - 1) and self.bn % 8:
             raise ValueError("bn must be a power of two or a multiple of 8")
@@ -149,6 +149,12 @@ class ContractionSchedule:
             raise ValueError("bk must be a multiple of 32")
         if self.split_k not in _SPLITS:
             raise ValueError("split_k must be 1, 2, 4 or 8")
+
+    @property
+    def dispatch_family(self) -> ContractionFamily:
+        if self.family == ContractionFamily.REG_VEC and self.bm >= 16:
+            return ContractionFamily.MMA_MFMA
+        return self.family
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +206,19 @@ class ContractionSpec:
     def digest(self) -> str:
         data = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"), allow_nan=False)
         return sha256(data.encode()).hexdigest()
+
+    def split_partition(self, schedule: ContractionSchedule) -> tuple[int, int]:
+        """Active splits and leaves per split in the zero-padded reduction tree."""
+        leaves = (self.k + self.leaf_k - 1) // self.leaf_k
+        padded = 1 << (leaves - 1).bit_length()
+        active = min(schedule.split_k, padded)
+        return active, padded // active
+
+    def workspace_bytes(self, schedule: ContractionSchedule) -> int:
+        if schedule.split_k == 1:
+            return 0
+        active, _ = self.split_partition(schedule)
+        return active * self.m * self.n * (8 if self.rhs_up_layout else 4)
 
 
 def decode_e4m3(codes, fmt=FP8Format.E4M3FN) -> np.ndarray:
