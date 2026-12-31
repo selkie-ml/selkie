@@ -23,6 +23,7 @@ from ...runtime.frozen_bma import FrozenBMAConfig, validate_single_point_tempera
 from ...sim import OpSpec, SelkieSim
 from ...target import M5U_REALIZED_BW_GBS, REFERENCE_TARGET_PROFILES, replace_profile_consistent
 from .inkling_ms_kernels import _validate_mix_up_row_batch
+from .inkling_ms_fused_epochs import small_m_epochs
 from .inkling_ms_plan import (
     InklingMSConfig, _slots, _visit_table, weight_specs,
 )
@@ -40,12 +41,13 @@ from .inkling_ms_spec_glue_fuse import build_glue_fusion_plan_specs, glue_fuse_s
 from .inkling_ms_spec_unified_gqa import unified_gqa_launch_specs, unified_gqa_msl, unified_partial_bytes
 from .inkling_ms_spec_kernels import (
     BMA_TILES, MOE_MODES, PRIV_NAX_SPLIT_K, R_MAX, SPEC_BUCKETS, build_map162_tables,
+    b1_completion_msl, b1_proj_post_msl,
     resolve_logit_temperature, resolve_max_rows, resolve_unpadded_vocab_size, spec_private_attn_row_tile,
     small_m_scratch, spec_arena_offsets, spec_private_attn_tiles, spec_run_cap, spec_source, spec_sources_count,
 )
-from .inkling_ms_spec_mix_nax import mix_up_nax_grid, use_mix_up_nax
+from .inkling_ms_spec_mix_nax import b1_dense_msl, mix_up_nax_grid, use_mix_up_nax
 from .inkling_ms_spec_moe_hybrid import (
-    SPEC_WIPE_STRUCT, moe_hybrid_kernel_name, moe_hybrid_policy, slots_to_dst_mask,
+    SPEC_WIPE_STRUCT, b1_nvfp4_msl, moe_hybrid_kernel_name, moe_hybrid_policy, slots_to_dst_mask,
     validate_moe_hybrid_launch, validate_prefix_copy_dst_mask,
 )
 from .runner import Metal4Runner
@@ -584,8 +586,20 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
                                 attn_suffix_min=0, attn_suffix_max=None, attn_stream_counts=None,
                                 certify_moe_partition=False, chunk_prefill: bool = False,
                                 prefill_moe_tile: int | None = None, use_w32_small_m: bool = True,
+                                use_b1_pass2: bool = True, b1_router_mode: str = "atomic_last_tg",
+                                b1_fuse_mix_norm: bool = False, b1_nvfp4_variant: str = "m1_w16",
+                                b1_dag_sched: bool = True, b1_fast_mix_down: bool = True,
+                                b1_fuse_qkv: bool = True, b1_fuse_oproj: bool = True,
+                                b1_fuse_moe_conv: bool = True,
                                 ) -> dict[str, tuple[ExecutionPlan, ...]]:
-    """Build and verify direct tapes sharing a single, episode-local slot layout."""
+    """Build and verify direct tapes sharing a single, episode-local slot layout.
+
+    use_b1_pass2=False retains the original W32 small-row policy. For the
+    Mini scalar-MXFP8 path, select atomic_last_tg, one_tg or stock routing.
+    Atomic routing falls back to stock for eight rows. The m1_* expert
+    variants use row-bounded device loads for M=2/4 and W32 for M=8.
+    Set b1_fuse_moe_conv=False to compare unfused down projections.
+    """
     c = config
     if bma_groups is not None and (not bma_head or type(bma_groups) is not int
                                    or not 0 <= bma_groups <= R_MAX):
@@ -594,8 +608,13 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
         raise ValueError("expected positive target_cores")
     if (mix_up_nax is not None and type(mix_up_nax) is not bool
             or type(use_unified_attn) is not bool or type(certify_moe_partition) is not bool
-            or type(use_w32_small_m) is not bool):
+            or any(type(x) is not bool for x in (use_w32_small_m, use_b1_pass2, b1_fuse_mix_norm,
+                   b1_dag_sched, b1_fast_mix_down, b1_fuse_qkv, b1_fuse_oproj, b1_fuse_moe_conv))):
         raise ValueError("expected boolean plan options")
+    if b1_router_mode not in ("atomic_last_tg", "one_tg", "stock"):
+        raise ValueError("invalid b1_router_mode")
+    if b1_nvfp4_variant not in ("m1_dev", "m1_w16", "m1_w32", "m1_tgx", "w32"):
+        raise ValueError("invalid b1_nvfp4_variant")
     temp = resolve_logit_temperature(c, logit_temperature)
     if bma_config is not None:
         if not isinstance(bma_config, FrozenBMAConfig):
@@ -679,6 +698,10 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
                                  include_commit_buf=include_commit_buf,
                                  two_src_msg=two_src_msg, moe_mode=moe_mode,
                                  nax_private_splitk=nax_private_splitk, **head_options)
+    # The separate NAX MXFP8 activation tape borrows projected as a gate
+    # workspace. Keep that existing policy and its launch ABI intact.
+    pass2 = bool(strategies and use_b1_pass2 and not nax_mxfp8 and c.expert_dim == 1152)
+    arena_size = size
     extension = ""
     views, scratch = {}, (size + 127) & ~127
     if strategies:
@@ -690,10 +713,31 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
             use_external_parts=True, write_attn=False,
             variants=tuple(s.variant for s in strategies.values()),
             sk_values=tuple(s.sk for s in strategies.values()), merge_threads=(768,))
-        extension += glue_fuse_source(c, standalone=False, external_oproj=True,
-                                      read_threads=1024, row_batch=mix_up_row_batch,
-                                      two_src_msg=two_src_msg, include_commit_buf=include_commit_buf)
-        extension += generate_gemv_sk_nvfp4_msl()
+        glue_source = glue_fuse_source(c, standalone=False, external_oproj=True,
+                                       read_threads=1024, row_batch=mix_up_row_batch,
+                                       two_src_msg=two_src_msg, include_commit_buf=include_commit_buf)
+        extension += glue_source + generate_gemv_sk_nvfp4_msl()
+        if pass2:
+            extension += b1_dense_msl()
+            if b1_nvfp4_variant != "w32":
+                extension += b1_nvfp4_msl()
+            if b1_router_mode == "atomic_last_tg" or b1_fuse_mix_norm or b1_fuse_qkv:
+                # Separate counter and payload lines. Producers overwrite every
+                # active payload element and the winning group resets its count.
+                counters = c.n_heads + 2*c.kv_heads if b1_fuse_qkv else 24 if b1_fuse_mix_norm else 1
+                words = {"b1_atomic_cnt": counters}
+                if b1_router_mode == "atomic_last_tg":
+                    words["coh_logits"] = 8 * c.n_experts
+                if b1_fuse_qkv:
+                    words["coh_proj"] = proj_width
+                if b1_fuse_mix_norm:
+                    words["coh_mix"] = 24 * (c.d_model + c.d_model//8)
+                for field, count in words.items():
+                    views[field] = (scratch, count*4)
+                    scratch = (scratch + count*4 + 127) & ~127
+                extension += b1_completion_msl(glue_source)
+                if b1_fuse_qkv:
+                    extension += b1_proj_post_msl()
     slots[1] = replace(slots[1], name="inkling_ms_spec_ctrl", nbytes=SPEC_CTRL_BYTES,
                        shape=(SPEC_CTRL_BYTES,))
     slots[6] = replace(slots[6], nbytes=scratch, shape=(scratch,))
@@ -736,6 +780,14 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
 
     def tape(rows_cap=0, shared=False, *, maintenance=None):
         kernels, epochs = {}, []
+        optimized = pass2 and rows_cap in strategies
+        glue_effects = {}
+        fuse_oproj = optimized and b1_fuse_oproj and rows_cap == 1
+        atomic_router = optimized and rows_cap <= 4 and b1_router_mode == "atomic_last_tg"
+        fuse_down = (optimized and b1_fuse_moe_conv and rows_cap == 1
+                     and b1_nvfp4_variant in ("m1_dev", "m1_w16", "m1_w32"))
+        wide = ({"m1_w16": 16, "m1_w32": 32}.get(b1_nvfp4_variant)
+                if optimized and rows_cap == 1 else None)
         v = 0
         common = (1, 6, "visits")
         previous_eligible = False
@@ -759,6 +811,9 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
                 access = AccessMode.WRITE if slot in writes else AccessMode.READ
                 bindings.append(BufferBinding(arg, slot, v * 128 if key == "visits" else 0, access,
                                               spans=spans if slot == 6 else ()))
+            if "b1_atomic_cnt" in args:
+                # Completion totals assume every producer group is dispatched.
+                grid_policy = GridPolicy.FIXED
             op = LaunchNode(label or f"v{v}_{entry}", entry, grid + (1,) * (3-len(grid)),
                             dims, 0, tuple(bindings), uses_rcb=False, grid_policy=grid_policy)
             assert_nonzero_grids({entry: op.grid})
@@ -880,22 +935,37 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
 
         def small_projections():
             proj, out = dense.proj6, dense.oproj
+            # Preserve the two-row panel/combine control of the compact Arena.
+            fused = optimized and b1_fuse_qkv and (rows_cap, max_rows) != (2, 16)
+            post = (5, p+"q_gain", p+"rel_gain", p+"taps", p+"conv_bias",
+                    p+("dyn_proj" if i in c.dynamic_conv_layers else "attn_norm"))
             if proj.uses_row_major:
-                launch("w32_proj6_"+proj.name, ((proj_width+proj.cols-1)//proj.cols, rows_cap),
+                extra = (*post, "coh_proj", "b1_atomic_cnt") if fused else ()
+                launch("ms_b1_proj6_gemv_post_qkv" if fused else "w32_proj6_"+proj.name,
+                       ((proj_width+proj.cols-1)//proj.cols, rows_cap),
                        proj.threads, *common, p+"q_row", p+"q_scale", p+"k_row", p+"k_scale",
-                       p+"v_row", p+"v_scale")
+                       p+"v_row", p+"v_scale", *extra,
+                       writes=(6, "coh_proj", "b1_atomic_cnt"))
             else:
                 launch(f"w32_proj6_panel_sk{proj.sk}", ((273*h+63)//64 + 4*kv, proj.sk, tiles),
                        proj.threads, *common, p+"q", p+"k", p+"v", "proj_partial",
                        writes=("proj_partial",))
-                launch(f"w32_combine_proj6_sk{proj.sk}", ((proj_width+255)//256, rows_cap), 256,
-                       *common, p+"q_scale", p+"k_scale", p+"v_scale", "proj_partial")
+                scales = (p+"q_scale", p+"k_scale", p+"v_scale", "proj_partial")
+                if fused:
+                    launch("ms_b1_combine_post_qkv_sk2", (h+2*kv, rows_cap), 32, *common, *scales, *post)
+                else:
+                    launch(f"w32_combine_proj6_sk{proj.sk}", ((proj_width+255)//256, rows_cap), 256,
+                           *common, *scales)
             cache = 3 if sliding else 4
-            post_qkv(cache)
+            if not fused:
+                post_qkv(cache)
             for spec in attention:
                 launch(spec.kernel, spec.grid, spec.threads, *common, cache, cache+4, p+"rel_proj",
                        "parts", writes=("parts",) if spec.stage == "scan" else (6,))
-            if out.uses_row_major:
+            if fuse_oproj:
+                launch("ms_b1_oproj_gemv_conv", (d//4, 1), 256, *common, p+"o_row", p+"o_scale",
+                       5, p+"taps", p+"conv_bias")
+            elif out.uses_row_major:
                 launch("w32_oproj_"+out.name, (d//out.cols, rows_cap), out.threads,
                        1, 6, p+"o_row", p+"o_scale")
             else:
@@ -908,9 +978,18 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
                 base = p+part
                 args = (*common, base+"_w", base+"_s", base+"_g" if nv else p+"bias")
                 if nv:
+                    if part == "down" and fuse_down:
+                        cols = 64//wide if wide else 8
+                        launch("ms_b1_nvfp4_down_conv_"+b1_nvfp4_variant, (d//cols,), 512, *args,
+                               5, p+"taps", p+"conv_bias")
+                        continue
                     tag = "gate_t64_col8" if part == "gate" else "down_tight_t128"
-                    launch("w32_nvfp4_"+tag, (n//variant.cols, dense.nvfp4_y_cap),
-                           variant.threads, *args)
+                    if optimized and b1_nvfp4_variant != "w32" and rows_cap <= 4:
+                        suffix = b1_nvfp4_variant if rows_cap == 1 else f"m{rows_cap}_dev"
+                        tag = f"{part}_{suffix}"
+                    # n includes both halves of the gate/up matrix.
+                    cols, threads = (128//wide, 128) if wide else (variant.cols, variant.threads)
+                    launch("w32_nvfp4_"+tag, (n//cols, dense.nvfp4_y_cap), threads, *args)
                 elif nax_mxfp8:
                     launch(f"mxfp8_{part}_k128", (n//64, routes), 256, *args)
                     if part == "gate":
@@ -923,18 +1002,43 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
             # boundaries. Insert the producers immediately before each consumer.
             for spec in glue[v]:
                 name = spec.kernel_name
-                if name == "ms_glue_oproj_raw_conv_res":
-                    small_projections()
-                elif name == "ms_glue_moe_raw_conv_res":
-                    small_expert_pair()
-                elif name == "ms_glue_router_split_e":
-                    launch("router_gemv", ((c.n_experts+3)//4, rows_cap), 128, 1, 6, p+"router")
-                    continue
+                reads, written = spec.reads, spec.writes
+                grid, threads = spec.grid, spec.threads
                 aliases = {"ctl": 1, "arena": 6, "visit": "visits", "history": 5,
                            "sk": f"oproj_sk{spec.sk}"}
                 args = tuple(aliases.get(b, b) for b in spec.bindings)
-                launch(name, spec.grid, spec.threads, *args, label=f"v{v}_{name}_{spec.barrier_group}",
-                       writes=(6, "sq_part") if "sq_part" in spec.writes else (6,))
+                outputs = (6, "sq_part") if "sq_part" in written else (6,)
+                if name == "ms_glue_oproj_raw_conv_res":
+                    small_projections()
+                    if fuse_oproj:
+                        continue
+                elif name == "ms_glue_moe_raw_conv_res":
+                    small_expert_pair()
+                    if fuse_down and i < c.mxfp8_start_layer:
+                        continue
+                elif name == "ms_glue_router_split_e":
+                    if not atomic_router:
+                        launch("router_gemv", ((c.n_experts+3)//4, rows_cap), 128, 1, 6, p+"router")
+                    continue
+                elif atomic_router and name == "ms_glue_router_top8_t8":
+                    name, grid, threads = "ms_b1_router_gemv_top8_t8", (64, rows_cap, 1), 256
+                    args = (*common, p+"router", p+"bias", "coh_logits", "b1_atomic_cnt")
+                    reads, written = ("features",), ("logits", *written)
+                    outputs = (6, "coh_logits", "b1_atomic_cnt")
+                elif optimized and b1_fast_mix_down and name == "ms_mix_down":
+                    name, grid, threads = "ms_b1_mix_down", (64, rows_cap, grid[2]), 256
+                elif optimized and b1_fuse_mix_norm and name == "ms_glue_mix_up_sqpart":
+                    continue
+                elif optimized and b1_fuse_mix_norm and name == "ms_glue_norm_from_sqpart_t1024":
+                    name, grid, threads = "ms_b1_mix_up_norm_t256", (d//8, rows_cap, grid[0]), 256
+                    args = (*common, p+"mix_up", args[3], "coh_mix", "b1_atomic_cnt")
+                    reads = ("low", "raw", "msg_src", "msg_prob") if two_src_msg else ("low", "raw", "msg")
+                    written = ("raw", *written)
+                    outputs = (6, "coh_mix", "b1_atomic_cnt")
+                op = launch(name, grid, threads, *args, label=f"v{v}_{name}_{spec.barrier_group}",
+                            writes=outputs)
+                if optimized:
+                    glue_effects[op.op_id] = (" ".join(reads), " ".join(written))
 
         if maintenance == "pack_map162":
             for base, stage, count, _ in _map_stages(c):
@@ -971,7 +1075,8 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
                         c, max_rows=max_rows, active_m=rows_cap, read_threads=1024, sk=dense.oproj.sk,
                         external_oproj=True,
                         row_batch=mix_up_row_batch, mix_mode="read_pair_wide", sliding_cse=False,
-                        one_tg_router=False, fused_read_router=False, two_src_msg=two_src_msg,
+                        one_tg_router=optimized and b1_router_mode == "one_tg",
+                        fused_read_router=False, two_src_msg=two_src_msg,
                         include_commit_buf=include_commit_buf):
                     glue[spec.visit].append(spec)
             launch("embed", (rows_cap,), 256, 1, 6, "embedding", "embed_norm")
@@ -1093,6 +1198,9 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
                 launch("bma_mix_reduce", (R_MAX,), 256, *mix_args, "bma_out",
                        writes=(ids["bma_out"],), grid_policy=GridPolicy.FIXED)
 
+        if optimized:
+            epochs = small_m_epochs(epochs, slots, kernels, offsets, arena_size, _visit_table(c).tolist(),
+                                    glue_effects, schedule=b1_dag_sched)
         # build_execution_plan invokes verify_execution_plan after deriving barriers.
         return (build_execution_plan(1, slots, epochs, kernels.values(), rcb_slot=0,
                                      out_slot=1, force_direct=True, cache_line_bytes=128),)
@@ -1127,7 +1235,12 @@ class InklingMSpecEngine:
                  bma_groups=None, target_cores=80, mix_up_nax=None, use_unified_attn=True,
                  attn_suffix_min=0, attn_suffix_max=None, attn_stream_counts=None,
                  certify_moe_partition=False, chunk_prefill: bool = False,
-                 prefill_moe_tile: int | None = None, use_w32_small_m: bool = True):
+                 prefill_moe_tile: int | None = None, use_w32_small_m: bool = True,
+                 use_b1_pass2: bool = True, b1_router_mode: str = "atomic_last_tg",
+                 b1_fuse_mix_norm: bool = False, b1_nvfp4_variant: str = "m1_w16",
+                 b1_dag_sched: bool = True, b1_fast_mix_down: bool = True,
+                 b1_fuse_qkv: bool = True, b1_fuse_oproj: bool = True,
+                 b1_fuse_moe_conv: bool = True):
         self.config = weights.config
         self.max_ctx = max_ctx
         self.shared_prefix_cap = shared_prefix_cap
@@ -1161,9 +1274,14 @@ class InklingMSpecEngine:
             logit_temperature=self.logit_temperature, bma_config=bma_config, bma_groups=bma_groups,
             target_cores=target_cores, mix_up_nax=mix_up_nax, use_unified_attn=use_unified_attn,
             use_w32_small_m=use_w32_small_m,
+            use_b1_pass2=use_b1_pass2, b1_router_mode=b1_router_mode, b1_fuse_mix_norm=b1_fuse_mix_norm,
+            b1_nvfp4_variant=b1_nvfp4_variant, b1_dag_sched=b1_dag_sched, b1_fast_mix_down=b1_fast_mix_down,
+            b1_fuse_qkv=b1_fuse_qkv, b1_fuse_oproj=b1_fuse_oproj, b1_fuse_moe_conv=b1_fuse_moe_conv,
             attn_suffix_min=attn_suffix_min, attn_suffix_max=attn_suffix_max,
             attn_stream_counts=attn_stream_counts, certify_moe_partition=certify_moe_partition)
         self.use_w32_small_m = "spec_r1_shared" in plans
+        self.use_b1_pass2 = bool(self.use_w32_small_m and use_b1_pass2 and not nax_mxfp8
+                                 and self.config.expert_dim == 1152)
         # Only expert run grids depend on a partially filled logical bucket.
         # Keep the scan split count, merge geometry and fixed ABI pack intact.
         self._run_overrides = {}

@@ -3,6 +3,7 @@
 This module exposes the frozen seam consumed by speculative Metal tapes:
 - ``moe_hybrid_arena_fields(c, routes, moe_mode)``
 - ``moe_hybrid_policy(rows_cap, shared, moe_mode, nv, nax_mxfp8)``
+- ``b1_nvfp4_msl()``
 - ``moe_s1_hybrid_source(c, moe_mode)``
 - ``prefix_copy_msl(max_batch, suffix_kv)``
 
@@ -189,6 +190,245 @@ def moe_hybrid_kernel_name(moe_mode: str, variant: str, part: str) -> str:
             return f"s1_map_{variant}_{part}"
         raise ValueError(f"unsupported map162 variant: {variant!r}")
     raise ValueError(f"S1 kernel name requested for non-S1 moe_mode: {moe_mode!r}")
+
+
+def b1_nvfp4_msl() -> str:
+    """Append small-run Mini kernels after the EXPERT and glue definitions.
+
+    Top-8 selects distinct experts per token, so the logical row cap also
+    bounds each run. The wide m1 variants use 128 threads for gate/down
+    and 512 for fused down. Only m1_tgx caches a BF16 activation row.
+    """
+    kernels = [_B1_NVFP4]
+    for part, gate, k, threads in (("gate", "true", "D", 64), ("down", "false", "F", 128)):
+        for rows in (1, 2, 4):
+            kernels.append(f"""
+kernel void w32_nvfp4_{part}_m{rows}_dev(EXPERT) {{
+    b1_device<{gate},{rows}>(a,z,w,scales,outer,g,tid);
+}}
+""")
+        kernels.append(f"""
+kernel void w32_nvfp4_{part}_m1_tgx(EXPERT) {{
+    if(g.y>=a.n_runs[0]) return;
+    alignas(16) threadgroup bfloat cache[{k}];
+    auto x=b1_input<{gate}>(a,a.run_start[g.y]);
+    auto src=reinterpret_cast<device const packed_ushort4*>(x);
+    auto dst=reinterpret_cast<threadgroup bfloat4*>(cache);
+    for(uint j=tid;j<{k}/4;j+={threads}) dst[j]=as_type<bfloat4>(ushort4(src[j]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc=0.f;
+    b1_project<{gate},1,false,true>(a,z,w,scales,outer,g,tid,cache,1,&acc,nullptr);
+}}
+""")
+    for width in (16, 32):
+        kernels.append(f"""
+kernel void w32_nvfp4_gate_m1_w{width}(EXPERT) {{
+    if(g.y>=a.n_runs[0]) return;
+    constexpr uint Cols=64/{width};
+    threadgroup float up[4];
+    uint c=(tid%64)/{width}, col=g.x*Cols+c;
+    float v=b1_wide<true,{width}>(a,z,w,scales,outer,g.y,col+(tid>=64 ? F : 0),tid);
+    if(tid>=64 && tid%{width}==0) up[c]=v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(tid<64 && tid%{width}==0) a.hidden[a.run_start[g.y]*F+col]=activate(v,up[c],true);
+}}
+kernel void w32_nvfp4_down_m1_w{width}(EXPERT) {{
+    if(g.y>=a.n_runs[0]) return;
+    uint col=g.x*(128/{width})+tid/{width};
+    float v=b1_wide<false,{width}>(a,z,w,scales,outer,g.y,col,tid);
+    if(tid%{width}==0) a.projected[a.run_start[g.y]*D+col]=bfloat(v);
+}}
+kernel void ms_b1_nvfp4_down_conv_m1_w{width}(EXPERT,FP(history,6),FP(taps,7),FP(bias,8)) {{
+    if(ctl.live!=1 || a.n_runs[0]!=8) return;
+    constexpr uint Cols=64/{width};
+    threadgroup bfloat projected[8*Cols];
+    uint run=tid/64, c=(tid%64)/{width};
+    float v=b1_wide<false,{width}>(a,z,w,scales,outer,run,g.x*Cols+c,tid);
+    if(tid%{width}==0) projected[a.run_start[run]*Cols+c]=bfloat(v);
+    b1_root_conv<Cols>(a,ctl,z,history,taps,bias,projected,g.x,tid);
+}}
+""")
+    return "".join(kernels)
+
+
+_B1_NVFP4 = r"""
+static_assert(D==2304 && F==1152 && E<=128);
+
+// Match the device dot16 parenthesization and BF16 conversion.
+template<bool Cached,typename Input>
+inline float b1_dot16(Input p,float4 a,float4 b,float4 c,float4 d) {
+    if constexpr (Cached) {
+        auto v=reinterpret_cast<threadgroup const bfloat4*>(p);
+        return (dot(a,float4(v[0]))+dot(b,float4(v[1]))) +
+               (dot(c,float4(v[2]))+dot(d,float4(v[3])));
+    } else {
+        return dot16(p,a,b,c,d);
+    }
+}
+
+template<bool Gate>
+inline device const bfloat *b1_input(device Arena &a,uint start) {
+    return Gate ? a.features+a.lhs[start]*D : a.hidden+start*F;
+}
+
+// Consume the low 16 weights before expanding the high 16, retaining only
+// d0 per row. The wide gate tail splits each pair between adjacent lanes.
+template<uint Rows,bool Tail,bool Cached,bool PairTail=false,typename Input>
+inline void b1_stripe(device const uint *w,device const uchar *scales,bool fast,
+                      uint block,Input x,thread const uint *offset,uint len,thread float *acc) {
+    auto wp=w+block*2;
+    uint4 bits=Tail ? uint4(wp[0],wp[1],0,0) : uint4(*reinterpret_cast<device const packed_uint4*>(wp));
+    uint code=uint(scales[block])|(Tail ? 0 : uint(scales[block+1])<<8);
+    float2 scale=fast ? float2(as_type<float>(((code&255)<<20)+0x43000000u),
+                               as_type<float>(((code>>8)<<20)+0x43000000u)) : e4m3(code).xy;
+    float4 aa,bb,cc,dd;
+    float d0[Rows];
+    decode_e2m1(bits.x,aa,bb);
+    decode_e2m1(bits.y,cc,dd);
+    #pragma unroll
+    for(uint j=0;j<Rows;j++) if(j<len) d0[j]=b1_dot16<Cached>(x+offset[j],aa,bb,cc,dd);
+    if(!Tail) {
+        decode_e2m1(bits.z,aa,bb);
+        decode_e2m1(bits.w,cc,dd);
+    }
+    #pragma unroll
+    for(uint j=0;j<Rows;j++) if(j<len) {
+        float d1=Tail ? 0.f : b1_dot16<Cached>(x+offset[j]+16,aa,bb,cc,dd);
+        if constexpr (PairTail) {
+            // Even lanes reconstruct the same two products as a full load.
+            d1=simd_shuffle_xor(d0[j],ushort(1));
+            scale.y=simd_shuffle_xor(scale.x,ushort(1));
+        }
+        acc[j]+=d0[j]*scale.x+d1*scale.y;
+    }
+}
+
+template<bool Gate,uint Rows,bool Fused,bool Cached,typename Input>
+inline void b1_project(device Arena &a,constant Visit &z,device const uint *w,
+                       device const uchar *scales,device const float *outer,uint3 g,uint tid,
+                       Input x,uint len,thread float *acc,threadgroup bfloat *projected) {
+    LANES;
+    constexpr uint N=Gate ? F : D, K=Gate ? D : F;
+    uint expert=a.run_expert[g.y], start=a.run_start[g.y];
+    uint sub=lane/8, klane=lane%8;
+    uint col=Gate ? g.x*4+warp*2+(sub&1) : g.x*(Fused ? 8 : 16)+warp*4+sub;
+    uint row=expert*(Gate ? 2*N : N)+col+(Gate && sub>=2 ? N : 0);
+    bool fast=Gate ? z.fast_gate : z.fast_down;
+    // Single-row inputs already point at the selected activation row.
+    uint offset[Rows]={};
+    #pragma unroll
+    for(uint j=0;j<Rows;j++) if(Rows>1 && j<len)
+        offset[j]=(Gate ? a.lhs[start+j] : start+j)*K;
+    uint first=row*(K/16);
+    for(uint base=0;base<K/256*256;base+=256) {
+        uint k=base+klane*32;
+        b1_stripe<Rows,false,Cached>(w,scales,fast,first+k/16,x+k,offset,len,acc);
+    }
+    if(!Gate) {
+        uint k=K-128+klane*16;
+        b1_stripe<Rows,true,Cached>(w,scales,fast,first+k/16,x+k,offset,len,acc);
+    }
+    float gain=(fast ? 1.f/2688.f : 16384.f/2688.f)*outer[expert];
+    #pragma unroll
+    for(uint j=0;j<Rows;j++) if(j<len) {
+        float sum=acc[j];
+        sum+=simd_shuffle_xor(sum,ushort(4));
+        sum+=simd_shuffle_xor(sum,ushort(2));
+        sum+=simd_shuffle_xor(sum,ushort(1));
+        float other=Gate ? simd_shuffle_down(sum,ushort(16)) : 0.f;
+        if(!klane && (!Gate || sub<2)) {
+            uint dst=(start+j)*N+col;
+            if(Gate) a.hidden[dst]=activate(sum*gain,other*gain,true);
+            else if(Fused) projected[start*8+(col&7)]=bfloat(sum*gain);
+            else a.projected[dst]=bfloat(sum*gain);
+        }
+    }
+}
+
+template<bool Gate,uint Rows>
+inline void b1_device(device Arena &a,constant Visit &z,device const uint *w,
+                      device const uchar *scales,device const float *outer,uint3 g,uint tid) {
+    if(g.y>=a.n_runs[0]) return;
+    uint len=Rows==1 ? 1u : a.run_len[g.y];
+    if(len==1) {
+        float acc=0.f;
+        auto x=b1_input<Gate>(a,a.run_start[g.y]);
+        b1_project<Gate,1,false,false>(a,z,w,scales,outer,g,tid,x,1,&acc,nullptr);
+    } else {
+        float acc[Rows]={};
+        auto x=Gate ? a.features : a.hidden;
+        b1_project<Gate,Rows,false,false>(a,z,w,scales,outer,g,tid,x,len,acc,nullptr);
+    }
+}
+
+// Wide loads cover two or four consecutive eight-lane stripes. Restore the
+// original per-lane K order before adding, then use the same reduction tree.
+template<bool Gate,uint Width>
+inline float b1_wide(device Arena &a,constant Visit &z,device const uint *w,
+                     device const uchar *scales,device const float *outer,uint run,uint col,uint tid) {
+    constexpr uint K=Gate ? D : F, Wave=Width*32, Full=K/Wave*Wave;
+    static_assert((Width==16 || Width==32) && K-Full==(Gate ? 256 : 128));
+    uint expert=a.run_expert[run], row=expert*(Gate ? 2*F : D)+col;
+    uint first=row*(K/16), lane=tid%Width, origin=(tid&31u)-lane;
+    auto x=b1_input<Gate>(a,a.run_start[run]);
+    bool fast=Gate ? z.fast_gate : z.fast_down;
+    uint offset=0;
+    float sum=0.f;
+    #pragma unroll
+    for(uint base=0;base<Full;base+=Wave) {
+        uint k=base+lane*32;
+        float pair=0.f;
+        b1_stripe<1,false,false>(w,scales,fast,first+k/16,x+k,&offset,1,&pair);
+        #pragma unroll
+        for(uint stripe=0;stripe<Width;stripe+=8)
+            sum+=simd_shuffle(pair,ushort(origin+stripe+lane%8));
+    }
+    float tail=0.f;
+    if(lane<(K-Full)/16) {
+        uint k=Full+lane*16;
+        b1_stripe<1,true,false,Gate>(w,scales,fast,first+k/16,x+k,&offset,1,&tail);
+    }
+    sum+=simd_shuffle(tail,ushort(origin+(lane%8)*(Gate ? 2 : 1)));
+    sum+=simd_shuffle_xor(sum,ushort(4));
+    sum+=simd_shuffle_xor(sum,ushort(2));
+    sum+=simd_shuffle_xor(sum,ushort(1));
+    float gain=(fast ? 1.f/2688.f : 16384.f/2688.f)*outer[expert];
+    return sum*gain;
+}
+
+// One root row has eight distinct single-row runs. Each pair of SIMD groups
+// writes Cols BF16 projections for one run before combining in route order.
+template<uint Cols>
+inline void b1_root_conv(device Arena &a,device SpecCtrl &ctl,constant Visit &z,
+                         device const float *history,device const float *taps,device const float *bias,
+                         threadgroup bfloat *projected,uint group,uint tid) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(tid<Cols) {
+        uint j=group*Cols+tid, k=2*KVC+D+j;
+        float raw=0;
+        #pragma unroll
+        for(uint h=0;h<8;h++) raw+=float(projected[a.inv[h]*Cols+tid])*a.probs[h];
+        // Each remaining lane owns its entire column, including the first
+        // slot which now holds the current raw value for glue_conv_tree.
+        bfloat rv=bfloat(raw);
+        projected[tid]=rv;
+        stage_raw(a,ctl.flags,z.v,0,k,rv);
+        auto hist=history+(ctl.rows[0].stream*VIS+z.v)*3*C;
+        float out=glue_conv_tree(ctl.rows[0],hist,taps,bias,projected+tid,Cols,0,k,float4(0),false);
+        a.x[j]=float(bfloat(a.x[j]+out));
+    }
+}
+
+kernel void ms_b1_nvfp4_down_conv_m1_dev(EXPERT,FP(history,6),FP(taps,7),FP(bias,8)) {
+    if(ctl.live!=1 || a.n_runs[0]!=8) return;
+    threadgroup bfloat projected[8*8];
+    uint run=tid/64;
+    auto x=b1_input<false>(a,a.run_start[run]);
+    float acc=0.f;
+    b1_project<false,1,true,false>(a,z,w,scales,outer,uint3(g.x,run,0),tid%64,x,1,&acc,projected);
+    b1_root_conv<8>(a,ctl,z,history,taps,bias,projected,g.x,tid);
+}
+"""
 
 
 @cache

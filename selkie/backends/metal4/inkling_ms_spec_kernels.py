@@ -352,6 +352,209 @@ def spec_source(c, ctx, cap, slots, *, max_batch=32, nax_mxfp8=False, include_co
             + mix_src + small_m_source)
 
 
+def b1_completion_msl(glue: str) -> str:
+    """Append after glue_fuse_source for grids of up to 8 rows, independent of RMAX."""
+    # Reuse the tie break, nonfinite path, probabilities and run histogram.
+    # Eight SIMD groups cover all rows. All <=64 routes fit in the
+    # histogram's first iteration, and all 128 bins still have an owner.
+    start = glue.index("template<uint Tile>\ninline void glue_top8(")
+    top8 = glue[start:glue.index("kernel void ms_glue_router_top8_", start)]
+    arg = "device const float *bias,uint tid"
+    load = "a.logits[r*E+e]"
+    if top8.count(load) != 1 or top8.count(arg) != 1 or top8.count("uint routes=8*ctl.live") != 1:
+        raise RuntimeError("unexpected glue router layout")
+    top8 = top8.replace("glue_top8", "b1_top8").replace(arg, "device atomic_uint *coh_logits," + arg)
+    top8 = top8.replace(load, "as_type<float>(atomic_load_explicit(coh_logits+r*E+e,memory_order_relaxed))")
+    return top8 + _B1_COMPLETION
+
+
+_B1_COMPLETION = r"""
+static_assert(D==2304 && E>=8 && E<=128);
+static_assert(sizeof(atomic_uint)==4 && alignof(atomic_uint)==4);
+
+// Each producer publishes its entire tile before a single relaxed RMW.
+// The final RMW reads the release sequence of all predecessors. Broadcast
+// its acquire to the whole group before reading tiles from device memory.
+// The following dispatch barrier protects reuse of the zeroed counter.
+inline bool b1_last_group(device atomic_uint *counter,uint total,uint tid,threadgroup uint &last) {
+    threadgroup_barrier(mem_flags::mem_device);
+    if(!tid) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_release, thread_scope_device);
+        uint prior=atomic_fetch_add_explicit(counter,1u,memory_order_relaxed);
+        last=prior+1u==total;
+        if(last)
+            atomic_thread_fence(mem_flags::mem_device, memory_order_acquire, thread_scope_device);
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    return last!=0;
+}
+
+inline void b1_reset_group(device atomic_uint *counter,uint tid) {
+    threadgroup_barrier(mem_flags::mem_device);
+    if(!tid) atomic_store_explicit(counter,0u,memory_order_relaxed);
+}
+
+kernel void ms_b1_router_gemv_top8_t8(LAYER,BF(w,3),FP(bias,4),device atomic_uint *parts [[buffer(5)]],
+                                      device atomic_uint *tmp [[buffer(6)]],GRID) {
+    LANES;
+    threadgroup uint last, chosen[128], starts[128];
+    threadgroup atomic_uint counts[128];
+    // Stage individual dot4 terms to preserve the 18 additions per lane.
+    threadgroup float terms[2][D/128][32];
+    uint r=g.y, local_e=warp/4, e=g.x*2+local_e;
+    auto coh_logits=parts;
+    if(r>=ctl.live) {
+        if(!r && !g.x && !tid) a.n_runs[0]=0;
+        return;
+    }
+    if(e<E) for(uint t=warp%4;t<D/128;t+=4) {
+        uint j=t*128+lane*4;
+        terms[local_e][t][lane]=dot(load4(a.features+r*D+j),load4(w+e*D+j));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(e<E && warp%4==0) {
+        float sum=0;
+        #pragma unroll
+        for(uint t=0;t<D/128;t++) sum+=terms[local_e][t][lane];
+        float logit=simd_sum(sum);
+        if(!lane) {
+            a.logits[r*E+e]=logit;
+            atomic_store_explicit(coh_logits+r*E+e,as_type<uint>(logit),memory_order_relaxed);
+        }
+    }
+    if(!b1_last_group(tmp,64u*ctl.live,tid,last)) return;
+    b1_top8<8>(ctl,a,coh_logits,bias,tid,chosen,starts,counts);
+    b1_reset_group(tmp,tid);
+}
+
+kernel void ms_b1_mix_up_norm_t256(LAYER,BF(w,3),BF(gain,4),device atomic_uint *parts [[buffer(5)]],
+                                    device atomic_uint *tmp [[buffer(6)]],GRID,
+                                    uint3 groups [[threadgroups_per_grid]]) {
+    LANES;
+    threadgroup float sq_sm[8], inv;
+    threadgroup uint last, peaks[8];
+    threadgroup bfloat feat[D];
+    uint r=g.y, row=g.z*RMAX+r;
+    // Counter pitch is the dispatch height, not the arena stride.
+    uint tile=g.z*groups.y+r;
+    auto counter=tmp+tile;
+    auto coh_raw=parts+tile*(D+D/8);
+    auto coh_sq=coh_raw+D;
+    bool active=r<ctl.live, attn=groups.z==3;
+    if(active) {
+        uint p=attn ? g.z : 3, col=g.x*8+warp, k=(lane&15)*4;
+        float4 w4=load4(w+((p*2+lane/16)*D+col)*64+k);
+        float u=dot(load4(a.low+row*64+k),w4);
+        float2 fg=tanh(simd_sum(lane<16 ? float2(u,0) : float2(0,u)));
+        if(!lane) {
+            float val=(1.f-fg.x)*a.raw[row*D+col]+fg.y*load_msg(a,z.msg+p,r,col);
+            a.raw[row*D+col]=val;
+            atomic_store_explicit(coh_raw+col,as_type<uint>(val),memory_order_relaxed);
+            sq_sm[warp]=val*val;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(!tid) {
+            float ss=0;
+            for(uint j=0;j<8;j++) ss+=sq_sm[j];
+            atomic_store_explicit(coh_sq+g.x,as_type<uint>(ss),memory_order_relaxed);
+        }
+        if(!b1_last_group(counter,D/8,tid,last)) return;
+    } else if(g.x) return;  // One group clears the inactive row, as in glue norm.
+    if(!warp) {
+        float ss=0;
+        if(active) for(uint j=lane;j<D/8;j+=32)
+            ss+=as_type<float>(atomic_load_explicit(coh_sq+j,memory_order_relaxed));
+        float scale=rsqrt(simd_sum(ss)/float(D)+EPS);
+        if(!lane) inv=scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint j=tid;j<D;j+=256) {
+        float weight=float(gain[(z.sliding ? 0 : g.z)*D+j]);
+        float raw=active ? as_type<float>(atomic_load_explicit(coh_raw+j,memory_order_relaxed)) : 0.f;
+        bfloat y=active ? bfloat(raw*inv*weight) : bfloat(0);
+        a.features[row*D+j]=y;
+        if(attn) feat[j]=y;
+    }
+    if(attn) glue_quant<256>(feat,a.codes+row*D,a.sx+row,peaks,tid,active);
+    if(active) b1_reset_group(counter,tid);
+}
+"""
+
+
+def b1_proj_post_msl() -> str:
+    """Append after dense_msl and b1_completion_msl for the single-row projection."""
+    # Keep the stock early return for Q inside a helper so every winning
+    # group, including Q, reaches the counter reset in the calling kernel.
+    post = _POST[_POST.index("kernel void ms_post_qkv("):_POST.index("kernel void ms_oproj_raw(")]
+    marker = "    LIVE;\n    uint h=g.x, pos=ctl.rows[r].pos;\n"
+    if post.count(marker) != 1 or "cache" in post.split(marker)[1] or post.count("return;") != 1:
+        raise RuntimeError("unexpected post-QKV implementation")
+    body = post.split(marker)[1]
+    # A single root has no speculative ancestors. Read its atomic sample
+    # once for both staging and convolution, leaving only final Arena stores.
+    kv = """stage_raw(a,ctl.flags,z.v,r,k,y[QR+k]);
+        vals[j]=conv_tree(ctl.rows[r],hist,taps,bias,a.proj+QR+k,P,r,k,dyn,z.dynamic);"""
+    root = """bfloat raw=b1_load_proj(coh_proj,QR+k);
+        stage_raw(a,ctl.flags,z.v,r,k,raw);
+        float4 past(float(raw),hist[2*C+k],hist[C+k],hist[k]);
+        vals[j]=b1_conv(past,taps,bias,k,dyn,z.dynamic);"""
+    for old, new in ((kv, root), ("float(y[k])", "float(b1_load_proj(coh_proj,k))"),
+                     ("float(y[A+k])", "float(b1_load_proj(coh_proj,A+k))")):
+        if body.count(old) != 1:
+            raise RuntimeError("unexpected projection read in post-QKV")
+        body = body.replace(old, new)
+    return _B1_POST_HEAD + body + _B1_PROJECTION
+
+
+_B1_POST_HEAD = r"""
+inline bfloat b1_load_proj(device atomic_uint *coh_proj,uint c) {
+    return as_type<bfloat>(ushort(atomic_load_explicit(coh_proj+c,memory_order_relaxed)));
+}
+inline void b1_post_qkv(device SpecCtrl &ctl,device Arena &a,constant Visit &z,
+                        device const float *history,device const float *qgain,device const float *rgain,
+                        device const float *taps,device const float *bias,device const bfloat *matrix,
+                        device atomic_uint *coh_proj,uint r,uint s,uint h,uint tid) {
+    uint pos=ctl.rows[r].pos;
+"""
+
+
+_B1_PROJECTION = r"""
+static_assert(H==24 && KV==8 && P%8==0 && QR%8==0);
+kernel void ms_b1_proj6_gemv_post_qkv(LAYER,I8(wq,3),FP(sq,4),I8(wk,5),FP(sk,6),I8(wv,7),FP(sv,8),
+                                  FP(history,9),FP(qgain,10),FP(rgain,11),FP(taps,12),FP(bias,13),
+                                  BF(matrix,14),device atomic_uint *parts [[buffer(15)]],
+                                  device atomic_uint *tmp [[buffer(16)]],GRID) {
+    LIVE;
+    LANES;
+    threadgroup uint last;
+    uint base=g.x*8, c=base+warp;
+    uint bank=w32_bank(c), plane=w32_plane(z,bank);
+    auto w=bank==0 ? wq : (bank==1 ? wk : wv);
+    int sum=w32_dot<D,4>(a.codes+(plane*RMAX+r)*D,w+(c-w32_origin(bank))*D,lane);
+    auto coh_proj=parts;
+    if(!lane) {
+        float sw=(bank==0 ? sq : (bank==1 ? sk : sv))[c-w32_origin(bank)];
+        bfloat val=bfloat(float(sum)*(a.sx[plane*RMAX+r]*sw));
+        atomic_store_explicit(coh_proj+c,uint(as_type<ushort>(val)),memory_order_relaxed);
+        // The winning group alone writes normalized Q and relative Q.
+        // K/V, sink and gate are only consumed after the dispatch barrier.
+        if(c>=A+16*H) a.proj[r*P+c]=val;
+    }
+
+    // Each tile lies wholly within one head or the unmodified gate/sink
+    // region. A Q head also needs both tiles of its relative projection.
+    uint h;
+    if(base<A) h=base/128;
+    else if(base<A+16*H) h=(base-A)/16;
+    else if(base<QR) return;
+    else h=H+(base-QR)/128;
+    if(!b1_last_group(tmp+h,h<H ? 18u : 16u,tid,last)) return;
+    if(!warp) b1_post_qkv(ctl,a,z,history,qgain,rgain,taps,bias,matrix,coh_proj,r,s,h,tid);
+    b1_reset_group(tmp+h,tid);
+}
+"""
+
+
 def _wipe(slots, shared, streams, extra_wipe_slots=(), *, chunk_prefill=False):
     # Two independent atomic words preserve the full 64-bit OR on Apple GPUs.
     buffers = [3, 4, 5, 6] + ([7, 8, 9] if shared else [])

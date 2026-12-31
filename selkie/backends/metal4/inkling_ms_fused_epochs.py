@@ -15,8 +15,9 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from ...contracts import OrderPolicy
+from ...lower.dag_scheduler import schedule_annotated_epochs
 from ...lower.execution_plan import (
-    BarrierKind, EpochStep, ExecutionPlan, KernelArtifactRef, LaunchNode,
+    AccessMode, BarrierKind, ByteSpan, EpochStep, ExecutionPlan, KernelArtifactRef, LaunchNode,
     StorageClass, build_execution_plan, make_rcb,
 )
 from .fp16_unpack_kernels import VALID_UNPACK_MODES, ms_nvfp4_lazy_kernel_src
@@ -25,6 +26,104 @@ from .inkling_ms_plan import (
     _visit_table, build_inkling_ms_plans,
 )
 from .runner import Metal4Runner
+
+
+def small_m_epochs(epochs, slots, kernels, offsets, arena_size, visits, glue_effects, *, schedule):
+    """Bound indirect row and route accesses by the full compiled Arena fields."""
+    read, write = AccessMode.READ, AccessMode.WRITE
+    ordered = sorted(offsets, key=offsets.get)
+    ends = dict(zip(ordered, [offsets[k] for k in ordered[1:]] + [arena_size]))
+    routes = "n_runs run_expert run_start run_len"
+    commit = " commit_raw" if "commit_raw" in offsets else ""
+    post = "proj spec_k spec_v" + (" commit_k commit_v commit_raw" if commit else "")
+    lse = " tile_lse_sum" if "tile_lse_sum" in offsets else ""
+    logits = " bma_logits" if "bma_logits" in offsets else ""
+    tiles = "bma_tile_max bma_tile_id bma_tile_lse_max bma_tile_lse_sum"
+    effects = {
+        "ms_embed": ("", "x bad"),
+        "ms_post_qkv": ("features proj", post),
+        "ms_b1_proj6_gemv_post_qkv": ("codes sx features", post),
+        "ms_b1_combine_post_qkv_sk2": ("sx features", post),
+        "w32_proj6_gemv_char4_c8_t256": ("codes sx", "proj"),
+        "w32_proj6_panel_sk2": ("codes", ""),
+        "w32_combine_proj6_sk2": ("sx", "proj"),
+        "w32_oproj_panel_sk8": ("ocodes", ""),
+        "w32_oproj_gemv_int4_vec16_c4_t128": ("ocodes osx", "raw_vec"),
+        "ms_b1_oproj_gemv_conv": ("ocodes osx x", "x" + commit),
+        "ms_router_gemv": ("features", "logits"),
+        "ms_final_read": ("x blocks", "raw features codes sx"),
+        "ms_head_kt2": ("codes sx", "scores ids" + lse + logits),
+        "ms_pack": ("bad scores ids" + lse, ""),
+        "ms_bma_mix_stage1": ("bad bma_logits", tiles),
+        "ms_bma_mix_reduce": ("bad " + tiles, ""),
+    }
+
+    def fields(op):
+        if op.op_id in glue_effects:
+            return glue_effects[op.op_id]
+        name = op.kernel_id
+        if name.startswith("ms_unified_gqa_"):
+            return "proj", ""
+        if name.startswith("ms_unified_merge_"):
+            return "proj spec_k spec_v", "ocodes osx"
+        if name.startswith("ms_b1_nvfp4_down_conv_m1_"):
+            return routes + " hidden inv probs x", "x" + commit
+        if name.startswith(("w32_nvfp4_", "ms_mxfp8_")):
+            if "_gate_" in name:
+                return routes + " features lhs", "hidden"
+            return routes + " hidden", "projected"
+        return effects[name]  # Fail closed on new kernels.
+
+    def annotate(op):
+        v = int(op.op_id.split("_", 1)[0][1:])
+        reads, writes = fields(op)
+        spans = tuple(ByteSpan(offsets[k], ends[k], mode)
+                      for names, mode in ((reads, read), (writes, write))
+                      for k in names.split() if k not in ("history", "sq_part", "proj_partial"))
+        bindings = []
+        for b in op.bindings:
+            slot = slots[b.slot_id]
+            if b.slot_id == 6 and not b.byte_offset:
+                if not spans:
+                    raise ValueError(f"missing Arena effects for {op.kernel_id}")
+                ranges = spans
+                b = replace(b, access=write if any(s.access is write for s in spans) else read)
+            elif slot.name == "bma_ctrl":
+                # The encoder reads this same whole control block for bounded Y.
+                ranges = ()
+            elif b.slot_id in (3, 4, 5, 7, 8, 9):
+                # Stream and position are dynamic. Only the visit is static.
+                hist = b.slot_id in (5, 9)
+                streams = slot.shape[0] if b.slot_id < 6 else 1
+                count = len(visits) if hist else slot.shape[-5]
+                index = v if hist else visits[v][2]
+                stride = slot.nbytes // (streams * count)
+                ranges = tuple(ByteSpan(lo, lo + stride, read)
+                               for lo in ((s * count + index) * stride for s in range(streams)))
+            else:
+                size = 128 if slot.name == "visits" else b.nbytes or slot.nbytes - b.byte_offset
+                if b.slot_id == 6 and b is op.bindings[-1]:
+                    if op.kernel_id == "ms_b1_router_gemv_top8_t8":
+                        size = 4
+                    elif op.kernel_id == "ms_b1_mix_up_norm_t256":
+                        size = 4 * op.grid[1] * op.grid[2]
+                ranges = (ByteSpan(0, size, b.access),)
+                if b.slot_id == 6 and b.access is write and op.kernel_id.startswith("ms_b1_"):
+                    # Pin both the counter and the handoff consumed in this dispatch.
+                    ranges += (ByteSpan(0, size, read),)
+            bindings.append(replace(b, spans=ranges))
+        return replace(op, bindings=tuple(bindings))
+
+    annotated = tuple(replace(e, ops=tuple(map(annotate, e.ops))) for e in epochs)
+    if not schedule:
+        return annotated
+    result, moves = schedule_annotated_epochs(
+        annotated, slots, kernels=kernels, rcb_slot=0, annotate_spans=False, eliminate_war=True)
+    if moves:
+        # Fixed views are shared across tapes. Keep their ABI if renaming is proposed.
+        result, _ = schedule_annotated_epochs(
+            annotated, slots, kernels=kernels, rcb_slot=0, annotate_spans=False, eliminate_war=False)
+    return result.epochs
 
 
 @dataclass(frozen=True)
