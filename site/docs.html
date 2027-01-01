@@ -49,7 +49,7 @@
     </div>
   </header>
   <main id="main">
-<header class="page-head wrap"><p class="eyebrow">Field guide · Selkie 0.4.0</p><h1>Docs &amp; quickstart</h1><p class="dek">Probe the machine, check numerical behavior and search for a schedule that fits.</p></header>
+<header class="page-head wrap"><p class="eyebrow">Field guide · Selkie 0.5.0</p><h1>Docs &amp; quickstart</h1><p class="dek">Probe the machine, check numerical behavior and search for a schedule that fits.</p></header>
 <div class="wrap reader">
   <nav aria-label="On this page" class="toc"><strong class="kicker">On this page</strong><a href="#start">Quickstart</a><a href="#serve">Serving (OpenAI API)</a><a href="#detect">Hardware detection</a><a href="#numcheck">Numerical checks</a><a href="#doctor">Environment</a><a href="#models">Models &amp; planning</a><a href="#backends">Backend matrix</a><a href="#plugins">Custom operators</a><a href="#skill">Agent skill preview</a><a href="#roadmap">Roadmap</a></nav>
   <div class="prose">
@@ -84,10 +84,10 @@
       </details>
     </section>
     <section id="serve">
-      <h2>OpenAI-compatible serving (<code>selkie serve</code>)</h2>
-      <p>After you <a href="#start">install Selkie</a>, start the server with your local model directory in place of <code>/path/to/model</code>. Run <code>curl</code> in a second terminal.</p>
-      <p class="syntax"><code>selkie serve &lt;model_path&gt; [--host 127.0.0.1] [--port 8000]</code></p>
-      <p>Serve open-weight models locally or on a single node over <code>/v1/chat/completions</code>, <code>/v1/completions</code> (SSE streaming), <code>/v1/models</code>, and <code>/health</code> with zero extra HTTP or tokenizer packages. Native Metal 4 and pure-HIP <code>gfx942</code> paths run with zero PyTorch runtime requirement.</p>
+      <h2>OpenAI-compatible serving (<code>selkie serve</code> &amp; <code>selkie run</code>)</h2>
+      <p>After you <a href="#start">install Selkie</a>, run a model or start the server with a Hugging Face repo ID, a local checkpoint directory, or a standalone <code>.gguf</code> file. Run <code>curl</code> in a second terminal.</p>
+      <p class="syntax"><code>selkie run &lt;model_path_or_repo&gt; --prompt "..." · selkie serve &lt;model_path_or_repo&gt; [--backend auto|metal4|cuda_cute|rocm_hip|tpu_pallas|cpu_sme] [--port 8000]</code></p>
+      <p>Serve open-weight models locally or on a single node over <code>/v1/chat/completions</code>, <code>/v1/completions</code> (SSE streaming), <code>/v1/models</code>, and <code>/health</code> with zero extra HTTP, tokenizer, or <code>huggingface_hub</code> packages. Native Metal 4, CUDA, pure-HIP <code>gfx942</code> and CPU paths run with zero PyTorch or MLX runtime requirement.</p>
       <div class="snippet">
   <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>02 · Serve</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
   <pre tabindex="0"><code><span class="cmd">selkie serve /path/to/model --port 8000</span>
@@ -258,15 +258,22 @@ negate = "demo:register"</code></pre>
         </li>
       </ol>
       <aside>
-        <p>Each move preserves static isolation checks, explicit backend boundaries and existing <code>v0.4.x</code> serving and planning workflows. Experimental learning stays off by default.</p>
+        <p>Each move preserves static isolation checks, explicit backend boundaries and existing <code>v0.5.x</code> serving and planning workflows. Experimental learning stays off by default.</p>
         <a class="text-link" href="#backends">See the current backend matrix <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
       </aside>
-      <h3 id="roadmap-near-term">Planned for v0.5.0</h3>
+      <h3 id="roadmap-shipped">Shipped in v0.5.0</h3>
       <ul>
-        <li><strong>Select program flow and data representation together.</strong> Represent code, schedule tapes, lookup tables and layouts jointly in <code>CoreIR</code>. Use monotonic promotion within each workload regime so a candidate replaces the current plan only when it improves that regime.</li>
-        <li><strong>Model CPU and GPU address translation together.</strong> Probe the CPU and GPU translation hierarchy in under 50 ms. Account for TLB capacity, page-table walkers and contention in the shared system-level cache (SLC). Use monolithic slab allocation and non-temporal load hints (<code>.cs</code> and <code>ldnp</code>) to limit interference.</li>
-        <li><strong>Combine multi-axis dynamic sparsity with lossless self-speculation.</strong> Use page-block KV indexers and lookahead block-neuron sparsity at <code>B=1..4</code>, then switch to grouped execution at <code>B&gt;=16</code>. Use bit-plane escalation to increase precision and verify sparse proposals against the full model without retraining.</li>
-        <li><strong>Lower CoreIR directly to GPU and TPU serving kernels.</strong> Expand native GPU serving from five families to all 18+ CoreIR families, including Gemma 3/4, gpt-oss-120b and Inkling-2-Mini.</li>
+        <li><strong>Program-Flow ↔ Data Duality &amp; Coupled TLB/Walker/SLC Compilation.</strong> Live-certified across Apple M5 Ultra (Darwin L1I probe <code>9.4 ms</code>, ARM64 <code>MAP_JIT</code> gather), NVIDIA Ada <code>sm_89</code> (CUDA 13 Conditional <code>WHILE</code>, 64B <code>FlatTape</code>, PTX <code>.cs</code>), and NVIDIA Blackwell <code>sm_103a</code> (<code>numcheck 294/294</code>, <code>persistable=true</code>).</li>
+        <li><strong>Long-Context (<code>S &gt;= 32K</code>) Sparse-KV Self-Speculation.</strong> OCP FP8 <code>e4m3fn</code> post-RoPE outward min-max page indexing (<code>0.781%</code> KV overhead, <code>0</code> violations), online step-<code>j</code> early stop + <code>K=0</code> escape, Markov-exact <code>CUT=0</code> compact MoE, and <code>strict_active_m</code> cascade attention (<code>4.04×–14.41×</code> speedup at <code>S=32K</code> on Blackwell).</li>
+        <li><strong>Multi-Architecture Native Serving &amp; Zero-Friction UX.</strong> Added <code>selkie run</code>, stdlib HTTPS Hugging Face auto-fetch, standalone <code>.gguf</code> serving without <code>config.json</code>, exact two-stage MLA weight absorption, native C++ CPU CoreIR decode, and live certification of <code>Inkling-2-Mini</code>, <code>Mistral-Small-3.1-24B</code> (<code>.gguf</code>), <code>DeepSeek-V2-Lite-Chat</code>, <code>Gemma-3-12B-IT</code>, <code>Codestral-Mamba-7B</code>, and <code>GPT-OSS-20B</code>.</li>
+        <li><strong>RL, Quality &amp; Robust Search Foundations.</strong> Bit-exact RL rollout bridge (<code>selkie.rollout.v1</code>), Shared-Prefix Cascade <code>Best-of-N</code>, read-only <code>0500</code> sealed compiled bundles, <code>BN=64</code> Fisher split-slab quantization, and <code>RobustInsightBank</code> (<code>selkie.insights.v1</code>).</li>
+      </ul>
+      <h3 id="roadmap-near-term">Planned for v0.6.0</h3>
+      <ul>
+        <li><strong>Native Blackwell <code>tcgen05</code> MXFP4 &amp; Batched Dense GGUF Prefill.</strong> Lower native <code>mxfp4_g32</code> directly onto Blackwell <code>tcgen05</code> tensor cores for high-batch throughput and parallelize dense GGUF prefill across batch sequences.</li>
+        <li><strong>Pallas Dense Q4 Decoding on TPU v6e.</strong> Route dense <code>q4_g64</code> projections (including Gemma-3-12B-IT) through Pallas <code>q4_fused_decode</code> to saturate HBM3E bandwidth.</li>
+        <li><strong>End-to-End <code>RobustInsightBank</code> Calibration &amp; Distillation.</strong> Share candidate priors, conditional pruners and minimax regret certificates across <code>selkie compile --calibrate</code> and <code>selkie distill</code> while keeping hardware tables immutable.</li>
+        <li><strong>Hot/Cold Tiered Weight Consolidation.</strong> Keep ~50% of cold weights in host RAM or NVMe Flash with activation×sensitivity reordering, light KL consolidation, 1-layer lookahead prefetch, and needle retention gates.</li>
       </ul>
       <h3>Ongoing compiler work</h3>
       <ul>

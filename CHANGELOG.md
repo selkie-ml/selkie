@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.5.0] - 2027-01-02
+
+### Model breadth & zero-friction UX
+
+- **One-command serving & Hugging Face auto-fetch:** Added `selkie run` and a stdlib-only HTTPS Hugging Face Hub auto-fetcher (`selkie/serve/hf_hub.py`, zero `huggingface_hub` dependency) with `Content-Range`/SHA-256/ETag resume integrity, per-file locking, HTTPS redirect checks, and offline manifests.
+- **Standalone `.gguf` serving without `config.json`:** Load standalone GGUF v3 checkpoints directly using their embedded tokenizer and fast parallel GPU/Metal 4 weight repacking.
+- **Expanded CLI backends & MLA absorption:** Wired `cpu_sme` and `tpu_pallas` into `selkie serve`, expanded `--quant` (`q8`/`mxfp4`/`gguf`/`awq`), and added exact two-stage Multi-Head Latent Attention (MLA) algebraic weight absorption (`8.9–71×` KV cache reduction).
+- **Six newly live-certified architectures & models:**
+  - **`Inkling-2-Mini`** (Apple M5 Ultra): 100% pure-Selkie zero-MLX Metal 4 serving with deterministic prefix-sum scatter, `299–1,569 tok/s` (`B=1..32`, `M=4`), `0.0 mBPB` batch isolation, `4K Needle PASS`, and `3/3` smoke checks.
+  - **`Mistral-Small-3.1-24B` (`.gguf Q4_K_M`)**: `1.42×` faster prefill (`2,133` vs `1,505 tok/s`) and `1.10–1.11×` faster `B=1` decode (`69.8` wall / `70.6` GPU vs `63.4 tok/s`, scaling to `1,232 tok/s` at `B=64`) vs `llama.cpp 1.2.0` on Apple M5 Ultra; `72.6%` peak DRAM bandwidth on NVIDIA L4 (`15.5–74.0 tok/s`).
+  - **`DeepSeek-V2-Lite-Chat`** (Google TPU v6e): Absorbed MLA (`8.89×` KV cut) + `q4_g64` MoE reaching `302.6–3,984.7 tok/s` (`B=1..64`, `S=1024`), `4K Needle PASS`, and `0.0 mBPB` sibling leak.
+  - **`Gemma-3-12B-IT`** (Google TPU v6e): `head_dim=256`, 5:1 sliding/global ring cache, finite `-1e9` logit soft-cap (`0` NaN), `0.159 mBPB` KL, `100%` greedy parity, `70.7%` HBM bandwidth (`46.9–490.1 tok/s` BF16).
+  - **`Codestral-Mamba-7B`** (Google TPU v6e): Trillium `C=128` chunked SSD with flat `O(1)` decode from `1K→4K` (`76.8–2,094.4 tok/s`, `70.0%` HBM bandwidth), `0.109 mBPB` KL, and `4K Needle PASS`.
+  - **`GPT-OSS-20B`** (NVIDIA CUDA): Native `mxfp4_g32` serving reaching `82.4%` NVIDIA L4 DRAM bandwidth at `B=4` (`54.1–372.4 tok/s`), `100%` greedy match, `0.0 mBPB` batch isolation, and live Blackwell `sm_103a` verification.
+
+### Cross-backend compiler & kernel speedups
+
+- **AMD Instinct MI300X (ROCm/HIP):** Added the Wave-Quant Launch Solver, branchless proven-finite FP4/Q4 math, cooperative `B=1` split-KV attention reduction, and warp-LDS parallel MoE grouping (`0` scratch spills, `12×` replay determinism `0` diffs):
+  - `Llama-3-8B` (`q4_g64`): `B=1` `+24.9%` (`330.0 tok/s`) and `B=64` **`4,674.8 tok/s`** (`+6.7%`, ahead of SGLang `4,581` and vLLM `4,631` BF16).
+  - `Qwen3-8B` (`q4_g64`): `B=1` `+26.8%` (`308.5 tok/s`) and `B=64` **`4,276.1 tok/s`** (`+7.6%`).
+  - `Qwen3-30B-A3B` (`q4_g64` MoE): `B=1` `+29.5%` (`275.6 tok/s`) and `B=64` **`3,548.9 tok/s`** (`+28.0%`).
+- **Google TPU v6e (Pallas/Trillium):** Ring `int4_g64+fwht` BF16-pair unpack lifts `Llama-3-8B B=64 S=4096` to **`4,655.8 tok/s`** (`+26.8%`) and `Qwen3-30B-A3B B=64 S=4096` to **`2,716.1 tok/s`** (`+8.4%`), with `Llama-3-8B S=1024` at `8,597.0 tok/s`, absorbed MLA (`13.0×`), Gemma-3 soft-cap (`172 TFLOP/s`, `0` NaN), and Mamba-2 `C=128` prefill (`90k tok/s`).
+- **Program-Flow ↔ Data Duality & Coupled TLB/Walker/SLC Compiler:** Live-certified across Apple M5 Ultra (Darwin L1I probe `9.4 ms`, ARM64 `MAP_JIT` gather), NVIDIA Ada `sm_89` (CUDA 13 Conditional `WHILE`, 64B `FlatTape`, PTX `.cs`), and NVIDIA Blackwell `sm_103a` (`-gencode arch=compute_103a,code=sm_103a`, `numcheck 294/294 ✓`, `persistable=true`).
+- **Long-Context (`S >= 32K`) Sparse-KV Self-Speculation:** Added OCP FP8 `e4m3fn` post-RoPE outward min-max page indexing (`0.781%` KV overhead, `0` violations), online step-`j` early stop + `K=0` escape, Markov-exact `CUT=0` compact MoE (`0` spills), and `strict_active_m` cascade attention (`4.04×–14.41×` speedup at `S=32K` on Blackwell `sm_103a`).
+- **RL, Quality & Robust Search Core:** Added fresh-process bit-exact RL rollout bridge (`selkie.rollout.v1`, `max|r-1| = 0.0`), Shared-Prefix Cascade `Best-of-N` (`fp32_page128`), strictly read-only `chmod 0500` sealed compiled bundles (`compiled_bundle.v1`), `BN=64` whole-row Fisher split-slab quantization, and `RobustInsightBank` (`selkie.insights.v1`, Kleene 3-valued fail-open pruners with minimax regret certificates).
+- **Native C++ CPU CoreIR Decode Loop & Multi-Thread AMX:** `+85%` `B=1` CPU decode speedup and `-67%` episode scratch wipe overhead.
+
 ## [0.4.2] - 2027-01-02
 
 ### Windows fixes
@@ -46,7 +73,7 @@ The B300 MIG, MI300X and M5 Ultra comparisons use `B=64` unless indicated. Selki
 - **AMD ROCm MI300X (`gfx942`).** Deterministic grouped MoE reaches 2,773 tok/s on Qwen3-30B-A3B (+39.8% vs v0.3.1). Prefill time to first token improved by 3.3–4.0× with zero scratch spills and `solo_vs_batched = 0.000063 mBPB`. Llama-3-8B reaches 4,382 tok/s and Qwen3-8B reaches 3,973 tok/s.
 - **Apple M5 Ultra (Metal 4).** Barrier elision removes 17.8% of dense barriers and 23.5% of MoE barriers. Switching kernels for small batches raises throughput by 20.3% at `B=2` and 9.4% at `B=4`. Qwen3-8B reaches 2,449 tok/s and Qwen3-30B-A3B reaches 2,058 tok/s with FP32 routers.
 - **Qwen4-35B-A3B.** The native loader memory-maps exactly 38.15 GiB of PLE weights without copying or using MLX. BF16 autoregressive decode spans 86–497 tok/s with 0.0 mBPB batch isolation error.
-- **Google Cloud TPU v6e.** A four-slot Pallas ring and `int4_g64 + fwht` reduce KV HBM use by 46.9%. Single-chip shape tests at `B=64`, `S=4096` reach 3,667.2 tok/s on Llama-3-8B (+11.3%) and 3,327.0 tok/s on Qwen3-8B (+11.2%). At `S=1024`, Llama-3-8B reaches 8,408/8,560 tok/s (g128/g256) and Qwen3-30B-A3B reaches 3,601.5 tok/s. At `S=4096`, the MoE reaches 2,496.0 tok/s with compressed KV and 3,679.4 tok/s with g256 e5m2.
+- **Google Cloud TPU v6e.** A four-slot Pallas ring and `int4_g64 + fwht` reduce KV HBM use by 46.9%. Single-chip shape tests at `B=64`, `S=4096` reach 3,667.2 tok/s on Llama-3-8B (+11.3%) and 3,327.0 tok/s on Qwen3-8B (+11.2%). At `S=1024`, Llama-3-8B reaches 8,408/8,560 tok/s (g128/g256) and Qwen3-30B-A3B reaches 3,601.5 tok/s (3,679.4 tok/s with g256 e5m2). At `S=4096`, the MoE reaches 2,496.0 tok/s with compressed KV.
 
 ## [0.3.1] - 2027-01-01
 

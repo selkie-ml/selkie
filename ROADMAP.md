@@ -18,7 +18,7 @@ Use partial identification to bound plausible costs when the evidence cannot dis
 
 Keep tile invariants static and manage resource ownership at runtime. Use block tables to virtualize KV and SSM arenas, copy-on-write radix pools to share prefixes and ragged execution to handle variable lengths. This separation is a prerequisite for dynamic multi-request serving and irregular training.
 
-Selkie orders work by dependency. Graph semantics define what the compiler can lower, realization contracts define which schedules it can check, and verified tiles provide the basis for dynamic execution. Each move lands incrementally, preserving existing static isolation checks, explicit backend boundaries and current `v0.4.x` serving and planning workflows. Experimental learning (`--learn` / `selkie tune`) stays off by default.
+Selkie orders work by dependency. Graph semantics define what the compiler can lower, realization contracts define which schedules it can check, and verified tiles provide the basis for dynamic execution. Each move lands incrementally, preserving existing static isolation checks, explicit backend boundaries and current `v0.5.x` serving and planning workflows. Experimental learning (`--learn` / `selkie tune`) stays off by default.
 
 ### Gauge-Rescaling Monoid & FlashAttention-Class Algebraic Synthesis (Post-Move 1 + Move 2)
 
@@ -35,12 +35,20 @@ Once Move 1 (Compositional Semantic Core IR) and Move 2 (Executable Refinement) 
 - GQA + logit softcap + attention sink + dual-value VJP lowered in `O(N)` intermediate memory.
 - At least `4/6` held-out non-attention operator families eliminate their major intermediate buffers automatically.
 
-## Planned for v0.5.0
+## Shipped in v0.5.0
 
-- **Select program flow and data representation together.** Represent code, schedule tapes, lookup tables and layouts jointly in `CoreIR`. Use monotonic promotion within each workload regime so a candidate replaces the current plan only when it improves that regime.
-- **Model CPU and GPU address translation together.** Probe the CPU and GPU translation hierarchy in under 50 ms. Account for TLB capacity, page-table walkers and contention in the shared system-level cache (SLC). Use monolithic slab allocation and non-temporal load hints (`.cs` and `ldnp`) to limit interference.
-- **Combine multi-axis dynamic sparsity with lossless self-speculation.** Use page-block KV indexers and lookahead block-neuron sparsity at `B=1..4`, then switch to grouped execution at `B>=16`. Use bit-plane escalation to increase precision and verify sparse proposals against the full model without retraining.
-- **Lower CoreIR directly to GPU and TPU serving kernels.** Expand native GPU serving from five families to all 18+ CoreIR families, including Gemma 3/4, gpt-oss-120b and Inkling-2-Mini.
+- **Program-Flow ↔ Data Duality & Coupled TLB/Walker/SLC Compilation.** Live-certified across Apple M5 Ultra (Darwin L1I probe `9.4 ms`, ARM64 `MAP_JIT` gather), NVIDIA Ada `sm_89` (CUDA 13 Conditional `WHILE`, 64B `FlatTape`, PTX `.cs`), and NVIDIA Blackwell `sm_103a` (`numcheck 294/294 ✓`, `persistable=true`).
+- **Long-Context (`S >= 32K`) Sparse-KV Self-Speculation.** OCP FP8 `e4m3fn` post-RoPE outward min-max page indexing (`0.781%` KV overhead, `0` violations), online step-`j` early stop + `K=0` escape, Markov-exact `CUT=0` compact MoE (`0` spills), and `strict_active_m` cascade attention (`4.04×–14.41×` speedup at `S=32K` on Blackwell `sm_103a`).
+- **Multi-Architecture Native Serving & Zero-Friction UX.** Added `selkie run`, stdlib HTTPS Hugging Face auto-fetch, standalone `.gguf` serving without `config.json`, exact two-stage MLA weight absorption (`8.9–71×` KV cut), native C++ CPU CoreIR decode (`+85%` `B=1`), and live certification of `Inkling-2-Mini`, `Mistral-Small-3.1-24B` (`.gguf`), `DeepSeek-V2-Lite-Chat`, `Gemma-3-12B-IT`, `Codestral-Mamba-7B`, and `GPT-OSS-20B`.
+- **RL, Quality & Robust Search Foundations.** Fresh-process bit-exact RL rollout bridge (`selkie.rollout.v1`), Shared-Prefix Cascade `Best-of-N` (`fp32_page128`), read-only `chmod 0500` sealed compiled bundles (`compiled_bundle.v1`), `BN=64` whole-row Fisher split-slab quantization, and `RobustInsightBank` (`selkie.insights.v1`).
+
+## Planned for v0.6.0
+
+- **Native Blackwell `tcgen05` MXFP4 & Batched Dense GGUF Prefill.** Lower native `mxfp4_g32` directly onto Blackwell `tcgen05` tensor cores for high-batch throughput (`B >= 16`) and parallelize `pure_serve_engine` dense GGUF prefill across batch sequences.
+- **Pallas Dense Q4 Decoding on TPU v6e.** Route dense `q4_g64` projections (including Gemma-3-12B-IT) through Pallas `q4_fused_decode` instead of XLA `uint4` unpack to saturate HBM3E bandwidth.
+- **End-to-End `RobustInsightBank` Calibration & Distillation.** Wire `selkie compile --calibrate` (`<= 1 min`) and `selkie distill` (`<= 1 hr`) to share candidate priors, fail-open conditional pruners and minimax regret certificates across workloads while keeping hardware tables immutable.
+- **Hot/Cold Tiered Weight Consolidation.** Keep ~50% of cold weights in host RAM or NVMe Flash using activation×sensitivity reordering, hardware-cost-guided light KL consolidation training, 1-layer lookahead asynchronous prefetch, and `Rare5`/needle retention gates.
+- **Gauge-Rescaling Monoid Algebraic Synthesis.** Promote the proof-carrying monoid lifting pass past its Anti-Mirage PoC gate to synthesize FlashAttention-class streaming kernels and fused `lm_head` cross-entropy directly from CoreIR.
 
 ## Ongoing compiler work
 

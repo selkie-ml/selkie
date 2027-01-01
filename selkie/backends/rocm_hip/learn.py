@@ -63,7 +63,7 @@ def rocm_identity_from_profile(profile):
     try:
         release = version("selkie-ml")
     except PackageNotFoundError:
-        release = "0.4.2"
+        release = "0.5.0"
     key = LearnKey.from_live(sku, device, selkie_version=release, driver_version=device.driver,
         toolchain_digest=digest_json((device.compiler, device.arch)), ram_bytes=profile.ram_bytes,
         topology_digest=v2_topology_digest(profile), estimator_revision="wave67b.v2",

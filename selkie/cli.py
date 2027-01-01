@@ -1217,10 +1217,12 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
     tune_opt_in = _wants_tune(argv)
     json_errors = "--json" in argv
     parser = _ArgumentParser(prog="python -m selkie", description=__doc__, json_errors=json_errors)
-    try:
-        selkie_version = _pkg_version("selkie-ml")
-    except PackageNotFoundError:
-        selkie_version = "0.4.2"
+    selkie_version = getattr(sys.modules.get("selkie"), "__version__", None)
+    if not selkie_version:
+        try:
+            selkie_version = _pkg_version("selkie-ml")
+        except PackageNotFoundError:
+            selkie_version = "0.5.0"
     parser.add_argument("--version", action="version", version=selkie_version)
     commands = parser.add_subparsers(dest="command", required=True)
     importer = commands.add_parser("import-hf", help="Import a static trace or verify portable CoreIR",
