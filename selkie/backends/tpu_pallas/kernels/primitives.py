@@ -111,7 +111,7 @@ def _tile_bytes(shape, dtype):
     return prod(shape) * np.dtype(dtype).itemsize
 
 
-def _check_grid(grid, mapping, block, semantics, output):
+def _check_grid(grid, mapping, block, semantics, output, *, disjoint_dma=False):
     """Check static block bounds and one parallel owner per output."""
     counts = tuple(n // b for n, b in zip(mapping.array_aval.shape, block))
     index = mapping.index_map_jaxpr
@@ -135,7 +135,9 @@ def _check_grid(grid, mapping, block, semantics, output):
         unique, first, owner = np.unique(offsets, return_index=True, return_inverse=True)
         if len(unique) != prod(counts):
             raise ValueError("incomplete output grid")
-        if any(np.any(points[i] != points[i, first[owner]]) for i in parallel):
+        # A whole HBM ref may be shared when the kernel explicitly owns
+        # disjoint DMA destinations within it. Keep checking grid coverage.
+        if not disjoint_dma and any(np.any(points[i] != points[i, first[owner]]) for i in parallel):
             raise ValueError("parallel output write race")
 
 
@@ -166,7 +168,9 @@ def _launch(params, limit):
                 or any(n <= 0 or b <= 0 or n % b for n, b in zip(shape, block))):
             raise ValueError(f"expected divisible (8,128)-aligned BlockSpec, got {block} for {shape}")
         shapes.append(block)
-        _check_grid(grid, mapping, block, semantics, i >= grid.num_inputs)
+        disjoint_dma = (mapping.block_aval.memory_space == pl.ANY and block == shape
+                        and (params.get("metadata") or {}).get("disjoint_dma_output") == str(i-grid.num_inputs))
+        _check_grid(grid, mapping, block, semantics, i >= grid.num_inputs, disjoint_dma=disjoint_dma)
         if mapping.block_aval.memory_space != pl.ANY:
             total += getattr(mapping.pipeline_mode, "buffer_count", 2) * _tile_bytes(
                 block, mapping.array_aval.dtype)

@@ -18,7 +18,7 @@ from .w8a8_dense import _decode_stream, _int_dot, quantize_int8
 __all__ = (
     "PackedTpuMoeWeights", "pack_moe_weights_tpu", "ragged_gmm_moe",
     "ragged_dot_moe", "select_tpu_moe_dispatch", "fp16_u16_to_fp32_jax",
-    "e2m1_to_fp32_jax", "q4_fused_decode", "pack_q4_split_pairs", "q4_packed_panel_rows",
+    "fp16_u16_to_bf16_jax", "e2m1_to_fp32_jax", "q4_fused_decode", "pack_q4_split_pairs", "q4_packed_panel_rows",
 )
 
 
@@ -32,6 +32,19 @@ def fp16_u16_to_fp32_jax(h_u32):
     tiny = mantissa.astype(jnp.int32).astype(jnp.float32) * (2.0 ** -24)
     bits = jnp.where(exp == 0, lax.bitcast_convert_type(tiny, jnp.uint32), normal)
     return lax.bitcast_convert_type(sign | bits, jnp.float32)
+
+
+def fp16_u16_to_bf16_jax(h_u32):
+    """Rebias FP16 bits and round once with the native BF16 conversion."""
+    h = jnp.asarray(h_u32, jnp.uint32)
+    sign = (h & 0x8000) << 16
+    mag = (h & 0x7fff) << 13
+    normal = mag + jnp.where(mag >= 31 << 23, jnp.uint32(224 << 23), jnp.uint32(112 << 23))
+    # At exponent -14 each FP16 mantissa unit is exactly 2**-24.
+    # Subtract the implicit one, then restore the sign (including -0).
+    tiny = lax.bitcast_convert_type(mag | jnp.uint32(113 << 23), jnp.float32) - 2.0 ** -14
+    bits = jnp.where(mag < 1 << 23, lax.bitcast_convert_type(tiny, jnp.uint32), normal)
+    return lax.bitcast_convert_type(sign | bits, jnp.float32).astype(jnp.bfloat16)
 
 
 def e2m1_to_fp32_jax(c):
@@ -337,7 +350,7 @@ def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a1
     vmem_resident keeps up to 64 input and output rows on chip and streams
     coarse panel pairs once per active expert, with two or three DMA slots.
     two_stage_moe shards active experts over moe_workers, then reduces
-    their FP32 partial outputs. It requires coarse split panels.
+    staged BF16 routes in FP32. It requires coarse split panels.
     """
     if two_stage_moe and (vmem_resident or not isinstance(weights, PackedTpuMoeWeights)
                           or not weights.coarse_panels or weights.q4_layout == "legacy"
@@ -434,8 +447,8 @@ def _round_up(n, tile):
 
 def q4_packed_panel_rows(bk: int, group_size: int = 64) -> int:
     """Word rows plus an eight-row-aligned tail of FP16 scale/bias pairs."""
-    if type(group_size) is not int or group_size not in (64, 128):
-        raise ValueError("group_size must be 64 or 128")
+    if type(group_size) is not int or group_size not in (64, 128, 256):
+        raise ValueError("group_size must be 64, 128 or 256")
     return bk // 8 + math.ceil(bk / (8 * group_size)) * 8
 
 
@@ -588,20 +601,23 @@ def pack_moe_weights_tpu(gu, down=None, *, codec="q4_g64", arch="v5e",
     separate [512,F] down layout. For Qwen use tile_n=768, tile_k=1024.
     coarse_panels stores each complete projection in one contiguous DMA,
     selected automatically for v6e multitile banks that fit VMEM.
-    Only metadata rows need rounding to a multiple of eight. For G128,
-    supply one FP16 scale/bias pair per 128 codes in both projections.
+    Only metadata rows need rounding to a multiple of eight. Supply one
+    FP16 scale/bias pair per Q4 group in both projections.
     """
     tile_size(arch)
     if codec not in ("q4_g64", "nvfp4", "bf16"):
         raise ValueError("unsupported expert codec")
-    if type(group_size) is not int or group_size not in (64, 128) or group_size != 64 and codec != "q4_g64":
-        raise ValueError("group_size must be 64 or 128 for Q4")
+    if (type(group_size) is not int or group_size not in (64, 128, 256)
+            or group_size != 64 and codec != "q4_g64"):
+        raise ValueError("group_size must be 64, 128 or 256 for Q4")
     shape = _weight_shape(gu, codec, group_size)
     e, n, k = shape
     dn_shape = None if down is None else _weight_shape(down, codec, group_size)
     if dn_shape is not None and (n % 2 or dn_shape != (e, k, n//2)):
         raise ValueError("expected matching gate/up and down projections")
     bn, bk = moe_panel_tiles(arch, codec, n, k, dn_shape is not None, tile_n, tile_k)
+    if bk % group_size:
+        raise ValueError("tile_k must be a multiple of group_size")
     nt, kt = _round_up(n, bn)//bn, _round_up(k, bk)//bk
     nd = _round_up(k, bn)//bn
     fused = dn_shape is not None and nt == 1 and bn >= 256 and n//2 <= bk
@@ -621,8 +637,8 @@ def pack_moe_weights_tpu(gu, down=None, *, codec="q4_g64", arch="v5e",
                 bk, bn, k, True, group_size=group_size) < vmem_limit
         est_scratch = _multitile_vmem_bytes(bk, bn, k if coarse_panels else d_pad, coarse_panels,
                                             group_size=group_size)
-    if group_size == 128 and down is not None and (not coarse_panels or q4_layout == "legacy"):
-        raise ValueError("G128 expert pairs require coarse split panels")
+    if group_size != 64 and down is not None and (not coarse_panels or q4_layout == "legacy"):
+        raise ValueError(f"G{group_size} expert pairs require coarse split panels")
     if fused and (buffers := resident_moe_buffers(64, e, k, bn, bk, codec)):
         # At most 64 tokens use the resident path. Its input, routing table,
         # double-buffered weights and FP32 output coexist in VMEM.
@@ -831,6 +847,10 @@ def _decode_panel_meta(buf, slot, bk, codec, gain, q4_decode="legacy", *, group_
     first = bk // 8
     meta = buf[slot, first:q4_packed_panel_rows(bk, group_size), :]
     if codec == "q4_g64":
+        # Shifted BF16 pairs need their bias correction in FP32 before rounding.
+        if ("_mxu_" in q4_decode and q4_decode.endswith("_bf16")
+                and q4_decode not in (*_BYTE_MXU_S, "w4a16_centered_mxu_bf16", "w4a16_mxu_pair_bf16")):
+            return fp16_u16_to_bf16_jax(meta), fp16_u16_to_bf16_jax(meta >> 16)
         scale, bias = fp16_u16_to_fp32_jax(meta), fp16_u16_to_fp32_jax(meta >> 16)
         if q4_decode in ("w4a16_centered_pair", "w4a16_centered_mxu_bf16"):
             bias = bias + jnp.float32(8) * scale
@@ -838,8 +858,7 @@ def _decode_panel_meta(buf, slot, bk, codec, gain, q4_decode="legacy", *, group_
                          "w4a16_factored", "w4a16_factored_bits", "w4a16_factored_pair", "w4a16_mxu_pair",
                          "w4a16_factored_pair_pipelined", "w4a16_mxu_pair_vec", "w4a16_mxu_pair_bf16"):
             bias = bias - jnp.float32(16) * scale
-        if q4_decode == "bf16_vpu" or ("_mxu_" in q4_decode and q4_decode.endswith("_bf16")
-                                      and q4_decode not in _BYTE_MXU_S):
+        if q4_decode in ("bf16_vpu", "w4a16_centered_mxu_bf16", "w4a16_mxu_pair_bf16"):
             scale, bias = scale.astype(jnp.bfloat16), bias.astype(jnp.bfloat16)
         return scale, bias
     return tuple(swar_e4m3fn_decode_jax((meta >> (8 * j)) & 255) * gain for j in range(4))
@@ -972,7 +991,7 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None, *, symm
         shift = shift.astype(jnp.int8 if int_factored else jnp.bfloat16)
 
     def unpack(start, stop):
-        # G128 shares metadata across two independently permuted G64 blocks.
+        # Larger groups share metadata across independently permuted G64 blocks.
         words = buf[slot, start*(group_size//8):stop*(group_size//8), :]
         codes = _unpack_groups(words.reshape(-1, 8, words.shape[-1]), mode)
         codes = codes.reshape(stop-start, group_size, -1)
@@ -1154,7 +1173,8 @@ def q4_fused_decode(x, banks, layer_idx, *, tile_k=1024, mode=None, q4_layout="l
                                    or mode == "w4a16_factored_pair_exact")
             or type(tile_k) is not int or tile_k % 128
             or tile_k <= 0 or not banks or any(a.ndim != 5 or
-            a.shape[-2] != q4_packed_panel_rows(tile_k, group_size) for a in banks)):
+            a.shape[-2] != q4_packed_panel_rows(tile_k, group_size) for a in banks)
+            or tile_k % group_size):
         raise ValueError("invalid pipelined Q4 mode or panel layout")
 
     def dot(lhs, buf, slot, width, acc):
@@ -2100,25 +2120,20 @@ def _project_coarse_vmem_resident_tpu(x, safe, probabilities, weights, interpret
 
 def _project_two_stage_moe(x, safe, probabilities, weights, interpret, q4_decode, k_chunk, *,
                            offset, dma_slots: int, symmetric_zero_bias: bool, workers: int):
-    """One panel ring per worker. Only the selected VMEM rows are updated."""
+    """Stream each active expert once and stage its disjoint eight-row chunks."""
     m, d = x.shape
+    d_pad = _round_up(d, 128)
+    bf = jnp.bfloat16
     gu, dn = weights.gu_panels, weights.dn_panels
     total, owners, starts, ends, positions, capacity = _compact_routes(
         safe, weights.gu_shape[0], by_expert=True)
     workers = min(workers, owners.size)
-    # Preserve individual routes, including duplicates and zero weights.
-    # Padding targets a private sink row that never reaches the reduction.
-    tokens = jnp.full(capacity, m, jnp.int32).at[positions].set(
-        jnp.repeat(jnp.arange(m, dtype=jnp.int32), safe.shape[1]), unique_indices=True)
-    probs = jnp.zeros(capacity, jnp.float32).at[positions].set(
-        jnp.asarray(probabilities, jnp.float32).ravel(), unique_indices=True)
-    # A token is a whole aligned VMEM tile. Scalar SMEM indices can then
-    # address arbitrary rows without a selector dot or an HBM gather.
-    width = _round_up(d, 1024)
-    src = jnp.pad(x.astype(jnp.bfloat16), ((0, 1), (0, width-d))).reshape(m+1, 8, width//8)
+    rows = jnp.broadcast_to(jnp.asarray(x, bf)[:, None, :], (*safe.shape, d)).reshape(-1, d)
+    routed = jnp.zeros((capacity, d_pad), bf).at[positions, :d].set(rows, unique_indices=True)
+    chunks = routed.reshape(-1, 8, d_pad)
 
-    def kernel(count, ids, begin, end, rows, p, inputs, gate_up, down, out,
-               gu_buf, dn_buf, gu_sem, dn_sem):
+    def kernel(count, ids, begin, end, inputs, gate_up, down, staged,
+               gu_buf, dn_buf, gu_sem, dn_sem, x_buf, y_buf, io_sem):
         worker = pl.program_id(0)
         zero = jnp.int32(0)
         size = lax.div(count[0] + workers-1-worker, jnp.int32(workers))
@@ -2137,49 +2152,81 @@ def _project_two_stage_moe(x, safe, probabilities, weights, interpret, q4_decode
                 for op in copies(i):
                     op.start()
 
+        def load(c):
+            s = slot(c)
+            return pltpu.make_async_copy(inputs.at[c], x_buf.at[s], io_sem.at[zero, s])
+
+        def store(c):
+            s = slot(c)
+            return pltpu.make_async_copy(y_buf.at[s], staged.at[c], io_sem.at[jnp.int32(1), s])
+
+        def retire(c):
+            @pl.when(c >= 0)
+            def wait():
+                store(c).wait()
+
         for i in range(dma_slots-1):
             start(jnp.int32(i))
-        out[...] = jnp.zeros(src.shape, jnp.float32)
 
-        def expert(i, _):
+        def expert(i, previous):
             start(i + (dma_slots-1))
-            for op in copies(i):
-                op.wait()
             owner = worker + i*workers
+            first, stop = begin[owner], end[owner]
 
-            def chunk(c, _):
-                tokens = [rows[c*8+r] for r in range(8)]
-                lhs = jnp.stack([inputs[t] for t in tokens]).reshape(8, width)[:, :d]
-                result = _coarse_swiglu(lhs, gu_buf, dn_buf, slot(i), weights.tile_n, q4_decode,
-                                        k_chunk, symmetric_zero_bias, group_size=weights.group_size)
-                result = result.astype(jnp.float32)
-                bad = jnp.max((~jnp.isfinite(result)).astype(jnp.int32), axis=1, keepdims=True)
-                result = jnp.where(bad > 0, jnp.nan, result)
-                if width != d:
-                    result = jnp.pad(result, ((0, 0), (0, width-d)))
-                for r, t in enumerate(tokens):
-                    out[t] += p[c*8+r] * result[r:r+1].reshape(8, width//8)
+            def chunk(next_c, pending):
+                # Prime the input before waiting for the panels. Thereafter
+                # load one chunk ahead, with a final compute-only iteration.
+                @pl.when(next_c < stop)
+                def prefetch():
+                    load(next_c).start()
 
-            lax.fori_loop(begin[owner], end[owner], chunk, None)
+                @pl.when(next_c == first)
+                def wait_panels():
+                    for op in copies(i):
+                        op.wait()
 
-        lax.fori_loop(zero, size, expert, None)
+                c = next_c - 1
+
+                @pl.when(next_c > first)
+                def compute():
+                    load(c).wait()
+                    s = slot(c)
+                    result = _coarse_swiglu(x_buf[s, :, :d], gu_buf, dn_buf, slot(i), weights.tile_n,
+                                            q4_decode, k_chunk, symmetric_zero_bias, group_size=weights.group_size)
+                    # One outstanding store overlaps the entire next projection.
+                    # Its exact chunk can jump across experts assigned to other workers.
+                    retire(pending)
+                    if d != d_pad:
+                        result = jnp.pad(result, ((0, 0), (0, d_pad-d)))
+                    y_buf[s] = result
+                    store(c).start()
+
+                return lax.select(next_c > first, c, pending)
+
+            return lax.fori_loop(first, stop+1, chunk, previous)
+
+        retire(lax.fori_loop(zero, size, expert, jnp.int32(-1)))
 
     hbm = pl.BlockSpec(memory_space=pl.ANY)
     vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
     grid = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=6, grid=(workers,), in_specs=(pl.BlockSpec(), hbm, hbm),
-        out_specs=pl.BlockSpec((None, *src.shape), lambda w, *args: (w, 0, 0, 0)),
+        num_scalar_prefetch=4, grid=(workers,), in_specs=(hbm, hbm, hbm), out_specs=hbm,
         scratch_shapes=(vmem((dma_slots, *gu.shape[-2:]), gu.dtype),
-                        vmem((dma_slots, *dn.shape[-2:]), dn.dtype), dma((dma_slots,)), dma((dma_slots,))))
-    partial = pl.pallas_call(
+                        vmem((dma_slots, *dn.shape[-2:]), dn.dtype), dma((dma_slots,)), dma((dma_slots,)),
+                        vmem((dma_slots, 8, d_pad), bf), vmem((dma_slots, 8, d_pad), bf), dma((2, dma_slots))))
+    # Each active owner occurs on just one worker. Its [begin, end) range
+    # comes from the exclusive/inclusive prefix sums of expert chunk counts.
+    staged = pl.pallas_call(
         kernel, grid_spec=grid, name="two_stage_moe", interpret=interpret,
-        out_shape=jax.ShapeDtypeStruct((workers, *src.shape), jnp.float32),
+        out_shape=jax.ShapeDtypeStruct(chunks.shape, bf), metadata={"disjoint_dma_output": "0"},
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",),
                                              vmem_limit_bytes=(16 if weights.arch == "v5e" else 32) << 20),
-    )(total, owners + offset, starts, ends, tokens, probs, src, gu, dn)
-    reshaped = partial.reshape(workers, m+1, width)[:, :m, :d]
-    result = reshaped[0] if workers == 1 else reshaped.sum(axis=0)
-    return jnp.where(jnp.isfinite(x).all(axis=1, keepdims=True), result, jnp.nan)
+    )(total, owners + offset, starts, ends, chunks, gu, dn)
+    selected = staged.reshape(capacity, d_pad)[positions, :d].reshape(m, safe.shape[1], d)
+    # Check every selected lane before weighting, even for zero or cancelling routes.
+    bad = ~jnp.isfinite(selected).all(axis=(1, 2))[:, None] | ~jnp.isfinite(x).all(axis=1, keepdims=True)
+    mixed = jnp.sum(selected.astype(jnp.float32) * jnp.asarray(probabilities, jnp.float32)[..., None], axis=1)
+    return jnp.where(bad, jnp.nan, mixed)
 
 
 def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_rows=None, *,
@@ -2215,7 +2262,7 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
         q4_decode = "w4a16_factored_q" if use_q else "legacy"
     group_size = weights.group_size
     if group_size != 64 and full and not (split and weights.coarse_panels):
-        raise ValueError("G128 expert pairs require coarse split panels")
+        raise ValueError(f"G{group_size} expert pairs require coarse split panels")
     if symmetric_zero_bias and q4_decode not in (*_FACTORED_BYTES, *_BYTE_MXU_S):
         raise ValueError("symmetric_zero_bias requires byte factored or scale-only MXU mode")
     if vmem_resident and q4_decode.startswith("_"):
@@ -2236,6 +2283,9 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
         raise ValueError("invalid packed Q4 decode mode or K chunk")
     panel_rows = (q4_packed_panel_rows(bk, group_size) if weights.codec == "q4_g64"
                   else packed_panel_rows(weights.codec, bk))
+    if bk % group_size or (weights.coarse_panels and bn % group_size):
+        raise ValueError("packed panels must contain complete groups")
+    k_chunk = max(k_chunk, group_size)
     panel = (panel_rows, bn)
     kt, nd = _round_up(k, bk)//bk, _round_up(k, bn)//bn
     if weights.coarse_panels and not weights.fused_multitile:
@@ -2273,8 +2323,7 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
         if vmem_resident:
             # Two BlockSpec buffers each for BF16 inputs, FP32 outputs and route rows.
             live += 2*(6*_round_up(x.shape[0], 8)*width + 4*_round_up(e, 8)*128)
-        if two_stage_moe:
-            live += 2*6*(x.shape[0]+1)*_round_up(width, 1024)
+        # two_stage_moe uses the X/Y rings already counted by _multitile_vmem_bytes.
         if live >= (16 if weights.arch == "v5e" else 32) << 20:
             raise ValueError("multitile projection exceeds VMEM limit")
         offset = 0

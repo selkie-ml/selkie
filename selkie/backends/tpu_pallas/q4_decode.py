@@ -112,7 +112,7 @@ def recommended_decode_config(batch: int, *, kv_dtype: str = "e5m2", group_size:
     mode = recommended_dense_q4_mode(batch, layout=layout)
     if resolve_kv_dtype(kv_dtype) not in FAST_KV_DTYPES:
         raise ValueError("expected a one-byte KV dtype")
-    if not parity_ok or type(group_size) is not int or group_size not in (64, 128):
+    if not parity_ok or type(group_size) is not int or group_size not in (64, 128, 256):
         return DecodeConfig(recommended_dense_q4_mode(1, layout=layout), "xla_folded_pmask",
                             64, kv_dtype, 512, None)
     return DecodeConfig(mode, "xla_folded_pmask", group_size, kv_dtype, 512, None)
@@ -354,7 +354,7 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
     aligned cache tiles through a Pallas input/output alias.
     For MoE, fuse_o_residual_norm returns both streams from the O kernel.
     vmem_resident mixes routes in the coarse expert kernel. two_stage_moe
-    instead sums private FP32 worker outputs. The optional zero-bias
+    stages BF16 routes and reduces them in FP32. The optional zero-bias
     certification applies to both dense and expert banks.
     """
     _validate_num_splits(num_splits)
@@ -362,8 +362,8 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
         raise ValueError("two_stage_moe requires experts and vmem_resident=False")
     if type(moe_workers) is not int or moe_workers < 1:
         raise ValueError("moe_workers must be a positive integer")
-    if type(group_size) is not int or group_size not in (64, 128):
-        raise ValueError("group_size must be 64 or 128")
+    if type(group_size) is not int or group_size not in (64, 128, 256):
+        raise ValueError("group_size must be 64, 128 or 256")
     layout = "byte_pair" if mode.startswith("w4a8") else "bf16_pair"
     if mode in ("w4a16_mxu_pipelined", "w4a8_int8_fast_pipelined"):
         layout = "legacy"

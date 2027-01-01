@@ -300,11 +300,13 @@ def test_two_stage_export(group, slots):
     assert "stablehlo.dot_general" not in module and "stablehlo.copy" not in module
     report = audit_mosaic_jaxpr(run, *args, vmem_limit_bytes=32 << 20)
     panel = spec.storage(64, 1024, group_size=group)["expert_panel_bytes"]
-    assert report["vmem_bytes"] == slots*panel + 2*65*2048*6 < 32 << 20
+    assert report["vmem_bytes"] == slots*(panel + 2*8*2048*2) < 32 << 20
     eqns = kernel_eqns(run, *args)
     starts = [e for e in eqns if "dma_start" in e.primitive.name]
-    assert len(starts) == 2*slots
-    assert {e.invars[0].aval.shape for e in starts} == {w.gu_panels.shape, w.dn_panels.shape}
+    # GU/down panel ring plus one chunk load and one staged store site.
+    assert len(starts) == 2*slots + 2
+    assert {e.invars[0].aval.shape for e in starts} == {
+        w.gu_panels.shape, w.dn_panels.shape, (176, 8, 2048), (slots, 8, 2048)}
     dots = [e for e in eqns if e.primitive.name == "dot_general"]
     assert [e.invars[0].aval.shape for e in dots] == [(8, 512)]*5 + [(8, 256)]
 
