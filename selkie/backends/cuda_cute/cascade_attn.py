@@ -75,13 +75,28 @@ def lower_shared_prefix_attn_tile(tile: SharedPrefixAttnTile, *, arch: str, n_he
 
 
 def lower_prefix_tree_plan(plan: PrefixTreePlan | None, *, arch: str,
-                           control_io: PrefixTreeControlIO | None = None, kv_tile: int = 64) -> dict:
+                           control_io: PrefixTreeControlIO | None = None, kv_tile: int = 64,
+                           abi: int | None = None, input_dtype: str | None = None,
+                           q_dtype: str | None = None, output_dtype: str = "fp32",
+                           exact_pv: bool | None = None, fast_p2: bool = True,
+                           sanitize_poison: bool | None = None) -> dict:
     """Bind a verified visit. The kernel slen includes candidates, S is the physical stride.
 
     Windowed kernels also take the int32 positions[B,M] after tree.
     The returned kernels use the active_m ABI. A disabled visit contributes no
     keys to a caller's descriptor. The legacy tile lowering remains independent.
     """
+    if abi is not None and abi not in (2, 3):
+        raise ValueError("unsupported cascade ABI")
+    if (abi == 3 or getattr(plan, "abi_version", 2) >= 3 or input_dtype is not None
+            or q_dtype is not None or output_dtype != "fp32" or exact_pv is not None
+            or sanitize_poison is not None or not fast_p2):
+        from .cascade_v3 import lower_prefix_tree_plan_v3
+        return lower_prefix_tree_plan_v3(
+            plan, arch=arch, control_io=control_io, kv_tile=kv_tile,
+            input_dtype="bf16" if input_dtype is None else input_dtype, q_dtype=q_dtype,
+            output_dtype=output_dtype, exact_pv=True if exact_pv is None else exact_pv,
+            fast_p2=fast_p2, sanitize_poison=True if sanitize_poison is None else sanitize_poison)
     if plan is None:
         if control_io is not None:
             raise ValueError("controls require a prefix tree plan")
