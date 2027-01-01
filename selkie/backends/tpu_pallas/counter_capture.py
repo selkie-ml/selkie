@@ -19,6 +19,8 @@ from typing import Any
 from ...counters import CaptureMode, CounterGranularity, KernelCounterRecord, normalize_record, timing_quality
 from ...target import CounterSample, SkuFingerprint, SkuFingerprintMismatch
 
+from . import _require_platform
+
 __all__ = ("normalize_xprof_op", "parse_xprof_trace", "decode_xspace_pb",
            "capture_live_xprof_trace", "extract_host_stall_summary", "deduplicate_xprof_events",
            "xprof_non_overlapping_us", "xprof_to_counter_samples", "tpu_compiled_sample",
@@ -777,6 +779,7 @@ def capture_live_xprof_trace(
     warmup_iters=1, profile_iters=3, perturbation_pct: float | None = None, buffer_rotation_fn=None, include_metadata=False,
 ) -> dict:
     """Fence each call, retain only TPU counter records, and remove all raw traces."""
+    _require_platform()
     root = Path(trace_root)
     ram = Path("/dev/shm")
     if (not root.is_relative_to(ram) or ".." in root.parts or root.resolve() != root

@@ -182,14 +182,13 @@ extern "C" __global__ void {desc.name}(const unsigned *input, unsigned *payload,
 
 def probe_cuda_available() -> bool:
     import ctypes as ct
+    from . import cuda_libs
 
     try:
-        driver = ct.CDLL("libcuda.so.1")
-        driver.cuInit.argtypes = [ct.c_uint]
+        driver = cuda_libs.load_cuda_driver()
         if driver.cuInit(0) != 0:
             return False
         count = ct.c_int()
-        driver.cuDeviceGetCount.argtypes = [ct.POINTER(ct.c_int)]
         return driver.cuDeviceGetCount(ct.byref(count)) == 0 and count.value > 0
     except (OSError, RuntimeError, AttributeError, ct.ArgumentError):
         return False

@@ -12,12 +12,17 @@ import ctypes as ct
 from dataclasses import asdict, dataclass
 import importlib
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 import numpy as np
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from selkie.backends.cuda_cute import cuda_libs
 
 
 L4_L2_BYTES = 48 << 20
@@ -1050,13 +1055,7 @@ def _check(fn, *args):
 
 
 def _nvrtc():
-    for name in ("libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so"):
-        for path in (name, str(Path(os.getenv("CUDA_HOME", "/usr/local/cuda"))/"lib64"/name)):
-            try:
-                return ct.CDLL(path)
-            except OSError:
-                pass
-    raise OSError("CUDA 12/13 NVRTC unavailable")
+    return cuda_libs.load_nvrtc()
 
 
 def _compile(source, arch):
@@ -1141,7 +1140,7 @@ class _Cuda:
     """Single-device certification context. Timed calls have prepacked arguments."""
 
     def __init__(self, owner, receipt):
-        self.lib = lib = ct.CDLL("libcuda.so.1")
+        self.lib = lib = cuda_libs.load_cuda_driver()
         _check(lib.cuInit, 0)
         device = _attribute(lib.cuDeviceGet, 0)
         ctx = _P()
@@ -1199,7 +1198,7 @@ class _Cuda:
             owner.callback(_check, lib.cuEventDestroy_v2, event)
 
     def alloc(self, stack, size):
-        p = _P()
+        p = ct.c_uint64()
         _check(self.lib.cuMemAlloc_v2, _ref(p), ct.c_size_t(size))
         stack.callback(_check, self.lib.cuMemFree_v2, p)
         return p
@@ -1230,7 +1229,7 @@ class _Cuda:
     def call(self, name, grid, *args):
         meta = self.meta[name]
         x, y = grid if isinstance(grid, tuple) else (grid, 1)
-        values = [a if isinstance(a, _P) else ct.c_float(a) if isinstance(a, float)
+        values = [a if isinstance(a, (_P, ct.c_uint64)) else ct.c_float(a) if isinstance(a, float)
                   else ct.c_int(int(a)) for a in args]
         params = (_P * len(values))(*(ct.addressof(v) for v in values))
 

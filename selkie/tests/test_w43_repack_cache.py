@@ -2,7 +2,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import sys
 from threading import Event
 
 import pytest
@@ -79,8 +81,16 @@ def test_header_only_hit(tmp_path, monkeypatch):
 def test_corrupt(tmp_path, bad):
     c = RepackCache(tmp_path)
     key = put(c, 1)
-    c.lookup(key).write_bytes(bad)
-    assert c.lookup(key) is None and c.get(key, verify_payload_sha256=True) is None
+    p = c.lookup(key)
+    before_mtime_ns = p.stat().st_mtime_ns
+    p.write_bytes(bad)
+    if sys.platform == "win32":
+        # A same-size overwrite can leave the signature unchanged within one tick.
+        st = p.stat()
+        if st.st_mtime_ns == before_mtime_ns:
+            os.utime(p, ns=(st.st_atime_ns, before_mtime_ns + 1_000_000_000))
+    assert c.lookup(key) is None
+    assert c.get(key, verify_payload_sha256=True) is None
     with pytest.raises(ValueError, match="corrupt"):
         c.get(key, strict=True)
 

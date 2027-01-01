@@ -6,7 +6,9 @@
 #include <initializer_list>
 #include <type_traits>
 
+#ifndef _WIN32
 #pragma GCC visibility push(hidden)
+#endif
 namespace selkie::cpu58 {
 
 // Native-endian POD mirror in cpu58_ops.py. No pointer survives a call.
@@ -84,4 +86,6 @@ int run_kv(const CpuHost&, const CpuCall&, PlanHeader58&, void*) noexcept;
 int run_dfa(const CpuHost&, const CpuCall&, PlanHeader58&) noexcept;
 int run_dict(const CpuHost&, const CpuCall&, PlanHeader58&) noexcept;
 } // namespace selkie::cpu58
+#ifndef _WIN32
 #pragma GCC visibility pop
+#endif

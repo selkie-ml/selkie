@@ -4,6 +4,23 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* Export only the ABI subset defined in this translation unit. Windows
+ * requires the export on the first declaration as well as the definition. */
+#ifdef _WIN32
+#define CPU58_API __declspec(dllexport)
+#else
+#define CPU58_API __attribute__((visibility("default")))
+#endif
+#ifndef CPU58_PROFILE_API
+#define CPU58_PROFILE_API
+#endif
+#ifndef CPU58_PICK_API
+#define CPU58_PICK_API
+#endif
+#ifndef CPU58_PLAN_API
+#define CPU58_PLAN_API
+#endif
+
 #ifdef __cplusplus
 #define NX58 noexcept
 #define ASSERT58(x) static_assert((x), #x)
@@ -154,19 +171,19 @@ typedef struct CpuHost {
     int32_t (*parallel)(void *, CpuTask, void *, uint32_t) NX58;
 } CpuHost;
 
-int32_t cpu58_profile(CpuIsaProfile *dst, uint32_t bytes,
+CPU58_PROFILE_API int32_t cpu58_profile(CpuIsaProfile *dst, uint32_t bytes,
                       const char *probe_exe) NX58;
-int32_t cpu58_pick(const CpuIsaProfile *profile,
+CPU58_PICK_API int32_t cpu58_pick(const CpuIsaProfile *profile,
                    const CpuCandidate *candidates, uint32_t count,
                    uint32_t contract, uint32_t cap,
                    uint32_t *index, double *cost_ns) NX58;
-int32_t cpu58_c_size(const CpuHost *host, const CpuCall *spec,
+CPU58_PLAN_API int32_t cpu58_c_size(const CpuHost *host, const CpuCall *spec,
                      uint64_t *plan_bytes) NX58;
-int32_t cpu58_c_init(const CpuHost *host, const CpuCall *spec,
+CPU58_PLAN_API int32_t cpu58_c_init(const CpuHost *host, const CpuCall *spec,
                      void *plan, uint64_t plan_bytes) NX58;
-int32_t cpu58_c_work(const CpuHost *host, const void *plan,
+CPU58_PLAN_API int32_t cpu58_c_work(const CpuHost *host, const void *plan,
                      uint64_t plan_bytes, uint64_t *work_bytes) NX58;
-int32_t cpu58_c_run(const CpuHost *host, void *plan,
+CPU58_PLAN_API int32_t cpu58_c_run(const CpuHost *host, void *plan,
                     uint64_t plan_bytes, const CpuCall *call,
                     void *work, uint64_t work_bytes) NX58;
 

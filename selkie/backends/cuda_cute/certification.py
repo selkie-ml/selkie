@@ -19,6 +19,7 @@ from selkie.autodiff import build_training_graph
 from selkie.dsl import WorkWindow
 from selkie.lower.plan import lower
 from selkie.models.llama import decoder_fixture
+from . import cuda_libs
 from .causal_slice_lower import emit_causal_zero_fill_kernels
 from .emit import emit_certification_bundle
 from .graph_runner import (
@@ -74,23 +75,13 @@ def _hardware(arch, live):
 
 
 def _nvrtc():
-    # Avoid compiler-based library discovery, which can create files on disk.
-    names = ["libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so.11.2"]
-    for root in (os.getenv("CUDA_HOME"), os.getenv("CUDA_PATH"), "/usr/local/cuda"):
-        if root:
-            names.extend(Path(root, "lib64").glob("libnvrtc.so*"))
-    for root in sys.path:
-        for package in ("cu13", "cuda_nvrtc"):
-            names.extend(Path(root, "nvidia", package, "lib").glob("libnvrtc.so*"))
-    for name in names:
-        try:
-            lib = ct.CDLL(name)
-        except OSError:
-            continue
-        major, minor = ct.c_int(), ct.c_int()
-        _check(lib.nvrtcVersion(ct.byref(major), ct.byref(minor)) == 0, "NVRTC version failed")
-        return lib, (major.value, minor.value)
-    return None, None
+    try:
+        lib = cuda_libs.load_nvrtc()
+    except OSError:
+        return None, None
+    major, minor = ct.c_int(), ct.c_int()
+    _check(lib.nvrtcVersion(ct.byref(major), ct.byref(minor)) == 0, "NVRTC version failed")
+    return lib, (major.value, minor.value)
 
 
 def _ptx(lib, arch, source):
@@ -371,8 +362,7 @@ def _fault_quarantine(graph):
 
 def _native_vram_used():
     free, total = ct.c_size_t(), ct.c_size_t()
-    info = ct.CDLL("libcuda.so.1").cuMemGetInfo_v2
-    info.argtypes = [ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
+    info = cuda_libs.load_cuda_driver().cuMemGetInfo_v2
     code = info(ct.byref(free), ct.byref(total))
     _check(not code and 0 < total.value and free.value <= total.value,
            f"cuMemGetInfo_v2 failed ({code})")
@@ -466,6 +456,7 @@ def _staging():
     dest = remote_dest_for_tag("cert")
     script = build_remote_exec_script(dest)
     exports = dict(re.findall(r"^export (\w+)=(\S+)$", script, re.M))
+    # Validate the remote Linux script regardless of the local host OS.
     root = "/dev/shm/.selkie_cache"
     _check(exports["SELKIE_CUDA_CACHE_ROOT"] == root and exports["PYTHONDONTWRITEBYTECODE"] == "1"
            and "umask 077" in script and "tmpfs" in script and "/tmp/" not in script,
@@ -484,6 +475,12 @@ def _staging():
 
 def _validate_live_path(path):
     path = Path(path)
+    if sys.platform == "win32":
+        root = ram_cache_root()
+        if (root not in path.parents or ".." in path.parts or path.resolve() != path
+                or path.is_symlink() or (path.exists() and not path.is_file())):
+            raise ValueError("live receipt must be a regular file inside the private CUDA cache")
+        return path
     if (Path("/dev/shm") not in path.parents or ".." in path.parts or
             any(p.is_symlink() for p in (path, *path.parents)) or path.resolve() != path):
         raise ValueError("live receipt must be strictly inside /dev/shm without symlinks")
@@ -499,6 +496,8 @@ def _validate_live_path(path):
 def _receipt_path(out, live):
     if not live:
         return out if out is not None else Path("summary.json")
+    if out is None and sys.platform == "win32":
+        out = ram_cache_root("receipts") / "summary.json"
     if out is None:
         root = Path(os.environ.get("SELKIE_CUDA_CACHE_ROOT", "/dev/shm/.selkie_cache"))
         _validate_live_path(root / "receipts" / "summary.json")
@@ -510,9 +509,12 @@ def _write(out, receipt):
     payload = json.dumps(receipt, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
     if receipt["mode"] == "live":
         _validate_live_path(out)
-        for parent in reversed(out.parents):
-            if Path("/dev/shm") in parent.parents:
-                parent.mkdir(mode=0o700, exist_ok=True)
+        if sys.platform == "win32":
+            ram_cache_root(str(out.parent.relative_to(ram_cache_root())))
+        else:
+            for parent in reversed(out.parents):
+                if Path("/dev/shm") in parent.parents:
+                    parent.mkdir(mode=0o700, exist_ok=True)
         _validate_live_path(out)
     else:
         out.parent.mkdir(parents=True, exist_ok=True)

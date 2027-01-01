@@ -12,12 +12,15 @@ import numpy as np
 from ...target import TPU_HARDWARE_PROFILES
 from .ram_paths import RAM as _RAM, check_xla_flags, ram_path
 
+from . import _require_platform
+
 _CACHE = _RAM / ".selkie_cache"
 _PASS, _FAIL = "✓", "✗"
 
 
 def _ram_environment():
     """Set paths before JAX discovers any devices or initializes its cache."""
+    _require_platform()
     log_dir = os.environ.get("TPU_LOG_DIR", "disabled")
     if log_dir != "disabled":
         ram_path(log_dir, "TPU_LOG_DIR")
@@ -385,6 +388,7 @@ def _publish(out, report):
 
 
 def main(argv=None):
+    _require_platform()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("interpret", "live"), required=True)
     parser.add_argument("--arch", choices=("auto", "v5e", "v6e"), default="auto")

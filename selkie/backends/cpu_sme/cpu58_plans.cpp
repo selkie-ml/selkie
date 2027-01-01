@@ -6,9 +6,14 @@
 #include <cstdint>
 #include <cstring>
 #include <string.h>
+#ifndef _WIN32
 #pragma GCC visibility push(hidden)
+#endif
 #include "wipe.h"
+#ifndef _WIN32
 #pragma GCC visibility pop
+#endif
+#define CPU58_PLAN_API CPU58_API
 #include "cpu58_plans.h"
 #include <array>
 
@@ -224,7 +229,7 @@ int initialize(const CpuHost* host, const CpuCall* c, void* p, uint64_t n,
 
 using namespace selkie::cpu58;
 
-extern "C" int32_t cpu58_c_size(const CpuHost* host, const CpuCall* c, uint64_t* n) noexcept {
+extern "C" CPU58_API int32_t cpu58_c_size(const CpuHost* host, const CpuCall* c, uint64_t* n) noexcept {
     if (!n) return C58_EINVAL;
     if (int rc = host_ok(host)) return rc;
     PlanHeader58 h{};
@@ -234,7 +239,7 @@ extern "C" int32_t cpu58_c_size(const CpuHost* host, const CpuCall* c, uint64_t*
     return C58_OK;
 }
 
-extern "C" int32_t cpu58_c_init(const CpuHost* host, const CpuCall* c,
+extern "C" CPU58_API int32_t cpu58_c_init(const CpuHost* host, const CpuCall* c,
                                void* p, uint64_t n) noexcept {
     bool safe_to_wipe = false;
     int rc = initialize(host, c, p, n, safe_to_wipe);
@@ -245,7 +250,7 @@ extern "C" int32_t cpu58_c_init(const CpuHost* host, const CpuCall* c,
     return rc;
 }
 
-extern "C" int32_t cpu58_c_work(const CpuHost* host, const void* p, uint64_t n,
+extern "C" CPU58_API int32_t cpu58_c_work(const CpuHost* host, const void* p, uint64_t n,
                                uint64_t* bytes) noexcept {
     if (!bytes) return C58_EINVAL;
     if (int rc = validate(host, p, n)) return rc;
@@ -253,7 +258,7 @@ extern "C" int32_t cpu58_c_work(const CpuHost* host, const void* p, uint64_t n,
     return C58_OK;
 }
 
-extern "C" int32_t cpu58_c_run(const CpuHost* host, void* p, uint64_t n,
+extern "C" CPU58_API int32_t cpu58_c_run(const CpuHost* host, void* p, uint64_t n,
                               const CpuCall* c, void* work, uint64_t bytes) noexcept {
     if (int rc = validate(host, p, n)) return rc;
     auto& h = *static_cast<PlanHeader58*>(p);

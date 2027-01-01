@@ -11,13 +11,13 @@ import subprocess
 import sys
 
 from selkie.target import DeviceKey, JoinDelta, TargetProfile, flat_drain_us
-from . import nvcc_probe
+from . import cuda_libs, nvcc_probe
 from .nvcc_probe import (
     NvccProbeDriver, _check_toolkit, _plan_cuda_probe, _profile_from_cuda_measurements,
     cuda_available, load_ram_cdll, probe_cuda_source,
 )
 
-P, I, U, Z = ct.c_void_p, ct.c_int, ct.c_uint, ct.c_size_t
+P, I = ct.c_void_p, ct.c_int
 
 
 def nvcc_path():
@@ -323,9 +323,8 @@ class _UnsupportedAtom(RuntimeError):
 
 
 def driver(*, wipe_only=False):
-    cu = ct.CDLL("libcuda.so.1")
+    cu = cuda_libs.load_cuda_driver()
     charp = ct.c_char_p
-    cu.cuGetErrorString.argtypes = [I, ct.POINTER(charp)]
 
     def checked(code, func, args):
         if code:
@@ -337,29 +336,20 @@ def driver(*, wipe_only=False):
             raise RuntimeError(message)
         return None
 
-    signatures = {
-        "cuCtxGetCurrent": [P], "cuCtxGetDevice": [P], "cuDriverGetVersion": [P],
-        "cuDeviceGetAttribute": [P, I, I], "cuDeviceGetPCIBusId": [P, I, I],
-        "cuModuleLoadData": [P, P], "cuModuleGetFunction": [P, P, ct.c_char_p],
-        "cuModuleUnload": [P], "cuFuncGetAttribute": [P, I, P],
-        "cuOccupancyMaxActiveBlocksPerMultiprocessor": [P, P, I, Z],
-        "cuLaunchKernel": [P, U, U, U, U, U, U, U, P, P, P],
-        "cuEventCreate": [P, U], "cuEventRecord": [P, P], "cuEventSynchronize": [P],
-        "cuEventElapsedTime": [P, P, P], "cuEventDestroy_v2": [P],
-        "cuStreamSynchronize": [P], "cuStreamWaitEvent": [P, P, U],
-        "cuStreamBeginCapture_v2": [P, I], "cuStreamEndCapture": [P, P],
-        "cuGraphInstantiateWithFlags": [P, P, ct.c_ulonglong],
-        "cuGraphLaunch": [P, P], "cuGraphExecDestroy": [P], "cuGraphDestroy": [P],
-        "cuMemsetD8Async": [P, ct.c_ubyte, Z, P], "cuMemGetInfo_v2": [P, P],
-    }
     if wipe_only:
-        signatures = {name: signatures[name] for name in ("cuMemsetD8Async", "cuStreamSynchronize")}
-        signatures.update(cuInit=[U], cuCtxSynchronize=[], cuMemcpyDtoH_v2=[P, P, Z],
-                          cuDevicePrimaryCtxRetain=[P, I], cuDevicePrimaryCtxRelease_v2=[I],
-                          cuCtxPushCurrent_v2=[P], cuCtxPopCurrent_v2=[P])
-    for name, args in signatures.items():
-        fn = getattr(cu, name)
-        fn.restype, fn.argtypes, fn.errcheck = I, args, checked
+        names = ("cuMemsetD8Async", "cuStreamSynchronize", "cuInit", "cuCtxSynchronize",
+                 "cuMemcpyDtoH_v2", "cuDevicePrimaryCtxRetain", "cuDevicePrimaryCtxRelease_v2",
+                 "cuCtxPushCurrent_v2", "cuCtxPopCurrent_v2")
+    else:
+        names = ("cuCtxGetCurrent", "cuCtxGetDevice", "cuDriverGetVersion", "cuDeviceGetAttribute",
+                 "cuDeviceGetPCIBusId", "cuModuleLoadData", "cuModuleGetFunction", "cuModuleUnload",
+                 "cuFuncGetAttribute", "cuOccupancyMaxActiveBlocksPerMultiprocessor", "cuLaunchKernel",
+                 "cuEventCreate", "cuEventRecord", "cuEventSynchronize", "cuEventElapsedTime",
+                 "cuEventDestroy_v2", "cuStreamSynchronize", "cuStreamWaitEvent", "cuStreamBeginCapture_v2",
+                 "cuStreamEndCapture", "cuGraphInstantiateWithFlags", "cuGraphLaunch", "cuGraphExecDestroy",
+                 "cuGraphDestroy", "cuMemsetD8Async", "cuMemGetInfo_v2")
+    for name in names:
+        getattr(cu, name).errcheck = checked
     if wipe_only:
         cu.cuInit(0)
     return cu

@@ -6,11 +6,19 @@
 #include <memory>
 #include <bit>
 #include <mutex>
+#include <stdexcept>
+#ifdef _WIN32
+#include "cpu58_win.h"
+#include <process.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
+#else
 #include <pthread.h>
 #include <sched.h>
-#include <stdexcept>
 #include <time.h>
 #include <unistd.h>
+#endif
 #include "cpu58_internal.h"
 #ifdef __APPLE__
 #include <mach/mach_time.h>
@@ -84,6 +92,8 @@ inline uint64_t timestamp_ns() noexcept {
         return double(info.numer) / info.denom;
     }();
     return uint64_t(mach_absolute_time() * scale);
+#elif defined(_WIN32)
+    return win_time_ns();
 #else
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -93,6 +103,8 @@ inline uint64_t timestamp_ns() noexcept {
 inline void relax_cpu() noexcept {
 #if defined(__aarch64__)
     asm volatile("yield");
+#elif defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+    _mm_pause();
 #elif defined(__x86_64__) || defined(__i386__)
     asm volatile("pause");
 #else
@@ -100,8 +112,15 @@ inline void relax_cpu() noexcept {
 #endif
 }
 inline constexpr int max_workers = CPU58_MAX_TEAM;
+inline long processor_count() noexcept {
+#ifdef _WIN32
+    return GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
+    return sysconf(_SC_NPROCESSORS_CONF);
+#endif
+}
 inline int worker_cap() noexcept {
-    return std::clamp<long>(sysconf(_SC_NPROCESSORS_CONF) - 4, 1, max_workers);
+    return std::clamp<long>(processor_count() - 4, 1, max_workers);
 }
 struct Last58 {
     int op = 0, kernel = 0, contract = 0, regime = 0, workers = 0;
@@ -118,9 +137,32 @@ class HotPool {
     struct alignas(64) Worker {
         HotPool *pool{};
         int index{};
+#ifdef _WIN32
+        HANDLE thread{};
+        SRWLOCK lock = SRWLOCK_INIT;
+        CONDITION_VARIABLE wake = CONDITION_VARIABLE_INIT;
+        void acquire() { AcquireSRWLockExclusive(&lock); }
+        void release() { ReleaseSRWLockExclusive(&lock); }
+        void sleep() { SleepConditionVariableSRW(&wake, &lock, INFINITE, 0); }
+        void signal() { WakeConditionVariable(&wake); }
+        void join() {
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+        }
+#else
         pthread_t thread{};
         pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
         pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
+        void acquire() { pthread_mutex_lock(&lock); }
+        void release() { pthread_mutex_unlock(&lock); }
+        void sleep() { pthread_cond_wait(&wake, &lock); }
+        void signal() { pthread_cond_signal(&wake); }
+        void join() { pthread_join(thread, nullptr); }
+        ~Worker() {
+            pthread_cond_destroy(&wake);
+            pthread_mutex_destroy(&lock);
+        }
+#endif
         alignas(64) std::atomic<uint64_t> generation{0};
         std::atomic<bool> parked{false};
         Task fn{};
@@ -129,10 +171,6 @@ class HotPool {
         Task dirty{};
         alignas(64) std::atomic<uint64_t> done{0};
         uint64_t finish{};
-        ~Worker() {
-            pthread_cond_destroy(&wake);
-            pthread_mutex_destroy(&lock);
-        }
     };
     std::unique_ptr<Worker[]> slots_;
     [[maybe_unused]] const CpuIsaProfile &profile_;
@@ -161,6 +199,15 @@ class HotPool {
         ~FpEnvGuard() {
             if (changed) asm volatile("msr fpcr, %0" :: "r"(saved));
         }
+#elif defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+        const unsigned saved = _mm_getcsr();
+        static constexpr unsigned mask = 0xe040u;
+        FpEnvGuard() noexcept {
+            if (saved & mask) _mm_setcsr(saved & ~mask);
+        }
+        ~FpEnvGuard() {
+            if (saved & mask) _mm_setcsr(saved);
+        }
 #elif defined(__x86_64__)
         uint32_t saved = 0;
         bool changed = false;
@@ -186,7 +233,17 @@ class HotPool {
         fn(ctx, id, width);
         executing_ = false;
     }
-#ifdef __linux__
+#ifdef _WIN32
+    bool pin(int index, GROUP_AFFINITY *previous = nullptr) noexcept {
+        const int id = profile_.cpu_ids[index];
+        GROUP_AFFINITY target{};
+        target.Group = WORD(id / 64);
+        target.Mask = KAFFINITY(1) << (id % 64);
+        if (SetThreadGroupAffinity(GetCurrentThread(), &target, previous)) return true;
+        ++pin_errors_;
+        return false;
+    }
+#elif defined(__linux__)
     bool pin(int index) noexcept {
         const int id = profile_.cpu_ids[index];
         cpu_set_t set;
@@ -200,7 +257,20 @@ class HotPool {
     }
 #endif
     struct OwnerPin {
-#ifdef __linux__
+#ifdef _WIN32
+        HotPool &pool;
+        GROUP_AFFINITY saved{};
+        bool restore;
+        // A single GROUP_AFFINITY cannot restore a Server 2022 caller's
+        // default affinity across groups. Only pin workers on those hosts.
+        explicit OwnerPin(HotPool &p) noexcept : pool(p),
+            restore(p.profile_.hard_affinity && GetActiveProcessorGroupCount() == 1 &&
+                    p.pin(0, &saved)) {}
+        ~OwnerPin() {
+            if (restore && !SetThreadGroupAffinity(GetCurrentThread(), &saved, nullptr))
+                ++pool.pin_errors_;
+        }
+#elif defined(__linux__)
         HotPool &pool;
         cpu_set_t saved;
         bool restore = false;
@@ -217,28 +287,32 @@ class HotPool {
         explicit OwnerPin(HotPool &) noexcept {}
 #endif
     };
+#ifdef _WIN32
+    static unsigned __stdcall start(void *p) noexcept {
+#else
     static void *start(void *p) noexcept {
+#endif
         auto &w = *static_cast<Worker *>(p);
         w.pool->run(w);
-        return nullptr;
+        return 0;
     }
     void run(Worker &w) noexcept {
 #ifdef __APPLE__
         if (pthread_set_qos_class_self_np(fast_ ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_DEFAULT, 0))
             ++qos_errors_;
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(_WIN32)
         if (profile_.hard_affinity) pin(w.index);
 #endif
         uint64_t seen = 0;
         for (;;) {
             if (w.generation.load(std::memory_order_acquire) == seen) {
-                pthread_mutex_lock(&w.lock);
+                w.acquire();
                 // The two seq_cst operations pair with publish: either the
                 // producer sees parked or the predicate sees its generation.
                 w.parked.store(true);
-                while (w.generation.load() == seen) pthread_cond_wait(&w.wake, &w.lock);
+                while (w.generation.load() == seen) w.sleep();
                 w.parked.store(false);
-                pthread_mutex_unlock(&w.lock);
+                w.release();
             }
             seen = w.generation.load(std::memory_order_acquire);
             if (!w.fn) return;
@@ -257,15 +331,19 @@ class HotPool {
         w.width = width;
         w.generation.store(generation_);
         if (w.parked.load()) {
-            pthread_mutex_lock(&w.lock);
-            pthread_cond_signal(&w.wake);
-            pthread_mutex_unlock(&w.lock);
+            w.acquire();
+            w.signal();
+            w.release();
         }
     }
     void wait(Worker &w, uint64_t deadline) noexcept {
         while (w.done.load(std::memory_order_acquire) != generation_) {
             if (timestamp_ns() < deadline) relax_cpu();
+#ifdef _WIN32
+            else SwitchToThread();
+#else
             else sched_yield();
+#endif
         }
         w.ctx = nullptr;
     }
@@ -273,7 +351,7 @@ class HotPool {
         park();
         ++generation_;
         for (int i = 1; i <= created_; ++i) publish(slots_[i], nullptr, nullptr, 0);
-        for (int i = 1; i <= created_; ++i) pthread_join(slots_[i].thread, nullptr);
+        for (int i = 1; i <= created_; ++i) slots_[i].join();
     }
 public:
     HotPool(const CpuIsaProfile &profile, int capacity, bool fast)
@@ -283,7 +361,12 @@ public:
             auto &w = slots_[i];
             w.pool = this;
             w.index = i;
+#ifdef _WIN32
+            w.thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, start, &w, 0, nullptr));
+            if (!w.thread) {
+#else
             if (pthread_create(&w.thread, nullptr, start, &w)) {
+#endif
                 stop();
                 throw std::runtime_error("could not start CPU workers");
             }
@@ -372,7 +455,7 @@ public:
     explicit Pools(std::mutex &fence) : submit(fence) {
         profile.wide_cap = worker_cap();
         profile.fast_cap = std::min(12u, profile.wide_cap);
-        profile.allowed = std::max(1L, sysconf(_SC_NPROCESSORS_CONF));
+        profile.allowed = std::max(1L, processor_count());
     }
     int cap(bool full = false) const noexcept {
         return full ? std::min(CPU58_MAX_TEAM, profile.allowed) : profile.wide_cap;

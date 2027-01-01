@@ -9,32 +9,89 @@ Both timing vectors hold synchronous CPU completion times, as there is no
 separate device clock. A barrier sample is the native median in nanoseconds.
 """
 from contextlib import contextmanager
+import ctypes as ct
 from math import prod
 from pathlib import Path
 import os
 import platform
 from statistics import median
+import sys
 from time import perf_counter_ns
 
 import numpy as np
 
 from selkie.target import DeviceKey, ProbeMeasurement, TargetProfile
 from selkie.counters import timing_quality
+from .build_ext import _matrix as build_matrix, _sysctlbyname
 from .cpu58_ops import pack_q4_nk
 from .runner import CpuSmeRunner
 
 
 def _cpu_brand():
-    if platform.system() == "Darwin":
-        import ctypes
-
-        buf = ctypes.create_string_buffer(256)
-        size = ctypes.c_size_t(len(buf))
-        rc = ctypes.CDLL(None).sysctlbyname(b"machdep.cpu.brand_string", buf,
-                                           ctypes.byref(size), None, 0)
+    if sys.platform == "win32":
+        try:
+            import winreg
+            path = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+                brand = winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+                if brand:
+                    return brand
+        except (ImportError, OSError):
+            pass
+    elif platform.system() == "Darwin":
+        buf = ct.create_string_buffer(256)
+        size = ct.c_size_t(len(buf))
+        rc = _sysctlbyname(b"machdep.cpu.brand_string", buf, ct.byref(size), None, 0)
         if rc == 0 and buf.value:
             return buf.value.decode()
     return platform.processor() or platform.machine()
+
+
+def physical_memory():
+    if sys.platform != "win32":
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+
+    class MemoryStatus(ct.Structure):
+        _fields_ = [("length", ct.c_uint32), ("load", ct.c_uint32), ("total", ct.c_uint64),
+                    ("remaining", ct.c_uint64 * 6)]
+
+    status = MemoryStatus(length=ct.sizeof(MemoryStatus))
+    query = ct.WinDLL("kernel32", use_last_error=True).GlobalMemoryStatusEx
+    query.argtypes = [ct.POINTER(MemoryStatus)]
+    query.restype = ct.c_int
+    if not query(ct.byref(status)):
+        raise ct.WinError(ct.get_last_error())
+    return status.total
+
+
+def _windows_caches():
+    # SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX has a variable-length tail.
+    # Only the fixed prefix of CACHE_RELATIONSHIP is needed.
+    class Cache(ct.Structure):
+        _fields_ = [("relation", ct.c_uint32), ("size", ct.c_uint32), ("level", ct.c_uint8),
+                    ("ways", ct.c_uint8), ("line", ct.c_uint16), ("capacity", ct.c_uint32),
+                    ("kind", ct.c_uint32)]
+
+    query = ct.WinDLL("kernel32", use_last_error=True).GetLogicalProcessorInformationEx
+    query.argtypes = [ct.c_int, ct.c_void_p, ct.POINTER(ct.c_uint32)]
+    query.restype = ct.c_int
+    length = ct.c_uint32()
+    query(2, None, ct.byref(length))  # RelationCache
+    if not length.value:
+        return {}
+    buf = ct.create_string_buffer(length.value)
+    if not query(2, buf, ct.byref(length)):
+        return {}
+    sizes = {}
+    offset = 0
+    while offset + ct.sizeof(Cache) <= length.value:
+        entry = Cache.from_buffer(buf, offset)
+        if not ct.sizeof(Cache) <= entry.size <= length.value - offset:
+            return {}
+        if entry.relation == 2 and entry.kind in (0, 2) and entry.capacity:  # unified or data
+            sizes.setdefault(entry.level, entry.capacity)
+        offset += entry.size
+    return sizes
 
 
 def _buffer(session, shape, dtype, fill):
@@ -129,12 +186,15 @@ class CpuSmeProbeDriver:
         info.setdefault("ncpu", os.cpu_count() or 1)
         info.setdefault("svl_bytes", 0)
         sku = _cpu_brand()
+        compiler = "xcrun clang++" if platform.system() == "Darwin" else "c++"
+        if sys.platform == "win32":
+            compiler = Path(build_matrix()[0][0]).name if self.runner.ext is not None else "numpy"
         self._key = DeviceKey(
             backend="cpu_sme", device_uuid=f"{sku}-{platform.machine()}-{info['ncpu']}",
             sku=sku, arch=arch, cores=info["ncpu"], dies=1,
             partition=f"workers={self.runner.workers},tiers={self.fast}/{self.wide}",
             os_build=platform.release(), driver=platform.system(), runtime=platform.python_version(),
-            sdk=platform.python_implementation(), compiler="xcrun clang++" if platform.system() == "Darwin" else "c++",
+            sdk=platform.python_implementation(), compiler=compiler,
             flags=(arch, f"svl_bytes={info['svl_bytes']}"), abi=1, probe_rev=1)
 
     def device_key(self) -> DeviceKey:
@@ -157,7 +217,7 @@ class CpuSmeProbeDriver:
         self.receipt = session.receipt
         if self.receipt.verify_zero_status != 0 or not self.receipt.verified_zero:
             raise RuntimeError("CPU probe episode failed zero verification")
-        ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        ram = physical_memory()
         profile = TargetProfile(
             key=self._key, warp_size=1, max_threads=self.wide, shared_bytes=ram,
             max_vgprs=1, max_bindings=6, ram_bytes=ram, has_pdl=False, has_graph=False,
@@ -194,14 +254,15 @@ def detect_isa(info, last=None):
 def cache_geometry():
     """Only report levels exposed by the OS. Sizes are per sharing domain."""
     sizes = {}
+    if sys.platform == "win32":
+        return _windows_caches()
     if platform.system() == "Darwin":
-        import ctypes
         for level, name in enumerate(("l1dcachesize", "l2cachesize", "l3cachesize"), 1):
             for prefix in ("hw.perflevel0.", "hw."):
-                value = ctypes.c_uint64()
-                length = ctypes.c_size_t(8)
-                if not ctypes.CDLL(None).sysctlbyname((prefix + name).encode(), ctypes.byref(value),
-                                                       ctypes.byref(length), None, 0) and value.value:
+                value = ct.c_uint64()
+                length = ct.c_size_t(8)
+                if not _sysctlbyname((prefix + name).encode(), ct.byref(value),
+                                     ct.byref(length), None, 0) and value.value:
                     sizes[level] = value.value
                     break
     else:
@@ -225,6 +286,8 @@ def cache_level(size, geometry):
 
 
 def cpu_limit():
+    if sys.platform == "win32":
+        return os.cpu_count() or 1
     count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     try:
         quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
@@ -236,6 +299,8 @@ def cpu_limit():
 
 
 def memory_limit(ram):
+    if sys.platform == "win32":
+        return ram
     try:
         return min(ram, int(Path("/sys/fs/cgroup/memory.max").read_text()))
     except (OSError, ValueError):

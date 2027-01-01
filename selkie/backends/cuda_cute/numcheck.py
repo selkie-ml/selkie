@@ -8,6 +8,7 @@ from functools import partial
 from hashlib import sha256
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,7 @@ from selkie.numcheck.report import dumps, format_report, json_safe
 from selkie.numcheck.runner import run_suite as _shared_suite
 from selkie.numcheck.shrink import read_recipe
 
-from . import emit, graph_runner as graph, nvcc_probe, cuda_driver
+from . import cuda_libs, emit, graph_runner as graph, nvcc_probe, cuda_driver
 from .cascade_attn import cascade_prefix_attn_reference, emit_cascade_prefix_attn_source
 from .cert_parity import _MEMORY, _bind, _call
 from .ops_cuh import pack_round_control_block
@@ -646,6 +647,7 @@ class _Operator:
 
     def _open_graph(self):
         plan = _graph_plan(self.adapter.arch)
+        self.lib.nc_address.argtypes = []
         self.lib.nc_address.restype = ct.c_void_p
         address = self.lib.nc_address()
         if not address:
@@ -807,7 +809,7 @@ def cuda_cases(tier=Tier.QUICK):
 
 
 def _device_name():
-    driver = ct.CDLL("libcuda.so.1")
+    driver = cuda_libs.load_cuda_driver()
     device, name = ct.c_int(), ct.create_string_buffer(256)
     _call(driver.cuInit, 0)
     _call(driver.cuDeviceGet, ct.byref(device), 0)
@@ -851,19 +853,17 @@ class CudaNumcheckAdapter:
     def _prepare(self, cold, allow_compile=True):
         if self.lib is not None:
             return
-        source = cuda_source(self.arch).encode()
+        source = cuda_libs.shared_source(cuda_source(self.arch)).encode()
         key = sha256(self.arch.encode()+b"\0"+self.nvcc_version.encode()+b"\0"+sha256(source).digest())
         root = nvcc_probe.ram_cache_root("numcheck")
-        cache = root / (key.hexdigest()+".so")
-        if cold or not cache.is_file():
+        cache = root / (key.hexdigest() + cuda_libs.dll_suffix())
+        if cold or not os.path.lexists(cache):
             if not allow_compile:
                 return
             with tempfile.TemporaryDirectory(dir=root) as tmp:
-                src, so = Path(tmp, "check.cu"), Path(tmp, "check.so")
+                src, so = Path(tmp, "check.cu"), Path(tmp, "check" + cuda_libs.dll_suffix())
                 src.write_bytes(source)
-                libdir = Path(self.compiler).resolve().parent.parent / "lib64"
-                cmd = [self.compiler, "-std=c++17", "-O3", "-shared", "--cudart=shared",
-                       "-Xcompiler", "-fPIC", "-Xlinker", "-rpath", "-Xlinker", str(libdir),
+                cmd = [self.compiler, "-std=c++17", "-O3", *cuda_libs.shared_flags(self.compiler),
                        "-arch=sm_"+self.arch[2:], str(src), "-o", str(so)]
                 start = perf_counter()
                 self.compile_count += 1
@@ -876,7 +876,10 @@ class CudaNumcheckAdapter:
                     self.compile_ms += _elapsed(start)
                 so.chmod(0o600)
                 so.replace(cache)
-        if cache.is_symlink() or cache.stat().st_uid != os.getuid():
+        info = cache.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_size <= 0
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or (sys.platform != "win32" and info.st_uid != os.getuid())):
             raise PermissionError("unsafe CUDA library cache entry")
         lib = nvcc_probe.load_ram_cdll(cache.read_bytes())
         p, z = ct.c_void_p, ct.c_size_t

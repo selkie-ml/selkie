@@ -14,6 +14,8 @@ from typing import Self
 
 import numpy as np
 
+from . import _require_platform
+
 _HERE = Path(__file__).resolve().parent
 _MIB = 1 << 20
 _SWEEP = (1, 2, 4, 8, 16, 32, 64, 96, 128, 160, 192, 224, 256, 320, 384, 512)
@@ -55,6 +57,7 @@ def _kernel_build_flags() -> tuple[str, ...]:
 @lru_cache(maxsize=8)
 def build(target: str, kernel_flags: tuple[str, ...] | None = None) -> Path:
     """Private process-local builds. Never load binaries from earlier runs."""
+    _require_platform()
     source = {
         "libhip_graph.so": "hip_graph.cpp",
         "libgfx942_kernels.so": "gfx942_kernels.hip",
@@ -151,6 +154,7 @@ class LiveHipGraphDriver:
     """Own the main stream, optional worker streams and captured resources."""
 
     def __init__(self, *, calibration_only=False):
+        _require_platform()
         self.lib = ct.CDLL(str(build("libhip_graph.so")))
         self._kernel_flags = _kernel_build_flags()
         before = build.cache_info().misses

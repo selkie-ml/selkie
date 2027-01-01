@@ -1,4 +1,9 @@
 #include "cpu58_plans.h"
+#ifdef _WIN32
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
+#endif
 
 namespace selkie::cpu58 {
 int size_kv(const CpuCall& c, PlanHeader58& h) noexcept {
@@ -20,6 +25,8 @@ namespace {
 inline void prefetch(const void* p) noexcept {
 #if defined(__aarch64__)
     __asm__ volatile("prfm pldl1keep, [%0]" :: "r"(p));
+#elif defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
 #elif defined(__x86_64__)
     __asm__ volatile("prefetcht0 (%0)" :: "r"(p));
 #else

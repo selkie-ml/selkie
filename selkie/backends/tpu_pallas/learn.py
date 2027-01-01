@@ -15,6 +15,8 @@ import numpy as np
 from ...runtime.learn_artifacts import BoundLearningBackend, RoofProbeRow, physical_roof_plan
 from ...runtime.learn_contracts import LearningCapabilities, LiveIdentity, RoofPacket, SafetyProof
 
+from . import _require_platform
+
 _PROVENANCE = "diagnostic_only_synthetic_sync"
 
 
@@ -103,6 +105,7 @@ class TpuPallasLearningBackend(BoundLearningBackend):
     format_name = "xla"
 
     def __init__(self, **bindings):
+        _require_platform()
         super().__init__(**bindings)
         self.single_executable_compile_count = 0
         self.retrace_count = 0
@@ -178,6 +181,8 @@ class TpuPallasLearningBackend(BoundLearningBackend):
 
 def open_learning_backend(target="auto", **bindings) -> TpuPallasLearningBackend | None:
     """Use only an explicitly requested, already initialized TPU runtime."""
+    if sys.platform == "win32":
+        return None
     jax = sys.modules.get("jax")
     identity = bindings.get("identity")
     if (target != "tpu_pallas" or jax is None or not isinstance(identity, LiveIdentity)
@@ -366,7 +371,7 @@ class TpuLearningBackend(TpuPallasLearningBackend):
 def open_calibration_backend(target, *, identity=None, clock_ns=None, probe_driver=None):
     """Explicit registry entry point. No discovery or SDK initialization at import."""
     name = target if isinstance(target, str) else getattr(getattr(target, "key", None), "backend", None)
-    if name not in ("tpu_pallas", "auto"):
+    if sys.platform == "win32" or name not in ("tpu_pallas", "auto"):
         return None
     try:
         return TpuLearningBackend(identity=identity, clock_ns=clock_ns, probe_driver=probe_driver)

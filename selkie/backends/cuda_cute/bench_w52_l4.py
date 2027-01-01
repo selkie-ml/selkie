@@ -11,7 +11,6 @@ from contextlib import ExitStack
 import ctypes as ct
 from ctypes import byref
 from dataclasses import dataclass
-import glob
 import json
 from math import prod
 from pathlib import Path
@@ -23,8 +22,8 @@ from types import SimpleNamespace
 import numpy as np
 
 import selkie.autodiff as ad
-from selkie.backends.cuda_cute import train_emit as train
-from selkie.backends.cuda_cute.counter_driver import _CUDA, _NVRTC, _call, _library
+from selkie.backends.cuda_cute import cuda_libs, train_emit as train
+from selkie.backends.cuda_cute.counter_driver import _call
 from selkie.backends.cuda_cute.emit import _mma
 from selkie.contracts import VerificationError
 from selkie.models import llama3_8b
@@ -216,13 +215,10 @@ def check_zero_spills(log: str, expected=()) -> dict:
 
 
 def _nvrtc():
-    for path in ("libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12",
-                 *glob.glob("/usr/local/cuda*/lib64/libnvrtc.so*")):
-        try:
-            return _library(path, _NVRTC)
-        except OSError:
-            continue
-    raise RuntimeError("CUDA 12 or 13 libnvrtc.so required")
+    try:
+        return cuda_libs.load_nvrtc()
+    except OSError as exc:
+        raise RuntimeError("CUDA 12 or 13 NVRTC required") from exc
 
 
 def _compile(rtc, source, name):
@@ -524,12 +520,7 @@ class _Device:
 
     def __init__(self, stack, images):
         self.stack = stack
-        cu = self.cu = _library("libcuda.so.1", {
-            **_CUDA,
-            "cuCtxCreate_v2": (ct.POINTER(ct.c_void_p), ct.c_uint, ct.c_int),
-            "cuCtxDestroy_v2": (ct.c_void_p,),
-            "cuStreamWaitEvent": (ct.c_void_p, ct.c_void_p, ct.c_uint),
-        })
+        cu = self.cu = cuda_libs.load_cuda_driver()
         _call(cu.cuInit, 0)
         dev, ctx = ct.c_int(), ct.c_void_p()
         _call(cu.cuDeviceGet, byref(dev), 0)

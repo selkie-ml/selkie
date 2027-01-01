@@ -1,5 +1,5 @@
-"""Build the CPU extension on demand. Only the loaded module survives the build."""
-from contextlib import contextmanager
+"""Build on demand. Windows retains the loaded binary and matching probe."""
+from contextlib import contextmanager, nullcontext
 import ctypes as ct
 from functools import lru_cache
 import hashlib
@@ -16,6 +16,14 @@ import sys
 import sysconfig
 import tempfile
 import threading
+
+if __package__:
+    from . import _winbuild
+elif sys.platform == "win32":
+    # Also support running this build script directly outside the package.
+    _spec = importlib.util.spec_from_file_location("_winbuild", Path(__file__).with_name("_winbuild.py"))
+    _winbuild = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_winbuild)
 
 
 _ROOT = Path(__file__).resolve().parent
@@ -50,7 +58,7 @@ void probe(float* out) {
 
 
 def _build_root():
-    if sys.platform == "darwin":
+    if sys.platform in ("darwin", "win32"):
         return None  # per-user system temporary directory
     shm = Path("/dev/shm")
     if shm.is_dir():
@@ -88,12 +96,20 @@ def _exec_build_root():
 
 
 def _has_sme2():
+    if sys.platform == "win32":
+        return False
     # Darwin may deny the sysctl command-line tool. Query just this bit via libc.
     value = ct.c_int()
     size = ct.c_size_t(ct.sizeof(value))
-    rc = ct.CDLL(None).sysctlbyname(b"hw.optional.arm.FEAT_SME2", ct.byref(value),
-                                   ct.byref(size), None, 0)
+    rc = _sysctlbyname(b"hw.optional.arm.FEAT_SME2", ct.byref(value), ct.byref(size), None, 0)
     return rc == 0 and size.value == ct.sizeof(value) and value.value == 1
+
+
+def _sysctlbyname(*args):
+    fn = ct.CDLL(None).sysctlbyname
+    fn.argtypes = [ct.c_char_p, ct.c_void_p, ct.POINTER(ct.c_size_t), ct.c_void_p, ct.c_size_t]
+    fn.restype = ct.c_int
+    return fn(*args)
 
 
 def _sme_functions(assembly):
@@ -339,7 +355,7 @@ _ARM_FEATURES = ("NEON", "DOT", "I8MM", "ARM_BF16", "ARM_FP16")
 _X86_FEATURES = ("AVX2", "FMA", "F16C", "AVX512F", "AVX512BW", "AVX512VL", "AVX512DQ",
                  "AVX512FP16", "VNNI", "X86_BF16", "VBMI", "AMX_TILE", "AMX_INT8", "AMX_BF16")
 _INSPECTION_POLICY = 4
-_SOURCES = ("build_ext.py", "hot_pool.h", "wipe.h", "ext.cpp", "portable_kernels.cpp",
+_SOURCES = ("build_ext.py", "hot_pool.h", "wipe.h", "cpu58_win.h", "ext.cpp", "portable_kernels.cpp",
             "../selkie_rt/rt_engine_vtable.h", "neon_moe_kernels.cpp", "sme2_kernels.cpp",
             "cpu58_core.h", "cpu58_lut.h", "cpu58_lut.cpp", "cpu58_ragged.cpp",
             "cpu58_ordered_arm.cpp", "cpu58_ordered_x86.cpp", "cpu58_arm_dot.cpp",
@@ -355,6 +371,10 @@ def _matrix(neon=True):
     machine = platform.machine().lower()
     compiler = ("xcrun", "clang++") if darwin else ("c++",)
     flags = (*_FLAGS, "-ffp-contract=off")
+    if sys.platform == "win32":
+        compiler = (_winbuild.compiler(),)
+        flags = tuple(f for f in flags if f not in ("-pthread", "-fPIC"))
+        flags += ("-D_CRT_SECURE_NO_WARNINGS", "-DNOMINMAX", "-DWIN32_LEAN_AND_MEAN")
     arch = None
     if machine in ("arm64", "aarch64"):
         arch = "arm"
@@ -424,7 +444,8 @@ def _features(common, arch, digest):
                 if "-DCPU58_HAS_AMX_TILE" not in result:
                     continue
                 flags.append("-DCPU58_HAS_AMX_TILE")
-            if not _run([*common, *flags, "-c", src, "-o", os.devnull], tmp, probe=True).returncode:
+            out = Path(tmp, "probe.o") if sys.platform == "win32" else os.devnull
+            if not _run([*common, *flags, "-c", src, "-o", out], tmp, probe=True).returncode:
                 result.append(flag)
     return tuple(result)
 
@@ -454,9 +475,12 @@ def _compile_probe(tmp, digest):
             check["reason"] = result.stderr[-1000:]
     profile = Path(tmp, "cpu58_profile.o")
     _run([*common, *defs, "-c", _ROOT / "cpu58_profile.cpp", "-o", profile], tmp)
-    exe = Path(tmp, "cpu58_probe")
-    _run([*common, *defs, *sources, profile, "-o", exe], tmp)
-    exe.chmod(0o700)
+    win = sys.platform == "win32"
+    exe = Path(tmp, "cpu58_probe.exe" if win else "cpu58_probe")
+    link = _winbuild.link_flags(compiler[0]) if win else []
+    _run([*common, *defs, *sources, profile, *link, "-o", exe], tmp)
+    if not win:
+        exe.chmod(0o700)
     return exe, check, profile
 
 
@@ -475,20 +499,31 @@ def _digest(neon):
         data = b"" if path.suffix == ".S" and not path.is_file() else path.read_bytes()
         h.update(len(data).to_bytes(8, "little"))
         h.update(data)
-    return h.hexdigest()[:16]
+    return h.hexdigest() if sys.platform == "win32" else h.hexdigest()[:16]
 
 
 @contextmanager
 def build_probe_exe():
     """Provide an isolated, freshly linked helper for the duration of the context."""
     with tempfile.TemporaryDirectory(prefix="selkie_probe_", dir=_exec_build_root()) as tmp:
-        os.chmod(tmp, 0o700)
+        if sys.platform != "win32":
+            os.chmod(tmp, 0o700)
         exe, _, _ = _compile_probe(tmp, _digest(True))
         yield exe
 
 
 def _build(neon, digest):
     compiler, flags, arch, mode = _matrix(neon)
+    win = sys.platform == "win32"
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or (".pyd" if win else ".so")
+    include = sysconfig.get_path("include")
+    libraries = _winbuild.python_link(compiler[0]) if win else []
+    check = dict(checked=False, passed=False)
+    if win:
+        cache = _winbuild.cache(compiler[0], "cpu_sme", neon, digest, include, libraries)
+        cached = cache / (_NAME + suffix)
+        if _winbuild.validate_cache(cache, (cached.name, "cpu58_probe.exe")):
+            return _import_extension(cached, compiler, check.copy()), check
     # _matrix describes the baseline. Enable optional code only after
     # the corresponding isolated compiler probes have succeeded.
     features = _features((*compiler, *flags), arch, digest) if neon and arch else ()
@@ -502,11 +537,14 @@ def _build(neon, digest):
     link = ["-shared"]
     if sys.platform == "darwin":
         link.extend(("-undefined", "dynamic_lookup"))
-    check = dict(checked=False, passed=False)
-    with tempfile.TemporaryDirectory(prefix=f"selkie_cpu_{digest}_", dir=_exec_build_root()) as tmp:
-        os.chmod(tmp, 0o700)
+    if win:
+        link.extend(_winbuild.link_flags(compiler[0]))
+    with tempfile.TemporaryDirectory(prefix=f"selkie_cpu_{digest[:16]}_", dir=_exec_build_root()) as tmp:
+        if not win:
+            os.chmod(tmp, 0o700)
         exe, probe_check, profile = _compile_probe(tmp, digest)
-        common.append(f'-DCPU58_EXE="{exe}"' if mode != "-DSELKIE_PORTABLE" else "-DCPU58_EXE=nullptr")
+        probe_path = (cache / exe.name if win else exe).as_posix()
+        common.append(f'-DCPU58_EXE="{probe_path}"' if mode != "-DSELKIE_PORTABLE" else "-DCPU58_EXE=nullptr")
         common.append("-DSELKIE_CPU58_PLANS")
         sources = [_ROOT / "ext.cpp", _ROOT / "portable_kernels.cpp", profile,
                    _ROOT / "cpu58_pick.cpp", _ROOT / "cpu58_lut.cpp", _ROOT / "cpu58_ragged.cpp",
@@ -517,7 +555,7 @@ def _build(neon, digest):
             sources.append(_ROOT / "cpu58_probe_x86.cpp")
         if mode == "-DSELKIE_X86":
             sources.extend((_ROOT / "cpu58_ordered_x86.cpp", _ROOT / "cpu58_x86_dot.cpp"))
-            if sys.platform == "linux" and all("-DCPU58_HAS_" + f in features for f in
+            if sys.platform in ("linux", "win32") and all("-DCPU58_HAS_" + f in features for f in
                     ("AMX_TILE", "AMX_INT8", "AMX_BF16", "AVX512F", "AVX512BW", "AVX512VL")):
                 obj = Path(tmp, "cpu58_amx.o")
                 amx = ["-mamx-tile", "-mamx-bf16", "-mamx-int8", "-mavx512f", "-mavx512bw", "-mavx512vl"]
@@ -556,8 +594,17 @@ def _build(neon, digest):
                         sources.append(obj)
                 else:
                     check["reason"] = test.stderr[-1000:]
-        output = Path(tmp, _NAME + sysconfig.get_config_var("EXT_SUFFIX"))
-        _run([*common, *link, "-I" + sysconfig.get_path("include"), *sources, "-o", output], tmp)
+        output = Path(tmp, _NAME + suffix)
+        headers = ["-isystem", include] if win else ["-I" + include]
+        _run([*common, *link, *headers, *sources, *libraries, "-o", output], tmp)
+        if win:
+            _winbuild.publish(cache, exe, output)
+            output = cached
+        return _import_extension(output, compiler, probe_check), check
+
+
+def _import_extension(output, compiler, probe_check):
+    with _winbuild.dll_search(compiler[0]) if sys.platform == "win32" else nullcontext():
         spec = importlib.util.spec_from_file_location(_NAME, output)
         if spec is None or spec.loader is None:
             raise ImportError(f"No extension loader for {output}")
@@ -566,7 +613,7 @@ def _build(neon, digest):
         # Acquire a handle while the temporary shared object still has a name.
         ext._cpu58_lib = ct.CDLL(str(output))
         ext._inspect_probe_sme = probe_check
-        return ext, check
+        return ext
 
 
 @lru_cache(maxsize=2)
@@ -584,11 +631,11 @@ def _extension(neon, digest, pid):
 
 
 def _load():
-    if sys.implementation.name != "cpython" or sys.platform not in ("darwin", "linux"):
-        raise RuntimeError("CPU backend requires CPython on macOS or Linux")
-    neon = _matrix()[2] is not None and os.environ.get("SELKIE_CPU_SME_PORTABLE") != "1"
+    if sys.implementation.name != "cpython" or sys.platform not in ("darwin", "linux", "win32"):
+        raise RuntimeError("CPU backend requires CPython on macOS, Linux or Windows")
     with _BUILD_LOCK:
         try:
+            neon = _matrix()[2] is not None and os.environ.get("SELKIE_CPU_SME_PORTABLE") != "1"
             return _extension(neon, _digest(neon), os.getpid())
         except (ImportError, OSError, subprocess.SubprocessError) as exc:
             raise RuntimeError(f"CPU extension unavailable: {exc}") from exc
@@ -661,6 +708,8 @@ def _cpu58_lib():
     lib.cpu58_pick.argtypes = [ct.POINTER(CpuIsaProfile), ct.POINTER(CpuCandidate),
                                ct.c_uint32, ct.c_uint32, ct.c_uint32,
                                ct.POINTER(ct.c_uint32), ct.POINTER(ct.c_double)]
+    for fn in (lib.cpu58_profile, lib.cpu58_profile_detailed, lib.cpu58_profile_timeout, lib.cpu58_pick):
+        fn.restype = ct.c_int32
     return lib
 
 

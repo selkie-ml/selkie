@@ -1,8 +1,7 @@
-"""Explicitly opened private POSIX learning store. No import-time I/O."""
+"""Explicitly opened private learning store. No import-time I/O."""
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import replace
-import fcntl
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 import math
@@ -12,6 +11,8 @@ import secrets
 import stat
 import time
 
+from .. import _platform
+from .._platform import IS_WINDOWS, atomic_replace, fsync_dir, lock_file, unlock_file
 from ..learn_math import (Evidence, canonical_json, check_digest, evidence_from_dict,
                           evidence_to_dict, merge)
 from ..target import LearnKey
@@ -27,8 +28,11 @@ _SCHEMAS = {_EVIDENCE: ("selkie.learn.evidence.v1", "CORRUPT_EVIDENCE"),
             _PHYSICAL: ("selkie.learn.physical_cache.v2", "CORRUPT_PHYSICAL")}
 _LEDGER = "lifetime.json"
 _MIB = 1024**2
-_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_FILE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK
+if not IS_WINDOWS:
+    import fcntl
+
+    _FILE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK
+    _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _LOCK_DEADLINE = ContextVar("learning_lock_deadline", default=None)
 
 
@@ -76,7 +80,91 @@ def _decode(raw, validate):
         raise ValueError("malformed learning record") from exc
 
 
+@dataclass(frozen=True)
+class _WindowsDirectory:
+    path: Path
+    identity: tuple[int, int, int]
+
+    def verify(self):
+        try:
+            _platform.win_verify_dir_path(self.path, self.identity)
+        except FileNotFoundError as exc:
+            raise PermissionError("learning directory disappeared") from exc
+
+    def __fspath__(self):
+        # os.listdir accepts directory fds on POSIX and paths on Windows.
+        self.verify()
+        return str(self.path)
+
+
+def _pin_directory(stack, path):
+    if _platform.win_is_reparse(path):
+        raise PermissionError("unsafe learning directory")
+    handle, identity = _platform.win_open_dir_handle(path)
+    stack.callback(_platform.win_close_handle, handle)
+    return _WindowsDirectory(path, identity)
+
+
+def _windows_file_id(parent, name, *, missing_ok=False):
+    parent.verify()
+    try:
+        st = (parent.path / name).lstat()
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+        return None
+    if (not stat.S_ISREG(st.st_mode) or
+            getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or st.st_nlink != 1):
+        raise PermissionError("unsafe learning file")
+    # BY_HANDLE_FILE_INFORMATION exposes the 32-bit volume serial and 64-bit
+    # file index even on Python versions with wider FILE_ID_INFO stat fields.
+    return st.st_dev & 0xffffffff, (st.st_ino >> 32) & 0xffffffff, st.st_ino & 0xffffffff
+
+
+def _windows_fd_id(fd):
+    attrs, links, volume, high, low = _platform.win_fd_identity(fd)
+    unsafe = stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_DEVICE
+    if attrs & unsafe or links != 1 or not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise PermissionError("expected regular learning file")
+    return volume, high, low
+
+
+def _open_file(parent, name, flags):
+    if IS_WINDOWS:
+        before = _windows_file_id(parent, name, missing_ok=bool(flags & os.O_CREAT))
+        fd = os.open(parent.path / name, flags | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            opened = _windows_fd_id(fd)
+            if (before is not None and before != opened) or _windows_file_id(parent, name) != opened:
+                raise PermissionError("learning file replaced")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+    return os.open(name, flags | _FILE_FLAGS, 0o600, dir_fd=parent)
+
+
+def _replace(parent, src, destination, dst, *, source_id=None):
+    if IS_WINDOWS:
+        if source_id is None:
+            source_id = _windows_file_id(parent, src)
+
+        def verify():
+            if _windows_file_id(parent, src) != source_id:
+                raise PermissionError("learning file replaced")
+            _windows_file_id(destination, dst, missing_ok=True)
+
+        atomic_replace(parent.path / src, destination.path / dst, before_replace=verify)
+    else:
+        atomic_replace(src, dst, src_dir_fd=parent, dst_dir_fd=destination, fsync_parent=True)
+
+
 def _private(fd, *, directory=False):
+    if IS_WINDOWS:
+        if directory:
+            fd.verify()
+        # File descriptors are validated against their paths in _open_file.
+        return fd
     st = os.fstat(fd)
     if (st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != (0o700 if directory else 0o600)
             or not directory and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1)):
@@ -88,8 +176,12 @@ def _root_path(root):
     if root is None:
         root = os.environ.get("SELKIE_LEARN_DIR")
         if root is None:
-            root = Path.home()/".cache"/"selkie"/"learn"
+            local = os.environ.get("LOCALAPPDATA") if IS_WINDOWS else None
+            base = Path(local) if local else Path.home() / ".cache"
+            root = base / "selkie" / "learn"
     path = Path(root)
+    if IS_WINDOWS and any(part.endswith((" ", ".")) for part in path.parts[1:]):
+        raise ValueError("ambiguous Windows learning root")
     if (not path.is_absolute() or len(path.parts) < 2 or ".." in path.parts or "\0" in str(path)
             or ("selkie", "tables") in zip(path.parts, path.parts[1:])):
         raise ValueError("unsafe learning root")
@@ -100,10 +192,23 @@ def _root_path(root):
 
 
 def _directory(stack, parent, name, create):
+    if IS_WINDOWS:
+        parent.verify()
+        path = parent.path / name
+        if create:
+            path.mkdir(exist_ok=True)
+        try:
+            child = _pin_directory(stack, path)
+        except FileNotFoundError:
+            if not create:
+                return None
+            raise
+        parent.verify()
+        return child
     if create:
         try:
             os.mkdir(name, mode=0o700, dir_fd=parent)
-            os.fsync(parent)
+            fsync_dir(parent)
         except FileExistsError:
             pass
     try:
@@ -117,8 +222,11 @@ def _directory(stack, parent, name, create):
 
 
 def _walk(stack, path, create):
-    parent = os.open("/", _DIR_FLAGS)
-    stack.callback(os.close, parent)
+    if IS_WINDOWS:
+        parent = _pin_directory(stack, Path(path.anchor))
+    else:
+        parent = os.open("/", _DIR_FLAGS)
+        stack.callback(os.close, parent)
     for part in path.parts[1:]:
         parent = _directory(stack, parent, part, create)
         if parent is None:
@@ -129,7 +237,7 @@ def _walk(stack, path, create):
 def _lock(stack, parent, readonly, deadline_ns=None):
     flags = os.O_RDONLY if readonly else os.O_RDWR | os.O_CREAT
     try:
-        fd = os.open(".lock", flags | _FILE_FLAGS, 0o600, dir_fd=parent)
+        fd = _open_file(parent, ".lock", flags)
     except FileNotFoundError:
         if readonly and not os.listdir(parent):
             return None
@@ -145,7 +253,11 @@ def _lock(stack, parent, readonly, deadline_ns=None):
         if time.monotonic_ns() >= deadline:
             raise TimeoutError("learning lock unavailable")
         try:
-            fcntl.flock(fd, (fcntl.LOCK_SH if readonly else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+            if IS_WINDOWS:
+                lock_file(fd, shared=readonly, nonblocking=True)
+                stack.callback(unlock_file, fd)
+            else:
+                fcntl.flock(fd, (fcntl.LOCK_SH if readonly else fcntl.LOCK_EX) | fcntl.LOCK_NB)
             if time.monotonic_ns() >= deadline:
                 raise TimeoutError("learning lock deadline expired")
             return fd
@@ -153,44 +265,57 @@ def _lock(stack, parent, readonly, deadline_ns=None):
             time.sleep(min(.005, max(0, deadline - time.monotonic_ns()) / 1e9))
 
 
-def _read(parent, name, limit=_MIB):
+def _read(parent, name, limit=_MIB, *, exact_size=False):
     if parent is None:
         return None
     try:
-        fd = os.open(name, os.O_RDONLY | _FILE_FLAGS, dir_fd=parent)
+        fd = _open_file(parent, name, os.O_RDONLY)
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "rb") as stream:
         _private(fd)
+        if exact_size and os.fstat(fd).st_size != limit:
+            raise ValueError("learning record size mismatch")
         raw = stream.read(limit+1)
         if len(raw) > limit:
             raise ValueError("learning record too large")
         return raw
 
 
+def _publish_bytes(parent, name, raw, *, validate=None, limit=_MIB):
+    temp = ".tmp-" + secrets.token_hex(16)
+    fd = _open_file(parent, temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    source_id = None
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            _private(fd)
+            if IS_WINDOWS:
+                source_id = _windows_fd_id(fd)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(fd)
+        if validate is not None:
+            written = _read(parent, temp, limit)
+            if written != raw:
+                raise ValueError("temporary record changed")
+            _decode(written, validate)
+        _replace(parent, temp, parent, name, source_id=source_id)
+    finally:
+        try:
+            if IS_WINDOWS:
+                if _windows_file_id(parent, temp) == source_id:
+                    (parent.path / temp).unlink()
+            else:
+                os.unlink(temp, dir_fd=parent)
+        except FileNotFoundError:
+            pass
+
+
 def _publish(parent, name, data, validate, limit=_MIB):
     raw = canonical_json(data).encode("ascii")
     if len(raw) > limit:
         raise ValueError("learning record too large")
-    temp = ".tmp-" + secrets.token_hex(16)
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE_FLAGS, 0o600, dir_fd=parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            _private(fd)
-            stream.write(raw)
-            stream.flush()
-            os.fsync(fd)
-        written = _read(parent, temp, limit)
-        if written != raw:
-            raise ValueError("temporary record changed")
-        _decode(written, validate)
-        os.replace(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
-        os.fsync(parent)
-    finally:
-        try:
-            os.unlink(temp, dir_fd=parent)
-        except FileNotFoundError:
-            pass
+    _publish_bytes(parent, name, raw, validate=validate, limit=limit)
 
 
 def _tombstone(parent, digest, reason):
@@ -285,8 +410,11 @@ class LearnStore:
         self._closed = True
 
     def _verify(self, label, fd):
-        st = os.fstat(fd)
-        ident = (st.st_dev, st.st_ino)
+        if IS_WINDOWS:
+            ident = fd.identity
+        else:
+            st = os.fstat(fd)
+            ident = (st.st_dev, st.st_ino)
         if self._identity.setdefault(label, ident) != ident:
             raise PermissionError("learning directory replaced")
 
@@ -349,9 +477,9 @@ class LearnStore:
                 if name == _PHYSICAL:
                     with ExitStack() as stack:
                         q = _private(_directory(stack, parent, "quarantine", False), directory=True)
-                        os.replace(name, digest + ".bad", src_dir_fd=parent, dst_dir_fd=q)
-                        os.fsync(q)
-                    os.fsync(parent)
+                        _replace(parent, name, q, digest + ".bad")
+                    if not IS_WINDOWS:
+                        fsync_dir(parent)
             raise
 
     def _physical(self, data):

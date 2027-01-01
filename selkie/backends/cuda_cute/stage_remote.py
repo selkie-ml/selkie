@@ -16,6 +16,7 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 from typing import BinaryIO
@@ -95,6 +96,11 @@ def collect_selkie_cuda_allowlist(
 
 def _open_source(root: Path, name: str) -> BinaryIO:
     """Pin each directory while opening the next component without following links."""
+    if sys.platform == "win32":
+        path = _check_links(root, name)
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError(f"Unsafe staging path: {name!r}")
+        return path.open("rb")
     parts = name.split("/")
     flags = os.O_RDONLY | os.O_NOFOLLOW
     parent = os.open(root, flags | os.O_DIRECTORY)
@@ -259,10 +265,15 @@ with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".selkie_stage_") as wo
                 or old.read_bytes() != token):
             raise ValueError("Refusing to replace unmarked or foreign stage")
         flags = 2  # RENAME_EXCHANGE
-    rename = ctypes.CDLL(None, use_errno=True).renameat2
-    if rename(-100, os.fsencode(target), -100, os.fsencode(dest), flags):
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err))
+    if sys.platform == "win32":
+        os.replace(target, dest)
+    else:
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        if rename(-100, os.fsencode(target), -100, os.fsencode(dest), flags):
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
 """
 
 
@@ -305,10 +316,20 @@ def stream_colab(
     run_python(["python3", "-I", "-S", "-B", "-c", reserve])
     try:
         # The upload CLI requires a local filename.
-        with tempfile.NamedTemporaryFile(dir="/dev/shm", suffix=".tgz") as archive:
-            archive.write(data)
-            archive.flush()
-            subprocess.run(["colab", "upload", "-s", session, archive.name, remote], check=True)
+        if sys.platform == "win32":
+            if not __package__:
+                sys.path.insert(0, str(_ROOT))
+            from selkie.backends.cuda_cute.nvcc_probe import ram_cache_root
+            with tempfile.TemporaryDirectory(dir=ram_cache_root("uploads")) as tmp:
+                # Close the archive before another Windows process opens it.
+                path = Path(tmp, "stage.tgz")
+                path.write_bytes(data)
+                subprocess.run(["colab", "upload", "-s", session, str(path), remote], check=True)
+        else:
+            with tempfile.NamedTemporaryFile(dir="/dev/shm", suffix=".tgz") as archive:
+                archive.write(data)
+                archive.flush()
+                subprocess.run(["colab", "upload", "-s", session, archive.name, remote], check=True)
         run_python([*command, json.dumps(files), remote])
     finally:
         unlink = f"from pathlib import Path\nPath({remote!r}).unlink(missing_ok=True)\n"

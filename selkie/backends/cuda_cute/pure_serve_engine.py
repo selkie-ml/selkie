@@ -15,7 +15,7 @@ from threading import RLock
 import numpy as np
 
 from selkie.pack import pack_q4_g64
-from . import pure_decode, pure_moe, pure_wave48, tcgen05_w4a16
+from . import cuda_libs, pure_decode, pure_moe, pure_wave48, tcgen05_w4a16
 
 
 @dataclass(frozen=True)
@@ -292,13 +292,8 @@ def load_weights(driver, path: Path, cfg: _Decoder, bf16: bool, q4: bool) -> dic
 _P, _Z, _ref = ct.c_void_p, ct.c_size_t, ct.byref
 
 
-def _library(*names: str) -> ct.CDLL:
-    for name in names:
-        try:
-            return ct.CDLL(name)
-        except OSError:
-            pass
-    raise OSError(f"cannot load {names[0]}")
+def _library():
+    return cuda_libs.load_nvrtc()
 
 
 def _check(fn, *args):
@@ -344,8 +339,8 @@ def _compile_tcgen05(source: str, major: int, minor: int) -> bytes:
 
 
 def _compile_targets(source, targets):
-    root = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda"))
-    rtc = _library("libnvrtc.so.13", str(root / "lib64/libnvrtc.so.13"), "libnvrtc.so.12")
+    root = cuda_libs.toolkit_root()
+    rtc = _library()
     errors = []
     for target in targets:
         ptx = target.startswith("compute")
@@ -388,8 +383,7 @@ class _CublasLtMatmulHeuristicResult(ct.Structure):
 class _Blas:
     """Column-major Y[N,T] = W[K,N]^T X[K,T] (+ beta*C), with FP32 accumulation and ws=0 best8 caching."""
     def __init__(self, stack: ExitStack, bf16: bool, driver=None):
-        self.lib = lib = _library("libcublasLt.so.13", "/usr/local/cuda/lib64/libcublasLt.so.13",
-                                  "libcublasLt.so.12")
+        self.lib = lib = cuda_libs.load_cublaslt()
         self.stack, self.dtype, self.driver = stack, 14 if bf16 else 2, driver
         self.handle, self.desc = _P(), _P()
         _check(lib.cublasLtCreate, _ref(self.handle))
@@ -418,7 +412,8 @@ class _Blas:
         key = (rows, cols, dtype)
         if key not in self.layouts:
             layout = _P()
-            _check(self.lib.cublasLtMatrixLayoutCreate, _ref(layout), dtype, _Z(rows), _Z(cols), _Z(rows))
+            _check(self.lib.cublasLtMatrixLayoutCreate, _ref(layout), dtype,
+                   ct.c_uint64(rows), ct.c_uint64(cols), ct.c_int64(rows))
             self.stack.callback(_check, self.lib.cublasLtMatrixLayoutDestroy, layout)
             self.layouts[key] = layout
         return self.layouts[key]
@@ -519,8 +514,7 @@ class Driver:
         # ownership of the outer stack with pop_all().
         self.stack = stack = stack.enter_context(ExitStack())
         self.lock = RLock()
-        self.lib = lib = _library("libcuda.so.1", "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
-                                  "/usr/lib64-nvidia/libcuda.so.1", "libcuda.so")
+        self.lib = lib = cuda_libs.load_cuda_driver()
         _check(lib.cuInit, 0)
         device = ct.c_int()
         _check(lib.cuDeviceGet, _ref(device), 0)
@@ -644,9 +638,9 @@ class Driver:
     def copy_d2d(self, dst: int, src: int, size: int):
         async_fn = getattr(self.lib, "cuMemcpyDtoDAsync_v2", None)
         if async_fn is not None:
-            _check(async_fn, _P(dst), _P(src), _Z(size), self.stream)
+            _check(async_fn, ct.c_uint64(dst), ct.c_uint64(src), _Z(size), self.stream)
         else:
-            _check(self.lib.cuMemcpyDtoD_v2, _P(dst), _P(src), _Z(size))
+            _check(self.lib.cuMemcpyDtoD_v2, ct.c_uint64(dst), ct.c_uint64(src), _Z(size))
             _check(self.lib.cuStreamSynchronize, None)
 
     def prepare(self, cfg: _Decoder, bf16: bool):
@@ -660,7 +654,7 @@ class Driver:
             self.blas = None
 
     def alloc(self, size: int, owner: ExitStack) -> int:
-        p = _P()
+        p = ct.c_uint64()
         _check(self.lib.cuMemAlloc_v2, _ref(p), _Z(size))
         owner.callback(_check, self.lib.cuMemFree_v2, p)
         return p.value
@@ -668,7 +662,7 @@ class Driver:
     def upload(self, a: np.ndarray, staging: ExitStack | None = None) -> int:
         assert a.flags.c_contiguous
         p = self.alloc(a.nbytes, staging if staging is not None else self.stack)
-        _check(self.lib.cuMemcpyHtoD_v2, _P(p), _P(a.ctypes.data), _Z(a.nbytes))
+        _check(self.lib.cuMemcpyHtoD_v2, ct.c_uint64(p), _P(a.ctypes.data), _Z(a.nbytes))
         if staging is not None:
             # The repack kernel runs on a nonblocking stream.
             _check(self.lib.cuStreamSynchronize, None)
@@ -681,7 +675,7 @@ class Driver:
         return p.value
 
     def write(self, dst: int, src: int, size: int):
-        _check(self.lib.cuMemcpyHtoDAsync_v2, _P(dst), _P(src), _Z(size), self.stream)
+        _check(self.lib.cuMemcpyHtoDAsync_v2, ct.c_uint64(dst), _P(src), _Z(size), self.stream)
 
     def launch_grid(self, name: str, grid: tuple, block: tuple, pointers: tuple,
                     dims: tuple = (), dynamic_smem: int = 0):
@@ -694,7 +688,7 @@ class Driver:
         grid, block = xyz(grid), xyz(block)
         if max(grid[1:]) > 65535 or type(dynamic_smem) is not int or not 0 <= dynamic_smem < 2**32:
             raise ValueError("invalid CUDA grid or shared memory size")
-        args = [_P(p) for p in pointers]
+        args = [ct.c_uint64(p or 0) for p in pointers]
         for v in dims:
             if type(v) is float:
                 args.append(ct.c_float(v))
@@ -707,18 +701,19 @@ class Driver:
                self.stream, params, None)
 
     def read(self, dst: int, src: int, size: int):
-        _check(self.lib.cuMemcpyDtoHAsync_v2, _P(dst), _P(src), _Z(size), self.stream)
+        _check(self.lib.cuMemcpyDtoHAsync_v2, _P(dst), ct.c_uint64(src), _Z(size), self.stream)
         self.sync()
 
     def sync(self):
         _check(self.lib.cuStreamSynchronize, self.stream)
 
     def wipe(self, p: int, size: int):
-        _check(self.lib.cuMemsetD32Async, _P(p), 0, _Z(size // 4), self.stream)
+        _check(self.lib.cuMemsetD32Async, ct.c_uint64(p), 0, _Z(size // 4), self.stream)
         self.sync()
 
     def launch(self, name: str, blocks: int, threads: int, pointers: tuple, dims: tuple = ()):
-        args = [_P(p) for p in pointers] + [ct.c_float(v) if isinstance(v, float) else ct.c_int(v) for v in dims]
+        args = [ct.c_uint64(p or 0) for p in pointers]
+        args.extend(ct.c_float(v) if isinstance(v, float) else ct.c_int(v) for v in dims)
         params = (_P * len(args))(*(ct.addressof(x) for x in args))
         _check(self.lib.cuLaunchKernel, self.functions[name], blocks, 1, 1, threads, 1, 1, 0,
                self.stream, params, None)
@@ -734,8 +729,11 @@ class Driver:
             finally:
                 self._in_capture = prev_capture
                 _check(lib.cuStreamEndCapture, self.stream, _ref(graph))
-            instantiate = getattr(lib, "cuGraphInstantiateWithFlags", None) or lib.cuGraphInstantiate
-            _check(instantiate, _ref(executable), graph, ct.c_uint64(0))
+            if getattr(lib, "cuGraphInstantiateWithFlags", None):
+                _check(lib.cuGraphInstantiateWithFlags, _ref(executable), graph, ct.c_uint64(0))
+            else:
+                instantiate = getattr(lib, "cuGraphInstantiate_v2", None) or lib.cuGraphInstantiate
+                _check(instantiate, _ref(executable), graph, None, None, 0)
             owner.callback(_check, lib.cuGraphExecDestroy, executable)
         finally:
             if graph:

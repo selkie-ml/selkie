@@ -1,3 +1,4 @@
+#define CPU58_PICK_API CPU58_API
 #include "cpu58_abi.h"
 #include <algorithm>
 #include <cmath>
@@ -24,7 +25,7 @@ bool score(const CpuIsaProfile& p, const CpuCandidate& c, double& cost) noexcept
 }
 }
 
-extern "C" int32_t cpu58_pick(const CpuIsaProfile* p, const CpuCandidate* candidates,
+extern "C" CPU58_API int32_t cpu58_pick(const CpuIsaProfile* p, const CpuCandidate* candidates,
                               uint32_t count, uint32_t contract, uint32_t cap,
                               uint32_t* index, double* cost_ns) noexcept {
     if (!p || !candidates || !index || !cost_ns || !count || !cap ||

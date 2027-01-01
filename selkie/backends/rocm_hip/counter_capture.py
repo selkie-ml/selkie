@@ -11,6 +11,8 @@ from tempfile import mkdtemp
 
 from selkie.counters import CAPTURE_MODES, CaptureMode, normalize_record
 
+from . import _require_platform
+
 
 @dataclass(frozen=True, slots=True)
 class RocmCaptureEvidence:
@@ -360,6 +362,7 @@ def run_rocprof_capture(bench, kernel, out_dir, variant=0, iters=3, *,
 
     Each dispatch keeps its own timing. Never combine rates from different runs.
     """
+    _require_platform()
     if type(variant) is not int or variant not in (0, 1, 2) or type(iters) is not int or iters <= 0:
         raise ValueError("invalid variant or iterations")
     out = Path(out_dir)

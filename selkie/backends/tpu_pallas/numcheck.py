@@ -22,6 +22,8 @@ from selkie.numcheck.report import dumps, format_report, json_safe, resolve_exit
 from selkie.numcheck.runner import run_suite
 from selkie.numcheck.types import AtomicPolicy, CaseSpec, CheckRecord, ExitCode, NumcheckReport, Tier
 
+from . import _require_platform
+
 
 @dataclass(frozen=True)
 class _Case:
@@ -723,6 +725,7 @@ def _training_case(name, arch, interpret, seed, lanes, variant):
 
 def verify_episode_wipe(*, interpret=None) -> dict:
     """Poison an owner, verify teardown, then compare it with a fresh owner."""
+    _require_platform()
     import jax
     from .wipe import TpuEpisodeWiper, verify_zero_u64
 
@@ -829,6 +832,7 @@ _EXTRA = (("tpu_w8a8_dense", "split_k"), ("tpu_deltanet_vjp", "long"),
 
 
 def _device(arch, interpret):
+    _require_platform()
     import jax
     if interpret:
         return jax.devices("cpu")[0], "v6e" if arch == "auto" else arch
@@ -1107,6 +1111,7 @@ def _export(spec, arch):
 
 def verify_mlir_exports(targets=_TARGETS, ops=None, tier=Tier.QUICK, *, deadline=None) -> dict:
     """Offline checks only. Export the production path, including custom pullbacks."""
+    _require_platform()
     import jax
     targets = _names(targets)
     if not targets or set(targets) - set(_TARGETS):
@@ -1170,6 +1175,7 @@ def run_tpu_numcheck(*, tier=Tier.QUICK, backend="tpu", arch="auto", interpret=N
     Compilation counters measure candidate executables only. Reference AD,
     teardown helpers and offline exports are separate from candidate timing.
     """
+    _require_platform()
     start = time.perf_counter()
     tier = Tier(tier)
     if backend not in _BACKENDS:
@@ -1377,6 +1383,7 @@ def _json_writer(stack, value, allow_non_ram):
 
 
 def main(argv=None):
+    _require_platform()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tier", choices=[t.value for t in Tier], default="quick")
     parser.add_argument("--backend", choices=_BACKENDS, default="tpu")

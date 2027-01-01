@@ -6,6 +6,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#ifdef _WIN32
+#include "cpu58_win.h"
+#endif
 
 // Owners are held by Py_buffer through the worker fence and verification.
 [[nodiscard]] inline int secure_erase(void *p, size_t n) noexcept {
@@ -14,6 +17,9 @@
 #if defined(__APPLE__)
     const errno_t rc = memset_s(p, n, 0, n);
     return rc == 0 ? 0 : static_cast<int>(rc ? rc : EIO);
+#elif defined(_WIN32)
+    SecureZeroMemory(p, n);
+    return 0;
 #elif defined(__GLIBC__) || defined(__FreeBSD__) || defined(__OpenBSD__)
     explicit_bzero(p, n);
     return 0;

@@ -7,6 +7,7 @@ from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from subprocess import CalledProcessError
+import sys
 from time import perf_counter
 
 import numpy as np
@@ -21,6 +22,7 @@ from selkie.numcheck import (
 )
 from selkie.numcheck.bank import ALL_LANES, lane_values, make_two_pass_inputs
 
+from . import _require_platform
 from .kernels import _PAD, GEMMS, MOE, OPS, Q4, Prepared, errors, fixture, reference
 
 
@@ -149,12 +151,15 @@ class HipAdapter:
         self.driver = driver
 
     def available(self):
+        if sys.platform == "win32":
+            return False
         return self.driver is not None or (Path("/usr/bin/hipcc").is_file() and Path("/dev/kfd").exists())
 
     def info(self):
         return {"synchronization": "hipStreamSynchronize", "timing_quality": "warm"}
 
     def run_case(self, spec, *, shape, arch, cold):
+        _require_platform()
         if spec.family != self.name or arch not in (None, "auto", "gfx942"):
             raise ValueError("expected a gfx942 case")
         return spec.make_candidate()

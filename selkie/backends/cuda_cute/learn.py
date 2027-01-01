@@ -26,7 +26,7 @@ from ...runtime.learn_contracts import (CHANNELS, LaunchDiagnosticsV1, LearningC
                                        CandidateRef, CompileRequest, Experiment, LiveIdentity,
                                        RoofPacket, RoofRequest, SafetyProof)
 from ...target import LearnKey, SkuFingerprint, TargetProfile, replace_profile_consistent
-from . import counter_driver as driver
+from . import counter_driver as driver, cuda_libs
 
 _KERNELS = ("launch_noop", "raw_barrier", "stream_rw", "flush")
 _THREADS = 256
@@ -78,14 +78,10 @@ def _live_identity(ordinal: int, options: tuple[str, ...]) -> LiveIdentity:
     arch = info["arch_target"].replace("_", "").removesuffix("a")
     profile = sku_profile(arch, "" if info["mig"] and arch == "sm103" else info["device_name"])
     sku.verify_profile(profile)
-    for name in ("libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so"):
-        try:
-            rtc = driver._library(name, driver._NVRTC)
-            break
-        except OSError:
-            continue
-    else:
-        raise RuntimeError("NVRTC unavailable")
+    try:
+        rtc = driver._library(cuda_libs.load_nvrtc)
+    except OSError as exc:
+        raise RuntimeError("NVRTC unavailable") from exc
     major, minor = ct.c_int(), ct.c_int()
     driver._call(rtc.nvrtcVersion, ct.byref(major), ct.byref(minor))
     compiler = f"nvrtc-{major.value}.{minor.value}"

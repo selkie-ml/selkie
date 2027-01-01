@@ -11,9 +11,10 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 
 from selkie.target import ProbeMeasurement, TargetProfile, nvidia_profile_from_table
-from . import nvcc_probe, cuda_driver
+from . import nvcc_probe, cuda_driver, cuda_libs
 
 
 _DEFAULT_SKU = {
@@ -101,17 +102,11 @@ def _smi(pci_bus_id):
 
 
 def _nvrtc_version(compiler, version):
-    # A runtime package can provide only the versioned soname.
-    soname = "libnvrtc.so." + ("11.2" if version[0] == 11 else str(version[0]))
-    libdir = Path(compiler).resolve().parent.parent / "lib64"
-    for name in ("libnvrtc.so", soname, libdir / "libnvrtc.so", libdir / soname):
-        try:
-            lib = ct.CDLL(name)
-            break
-        except OSError:
-            continue
-    else:
-        raise RuntimeError("CUDA certification requires libnvrtc.so")
+    root = Path(compiler).resolve().parent.parent
+    try:
+        lib = cuda_libs.load_nvrtc(preferred_dir=root / ("bin" if sys.platform == "win32" else "lib64"))
+    except OSError as exc:
+        raise RuntimeError("CUDA certification requires NVRTC") from exc
     major, minor = ct.c_int(), ct.c_int()
     status = lib.nvrtcVersion(ct.byref(major), ct.byref(minor))
     if status or major.value <= 0 or minor.value < 0:
@@ -249,16 +244,23 @@ def _stage1_fixture():
 def _schema_check():
     # Feed the path-only reader a small in-memory fixture even on hosts without /dev/shm.
     payload = json.dumps(_stage1_fixture(), allow_nan=False, separators=(",", ":")).encode()
+    if sys.platform == "win32":
+        result = cuda_driver._profile(json.loads(payload))
+    else:
+        result = _read_fixture_pipe(payload)
+    if result.key.device_uuid != "schema-fixture" or len(result.joins) != 1:
+        raise ValueError("incorrect Stage-1 schema fixture roundtrip")
+    return dict(source="schema_fixture", ingested=True, measured=False)
+
+
+def _read_fixture_pipe(payload):
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb"):
         with os.fdopen(writer, "wb", buffering=0) as stream:
             os.set_blocking(writer, False)
             if stream.write(payload) != len(payload):
                 raise ValueError("Stage-1 schema fixture exceeds pipe capacity")
-        result = cuda_driver.ingest_stage1_receipt(f"/dev/fd/{reader}")
-    if result.key.device_uuid != "schema-fixture" or len(result.joins) != 1:
-        raise ValueError("incorrect Stage-1 schema fixture roundtrip")
-    return dict(source="schema_fixture", ingested=True, measured=False)
+        return cuda_driver.ingest_stage1_receipt(f"/dev/fd/{reader}")
 
 
 def _fp8_summary(report):

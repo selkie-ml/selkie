@@ -54,7 +54,14 @@ def _extension():
         return None, str(exc)
 
 
+def _require_platform():
+    if sys.platform == "win32":
+        from selkie.serve.engine import BackendUnavailableError
+        raise BackendUnavailableError("Apple ANE is unavailable on Windows", backend="apple_ane")
+
+
 def load_apple_ane_ext():
+    _require_platform()
     with _LOCK:
         ext, reason = _extension()
     if ext is None:
@@ -71,6 +78,7 @@ def apple_ane_available() -> bool:
 
 
 if __name__ == "__main__":
+    _require_platform()
     # Compile both translation units without probing devices or loading models.
     with tempfile.TemporaryDirectory(prefix="selkie_ane_check_") as tmp:
         for source in (_SOURCE, _SOURCE.with_name("gpu_bridge_ext.cpp")):

@@ -6,7 +6,6 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 import os
 from pathlib import Path
-import secrets
 import time
 from typing import Callable
 
@@ -71,24 +70,6 @@ def _validate(m: ArtifactManifest, payload: bytes):
         raise ValueError("executable mismatch")
 
 
-def _publish_binary(parent: int, name: str, payload: bytes):
-    temp = ".tmp-" + secrets.token_hex(16)
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | store._FILE_FLAGS, 0o600, dir_fd=parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            store._private(fd)
-            stream.write(payload)
-            stream.flush()
-            os.fsync(fd)
-        os.replace(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
-        os.fsync(parent)
-    finally:
-        try:
-            os.unlink(temp, dir_fd=parent)
-        except FileNotFoundError:
-            pass
-
-
 class ArtifactCache:
     def __init__(self, root: Path | None = None):
         self.root = store._root_path(root)
@@ -129,7 +110,7 @@ class ArtifactCache:
         _bindings(sidecar, manifest)
         with self._directory(manifest.key_digest, True) as parent:
             store._publish(parent, name + ".bindings.json", sidecar, lambda data: _bindings(data, manifest))
-            _publish_binary(parent, name + ".bin", payload)
+            store._publish_bytes(parent, name + ".bin", payload)
             store._publish(parent, name + ".json", manifest.to_dict(), ArtifactManifest.from_dict)
         return self.root / manifest.key_digest / "artifacts" / (name + ".bin")
 
@@ -151,9 +132,9 @@ class ArtifactCache:
                 m = store._decode(raw, ArtifactManifest.from_dict)
                 if m.key_digest != key.digest or _manifest_key(m) != name:
                     return None
-                if os.stat(name + ".bin", dir_fd=parent, follow_symlinks=False).st_size != m.byte_count:
+                payload = store._read(parent, name + ".bin", m.byte_count, exact_size=True)
+                if payload is None:
                     return None
-                payload = store._read(parent, name + ".bin", m.byte_count)
                 _validate(m, payload)
                 return m, payload
         except (ValueError, OSError, OverflowError):

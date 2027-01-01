@@ -9,6 +9,8 @@ from pathlib import Path
 
 import numpy as np
 
+from . import _platform
+
 
 _DTYPES = {
     "U4": "u1", "U8": "u1", "I8": "i1", "U16": "<u2", "U32": "<u4",
@@ -169,10 +171,10 @@ class WeightStream:
 
 
 def madvise_dontneed(mm, offset: int, length: int) -> None:
-    if length > 0 and hasattr(mm, "madvise") and hasattr(mmap, "MADV_DONTNEED"):
+    if length > 0:
         page = offset - offset % mmap.PAGESIZE
         try:
-            mm.madvise(mmap.MADV_DONTNEED, page, offset + length - page)
+            _platform.madvise_dontneed(mm, page, offset + length - page)
         except (OSError, ValueError):
             pass
 

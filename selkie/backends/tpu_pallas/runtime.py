@@ -12,6 +12,8 @@ from ...lower.tpu_schedule import load_tpu_v1
 from ...verifier import build_episode_storage_plan
 from .emit import emit
 
+from . import _require_platform
+
 if TYPE_CHECKING:
     from .host_ple import HostPleTable
 
@@ -48,6 +50,7 @@ class TpuBackendRunner:
     """
     def __init__(self, profile, *, interpret=False, host_ple: HostPleTable | None = None):
         # Keep the runtime bindings injectable and the launch metadata SDK-free.
+        _require_platform()
         global jax, TpuEpisodeWiper, lower_to_tpu_mlir
         if jax is None:
             from .kernels.primitives import lower_to_tpu_mlir

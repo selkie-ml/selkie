@@ -21,6 +21,9 @@ SELKIE_RT_RCB_ASSERT(sizeof(SelkieRtEngineVTable) == 8 * 8, "unexpected vtable l
 SELKIE_RT_RCB_ASSERT(sizeof(SelkieRtCreditEntry) == 10 * 8, "unexpected credit layout");
 #undef SELKIE_RT_RCB_ASSERT
 
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
 int selkie_rt_rcb_funded(const SelkieRtCreditEntry *entry);
 
 #ifdef __cplusplus

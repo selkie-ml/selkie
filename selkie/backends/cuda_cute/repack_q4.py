@@ -1,12 +1,12 @@
 """Q4 word and half2 permutations via the CUDA Driver API and NVRTC."""
 from contextlib import ExitStack
 import ctypes as ct
-from ctypes.util import find_library
 from statistics import median
 
 import numpy as np
 
 from selkie.lower import atom_repack
+from . import cuda_libs
 
 
 _COL = "sm89_lop3_col4"
@@ -120,14 +120,10 @@ def _check(fn, *args):
 
 
 def _nvrtc():
-    for name in ("libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so.11.2",
-                 find_library("nvrtc")):
-        if name:
-            try:
-                return ct.CDLL(name)
-            except OSError:
-                pass
-    raise RuntimeError("NVRTC is unavailable")
+    try:
+        return cuda_libs.load_nvrtc()
+    except OSError as exc:
+        raise RuntimeError("NVRTC is unavailable") from exc
 
 
 def _image(rtc, source, arch):
@@ -175,7 +171,7 @@ class CudaRepackSession:
 
     def __enter__(self):
         try:
-            cu = self.cu = ct.CDLL("libcuda.so.1")
+            cu = self.cu = cuda_libs.load_cuda_driver()
             self.rtc = _nvrtc()
             _check(cu.cuInit, 0)
             dev, ctx = ct.c_int(), ct.c_void_p()
@@ -214,7 +210,7 @@ class CudaRepackSession:
         return self.functions[atom][inverse]
 
     def _allocate(self, pool, size, *, pinned=False):
-        ptr = ct.c_void_p()
+        ptr = ct.c_void_p() if pinned else ct.c_uint64()
         alloc, free = ((self.cu.cuMemAllocHost_v2, self.cu.cuMemFreeHost) if pinned else
                        (self.cu.cuMemAlloc_v2, self.cu.cuMemFree_v2))
         _check(alloc, ct.byref(ptr), ct.c_size_t(size))
@@ -241,13 +237,13 @@ class CudaRepackSession:
             src, dst = (self._allocate(pool, size) for _ in range(2))
             launch = self._launch(atom, inverse, n, g, src, dst)
             for a, offset in ((codes, 0), (meta, codes.nbytes)):
-                _check(self.cu.cuMemcpyHtoD_v2, ct.c_void_p(src.value + offset),
+                _check(self.cu.cuMemcpyHtoD_v2, ct.c_uint64(src.value + offset),
                        ct.c_void_p(a.ctypes.data), ct.c_size_t(a.nbytes))
             launch()
             result = np.empty_like(codes), np.empty_like(meta)
             for a, offset in zip(result, (0, codes.nbytes)):
                 _check(self.cu.cuMemcpyDtoH_v2, ct.c_void_p(a.ctypes.data),
-                       ct.c_void_p(dst.value + offset), ct.c_size_t(a.nbytes))
+                       ct.c_uint64(dst.value + offset), ct.c_size_t(a.nbytes))
             return result
 
 

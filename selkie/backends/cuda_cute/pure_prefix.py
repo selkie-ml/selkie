@@ -14,7 +14,7 @@ from selkie.lower import gqa_flash_decode as gqa
 from selkie.lower.prefix_tree import PrefixBand, PrefixTreeControlIO, PrefixTreePlan
 from . import cascade_v3, emit
 from .pure_prefix_kernels import compile_prefix_module
-from .pure_serve_engine import Episode, _P, _Z, _ceil, _check, _fast_layout
+from .pure_serve_engine import Episode, _Z, _ceil, _check, _fast_layout
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +41,7 @@ def _tokens(ids, vocab):
 
 
 def _copy(driver, dst, src, size):
-    _check(driver.lib.cuMemcpyDtoDAsync_v2, _P(dst), _P(src), _Z(size), driver.stream)
+    _check(driver.lib.cuMemcpyDtoDAsync_v2, ct.c_uint64(dst), ct.c_uint64(src), _Z(size), driver.stream)
 
 
 def _planes(base, stride, layer):

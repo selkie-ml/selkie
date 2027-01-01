@@ -3,6 +3,7 @@ from dataclasses import replace
 from hashlib import sha256
 import json
 import math
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -112,7 +113,8 @@ def manifest(key=KEY):
 def test_key_invalidation_and_cache_integrity(tmp_path):
     cache = ArtifactCache(tmp_path / "cache")
     path = cache.put(manifest(), PAYLOAD, key_obj=KEY)
-    assert path.stat().st_mode & 0o777 == 0o600 and path.parent.stat().st_mode & 0o777 == 0o700
+    if sys.platform != "win32":
+        assert path.stat().st_mode & 0o777 == 0o600 and path.parent.stat().st_mode & 0o777 == 0o700
     assert cache.load(KEY, digest()) == (manifest(), PAYLOAD)
     with LearnStore.open(KEY, root=cache.root) as store:
         assert store.reserve_comparison(D) == 1
@@ -219,7 +221,8 @@ def test_cache_binding_inventory_is_authoritative(tmp_path, inventory):
                   replace(experiment, schedule_digest=digest_json("other"))):
         assert fetch(replace(request, experiments=(other,))).candidates == ()
     path = next(tmp_path.rglob("*.bindings.json"))
-    assert path.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert path.stat().st_mode & 0o777 == 0o600
     data = json.loads(path.read_bytes())
     data["candidates"] = [] if inventory else [dict(context_digest=D, schedule_digest=experiment.schedule_digest,
                                                   artifact_digest=digest(request), executable=True)]

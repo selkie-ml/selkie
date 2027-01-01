@@ -647,14 +647,15 @@ def run_core_ir_shadow_parity(graph, inputs, *, model_name="graph", policy=Execu
 
 
 def run_live_cuda_stage_check(values):
-    """Optional FP64 square micro-kernel on the visible CUDA device, using RAM-only build files."""
+    """Optional FP64 square micro-kernel on the visible CUDA device, using private build files."""
     import ctypes as ct
     import os
     from pathlib import Path
     import subprocess
     import tempfile
 
-    from .nvcc_probe import _device_arch, load_ram_cdll, nvcc_path, ram_cuda_env
+    from . import cuda_libs
+    from .nvcc_probe import _device_arch, load_ram_cdll, nvcc_path, ram_cache_root, ram_cuda_env
 
     compiler = nvcc_path()
     if not compiler:
@@ -694,11 +695,11 @@ extern "C" int check(double *host, size_t n, char *name) {
     return err;
 }
 """
-    with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="shadow_") as tmp:
+    with tempfile.TemporaryDirectory(dir=ram_cache_root("shadow"), prefix="shadow_") as tmp:
         os.chmod(tmp, 0o700)
-        src, lib = Path(tmp, "stage.cu"), Path(tmp, "stage.so")
-        src.write_text(source)
-        result = subprocess.run([compiler, "-shared", "-Xcompiler", "-fPIC", "-arch=sm_" + arch[2:],
+        src, lib = Path(tmp, "stage.cu"), Path(tmp, "stage" + cuda_libs.dll_suffix())
+        src.write_text(cuda_libs.shared_source(source))
+        result = subprocess.run([compiler, *cuda_libs.shared_flags(), "-arch=sm_" + arch[2:],
                                  str(src), "-o", str(lib)], cwd=tmp, env=ram_cuda_env(tmp),
                                 capture_output=True, text=True, timeout=120)
         if result.returncode:
