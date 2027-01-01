@@ -11,6 +11,7 @@ from dataclasses import asdict, replace
 from hashlib import sha256
 import json
 import math
+from string import Template
 from typing import TYPE_CHECKING
 
 from selkie.dsl import SharedPrefixAttnTile
@@ -74,12 +75,50 @@ def lower_shared_prefix_attn_tile(tile: SharedPrefixAttnTile, *, arch: str, n_he
                     for name, grid in zip(_NAMES, grids)])
 
 
+def select_prefix_bound_splits(prefix_len: int, kv_heads: int, batch: int, *,
+                                target_ctas: int = 128, min_long_sk: int = 16,
+                                max_sk: int = 32, long_prefix_threshold: int = 16384) -> int:
+    """Size the split grid for the committed prefix."""
+    _positive(kv_heads, batch, target_ctas, min_long_sk, max_sk, long_prefix_threshold)
+    if type(prefix_len) is not int or prefix_len < 0 or not min_long_sk <= max_sk <= 32:
+        raise ValueError("invalid prefix length or split range")
+    floor = min_long_sk if prefix_len >= long_prefix_threshold else 1
+    return min(max_sk, max(floor, math.ceil(target_ctas / (kv_heads * batch))))
+
+
+def lower_prefix_bound_cascade(*, arch: str, n_heads: int, kv_heads: int, head_dim: int,
+                               committed_prefix_len: int, tail_and_cand_len: int,
+                               max_batch: int, max_verify_m: int,
+                               prefix_kv_splits: int | None = None, kv_tile: int = 64,
+                               strict_active_m: bool = True) -> dict:
+    """Bind shared committed KV to pass 0 and private tail plus candidates to pass 1."""
+    sk = prefix_kv_splits
+    if sk is None:
+        sk = select_prefix_bound_splits(committed_prefix_len, kv_heads, max_batch)
+    tile = SharedPrefixAttnTile("cascade", shared_only=False, kv_tile=kv_tile,
+                                prefix_kv_splits=sk, suffix_mode="stream_grouped_cascade")
+    dims = dict(n_heads=n_heads, kv_heads=kv_heads, head_dim=head_dim)
+    desc = lower_shared_prefix_attn_tile(
+        tile, arch=arch, **dims, max_prefix_len=committed_prefix_len,
+        max_suffix_len=tail_and_cand_len, max_batch=max_batch, max_verify_m=max_verify_m)
+    desc["kernels"] = desc["kernels"][:2]
+    for kernel in desc["kernels"]:
+        kernel["name"] += "_active_m"
+        kernel["fp32_entry"] = kernel["name"] + "_f32"
+    source = emit_cascade_prefix_attn_source(
+        arch, **dims, prefix_kv_splits=sk, q_macro=desc["q_macro"], kv_tile=kv_tile,
+        strict_active_m=strict_active_m)
+    desc.update(prefix_kv_splits=sk, source=source,
+                source_key="cascade-bound:" + sha256((arch + source).encode()).hexdigest())
+    return desc
+
+
 def lower_prefix_tree_plan(plan: PrefixTreePlan | None, *, arch: str,
                            control_io: PrefixTreeControlIO | None = None, kv_tile: int = 64,
                            abi: int | None = None, input_dtype: str | None = None,
                            q_dtype: str | None = None, output_dtype: str = "fp32",
                            exact_pv: bool | None = None, fast_p2: bool = True,
-                           sanitize_poison: bool | None = None) -> dict:
+                           sanitize_poison: bool | None = None, strict_active_m: bool = False) -> dict:
     """Bind a verified visit. The kernel slen includes candidates, S is the physical stride.
 
     Windowed kernels also take the int32 positions[B,M] after tree.
@@ -91,6 +130,8 @@ def lower_prefix_tree_plan(plan: PrefixTreePlan | None, *, arch: str,
     if (abi == 3 or getattr(plan, "abi_version", 2) >= 3 or input_dtype is not None
             or q_dtype is not None or output_dtype != "fp32" or exact_pv is not None
             or sanitize_poison is not None or not fast_p2):
+        if strict_active_m:
+            raise ValueError("strict_active_m is only supported on cascade v2 or prefix-bound lowering")
         from .cascade_v3 import lower_prefix_tree_plan_v3
         return lower_prefix_tree_plan_v3(
             plan, arch=arch, control_io=control_io, kv_tile=kv_tile,
@@ -143,7 +184,7 @@ def lower_prefix_tree_plan(plan: PrefixTreePlan | None, *, arch: str,
                                   for row in rows for m in range(plan.bucket_m))
     source = emit_cascade_prefix_attn_source(
         arch, **dims, prefix_kv_splits=plan.splits, q_macro=plan.q_macro, kv_tile=kv_tile,
-        window=plan.window, positions=desc.get("positions", ()))
+        window=plan.window, positions=desc.get("positions", ()), strict_active_m=strict_active_m)
     # Dynamic control values may change between launches of the same binary.
     static = {k: v for k, v in topology.items() if k != "positions"}
     binding = json.dumps([arch, static, desc["descriptor"]], sort_keys=True)
@@ -174,7 +215,7 @@ def cascade_prefix_attn_reference(q, prefix_k, prefix_v, suffix_k, suffix_v, *,
     def stream(b, rows):
         p = length(prefix_len, b, len(prefix_k))
         s = length(suffix_len, b, len(suffix_k[b]))
-        live = length(active_m, b, len(rows)) if ancestors is not None else len(rows)
+        live = length(active_m, b, len(rows))
         tree = max(0, s - live) if ancestors is not None else s
         span = max(0, p - canon_lo)
         cuts = [canon_lo + span*i//prefix_kv_splits for i in range(prefix_kv_splits + 1)]
@@ -215,7 +256,7 @@ def cascade_prefix_attn_reference(q, prefix_k, prefix_v, suffix_k, suffix_v, *,
 def emit_cascade_prefix_attn_source(arch: str, *, n_heads: int, kv_heads: int, head_dim: int,
                                     prefix_kv_splits: int, q_macro: int = 64, kv_tile: int = 64,
                                     block_threads: int = 128, window: int | None = None,
-                                    positions: tuple[int, ...] = ()) -> str:
+                                    positions: tuple[int, ...] = (), strict_active_m: bool = False) -> str:
     """Insert active_m after slen and, only for sliding windows, positions after tree.
 
     The legacy positions keyword is validated but never specializes the source.
@@ -257,10 +298,22 @@ extern "C" __global__ void {name}{tag}{suffix}(
     {engine}<{i}>(q,pk,pv,sk,sv,plen,slen,{live},tree,partial,out,B,M,P,S,lo,{pos});
 }}
 """)
-    return defines + _SOURCE + BF16_MMA + _TENSOR + ''.join(entries)
+    source = _SOURCE.substitute(
+        tree_guard="" if strict_active_m else "tree && ",
+        scalar_live="bool r_live = z/G%M < live_count(tree,active_m,z/(M*G),M);\n            " if strict_active_m else "",
+        scalar_header=("p[0]=!r_live ? 0.f : (mass[r]>0 ? peak[r] : __uint_as_float(0xff800000u));p[1]=r_live ? mass[r] : 0.f;"
+                       if strict_active_m else "p[0]=mass[r]>0 ? peak[r] : __uint_as_float(0xff800000u);p[1]=mass[r];"),
+        scalar_guard="r_live && " if strict_active_m else "")
+    tensor = _TENSOR.substitute(
+        load=_LIVE_QUERY if strict_active_m else
+        "copy16(queries+sector(r,i%L),z<end ? q+offset : q,z<end);",
+        header=_LIVE_HEADER if strict_active_m else
+        "dst[0]=mass[r]>0 ? peak[r] : empty; dst[1]=mass[r];",
+        guard="candidate[r]>=0 && " if strict_active_m else "")
+    return defines + source + BF16_MMA + tensor + ''.join(entries)
 
 
-_SOURCE = r"""
+_SOURCE = Template(r"""
 // Header-free for NVRTC. BF16 is represented by its high 16 IEEE bits.
 using Index = unsigned long long;
 constexpr int G=H/KV, C=D/32;
@@ -268,7 +321,7 @@ __device__ inline float read_scalar(unsigned short x) { return __uint_as_float(u
 __device__ inline float read_scalar(float x) { return x; }
 
 __device__ inline int live_count(const unsigned* tree,const int* active_m,int stream,int M) {
-    return tree && active_m ? min(M,max(0,active_m[stream])) : M;
+    return ${tree_guard}active_m ? min(M,max(0,active_m[stream])) : M;
 }
 
 // First visible key relative to the start of committed suffix history.
@@ -394,23 +447,29 @@ __device__ void cascade(const X* q,const X* pk,const X* pv,const X* sk,const X* 
         for(int r=0;r<R;r++) {
             int z=row[r];
             if(z<0) continue;
-            if(Pass==0) {
+            ${scalar_live}if(Pass==0) {
                 float* p=partial+((Index(kv)*SK+split)*rows+z)*(D+2);
-                if(!lane){p[0]=mass[r]>0 ? peak[r] : __uint_as_float(0xff800000u);p[1]=mass[r];}
+                if(!lane){${scalar_header}}
                 #pragma unroll
-                for(int c=0;c<C;c++) p[2+lane+c*32]=mass[r]>0 ? acc[r][c] : 0.f;
+                for(int c=0;c<C;c++) p[2+lane+c*32]=${scalar_guard}mass[r]>0 ? acc[r][c] : 0.f;
             } else {
                 Index base=(Index(z/G)*H+kv*G+z%G)*D+lane;
                 #pragma unroll
-                for(int c=0;c<C;c++) out[base+c*32]=mass[r]>0 ? acc[r][c]/mass[r] : 0.f;
+                for(int c=0;c<C;c++) out[base+c*32]=${scalar_guard}mass[r]>0 ? acc[r][c]/mass[r] : 0.f;
             }
         }
     }
 }
-"""
+""")
 
 
-_TENSOR = r"""
+_LIVE_QUERY = """bool q_live = z<end && (z/G%M) < live_count(tree,active_m,z/(M*G),M);
+            copy16(queries+sector(r,i%L), q_live ? q+offset : q, q_live);"""
+_LIVE_HEADER = """dst[0]=candidate[r]<0 ? 0.f : (mass[r]>0 ? peak[r] : empty);
+                    dst[1]=candidate[r]<0 ? 0.f : mass[r];"""
+
+
+_TENSOR = Template(r"""
 // [16,D] BF16 panels. Swizzle 16-byte sectors within 128-byte lines.
 // Lane groups of four own two output rows (g,g+8), two columns per octet.
 using BF = unsigned short;
@@ -453,7 +512,7 @@ __device__ __forceinline__ void tensor_cascade(const BF* q,const BF* pk,const BF
         for(int i=tid;i<stride*L;i+=blockDim.x) {
             int r=i/L, z=first+r;
             Index offset=(Index(z/G)*H+kv*G+z%G)*D+(i%L)*8;
-            copy16(queries+sector(r,i%L),z<end ? q+offset : q,z<end);
+            $load
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
         int z0=first+warp*16+g;
@@ -606,7 +665,7 @@ __device__ __forceinline__ void tensor_cascade(const BF* q,const BF* pk,const BF
             float factor=1.f;
             if constexpr(Pass==0) {
                 dst=partial+((Index(kv)*SK+split)*rows+z)*(D+2);
-                if(!j && f0==0) { dst[0]=mass[r]>0 ? peak[r] : empty; dst[1]=mass[r]; }
+                if(!j && f0==0) { $header }
                 dst+=2;
             } else {
                 dst=out+(Index(z/G)*H+kv*G+z%G)*D;
@@ -615,10 +674,10 @@ __device__ __forceinline__ void tensor_cascade(const BF* q,const BF* pk,const BF
             #pragma unroll
             for(int f=0;f<F;f++) {
                 if(poison[r]) acc[f][2*r]=acc[f][2*r+1]=__uint_as_float(0x7fc00000u);
-                *reinterpret_cast<float2*>(dst+8*(f0+f)+2*j)=mass[r]>0 ? make_float2(
+                *reinterpret_cast<float2*>(dst+8*(f0+f)+2*j)=${guard}mass[r]>0 ? make_float2(
                     factor*acc[f][2*r],factor*acc[f][2*r+1]) : make_float2(0.f,0.f);
             }
         }
     }
 }
-"""
+""")
