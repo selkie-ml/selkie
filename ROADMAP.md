@@ -1,0 +1,40 @@
+# Selkie roadmap
+
+## Strategic Spine — The 4-Move Causal Compiler Architecture (Core Priority)
+
+### Move 1 — Compositional Semantic Core IR
+
+Replace the closed vocabulary of fixed LLM macro-ops and the requirement for static extents with a small intermediate representation (IR) closed under differentiation. Its primitives cover indexed contractions, semiring elementwise operations, associative scans, ragged gather/scatter, structured control flow and symbolic dependent shapes. Compose new model families, including SSMs, DiTs, ragged MoE and adaptive-depth or tree graphs, without writing O(K × B) implementations for K operations across B backends.
+
+### Move 2 — Executable Refinement & End-to-End Compiler Ownership
+
+Unify the analytical planner and handwritten backend engines by lowering every deployed plan through one IR for layouts, tiles and asynchronous pipelines. Hand-tuned native kernels can implement a plan only through explicit, machine-checked realization contracts.
+
+### Move 3 — Uncertainty- & Regret-Guided Physics Selection (Constrained by Compositional Correctness)
+
+Use partial identification to bound plausible costs when the evidence cannot distinguish schedules. Feed live backend compiler diagnostics (register use, spills, occupancy and VMEM) and hardware counters into physics-guided selection. Track realized decision regret against the best feasible alternative. Constrain selection with compositional, end-to-end proofs of numerical error and margin-aware correctness. Isolated empirical samples cannot establish those guarantees.
+
+### Move 4 — Staged Dynamic Resource Ownership
+
+Keep tile invariants static and manage resource ownership at runtime. Use block tables to virtualize KV and SSM arenas, copy-on-write radix pools to share prefixes and ragged execution to handle variable lengths. This separation is a prerequisite for dynamic multi-request serving and irregular training.
+
+Selkie orders work by dependency. Graph semantics define what the compiler can lower, realization contracts define which schedules it can check, and verified tiles provide the basis for dynamic execution. Each move lands incrementally, preserving existing static isolation checks, explicit backend boundaries and current `v0.3.x` serving and planning workflows. Experimental learning (`--learn` / `selkie tune`) stays off by default.
+
+## Active Near-Term Capabilities Feeding the Spine (`v0.3.x` → `v0.4`)
+
+- **Unified optimal hardware utilization & kink-free Pareto compilation.** Implement barrier-drain-aware split-K, transposed-operand MMA and exact centered dequantization.
+- **Opt-in fast local hardware learning mode.** Keep `--learn` / `selkie tune` off by default. Make evidence caching order-invariant, prevent roof-probe transfer from poisoning local evidence and require anytime-valid monotonic promotion.
+- **General contraction register-tile prologue/epilogue fusion.** Transform inputs and outputs in registers to avoid materializing intermediate tensors.
+- **Shared-prefix cascade attention & bitmasked speculative-tree factoring.** Reuse attention over shared prefixes and encode branch visibility with bitmasks.
+- **I/O-optimal red-blue pebble selective rematerialization.** Choose which activations to recompute on training graphs to minimize data movement within a memory budget.
+- **Bounded e-graph algebraic rewrite discovery.** Search equivalent expressions under two-tier numerical error budgets.
+- **Deep CPU & SIMD/SME2/LUT optimization.** Target matrix extensions, zero-multiply low-bit table lookup, dynamic sparsity and cache-aware streaming.
+- **Formal correctness proof infrastructure.** Require proof-carrying rewrites and layout bijections, static floating-point and quantization error bounds, and static verification of kernel race freedom, uniformity and bounds.
+
+## Explicitly Scoped Out Until the Core Spine Is Solid (Deliberate Non-Goals for Now)
+
+- **General multi-node distributed SPMD compilation.** Mesh compilers that coordinate collectives and compute across nodes for tensor, pipeline and expert parallelism (TP/PP/EP) over RDMA.
+- **Multi-tenant cloud HTTP serving orchestration.** Fleet-scale disaggregated prefill/decode pools and cloud request routers.
+- **Turnkey general training engine.** Arbitrary caller-owned distributed optimizer loops, global clipping and transactional checkpointing.
+
+Adding these systems before Moves 1–4 land would multiply backend execution stacks that bypass the compiler. Once the four moves are in place, each system can compose the same graph semantics, execution contracts, correctness guarantees and resource management without a separate engine.

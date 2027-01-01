@@ -122,6 +122,12 @@ graph = build_model_spec("small_demo", registry=registry)
 costs = registry.get_cost_profile("demo")
 ```
 
+## Roadmap
+
+Selkie’s four compiler priorities are a compositional semantic IR, a single lowering path from plan to execution, regret-guided hardware selection under correctness proofs, and dynamic resource ownership. Near-term work (`v0.3.x` → `v0.4`) includes fusion, CPU optimization, opt-in hardware learning and formal verification. Multi-node SPMD, cloud serving orchestration and a turnkey training engine depend on that foundation.
+
+See [ROADMAP.md](ROADMAP.md) for the full plan or read it at [selkie-ml.org/docs.html#roadmap](https://selkie-ml.org/docs.html#roadmap).
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [CLA.md](CLA.md). Copyright 2026 Solomon Matthews. Licensed under [Apache-2.0](LICENSE).
