@@ -1038,7 +1038,7 @@ def test_real_graph_lifetime_and_traffic(experts, codec, head_bf16, monkeypatch)
                 self.pos = p[3]
                 if not self.live:
                     self.values[self.pos] += 1
-            if op == "qk_norm_rope_kv_bf16":
+            if op in ("qk_norm_rope_kv_bf16", "qk_norm_rope_kv_table_bf16"):
                 assert bool(p[7]) == self.live
                 assert d[:2] == ([4, 1] if self.live else [4, 32])
 
@@ -1086,7 +1086,7 @@ def test_real_graph_lifetime_and_traffic(experts, codec, head_bf16, monkeypatch)
         assert ("q4_g64_mfma_gemm" in ops) == (codec == "q4_g64")
         assert "dequantize_q4_g64_to_bf16" not in ops
         assert ("quantize_bf16_to_q4_g64" in ops) == (codec == "q4_g64")
-        assert ("moe_bf16_decode" in ops) == bool(experts)
+        assert ("moe_bf16_decode" in ops or "moe_bf16_grouped" in ops) == bool(experts)
         assert ("q4_g64_gemv_dual" in ops) == (not experts and codec == "q4_g64")
         assert ("bf16_gemv_gate_up_silu" in ops) == (not experts and codec == "bf16")
         qkv = "q4_g64_gemv_qkv" if codec == "q4_g64" else "bf16_gemv_qkv"
@@ -1210,7 +1210,7 @@ def test_pass5_session_storage_and_dispatch(batch, pad, monkeypatch):
             path = "gemv" if vector else "mfma"
             assert f"q4_g64_{path}_qkv" in names and f"q4_g64_{path}_dual" in names
             partial = [(p, d) for op, p, d, *_ in calls if op == "q4_g64_mfma_split"]
-            assert [d[7] for _, d in partial] == ([4, 8] if large else [])
+            assert [d[7] for _, d in partial] == ([4, 8] if batch == 16 else [])
             for p, d in partial:
                 assert d[3:6] == [2, 1, 1] and spans[p[6]] >= 4 * batch * c.d * d[7]
         fused = [d for op, _, d, *_ in calls if op == "q4_g64_mfma_gemm"]
@@ -1224,7 +1224,7 @@ def test_pass5_session_storage_and_dispatch(batch, pad, monkeypatch):
             assert split4 == []
         else:
             assert not split4 and not gemv and fused[-1] == [batch, c.vocab, c.d, 2, 0, 0, 0]
-            assert len(fused) == (8 if prefill else 1 if large else 3)
+            assert len(fused) == (8 if prefill else 1 if batch == 16 else 3)
         if prefill:
             assert [d[5] for d in fused[:7]] == [0, 0, 0, 1, 0, 0, 1]
     if vector:
@@ -1550,7 +1550,8 @@ def test_q4_gfx942_private_segment(tmp_path):
         descriptors = re.findall(
             r"\.amdhsa_kernel\s+(\S*(?:q4_g64_mfma_|q4_split_reduce|bf16_mfma_gemm_smallm|"
             r"q4_g64_gemv_(?:dual_|qkv_)?m4|q4_m4_split_reduce|bf16_gemv_m4|bf16_gemv_vec|"
-            r"q4_vec_2col|q4_vec_v2|moe_stream_v2|expertsI|gqa_prefill_attn_bf16|"
+            r"q4_vec_2col|q4_vec_v2|moe_stream_v2|expertsI|experts_grouped_mfma|"
+            r"experts_grouped_vec|moe_group_build|rotate_table|gqa_prefill_attn_bf16|"
             r"transformer\d+attn_(?:split|reduce)|gqa_cta_split|norm_vec|silu_mul_vec|"
             r"router_scores|router_select|dequantize_q4_g64_to_bf16_vec)\S*)\s+(.*?)\.end_amdhsa_kernel",
             output.read_text(), re.DOTALL,
@@ -1560,7 +1561,9 @@ def test_q4_gfx942_private_segment(tmp_path):
     assert sum("q4_g64_mfma_dual" in name for name, _ in descriptors) == 2
     assert sum("bf16_mfma_gemm_smallm" in name for name, _ in descriptors) == 3
     assert sum("attn_split_v2" in name for name, _ in descriptors) == 3
-    for kernel in ("gqa_cta_split", "gqa_prefill_attn_bf16", "attn_reduce"):
+    for kernel in ("gqa_cta_split", "gqa_prefill_attn_bf16", "attn_reduce",
+                   "moe_group_build", "rotate_table", "experts_grouped_mfma",
+                   "experts_grouped_vec"):
         assert any(kernel in name for name, _ in descriptors)
     for kernel, count in (("q4_g64_gemv_m4", 8), ("q4_g64_gemv_m4_flat", 8), ("q4_g64_gemv_dual_m4", 6),
                           ("q4_g64_gemv_qkv_m4", 6), ("bf16_gemv_m4", 1), ("q4_m4_split_reduce", 1)):
@@ -1932,7 +1935,8 @@ int main(int argc, char **argv) {
         }
     }
     assert(q4_tile_hint(16,4096,0) == 16 && q4_tile_hint(16,12288,0) == 32);
-    assert(q4_tile_hint(64,4096,0) == 64 && q4_tile_hint(128,4096,0) == 128);
+    assert(q4_tile_hint(64,4096,0) == 16 && q4_tile_hint(64,12288,0) == 32);
+    assert(q4_tile_hint(65,4096,0) == 64 && q4_tile_hint(128,4096,0) == 128);
     d[3] = 1;
     for (int m : {1,4,8,15,16,64,65536}) for (int out : {0,1}) {
         d[0] = m;

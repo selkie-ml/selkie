@@ -2814,8 +2814,16 @@ int launch_q4_vec(hipStream_t stream, const A *x, Packed<S> w, Packed<S> w2, voi
                   const void *res, int m, int n, int k, bool bf16) {
     if constexpr (Fast) {
         if (m == 1) {
-            RUN((q4_vec_2col<1, Dual, Interleaved, A, S>), blocks(n, 8), 256,
-                x, w, w2, out, res, m, n, k, bf16);
+            const char *one_col = !Dual && n <= 4096 && !(n % 4) && k >= 4096
+                                      ? std::getenv("GFX942_Q4_M1_1COL")
+                                      : nullptr;
+            if (one_col && one_col[0] == '1') {
+                RUN((q4_vec_v2<1, Dual, Interleaved, A, S, true>), blocks(n, 4), 256,
+                    x, w, w2, out, res, m, n, k, bf16);
+            } else {
+                RUN((q4_vec_2col<1, Dual, Interleaved, A, S>), blocks(n, 8), 256,
+                    x, w, w2, out, res, m, n, k, bf16);
+            }
         } else {
             RUN((q4_vec_v2<4, Dual, Interleaved, A, S, true>), dim3(blocks(n, 4), blocks(m, 4)), 256,
                 x, w, w2, out, res, m, n, k, bf16);
@@ -2892,7 +2900,9 @@ int launch_q4_bf16(hipStream_t stream, void **p, const int *d, M4Mode mode = M4M
 
 inline int q4_tile_hint(int m, int n, int hint) {
     if (hint) return hint;
-    if (m < 64) return n <= 4096 ? 16 : 32;
+    // Prefer 4x BM16 direct-packed tiles (zero B-LDS, BK=512/256, 4x CTAs)
+    // through M=64 to saturate all 304 CUs without BM64's 64-stage K-loop.
+    if (m <= 64) return n <= 4096 ? 16 : 32;
     if (m >= 128 && n >= 128) return 128;
     return n >= 16384 ? 6464 : n > 4096 ? 6432 : 64;
 }
@@ -3136,7 +3146,7 @@ int dispatch(const char *op, hipStream_t stream, void **p, const int *d, const f
         auto bf = [p](int j) { return static_cast<uint16_t *>(p[j]); };
         auto x = static_cast<uint4 *>(p[0]);
         unsigned tiles = (size_t(nq) + size_t(2)*nk) / 16;
-        if (m < 64) {
+        if (m <= 64) {
             RUN((q4_g64_mfma_qkv<16>), dim3(tiles, blocks(m,16)), 256, x, panel(1), panel(3),
                 panel(5), bf(7), bf(8), bf(9), m, nq, nk, k);
         } else {
@@ -3229,7 +3239,7 @@ int dispatch(const char *op, hipStream_t stream, void **p, const int *d, const f
                 auto x = static_cast<uint4 *>(p[0]);
                 auto g = packed<__half>(p+1), u = packed<__half>(p+4);
                 auto out = static_cast<uint16_t *>(p[7]);
-                if (d[0] < 64) {
+                if (d[0] <= 64) {
                     RUN((q4_g64_mfma_dual<16>), dim3(blocks(d[1],32), blocks(d[0],16)), 256,
                         x, g, u, out, d[0], d[1], d[2]);
                 } else {
@@ -3283,7 +3293,8 @@ int dispatch(const char *op, hipStream_t stream, void **p, const int *d, const f
         return delta<Width>(stream, p, d, is("deltanet_verify"), is("deltanet_commit_prefix"));
     if constexpr (Vec) {
         if ((is("embed_bf16") && d[0] > 65535) ||
-            (is("qk_norm_rope_kv_bf16") && int64_t(d[0]) * d[1] > 65535))
+            ((is("qk_norm_rope_kv_bf16") || is("qk_norm_rope_kv_table_bf16")) &&
+             int64_t(d[0]) * d[1] > 65535))
             return launch_transformer<true, Vec>(op, stream, p, d, f);
     }
     int status = launch_transformer<false, Vec>(op, stream, p, d, f);

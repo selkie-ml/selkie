@@ -441,6 +441,30 @@ class Weights:
                 self.layers.append(layer)
 
 
+MI300X_CUS = 304
+
+
+def q4_decode_unsplit_blocks(m: int, n: int) -> int:
+    """Grid CTA count for Wave 66A's 4xBM16 direct-packed Q4 decode schedule."""
+    bn = 16 if n <= 4096 else 32
+    return ((m + 15) // 16) * ((n + bn - 1) // bn)
+
+
+def moe_group_workspace_bytes(routes: int, experts: int) -> int:
+    """16-byte aligned scratch size for batch-global grouped MoE routing & tiles."""
+    if routes < 1 or experts < 1 or experts > 128:
+        raise ValueError("invalid MoE grouping shape")
+    max_tiles = min(routes, experts + 1 + routes // 16)
+    total_ints = (
+        ((experts + 1 + 3) & ~3)
+        + ((experts + 2 + 3) & ~3)
+        + ((routes + 3) & ~3)
+        + 4
+        + max_tiles * 4
+    )
+    return total_ints * 4
+
+
 class Session:
     """A fixed batch and cache capacity. Decode reads the current position from device RAM."""
 
@@ -507,12 +531,32 @@ class Session:
                 self.m4_splits = int(override)
             if self.m4_splits and self.m4_splits > 1 and c.d <= 4096:
                 self.q4_partial = alloc(4 * self.m4_splits * batch * c.d)
-        if weights.variant == 2 and weights.q4 and 16 <= batch <= 64:
-            self.q4_partial = alloc(4 * 8 * batch * c.d)
+        if weights.variant == 2 and weights.q4 and 16 <= batch <= 64 and not c.experts:
+            if q4_decode_unsplit_blocks(batch, c.d) < MI300X_CUS:
+                self.q4_partial = alloc(4 * 8 * batch * c.d)
+        self.rope_cos = self.rope_sin = None
+        if weights.variant == 2 and c.hd == 128 and hasattr(driver, "write"):
+            # Match transformer.hip's FP32 powf/phase precision (see selkie/rope.py:106).
+            inv_freq = np.power(
+                np.float32(c.theta),
+                -np.arange(64, dtype=np.float32) / np.float32(64.0),
+            ).astype(np.float32)
+            angles = np.arange(self.capacity, dtype=np.float32)[:, None] * inv_freq[None, :]
+            cos_tab = np.cos(angles).astype(np.float32)
+            sin_tab = np.sin(angles).astype(np.float32)
+            self.rope_cos = alloc(cos_tab.nbytes)
+            self.rope_sin = alloc(sin_tab.nbytes)
+            driver.write(self.rope_cos, cos_tab)
+            driver.write(self.rope_sin, sin_tab)
         self.router_logits = None
+        self.moe_work = None
+        self.moe_work_bytes = 0
         if c.experts:
             if weights.variant == 2:
                 self.router_logits = alloc(4 * rows * c.experts)
+                if weights.q4:
+                    self.moe_work_bytes = moe_group_workspace_bytes(rows * c.top, c.experts)
+                    self.moe_work = alloc(self.moe_work_bytes)
             self.ids, self.probs = (alloc(4 * rows * c.top) for _ in range(2))
             self.active = alloc(2 * rows * c.top * c.f)
             self.partial = alloc(4 * rows * c.top * c.d)
@@ -570,9 +614,10 @@ class Session:
                         and k >= 4096 and k % (64 * self.m4_splits) == 0):
                     kernel = "q4_g64_gemv_m4_split"
             elif (not fused and phase == "decode" and self.q4_partial
-                  and n == self.w.shape.d and k % 256 == 0):
+                  and n == self.w.shape.d and k % 256 == 0
+                  and q4_decode_unsplit_blocks(m, n) < MI300X_CUS):
                 kernel = "q4_g64_mfma_split"
-            tile = (16 if m < 64 else 64) if mfma else 1
+            tile = (16 if m <= 64 else 64) if mfma else 1
             options = []
             if fused or mfma or force_vec or m < 64:
                 options.append(direct_packed(kernel, tile_m=tile, **storage))
@@ -628,7 +673,7 @@ class Session:
             self.op(
                 choice.kernel_key,
                 [x, w, meta, None, y, residual, self.q4_partial],
-                [rows, n, k, 2, *flags, 6432 if rows == 64 else 32, splits],
+                [rows, n, k, 2, *flags, 6432 if rows > 64 else 32, splits],
             )
             return
         if meta and choice.kernel_key == "q4_g64_mfma_gemm":
@@ -683,8 +728,9 @@ class Session:
             kc = self.cache + i * 2 * self.cache_stride
             vc = kc + self.cache_stride
             self.op(
-                "qk_norm_rope_kv_bf16",
-                [self.q, self.k, self.v, layer["qw"], layer["kw"], kc, vc, pos],
+                "qk_norm_rope_kv_table_bf16" if self.rope_cos is not None else "qk_norm_rope_kv_bf16",
+                [self.q, self.k, self.v, layer["qw"], layer["kw"], kc, vc, pos]
+                + ([self.rope_cos, self.rope_sin] if self.rope_cos is not None else []),
                 attn_dims,
                 [c.theta, c.eps],
             )
@@ -711,25 +757,28 @@ class Session:
                     ],
                     [m, c.experts, c.top, c.d, 1, self.capacity, i],
                 )
-                self.op(
-                    "moe_bf16_decode",
-                    [
-                        self.norm,
-                        self.ids,
-                        self.probs,
-                        gate.data,
-                        up.data,
-                        down.data,
-                        self.active,
-                        self.partial,
-                        self.x,
-                        self.mid,
-                        gate.meta,
-                        up.meta,
-                        down.meta,
-                    ],
-                    [m, c.experts, c.top, c.d, c.f, int(self.w.q4)],
-                )
+                moe_ptrs = [
+                    self.norm,
+                    self.ids,
+                    self.probs,
+                    gate.data,
+                    up.data,
+                    down.data,
+                    self.active,
+                    self.partial,
+                    self.x,
+                    self.mid,
+                    gate.meta,
+                    up.meta,
+                    down.meta,
+                ]
+                moe_dims = [m, c.experts, c.top, c.d, c.f, int(self.w.q4)]
+                if self.moe_work is not None:
+                    moe_ptrs.append(self.moe_work)
+                    moe_dims = [m, c.experts, c.top, c.d, c.f, 2, self.moe_work_bytes]
+                    self.op("moe_bf16_grouped", moe_ptrs, moe_dims)
+                else:
+                    self.op("moe_bf16_decode", moe_ptrs, moe_dims)
             else:
                 if self.w.q4 and self._dual_q4(m, prefill):
                     self.op(
