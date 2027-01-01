@@ -564,8 +564,8 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
     """
     m, width = x.shape
     count = len(banks)
-    if type(dma_slots) is not int or dma_slots not in (2, 3, 4):
-        raise ValueError("dma_slots must be 2, 3 or 4")
+    if type(dma_slots) is not int or dma_slots not in (2, 3, 4, 5, 6):
+        raise ValueError("dma_slots must be in 2..6")
     if (count not in (1, 2, 3) or not 0 < m <= 64 or not jnp.issubdtype(x.dtype, jnp.floating)
             or any(a.ndim != 5 for a in banks) or type(tile_k) is not int
             or tile_k <= 0 or tile_k % 128):
@@ -638,7 +638,7 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
             return pltpu.make_async_copy(weights[stage].at[li[0], j, p], buf.at[slot], sem.at[slot])
 
         def slot(seq):
-            return lax.rem(seq, jnp.int32(3)) if dma_slots == 3 else seq & (dma_slots-1)
+            return seq & (dma_slots-1) if dma_slots in (2, 4) else lax.rem(seq, jnp.int32(dma_slots))
 
         def start(stage, seq):
             nt, kt = banks[stage].shape[1:3]

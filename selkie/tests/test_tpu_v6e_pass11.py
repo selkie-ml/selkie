@@ -133,9 +133,9 @@ def test_ring(hidden, tk):
     gate, up = j.split(project(dec.rms_norm(residual, j.ones(256), 1e-5), banks[1]), 2, axis=-1)
     ref = run(2)
     check(ref, residual + project(jax.nn.silu(gate)*up, banks[2]))
-    for slots in (3, 4):
+    for slots in (3, 4, 5, 6):
         check(run(slots), ref, 1e-6)
-    for slots in (True, 2., 1, 5):
+    for slots in (True, 2., 1, 7):
         with pytest.raises(ValueError, match="dma_slots"):
             run(slots)
 
