@@ -98,6 +98,19 @@ def test_b1_attention_splits_match_launch():
             launch = next(c.args for c in d.launch.call_args_list if c.args[0] == "attention_decode_fast")
             assert ep.dispatch["qkv"].attn_splits == 8
             assert ep.attention_splits == launch[-1][-1] == 5
+        d.launch.reset_mock()
+    with ExitStack() as stack:
+        d = BatchDriver(stack)
+        d.sm_count, d.kernel_profile, d.pair_packed = 58, "p48_l4", True
+        d.sync, d.launch, d.wipe = Mock(), Mock(), Mock()
+        d.alloc = Mock(return_value=0x10000)
+        with closing(native.BatchEpisode(d, cfg, weights, 64, 1, 37, 32, kv_splits=1,
+                                         attn_splits_override={1: 16})) as ep:
+            d.launch.reset_mock()
+            ep._record()
+            launch = next(c.args for c in d.launch.call_args_list if c.args[0] == "attention_decode_gqa_db")
+            assert ep.dispatch["qkv"].attn_splits == 1
+            assert ep.attention_splits == launch[-1][-1] == 1
 
 
 _BATCHES = (1, 2, 3, 4, 6, 8, 12, 16, 32, 64)

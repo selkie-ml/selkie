@@ -499,7 +499,7 @@ def test_serial_k_floor_uses_longest_partition():
 
 
 @pytest.mark.parametrize("issue", [None, 0., .5])
-def test_overlay_keeps_single_active_partition_merge(issue):
+def test_overlay_retains_single_split_merge(issue):
     target = cs.get_target_descriptor("l4_sm89")
     spec = replace(SPEC, k=32)
     vector = ContractionSchedule(VEC, 4, 64, 32, 2, 4)
