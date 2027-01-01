@@ -856,6 +856,10 @@ def test_tpu_profile_compatibility():
         original = asdict(profile)
         del original["tpu"]
         del original["hw"]
+        for field in ("direct_launch_us", "rw_turnaround_us_per_gb",
+                      "direct_serial_drain_us", "graphed_serial_drain_us"):
+            if original[field] is None:
+                del original[field]
         assert profile.ltw_enabled and profile.to_dict() == json.loads(json.dumps(original))
         assert TargetProfile.from_dict(profile.to_dict()) == profile
     for profile in TPU_HARDWARE_PROFILES.values():

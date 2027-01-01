@@ -891,7 +891,9 @@ class Qwen4NativeEpisode:
         c = engine.config
         self._ple_token_hist = (np.full((1, c.ngram_size-1), c.eos, np.int64)
                                 if "ple_embed_in" in bundle.slot_ids else None)
-        self.session = _open_with_ple(engine.weights.ple_table, lease.__enter__)
+        # Generic Metal4ModelEpisode also uses this lease, without Qwen4 weights.
+        self._ple_table = engine.weights.ple_table if self._ple_token_hist is not None else None
+        self.session = _open_with_ple(self._ple_table, lease.__enter__)
 
     @property
     def closed(self):
@@ -923,8 +925,8 @@ class Qwen4NativeEpisode:
             try:
                 self._lease.__exit__(None, None, None)
             finally:
-                if self.engine.weights.ple_table is not None:
-                    self.engine.weights.ple_table.release()
+                if self._ple_table is not None:
+                    self._ple_table.release()
         return self.wipe_receipt
 
     @contextmanager
@@ -1027,7 +1029,7 @@ class Qwen4NativeEpisode:
         upcoming = key(*anticipate) if anticipate is not None else None
         hist = self._ple_token_hist
         if hist is not None and kind in ("target_ar", "target_verify", "target_vacr"):
-            table = self.engine.weights.ple_table
+            table = self._ple_table
             m = rcb.active_M
             ids, _ = table.hash([rcb.tokens[:m]], hist, rcb.anc[:m])
             staging = table.lookup_bf16_bits(ids)

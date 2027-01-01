@@ -24,6 +24,7 @@ from selkie.lower.counter_guided import (
     CounterGuidedRewriteLoop, RewriteRuleId as Rule, diagnose_rewrites, verify_and_accept_rewrite,
 )
 from selkie.lower.execution_plan import make_rcb
+from selkie.runtime.learn_calibration import resolve_physical_ceilings
 from selkie.sim import MultiStreamSpec, SelkieSim
 from selkie.target import SYNTHETIC_M5U_PROFILE as M5, TPU_HARDWARE_PROFILES
 
@@ -124,8 +125,9 @@ def test_mirage_graph_and_local_working_sets(cold):
 
 
 def test_compulsory_bandwidth_without_cache_counters(cold):
-    peak = M5.knowledge.memory.main_level().rw_gbs
-    limit = int(1.05 * peak * 1000 * 1000)
+    ceilings = resolve_physical_ceilings(M5)
+    assert ceilings.dram_read_gbs == ceilings.dram_write_gbs == 1111.552
+    limit = round(1.03 * ceilings.dram_read_gbs * 1000 * 1000)
     r = replace(cold, gpu_us=1000, cache_hit_pct=None, compulsory_read_bytes=limit - 1,
                 compulsory_write_bytes=1)
     assert not detect_hot_cache_mirage(r, M5).is_mirage

@@ -357,13 +357,14 @@ def test_stage_timestamp_pipeline_and_tick_conversion():
                                        dynamic_threadgroup_memory_length=512)
     assert validate_counter_batch([sample], expected_sku=METAL).accepted
     diagnostic(metal.stage_timestamp_to_counter_sample(
-        sku=METAL, **IDS, start_ticks=0, end_ticks=1, tick_freq_hz=1e6, diagnostic_only=True))
+        sku=METAL, **IDS, start_ticks=1, end_ticks=2, tick_freq_hz=1e6, diagnostic_only=True))
 
 
-@pytest.mark.parametrize("end,freq", [(0, 1), (-1, 1), (1, 0), (1, float("inf")), (1, float("nan"))])
-def test_stage_timestamp_invalid(end, freq):
+@pytest.mark.parametrize("start,end,freq", [
+    (0, 1, 1), (1, 1, 1), (1, 0, 1), (1, 2, 0), (1, 2, float("inf")), (1, 2, float("nan"))])
+def test_stage_timestamp_invalid(start, end, freq):
     with pytest.raises(ValueError):
-        metal.stage_timestamp_to_counter_sample(sku=METAL, **IDS, start_ticks=0, end_ticks=end,
+        metal.stage_timestamp_to_counter_sample(sku=METAL, **IDS, start_ticks=start, end_ticks=end,
                                                 tick_freq_hz=freq)
 
 

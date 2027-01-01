@@ -311,7 +311,9 @@ def test_joint_split_and_tile(name, attention, gemm):
     query = hw_solver.WorkloadQuery(M=8, N=1024, K=4096, allowed_dtypes=("bf16",))
     best = hw_solver.solve_hardware_plan(profile, query)
     assert (best.tile_n, best.split_k) == (64, 8)
-    assert best.estimated_op_us == pytest.approx(gemm, abs=.001)
+    dispatch = query.layers * query.ops_per_layer * profile.knowledge.sync.eager_dispatch_us
+    assert not best.use_graph and dict(best.rationale)["dispatch_us"] == pytest.approx(dispatch)
+    assert best.estimated_op_us == pytest.approx(gemm + dispatch, abs=.001)
     assert all(ok for _, ok in hw_solver.check_hardware_guardrails(profile.knowledge, best, query))
 
 

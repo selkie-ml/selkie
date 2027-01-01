@@ -111,6 +111,8 @@ def test_general_planning_and_non_apple_optimization(monkeypatch):
     spec = selkie.qwen3_30b_a3b(max_len=2048)
     cuda = nvidia_profile_from_table("l4_24gb_sm89")
     assert selkie.optimize(spec, cuda).best.flash_splits == optimizer.load_v4(cuda, spec.name).flash_splits
+    # Exercise the probe fallback without auto-calibrating the test host.
+    monkeypatch.setattr(optimizer, "_resolve_calibration", lambda target, mode, strict: (target, None))
     monkeypatch.setattr(optimizer, "probe", lambda _: tpu)
     assert optimizer.optimize(spec, "auto").best.backend == "tpu_pallas"
 
@@ -510,7 +512,10 @@ def test_cross_silicon_divergent_optimal_plans():
     assert "bf16" in t4.rejected_emulated
     assert t4.b_dtype == "fp16" and t4.staging_mode == "sram_staged_padded"
     assert (t4.pad_bytes, t4.swizzle_group, t4.ilp) == (16, 8, 4)
-    assert t4.use_graph and not t4.use_pdl and t4.sync_mode != "ltw_slab"
+    assert not t4.use_graph and not t4.use_pdl and t4.sync_mode != "ltw_slab"
+    assert dict(t4.rationale)["graph_saved_us"] < 0
+    amortized = solve_hardware_plan(T4, replace(PREFILL, layers=8))
+    assert amortized.use_graph and dict(amortized.rationale)["graph_saved_us"] > 0
     assert plans["tesla_t4_sm75"].sync_mode == "two_stage"
     # The fast INT8 panel path requires prepacking, even at small M.
     assert solve_hardware_plan(T4, replace(UNFUSED, M=64, packing="prepacked")).b_dtype == "s8"

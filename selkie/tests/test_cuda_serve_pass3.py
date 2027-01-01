@@ -405,7 +405,9 @@ def test_nvrtc_registration(major, minor, target):
     cfg, _ = _model()
     d = object.__new__(native.Driver)
     d.compute_major, d.compute_minor, d.functions = major, minor, {}
+    d.max_smem_per_block_optin = kernels.tc_gqa_smem_bytes(4)
     d.lib = SimpleNamespace(cuModuleLoadData=lambda *args: 0, cuModuleUnload=lambda *args: 0,
+                            cuFuncSetAttribute=Mock(return_value=0),
                             cuModuleGetFunction=lambda *args: 0)
 
     def create(prog, source, *args):
@@ -431,6 +433,7 @@ def test_nvrtc_registration(major, minor, target):
     with ExitStack() as d.stack, patch.object(native, "_library", return_value=rtc):
         d.load_kernels(cfg, False, kernel_profile="p3")
         assert set(d.functions) == set(native._KERNELS)
+        assert d.lib.cuFuncSetAttribute.call_count == len(kernels.TC_GQA_G_TIERS)
         assert d.pair_packed
 
 

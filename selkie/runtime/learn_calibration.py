@@ -3,15 +3,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
-from functools import lru_cache
 import math
 from statistics import mean, median
 import time
 
 import numpy as np
 
-from ..counters import _record_failures, timing_quality, update_cusum_drift
-from ..hw_catalog import exact_dram_ceiling
+from ..counters import _record_failures, counter_dram_ceiling, timing_quality, update_cusum_drift
 from ..learn_math import check_digest, digest_json
 from ..target import CusumDriftState, TargetProfile, directional_memory_us, replace_profile_consistent
 from .learn_artifacts import physical_roof_plan
@@ -46,11 +44,6 @@ def v2_topology_digest(device, *, parent_uuid=None, mig_uuid=None, partition_pro
         clock_policy=clock_policy, power_limit_bucket=power_limit_bucket))
 
 
-@lru_cache(128)
-def _catalog(sku, partition):
-    return exact_dram_ceiling(sku, partition)
-
-
 def resolve_physical_ceilings(profile, *, identity=None, sku=None, device_ceilings=None) -> PhysicalCeilings:
     topo = v2_topology_digest(identity.profile if identity else profile)
     if device_ceilings is not None:
@@ -59,7 +52,7 @@ def resolve_physical_ceilings(profile, *, identity=None, sku=None, device_ceilin
             raise ValueError("unverified device ceiling")
         return device_ceilings
     name = sku if isinstance(sku, str) else profile.key.sku
-    read, write, source = _catalog(name, profile.key.partition)
+    read, write, source = counter_dram_ceiling(name, profile.key.partition)
     return PhysicalCeilings(read, write, source, topo, digest_json((name, read, write, source)))
 
 

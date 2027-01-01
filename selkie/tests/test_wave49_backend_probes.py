@@ -38,16 +38,24 @@ def test_roof_design(plan):
 
 
 @pytest.mark.parametrize("module", [cuda, metal])
-def test_source_and_digest(module):
+def test_source_and_digest(module, monkeypatch):
     source = module.load_roof_probe_source()
     assert all(sym in source for sym in SYMBOLS)
-    assert sha256(source.encode()).hexdigest() == module.roof_probe_source_digest()
+    digest = module.roof_probe_source_digest()
     if module is cuda:
+        assert digest == sha256(source.encode()).hexdigest()
         assert "#include" not in source and "__threadfence_block()" in source
         assert source.count('extern "C" __global__') == 4
     else:
         assert "threadgroup_barrier(mem_flags::mem_threadgroup)" in source
-        assert metal.Metal4LibraryBundle.roof().functions == SYMBOLS
+        bundle = metal.Metal4LibraryBundle.roof()
+        assert bundle.functions == SYMBOLS and bundle.source_digest == digest
+        for name, changed in (("load_roof_probe_source", lambda: source + "\n"),
+                              ("_HOST_SRC", metal._HOST_SRC + "\n"),
+                              ("_REPEATS", metal._REPEATS + 1)):
+            with monkeypatch.context() as patch:
+                patch.setattr(metal, name, changed)
+                assert metal.roof_probe_source_digest() != digest
 
 
 def test_batch_compilation_parallel_and_ordered():
@@ -248,11 +256,13 @@ def test_metal_factory_and_wipe_errors(monkeypatch, tmp_path):
     assert metal.open_learning_backend(identity=backend.identity()).identity() == backend.identity()
     def fail():
         raise OSError("readback")
-    for wipe in (fail, lambda: 1):
+    for wipe, message in ((fail, "wipe readback failed"), (lambda: 1, "byte-exact wipe failed")):
+        monkeypatch.setattr(metal, "_QUARANTINE", [])
         lib = SimpleNamespace(selkie_metal_roof_init=lambda *a: -1, selkie_metal_roof_wipe_and_verify=wipe)
-        monkeypatch.setattr(metal, "_build_metal_roof_lib", lambda tmpdir: lib)
-        with pytest.raises(metal.TeardownWipeError):
-            metal.run_live_roof_smoke()
+        monkeypatch.setattr(metal, "_build_metal_roof_lib", lambda tmpdir, timeout: lib)
+        with pytest.raises(metal.TeardownWipeError, match=message):
+            metal.run_live_roof_smoke(identity=backend.identity())
+        assert metal._QUARANTINE == [lib]
 
 
 def test_cuda_wipe_readback_supersedes_measurement_error(monkeypatch):

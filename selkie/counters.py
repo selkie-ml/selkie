@@ -2,6 +2,7 @@
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import InitVar, asdict, dataclass, field, fields, replace
+from functools import lru_cache
 import json
 from math import fsum, isclose, isfinite
 from statistics import fmean, median, quantiles
@@ -564,6 +565,12 @@ class MirageCheckResult:
     observed_hit_pct: float | None
 
 
+@lru_cache(128)
+def counter_dram_ceiling(sku, partition):
+    """Shared directional bandwidth limits for counter validation and calibration."""
+    return exact_dram_ceiling(sku, partition)
+
+
 def detect_hot_cache_mirage(
     record: KernelCounterRecord, hw_or_profile: TargetProfile | HardwareKnowledge, *,
     full_graph_working_set_bytes: int | None = None, max_perturbation_pct: float = 2.0,
@@ -622,7 +629,7 @@ def detect_hot_cache_mirage(
             read, write = ceilings.dram_read_gbs, ceilings.dram_write_gbs
         elif spec_ceiling is None and isinstance(hw_or_profile, TargetProfile):
             key = hw_or_profile.key
-            read, write, _ = exact_dram_ceiling(key.sku, key.partition)
+            read, write, _ = counter_dram_ceiling(key.sku, key.partition)
         if read and write:
             service = record.compulsory_read_bytes / read + record.compulsory_write_bytes / write
             if service > 1.03 * 1000 * record.gpu_us * (1.0 + 1e-12):

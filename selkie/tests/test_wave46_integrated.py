@@ -249,7 +249,7 @@ def test_jitter_and_drift_cannot_publish():
     compiled = tpu.tpu_compiled_sample(**ids, sku=sku, duration_us=10, static_attrs={"read_bytes": 5000})
     timed = metal.stage_timestamp_to_counter_sample(
         **ids, sku=SkuFingerprint.from_target_profile(resolve_profile("m5_max_40c")),
-        start_ticks=0, end_ticks=10, tick_freq_hz=1e6, perturbation_pct=0.)
+        start_ticks=1, end_ticks=11, tick_freq_hz=1e6, perturbation_pct=0.)
     for sample in (compiled, timed):
         assert "HIGH_P95_TAIL" in validate_counter_batch([sample]).rejection_reasons
     suspect = update_cusum_drift(CusumDriftState(), [7], driver_major=sku.driver_major)

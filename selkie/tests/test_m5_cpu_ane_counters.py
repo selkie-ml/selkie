@@ -191,12 +191,14 @@ def test_process_rusage_delta():
     assert delta["ipc"] == pytest.approx(2)
     assert delta["d_cntvct_ns"] == pytest.approx(100) and delta["d_wall_ns"] == 102
     assert delta["freq_ghz"] == pytest.approx(1.)
-    assert cpu.rusage_delta(before, before)["ipc"] == 0
+    idle = cpu.rusage_delta(before, before)
+    assert not idle["available"] and idle["ipc"] is None
     ticks = 2**56
     precise = cpu.rusage_delta(dict(before, cntvct=ticks), dict(after, cntvct=ticks + 7))
     assert precise["d_cntvct_ns"] == pytest.approx(7)
     failed = cpu.rusage_delta(dict(before, supported=False), after)
-    assert not failed["supported"] and failed["d_cycles"] == 0 and failed["d_wall_ns"] == 102
+    assert not failed["supported"] and failed["d_wall_ns"] == 102
+    assert failed["d_cycles"] is failed["d_instructions"] is failed["ipc"] is None
     runner = Mock()
     runner.rusage_snapshot.side_effect = [before, after]
     assert cpu.measure_with_rusage(lambda: 42, runner) == (42, delta)
@@ -206,11 +208,12 @@ def test_process_rusage_delta():
 def test_linux_rusage():
     snapshot = load_cpu_sme_ext().rusage_snapshot()
     assert snapshot.pop("wall_ns") > 0
-    assert snapshot == dict(supported=False, cycles=0, instructions=0, cntvct=0,
-                            cntfrq_hz=0, cntvct_ns=0., freq_ghz=0., source="fallback")
+    assert snapshot == dict(supported=False, available=False, cycles=None, instructions=None,
+                            energy_nj=None, cntvct=None, cntfrq_hz=None, cntvct_ns=None,
+                            freq_ghz=None, source="fallback")
     result, delta = CpuSmeRunner().measure_rusage(lambda: sum(range(1000)))
     assert result == 499500 and not delta["supported"] and delta["d_wall_ns"] > 0
-    assert delta["d_cycles"] == delta["d_instructions"] == delta["ipc"] == 0
+    assert delta["d_cycles"] is delta["d_instructions"] is delta["ipc"] is None
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires Darwin process counters")
@@ -224,8 +227,8 @@ def test_darwin_rusage_ipc():
     assert delta["ipc"] == pytest.approx(delta["d_instructions"] / delta["d_cycles"])
 
 
-def _metrics(record):
-    assert record.vendor == "apple" and record.gpu_us > 0
+def _metrics(record, *, vendor="apple"):
+    assert record.vendor == vendor and record.gpu_us > 0
     assert KernelCounterRecord.from_dict(record.to_dict()) == record
     pairs = record.extra_vendor_metrics
     assert pairs == tuple(sorted(pairs)) and len(pairs) == len(dict(pairs))
@@ -237,7 +240,7 @@ def test_normalize_cpu():
     rusage = dict(d_cycles=42, d_instructions=84, ipc=2., d_cntvct_ns=50, freq_ghz=1.)
     record = cpu.normalize_cpu_sme_record("gemm", wall_us=100, workers=12, xctrace=_trace(),
                                           rusage=rusage, extra_metrics={"peak": 4, "bad": math.nan})
-    metrics = _metrics(record)
+    metrics = _metrics(record, vendor=cpu.cpu_vendor())
     assert record.granularity == "family" and record.gpu_us == 100
     assert metrics["cpu_sme.cycles"] == 42 and metrics["cpu_sme.instructions"] == 84
     assert metrics["cpu_sme.workers"] == 12 and metrics["cpu_sme.ipc"] == 2
