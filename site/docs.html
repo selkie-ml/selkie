@@ -51,14 +51,45 @@
   <main id="main">
 <header class="page-head wrap"><p class="eyebrow">Field guide</p><h1>Docs &amp; quickstart</h1><p class="dek">Probe the machine, check numerical behavior and search for a schedule that fits.</p></header>
 <div class="wrap reader">
-  <nav aria-label="On this page" class="toc"><strong class="kicker">On this page</strong><a href="#serve">Serving (OpenAI API)</a><a href="#start">CLI quickstart</a><a href="#detect">Hardware detection</a><a href="#numcheck">Numerical checks</a><a href="#doctor">Environment</a><a href="#models">Models &amp; planning</a><a href="#backends">Backend matrix</a><a href="#plugins">Custom operators</a><a href="#skill">Agent skill preview</a></nav>
+  <nav aria-label="On this page" class="toc"><strong class="kicker">On this page</strong><a href="#start">Quickstart</a><a href="#serve">Serving (OpenAI API)</a><a href="#detect">Hardware detection</a><a href="#numcheck">Numerical checks</a><a href="#doctor">Environment</a><a href="#models">Models &amp; planning</a><a href="#backends">Backend matrix</a><a href="#plugins">Custom operators</a><a href="#skill">Agent skill preview</a></nav>
   <div class="prose">
+    <section id="start">
+      <h2>Quickstart</h2>
+      <p>Choose one install command for your Python environment.</p>
+      <div class="snippet">
+  <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>01 · Install</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
+  <pre tabindex="0"><code><span class="cmd">uv pip install selkie-ml</span>
+# or
+<span class="cmd">pip install selkie-ml</span></code></pre>
+</div>
+      <p>Selkie requires <strong>Python 3.11 or newer</strong> and <code>numpy&gt;=1.26</code>. Optional extras include <code>selkie-ml[metal]</code>, <code>selkie-ml[cuda]</code>, <code>selkie-ml[rocm]</code>, <code>selkie-ml[tpu]</code> and <code>selkie-ml[dev]</code>.</p>
+      <details class="snippet-more">
+        <summary>Verify &amp; inspect CLI (optional)</summary>
+        <div class="snippet">
+  <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>Diagnostics</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
+  <pre tabindex="0"><code><span class="cmd">selkie hw-detect --probe</span>
+<span class="cmd">selkie numcheck --tier quick</span>
+<span class="cmd">selkie doctor</span></code></pre>
+</div>
+        <p>Read the detected device and the source of its estimates first. Then check numerical behavior and static isolation before comparing schedules.</p>
+      </details>
+      <details class="snippet-more">
+        <summary>From source (optional)</summary>
+        <div class="snippet">
+  <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>Editable install</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
+  <pre tabindex="0"><code><span class="cmd">git clone https://github.com/selkie-ml/selkie.git &amp;&amp; cd selkie &amp;&amp; \</span>
+  uv sync &amp;&amp; uv pip install -e .</code></pre>
+</div>
+        <p>From the checkout, you can use <code>python3 -B -m selkie</code> in place of <code>selkie</code>.</p>
+      </details>
+    </section>
     <section id="serve">
       <h2>OpenAI-compatible serving (<code>selkie serve</code>)</h2>
+      <p>After you <a href="#start">install Selkie</a>, start the server with your local model directory in place of <code>/path/to/model</code>. Run <code>curl</code> in a second terminal.</p>
       <p class="syntax"><code>selkie serve &lt;model_path&gt; [--host 127.0.0.1] [--port 8000]</code></p>
       <p>Serve open-weight models locally or on a single node over <code>/v1/chat/completions</code>, <code>/v1/completions</code> (SSE streaming), <code>/v1/models</code>, and <code>/health</code> with zero extra HTTP or tokenizer packages. Native Metal 4 and pure-HIP <code>gfx942</code> paths run with zero PyTorch runtime requirement.</p>
       <div class="snippet">
-  <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>Shell</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
+  <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>02 · Serve</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
   <pre tabindex="0"><code><span class="cmd">selkie serve /path/to/model --port 8000</span>
 <span class="cmd">curl http://localhost:8000/v1/chat/completions \</span>
   -H "Content-Type: application/json" \
@@ -75,25 +106,6 @@ resp = client.chat.completions.create(
 )
 print(resp.choices[0].message.content)</code></pre>
 </div>
-    </section>
-    <section id="start">
-      <h2>CLI quickstart</h2>
-      <p>Requires <strong>Python &gt;= 3.11</strong>; core depends only on <code>numpy&gt;=1.26</code>. Optional extras: <code>selkie-ml[metal]</code>, <code>selkie-ml[cuda]</code>, <code>selkie-ml[rocm]</code>, <code>selkie-ml[tpu]</code>, <code>selkie-ml[dev]</code>. From a source checkout, use <code>python3 -B -m selkie</code> in place of <code>selkie</code>.</p>
-      <div class="snippet">
-  <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>Install</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
-  <pre tabindex="0"><code><span class="cmd">uv pip install selkie-ml</span>
-# or with pip:
-<span class="cmd">pip install selkie-ml</span>
-# or from a source checkout:
-<span class="cmd">uv sync &amp;&amp; uv pip install -e .</span></code></pre>
-</div>
-      <div class="snippet">
-  <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>Quickstart</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
-  <pre tabindex="0"><code><span class="cmd">selkie hw-detect --probe</span>
-<span class="cmd">selkie numcheck --tier quick</span>
-<span class="cmd">selkie doctor</span></code></pre>
-</div>
-      <p>Read the detected device and the source of its estimates first. Then check numerical behavior and static isolation before comparing schedules.</p>
     </section>
     <section id="detect">
       <h2>Hardware detection</h2>

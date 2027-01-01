@@ -19,27 +19,29 @@
 - **TPU v6e** adds batched FP8 attention in Pallas. The 48-layer Qwen3-30B-A3B decoder reached 3,256 tok/s.
 - **The compiler** estimates minimum data movement and shares scratch memory across fused regions.
 
-## Install
+## Quickstart for OpenAI-compatible inference
 
-The core package requires **Python 3.11 or newer** and **NumPy 1.26 or newer**.
+### 01 · Install
+
+Use Python 3.11 or newer and choose one of these commands.
 
 ```sh
 uv pip install selkie-ml
-# or with pip:
+# or
 pip install selkie-ml
-# or from a source checkout:
-uv sync && uv pip install -e .
 ```
 
-Optional extras include `selkie-ml[metal]`, `selkie-ml[cuda]`, `selkie-ml[rocm]`, `selkie-ml[tpu]`, `selkie-ml[dev]` and `.[dev-torch]` from source.
+The core package requires NumPy 1.26 or newer. Optional extras include `selkie-ml[metal]`, `selkie-ml[cuda]`, `selkie-ml[rocm]`, `selkie-ml[tpu]` and `selkie-ml[dev]`.
 
-## Quickstart for OpenAI-compatible inference
+### 02 · Serve
 
 Start the server with a local model directory. It supports streaming at `/v1/chat/completions` and `/v1/completions`, model discovery at `/v1/models` and health checks at `/health`.
 
 ```sh
 selkie serve /path/to/model --port 8000
 ```
+
+In a second terminal, send a streaming request.
 
 ```sh
 curl http://localhost:8000/v1/chat/completions \
@@ -57,6 +59,17 @@ resp = client.chat.completions.create(
 )
 print(resp.choices[0].message.content)
 ```
+
+### From source (optional)
+
+For an editable install, clone the repository and install from the checkout.
+
+```sh
+git clone https://github.com/selkie-ml/selkie.git && cd selkie && \
+  uv sync && uv pip install -e .
+```
+
+The `.[dev-torch]` extra is available from source. You can use `python3 -B -m selkie` in place of `selkie` from the checkout.
 
 ## Native Compilation, Fusion & Verification
 
