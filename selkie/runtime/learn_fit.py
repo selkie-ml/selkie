@@ -342,6 +342,8 @@ def stock_digest(profile):
 
 def apply_physical(profile: TargetProfile, posterior: Posterior | PhysicalFit, *,
                    mode: DispatchMode | None = None, stock_profile: TargetProfile | None = None) -> TargetProfile:
+    if not isinstance(posterior, (Posterior, PhysicalFit)):
+        raise TypeError("expected physical calibration or posterior")
     if isinstance(posterior, PhysicalFit):
         changes = {}
         if posterior.bw_accepted:

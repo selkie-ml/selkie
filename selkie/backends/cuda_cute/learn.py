@@ -25,8 +25,12 @@ from ...runtime.learn_calibration import calibration_regime, v2_topology_digest
 from ...runtime.learn_contracts import (CHANNELS, LaunchDiagnosticsV1, LearningCapabilities,
                                        CandidateRef, CompileRequest, Experiment, LiveIdentity,
                                        RoofPacket, RoofRequest, SafetyProof)
+from ...runtime.learn_registry import translation_hooks
 from ...target import LearnKey, SkuFingerprint, TargetProfile, replace_profile_consistent
 from . import counter_driver as driver, cuda_libs
+
+discover_translation_provider, attach_translation_sidecar = translation_hooks(__package__)
+
 
 _KERNELS = ("launch_noop", "raw_barrier", "stream_rw", "flush")
 _THREADS = 256

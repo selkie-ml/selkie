@@ -6,6 +6,7 @@ using uint64_t = unsigned long long;
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -20,9 +21,194 @@ static_assert(int(cudaLaunchAttributeProgrammaticStreamSerialization) ==
 #endif
 #endif
 
+#ifndef __CUDACC_RTC__
+struct LoopState {
+    uint32_t iter, taken, status, done, committed, emitted, pending, predicates;
+    uint64_t checksum;
+};
+struct StepOutcome {
+    uint32_t committed_delta, emitted_delta, done, status;
+};
+static_assert(sizeof(StepOutcome) == 16);
+struct LoopConfig {
+    uint32_t max_iters, requested, context_left, output_left;
+    uint32_t n_ops, early_exit, seed, predicate_count, producers[32];
+};
+struct alignas(16) TapeOp {
+    uint32_t code, target, limit, pred, phase, reserved[11];
+};
+static_assert(sizeof(TapeOp) == 64 && alignof(TapeOp) == 16 && offsetof(TapeOp, phase) == 16);
+using FlatTape = TapeOp[64];
+static_assert(sizeof(FlatTape) == 4096);
+
+#ifndef SELKIE_CONDITIONS_ONLY
+__constant__ TapeOp c_tape[64];
+
+__device__ inline uint32_t tape_mix(uint32_t x) {
+    x ^= x << 13;
+    x ^= x >> 17;
+    return x ^ (x << 5);
+}
+__device__ inline uint64_t tape_fnv(uint64_t h, uint32_t word) {
+    return (h ^ uint64_t(word)) * 1099511628211ULL;
+}
+
+// One lane per state word. The only supported phase table is the built-in
+// integer probe. Each bank remains immutable for the duration of a launch.
+template<bool Constant>
+__global__ void selkie_tape_cta(LoopState *state, const LoopConfig *config,
+                                const TapeOp *__restrict__ tape) {
+    if (blockIdx.x || blockIdx.y || blockIdx.z || !state) return;
+    const unsigned i = threadIdx.x;
+    if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 || !config ||
+        (!Constant && !tape) || !config->n_ops || config->n_ops > 64 ||
+        !config->max_iters || config->predicate_count > 32) {
+        if (!i && !threadIdx.y && !threadIdx.z) state->status = 1;
+        return;
+    }
+    __shared__ uint32_t x[256], sums[256], journal[256];
+    __shared__ uint32_t pc, iter, taken, predicates, exiting, status, finished;
+    const unsigned bound = config->max_iters;
+    unsigned count = min(bound, config->requested);
+    count = min(count, min(config->context_left, config->output_left));
+    if (config->early_exit) count = min(count, bound == 4 ? 2u : bound == 16 ? 7u : 19u);
+    // Both factors widened before addition/multiplication. At most 64 * 2^32.
+    uint64_t fuel = uint64_t(config->n_ops) * (uint64_t(bound) + 1);
+    x[i] = tape_mix((config->seed + i) * 1664525u + 1013904223u);
+    journal[i] = 0;
+    if (!i) {
+        pc = iter = taken = predicates = exiting = status = 0;
+        finished = !count;
+    }
+    __syncthreads();
+    while (!finished && !status && fuel) {
+        --fuel;
+        if (pc >= config->n_ops) {
+            __syncthreads();
+            if (!i) status = 1;
+            __syncthreads();
+            break;
+        }
+        const TapeOp &op = Constant ? c_tape[pc] : tape[pc];
+        const unsigned code = op.code;
+        const bool forward = code == 3 || (code >= 7 && code <= 9);
+        if (code > 15 || op.phase || op.pred > config->predicate_count ||
+            (forward && (op.target <= pc || op.target >= config->n_ops)) ||
+            (code == 5 && (!op.limit || op.limit > bound || op.target >= pc))) {
+            __syncthreads();
+            if (!i) status = 1;
+            __syncthreads();
+            break;
+        }
+        const bool pred = op.pred ? ((predicates >> (op.pred-1)) & 1u) : (x[0] & 1u);
+        __syncthreads();
+        switch (code) {
+        case 1: case 11: case 12: { // GEMV, RUN, PROPOSE
+            uint32_t w = (iter + 1) * 0x9e3779b9u + i * 0x85ebca6bu;
+            uint32_t dot = x[i] * (w | 1u) + x[(i+37)&255] * (w ^ 0xc2b2ae35u);
+            uint32_t v = tape_mix(dot ^ (w + 1013904223u));
+            __syncthreads();
+            if (code == 12) journal[i] = v; else x[i] = v;
+            break;
+        }
+        case 2: case 13: { // NORM, VERIFY
+            uint32_t v = code == 2 ? x[i] : journal[i];
+            sums[i] = v * v;
+            __syncthreads();
+            for (unsigned stride = 128; stride; stride >>= 1) {
+                if (i < stride) sums[i] += sums[i+stride];
+                __syncthreads();
+            }
+            uint32_t e = sums[0];
+            v = (v >> (1 + (e >> 29))) + tape_mix(e ^ (i * 0x27d4eb2du));
+            if (code == 2) x[i] = v; else journal[i] = v;
+            break;
+        }
+        case 4: x[i] = tape_mix(x[i] * 1664525u + 1013904223u + i); break;
+        case 14: x[i] = journal[i]; break;
+        case 15: journal[i] = 0; break;
+        case 10: __syncthreads(); break;
+        }
+        __syncthreads();
+        if (!i) {
+            for (unsigned j = 0; j < config->predicate_count; ++j)
+                if (config->producers[j] == pc)
+                    predicates = (predicates & ~(1u << j)) | ((x[0]&1u) << j);
+            unsigned next = pc + 1;
+            switch (code) {
+            case 0: break;
+            case 3: if (!pred) next = op.target; break;
+            case 4: if (taken == UINT32_MAX) status = 2; else ++taken; break;
+            case 5:
+                if (iter == UINT32_MAX) status = 2;
+                else if (++iter < min(count, op.limit) && !exiting) next = op.target;
+                break;
+            case 6: finished = 1; break;
+            case 7: next = op.target; break;
+            case 8: if (pred) next = op.target; break;
+            case 9: if (pred) { exiting = 1; next = op.target; } break;
+            }
+            pc = next;
+        }
+        __syncthreads();
+    }
+    if (!i) {
+        uint64_t h = 14695981039346656037ULL;
+        #pragma unroll 1
+        for (unsigned j = 0; j < 256; ++j) h = tape_fnv(h, x[j]);
+        *state = {iter, taken, status ? status : (finished ? 0u : 3u), 1, 0, 0, 0,
+                  predicates, tape_fnv(tape_fnv(h, iter), taken)};
+    }
+}
+template __global__ void selkie_tape_cta<true>(LoopState *, const LoopConfig *, const TapeOp *);
+template __global__ void selkie_tape_cta<false>(LoopState *, const LoopConfig *, const TapeOp *);
+#endif
+#endif
+
 #ifdef SELKIE_CONDITIONS_ONLY
 #if CUDART_VERSION >= 12040
 #include <cuda_device_runtime_api.h>
+// The config is copied into graph node parameters, never borrowed from the host.
+extern "C" __global__ void selkie_loop_control(cudaGraphConditionalHandle handle,
+        const unsigned *seed, LoopState *state, LoopConfig config, uint32_t reset,
+        unsigned *journal, size_t journal_words, LoopState *result) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const uint64_t pos = uint64_t(seed[0]) | (uint64_t(seed[1]) << 32);
+        const uint32_t available = pos < seed[14] ? uint32_t(seed[14] - pos) : 0;
+        const uint32_t context = config.context_left < available ? config.context_left : available;
+        if (reset) {
+            *state = {};
+            for (size_t j = 0; j < journal_words; ++j) journal[j] = 0;
+            if (journal_words < 4 || !seed[6] || seed[6] > seed[7] || seed[7] > 8)
+                state->status = 1;
+        } else if (!state->status && !state->done) {
+            const StepOutcome step{journal[0], journal[1], journal[2], journal[3]};
+            journal[0] = journal[1] = journal[2] = journal[3] = 0;
+            // Validate the entire transaction before publishing either counter.
+            if (step.status) {
+                state->status = step.status;
+            } else if (state->iter >= config.max_iters || state->iter >= config.requested ||
+                       state->committed >= context || state->emitted >= config.output_left ||
+                       step.committed_delta > context - state->committed ||
+                       step.emitted_delta > config.output_left - state->emitted) {
+                state->status = 2;
+            } else if (step.done > 1 || (!step.done && !step.committed_delta && !step.emitted_delta)) {
+                state->status = 3;
+            } else {
+                ++state->iter;
+                state->committed += step.committed_delta;
+                state->emitted += step.emitted_delta;
+                state->done = step.done;
+            }
+        }
+        bool again = !state->done && !state->status && state->iter < config.requested &&
+            state->iter < config.max_iters && state->committed < context &&
+            state->emitted < config.output_left;
+        state->done = !again;
+        *result = *state;
+        cudaGraphSetConditional(handle, again ? 1u : 0u);
+    }
+}
 // The compact classifier publishes a nonempty flag. The iteration word
 // stays private to the preheader and latch, including on zero-trip replays.
 extern "C" __global__ void selkie_graph_condition(cudaGraphConditionalHandle handle,
@@ -440,6 +626,93 @@ extern "C" int selkie_graph_load_conditions(Session *s, const void *image) {
 #endif
 }
 
+struct LoopDesc {
+    uint32_t control_slot, journal_slot, result_slot, max_iters, requested, context_left, output_left;
+};
+struct BoundKernel {
+    void *fn;
+    void **args;
+    uint32_t gx, gy, gz, tx, ty, tz, shared;
+};
+#ifdef SELKIE_HAS_CONDITIONS
+static bool conditional_arch(const Session *s) {
+    return s->arch_sm == 89 || s->arch_sm == 90 || s->arch_sm == 100 || s->arch_sm == 103;
+}
+#endif
+
+extern "C" int selkie_graph_add_loop(Session *s, const void *desc_ptr,
+                                     const void *body_ptr, unsigned body_count) {
+#ifdef SELKIE_HAS_CONDITIONS
+    const auto *desc = static_cast<const LoopDesc *>(desc_ptr);
+    const auto *body = static_cast<const BoundKernel *>(body_ptr);
+    if (!s || !desc || !body || !body_count || !desc->max_iters || s->exec || s->pdl_overlap ||
+        !s->live_rcb || !s->conditions || !conditional_arch(s)) return cudaErrorInvalidValue;
+    auto c = desc->control_slot, j = desc->journal_slot, r = desc->result_slot;
+    if (c == j || c == r || j == r || !s->valid(c, 0, sizeof(LoopState)) ||
+        !s->valid(r, 0, sizeof(LoopState)) || !s->valid(j, 0, sizeof(StepOutcome)) ||
+        s->owned[j].bytes % 4 || s->owned[c].ptr == s->live_rcb ||
+        s->owned[j].ptr == s->live_rcb || s->owned[r].ptr == s->live_rcb)
+        return cudaErrorInvalidValue;
+    for (uint32_t i = 0; i < body_count; ++i) {
+        const auto &b = body[i];
+        if (!b.fn || !b.gx || !b.gy || !b.gz || !b.tx || !b.ty || !b.tz)
+            return cudaErrorInvalidValue;
+    }
+    std::vector<CUgraphNode> launches;
+    try { launches.resize(body_count); } catch (...) { return cudaErrorMemoryAllocation; }
+    CUcontext ctx = nullptr;
+    CUfunction fn = nullptr;
+    CUresult err = cuCtxGetCurrent(&ctx);
+    if (err != CUDA_SUCCESS) return err;
+    err = cuModuleGetFunction(&fn, s->conditions, "selkie_loop_control");
+    if (err != CUDA_SUCCESS) return err;
+    CUgraphConditionalHandle handle;
+    err = cuGraphConditionalHandleCreate(&handle, s->graph, ctx, 0, CU_GRAPH_COND_ASSIGN_DEFAULT);
+    if (err != CUDA_SUCCESS) return err;
+    LoopConfig config{};
+    config.max_iters = desc->max_iters;
+    config.requested = desc->requested;
+    config.context_left = desc->context_left;
+    config.output_left = desc->output_left;
+    unsigned reset = 1;
+    size_t words = s->owned[j].bytes / 4;
+    void *args[] = {&handle, &s->live_rcb, &s->owned[c].ptr, &config, &reset,
+                    &s->owned[j].ptr, &words, &s->owned[r].ptr};
+    CUDA_KERNEL_NODE_PARAMS control{};
+    control.func = fn;
+    control.gridDimX = control.gridDimY = control.gridDimZ = 1;
+    control.blockDimX = control.blockDimY = control.blockDimZ = 1;
+    control.kernelParams = args;
+    Node node{};
+    err = cuGraphAddKernelNode(&node.preheader, s->graph, nullptr, 0, &control);
+    if (err != CUDA_SUCCESS) return err;
+    return s->append(node, [&](cudaGraphNode_t *out) -> cudaError_t {
+        CUgraphNodeParams p{};
+        p.type = CU_GRAPH_NODE_TYPE_CONDITIONAL;
+        p.conditional.ctx = ctx;
+        p.conditional.handle = handle;
+        p.conditional.type = CU_GRAPH_COND_TYPE_WHILE;
+        p.conditional.size = 1;
+        err = cuGraphAddNode_v2(out, s->graph, &node.preheader, nullptr, 1, &p);
+        if (err != CUDA_SUCCESS) return static_cast<cudaError_t>(err);
+        CUgraph graph = p.conditional.phGraph_out[0];
+        for (uint32_t i = 0; i < body_count; ++i) {
+            const auto &b = body[i];
+            Node kernel{nullptr, true, false, false, 0, {b.gx,b.gy,b.gz}, {b.tx,b.ty,b.tz}, b.shared};
+            auto params = kernel_params(kernel, b.fn, b.args);
+            CHECK(cudaGraphAddKernelNode(&launches[i], graph, i ? &launches[i-1] : nullptr,
+                                         i ? 1 : 0, &params));
+        }
+        reset = 0;
+        CUgraphNode latch;
+        return static_cast<cudaError_t>(cuGraphAddKernelNode(&latch, graph, launches.data(),
+                                                              launches.size(), &control));
+    });
+#else
+    return cudaErrorNotSupported;
+#endif
+}
+
 static int add_conditional(Session *s, void *fn, void **args,
                            unsigned gx, unsigned gy, unsigned gz,
                            unsigned tx, unsigned ty, unsigned tz,
@@ -448,7 +721,7 @@ static int add_conditional(Session *s, void *fn, void **args,
                            unsigned max_iters, unsigned counter_slot,
                            const unsigned *nonempty) {
 #ifdef SELKIE_HAS_CONDITIONS
-    if (!s || (s->arch_sm != 100 && s->arch_sm != 103) ||
+    if (!s || !conditional_arch(s) ||
         !fn || s->exec || !s->live_rcb || !s->condition || pdl_overlap ||
         is_while > 1 || first_row >= 8 || !max_iters || max_iters > 8 - first_row ||
         (!is_while && max_iters != 1) || !s->valid(counter_slot, 0, sizeof(unsigned)) ||

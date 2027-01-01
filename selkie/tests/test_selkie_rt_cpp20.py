@@ -118,9 +118,17 @@ def compare(ext, f, jobs, merge=False, limit=1.08):
     if len(jobs) < 2:
         return
     a, b = jobs[:2]
-    assert ext.conc_predict_joint(data, asdict(a), b) == asdict(wc.predict_joint_rates(f, a, b))
-    assert ext.conc_decide_schedule(data, a, b, merge) == asdict(
-        wc.decide_whole_chip_schedule(f, a, b, mergeable=merge))
+    def _strip_translation(rates):
+        assert (rates["s_cache_a"], rates["s_cache_b"], rates["s_walker_a"],
+                rates["s_walker_b"], rates["cliff_guarded"]) == (1.0, 1.0, 1.0, 1.0, False)
+        return {k: v for k, v in rates.items()
+                if k not in ("s_cache_a", "s_cache_b", "s_walker_a", "s_walker_b", "cliff_guarded")}
+
+    assert ext.conc_predict_joint(data, asdict(a), b) == _strip_translation(
+        asdict(wc.predict_joint_rates(f, a, b)))
+    sched = asdict(wc.decide_whole_chip_schedule(f, a, b, mergeable=merge))
+    sched["rates"] = _strip_translation(sched["rates"])
+    assert ext.conc_decide_schedule(data, a, b, merge) == sched
     assert ext.conc_admit_bg(data, a, jobs[1:], limit) == asdict(
         wc.admit_bg_engines(f, a, jobs[1:], max_primary_stretch=limit))
 

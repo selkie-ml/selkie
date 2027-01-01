@@ -96,7 +96,7 @@ def _compiler():
 
 
 def _sources():
-    sources = [_HERE / "probe.cpp", _HERE / "runtime.cpp"]
+    sources = [_HERE / "probe.cpp", _HERE / "runtime.cpp", _HERE / "gather_plan.cpp"]
     optional = [_HERE / "kernels.cpp", _HERE / "aot.cpp"]
     return sources + optional if all(p.is_file() for p in optional) else sources
 

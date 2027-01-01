@@ -504,7 +504,9 @@ def test_int4_ring_export(fwht):
     eqns = kernel_eqns(run, *args)
     assert all(e.primitive.name != "dynamic_slice" for e in eqns)
     dots = [e for e in eqns if e.primitive.name == "dot_general"]
-    assert [e.invars[0].aval.shape for e in dots] == [(16, 128)]*16 + [(16, 4096)]*16
+    assert [e.invars[0].aval.shape for e in dots] == (
+        [(512, 256)] + [(16, 128)]*16 + [(512, 256)] + [(16, 4096)]*16
+    )
     assert all(v.aval.dtype == j.bfloat16 for dot in dots for v in dot.invars)
     assert all(dot.outvars[0].aval.dtype == j.float32 for dot in dots)
 

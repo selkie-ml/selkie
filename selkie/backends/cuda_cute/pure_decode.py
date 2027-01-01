@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 
 from . import pure_wave48
+from .w69b_stream import KV_HELPERS, check_policy
 
 BATCHES = (1, 4, 16, 64)
 AWQ_MODES = ("baseline", "fp32_hoist", "h2_w", "h2", "h2_row", "mma")
@@ -340,21 +341,47 @@ def _projection_sources(pair_packed, profile="p3"):
                      f'    {project}(PROJECTION_INPUTS);\n}}')
 
 
-def source(bf16, pair_packed=False, profile=DEFAULT_PROFILE):
+def source(bf16, pair_packed=False, profile=DEFAULT_PROFILE, *, cache_policy: str = "default"):
+    cache_policy = check_policy(cache_policy)
+    stream = cache_policy != "default"
     config = profile_config(profile)
     kernels = (code for _, code in _projection_sources(pair_packed, profile))
     flags = (f"#define IS_BF16 {int(bf16)}\n#define B4_H2W_OPT {int(config.b4_h2w_opt)}\n"
              f"#define DIRECT_MMA {int(config.direct_mma)}\n"
              f"#define WIDE_B64 {int(bool(config.wide_b64 or config.b64_geo))}\n"
              f"#define GROUPED_THREADS {GROUPED_THREADS}\n")
-    return (flags + _LOAD + _DOT + _PROJECTION + _MMA_PTX + _MMA +
-            "\n".join(kernels) + _POINTWISE + _BF16_FUSION + _ATTENTION + _TC_GQA
-            + (_GROUPED if config.grouped_attn else "")
+    weight = _LOAD + _DOT + _PROJECTION + _MMA_PTX + _MMA
+    if cache_policy == "stream_cs":
+        weight = weight.replace("ld.global.cs.nc.", "ld.global.cs.")
+    kv = (_POINTWISE + _BF16_FUSION + _ATTENTION + _tc_gqa(stream)
+          + (_GROUPED if config.grouped_attn else ""))
+    if stream:
+        kv = KV_HELPERS + kv.replace("keys[i], v=values[i]",
+                                      "load_streaming(keys+i), v=load_streaming(values+i)")
+        kv = kv.replace("(key ? keys : q)[dst]=a;",
+                        "if(key) store_streaming(keys+dst,a); else q[dst]=a;")
+        for value in ("v[src]", "qkv[b*row_u4+(H+KV+(h-H))*16+lane]"):
+            kv = kv.replace(f"values[dst]={value};", f"store_streaming(values+dst,{value});")
+    return (flags + weight + "\n".join(kernels) + kv
             + (_REPACK_DIRECT_MMA if config.direct_mma else "")
             + (pure_wave48.source(profile) if profile in pure_wave48.DEVICES.values() else ""))
 
 
-def tc_gqa_source(bf16):
+def _tc_gqa(stream):
+    if not stream:
+        return _TC_GQA
+    # No cp.async.cs exists. Keep the double buffer and its warp/CTA barriers.
+    start = _TC_GQA.index('asm volatile("cp.async.cg.shared.global')
+    end = _TC_GQA.index('    };', start)
+    stage = """dk[dst_idx] = bytes ? load_streaming(keys+src) : uint4{};
+            dv[dst_idx] = bytes ? load_streaming(values+src) : uint4{};
+        }
+"""
+    tail = _TC_GQA[end:].replace('asm volatile("cp.async.wait_group 0;" ::: "memory");', '')
+    return _TC_GQA[:start] + stage + tail
+
+
+def tc_gqa_source(bf16, *, cache_policy: str = "default"):
     """Standalone NVRTC source for attention_decode_gqa_tc_swz_* and merge_log2_fast."""
     header = (
         "#include <cuda_fp16.h>\n#include <cuda_bf16.h>\n"
@@ -362,7 +389,9 @@ def tc_gqa_source(bf16):
         f"using B = {'__nv_bfloat16' if bf16 else '__half'};\n"
         "struct SoftmaxPart { float num[128], peak, mass, pad[2]; };\n"
     )
-    return header + _TC_GQA
+    cache_policy = check_policy(cache_policy)
+    stream = cache_policy != "default"
+    return header + (KV_HELPERS if stream else "") + _tc_gqa(stream)
 
 
 _LOAD = r"""

@@ -110,6 +110,23 @@ class DecodeConfig(NamedTuple):
     num_splits: int | None
 
 
+def recommended_moe_workers(batch: int, *, arch: str = "v6e") -> int:
+    """Select two-stage MoE worker count (Pass 19 live v6e sweep).
+
+    Small batches (B <= 4) activate <=32 experts and need 1 worker so the 4-slot
+    DMA ring stays saturated; intermediate batches (8 <= B <= 32, e.g. B=16)
+    benefit from 4 workers (+2.7-4.1% on v6e); large batches (B > 32, e.g. B=64)
+    return to 1 worker to avoid 4-worker staging/barrier overhead across 48L.
+    """
+    if type(batch) is not int or not 1 <= batch <= 64:
+        raise ValueError("expected 1..64 decode rows")
+    if arch not in ("v6e", "v5e"):
+        raise ValueError("expected v6e or v5e")
+    if arch == "v5e" or batch < 8 or batch > 32:
+        return 1
+    return 4
+
+
 def recommended_dma_slots(arch: str = "v6e") -> int:
     """Default ring depth for pipelined Q4 decode (Pass 16 live v6e sweep)."""
     if arch == "v6e":
@@ -505,7 +522,7 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                 fuse_post_qkv=False, dma_slots: int = 4, interleaved_rope=False,
                 symmetric_zero_bias: bool = False, vmem_resident: bool = False,
                 fuse_o_residual_norm: bool = False, group_size: int = 64, num_splits: int | None = None,
-                two_stage_moe: bool = False, moe_workers: int = 4,
+                two_stage_moe: bool = False, moe_workers: int | str = 4,
                 expert_dma_slots: int | None = None, fwht_b64: bool = False,
                 fp8_dot: bool | None = None, v_mask: str | bool = "auto", batch_ring: bool = True):
     """Build a stack carrying a layer-major array or PackedInt4KvCache.
@@ -530,8 +547,8 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
     _validate_batch_ring(backend, batch_ring)
     if two_stage_moe and (not spec.experts or vmem_resident):
         raise ValueError("two_stage_moe requires experts and vmem_resident=False")
-    if type(moe_workers) is not int or moe_workers < 1:
-        raise ValueError("moe_workers must be a positive integer")
+    if moe_workers != "auto" and (type(moe_workers) is not int or moe_workers < 1):
+        raise ValueError("moe_workers must be a positive integer or 'auto'")
     if type(group_size) is not int or group_size not in (64, 128, 256):
         raise ValueError("group_size must be 64, 128 or 256")
     layout = "byte_pair" if mode.startswith("w4a8") else "bf16_pair"
@@ -624,10 +641,12 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                     y = rms_norm(x, n2, spec.eps)
                 if spec.experts:
                     ids, probs = route_top_k(y, weights.router[i], spec.top_k, logits_first=compact_routes)
+                    resolved_workers = (recommended_moe_workers(len(x), arch=weights.experts.arch)
+                                        if moe_workers == "auto" else moe_workers)
                     x = x + ragged_gmm_moe(y, weights.experts, ids, probs, layer_idx=i,
                                            compact_routes=compact_routes, k_chunk=expert_chunk,
                                            vmem_resident=vmem_resident, dma_slots=expert_slots,
-                                           two_stage_moe=two_stage_moe, moe_workers=moe_workers,
+                                           two_stage_moe=two_stage_moe, moe_workers=resolved_workers,
                                            symmetric_zero_bias=symmetric_zero_bias,
                                            q4_decode=expert_mode or variant, interpret=interpret)
                 elif fuse == 2:

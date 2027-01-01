@@ -663,23 +663,47 @@ class Campaign(_Record):
     envelope: float
     n_blocks: int
     log_wealth: tuple[float, ...]
-    status: Literal["pending", "crossed", "aborted", "expired"]
+    status: Literal["pending", "crossed", "aborted", "expired", "superseded"]
     abba_contrasts: tuple[float, ...] = ()
     baab_contrasts: tuple[float, ...] = ()
     u_mean: float = 0.
     u_m2: float = 0.
+    baseline_log_us: float = 0.
+    candidate_log_us: float = 0.
+    activation_reserved: bool = False
+    arm_timing_blocks: int = 0
+    reservation_owner: str | None = None
+    reservation_expires_ns: int | None = None
+    baseline_artifact: str | None = None
+
+    @property
+    def arm_times_us(self):
+        if not self.n_blocks or self.arm_timing_blocks != self.n_blocks:
+            return None
+        return (math.exp(self.baseline_log_us / self.n_blocks),
+                math.exp(self.candidate_log_us / self.n_blocks))
 
     def __post_init__(self):
         for d in (self.comparison_digest, self.context_digest, self.baseline_digest,
                   self.candidate_digest, self.measurement_contract_digest):
             check_digest(d)
-        _uint(self.comparison_index, self.n_blocks)
-        if (not self.comparison_index or self.status not in ("pending", "crossed", "aborted", "expired")
+        _uint(self.comparison_index, self.n_blocks, self.arm_timing_blocks)
+        if (not self.comparison_index or self.status not in ("pending", "crossed", "aborted", "expired", "superseded")
+                or self.arm_timing_blocks > self.n_blocks
                 or type(self.log_wealth) is not tuple or len(self.log_wealth) not in (4, 5)
                 or type(self.abba_contrasts) is not tuple or type(self.baab_contrasts) is not tuple
                 or len(self.abba_contrasts) + len(self.baab_contrasts) not in (0, self.n_blocks)):
             raise ValueError("invalid campaign")
+        if type(self.activation_reserved) is not bool or self.activation_reserved and self.status != "crossed":
+            raise ValueError("invalid activation reservation")
+        if self.baseline_artifact is not None:
+            check_digest(self.baseline_artifact)
+        if self.reservation_owner is not None or self.reservation_expires_ns is not None:
+            if not self.activation_reserved or not isinstance(self.reservation_owner, str) or not self.reservation_owner:
+                raise ValueError("invalid reservation owner")
+            _uint(self.reservation_expires_ns)
         _finite(self.tau, self.envelope, *self.log_wealth, self.u_mean, self.u_m2,
+                self.baseline_log_us, self.candidate_log_us,
                 *self.abba_contrasts, *self.baab_contrasts)
 
     @classmethod
@@ -687,7 +711,11 @@ class Campaign(_Record):
         if type(data) is not dict or "log_wealth" not in data:
             raise ValueError("invalid campaign")
         # Older v1 records predate resumable order statistics.
-        values = dict(abba_contrasts=[], baab_contrasts=[], u_mean=0., u_m2=0.) | data
+        recorded = data.get("n_blocks", 0) if {"baseline_log_us", "candidate_log_us"} <= data.keys() else 0
+        values = dict(abba_contrasts=[], baab_contrasts=[], u_mean=0., u_m2=0.,
+                      baseline_log_us=0., candidate_log_us=0., activation_reserved=False,
+                      arm_timing_blocks=recorded, reservation_owner=None, reservation_expires_ns=None,
+                      baseline_artifact=None) | data
         for name in ("log_wealth", "abba_contrasts", "baab_contrasts"):
             values[name] = _tuple(values[name])
         return super(Campaign, cls).from_dict(values)
@@ -699,16 +727,43 @@ class MonitorRecord(Monitor, _Record):
     trigger_digest: str | None = None
     max_kl: float | None = None
     require_exact: bool = False
+    checkpoint_artifact: str | None = None
+    selected_artifact: str | None = None
+    tau: float = math.log(1.02)
+    trigger_end_ns: int | None = None
+    relative_clock: bool = False
+    recent_block_digests: tuple[str, ...] = ()
+    initial_digest: str | None = None
+    initial_artifact: str | None = None
 
     @classmethod
     def from_dict(cls, data):
-        defaults = dict(comparison_index=None, trigger_digest=None, max_kl=None, require_exact=False)
-        return super(MonitorRecord, cls).from_dict(defaults | data)
+        defaults = dict(comparison_index=None, trigger_digest=None, max_kl=None, require_exact=False,
+                        checkpoint_artifact=None, selected_artifact=None, tau=math.log(1.02),
+                        trigger_end_ns=None, relative_clock=False, recent_block_digests=[],
+                        initial_digest=None, initial_artifact=None)
+        values = defaults | data
+        values["recent_block_digests"] = _tuple(values["recent_block_digests"])
+        return super(MonitorRecord, cls).from_dict(values)
 
     def __post_init__(self):
         for d in (self.context_digest, self.checkpoint_digest, self.selected_digest):
             check_digest(d)
         _uint(self.n)
+        if type(self.relative_clock) is not bool:
+            raise ValueError("invalid clock flag")
+        if self.trigger_end_ns is not None:
+            _uint(self.trigger_end_ns)
+        if type(self.recent_block_digests) is not tuple or len(self.recent_block_digests) > 64:
+            raise ValueError("invalid recent block history")
+        for fingerprint in self.recent_block_digests:
+            check_digest(fingerprint)
+        for artifact in (self.checkpoint_artifact, self.selected_artifact, self.initial_digest, self.initial_artifact):
+            if artifact is not None:
+                check_digest(artifact)
+        _finite(self.tau)
+        if self.tau <= 0:
+            raise ValueError("invalid monitor deadband")
         if self.comparison_index is not None:
             _uint(self.comparison_index)
         if self.trigger_digest is not None:

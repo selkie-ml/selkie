@@ -94,6 +94,7 @@ def test_compact_source_and_capacity_witness():
 
 @pytest.mark.parametrize("hw", [legacy.B200, legacy.MIG])
 def test_device_if_flag_provenance_and_replay(hw):
+    hw = replace(hw, key=replace(hw.key, driver="12090"))
     p = tiles.plan_tiles(8, 128, 8)
     result = moe.build_compact_moe_plan(p, **SHAPE, arch=hw.key.arch, profile=hw,
                                          device_conditionals=True)
@@ -152,7 +153,7 @@ def test_unbound_device_guard_rejected():
     guard = ep.BoundedConditional("IF", 0, 1, 6, predicate="device_counter")
     tape = legacy._plan(legacy.INIT, replace(legacy.BODY, conditional=guard))
     with pytest.raises(ValueError, match="classified"):
-        gr.build_cuda_graph_plan(tape, arch="sm_103", profile=legacy.MIG)
+        gr.build_cuda_graph_plan(tape, arch="sm_103", profile=legacy.MIG, cuda_version="12.9")
 
 
 def test_cascade_abis_and_empty_guards():
@@ -353,7 +354,7 @@ def test_legacy_payloads(cond, expected_tape, expected_graph):
     for guard in (cond, replace(cond, predicate="rcb_active_m") if cond else None):
         tape = legacy._plan(legacy.INIT, replace(legacy.BODY, conditional=guard))
         assert ep.compute_plan_digest(tape) == tape.plan_digest == expected_tape
-        graph = gr.build_cuda_graph_plan(tape, arch="sm103", profile=legacy.MIG)
+        graph = gr.build_cuda_graph_plan(tape, arch="sm103", profile=legacy.MIG, cuda_version="12.9")
         assert graph.plan_digest == expected_graph
 
 

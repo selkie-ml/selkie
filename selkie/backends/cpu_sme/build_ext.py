@@ -1,6 +1,7 @@
 """Build on demand. Windows retains the loaded binary and matching probe."""
 from contextlib import contextmanager, nullcontext
 import ctypes as ct
+from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
 import importlib.util
@@ -16,6 +17,7 @@ import sys
 import sysconfig
 import tempfile
 import threading
+import weakref
 
 if __package__:
     from . import _winbuild
@@ -363,7 +365,7 @@ _SOURCES = ("build_ext.py", "hot_pool.h", "wipe.h", "cpu58_win.h", "ext.cpp", "p
             "cpu58_abi.h", "cpu58_internal.h", "cpu58_profile.cpp", "cpu58_pick.cpp",
             "cpu58_probe.cpp", "cpu58_probe_arm.cpp", "cpu58_probe_sme.S", "cpu58_probe_x86.cpp",
             "cpu58_plans.h", "cpu58_plans.cpp", "cpu58_sparse.cpp", "cpu58_kv.cpp",
-            "cpu58_dfa.cpp", "cpu58_dict.cpp")
+            "cpu58_dfa.cpp", "cpu58_dict.cpp", "w69b_stream.h", "w69b_stream.cpp")
 
 
 def _matrix(neon=True):
@@ -371,6 +373,8 @@ def _matrix(neon=True):
     machine = platform.machine().lower()
     compiler = ("xcrun", "clang++") if darwin else ("c++",)
     flags = (*_FLAGS, "-ffp-contract=off")
+    if darwin:
+        flags += ("-D__STDC_WANT_LIB_EXT1__=1",)
     if sys.platform == "win32":
         compiler = (_winbuild.compiler(),)
         flags = tuple(f for f in flags if f not in ("-pthread", "-fPIC"))
@@ -549,7 +553,7 @@ def _build(neon, digest):
         sources = [_ROOT / "ext.cpp", _ROOT / "portable_kernels.cpp", profile,
                    _ROOT / "cpu58_pick.cpp", _ROOT / "cpu58_lut.cpp", _ROOT / "cpu58_ragged.cpp",
                    _ROOT / "cpu58_plans.cpp", _ROOT / "cpu58_sparse.cpp", _ROOT / "cpu58_kv.cpp",
-                   _ROOT / "cpu58_dfa.cpp", _ROOT / "cpu58_dict.cpp"]
+                   _ROOT / "cpu58_dfa.cpp", _ROOT / "cpu58_dict.cpp", _ROOT / "w69b_stream.cpp"]
         if arch == "x86":
             common.append("-DCPU58_REPORT_ONLY")
             sources.append(_ROOT / "cpu58_probe_x86.cpp")
@@ -739,6 +743,260 @@ def probe_host(timeout_s=10):
                              permission_errno=info.permission_errno,
                              inspection_passed=bool(info.inspection_passed)),
                 inspect_probe_sme=load_cpu_sme_ext()._inspect_probe_sme.copy())
+
+
+_SUPERPAGE = 2 << 20
+
+
+def _stream_lib():
+    lib = load_cpu_sme_ext()._cpu58_lib
+    p, n, b = ct.c_void_p, ct.c_size_t, ct.c_bool
+    lib.w69b_slab_alloc.argtypes = [n]
+    lib.w69b_slab_alloc.restype = p
+    lib.w69b_slab_wipe_free.argtypes = [p, n]
+    lib.w69b_stream_copy.argtypes = [p, p, n, b]
+    lib.w69b_lut_stream.argtypes = [p, n, p, p, n, b]
+    lib.w69b_sparse_stream_dot.argtypes = [p, p, p, n, p, b]
+    lib.w69b_kv_gather_strided.argtypes = [p, n, p, p, n, p, n, b]
+    return lib
+
+
+def _size(n):
+    if type(n) is not int or n < 0:
+        raise ValueError("expected a nonnegative byte count")
+    if n > sys.maxsize:
+        raise OverflowError("byte extent exceeds ptrdiff_t")
+    return n
+
+
+def _align(n, alignment):
+    if not _size(alignment) or alignment.bit_count() != 1:
+        raise ValueError("alignment must be a power of two")
+    return _size((_size(n)+alignment-1) & -alignment)
+
+
+@dataclass(frozen=True, slots=True)
+class KVBlockLayout:
+    block_tokens: int
+    physical_blocks: int
+    page_bytes: int
+    k_payload_bytes: int
+    v_payload_bytes: int
+    superpage_bytes: int | None = None
+    verified_backing_bytes: int | None = None
+
+    def __post_init__(self):
+        if self.page_bytes < 16 or not all(map(_size, (self.block_tokens, self.physical_blocks,
+                                                     self.k_payload_bytes, self.v_payload_bytes))):
+            raise ValueError("invalid KV geometry")
+        _size(self.total_bytes)
+
+    @property
+    def k_stride_bytes(self):
+        return _align(self.k_payload_bytes, self.page_bytes)
+
+    @property
+    def v_stride_bytes(self):
+        return _align(self.v_payload_bytes, self.page_bytes)
+
+    @property
+    def k_offset_bytes(self):
+        return 0
+
+    @property
+    def v_offset_bytes(self):
+        return self.physical_blocks*self.k_stride_bytes
+
+    @property
+    def total_bytes(self):
+        return self.v_offset_bytes + self.physical_blocks*self.v_stride_bytes
+
+    @property
+    def logical_bytes(self):
+        return self.physical_blocks*(self.k_payload_bytes+self.v_payload_bytes)
+
+    @property
+    def padding_fraction(self):
+        return 1 - self.logical_bytes/self.total_bytes
+
+
+@dataclass(frozen=True, slots=True)
+class SlabSlice:
+    offset: int
+    nbytes: int
+
+
+class MonolithicSlabOwner:
+    """One 2 MiB-aligned reservation. All exported buffers pin the owner."""
+    verified_backing_bytes = None
+
+    def __copy__(self):
+        raise TypeError("a native slab has a single owner")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("a native slab has a single owner")
+
+    def __init__(self, nbytes):
+        if not _size(nbytes):
+            raise ValueError("empty slab")
+        self._nbytes = nbytes
+        self._lib = _stream_lib()
+        self._lock = threading.RLock()
+        self._exports = []
+        self._used = 0
+        self.wiped_bytes = 0
+        self._base = self._lib.w69b_slab_alloc(nbytes)
+        if not self._base:
+            raise MemoryError("aligned slab unavailable")
+
+    @classmethod
+    def try_allocate(cls, nbytes, *, budget_bytes=None):
+        """None selects the caller's existing independent allocation path."""
+        if budget_bytes is not None and _size(nbytes) > _size(budget_bytes):
+            return None
+        try:
+            return cls(nbytes)
+        except MemoryError:
+            return None
+
+    @property
+    def nbytes(self):
+        return self._nbytes
+
+    @property
+    def base_va(self):
+        with self._lock:
+            if not self._base:
+                raise ValueError("slab closed")
+            return self._base
+
+    def allocate(self, nbytes, *, alignment=64):
+        with self._lock:
+            offset = _align(self._used, alignment)
+            end = _size(offset+_size(nbytes))
+            if not nbytes or self.base_va % alignment:
+                raise ValueError("invalid slab slice or alignment")
+            if end > self.nbytes:
+                raise MemoryError("slab exhausted")
+            self._used = end
+            return SlabSlice(offset, nbytes)
+
+    def view(self, part=None):
+        """Return a byte memoryview. Release derived views before close()."""
+        with self._lock:
+            part = part or SlabSlice(0, self.nbytes)
+            if _size(_size(part.offset)+_size(part.nbytes)) > self.nbytes:
+                raise ValueError("slice outside slab")
+            array = (ct.c_ubyte*part.nbytes).from_address(self.base_va+part.offset)
+            array.owner = self
+            self._exports = [ref for ref in self._exports if ref() is not None]
+            self._exports.append(weakref.ref(array))
+            return memoryview(array).cast("B")
+
+    def close(self):
+        with self._lock:
+            if not self._base:
+                return
+            if any(ref() is not None for ref in self._exports):
+                raise BufferError("outstanding slab exports")
+            if self._lib.w69b_slab_wipe_free(self._base, self.nbytes):
+                raise RuntimeError("slab wipe verification failed")
+            self._base = None
+            self.wiped_bytes = self.nbytes
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def __del__(self):
+        if getattr(self, "_base", None):
+            self.close()
+
+
+def _buffer69(value, dtype="uint8"):
+    import numpy as np
+    view = memoryview(value)
+    if not view.c_contiguous or "O" in view.format:
+        raise ValueError("expected a contiguous buffer")
+    return np.frombuffer(view, dtype=dtype)
+
+
+def _destination(out, count):
+    import numpy as np
+    dst = np.empty(count, dtype=np.uint8) if out is None else _buffer69(out)
+    if not dst.flags.writeable or dst.size < count:
+        raise ValueError("output too short or read-only")
+    return dst[:count]
+
+
+def _nt(stream_policy):
+    from ...representation_contracts import resolve_cache_policy
+    stream_policy = resolve_cache_policy(stream_policy, "cpu")
+    if stream_policy not in ("default", "stream_nt"):
+        raise ValueError("unknown stream policy")
+    return stream_policy == "stream_nt"
+
+
+def w69b_stream_copy(src, out=None, *, stream_policy="default"):
+    src = _buffer69(src)
+    dst = _destination(out, src.size)
+    if _stream_lib().w69b_stream_copy(src.ctypes.data, dst.ctypes.data, src.size, _nt(stream_policy)):
+        raise ValueError("overlapping stream buffers")
+    return dst
+
+
+def w69b_lut_stream(table, indices, out=None, *, stream_policy="default"):
+    table, src = _buffer69(table), _buffer69(indices)
+    dst = _destination(out, src.size)
+    if _stream_lib().w69b_lut_stream(table.ctypes.data, table.size, src.ctypes.data,
+                                     dst.ctypes.data, src.size, _nt(stream_policy)):
+        raise ValueError("invalid lookup or overlapping buffers")
+    return dst
+
+
+def w69b_sparse_stream_dot(x, weights, mask, *, stream_policy="default"):
+    import numpy as np
+    if any(memoryview(a).format != "f" for a in (x, weights)):
+        raise ValueError("expected float32 operands")
+    x, w = _buffer69(x, np.float32), _buffer69(weights, np.float32)
+    mask = _buffer69(mask)
+    result = ct.c_float()
+    if (x.size != w.size or mask.size != x.size or
+            _stream_lib().w69b_sparse_stream_dot(x.ctypes.data, w.ctypes.data, mask.ctypes.data,
+                                                x.size, ct.byref(result), _nt(stream_policy))):
+        raise ValueError("invalid sparse row")
+    return result.value
+
+
+def w69b_kv_gather_strided(src, layout: KVBlockLayout, block_ids, out=None, *, stream_policy="default"):
+    """Gather physical block IDs into packed K and V byte matrices."""
+    import numpy as np
+    src = _buffer69(src)
+    ids = np.asarray(block_ids)
+    if (ids.ndim != 1 or (ids.size and (ids.dtype.kind not in "iu" or
+            ids.min() < 0 or ids.max() >= layout.physical_blocks))):
+        raise ValueError("invalid physical block IDs")
+    if src.size < layout.total_bytes or src.ctypes.data % layout.page_bytes:
+        raise ValueError("invalid KV source extent or alignment")
+    if out is not None and np.shares_memory(ids, _buffer69(out)):
+        raise ValueError("output aliases block IDs")
+    ids_u = np.array(ids, dtype=np.uintp, copy=True)
+    try:
+        k, v = layout.k_payload_bytes, layout.v_payload_bytes
+        spec = (ct.c_size_t*7)(layout.physical_blocks, layout.page_bytes, k, v,
+                               layout.k_stride_bytes, layout.v_stride_bytes, layout.v_offset_bytes)
+        count = ids_u.size
+        dst = _destination(out, _size(count*(k+v)))
+        if _stream_lib().w69b_kv_gather_strided(src.ctypes.data, src.size, spec, ids_u.ctypes.data,
+                                                count, dst.ctypes.data, dst.size, _nt(stream_policy)):
+            raise ValueError("invalid KV stride, alignment, bounds or overlap")
+        return dst[:count*k].reshape(count, k), dst[count*k:].reshape(count, v)
+    finally:
+        ids_u.fill(0)
+        if ids_u.any():
+            raise RuntimeError("KV index wipe verification failed")
 
 
 if __name__ == "__main__":
