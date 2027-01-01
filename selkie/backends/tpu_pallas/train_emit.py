@@ -59,6 +59,35 @@ def _inventory(graph):
             for w in graph.canonical_weights}
 
 
+_VALID_REMAT_ACTIONS = frozenset({"keep", "remat_once_transient", "revolve_drop"})
+
+
+def _normalize_remat_action(action) -> str:
+    raw = action.value if hasattr(action, "value") else action
+    if not isinstance(raw, str):
+        raise ValueError(f"unsupported JAX RematAction {action!r}")
+    norm = raw.lower()
+    if norm == "offload_staged" or norm not in _VALID_REMAT_ACTIONS:
+        raise ValueError(f"unsupported JAX RematAction {action!r}")
+    return norm
+
+
+def _validated_op_actions(remat, protected, selected):
+    raw_actions = getattr(remat, "op_actions", None)
+    if not raw_actions:
+        return {}
+    items = raw_actions.items() if hasattr(raw_actions, "items") else raw_actions
+    normalized = {}
+    for target, action in items:
+        norm = _normalize_remat_action(action)
+        if target in protected and norm in ("remat_once_transient", "revolve_drop"):
+            raise ValueError(f"cannot replay protected training operation {target!r} via {norm}")
+        if target in selected and norm == "keep":
+            raise ValueError(f"conflicting remat action 'keep' for recomputed operation {target!r}")
+        normalized[target] = norm
+    return normalized
+
+
 def _replay_ranges(graph, remat, sharding):
     if not remat:
         return (), ()
@@ -77,6 +106,7 @@ def _replay_ranges(graph, remat, sharding):
     protected.update(op.op_id for op in commits if op.op_id not in selected)
     if selected & protected:
         raise ValueError("cannot replay protected training operations")
+    _validated_op_actions(remat, protected, selected)
     indices = {i for i, op in enumerate(graph.forward_ops) if op.op_id in selected}
     if len(indices) != len(selected):
         raise ValueError("remat plan references an unknown operation")
@@ -118,6 +148,8 @@ def _program(graph, remat, sharding, arch):
         raise ValueError("expected v5e or v6e")
     roots = _weight_roots(graph.spec)
     ranges, checkpoints = _replay_ranges(graph, remat, sharding)
+    recompute_pair_raw = getattr(remat, "recompute_pair_ops", None) if remat else None
+    recompute_pair_ops = frozenset(recompute_pair_raw) if recompute_pair_raw is not None else None
     features = None
     available = {"tokens", "labels", "position", "ancestors", "active_M", "features"}
     shapes = {t.name: t.shape for op in graph.forward_ops for t in op.outputs}
@@ -126,6 +158,8 @@ def _program(graph, remat, sharding, arch):
         attrs = dict(op.attrs)
         if op.op.value == "GQAAttention" and sharding.cp > 1:
             attrs["context_parallel"] = True
+        if op.op.value == "GroupedMoE" and recompute_pair_ops is not None:
+            attrs["recompute_pair"] = op.op_id in recompute_pair_ops
         if not available.issuperset(op.inputs):
             raise ValueError(f"unsupported JAX training input for {op.op.value}")
         if "features" in op.inputs:
@@ -428,6 +462,71 @@ def _fjepa_inputs(step):
     return {k: v for k, v in step.items() if v is not None}
 
 
+def _can_fuse_rms_norm(entry):
+    kind, args, params, names, attrs = entry
+    if kind != "RMSNorm" or len(args) != 1 or len(params) != 1 or len(names) != 1:
+        return False
+    if (attrs.get("rot128", False) or attrs.get("gate") not in (None, "", "none")
+            or attrs.get("scale_offset", 0.) != 0. or attrs.get("bf16_before_scale", False)
+            or attrs.get("defer_peak", False) or attrs.get("per_head", False)
+            or attrs.get("protected", False)):
+        return False
+    group_size = attrs.get("group_size")
+    if group_size not in (None, 0, attrs.get("dim")):
+        return False
+    return attrs.get("eps", 1e-6) > 0
+
+
+def _can_fuse_rms_linear(rms_entry, lin_entry, use_count, outputs, keep):
+    mid = rms_entry[3][0]
+    kind, args, params, names, attrs = lin_entry
+    if kind != "Linear" or len(args) != 1 or args[0] != mid or len(params) != 1 or len(names) != 1:
+        return False
+    if mid in outputs or mid in keep or use_count.get(mid, 0) != 1:
+        return False
+    if (attrs.get("rot128", False) or attrs.get("bias", False) or attrs.get("softcap", 0.)
+            or attrs.get("protected", False) or len(attrs.get("segments", ())) > 1):
+        return False
+    return True
+
+
+def _can_fuse_swiglu_after_linear(lin_entry, act_entry, use_count, outputs, keep):
+    mid = lin_entry[3][0]
+    kind, args, params, names, attrs = act_entry
+    if (kind != "ElementwiseAct" or attrs.get("op") != "swiglu"
+            or len(args) != 1 or args[0] != mid or len(params) != 0 or len(names) != 1):
+        return False
+    if mid in outputs or mid in keep or use_count.get(mid, 0) != 1:
+        return False
+    return not attrs.get("protected", False)
+
+
+def _match_fused_region_ops(tape, outputs, keep):
+    """Match contiguous single-consumer RMSNorm->Linear and RMSNorm->GateUp->SwiGLU chains."""
+    use_count = {}
+    for op in tape:
+        for arg in op[1]:
+            use_count[arg] = use_count.get(arg, 0) + 1
+    out_set = set(outputs)
+    keep_set = set(keep)
+    items = []
+    i = 0
+    n = len(tape)
+    while i < n:
+        op = tape[i]
+        if i + 1 < n and _can_fuse_rms_norm(op) and _can_fuse_rms_linear(op, tape[i + 1], use_count, out_set, keep_set):
+            if i + 2 < n and _can_fuse_swiglu_after_linear(tape[i + 1], tape[i + 2], use_count, out_set, keep_set):
+                items.append(("rms_gate_up_swiglu", (op, tape[i + 1], tape[i + 2])))
+                i += 3
+                continue
+            items.append(("rms_linear", (op, tape[i + 1])))
+            i += 2
+            continue
+        items.append(("op", op))
+        i += 1
+    return tuple(items)
+
+
 def _region(tape, outputs, keep, interpret, remat):
     """Make just the live-ins operands so internal activations can be discarded."""
     import jax
@@ -437,24 +536,80 @@ def _region(tape, outputs, keep, interpret, remat):
     produced = {k for op in tape for k in op[3]}
     inputs = tuple(dict.fromkeys(k for op in tape for k in op[1] if k not in produced))
     keys = tuple(dict.fromkeys(k for op in tape for k in op[2]))
+    plan = _match_fused_region_ops(tape, outputs, keep)
+
+    def _store_value(values, name, y):
+        values[name] = checkpoint_name(y, name) if remat and name in keep and y is not None else y
+
+    def _run_fused_rms_linear(values, weights, rms_op, lin_op):
+        x = values[rms_op[1][0]]
+        norm_w = weights[rms_op[2][0]]
+        proj_w = weights[lin_op[2][0]]
+        dtypes = (getattr(x, "dtype", None), getattr(norm_w, "dtype", None), getattr(proj_w, "dtype", None))
+        all_bf16 = jnp.bfloat16 != jnp.float32 and all(dt == jnp.bfloat16 for dt in dtypes)
+        uniform_fp = len(set(dtypes)) == 1 and dtypes[0] in (jnp.float32, jnp.float64)
+        if (getattr(norm_w, "ndim", 0) != 1 or norm_w.shape[0] != x.shape[-1]
+                or getattr(proj_w, "ndim", 0) != 2 or proj_w.shape[1] != x.shape[-1]
+                or not (all_bf16 or uniform_fp)):
+            mid = _run_op(rms_op[0], rms_op[4], rms_op[1], rms_op[3], interpret, (x,), (norm_w,))
+            return _run_op(lin_op[0], lin_op[4], lin_op[1], lin_op[3], interpret, (mid,), (proj_w,))
+        return rms_projection_vjp(
+            x, norm_w, proj_w, eps=rms_op[4].get("eps", 1e-6), interpret=interpret,
+            fused_epilogue=True, bf16_matmul=all_bf16, native_bf16=all_bf16,
+        )
+
+    def _run_fused_rms_gate_up_swiglu(values, weights, rms_op, lin_op, act_op):
+        x = values[rms_op[1][0]]
+        norm_w = weights[rms_op[2][0]]
+        proj_w = weights[lin_op[2][0]]
+        dtypes = (getattr(x, "dtype", None), getattr(norm_w, "dtype", None), getattr(proj_w, "dtype", None))
+        all_bf16 = jnp.bfloat16 != jnp.float32 and all(dt == jnp.bfloat16 for dt in dtypes)
+        uniform_fp = len(set(dtypes)) == 1 and dtypes[0] in (jnp.float32, jnp.float64)
+        if (getattr(norm_w, "ndim", 0) != 1 or norm_w.shape[0] != x.shape[-1]
+                or getattr(proj_w, "ndim", 0) != 2
+                or proj_w.shape[0] % 2 or proj_w.shape[1] != x.shape[-1]
+                or not (all_bf16 or uniform_fp)):
+            mid = _run_op(rms_op[0], rms_op[4], rms_op[1], rms_op[3], interpret, (x,), (norm_w,))
+            pair = _run_op(lin_op[0], lin_op[4], lin_op[1], lin_op[3], interpret, (mid,), (proj_w,))
+            return _run_op(act_op[0], act_op[4], act_op[1], act_op[3], interpret, (pair,), ())
+        return fused_rms_gate_up_swiglu_vjp(
+            x, norm_w, proj_w, eps=rms_op[4].get("eps", 1e-6),
+            gate_cap=act_op[4].get("gate_cap") or 0.,
+            up_cap=act_op[4].get("up_cap") or 0.,
+            bf16_matmul=all_bf16, recompute_pair=False, native_bf16=all_bf16,
+        )
 
     def execute(xs, ws, fjepa, return_counts, live_tokens):
         values = dict(zip(inputs, xs))
         weights = dict(zip(keys, ws))
         counts = {}
-        for kind, args, params, names, attrs in tape:
+        for tag, payload in plan:
+            if tag == "rms_linear":
+                rms_op, lin_op = payload
+                _store_value(values, lin_op[3][0], _run_fused_rms_linear(values, weights, rms_op, lin_op))
+                continue
+            if tag == "rms_gate_up_swiglu":
+                rms_op, lin_op, act_op = payload
+                _store_value(values, act_op[3][0],
+                             _run_fused_rms_gate_up_swiglu(values, weights, rms_op, lin_op, act_op))
+                continue
+            kind, args, params, names, attrs = payload
             operands = tuple(values[k] for k in args)
             result = _run_op(kind, attrs, args, names, interpret,
                              operands, tuple(weights[k] for k in params), fjepa, live_tokens)
             if return_counts and kind == "GroupedMoE":
                 ids, gates = operands[1:3]
-                weights_mass = jnp.where(live_tokens[..., None], jax.lax.stop_gradient(gates), 0.)
+                weights_mass = jnp.where(
+                    live_tokens[..., None],
+                    jax.lax.stop_gradient(jnp.asarray(gates, jnp.float32)),
+                    0.,
+                )
                 mass = jnp.bincount(ids.ravel(), weights=weights_mass.ravel(),
                                     length=attrs["E"])
                 for key in params[:2]:
                     counts[key] = counts.get(key, 0.) + mass
             for name, y in zip(names, result if isinstance(result, tuple) else (result,), strict=True):
-                values[name] = checkpoint_name(y, name) if remat and name in keep and y is not None else y
+                _store_value(values, name, y)
         return tuple(values[k] for k in outputs), counts
 
     if remat:
@@ -1121,14 +1276,23 @@ def training_linear_vjp(x, weight, *, bf16_matmul=False):
     return y.reshape(*x.shape[:-1], weight.shape[0])
 
 
+def _reconstruct_rms_lhs(rows, inv, scale):
+    """Recompute BF16 RMSNorm projection input from saved (rows, inv, scale) with 0.0 ULP."""
+    import jax.numpy as jnp
+
+    unit = rows.astype(jnp.float32) * inv
+    return (unit * scale).astype(jnp.bfloat16), unit
+
+
 def _rms_project_inputs(x, norm_w, weight, bf16_matmul):
-    """Keep native weights narrow. Master weights receive FP32 gradients."""
+    """Keep native BF16 inputs and narrow weights. Master weights receive FP32 gradients."""
     import jax.numpy as jnp
 
     fast = (bf16_matmul in (True, "bf16_fast") and
             jnp.result_type(jnp.float32, x, norm_w, weight) == jnp.float32)
     if fast:
-        return (*_training_arrays(x, norm_w), weight, True)
+        x_arr = x if getattr(x, "dtype", None) == jnp.bfloat16 else jnp.asarray(x, jnp.float32)
+        return (x_arr, jnp.asarray(norm_w, jnp.float32), weight, True)
     return (*_training_arrays(x, norm_w, weight), False)
 
 
@@ -1140,34 +1304,37 @@ def rms_projection_vjp(x, norm_w, proj_w, *, eps=1e-6, interpret=True, fused_epi
 
     x, norm_w, proj_w, fast = _rms_project_inputs(x, norm_w, proj_w, bf16_matmul)
     dot = _training_dot(fast)
-    w_dtype = proj_w.dtype
+    x_dtype, w_dtype = x.dtype, proj_w.dtype
     if (norm_w.shape != x.shape[-1:] or proj_w.ndim != 2
             or proj_w.shape[1] != x.shape[-1] or eps <= 0):
         raise ValueError("invalid normalization or projection shape")
 
     def forward(rows, scale, weight):
-        unit, inv = _rms_stats(rows, eps)
+        rows_f32 = rows.astype(jnp.float32) if fast else rows
+        unit, inv = _rms_stats(rows_f32, eps)
         if fast and fused_epilogue:
             lhs = (unit * scale).astype(jnp.bfloat16)
             rhs = weight.astype(jnp.bfloat16)
             out = dot(lhs, rhs.T)
-            return (out.astype(jnp.bfloat16) if native_bf16 else out), (rows, inv, scale, lhs, rhs)
+            return (out.astype(jnp.bfloat16) if native_bf16 else out), (rows, inv, scale, rhs)
         saved = (rows, scale, weight) if fused_epilogue else (unit, inv, scale, weight)
         out = dot(unit * scale, weight.T)
         return (out.astype(jnp.bfloat16) if fast and native_bf16 else out), saved
 
     def backward(saved, dy):
         if fast and fused_epilogue:
-            rows, inv, scale, lhs, rhs = saved
+            rows, inv, scale, rhs = saved
             dy = dy.astype(jnp.bfloat16)
             dh = dot(dy, rhs)
-            unit = rows * inv
+            lhs, unit = _reconstruct_rms_lhs(rows, inv, scale)
             du = dh * scale
             dx = (du - unit * jnp.mean(du * unit, axis=-1, keepdims=True)) * inv
+            dx = dx if dx.dtype == x_dtype else dx.astype(x_dtype)
             return dx, jnp.sum(dh * unit, axis=0), dot(dy.T, lhs).astype(w_dtype)
         if fused_epilogue:
             rows, scale, weight = saved
-            dx, ds, unit = _rms_bwd(rows, scale, dot(dy, weight), eps)
+            dx, ds, unit = _rms_bwd(rows.astype(jnp.float32) if fast else rows, scale, dot(dy, weight), eps)
+            dx = dx if dx.dtype == x_dtype else dx.astype(x_dtype)
             return dx, ds, dot(dy.T, unit * scale)
         unit, inv, scale, weight = saved
         dh = dot(dy, weight)
@@ -1175,6 +1342,7 @@ def rms_projection_vjp(x, norm_w, proj_w, *, eps=1e-6, interpret=True, fused_epi
         radial = jnp.mean(du * unit, axis=-1, keepdims=True)
         dx = _training_panel("rms_projection_vjp", lambda u, g, r, s: (g - u * r) * s,
                              unit, du, radial, inv, interpret=interpret)
+        dx = dx if dx.dtype == x_dtype else dx.astype(x_dtype)
         return dx, jnp.sum(dh * unit, axis=0), dot(dy.T, unit * scale).astype(w_dtype)
 
     @jax.custom_vjp
@@ -1199,26 +1367,31 @@ def fused_rms_gate_up_swiglu_vjp(x, norm_w, gate_up_w, *, eps=1e-6, gate_cap=0.,
         raise ValueError("invalid gate/up projection or normalization shape")
     dot = _training_dot(fast)
     carrier = jnp.bfloat16 if fast else x.dtype
-    w_dtype = gate_up_w.dtype
+    x_dtype, w_dtype = x.dtype, gate_up_w.dtype
 
     def project(lhs, weight):
         return dot(lhs, weight.T).astype(carrier)
 
     def forward(rows, scale, weight):
-        unit, inv = _rms_stats(rows, eps)
+        rows_f32 = rows.astype(jnp.float32) if fast else rows
+        unit, inv = _rms_stats(rows_f32, eps)
         lhs = (unit * scale).astype(carrier)
         weight = weight.astype(carrier)
         pair = project(lhs, weight)
-        g, u = (a.astype(rows.dtype) for a in jnp.split(pair, 2, -1))
+        g, u = (a.astype(rows_f32.dtype) for a in jnp.split(pair, 2, -1))
         a, _ = _softcap_slope(g, gate_cap)
         b, _ = _softcap_slope(u, up_cap)
         out = a * jax.nn.sigmoid(g) * b
-        saved = (rows, inv, scale, lhs, weight, None if recompute_pair else pair)
+        saved = (rows, inv, scale, weight, None if recompute_pair else pair)
         return (out.astype(carrier) if native_bf16 else out), saved
 
     def backward(saved, dy):
-        rows, inv, scale, lhs, weight, pair = saved
-        unit = rows * inv
+        rows, inv, scale, weight, pair = saved
+        if fast:
+            lhs, unit = _reconstruct_rms_lhs(rows, inv, scale)
+        else:
+            unit = rows * inv
+            lhs = (unit * scale).astype(carrier)
         if recompute_pair:
             pair = project(lhs, weight)
         g, u = jnp.split(pair, 2, -1)
@@ -1229,6 +1402,7 @@ def fused_rms_gate_up_swiglu_vjp(x, norm_w, gate_up_w, *, eps=1e-6, gate_cap=0.,
         dh = dot(dp, weight)
         du = dh * scale
         dx = (du - unit * jnp.mean(du * unit, axis=-1, keepdims=True)) * inv
+        dx = dx if dx.dtype == x_dtype else dx.astype(x_dtype)
         return dx, jnp.sum(dh * unit, axis=0), dot(dp.T, lhs).astype(w_dtype)
 
     @jax.custom_vjp
@@ -1241,44 +1415,85 @@ def fused_rms_gate_up_swiglu_vjp(x, norm_w, gate_up_w, *, eps=1e-6, gate_cap=0.,
 
 
 def _routed_swiglu_vjp(x, gate_up, down, ids, gates, *, interpret=True, gate_cap=0., up_cap=0.,
-                       fused_epilogue=True):
+                       fused_epilogue=True, recompute_pair=None):
     """Grouped projections on stable expert runs. Never gather a weight bank per row."""
     import jax
     import jax.numpy as jnp
     from jax import lax
 
-    x, gate_up, down, gates = _training_arrays(x, gate_up, down, gates)
+    x_in, w_in, wd_in, g_in = map(jnp.asarray, (x, gate_up, down, gates))
+    x_dtype, w_dtype, wd_dtype = x_in.dtype, w_in.dtype, wd_in.dtype
+    use_bf16 = (jnp.bfloat16 != jnp.float32
+                and w_dtype == jnp.bfloat16 and wd_dtype == jnp.bfloat16
+                and jnp.result_type(jnp.float32, x_in) == jnp.float32)
+    if use_bf16:
+        x_arr, w_arr, wd_arr = x_in, w_in, wd_in
+        g_arr = jnp.asarray(g_in, jnp.float32)
+    else:
+        x_arr, w_arr, wd_arr, g_arr = _training_arrays(x_in, w_in, wd_in, g_in)
     top_k = ids.shape[-1]
+    do_recompute = (top_k <= 2) if recompute_pair is None else bool(recompute_pair)
     flat = ids.reshape(-1)
     order = jnp.argsort(flat, stable=True)
     rows = order // top_k
-    counts = jnp.bincount(flat, length=len(gate_up))
+    counts = jnp.bincount(flat, length=len(w_arr))
     # One weight cotangent per expert by contracting over its ragged rows.
     dims = lax.RaggedDotDimensionNumbers((((0,), (0,)), ((), ())), (0,), ())
 
-    def weight_grad(dy, activation, counts):
-        return lax.ragged_dot_general(dy, activation, counts, dims)
+    def rdot(lhs, rhs, group_counts):
+        if use_bf16:
+            return lax.ragged_dot(lhs, rhs, group_counts,
+                                  precision=lax.Precision.DEFAULT,
+                                  preferred_element_type=jnp.float32)
+        return lax.ragged_dot(lhs, rhs, group_counts)
+
+    def weight_grad(dy, activation, group_counts):
+        if use_bf16:
+            return lax.ragged_dot_general(dy, activation, group_counts, dims,
+                                          precision=lax.Precision.DEFAULT,
+                                          preferred_element_type=jnp.float32)
+        return lax.ragged_dot_general(dy, activation, group_counts, dims)
+
+    def gather_x_dot(x, rows):
+        xr = x[rows]
+        if use_bf16 and xr.dtype != jnp.bfloat16:
+            return xr.astype(jnp.bfloat16)
+        return xr
 
     def forward(x, w, wd, g, rows, counts):
-        pair = lax.ragged_dot(x[rows], w.mT, counts)
-        a, b = jnp.split(pair, 2, axis=-1)
+        x_dot = gather_x_dot(x, rows)
+        pair = rdot(x_dot, w.mT, counts)
+        if use_bf16:
+            pair = pair.astype(jnp.bfloat16)
+        pair_f32 = pair.astype(jnp.float32) if use_bf16 else pair
+        a, b = jnp.split(pair_f32, 2, axis=-1)
         hidden = _softcap_slope(a, gate_cap)[0] * jax.nn.sigmoid(a) * _softcap_slope(b, up_cap)[0]
-        y = lax.ragged_dot(g * hidden, wd.mT, counts)
-        out = jnp.zeros_like(x).at[rows].add(y)
-        return out, (x, w, wd, g, rows, counts, None if top_k <= 2 else pair)
+        act = (g * hidden).astype(jnp.bfloat16) if use_bf16 else (g * hidden)
+        y = rdot(act, wd.mT, counts)
+        if use_bf16:
+            out = jnp.zeros(x.shape, jnp.float32).at[rows].add(y).astype(x_dtype)
+        else:
+            out = jnp.zeros_like(x).at[rows].add(y)
+        return out, (x, w, wd, g, rows, counts, None if do_recompute else pair)
 
     def backward(saved, dy):
         x, w, wd, g, rows, counts, pair = saved
+        x_dot = gather_x_dot(x, rows)
         if pair is None:
-            pair = lax.ragged_dot(x[rows], w.mT, counts)
-        gate, up = jnp.split(pair, 2, axis=-1)
+            pair = rdot(x_dot, w.mT, counts)
+            if use_bf16:
+                pair = pair.astype(jnp.bfloat16)
+        pair_f32 = pair.astype(jnp.float32) if use_bf16 else pair
+        gate, up = jnp.split(pair_f32, 2, axis=-1)
         sig = jax.nn.sigmoid(gate)
         a, slope_a = _softcap_slope(gate, gate_cap)
         b, slope_b = _softcap_slope(up, up_cap)
         hidden = a * sig * b
-        u = lax.ragged_dot(dy[rows], wd, counts)
+        dy_rows = dy[rows].astype(jnp.bfloat16) if use_bf16 else dy[rows]
+        u = rdot(dy_rows, wd, counts)
         dg = jnp.sum(u * hidden, axis=-1, keepdims=True)
-        ddown = weight_grad(dy[rows], g * hidden, counts)
+        act = (g * hidden).astype(jnp.bfloat16) if use_bf16 else (g * hidden)
+        ddown = weight_grad(dy_rows, act, counts)
         dh = g * u
         if fused_epilogue:
             da, db = fused_swiglu_bwd(gate, up, dh, gate_cap=gate_cap, up_cap=up_cap)
@@ -1287,23 +1502,39 @@ def _routed_swiglu_vjp(x, gate_up, down, ids, gates, *, interpret=True, gate_cap
                                  a, b, sig, dh, slope_a, interpret=interpret)
             db = dh * a * sig * slope_b
         dpair = jnp.concatenate((da, db), axis=-1)
-        dx = jnp.zeros_like(x).at[rows].add(lax.ragged_dot(dpair, w, counts))
-        return dx, weight_grad(dpair, x[rows], counts), ddown, dg, None, None
+        dpair_dot = dpair.astype(jnp.bfloat16) if use_bf16 else dpair
+        dx_rows = rdot(dpair_dot, w, counts)
+        if use_bf16:
+            dx = jnp.zeros(x.shape, jnp.float32).at[rows].add(dx_rows).astype(x_dtype)
+        else:
+            dx = jnp.zeros_like(x).at[rows].add(dx_rows)
+        dw = weight_grad(dpair_dot, x_dot, counts)
+        if use_bf16:
+            dw = dw.astype(w_dtype)
+            ddown = ddown.astype(wd_dtype)
+        return dx, dw, ddown, dg, None, None
 
     @jax.custom_vjp
     def experts(*args):
         return forward(*args)[0]
 
     experts.defvjp(forward, backward)
-    result = experts(x.reshape(-1, x.shape[-1]), gate_up, down, gates.reshape(-1, 1)[order], rows, counts)
-    return result.reshape(x.shape)
+    result = experts(x_arr.reshape(-1, x_arr.shape[-1]), w_arr, wd_arr, g_arr.reshape(-1, 1)[order], rows, counts)
+    return result.reshape(x_arr.shape)
 
 
-def ragged_moe_ffn_vjp(x, gate_up, down, router_w, *, top_k, interpret=True):
+def ragged_moe_ffn_vjp(x, gate_up, down, router_w, *, top_k, interpret=True, recompute_pair=None):
     """Standard top-k softmax routing with a ragged SwiGLU expert bank."""
     import jax
-    logits, ids = jax.lax.top_k(x @ router_w.T, top_k)
-    return _routed_swiglu_vjp(x, gate_up, down, ids, jax.nn.softmax(logits), interpret=interpret)
+    import jax.numpy as jnp
+    x_in, rw_in = jnp.asarray(x), jnp.asarray(router_w)
+    promote = (jnp.bfloat16 != jnp.float32
+               and (x_in.dtype == jnp.bfloat16 or rw_in.dtype == jnp.bfloat16))
+    router_logits = (jnp.asarray(x_in, jnp.float32) @ jnp.asarray(rw_in, jnp.float32).T
+                     if promote else x_in @ rw_in.T)
+    logits, ids = jax.lax.top_k(router_logits, top_k)
+    return _routed_swiglu_vjp(x, gate_up, down, ids, jax.nn.softmax(logits),
+                              interpret=interpret, recompute_pair=recompute_pair)
 
 
 def gated_deltanet_vjp(state, q, k, v, log_decay, beta, *, chunk_c=16, interpret=True):
@@ -1710,10 +1941,14 @@ def _run_op(kind, a, inputs, outputs, interpret, xs, ws, fjepa=None, live_tokens
         return x + gate * (xs[1] - x) if a.get("residual_blend") else gate * xs[1]
     if kind == "TopKRouter":
         e, k = a["E"], a["K"]
-        logits = x @ ws[0].T
+        promote = (jnp.bfloat16 != jnp.float32
+                   and (x.dtype == jnp.bfloat16 or ws[0].dtype == jnp.bfloat16))
+        logits = (jnp.asarray(x, jnp.float32) @ jnp.asarray(ws[0], jnp.float32).T
+                  if promote else x @ ws[0].T)
         scores = {"sigmoid_bias": jax.nn.sigmoid, "softmax": jax.nn.softmax,
                   "softmax_topk": lambda z: z}[a["norm"]](logits)
-        selection = scores + ws[1] if len(ws) > 1 and a["norm"] != "softmax_topk" else scores
+        bias = (jnp.asarray(ws[1], jnp.float32) if promote else ws[1]) if len(ws) > 1 else None
+        selection = scores + bias if bias is not None and a["norm"] != "softmax_topk" else scores
         _, ids = jax.lax.top_k(selection, k)
         chosen = jnp.take_along_axis(scores, ids, -1)
         gates = (jax.nn.softmax(chosen) if a["norm"] == "softmax_topk"
@@ -1732,7 +1967,8 @@ def _run_op(kind, a, inputs, outputs, interpret, xs, ws, fjepa=None, live_tokens
         return result
     if kind == "GroupedMoE":
         y = _routed_swiglu_vjp(x, ws[0], ws[1], xs[1], xs[2], interpret=interpret,
-                               gate_cap=a["gate_cap"], up_cap=a["up_cap"])
+                               gate_cap=a["gate_cap"], up_cap=a["up_cap"],
+                               recompute_pair=a.get("recompute_pair"))
         return _conv_train(y, ws[2:], {"res": True}) if a.get("fused_conv") else y
     if kind == "FusedLinearCrossEntropy":
         # The byte projection follows the ordinary matrices and optional bias.
