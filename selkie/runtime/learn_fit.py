@@ -103,7 +103,7 @@ def _roof_id(design, j):
 def admit_roof_packet(packet: RoofPacket, *, design: Design,
                       allowlisted_probe_digests: frozenset[str] | None = None,
                       expected_sku: SkuFingerprint | None = None,
-                      expected_context_digest: str | None = None,
+                      expected_context_digest: str,
                       require_measured_perturbation: bool = True) -> Admission:
     """Validate a complete packet before emitting its four direct log contrasts."""
     info = bound = None
@@ -111,10 +111,13 @@ def admit_roof_packet(packet: RoofPacket, *, design: Design,
     def reject(*reasons):
         return Admission(False, "diagnostic", reasons, info, bound)
 
-    if type(packet) is not RoofPacket or not _safe(packet.safety):
+    if type(packet) is not RoofPacket or type(packet.safety) is not SafetyProof:
         return reject("SAFETY_FAILED")
-    if expected_context_digest is not None and packet.safety.context_digest != expected_context_digest:
+    if (not isinstance(expected_context_digest, str) or packet.safety.context_digest != expected_context_digest
+            or packet.key_digest != expected_context_digest):
         return reject("IDENTITY_MISMATCH")
+    if not _safe(packet.safety):
+        return reject("SAFETY_FAILED")
     if (not design.key_digest or packet.key_digest != design.key_digest
             or packet.design_digest != design.design_digest or not design.physical_priors):
         return reject("IDENTITY_MISMATCH")
@@ -123,6 +126,10 @@ def admit_roof_packet(packet: RoofPacket, *, design: Design,
     if (len(packet.training) < 5 or not packet.validation or
             {r.group_id for r in packet.training} & {r.group_id for r in packet.validation}):
         return reject("INCOMPLETE_ROOF")
+    if any(r.static_attrs.get("diagnostic_only") or
+           r.static_attrs.get("provenance") == "diagnostic_only_synthetic_sync"
+           for r in packet.training + packet.validation):
+        return reject("DIAGNOSTIC_ONLY")
     validation = validate_counter_batch(packet.training + packet.validation, expected_sku=expected_sku,
                                         require_measured_perturbation=require_measured_perturbation)
     if not validation.accepted:

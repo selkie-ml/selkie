@@ -27,6 +27,33 @@ def _tables():
             for p in (Path(selkie.__file__).parent / "tables").glob("*.json")}
 
 
+def test_learning_trace_requires_unambiguous_offline_target(trace, monkeypatch, capsys):
+    from selkie.target import SkuFingerprint
+
+    monkeypatch.setattr(cli, "_probe_fn", lambda: pytest.fail("implicit live probe"))
+    def run(target):
+        return cli.main(["profile", trace, "--learn", "--target", target, "--json"])
+
+    for target in ("auto", "cuda_cute", "metal4_nax"):
+        assert run(target) == 1
+        assert "catalog" in json.loads(capsys.readouterr().out)["error"]
+    path = Path(trace)
+    records = json.loads(path.read_text())
+    sku = SkuFingerprint.from_target_profile(cli._offline_profile("b200_sm100"))
+    path.write_text(json.dumps(dict(sku=sku.to_dict(), records=records)))
+    for target in ("auto", "cuda_cute"):
+        assert run(target) == 0
+        assert json.loads(capsys.readouterr().out)["report"]["target_sku"] == "b200_sm100"
+    assert run("metal4_nax") == 1
+    capsys.readouterr()
+    metal = SkuFingerprint.from_target_profile(cli._offline_profile("m5u"))
+    path.write_text(json.dumps([dict(records[0], sku=metal.to_dict())]))
+    assert run("metal4_nax") == 0
+    assert json.loads(capsys.readouterr().out)["report"]["target_sku"] == "m5_ultra_80c"
+    path.write_text(json.dumps([dict(records[0], sku=s.to_dict()) for s in (sku, metal)]))
+    assert run("auto") == 1
+
+
 @pytest.mark.parametrize("command", ("sim", "profile", "optimize"))
 def test_offline_bytes_and_additive_opt_in(command, trace, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(import_module("selkie.optimize"), "perf_counter", lambda: 1.)

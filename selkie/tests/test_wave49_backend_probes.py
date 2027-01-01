@@ -5,6 +5,7 @@ import inspect
 import json
 import sys
 from threading import Barrier
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15,6 +16,8 @@ from selkie.backends.tpu_pallas import learn as tpu
 from selkie.lower import learn_verify
 from selkie.runtime import learn_artifacts, learn_monitor, learn_voi
 from selkie.runtime.learn_contracts import CandidateRef, LearningBackend, MatchedBlock, SafetyProof
+from selkie.runtime.learn_contracts import CompileRequest, Experiment, LiveIdentity
+from selkie.target import LearnKey, SkuFingerprint, SYNTHETIC_M5U_PROFILE
 
 
 SYMBOLS = ("selkie_roof_launch_noop", "selkie_roof_raw_barrier", "selkie_roof_stream_rw", "selkie_roof_flush")
@@ -109,8 +112,15 @@ def test_tpu_fixed_signature_dispatch():
     backend._spec, backend._executable = spec, executable
     backend.single_executable_compile_count = 1
     for selector in spec.selectors:
-        backend.run_probe(spec, buf, buf, probe_selector=selector, repeat_count=2, active_vec_len=selector)
+        _, _, metadata = backend.run_probe(spec, buf, buf, probe_selector=selector, repeat_count=2,
+                                           active_vec_len=selector)
+        assert metadata == backend.trace_events[-1]
+        assert metadata["diagnostic_only"] is True
+        assert metadata["provenance"] == "diagnostic_only_synthetic_sync"
     assert tpu.verify_single_executable_contract(backend.trace_events)[0]
+    assert tpu.verify_single_executable_contract(backend.trace_events, physical=True) == (False, ("diagnostic_only",))
+    with pytest.raises(ValueError):
+        tpu.TpuParameterizedProbeSpec(diagnostic_only=False)
     with pytest.raises(RuntimeError):
         backend.compile_probe(tpu.TpuParameterizedProbeSpec(16))
     assert backend.retrace_count == 1
@@ -188,3 +198,73 @@ def test_smoke_host_abi(monkeypatch):
     assert not summary["torch_loaded"] and summary["max_local_bytes"] == 0
     assert all(row["checksum"] and len(row["raw_us"]) == 2 for row in summary["rows"] + summary["validation"])
     json.dumps(summary, allow_nan=False)
+
+
+def test_cuda_source_binds_exact_compiler_input(tmp_path, monkeypatch):
+    from selkie.target import REFERENCE_TARGET_PROFILES
+
+    profile = REFERENCE_TARGET_PROFILES["b200_sm100"]
+    key = LearnKey("0.3", D, "12", D)
+    identity = LiveIdentity(key, profile, SkuFingerprint.from_target_profile(profile))
+    monkeypatch.setattr(cuda.driver, "cuda_driver_available", lambda: True)
+    monkeypatch.setattr(cuda.driver, "query_device_identity", lambda ordinal: {"arch_target": "sm_100a"})
+    sources, compiled = [], []
+    def generate(request):
+        sources.append(request)
+        return "exact source"
+    def compile_source(source, arch, **kwargs):
+        compiled.append(source)
+        return b"cubin", "12"
+    monkeypatch.setattr(cuda.driver, "compile_cubin_nvrtc", compile_source)
+    backend = cuda.open_learning_backend(identity=identity, source_fn=generate, clock_ns=lambda: 0,
+                                         cache=learn_artifacts.ArtifactCache(tmp_path))
+    ref = CandidateRef(D, D, D, True)
+    e = Experiment(D, D, D, "dense", 1, (D,), (1.,), 1., 1., .01, 0., True)
+    digest = backend.source_digest_for(ref, e)
+    assert digest == sha256(b"exact source").hexdigest()
+    request = CompileRequest(key, D, digest, D, "cuda_cute", (e,))
+    group = backend.compile_group(request, deadline_ns=1)
+    assert group.candidates and not group.cached
+    assert backend.compile_group(request, deadline_ns=1).candidates == group.candidates
+    assert len(sources) == 1 and compiled == ["exact source"]
+    with pytest.raises(RuntimeError, match="source generator"):
+        cuda.CudaLearningBackend().source_digest_for(ref, e)
+
+
+def test_metal_factory_and_wipe_errors(monkeypatch, tmp_path):
+    from selkie.backends.metal4 import build_ext
+
+    info = dict(supports_metal4=True, supports_apple10=True, name="Apple M5 Ultra",
+                registry_id=123, gpu_core_count=80, ram_bytes=256 << 30)
+    monkeypatch.setattr(build_ext, "metal4_ext_available", lambda: True)
+    monkeypatch.setattr(build_ext, "load_metal4_ext", lambda: SimpleNamespace(device_info=lambda: info))
+    monkeypatch.setattr(metal.subprocess, "check_output", lambda *a, **kw: "26.0")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    cache = learn_artifacts.ArtifactCache(tmp_path)
+    backend = metal.open_learning_backend(cache=cache)
+    assert backend.identity().profile.key.sku == SYNTHETIC_M5U_PROFILE.key.sku and backend.cache is cache
+    info["gpu_core_count"] = 79
+    assert metal.open_learning_backend() is None
+    assert metal.open_learning_backend(identity=backend.identity()).identity() == backend.identity()
+    def fail():
+        raise OSError("readback")
+    for wipe in (fail, lambda: 1):
+        lib = SimpleNamespace(selkie_metal_roof_init=lambda *a: -1, selkie_metal_roof_wipe_and_verify=wipe)
+        monkeypatch.setattr(metal, "_build_metal_roof_lib", lambda tmpdir: lib)
+        with pytest.raises(metal.TeardownWipeError):
+            metal.run_live_roof_smoke()
+
+
+def test_cuda_wipe_readback_supersedes_measurement_error(monkeypatch):
+    class Failure(FakeCollector):
+        def _time(self, *args):
+            raise RuntimeError("measurement failed")
+
+        def memcpy_dtoh(self, ptr, n):
+            if n > 4:
+                raise OSError("readback failed")
+            return super().memcpy_dtoh(ptr, n)
+    monkeypatch.setattr(cuda.driver, "CudaTier0Collector", Failure)
+    monkeypatch.setattr(cuda.driver, "compile_cubin_nvrtc", lambda *args, **kwargs: (b"cubin", "12"))
+    with pytest.raises(cuda.TeardownWipeError, match="readback"):
+        cuda.run_live_roof_smoke()

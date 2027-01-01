@@ -193,3 +193,38 @@ def test_deadline_and_reverification(tmp_path):
         opts["compile_fn"] = lambda *a, **kw: (payload, ())
         with pytest.raises(ValueError):
             get_or_compile(replace(REQUEST, source_digest=D), deadline_ns=2, **opts)
+
+
+@pytest.mark.parametrize("inventory", [False, True])
+def test_cache_binding_inventory_is_authoritative(tmp_path, inventory):
+    from selkie.runtime.learn_contracts import CandidateRef
+
+    cache = ArtifactCache(tmp_path)
+    experiment = exp("workload")
+    request = replace(REQUEST, experiments=(experiment,))
+    ref = CandidateRef(D, experiment.schedule_digest, digest(request), True)
+    refs = (ref,) if inventory else ()
+    builds = []
+    def compile_fn(request, **kwargs):
+        builds.append(request)
+        return PAYLOAD, refs
+    def fetch(req=request):
+        return get_or_compile(req, cache=cache, deadline_ns=2, clock_ns=lambda: 1,
+                              compile_fn=compile_fn, format_name="cubin",
+                              verify_fn=None if inventory else lambda *args: True)
+
+    assert fetch().candidates == refs
+    assert fetch().cached and fetch().candidates == refs
+    for other in (replace(experiment, legal=False), replace(experiment, context_digest=digest_json("elsewhere")),
+                  replace(experiment, schedule_digest=digest_json("other"))):
+        assert fetch(replace(request, experiments=(other,))).candidates == ()
+    path = next(tmp_path.rglob("*.bindings.json"))
+    assert path.stat().st_mode & 0o777 == 0o600
+    data = json.loads(path.read_bytes())
+    data["candidates"] = [] if inventory else [dict(context_digest=D, schedule_digest=experiment.schedule_digest,
+                                                  artifact_digest=digest(request), executable=True)]
+    path.write_text(json.dumps(data))
+    assert not fetch().candidates
+    path.unlink()
+    assert not fetch().candidates
+    assert builds == [request]

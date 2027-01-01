@@ -197,6 +197,10 @@ class SequentialAbbaGate:
         return (t is not None and len(t.abba_contrasts) + len(t.baab_contrasts) == state.n_blocks
                 and dvfs_order_consistent(t.abba_contrasts, t.baab_contrasts, tau=state.tau))
 
+    def resume_orders(self, state: EState, context: str, abba, baab):
+        self.campaigns[state.comparison_digest] = DvfsCampaignTracker(
+            context, list(abba), list(baab), max((*abba, *baab), default=-math.inf))
+
     def unclipped_max_ok(self, state: EState) -> bool:
         t = self.campaigns.get(state.comparison_digest)
         return t is not None and t.max_x <= state.envelope and state.status in ("pending", "crossed")
@@ -275,9 +279,9 @@ class EmpiricalKellyAbbaGate:
 def verify_learning_rewrite(before_report, after_report, proposal, hw_or_profile, *,
                             proof: SafetyProof, evidence: EState | None = None,
                             checkpoint_digest: str | None = None,
-                            expected_comparison_digest: str | None = None,
-                            expected_context_digest: str | None = None,
-                            dvfs_ok: bool | None = None,
+                            expected_comparison_digest: str,
+                            expected_context_digest: str,
+                            dvfs_ok: bool,
                             alpha_lifetime: float = ALPHA_LIFETIME_DEFAULT,
                             require_zero_ulp: bool = True, max_kl_mbpb: float | None = None,
                             allow_neutral_timing_for_spill_cleanup: bool = False,
@@ -292,24 +296,30 @@ def verify_learning_rewrite(before_report, after_report, proposal, hw_or_profile
         reasons.append("whole_graph_speedup")
     if not evaluate_safety_proof(proof, require_zero_ulp=require_zero_ulp, max_kl_mbpb=max_kl_mbpb)[0]:
         reasons.append("hard_gate_failed")
-    if expected_context_digest is not None and getattr(proof, "context_digest", None) != expected_context_digest:
+    try:
+        check_digest(expected_context_digest)
+        if getattr(proof, "context_digest", None) != expected_context_digest:
+            reasons.append("proof_context_mismatch")
+    except ValueError:
         reasons.append("proof_context_mismatch")
-    if dvfs_ok is False:
+    if dvfs_ok is not True:
         reasons.append("dvfs_order_asymmetry")
     try:
         check_digest(checkpoint_digest)
     except ValueError:
         reasons.append("checkpoint_missing")
-    if evidence is None or evidence.status == "pending":
+    if not isinstance(evidence, EState) or evidence.status == "pending":
         reasons.append("evidence_pending")
     else:
         try:
-            check_digest(evidence.comparison_digest)
-            digest_ok = (expected_comparison_digest is None
-                         or evidence.comparison_digest == expected_comparison_digest)
-            valid = (digest_ok and evidence.status == "crossed" and evidence.n_blocks > 0
+            check_digest(expected_comparison_digest)
+            valid = (check_digest(evidence.comparison_digest) == expected_comparison_digest
+                     and evidence.status == "crossed" and type(evidence.n_blocks) is int and evidence.n_blocks > 0
+                     and type(evidence.envelope) in (float, int) and type(evidence.tau) in (float, int)
                      and math.isfinite(evidence.envelope) and evidence.envelope > evidence.tau > 0
+                     and type(evidence.log_wealth) is tuple
                      and len(evidence.log_wealth) in (len(MIXTURE_FRACTIONS), len(KELLY_FRACTIONS))
+                     and all(type(w) in (float, int) for w in evidence.log_wealth)
                      and _crossed(evidence, alpha_lifetime))
         except (TypeError, ValueError, ArithmeticError):
             valid = False

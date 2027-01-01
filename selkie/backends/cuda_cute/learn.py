@@ -17,7 +17,8 @@ from ...counters import timing_quality
 from ...learn_math import digest_json
 from ...runtime.learn_artifacts import (BoundLearningBackend, RoofProbeRow, _deadline,
                                         artifact_key, physical_roof_plan)
-from ...runtime.learn_contracts import CandidateRef, CompileRequest, LiveIdentity, RoofPacket, RoofRequest, SafetyProof
+from ...runtime.learn_contracts import (CandidateRef, CompileRequest, Experiment, LiveIdentity,
+                                       RoofPacket, RoofRequest, SafetyProof)
 from ...target import LearnKey
 from . import counter_driver as driver
 
@@ -107,7 +108,9 @@ def _run_roof(device_ordinal, repeats, warmups, deadline_ns, clock_ns):
         raise ValueError("invalid repeat counts")
     start = clock_ns()
     _deadline(deadline_ns, clock_ns)
-    with driver.CudaTier0Collector(device_ordinal) as c:
+    wipe_exc = None
+    c = driver.CudaTier0Collector(device_ordinal).__enter__()
+    try:
         arch, l2 = c.identity["arch_target"], c.identity["l2_bytes"]
         plan = build_cuda_roof_plan(l2)
         compile_start = clock_ns()
@@ -180,12 +183,14 @@ def _run_roof(device_ordinal, repeats, warmups, deadline_ns, clock_ns):
                         **timing_quality(raw))
 
         def warmup_gpu():
-            # Stabilize SM clocks, allocator backing, and command launch path before P0.
+            # memcpy_dtoh drains this stream. Use identical queues before both anchors.
+            _deadline(deadline_ns, clock_ns)
+            c.memcpy_dtoh(checksum, 4)
             c.memset_d8_async(checksum, 0, 4)
             c.memset_d8_async(sink, 0, 4)
             flush()
             noop = launch("launch_noop", 1, checksum, ct.c_uint(1))
-            for _ in range(max(16, warmups * 4)):
+            for _ in range(max(32, warmups * 8)):
                 noop()
             c.memset_d8_async(checksum, 0, 4)
             c.memset_d8_async(sink, 0, 4)
@@ -200,6 +205,7 @@ def _run_roof(device_ordinal, repeats, warmups, deadline_ns, clock_ns):
                 c.memcpy_htod(ptr, struct.pack("<I", _MARKER))
             warmup_gpu()
             rows = [measure(row) for row in plan]
+            warmup_gpu()
             anchor = measure(plan[0])
             drift = 100 * (anchor["median_us"] / rows[0]["median_us"] - 1)
             samples = tuple(c.build_tier0_sample(
@@ -209,15 +215,33 @@ def _run_roof(device_ordinal, repeats, warmups, deadline_ns, clock_ns):
                 anchor_drift_pct=drift, parity_ok=True) for row, timing in zip(plan, rows))
         finally:
             roof_ms = (clock_ns() - roof_start) / 1e6
-            for ptr, nbytes in zip(buffers, sizes):
-                c.memset_d8_async(ptr, 0, nbytes)
-            # Always attest wipe readback and raise immediately so prior errors never mask a breach.
-            zeros = bytes(min(q, 4 << 20))
-            for ptr, nbytes in zip(buffers, sizes):
-                for offset in range(0, nbytes, len(zeros)):
-                    size = min(nbytes - offset, len(zeros))
-                    if c.memcpy_dtoh(ptr + offset, size) != zeros[:size]:
-                        raise TeardownWipeError("roof wipe failed")
+            try:
+                for ptr, nbytes in zip(buffers, sizes):
+                    c.memset_d8_async(ptr, 0, nbytes)
+                zeros = bytes(min(q, 4 << 20))
+                for ptr, nbytes in zip(buffers, sizes):
+                    for offset in range(0, nbytes, len(zeros)):
+                        size = min(nbytes - offset, len(zeros))
+                        if c.memcpy_dtoh(ptr + offset, size) != zeros[:size]:
+                            raise TeardownWipeError("roof wipe failed")
+            except TeardownWipeError as exc:
+                wipe_exc = exc
+                raise
+            except Exception as exc:
+                wipe_exc = TeardownWipeError("CUDA roof wipe readback failed")
+                wipe_exc.__cause__ = exc
+                raise wipe_exc from exc
+    finally:
+        try:
+            if wipe_exc is not None:
+                c.__exit__(type(wipe_exc), wipe_exc, wipe_exc.__traceback__)
+            else:
+                c.__exit__(*sys.exc_info())
+        except Exception:
+            if wipe_exc is None:
+                raise
+        if wipe_exc is not None:
+            raise wipe_exc
     _deadline(deadline_ns, clock_ns)
     return samples, dict(arch=arch, l2_bytes=l2, nvrtc_version=version, compile_ms=compile_ms,
                          roof_ms=roof_ms, total_ms=(clock_ns() - start)/1e6, max_local_bytes=max_local,
@@ -240,6 +264,7 @@ class CudaLearningBackend(BoundLearningBackend):
     def __init__(self, device_ordinal: int = 0, *, source_fn=None, options=(), **bindings):
         self.device_ordinal = device_ordinal
         self.source_fn, self.options = source_fn, tuple(options)
+        self._sources = {}
         bindings.setdefault("compile_fn", self._compile_cubin)
         super().__init__(**bindings)
 
@@ -248,8 +273,22 @@ class CudaLearningBackend(BoundLearningBackend):
             self._identity = _live_identity(self.device_ordinal, self.options)
         return super().identity()
 
+    def source_digest_for(self, ref: CandidateRef, experiment: Experiment) -> str:
+        if self.source_fn is None:
+            raise RuntimeError("cuda_cute source generator unavailable")
+        key = self.identity().key
+        # The generator sees a pre-hash request, with no circular dependency on its output.
+        draft = CompileRequest(key, ref.schedule_digest, "", key.compiler_hash, self.backend, (experiment,))
+        if draft not in self._sources:
+            if len(self._sources) >= 8:
+                self._sources.pop(next(iter(self._sources)))
+            self._sources[draft] = self._require(self.source_fn)(draft)
+        return sha256(self._sources[draft].encode("utf-8")).hexdigest()
+
     def _compile_cubin(self, request: CompileRequest, *, deadline_ns: int):
-        source = self._require(self.source_fn)(request)
+        source = self._sources.pop(replace(request, source_digest=""), None)
+        if source is None:
+            source = self._require(self.source_fn)(request)
         if sha256(source.encode()).hexdigest() != request.source_digest:
             raise ValueError("source digest mismatch")
         arch = driver.query_device_identity(self.device_ordinal)["arch_target"]
@@ -267,7 +306,7 @@ class CudaLearningBackend(BoundLearningBackend):
         identity = self.identity()
         if request.key_digest != identity.key.digest or request.implementation_digest != roof_probe_source_digest():
             raise ValueError("invalid roof identity")
-        samples, _ = _run_roof(self.device_ordinal, 5, 2, deadline_ns, self._clock)
+        samples, _ = _run_roof(self.device_ordinal, 9, 6, deadline_ns, self._clock)
         if samples[0].sku != identity.sku:
             raise ValueError("device changed")
         proof = SafetyProof(True, True, 0, None, True, 0, True, True, True, True, request.key_digest)

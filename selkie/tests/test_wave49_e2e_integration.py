@@ -1,7 +1,5 @@
 """End-to-end Wave 49 integration: real Pkg A + Pkg B + Pkg C without mocks-only gaps."""
 from dataclasses import replace
-from hashlib import sha256
-import math
 import sys
 
 import pytest
@@ -12,10 +10,10 @@ from selkie.backends.cuda_cute import learn as cuda_learn
 from selkie.backends.metal4 import learn as metal_learn
 from selkie.backends.tpu_pallas.xprof_calibrate import fit_local_logo_cv
 from selkie.learn_math import Design, Observation, PHYSICAL_PARAM_NAMES, digest_json, summarize
-from selkie.lower.learn_verify import SequentialAbbaGate
-from selkie.runtime.learn_artifacts import ArtifactCache, BoundLearningBackend, get_or_compile, physical_roof_plan
+from selkie.lower.learn_verify import ALPHA_LIFETIME_DEFAULT, SequentialAbbaGate, verify_learning_rewrite
+from selkie.runtime.learn_artifacts import ArtifactCache, BoundLearningBackend, physical_roof_plan
 from selkie.runtime.learn_contracts import (Admission, CandidateRef, LiveIdentity, MatchedBlock,
-                                            OperationalRow, RoofPacket, SafetyProof, StaticDesignRow)
+                                            OperationalRow, RoofPacket, SafetyProof)
 from selkie.runtime.learn_export import export_wave56_readonly, snapshot_from_json, snapshot_to_json
 from selkie.runtime.learn_fit import admit_roof_packet, fit_posterior, physical_priors
 from selkie.runtime.learn_monitor import PromotionRollbackSentinel, start_monitor
@@ -99,7 +97,7 @@ class _RealEvidenceService:
 
     def ingest_roof(self, packet: RoofPacket) -> Admission:
         admission = admit_roof_packet(
-            packet, design=self.design, expected_sku=self.sku,
+            packet, design=self.design, expected_sku=self.sku, expected_context_digest=self.key.digest,
             allowlisted_probe_digests=frozenset({self.probe_digest}),
         )
         if admission.accepted:
@@ -112,12 +110,17 @@ class _RealEvidenceService:
 
 
 class _RealSchedulerService:
+    def __init__(self):
+        self.groups = []
+
     def select(self, request):
+        self.groups.append(request.groups)
         return select_with_policy(request, backend_qualified=True, policy="guided").bundle
 
 
 class _RealPromotionService:
-    def __init__(self, alpha_lifetime: float = 0.05):
+    def __init__(self, alpha_lifetime: float = ALPHA_LIFETIME_DEFAULT):
+        self.alpha_lifetime = alpha_lifetime
         self.gate = SequentialAbbaGate(alpha_lifetime=alpha_lifetime)
 
     def begin(self, request):
@@ -127,8 +130,19 @@ class _RealPromotionService:
         return self.gate.observe(state, block)
 
 
-def test_real_pkg_a_b_c_e2e_roof_compile_abba_rollback_and_export(tmp_path):
-    assert "torch" not in sys.modules and "mlx" not in sys.modules
+def test_real_pkg_a_b_c_e2e_roof_compile_abba_rollback_and_export(tmp_path, monkeypatch):
+    assert not {"torch", "mlx", "jax"} & sys.modules.keys()
+    verified = []
+
+    def verify(*args, **kwargs):
+        outcome = verify_learning_rewrite(*args, **kwargs)
+        assert outcome.accepted and kwargs["dvfs_ok"] is True
+        assert kwargs["expected_comparison_digest"] == kwargs["evidence"].comparison_digest
+        assert kwargs["expected_context_digest"] == kwargs["proof"].context_digest
+        verified.append((kwargs["checkpoint_digest"], args[2].recommended_params["schedule_digest"]))
+        return outcome
+
+    monkeypatch.setattr("selkie.runtime.learn_session.verify_learning_rewrite", verify)
 
     probe_digest = cuda_learn.roof_probe_source_digest()
     key, sku, live_profile = _live_key_and_sku(probe_digest)
@@ -137,7 +151,12 @@ def test_real_pkg_a_b_c_e2e_roof_compile_abba_rollback_and_export(tmp_path):
     cache = ArtifactCache(root)
     packet = _roof_packet(key, sku, design, probe_digest)
 
-    state = {"activated": [], "restored": [], "compile_calls": 0, "roof_calls": 0}
+    for expected in (None, digest_json("wrong context")):
+        rejected = admit_roof_packet(packet, design=design, expected_context_digest=expected, expected_sku=sku)
+        assert not rejected.accepted and rejected.reasons == ("IDENTITY_MISMATCH",)
+    assert admit_roof_packet(packet, design=design, expected_context_digest=key.digest,
+                             expected_sku=sku, allowlisted_probe_digests=frozenset({probe_digest})).accepted
+    state = {"orders": [], "activated": [], "restored": [], "compile_calls": 0, "roof_calls": 0}
 
     def roof_fn(request, *, deadline_ns):
         state["roof_calls"] += 1
@@ -171,6 +190,8 @@ def test_real_pkg_a_b_c_e2e_roof_compile_abba_rollback_and_export(tmp_path):
             return probe_digest
 
         def measure_block(self, baseline, candidate, *, order, deadline_ns):
+            assert baseline.executable is candidate.executable is True
+            state["orders"].append(order)
             state["incumbent_sched"] = baseline.schedule_digest
             block = super().measure_block(baseline, candidate, order=order, deadline_ns=deadline_ns)
             base_t = block.start_ns[0]
@@ -188,7 +209,7 @@ def test_real_pkg_a_b_c_e2e_roof_compile_abba_rollback_and_export(tmp_path):
     )
 
     evidence_svc = _RealEvidenceService(key, sku, live_profile, design, root, probe_digest)
-    promotion_svc = _RealPromotionService(alpha_lifetime=0.20)
+    promotion_svc = _RealPromotionService()
     scheduler_svc = _RealSchedulerService()
     spec = selkie.build_model_spec("decoder_fixture")
 
@@ -197,37 +218,58 @@ def test_real_pkg_a_b_c_e2e_roof_compile_abba_rollback_and_export(tmp_path):
         evidence=evidence_svc, promotion=promotion_svc, scheduler=scheduler_svc,
     ) as session:
         assert isinstance(session, LearningSession)
-        res1 = session.optimize(spec, m=1)
-        assert res1.physical_accepted is True
-        assert state["roof_calls"] == 1
-        assert res1.posterior is not None and res1.posterior.physical_accepted is True
+        options = dict(m=spec.max_verify_m, speculative_ms=(spec.max_verify_m,), ctx=128, top_k=5)
+        res = session.optimize(spec, **options)
+        assert res.physical_accepted and res.posterior.physical_accepted and state["roof_calls"] == 1
+        assert res.optimize_result.incumbent.executable is True
+        assert any(c.executable and c != res.optimize_result.incumbent for c in res.optimize_result.candidates)
+        assert res.blocks == 1 and res.compile_cache_misses == 1
+        assert all(g.compile_cost_s > 0 and not g.cached for g in scheduler_svc.groups[0])
+        assert not session._completed_experiments
+        for _ in range(30):
+            res = session.optimize(spec, **options)
+            if res.certified_gain:
+                break
+        assert res.certified_gain is True and res.compile_cache_hits == 1
+        assert all(g.compile_cost_s == 0 and g.cached for g in scheduler_svc.groups[-1])
+        assert state["compile_calls"] == 1
+        assert all(state["orders"].count(order) >= 2 for order in ("ABBA", "BAAB"))
+        assert session._monitor is not None and session._monitor.status == "active"
+        assert len(state["activated"]) == 1
+        context = session._monitor.context_digest
+        selected = session._monitor.selected_digest
+        assert verified == [(session._monitor.checkpoint_digest, selected)]
+        assert selected in session._completed_experiments
+        regression = MatchedBlock("ABBA", (1000, 4000, 4000, 1000), (0, 5000, 10000, 15000),
+                                  context, True, True, (_proof(context),) * 4)
+        assert session.observe(regression).status == "rollback" and session._pending_confirm
+        session.observe(regression)
+        session.observe(replace(regression))
+        assert not state["restored"] and not session._quarantined
+        confirmation = replace(regression, start_ns=(20000, 25000, 30000, 35000))
+        assert session.observe(confirmation).status == "quarantined"
+        assert state["restored"] == [state["activated"][0][1]]
+        assert (context, selected) in session._quarantined
 
-        # Export read-only Wave 56 snapshot & confirm round-trip + L_user=0 (no writes).
-        snap = export_wave56_readonly(key, res1.posterior, root=root)
-        wire = snapshot_to_json(snap)
-        assert snapshot_from_json(wire) == snap
-        assert snap.key_digest == key.digest
-        assert snap.physical.names == PHYSICAL_PARAM_NAMES
-
-        # Second optimize call should advance cleanly (no crash, valid posterior).
-        res2 = session.optimize(spec, m=1)
-        assert res2.posterior is not None and res2.posterior.physical_accepted is True
-
-        # Verify tune() runs cleanly with real store + scheduler + promotion.
+        with LearnStore.open(key, root=root, readonly=True) as store:
+            control = store.read_control()
+        assert control.campaigns and all(c.status == "crossed" for c in control.campaigns)
+        assert control.monitors and control.monitors[0].status == "quarantined"
+        assert (context, selected, "DRIFT", res.comparison_index) in control.quarantine
+        assert [d.e_outcome for d in control.decisions] == ["promoted", "rolled_back"]
+        assert all(d.comparison_index == res.comparison_index and d.log_e == res.log_e for d in control.decisions)
+        assert [d.regret for d in control.decisions] == [0., 3.]
+        snap = export_wave56_readonly(key, res.posterior, root=root)
+        assert snap.decisions == control.decisions == session.export_snapshot().decisions
+        assert snapshot_from_json(snapshot_to_json(snap)) == snap
+        assert snap.key_digest == key.digest and snap.physical.names == PHYSICAL_PARAM_NAMES
         report = session.tune(spec, TuneConfig(draft_ms=(0,), budget_s=30.0))
-        assert report.status == "completed"
-        assert report.batch_pinned is True and report.kv_locked is True
+        assert report.status == "completed" and report.batch_pinned and report.kv_locked
 
-        # Verify explicit activation + Page-Hinkley / safety rollback path.
-        if session._monitor is not None:
-            bad_block = MatchedBlock(
-                "ABBA", (1000, 1400, 1400, 1000), (0, 1000, 2400, 3800),
-                session._monitor.context_digest, False, True,
-                (_proof(session._monitor.context_digest),),
-            )
-            mon_after = session.observe(bad_block)
-            assert mon_after is not None and mon_after.status == "rollback"
-            assert len(state["restored"]) >= 1
+    with LearningSession(root=root, backend=_WiredBackend(identity=LiveIdentity(key, live_profile, sku))) as reopened:
+        reopened._snapshot()
+        assert (context, selected) in reopened._quarantined
+        assert reopened._campaigns[selected].status == "crossed"
 
     # Verify PromotionRollbackSentinel end-to-end on real ABBA block.
     sentinel = PromotionRollbackSentinel(start_monitor(
@@ -290,7 +332,7 @@ def test_real_pkg_a_b_c_e2e_roof_compile_abba_rollback_and_export(tmp_path):
     assert fam_poison["dense"].posterior.mean == fam_clean["dense"].posterior.mean
     assert post_poison.physical == post_clean.physical
 
-    assert "torch" not in sys.modules and "mlx" not in sys.modules
+    assert not {"torch", "mlx", "jax"} & sys.modules.keys()
 
 
 def test_default_off_cli_and_probe_digests():
@@ -300,3 +342,106 @@ def test_default_off_cli_and_probe_digests():
         cli.main(["optimize", "--help"])
     assert exc.value.code == 0
     assert "torch" not in sys.modules and "mlx" not in sys.modules
+
+
+def test_signoff_p1_regressions_fixed(tmp_path, monkeypatch):
+    """Verify all 6 sign-off P1 fixes: concurrent abort/rollback, temporal confirm,
+    wrong-context isolation, incomplete auto backend fallback, and wipe exception precedence."""
+    from selkie.runtime.learn_contracts import Campaign
+    from selkie.runtime.learn_monitor import start_monitor
+
+    probe_digest = cuda_learn.roof_probe_source_digest()
+    key, sku, live_profile = _live_key_and_sku(probe_digest)
+    root = tmp_path / "p1_store"
+    ctx_a, ctx_b = digest_json("ctx-a"), digest_json("ctx-b")
+    cand, ckpt = digest_json("cand"), digest_json("ckpt")
+
+    # P1-1: Unsafe abort survives concurrent campaign advance (CAS contention).
+    with LearningSession(root=root, backend=BoundLearningBackend(identity=LiveIdentity(key, live_profile, sku))) as s:
+        s._snapshot()
+        c0 = Campaign(1, digest_json("cmp"), ctx_a, ckpt, cand, digest_json("ctr"),
+                      0.01, 0.25, 0, (0., 0., 0., 0.), "pending")
+        s._persist(campaign=c0)
+        # Concurrent session advances n_blocks from 0 -> 1 behind our back.
+        with LearnStore.open(key, root=root) as other:
+            other.update_control(lambda cur: replace(
+                cur, generation=cur.generation + 1,
+                campaigns=(replace(cur.campaigns[0], n_blocks=1, log_wealth=(0.1, 0.1, 0.1, 0.1)),),
+            ))
+        s._persist(campaign=replace(c0, status="aborted"), outcome="aborted")
+        with LearnStore.open(key, root=root, readonly=True) as ro:
+            ctl = ro.read_control()
+        assert ctl.campaigns[0].status == "aborted"
+        assert ctl.decisions[-1].e_outcome == "aborted"
+
+    # P1-2 & P1-3 & P1-4: Historical block rejected for confirm; wrong-context ignored;
+    # concurrent safety rollback preserves quarantine & rolled_back decision.
+    restored = []
+    mon_a = replace(start_monitor(context_digest=ctx_a, checkpoint_digest=ckpt, selected_digest=cand,
+                                  mu0=-0.02, sigma=0.05, nu=0.01), comparison_index=1)
+    mon_b = replace(start_monitor(context_digest=ctx_b, checkpoint_digest=digest_json("ckpt-b"),
+                                  selected_digest=digest_json("cand-b"), mu0=-0.02, sigma=0.05, nu=0.01),
+                    comparison_index=2)
+    b_p1 = BoundLearningBackend(identity=LiveIdentity(key, live_profile, sku),
+                                restore_fn=lambda ref: restored.append(ref.context_digest))
+    with LearningSession(root=root, backend=b_p1) as s:
+        s._snapshot()
+        s._persist(monitor=mon_a)
+        s._persist(monitor=mon_b)
+        s._hydrate(s._store.read_control())
+        # P1-4: Valid block for ctx_a must NOT roll back ctx_b.
+        early = MatchedBlock("ABBA", (1000, 900, 900, 1000), (100, 200, 300, 400),
+                             ctx_a, True, True, (_proof(ctx_a),) * 4)
+        assert s.observe(early).context_digest == ctx_a
+        assert not restored
+        # Trigger confirm_needed on ctx_a at t=5000..6500.
+        trig = MatchedBlock("ABBA", (1000, 5000, 5000, 1000), (5000, 10000, 15000, 20000),
+                            ctx_a, True, True, (_proof(ctx_a),) * 4)
+        assert s.observe(trig).status == "rollback"
+        # P1-2: Historical block (both seen earlier and earlier timestamp) cannot clear rollback.
+        assert s.observe(early).status == "rollback"
+        unseen_old = MatchedBlock("ABBA", (1000, 900, 900, 1000), (2000, 2100, 2200, 2300),
+                                  ctx_a, True, True, (_proof(ctx_a),) * 4)
+        assert s.observe(unseen_old).status == "rollback"
+        assert not restored
+        # P1-3: Concurrent monitor advance must NOT drop a safety rollback/quarantine.
+        with LearnStore.open(key, root=root) as other:
+            other.update_control(lambda cur: replace(
+                cur, generation=cur.generation + 1,
+                monitors=tuple(replace(m, n=m.n + 5) if m.context_digest == ctx_a else m for m in cur.monitors),
+            ))
+        bad_proof = replace(_proof(ctx_a), parity_ok=False)
+        breach = MatchedBlock("ABBA", (1000, 1000, 1000, 1000), (30000, 31000, 32000, 33000),
+                              ctx_a, True, True, (bad_proof,) * 4)
+        s.observe(breach)
+        assert restored == [ctx_a]
+        with LearnStore.open(key, root=root, readonly=True) as ro:
+            ctl = ro.read_control()
+        assert any(q[:2] == (ctx_a, cand) for q in ctl.quarantine)
+        assert any(d.e_outcome == "rolled_back" for d in ctl.decisions)
+        assert next(m for m in ctl.monitors if m.context_digest == ctx_b).status == "active"
+
+    # P1-5: Auto-opened backend without compile/verify bindings is closed & falls back to None.
+    closed = []
+    class _BareCuda:
+        backend = "cuda_cute"
+        source_fn = None
+        _compile = None
+        _verify = None
+        def close(self):
+            closed.append(True)
+    monkeypatch.setattr(cuda_learn, "open_learning_backend", lambda target: _BareCuda())
+    with selkie.open_learning("cuda_cute", root=root) as s:
+        assert s.backend is None and closed == [True]
+
+    # P1-6: TeardownWipeError is NOT masked when collector __exit__ raises RuntimeError.
+    from selkie.tests.test_wave49_backend_probes import FakeCollector
+    class _WipeFailCollector(FakeCollector):
+        def memcpy_dtoh(self, ptr, n):
+            return b"\xff" * n if n > 4 else super().memcpy_dtoh(ptr, n)
+        def __exit__(self, *args):
+            raise RuntimeError("close failed after wipe")
+    monkeypatch.setattr(cuda_learn.driver, "CudaTier0Collector", _WipeFailCollector)
+    monkeypatch.setattr(cuda_learn.driver, "compile_cubin_nvrtc", lambda *a, **kw: (b"cubin", "12"))
+    with pytest.raises(cuda_learn.TeardownWipeError):
+        cuda_learn.run_live_roof_smoke(repeats=2, warmups=1)

@@ -32,7 +32,7 @@ def packet_fixture(profile=M5, read_factor=1.):
         us = .3 + l*priors[2] + b*priors[3] + r/(1000*priors[0]*read_factor) + w/(1000*priors[1])
         samples.append(CounterSample("tier0_calibration", sku, "stream", str(i), "A", us,
                                      0., 0., .01, 1.02, static_attrs=attrs, parity_ok=True))
-    safety = SafetyProof(True, True, 0, None, True, 0, True, True, True, True, digest_json(0))
+    safety = SafetyProof(True, True, 0, None, True, 0, True, True, True, True, K.digest)
     return RoofPacket(K.digest, d.design_digest, PROBE, tuple(samples[:5]), tuple(samples[5:]), safety), d
 
 
@@ -43,7 +43,8 @@ def posterior(rows, design, profile=M5, **kw):
 @pytest.mark.parametrize("p, minimum", [(B300, 24.3546), (M5, 24.9015)])
 def test_design_and_admission(p, minimum):
     packet, d = packet_fixture(p, .95)
-    admission = lf.admit_roof_packet(packet, design=d, allowlisted_probe_digests=frozenset([PROBE]),
+    admission = lf.admit_roof_packet(packet, design=d, expected_context_digest=d.key_digest,
+                                    allowlisted_probe_digests=frozenset([PROBE]),
                                     expected_sku=packet.training[0].sku)
     assert admission.accepted and admission.scope == "physical"
     assert admission.information_min == pytest.approx(minimum, abs=.001)
@@ -68,19 +69,20 @@ def test_theorem22_projection_and_boundary(monkeypatch):
     packet, d = packet_fixture()
     for gap in [-1e-8, 1e-8]:
         monkeypatch.setattr(lf, "nuisance_adjusted_fisher", lambda *args: (np.eye(4), 1.+gap))
-        assert lf.admit_roof_packet(packet, design=d).accepted == (gap > 0)
+        assert lf.admit_roof_packet(packet, design=d, expected_context_digest=d.key_digest).accepted == (gap > 0)
     for gap in [-1e-8, 1e-8]:
         monkeypatch.setattr(lf, "INFLUENCE_BUDGET", .12+gap)
-        assert lf.admit_roof_packet(packet, design=d).accepted == (gap > 0)
+        assert lf.admit_roof_packet(packet, design=d, expected_context_digest=d.key_digest).accepted == (gap > 0)
 
 
 def test_reject_nonpure_and_incomplete():
     packet, d = packet_fixture()
     def rejected(p, **kwargs):
-        result = lf.admit_roof_packet(p, design=d, **kwargs)
+        result = lf.admit_roof_packet(p, design=d, expected_context_digest=d.key_digest, **kwargs)
         assert not result.accepted and result.scope == "diagnostic" and not result.observations
     rejected(packet, allowlisted_probe_digests=frozenset())
     rejected(replace(packet, key_digest=digest_json(1)))
+    rejected(replace(packet, safety=replace(packet.safety, context_digest=digest_json("wrong"))))
     rejected(replace(packet, design_digest=digest_json(2)))
     rejected(replace(packet, validation=packet.training))
     rejected(replace(packet, validation=(replace(packet.validation[0], duration_us=1.),)))
@@ -93,6 +95,7 @@ def test_reject_nonpure_and_incomplete():
                   dict(perturbation_pct=2.01), dict(anchor_drift_pct=-2.01), dict(p95_over_median=1.061),
                   dict(iqr_over_median=.0301), dict(parity_ok=False), dict(perturbation_pct=None),
                   dict(static_attrs=dict(r.static_attrs, pure=False)),
+                  dict(static_attrs=dict(r.static_attrs, provenance="diagnostic_only_synthetic_sync")),
                   dict(static_attrs=dict(r.static_attrs, flush_bytes=0)),
                   dict(static_attrs=packet.training[4].static_attrs)):
         training = list(packet.training)
@@ -102,7 +105,7 @@ def test_reject_nonpure_and_incomplete():
 
 def test_repeated_packets_influence():
     packet, d = packet_fixture()
-    direct = lf.admit_roof_packet(packet, design=d).observations
+    direct = lf.admit_roof_packet(packet, design=d, expected_context_digest=d.key_digest).observations
     assert len(direct) == 4
     rows = [replace(r, response=sign*8.) for sign in (1, -1) for r in direct]
     for inputs in (rows[:4]*100, rows[4:]*100, rows*500):
@@ -121,7 +124,7 @@ def test_operational_zero_poisoning_and_decisions():
     packet, d = packet_fixture(read_factor=.95)
     d = replace(d, max_groups_per_family=4)
     packet = replace(packet, design_digest=d.design_digest)
-    direct = lf.admit_roof_packet(packet, design=d).observations
+    direct = lf.admit_roof_packet(packet, design=d, expected_context_digest=d.key_digest).observations
     sibling = [op("f2", i) for i in range(4)]
     clean = posterior([*direct, *sibling], d)
     assert clean.physical_accepted and clean.families[0].decision == "enabled"

@@ -18,6 +18,7 @@ from ..target import (PhysicalCalibrationOverlay, SkuFingerprint, SkuFingerprint
 
 
 class RewriteRuleId(Enum):
+    MATCHED_GRAPH_TIMING = "MATCHED_GRAPH_TIMING"
     STACK_SPILL_UNROLL_OR_SPLIT_ACC = "STACK_SPILL_UNROLL_OR_SPLIT_ACC"
     LAUNCH_FRAG_FUSE_OR_SIBLING_CB = "LAUNCH_FRAG_FUSE_OR_SIBLING_CB"
     REG_PRESSURE_REDUCE_SG_OR_TILE = "REG_PRESSURE_REDUCE_SG_OR_TILE"
@@ -422,6 +423,12 @@ def _target_evidence(report, proposal, hw):
     targets = {p.expected_counter_target for p in rules if p.rule_id == proposal.rule_id
                and p.kernel_family == proposal.kernel_family}
     family = [r for r in rows if r.kernel_family == proposal.kernel_family]
+    # A matched schedule comparison measures one entire graph per slot.
+    # It supplies no dispatch-level diagnosis or inferred hardware counters.
+    if (proposal.rule_id == RewriteRuleId.MATCHED_GRAPH_TIMING and len(family) == len(report.records) == 1
+            and family[0].granularity == "whole_graph"
+            and family[0].gpu_us == report.total_obs_us and report.total_obs_is_measured):
+        targets.add("gpu_us")
     return targets, family
 
 
@@ -554,11 +561,13 @@ def verify_and_accept_rewrite(
     introduced = _introduced_pathologies(before_report, after_report, hw)
 
     targets, before_rows = _target_evidence(before_report, proposal, hw)
-    _, after_rows = _target_evidence(after_report, proposal, hw)
+    after_targets, after_rows = _target_evidence(after_report, proposal, hw)
     target = proposal.expected_counter_target
     improvement = None
     # Re-derive the allowed metric from the baseline, even for caller-built proposals.
     comparable = target in targets
+    if proposal.rule_id == RewriteRuleId.MATCHED_GRAPH_TIMING:
+        comparable = comparable and target in after_targets
     if comparable and target == "smem_bank_conflicts":
         required = frozenset().union(*map(_smem_bank_conflict_components, before_rows))
         comparable = all(required <= _smem_bank_conflict_components(r)

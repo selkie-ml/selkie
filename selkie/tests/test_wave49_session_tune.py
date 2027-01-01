@@ -8,9 +8,11 @@ import pytest
 
 import selkie
 from selkie import cli
+from selkie.lower.learn_verify import EmpiricalKellyAbbaGate, SequentialAbbaGate, lifetime_log_threshold
+from selkie.tests.test_wave49_nonpoisoning_fit import packet_fixture
 from selkie.learn_math import Design, Observation, digest_json, summarize
 from selkie.runtime.learn_contracts import (Admission, ArtifactManifest, Bundle, CandidateRef,
-                                            CompiledGroup, EState, LiveIdentity, MatchedBlock,
+                                            CompiledGroup, LiveIdentity, MatchedBlock,
                                             OperationalRow, RoofPacket, SafetyProof, StaticDesignRow)
 from selkie.runtime.learn_fit import fit_posterior, physical_priors
 from selkie.runtime.learn_session import LearningSession, TuneConfig
@@ -56,8 +58,9 @@ class Backend:
     def roof_packet(self, request, *, deadline_ns):
         self.calls.append("roof")
         self.deadlines.append(deadline_ns)
+        packet, _ = packet_fixture()
         return RoofPacket(request.key_digest, request.design_digest, request.implementation_digest,
-                          (), (), _proof(digest_json(5)))
+                          packet.training, packet.validation, _proof(request.key_digest))
 
     def compile_group(self, request, *, deadline_ns):
         self.calls.append("compile")
@@ -77,7 +80,7 @@ class Backend:
         self.deadlines.append(deadline_ns)
         assert candidate.context_digest == baseline.context_digest and baseline != candidate
         self.baseline = baseline
-        self.block = MatchedBlock(order, (1200, 1000, 1000, 1200), (0, 1200, 2200, 3200),
+        self.block = MatchedBlock(order, tuple(1200 if x == "A" else 1000 for x in order), (0, 1200, 2400, 3600),
                                   candidate.context_digest, True, True,
                                   (_proof(candidate.context_digest, **self.changes),) * 4)
         return self.block
@@ -115,18 +118,18 @@ class Evidence:
         return Admission(True, "family", (), 1., .1)
 
 
-class Promotion:
-    def __init__(self, status="crossed"):
-        self.status = status
-
+class Promotion(SequentialAbbaGate):
     def begin(self, request):
         self.request = request
-        return EState(request.comparison_index, digest_json(7), request.tau, request.envelope, 0,
-                      (0.,) * 4, "pending")
+        return super().begin(request)
 
-    def observe(self, state, block):
-        assert block.context_digest == self.request.candidate.context_digest
-        return replace(state, n_blocks=1, log_wealth=(3.,) * 4, status=self.status)
+
+def _advance(session):
+    for _ in range(32):
+        result = session.optimize(SPEC, ctx=128, speculative_ms=(8,))
+        if result.certified_gain or result.reasons:
+            return result
+    pytest.fail("campaign never reached a decision")
 
 
 class Scheduler:
@@ -153,19 +156,21 @@ def test_planning_bypasses_registered_runner(monkeypatch):
 
 @pytest.mark.parametrize("status", ("pending", "crossed"))
 def test_prediction_and_deployment_are_independent(tmp_path, status):
-    backend, evidence, promotion, scheduler = Backend(), Evidence(), Promotion(status), Scheduler()
+    backend, evidence, promotion, scheduler = Backend(), Evidence(), Promotion(), Scheduler()
     original = PROFILE.to_dict()
     with selkie.open_learning(root=tmp_path, backend=backend, evidence=evidence, promotion=promotion,
                               scheduler=scheduler, clock_ns=Clock()) as session:
         assert not backend.calls and not list(tmp_path.iterdir())
-        result = session.optimize(SPEC)
+        result = (_advance(session) if status == "crossed" else
+                  session.optimize(SPEC, ctx=128, speculative_ms=(8,)))
         assert session.export_snapshot().key_digest == KEY.digest
         assert result.physical_accepted and result.initial_gain and result.active_families == ("dense",)
         assert result.optimize_result.profile.dram_read_gbs < PROFILE.dram_read_gbs
         assert PROFILE.to_dict() == original
         assert result.certified_gain == (status == "crossed") == bool(backend.activations)
         assert result.selection == ("certified_candidate" if status == "crossed" else "safe_incumbent")
-        assert result.log_e == 3 and result.blocks == 1 and result.comparison_index == 1
+        assert (result.log_e >= lifetime_log_threshold(1)) == (status == "crossed")
+        assert result.comparison_index == 1 and (result.blocks >= 4 if result.certified_gain else result.blocks == 1)
         assert result.compile_cache_hits == 1
         assert scheduler.request.remaining_s == 4.6 and set(backend.deadlines) == {4_600_000_000}
         assert scheduler.request.posterior == result.posterior
@@ -174,7 +179,7 @@ def test_prediction_and_deployment_are_independent(tmp_path, status):
         payload = json.loads(json.dumps(result.to_learning_dict(), allow_nan=False))
         assert {"posterior", "optimize_result", "sim_report"}.isdisjoint(payload)
         assert payload["schema"] == "selkie.learn.report.v1"
-        session.optimize(SPEC)
+        session.optimize(SPEC, ctx=128, speculative_ms=(8,))
         assert len(evidence.roofs) == backend.calls.count("identity") == 1
     session.close()
     assert backend.calls.count("close") == 1
@@ -190,7 +195,7 @@ def test_prediction_and_deployment_are_independent(tmp_path, status):
 def test_no_promotion_without_safety_proof(tmp_path, changes):
     backend = Backend(**changes)
     with selkie.open_learning(root=tmp_path, backend=backend, promotion=Promotion()) as session:
-        result = session.optimize(SPEC)
+        result = session.optimize(SPEC, ctx=128, speculative_ms=(8,))
     assert not result.certified_gain and result.selection == "safe_incumbent"
     assert "measure" not in backend.calls and not backend.activations
 
@@ -209,7 +214,7 @@ def test_passive_deadline_at_each_dispatch(tmp_path, monkeypatch, step):
     monkeypatch.setattr(service, step, advance)
     with LearningSession(root=tmp_path, backend=backend, evidence=evidence,
                          promotion=promotion, clock_ns=clock) as session:
-        result = session.optimize(SPEC)
+        result = session.optimize(SPEC, ctx=128, speculative_ms=(8,))
     assert result.status == "budget_exhausted" and "budget_exhausted" in result.reasons
     assert result.wall_s == 4.6 and result.selection == "safe_incumbent" and not result.certified_gain
     assert not backend.activations and evidence.reads >= 1
@@ -360,7 +365,7 @@ def test_lossless_parity_ram_sla_and_tune_deadline(tmp_path, monkeypatch):
 def test_monitor_rollback(tmp_path, failure):
     backend = Backend()
     with LearningSession(root=tmp_path, backend=backend, promotion=Promotion()) as session:
-        assert session.optimize(SPEC).certified_gain
+        assert _advance(session).certified_gain
         assert session.observe(backend.block).status == "active"
         bad = replace(backend.block, proofs=(replace(backend.block.proofs[0], **failure),))
         assert session.observe(bad).status == session.observe(bad).status == "rollback"
@@ -380,7 +385,7 @@ def test_missing_adapter_no_implicit_probe(name, tmp_path, monkeypatch):
 
     monkeypatch.setattr(selkie, "import_module", unavailable)
     with selkie.open_learning(name, root=tmp_path) as session:
-        assert session.optimize(SPEC).status == "unavailable"
+        assert session.optimize(SPEC, ctx=128, speculative_ms=(8,)).status == "unavailable"
         assert session.simulate(SPEC).reasons == ("no_live_identity",)
         assert session.tune(SPEC, TuneConfig()).status == "unavailable"
     assert not list(tmp_path.iterdir())
@@ -404,7 +409,7 @@ def test_failed_or_late_activation_never_certifies(tmp_path, monkeypatch, failur
 
         monkeypatch.setattr(backend, "activate", activate)
     with LearningSession(root=tmp_path, backend=backend, promotion=Promotion(), clock_ns=clock) as session:
-        result = session.optimize(SPEC)
+        result = _advance(session)
     assert result.selection == "safe_incumbent" and not result.certified_gain
     if failure == "block":
         assert not backend.activations and result.reasons == ("unsafe_block",)
@@ -415,7 +420,7 @@ def test_failed_or_late_activation_never_certifies(tmp_path, monkeypatch, failur
 def test_scheduler_recommendation_without_promotion(tmp_path):
     backend = Backend()
     with LearningSession(root=tmp_path, backend=backend, scheduler=Scheduler()) as session:
-        result = session.optimize(SPEC)
+        result = session.optimize(SPEC, ctx=128, speculative_ms=(8,))
     assert result.initial_gain and not result.certified_gain and result.selection == "safe_incumbent"
     assert "compile" not in backend.calls and "verify" not in backend.calls
 
@@ -434,3 +439,150 @@ def test_later_activation_failure_invalidates_earlier_selection(tmp_path):
     assert report.cells[0].reasons == ("rollback",)
     assert report.cells[1].reasons == ("activation_failed",)
     assert backend.restored == [backend.baseline]
+
+
+@pytest.mark.parametrize("gate", [SequentialAbbaGate, EmpiricalKellyAbbaGate])
+def test_pending_campaign_resumes_with_order_history(tmp_path, gate):
+    options = dict(ctx=128, speculative_ms=(8,))
+    with LearningSession(root=tmp_path, backend=Backend(), promotion=gate()) as session:
+        for i in range(1, 5):
+            result = session.optimize(SPEC, **options)
+            assert result.blocks == i and not session._completed_experiments
+        record, = session._store.read_control().campaigns
+        assert len(record.abba_contrasts) == len(record.baab_contrasts) == 2
+        assert len(record.log_wealth) == (5 if gate is EmpiricalKellyAbbaGate else 4)
+    with LearningSession(root=tmp_path, backend=Backend(), promotion=gate()) as session:
+        result = _advance(session)
+        assert result.certified_gain and result.comparison_index == record.comparison_index
+        assert result.blocks > record.n_blocks
+
+
+@pytest.mark.parametrize("fault", ["order", "telemetry", "envelope"])
+def test_unsafe_block_aborts_permanently(tmp_path, monkeypatch, fault):
+    backend = Backend()
+    original = backend.measure_block
+
+    def unsafe(*args, **kwargs):
+        block = original(*args, **kwargs)
+        if fault == "order":
+            return replace(block, order="ABBA" if block.order == "BAAB" else "BAAB")
+        if fault == "telemetry":
+            return replace(block, telemetry_ok=False)
+        return replace(block, slot_ns=tuple(100 if x == "B" else 1200 for x in block.order))
+
+    options = dict(ctx=128, speculative_ms=(8,))
+    with LearningSession(root=tmp_path, backend=backend, promotion=Promotion()) as session:
+        assert session.optimize(SPEC, **options).blocks == 1
+        monkeypatch.setattr(backend, "measure_block", unsafe)
+        assert not session.optimize(SPEC, **options).certified_gain
+        control = session._store.read_control()
+        campaign, = control.campaigns
+        assert campaign.status == "aborted" and campaign.n_blocks == 1
+        assert control.decisions[0].e_outcome == "aborted"
+        assert campaign.candidate_digest in session._completed_experiments
+    backend = Backend()
+    with LearningSession(root=tmp_path, backend=backend, promotion=Promotion()) as session:
+        assert not session.optimize(SPEC, **options).certified_gain
+        assert "measure" not in backend.calls and session._store.read_control() == control
+
+
+def test_reopen_during_confirmation_and_keep_contention(tmp_path):
+    backend = Backend()
+    with LearningSession(root=tmp_path, backend=backend, promotion=Promotion()) as session:
+        assert _advance(session).certified_gain
+        normal = backend.block
+        trigger = replace(normal, slot_ns=tuple(4000 if x == "B" else 1000 for x in normal.order))
+        assert session.observe(trigger).trigger_digest is not None
+        assert not backend.restored
+    backend = Backend()
+    with LearningSession(root=tmp_path, backend=backend) as session:
+        session._snapshot()
+        assert session.observe(replace(trigger)).status == "rollback"
+        active = session.observe(normal)
+        assert active.status == "active" and active.u == 0 and not session._pending_confirm
+        assert session._store.read_control().monitors == (active,) and not backend.restored
+        session.observe(trigger)
+        assert session.observe(replace(trigger, telemetry_ok=False)).status == "rollback"
+        assert len(backend.restored) == 1
+        assert session._store.read_control().quarantine[0][2] == "SAFETY_FAILED"
+
+
+def test_injected_evidence_cannot_bypass_roof_identity(tmp_path, monkeypatch):
+    backend, evidence = Backend(), Evidence()
+    roof = backend.roof_packet
+    def wrong_context(*args, **kwargs):
+        return replace(roof(*args, **kwargs), safety=_proof(digest_json("wrong")))
+    monkeypatch.setattr(backend, "roof_packet", wrong_context)
+    with LearningSession(root=tmp_path, backend=backend, evidence=evidence) as session:
+        assert not session.optimize(SPEC).physical_accepted
+        assert not evidence.roofs
+
+
+@pytest.mark.parametrize("approval", [False, None, 1])
+def test_gate_must_affirm_dvfs_even_after_crossing(tmp_path, monkeypatch, approval):
+    backend, promotion = Backend(), Promotion()
+    monkeypatch.setattr(promotion, "dvfs_ok", lambda state: approval)
+    with LearningSession(root=tmp_path, backend=backend, promotion=promotion) as session:
+        assert not _advance(session).certified_gain
+        control = session._store.read_control()
+        assert control.campaigns[0].status == "crossed"
+        assert control.decisions[0].e_outcome == "rejected"
+        assert not backend.activations and not control.monitors
+
+
+def test_bundle_admission_best_certified_and_cas_retry(tmp_path, monkeypatch):
+    from selkie.optimize import _physical_plan_general, _plan_for_learning
+
+    plan = _plan_for_learning(SPEC, PROFILE, ctx=128, speculative_ms=(8,))
+    arms = tuple(_physical_plan_general(SPEC, PROFILE, replace(plan.incumbent, flash_splits=k))
+                 for k in (1, 2))
+    assert all(c.executable for c in arms)
+    plan = replace(plan, best=arms[0], candidates=arms)
+    class Both(Scheduler):
+        def select(self, request):
+            self.request = request
+            return Bundle(tuple(e.experiment_id for e in request.experiments),
+                          tuple(g.digest for g in request.groups), .5, .1, .2)
+
+    class Simultaneous(Promotion):
+        def observe(self, state, block):
+            updated = super().observe(state, block)
+            # Evaluate both valid crossings at the same planned analysis time.
+            return replace(updated, status="pending" if updated.n_blocks < 23 else updated.status)
+
+    class TwoArms(Backend):
+        def estimate_compile_cost_s(self, ref, experiment):
+            return .2
+
+        def compile_group(self, request, **kwargs):
+            result = super().compile_group(request, **kwargs)
+            return replace(result, cached=request.schedule_digest == scheduler.request.experiments[0].schedule_digest)
+
+        def measure_block(self, baseline, candidate, **kwargs):
+            block = super().measure_block(baseline, candidate, **kwargs)
+            duration = 1000 if candidate.schedule_digest == scheduler.request.experiments[0].schedule_digest else 970
+            return replace(block, slot_ns=tuple(duration if x == "B" else 1200 for x in block.order))
+
+    backend, scheduler = TwoArms(), Both()
+    with LearningSession(root=tmp_path, backend=backend, promotion=Simultaneous(), scheduler=scheduler,
+                         clock_ns=Clock()) as session:
+        session._snapshot()
+        assert session._recommend(replace(plan, incumbent=replace(plan.incumbent, executable=False)),
+                                  SPEC, 8, 128, 10**9) is None
+        for bad in (replace(arms[0], executable=False), replace(arms[0], speculative_m=1)):
+            assert session._recommend(replace(plan, best=bad, candidates=(bad,)), SPEC, 8, 128, 10**9) is None
+        assert session._recommend(plan, SPEC, 8, 128, 100) is None
+        original = session._store.compare_exchange_control
+        def contend(gen, new):
+            if gen == 0:
+                assert original(gen, replace(new, campaigns=()))
+            return original(gen, new)
+        monkeypatch.setattr(session._store, "compare_exchange_control", contend)
+        monkeypatch.setattr("selkie.runtime.learn_session._plan_for_learning", lambda *a, **kw: plan)
+        result = _advance(session)
+        assert all(g.compile_cost_s == .2 and not g.cached for g in scheduler.request.groups)
+        assert result.compile_cache_hits == result.compile_cache_misses == 1
+        assert result.certified_gain and len(backend.activations) == 1
+        assert result.candidate_digest == scheduler.request.experiments[1].schedule_digest
+        assert len(session._completed_experiments) == 2
+        assert [d.e_outcome for d in session.export_snapshot().decisions] == ["rejected", "promoted"]

@@ -565,8 +565,12 @@ class Campaign(_Record):
     tau: float
     envelope: float
     n_blocks: int
-    log_wealth: tuple[float, float, float, float]
+    log_wealth: tuple[float, ...]
     status: Literal["pending", "crossed", "aborted", "expired"]
+    abba_contrasts: tuple[float, ...] = ()
+    baab_contrasts: tuple[float, ...] = ()
+    u_mean: float = 0.
+    u_m2: float = 0.
 
     def __post_init__(self):
         for d in (self.comparison_digest, self.context_digest, self.baseline_digest,
@@ -574,23 +578,50 @@ class Campaign(_Record):
             check_digest(d)
         _uint(self.comparison_index, self.n_blocks)
         if (not self.comparison_index or self.status not in ("pending", "crossed", "aborted", "expired")
-                or type(self.log_wealth) is not tuple or len(self.log_wealth) != 4):
+                or type(self.log_wealth) is not tuple or len(self.log_wealth) not in (4, 5)
+                or type(self.abba_contrasts) is not tuple or type(self.baab_contrasts) is not tuple
+                or len(self.abba_contrasts) + len(self.baab_contrasts) not in (0, self.n_blocks)):
             raise ValueError("invalid campaign")
-        _finite(self.tau, self.envelope, *self.log_wealth)
+        _finite(self.tau, self.envelope, *self.log_wealth, self.u_mean, self.u_m2,
+                *self.abba_contrasts, *self.baab_contrasts)
 
     @classmethod
     def from_dict(cls, data):
         if type(data) is not dict or "log_wealth" not in data:
             raise ValueError("invalid campaign")
-        return super(Campaign, cls).from_dict(dict(data, log_wealth=_tuple(data["log_wealth"])))
+        # Older v1 records predate resumable order statistics.
+        values = dict(abba_contrasts=[], baab_contrasts=[], u_mean=0., u_m2=0.) | data
+        for name in ("log_wealth", "abba_contrasts", "baab_contrasts"):
+            values[name] = _tuple(values[name])
+        return super(Campaign, cls).from_dict(values)
 
 
 @dataclass(frozen=True, slots=True)
 class MonitorRecord(Monitor, _Record):
+    comparison_index: int | None = None
+    trigger_digest: str | None = None
+    max_kl: float | None = None
+    require_exact: bool = False
+
+    @classmethod
+    def from_dict(cls, data):
+        defaults = dict(comparison_index=None, trigger_digest=None, max_kl=None, require_exact=False)
+        return super(MonitorRecord, cls).from_dict(defaults | data)
+
     def __post_init__(self):
         for d in (self.context_digest, self.checkpoint_digest, self.selected_digest):
             check_digest(d)
         _uint(self.n)
+        if self.comparison_index is not None:
+            _uint(self.comparison_index)
+        if self.trigger_digest is not None:
+            check_digest(self.trigger_digest)
+            if self.status != "rollback":
+                raise ValueError("invalid confirmation state")
+        if self.max_kl is not None:
+            _finite(self.max_kl)
+        if type(self.require_exact) is not bool:
+            raise ValueError("invalid parity policy")
         _finite(self.mu0, self.nu, self.sigma, self.h, self.u)
         if self.status not in ("active", "rollback", "quarantined") or min(self.nu, self.sigma, self.h, self.u) < 0:
             raise ValueError("invalid monitor")

@@ -3,11 +3,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import sys
 from typing import Sequence
 
 import numpy as np
 
 from ...runtime.learn_artifacts import BoundLearningBackend, RoofProbeRow, physical_roof_plan
+from ...runtime.learn_contracts import LiveIdentity
+
+_PROVENANCE = "diagnostic_only_synthetic_sync"
 
 
 def build_tpu_roof_plan(l2_bytes: int) -> tuple[RoofProbeRow, ...]:
@@ -21,9 +25,12 @@ class TpuParameterizedProbeSpec:
     runtime_scalars: tuple[str, ...] = ("probe_selector", "repeat_count", "active_vec_len")
     static_argnums: tuple[int, ...] = ()
     checksum_output: bool = True
+    diagnostic_only: bool = True
+    provenance: str = _PROVENANCE
 
     def __post_init__(self):
-        if (type(self.max_vec_len) is not int or self.max_vec_len <= 0
+        if (self.diagnostic_only is not True or self.provenance != _PROVENANCE
+                or type(self.max_vec_len) is not int or self.max_vec_len <= 0
                 or self.selectors != tuple(range(7)) or self.static_argnums or not self.checksum_output
                 or self.runtime_scalars != ("probe_selector", "repeat_count", "active_vec_len")):
             raise ValueError("invalid TPU roof signature")
@@ -39,8 +46,9 @@ class TpuParameterizedProbeSpec:
             raise ValueError("invalid runtime probe scalars")
 
 
-def verify_single_executable_contract(trace_events: Sequence[dict]) -> tuple[bool, tuple[str, ...]]:
-    """Accept per-dispatch counters or explicit compile and retrace events."""
+def verify_single_executable_contract(trace_events: Sequence[dict], *,
+                                      physical: bool = False) -> tuple[bool, tuple[str, ...]]:
+    """Check executable reuse only. Arithmetic P2 cannot certify physical synchronization."""
     reasons, selectors, signatures = set(), set(), set()
     compiles = 0
     try:
@@ -63,6 +71,11 @@ def verify_single_executable_contract(trace_events: Sequence[dict]) -> tuple[boo
                 continue
             signatures.add(repr((event.get("static_args"), event.get("buffer_shape"), event.get("executable_id"))))
             selector = event.get("probe_selector", event.get("selector"))
+            if physical and (selector == 2 or event.get("diagnostic_only") or event.get("provenance") == _PROVENANCE):
+                reasons.add("diagnostic_only")
+            if ("provenance" in event or "diagnostic_only" in event) and (
+                    event.get("provenance") != _PROVENANCE or event.get("diagnostic_only") is not True):
+                reasons.add("invalid_provenance")
             if type(selector) is not int or not 0 <= selector < 7:
                 reasons.add("invalid_selector")
             else:
@@ -100,11 +113,10 @@ class TpuPallasLearningBackend(BoundLearningBackend):
                 self.retrace_count += 1
                 raise RuntimeError("static probe signature changed")
             return self._executable
-        try:
-            import jax
-            import jax.numpy as jnp
-        except ImportError as exc:
-            raise RuntimeError("live TPU probes require JAX") from exc
+        jax = sys.modules.get("jax")
+        if jax is None:
+            raise RuntimeError("live TPU probes require an explicitly initialized JAX runtime")
+        jnp = jax.numpy
         if jax.default_backend() != "tpu":
             raise RuntimeError("live TPU probes require a TPU device")
 
@@ -149,10 +161,11 @@ class TpuPallasLearningBackend(BoundLearningBackend):
         output, checksum = executable(src, dst, np.int32(probe_selector), np.int32(repeat_count),
                                       np.int32(active_vec_len))
         value = int(checksum)
-        self.trace_events.append(dict(probe_selector=probe_selector, checksum=value, buffer_shape=spec.buffer_shape,
-                                      compile_count=self.single_executable_compile_count,
-                                      retrace_count=self.retrace_count))
-        return output, value
+        event = dict(probe_selector=probe_selector, checksum=value, buffer_shape=spec.buffer_shape,
+                     compile_count=self.single_executable_compile_count, retrace_count=self.retrace_count,
+                     diagnostic_only=spec.diagnostic_only, provenance=spec.provenance)
+        self.trace_events.append(event)
+        return output, value, event.copy()
 
     def close(self) -> None:
         self._executable = None
@@ -160,5 +173,13 @@ class TpuPallasLearningBackend(BoundLearningBackend):
 
 
 def open_learning_backend(target="auto", **bindings) -> TpuPallasLearningBackend | None:
-    """Return None without eagerly importing JAX or touching TPU runtime."""
-    return None
+    """Use only an explicitly requested, already initialized TPU runtime."""
+    jax = sys.modules.get("jax")
+    identity = bindings.get("identity")
+    if (target != "tpu_pallas" or jax is None or not isinstance(identity, LiveIdentity)
+            or identity.profile.tpu is None):
+        return None
+    try:
+        return TpuPallasLearningBackend(**bindings) if jax.default_backend() == "tpu" else None
+    except (AttributeError, OSError, RuntimeError):
+        return None

@@ -316,10 +316,20 @@ class LearnStore:
                 raise ValueError("invalid control generation")
             monitored = {m.context_digest for m in new.monitors}
             if (not set(current.quarantine).issubset(new.quarantine)
-                    or any(m.status == "active" and m.context_digest not in monitored for m in current.monitors)):
+                    or any((m.status == "active" or m.trigger_digest is not None)
+                           and m.context_digest not in monitored for m in current.monitors)):
                 raise ValueError("cannot drop active monitor or quarantine")
             _publish(parent, _CONTROL, new.to_dict(), self._control)
             return True
+
+    def update_control(self, transition, *, attempts=8) -> Control:
+        """Reapply a pure transition to the latest generation on CAS contention."""
+        for _ in range(attempts):
+            current = self.read_control()
+            updated = transition(current)
+            if self.compare_exchange_control(current.generation, updated):
+                return updated
+        raise TimeoutError("learning control contention")
 
     def quarantine(self, digest: str, reason: str) -> None:
         with self._transaction(write=True) as (_, parent):

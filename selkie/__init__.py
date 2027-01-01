@@ -467,9 +467,20 @@ def open_learning(target="auto", *, root=None, kink_record=None, backend=None, e
                 adapter = import_module(modules[name], __name__)
                 factory = getattr(adapter, "open_learning_backend", None) or getattr(adapter, "open_backend", None)
                 if factory is not None:
-                    backend = factory(target)
-                    if backend is not None:
-                        break
+                    candidate = factory(target)
+                    if candidate is not None:
+                        # Auto-opened backends without workload compile/verify bindings cannot execute live tune/compile;
+                        # close them and stay safely in offline prediction-only mode.
+                        has_cuda_src = (getattr(candidate, "backend", None) != "cuda_cute"
+                                        or getattr(candidate, "source_fn", None) is not None)
+                        has_compile = (getattr(candidate, "_compile", None) is not None
+                                       and getattr(candidate, "_verify", None) is not None)
+                        if has_cuda_src and has_compile:
+                            backend = candidate
+                            break
+                        close_fn = getattr(candidate, "close", None)
+                        if callable(close_fn):
+                            close_fn()
             except (ImportError, OSError, RuntimeError):
                 continue
     return LearningSession(target, root=root, kink_record=kink_record, backend=backend, evidence=evidence,

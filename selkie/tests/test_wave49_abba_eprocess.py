@@ -160,10 +160,20 @@ def test_verified_learning_only_adds_rejections():
     before = report(100, 100)
     proposal, = diagnose_rewrites(before, PROFILE)
     evidence = run(SequentialAbbaGate())
+    opts = dict(proof=PROOF, evidence=evidence, checkpoint_digest=D, dvfs_ok=True,
+                expected_comparison_digest=evidence.comparison_digest, expected_context_digest=D)
     def verify(us=90, spill=0, **kwargs):
-        opts = dict(proof=PROOF, evidence=evidence, checkpoint_digest=D)
         return verify_learning_rewrite(before, report(us, spill), proposal, PROFILE, **(opts | kwargs))
     assert verify().accepted
+    for name in ("expected_comparison_digest", "expected_context_digest", "dvfs_ok"):
+        with pytest.raises(TypeError, match=name):
+            verify_learning_rewrite(before, report(90, 0), proposal, PROFILE,
+                                    **{k: v for k, v in opts.items() if k != name})
+    for value in (None, "invalid", "f" * 64):
+        assert not verify(expected_comparison_digest=value).accepted
+        assert not verify(expected_context_digest=value).accepted
+    for value in (False, None, 1):
+        assert not verify(dvfs_ok=value).accepted
     assert not verify(spill=80).accepted
     assert "whole_graph_speedup" in verify(100, allow_neutral_timing_for_spill_cleanup=True).rejection_reasons
     assert not verify(100, min_speedup_pct=0).accepted

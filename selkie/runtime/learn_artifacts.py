@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -10,12 +10,39 @@ import secrets
 import time
 from typing import Callable
 
-from ..learn_math import check_digest, digest_json
+from ..learn_math import check_digest, closed, digest_json
 from ..target import LearnKey
 from . import learn_store as store
 from .learn_contracts import (ArtifactManifest, CandidateRef, CompiledGroup, CompileRequest,
                               LifetimeLedger, LiveIdentity, MatchedBlock, RoofPacket,
-                              RoofRequest, SafetyProof)
+                              RoofRequest, SafetyProof, _checked, _seal)
+
+
+_BINDINGS = "selkie.learn.bindings.v1"
+
+
+def _bindings(data, manifest):
+    _checked(data, _BINDINGS, "artifact_digest executable_digest candidates")
+    digest = _manifest_key(manifest)
+    if (data["artifact_digest"] != digest or data["executable_digest"] != manifest.executable_digest
+            or type(data["candidates"]) is not list):
+        raise ValueError("artifact binding mismatch")
+    refs = []
+    for item in data["candidates"]:
+        closed(item, "context_digest schedule_digest artifact_digest executable")
+        ref = CandidateRef(**item)
+        check_digest(ref.context_digest)
+        check_digest(ref.schedule_digest)
+        if ref.artifact_digest != digest or type(ref.executable) is not bool:
+            raise ValueError("invalid candidate binding")
+        refs.append(ref)
+    return tuple(refs)
+
+
+def _requested(request, digest, candidates):
+    legal = {(e.context_digest, e.schedule_digest) for e in request.experiments if e.legal is True}
+    return tuple(c for c in candidates if type(c) is CandidateRef and c.executable is True
+                 and c.artifact_digest == digest and (c.context_digest, c.schedule_digest) in legal)
 
 
 def _key(key_digest, schedule_digest, source_digest, abi_digest, backend):
@@ -91,15 +118,28 @@ class ArtifactCache:
             store._lock(stack, parent, not create)
             yield parent
 
-    def put(self, manifest: ArtifactManifest, payload: bytes, *, key_obj: LearnKey | None = None) -> Path:
+    def put(self, manifest: ArtifactManifest, payload: bytes, *, key_obj: LearnKey | None = None,
+            bindings: tuple[CandidateRef, ...] = ()) -> Path:
         if key_obj is not None and manifest.key_digest != key_obj.digest:
             raise ValueError("artifact identity mismatch")
         _validate(manifest, payload)
         name = _manifest_key(manifest)
+        sidecar = _seal(_BINDINGS, artifact_digest=name, executable_digest=manifest.executable_digest,
+                        candidates=[asdict(c) for c in bindings])
+        _bindings(sidecar, manifest)
         with self._directory(manifest.key_digest, True) as parent:
+            store._publish(parent, name + ".bindings.json", sidecar, lambda data: _bindings(data, manifest))
             _publish_binary(parent, name + ".bin", payload)
             store._publish(parent, name + ".json", manifest.to_dict(), ArtifactManifest.from_dict)
         return self.root / manifest.key_digest / "artifacts" / (name + ".bin")
+
+    def load_bindings(self, manifest: ArtifactManifest) -> tuple[CandidateRef, ...]:
+        try:
+            with self._directory(manifest.key_digest, False) as parent:
+                raw = store._read(parent, _manifest_key(manifest) + ".bindings.json")
+                return () if raw is None else store._decode(raw, lambda data: _bindings(data, manifest))
+        except (ValueError, OSError, OverflowError):
+            return ()
 
     def load(self, key: LearnKey, artifact_digest: str) -> tuple[ArtifactManifest, bytes] | None:
         try:
@@ -140,11 +180,8 @@ def get_or_compile(request: CompileRequest, *, cache: ArtifactCache, deadline_ns
             valid = False
         if valid:
             _deadline(deadline_ns, clock_ns)
-            # Only return refs whose binding inventory was verified by compile/verify_fn;
-            # never manufacture executable=True without a verified artifact binding.
-            refs = tuple(CandidateRef(e.context_digest, e.schedule_digest, digest,
-                                      bool(e.legal and verify_fn is not None))
-                         for e in request.experiments)
+            refs = _requested(request, digest, cache.load_bindings(manifest))
+            _deadline(deadline_ns, clock_ns)
             return CompiledGroup(manifest, refs, True)
     _deadline(deadline_ns, clock_ns)
     payload, candidates = compile_fn(request, deadline_ns=deadline_ns)
@@ -155,10 +192,9 @@ def get_or_compile(request: CompileRequest, *, cache: ArtifactCache, deadline_ns
     if verify_fn is not None and not verify_fn(manifest, payload):
         raise ValueError("artifact verification failed")
     _deadline(deadline_ns, clock_ns)
-    candidates = tuple(candidates)
-    if candidates or verify_fn is not None:
-        cache.put(manifest, payload, key_obj=request.key)
-    return CompiledGroup(manifest, candidates, False)
+    inventory = tuple(c for c in candidates if type(c) is CandidateRef and c.artifact_digest == digest)
+    cache.put(manifest, payload, key_obj=request.key, bindings=inventory)
+    return CompiledGroup(manifest, _requested(request, digest, inventory), False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,10 +224,11 @@ class BoundLearningBackend:
     format_name: str
 
     def __init__(self, *, identity: LiveIdentity | None = None, cache: ArtifactCache | None = None,
-                 compile_fn=None, verify_artifact_fn=None, verify_fn=None, measure_fn=None,
+                 compile_fn=None, source_fn=None, verify_artifact_fn=None, verify_fn=None, measure_fn=None,
                  activate_fn=None, restore_fn=None, close_fn=None, roof_fn=None,
                  clock_ns=time.monotonic_ns):
         self._identity, self.cache = identity, cache
+        self._source = source_fn
         self._compile, self._verify_artifact = compile_fn, verify_artifact_fn
         self._verify, self._measure = verify_fn, measure_fn
         self._activate, self._restore, self._close = activate_fn, restore_fn, close_fn
@@ -205,6 +242,13 @@ class BoundLearningBackend:
     def identity(self) -> LiveIdentity:
         return self._require(self._identity)
 
+    def source_digest_for(self, ref, experiment):
+        if self._source is None:
+            return ref.context_digest
+        key = self.identity().key
+        draft = CompileRequest(key, ref.schedule_digest, "", key.compiler_hash, self.backend, (experiment,))
+        return sha256(self._require(self._source)(draft).encode("utf-8")).hexdigest()
+
     def roof_packet(self, request: RoofRequest, *, deadline_ns: int) -> RoofPacket:
         _deadline(deadline_ns, self._clock)
         return self._require(self._roof)(request, deadline_ns=deadline_ns)
@@ -212,7 +256,9 @@ class BoundLearningBackend:
     def compile_group(self, request: CompileRequest, *, deadline_ns: int) -> CompiledGroup:
         if request.backend != self.backend or (self._identity and self._identity.key != request.key):
             raise ValueError("compile identity mismatch")
-        return get_or_compile(request, cache=self.cache or ArtifactCache(), deadline_ns=deadline_ns,
+        if self.cache is None:
+            self.cache = ArtifactCache()
+        return get_or_compile(request, cache=self.cache, deadline_ns=deadline_ns,
                               compile_fn=self._require(self._compile), format_name=self.format_name,
                               verify_fn=self._verify_artifact, clock_ns=self._clock)
 

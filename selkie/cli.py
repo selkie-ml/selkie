@@ -543,12 +543,55 @@ def _probe(args):
              f"{r['matrix_tops']:g}") for r in rows))
 
 
-def _profile_records(args, profile):
+def _learning_trace_identity(args):
+    """Read optional batch or per-record SKU metadata before vendor normalization."""
+    from .target import SkuFingerprint
+
+    if args.trace.suffix.lower() in (".csv", ".xml") or not args.trace.is_file():
+        return None, None
+    raw = _calibration_input(args.trace, json_lines=False)
+    rows = raw.get("records", [raw]) if isinstance(raw, dict) else raw
+    batch = SkuFingerprint.from_dict(raw["sku"]) if isinstance(raw, dict) and "sku" in raw else None
+    if not isinstance(rows, list) or not any(isinstance(r, dict) and "sku" in r for r in rows):
+        return batch, None
+    skus = {SkuFingerprint.from_dict(row["sku"]) if isinstance(row, dict) and "sku" in row else batch
+            for row in rows}
+    if batch is not None:
+        skus.add(batch)
+    if len(skus) != 1 or None in skus:
+        raise ValueError("trace must contain a single consistent SKU")
+    if args.backend in ("auto", "records") and all(isinstance(row, dict) and "counters" not in row and
+            {"op_name", "kernel_family", "capture_mode", "gpu_us"} <= row.keys() for row in rows):
+        return skus.pop(), [{k: v for k, v in row.items() if k != "sku"} for row in rows]
+    return skus.pop(), None
+
+
+def _learning_profile(target, sku):
+    from .model_sim import backend_for_profile
+    from .target import SkuFingerprint
+
+    if sku is not None and type(sku) is not SkuFingerprint:
+        raise ValueError("expected a validated trace SKU")
+    aliases = ("cuda_cute", "metal4", "metal4_nax", "metal3_simdgroup", "tpu_pallas")
+    if target == "auto" or target in aliases:
+        if sku is None:
+            raise ValueError("supply a validated trace SKU or a catalog --target such as b200_sm100 or m5u")
+        profile = _offline_profile("auto", sku)
+        backend = backend_for_profile(profile)
+        if target not in ("auto", backend) and not (target == "metal4" and backend.startswith("metal")):
+            raise ValueError("trace SKU conflicts with requested backend")
+        return profile
+    return _offline_profile(target, sku)
+
+
+def _profile_records(args, profile, *, canonical=None):
     from .counters import KernelCounterRecord
 
     pkg = sys.modules.get("selkie")
     loader = getattr(pkg, "load_counter_trace", None)
-    if callable(loader):
+    if canonical is not None:
+        records = tuple(KernelCounterRecord.from_dict(row) for row in canonical)
+    elif callable(loader):
         options = {} if args.capture_mode is None else {"capture_mode": args.capture_mode}
         try:
             records = tuple(loader(args.trace, backend=args.backend, hw_or_profile=profile, **options))
@@ -685,18 +728,21 @@ def _profile(args):
 
     # Only cold NCU captures need target cache geometry during normalization.
     # In particular, validate XML and its sample window before any live probe.
-    profile = None
-    if (args.capture_mode == "cold_flushed_micro" and args.backend in ("auto", "cuda_cute")
-            and args.trace.suffix.lower() != ".xml"):
-        if not learn:
-            profile = resolve_profile(args.target, probe_fn=_probe_fn())
-        elif args.target != "auto":
-            profile = _offline_profile(args.target)
-    records = _profile_records(args, profile)
-    if profile is None:
-        if learn:
-            profile = _offline_profile("m5u" if args.target == "auto" else args.target)
-        else:
+    cold = (args.capture_mode == "cold_flushed_micro" and args.backend in ("auto", "cuda_cute")
+            and args.trace.suffix.lower() != ".xml")
+    if learn:
+        sku, canonical = _learning_trace_identity(args)
+        profile = _learning_profile(args.target, sku) if cold or sku else None
+        records = (_profile_records(args, profile, canonical=canonical) if canonical is not None
+                   else _profile_records(args, profile))
+        identities = [getattr(r, "sku", None) or sku for r in records]
+        if any(identity != (sku or identities[0]) for identity in identities):
+            raise ValueError("trace must contain a single consistent SKU")
+        profile = _learning_profile(args.target, identities[0])
+    else:
+        profile = resolve_profile(args.target, probe_fn=_probe_fn()) if cold else None
+        records = _profile_records(args, profile)
+        if profile is None:
             profile = resolve_profile(args.target, probe_fn=_probe_fn())
 
     try:
@@ -754,7 +800,7 @@ def _profile(args):
                                             sim_evaluator=sim_evaluator)
 
     if learn:
-        with sys.modules["selkie"].open_learning(args.target) as session:
+        with sys.modules["selkie"].open_learning(profile.key.sku) as session:
             learning = session.ingest_profile(records, spec=spec if args.model else None,
                                               m=args.m, ctx=args.ctx, runtime=runtime)
     if args.json:
