@@ -189,6 +189,7 @@ class _CpuCoreIRExecutor:
         self.explicit_workers = explicit_workers
         self.dictionaries = {}
         self.config, self.limit = loaded.hf_config, limit
+        self.nvfp4_weights = getattr(loaded.lowered, "nvfp4_weights", None)
         rope = self.config.params.get("rope_scaling") or {}
         if (rope.get("rope_type", rope.get("type")) in ("longrope", "su")
                 and limit > rope["original_max_position_embeddings"]):
@@ -462,7 +463,7 @@ class _CpuCoreIRExecutor:
 
     def _plan(self, batch, seq, capacity):
         graph = lower_hf_config_to_coreir(self.config, batch=batch, seq=seq,
-                                         ring_cap=capacity, verify=True).expand()
+                                         ring_cap=capacity, verify=True, nvfp4_weights=self.nvfp4_weights).expand()
         verify_graph(graph, allow_boundary=False)
         routed, fused = {}, set()
         for i, node in enumerate(graph.nodes):

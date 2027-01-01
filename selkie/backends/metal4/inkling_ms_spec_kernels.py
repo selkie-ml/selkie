@@ -355,8 +355,7 @@ def spec_source(c, ctx, cap, slots, *, max_batch=32, nax_mxfp8=False, include_co
 def b1_completion_msl(glue: str) -> str:
     """Append after glue_fuse_source for grids of up to 8 rows, independent of RMAX."""
     # Reuse the tie break, nonfinite path, probabilities and run histogram.
-    # Eight SIMD groups cover all rows. All <=64 routes fit in the
-    # histogram's first iteration, and all 128 bins still have an owner.
+    # Eight SIMD groups cover all rows and all 128 bins still have an owner.
     start = glue.index("template<uint Tile>\ninline void glue_top8(")
     top8 = glue[start:glue.index("kernel void ms_glue_router_top8_", start)]
     arg = "device const float *bias,uint tid"
@@ -398,7 +397,7 @@ kernel void ms_b1_router_gemv_top8_t8(LAYER,BF(w,3),FP(bias,4),device atomic_uin
                                       device atomic_uint *tmp [[buffer(6)]],GRID) {
     LANES;
     threadgroup uint last, chosen[128], starts[128];
-    threadgroup atomic_uint counts[128];
+    threadgroup uint counts[128];
     // Stage individual dot4 terms to preserve the 18 additions per lane.
     threadgroup float terms[2][D/128][32];
     uint r=g.y, local_e=warp/4, e=g.x*2+local_e;
@@ -1338,7 +1337,7 @@ def _router_source(moe_mode, nax_mxfp8, chunk_prefill=False):
 kernel void ms_router_top8_t{tile}(LAYER,FP(bias,3),GRID) {{
     threadgroup uint chosen[RMAX*8], starts[128];
     threadgroup float selected[RMAX*8];
-    threadgroup atomic_uint counts[128];
+    threadgroup uint counts[128];
     router_top8<{tile}>(ctl,a,bias,tid,chosen,starts,selected,counts);
 }}
 """ for tile in tiles)
@@ -1358,9 +1357,8 @@ kernel void ms_router_gemv(BASE,BF(w,2),GRID) {
 template<uint Tile>
 inline void router_top8(device SpecCtrl &ctl,device Arena &a,device const float *bias,uint tid,
                         threadgroup uint *chosen,threadgroup uint *starts,threadgroup float *selected,
-                        threadgroup atomic_uint *counts) {
+                        threadgroup uint *counts) {
     LANES;
-    if(tid<128) atomic_store_explicit(&counts[tid],0u,memory_order_relaxed);
     for(uint r=warp;r<ctl.live;r+=16) {
         float unbiased[4], scores[4];
         bool good=true;
@@ -1397,21 +1395,19 @@ inline void router_top8(device SpecCtrl &ctl,device Arena &a,device const float 
         float denom=simd_sum(prob)+1.e-20f;
         if(lane<8) a.probs[r*8+lane]=prob/denom*ROUTE;
     }
-    // A 512-thread group bins up to 1024 routes before computing starts.
-    uint routes=8*ctl.live,ex[2],off[2];
-    for(uint k=0;k<2;k++) {
-        uint q=tid+512*k;
-        if(q<routes) {
-            ex[k]=chosen[q];
-            off[k]=atomic_fetch_add_explicit(&counts[ex[k]],1u,memory_order_relaxed);
-        }
+    uint routes=8*ctl.live;
+    // One writer per expert counts and fills its exclusive range in token order.
+    if(tid<128) {
+        uint count=0;
+        for(uint q=0;q<routes;q++) count+=(chosen[q]==tid);
+        counts[tid]=count;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if(!warp) {
         uint total=0, runs=0;
         for(uint b=0;b<4;b++) {
             uint e=b*32+lane;
-            uint count=atomic_load_explicit(&counts[e],memory_order_relaxed);
+            uint count=counts[e];
             uint tiles=(count+Tile-1)/Tile;
             uint start=total+simd_prefix_exclusive_sum(count);
             uint run=runs+simd_prefix_exclusive_sum(tiles);
@@ -1427,12 +1423,14 @@ inline void router_top8(device SpecCtrl &ctl,device Arena &a,device const float 
         if(!lane) /*BUCKET_COUNT*/a.n_runs[0]=runs;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for(uint k=0;k<2;k++) {
-        uint q=tid+512*k;
-        if(q<routes) {
-            uint dst=starts[ex[k]]+off[k];
-            a.inv[q]=dst;
-            a.lhs[dst]=q/8;
+    if(tid<128) {
+        uint dst=starts[tid];
+        for(uint q=0;q<routes;q++) {
+            if(chosen[q]==tid) {
+                a.inv[q]=dst;
+                a.lhs[dst]=q/8;
+                dst++;
+            }
         }
     }
 }

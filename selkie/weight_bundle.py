@@ -498,10 +498,13 @@ class _GGEntry:
 
 
 class _GGReader:
-    """Unbuffered reads keep the hash and the read boundary identical."""
+    """Hash exactly the consumed bytes and bound allocations across nested metadata."""
+    _formats = "BbHhIifBxxQqd"
     def __init__(self, f, size):
         self.f, self.remaining = f, size
         self.digest = sha256()
+        self.items_left = 4_000_000
+        self.string_bytes_left = 128 << 20
 
     def read(self, n):
         _check(0 <= n <= self.remaining, "GGUF header out of bounds")
@@ -515,7 +518,10 @@ class _GGReader:
         return struct.unpack("<" + fmt, self.read(struct.calcsize("<" + fmt)))[0]
 
     def string(self):
-        return self.read(self.number("Q")).decode("utf8")
+        size = self.number("Q")
+        _check(size <= self.string_bytes_left, "GGUF string data too large")
+        self.string_bytes_left -= size
+        return self.read(size).decode("utf8")
 
     def value(self, kind, depth=0):
         _check(kind <= 12 and depth <= 16, "invalid GGUF metadata type or nesting")
@@ -523,33 +529,49 @@ class _GGReader:
             return self.string()
         if kind == 9:
             elem, n = self.number("I"), self.number("Q")
-            _check(elem <= 12 and n <= self.remaining, "invalid GGUF array")
-            for _ in range(n):
-                self.value(elem, depth + 1)
-            return None
-        value = self.number("BbHhIifBxxQqd"[kind])
+            _check(elem <= 12 and n <= min(self.remaining, self.items_left), "invalid GGUF array")
+            self.items_left -= n
+            if elem in (8, 9):
+                return [self.value(elem, depth + 1) for _ in range(n)]
+            fmt = "<" + self._formats[elem]
+            raw = self.read(n * struct.calcsize(fmt))
+            if elem == 7:
+                _check(max(raw, default=0) <= 1, "invalid GGUF bool")
+                return list(map(bool, raw))
+            return [v for v, in struct.iter_unpack(fmt, raw)]
+        value = self.number(self._formats[kind])
         if kind == 7:
             _check(value <= 1, "invalid GGUF bool")
+            return bool(value)
         return value
+
+    def metadata(self):
+        _check(self.read(4) == b"GGUF" and self.number("I") == 3, "expected GGUF v3")
+        count, kv = self.number("Q"), self.number("Q")
+        _check(count * 32 + kv * 13 <= self.remaining and kv <= 100_000, "invalid GGUF counts")
+        meta = {}
+        for _ in range(kv):
+            key, kind = self.string(), self.number("I")
+            _check(key and key not in meta, "duplicate or empty GGUF key")
+            value = self.value(kind)
+            if key == "general.alignment":
+                _check(kind == 4 and value > 0 and not value & (value - 1), "invalid GGUF alignment")
+            meta[key] = value
+        return count, meta
+
+
+def read_gguf_metadata(path: str | Path) -> dict[str, object]:
+    """Read bounded GGUF v3 key/value data without loading tensor payloads."""
+    with Path(path).open("rb") as f:
+        return _GGReader(f, os.fstat(f.fileno()).st_size).metadata()[1]
 
 
 def _read_gguf(path):
     with path.open("rb", buffering=0) as f:
         stat = os.fstat(f.fileno())
         r = _GGReader(f, stat.st_size)
-        _check(r.read(4) == b"GGUF" and r.number("I") == 3, "expected GGUF v3")
-        count, kv = r.number("Q"), r.number("Q")
-        _check(count * 32 + kv * 13 <= r.remaining, "invalid GGUF counts")
-        alignment, keys = 32, set()
-        for _ in range(kv):
-            key, kind = r.string(), r.number("I")
-            _check(key and key not in keys, "duplicate or empty GGUF key")
-            keys.add(key)
-            value = r.value(kind)
-            if key == "general.alignment":
-                _check(kind == 4 and value > 0 and not value & (value - 1),
-                       "invalid GGUF alignment")
-                alignment = value
+        count, meta = r.metadata()
+        alignment = meta.get("general.alignment", 32)
         info = {}
         for _ in range(count):
             name, rank = r.string(), r.number("I")
@@ -561,6 +583,8 @@ def _read_gguf(path):
             _check(all(dims) and dims[0] % block == 0 and offset % alignment == 0,
                    "invalid GGUF shape or offset")
             shape = dims[::-1] if rank > 1 else (1, dims[0])
+            # _entry creates one descriptor per leading expert plane.
+            _check(rank != 3 or shape[0] <= 4096, "GGUF expert tensor exceeds 4096 planes")
             info[name] = shape, fmt, bits, group, offset, prod(dims) // block * size
         base = (f.tell() + alignment - 1) // alignment * alignment
     entries, spans = {}, []
@@ -580,7 +604,7 @@ def _read_gguf(path):
     for start, stop in sorted(spans):
         _check(start >= end, "overlapping GGUF tensors")
         end = stop
-    return entries, r.digest.hexdigest(), [(path.name, stat.st_size, stat.st_mtime_ns)]
+    return entries, r.digest.hexdigest(), [(path.name, stat.st_size, stat.st_mtime_ns)], meta
 
 
 def encode_gguf_blocks(codes, fmt, d, *, scales=None, mins=None, dmin=None):
@@ -1392,11 +1416,12 @@ def _is_gguf(path):
 def _header(path, *, allow_raw=False, include=None):
     """Keep the cache usable for legacy arbitrary WeightStream byte planes."""
     if _is_gguf(path):
-        entries, digest, stats = _read_gguf(path)
+        entries, digest, stats, metadata = _read_gguf(path)
         if include is not None:
             entries = {k: v for k, v in entries.items() if include(k)}
         tag, safe, gguf, headers = "gguf_v3", None, digest, {}
     else:
+        metadata = {}
         stream = WeightStream(path)
         try:
             entries = _group_entries(stream.entries if include is None else
@@ -1415,7 +1440,7 @@ def _header(path, *, allow_raw=False, include=None):
                   mtime_ns=max(mtime for _, _, mtime in stats),
                   gain_norm_version=1, tensor_count=len(entries),
                   shards=stats, shard_headers=headers)
-    return dict(sorted(entries.items())), header
+    return dict(sorted(entries.items())), header, metadata
 
 
 def _manifest(entries, header, resolved):
@@ -1435,7 +1460,9 @@ class WeightBundle:
 
     def __init__(self, path: str | Path, *, include=None):
         self.path = Path(path).resolve()
-        self._entries, self._header = _header(self.path, include=include)
+        self._entries, self._header, metadata = _header(self.path, include=include)
+        # Keep tokenizer arrays out of the source manifest and its cache key.
+        self.gguf_metadata = MappingProxyType(metadata)
         self._resolved = set()
 
     def source_manifest(self) -> dict[str, object]:
@@ -1591,5 +1618,5 @@ class WeightBundle:
 
 
 def read_bundle_header_manifest(path):
-    entries, header = _header(Path(path).resolve(), allow_raw=True)
+    entries, header, _ = _header(Path(path).resolve(), allow_raw=True)
     return _manifest(entries, header, set())
