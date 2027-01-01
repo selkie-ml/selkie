@@ -11,6 +11,7 @@ from ..contracts import OrderPolicy
 from ..hw_knowledge import (EngineLink, EngineSpec, FabricSpec, HardwareKnowledge,
                             PlatformKnowledge, StagingLaw, _flags, _ints, _numbers, _rates)
 from ..ir import ModelSpec, WeightSpec
+from ..representation_contracts import CachePolicy, TranslationHierarchy
 from ..model_sim import (_FAMILY, _tensor_bytes, _weight_codec, codec_bytes_per_elem,
                          state_slot_bytes, weight_nbytes, weight_pack_bytes)
 from ..sim import (GuardrailReport, HeteroBoundary, HeteroOp, HeteroProgram, HeteroRegion,
@@ -24,6 +25,8 @@ from .contraction_ir import CoissueMode, uses_mpp
 from .gqa_flash_decode import DecodeResources, select_split_kv
 from .io_floor import expected_active_experts
 from .physical_pricing import SplitCostOverlay
+from .w69a_representation import (EpochStream, beats_baseline, enumerate_q4_launches,
+                                  price_coupled_epoch, select_q4_launch)
 
 __all__ = (
     "AttentionTilingPlan", "CommandBufferModePlan", "HardwareLoweringPlan", "MoeDispatchPlan",
@@ -34,7 +37,8 @@ __all__ = (
     "live_decode_resources", "select_split_kv",
     "select_command_buffer_mode", "select_moe_dispatch", "select_spatial_overlap",
     "select_superpage_arena", "select_unpack_mode", "solve_hardware_plan",
-    "HeterogeneousPlan", "extract_hetero_ops", "partition_heterogeneous",
+    "HeterogeneousPlan", "extract_hetero_ops", "partition_heterogeneous", "plan_heterogeneous",
+    "enumerate_hardware_plans",
     "SplitKCost", "evaluate_split_k_cost", "coissue_overlap_frac",
 )
 
@@ -255,7 +259,7 @@ class HardwareLoweringPlan:
 
 @dataclass(frozen=True, slots=True)
 class MoeDispatchPlan:
-    dispatch: Literal["grouped_gemm", "ragged_dot", "pipelined_fused"]
+    dispatch: Literal["grouped_gemm", "ragged_dot", "pipelined_fused", "independent_routes"]
     precision_mode: str
 
 
@@ -275,10 +279,20 @@ def _uses_dma(hw):
 
 def select_moe_dispatch(profile_or_hw: TargetProfile | HardwareKnowledge, *,
                         weight_codec: str, group_size: int = 0, m_per_expert: int = 16,
-                        fused_epilogue: bool = False, prepacked: bool = False) -> MoeDispatchPlan:
+                        fused_epilogue: bool = False, prepacked: bool = False,
+                        translation: TranslationHierarchy | None = None, use_coupled_pricing: bool = False,
+                        histogram: tuple[int, ...] | None = None, n=4096, k=4096,
+                        uncertainty_us=0., min_margin_us=0.) -> MoeDispatchPlan:
     """Choose an expert projection path from staging requirements and matrix rates."""
     hw = profile_or_hw.knowledge if isinstance(profile_or_hw, TargetProfile) else profile_or_hw
     if not _uses_dma(hw):
+        if use_coupled_pricing and weight_codec == "q4_g64":
+            launches = enumerate_q4_launches(m=sum(histogram) if histogram else m_per_expert,
+                                             n=n, k=k, bindings_digest="", expert_count=len(histogram or (1,)))
+            selected = select_q4_launch(launches, profile_or_hw=hw, histogram=histogram,
+                                        translation=translation, uncertainty_us=uncertainty_us,
+                                        min_margin_us=min_margin_us)
+            return MoeDispatchPlan(selected.kernel_key, weight_codec)
         return MoeDispatchPlan("grouped_gemm", weight_codec)
     if not prepacked and not fused_epilogue and weight_codec in ("bf16", "fp8", "s8"):
         return MoeDispatchPlan("ragged_dot", "native")
@@ -290,11 +304,25 @@ def select_moe_dispatch(profile_or_hw: TargetProfile | HardwareKnowledge, *,
         # Short scale groups need a rescale inside a physical K issue. Small
         # expert batches also fail to amortize activation quantization.
         precision = "w4a16"
-        if not prepacked and group_size >= mxu_k and m_per_expert >= 97:
+        if not prepacked and group_size >= mxu_k and (use_coupled_pricing or m_per_expert >= 97):
             native = [a for a in atoms if not a.is_emulated]
             integer = max((a.sustained_tops for a in native if a.a_dtype == "s8"), default=0.)
             wider = max((a.sustained_tops for a in native if a.a_bits > 8), default=0.)
-            if integer > wider:
+            if use_coupled_pricing and integer > wider > 0:
+                ops = 2 * m_per_expert * n * k
+                weights = ceil(n * k * (.5 + 4 / group_size))
+                x = m_per_expert * k
+                def projection(rate, width):
+                    return price_coupled_epoch(hw, translation=translation, m_flight=hw.execution.cores,
+                        streams=(EpochStream(weights, compulsory_bytes=weights),
+                                 EpochStream(width * x, compulsory_bytes=width * x)),
+                        compute_us=ops / (rate * 1e6), overlap=.8)
+                base, quant = projection(wider, 2), projection(integer, 1)
+                pack = hw.sync.issue_us + 3 * x / (1000 * hw.memory.main_level().read_gbs)
+                if not quant.cliff_guard and beats_baseline(quant.estimated_us + pack, base.estimated_us,
+                        uncertainty_us=uncertainty_us, min_margin_us=min_margin_us):
+                    precision = "w4a8"
+            elif not use_coupled_pricing and integer > wider:
                 precision = "w4a8"
     return MoeDispatchPlan("pipelined_fused", precision)
 
@@ -523,7 +551,8 @@ def select_spatial_overlap(profile_or_hw: TargetProfile | HardwareKnowledge, *,
                            split_k_candidates: tuple[int, ...] = (1, 2, 4),
                            supported_split_k: tuple[int, ...] = (1, 2, 4),
                            supported_simdgroups: tuple[int, ...] = (2, 4, 8),
-                           panel_n: int = 64) -> SpatialOverlapPlan:
+                           panel_n: int = 64, translation: TranslationHierarchy | None = None,
+                           use_coupled_pricing: bool = False, uncertainty_us=0., min_margin_us=0.) -> SpatialOverlapPlan:
     """Compare concurrent and serial time. A negative delta favors overlap."""
     _ints(sibling_n, sibling_k, sibling_m, attn_layers, panel_n,
           *split_k_candidates, *supported_split_k, *supported_simdgroups)
@@ -531,8 +560,15 @@ def select_spatial_overlap(profile_or_hw: TargetProfile | HardwareKnowledge, *,
     _numbers(attn_us, sibling_base_us, extra_merge_us)
     hw = profile_or_hw.knowledge if isinstance(profile_or_hw, TargetProfile) else profile_or_hw
     e, cache = hw.execution, hw.memory.outer_cache()
-    resident = cache is not None and attn_layers * attn_kv_bytes_per_visit <= cache.full_hit_bytes
-    attn = 0. if resident else attn_kv_bytes_per_visit / (1000 * max(attn_us, 1e-3))
+    kv = attn_layers * attn_kv_bytes_per_visit
+    if use_coupled_pricing:
+        joint = price_coupled_epoch(hw, translation=translation, m_flight=e.cores,
+            streams=(EpochStream(kv, attn_kv_bytes_per_visit),
+                     EpochStream(sibling_weight_bytes, compulsory_bytes=sibling_weight_bytes)))
+        resident = joint.outer_hit
+    else:
+        resident = cache is not None and kv <= cache.full_hit_bytes
+    attn = (1 - resident) * attn_kv_bytes_per_visit / (1000 * max(attn_us, 1e-3))
     sibling = sibling_weight_bytes / (1000 * max(sibling_base_us, 1e-3))
     combined = attn + sibling
     budget = .85 * hw.memory.main_level().read_gbs
@@ -549,11 +585,15 @@ def select_spatial_overlap(profile_or_hw: TargetProfile | HardwareKnowledge, *,
     groups = next((g for g in legal_sg if g >= target_sg), legal_sg[-1]) if legal_sg else 0
     # The supplied sibling timing already prices the projection. Charge up
     # to 5% of the concurrently active interval for shared bandwidth.
-    contention = .05 * min(attn_us, sibling_base_us) * combined / budget
+    if use_coupled_pricing:
+        contention = max(0., joint.memory_us - max(attn_us, sibling_base_us))
+    else:
+        contention = .05 * min(attn_us, sibling_base_us) * combined / budget
     serial = attn_us + sibling_base_us
     overlap = max(attn_us, sibling_base_us) + hw.sync.scope_us + extra_merge_us + contention
-    enable = (hw.sync.has_concurrent_epochs and fits and split is not None and groups > 0
-              and combined <= budget and overlap < serial)
+    wins = (not joint.cliff_guard and beats_baseline(overlap, serial, uncertainty_us=uncertainty_us,
+            min_margin_us=min_margin_us)) if use_coupled_pricing else combined <= budget and overlap < serial
+    enable = hw.sync.has_concurrent_epochs and fits and split is not None and groups > 0 and wins
     evidence = dict(concurrent_epochs=hw.sync.has_concurrent_epochs, ram_fits=fits,
                     legal_split=split is not None, group_limit=group_limit, panels=panels,
                     cache_resident=resident,
@@ -591,13 +631,30 @@ class SuperpageArenaDecision:
 
 def select_superpage_arena(profile_or_hw: TargetProfile | HardwareKnowledge, *,
                            n_buffers: int, total_bytes: int,
-                           stream_count: int = 1) -> SuperpageArenaDecision:
+                           stream_count: int = 1, translation: TranslationHierarchy | None = None,
+                           use_coupled_pricing: bool = False, uncertainty_us=0., min_margin_us=0.) -> SuperpageArenaDecision:
     """Pool buffers when preserved superpages can reduce translation pressure."""
     _ints(n_buffers, stream_count, minimum=1)
     _ints(total_bytes, minimum=0)
     hw = profile_or_hw.knowledge if isinstance(profile_or_hw, TargetProfile) else profile_or_hw
     mem = hw.memory
     page, minimum = mem.superpage_bytes, 2
+    if use_coupled_pricing:
+        h = translation
+        if not (h and h.va_preserves_superpage and h.page_bytes and h.superpage_bytes
+                and h.superpage_bytes > h.page_bytes and h.tlb_l2_entries):
+            return SuperpageArenaDecision(False, page, 1, "No verified translation reach or backing")
+        page = h.superpage_bytes
+        padding = (-total_bytes) % page + (n_buffers - 1) * 63
+        stream = EpochStream(total_bytes, stride_bytes=h.page_bytes, accesses=ceil(total_bytes / h.page_bytes))
+        args = dict(streams=(stream,), translation=h, m_flight=stream_count)
+        normal = price_coupled_epoch(hw, **args)
+        pooled = price_coupled_epoch(hw, cache_policy=CachePolicy.SUPERPAGE_ARENA, **args)
+        overhead = padding / (1000 * mem.main_level().write_gbs)
+        wins = not pooled.cliff_guard and beats_baseline(pooled.tlb_us + overhead, normal.tlb_us,
+                    uncertainty_us=uncertainty_us, min_margin_us=min_margin_us)
+        return SuperpageArenaDecision(wins, page, 1,
+            f"TLB savings {normal.tlb_us - pooled.tlb_us:.6g} us, padding {overhead:.6g} us")
     if page <= 0:
         reason = "No known superpage size"
     elif not mem.va_preserves_superpage:
@@ -1191,8 +1248,58 @@ def solve_hardware_plan(profile_or_hw: TargetProfile | HardwareKnowledge,
                         physical_overlay: PhysicalCalibrationOverlay | None = None,
                         split_overlay: SplitCostOverlay | None = None, working_set_bytes: int = 0,
                         coherent_1tg_gbs: float | None = None,
-                        expected_sku: SkuFingerprint | None = None) -> HardwareLoweringPlan:
+                        expected_sku: SkuFingerprint | None = None,
+                        translation: TranslationHierarchy | None = None, use_coupled_pricing: bool = False,
+                        uncertainty_us=0., min_margin_us=0.) -> HardwareLoweringPlan:
     """Rank feasible atoms by end-to-end cost. The dtype policy names stored weights."""
+    plans = enumerate_hardware_plans(profile_or_hw, query, physical_overlay=physical_overlay,
+                                    split_overlay=split_overlay, working_set_bytes=working_set_bytes,
+                                    coherent_1tg_gbs=coherent_1tg_gbs, expected_sku=expected_sku)
+    best = plans[0]
+    if not use_coupled_pricing or translation is None:
+        return best
+    resolved = _resolve_hw_profile(profile_or_hw, physical_overlay, expected_sku)
+    hw = resolved.knowledge if isinstance(resolved, TargetProfile) else resolved
+    atom = next(a for a in hw.atoms if a.tag == best.atom_tag)
+    weights = ceil(query.N * query.K * atom.w_bytes_per_elem)
+    page = translation.page_bytes or 4096
+    stream = EpochStream(weights, stride_bytes=page, accesses=ceil(weights / page),
+                         compulsory_bytes=weights, streamable=True)
+    evidence = dict(best.rationale)
+    compute = evidence["compute_us"]
+    covered = min(compute, evidence["memory_us"])
+    overlap = min(1., evidence["overlap_us"] / covered) if covered else 1.
+    args = dict(translation=translation, streams=(stream, EpochStream(working_set_bytes)),
+                m_flight=hw.execution.cores, compute_us=compute, overlap=overlap)
+    normal = price_coupled_epoch(hw, **args)
+    options = []
+    if ((translation.supports_cuda_cs or translation.supports_arm_ldnp) and weights % 16 == 0
+            and query.M <= best.tile_m and not query.reuse_k):
+        hinted = price_coupled_epoch(hw, cache_policy=CachePolicy.STREAM_CS_NT, **args)
+        if not hinted.cliff_guard:
+            options.append((hinted.estimated_us, "stream_cs_nt"))
+    if select_superpage_arena(hw, n_buffers=1, total_bytes=weights, stream_count=hw.execution.cores,
+                              translation=translation, use_coupled_pricing=True).enabled:
+        pooled = price_coupled_epoch(hw, cache_policy=CachePolicy.SUPERPAGE_ARENA, **args)
+        pad = (-weights) % translation.superpage_bytes / (1000 * hw.memory.main_level().write_gbs)
+        options.append((pooled.estimated_us + pad, "superpage_arena"))
+    if options:
+        cost, policy = min(options)
+        if beats_baseline(cost, normal.estimated_us, uncertainty_us=uncertainty_us, min_margin_us=min_margin_us):
+            # Replace the original body once, retaining launch, epilogue and join costs.
+            body = compute + evidence["memory_us"] - evidence["overlap_us"]
+            return replace(best, cache_policy=policy, estimated_op_us=best.estimated_op_us - body + cost,
+                           rationale=best.rationale + (("coupled_savings_us", normal.estimated_us - cost),))
+    return best
+
+
+def enumerate_hardware_plans(profile_or_hw: TargetProfile | HardwareKnowledge,
+                             query: WorkloadQuery = WorkloadQuery(), *,
+                             physical_overlay: PhysicalCalibrationOverlay | None = None,
+                             split_overlay: SplitCostOverlay | None = None, working_set_bytes: int = 0,
+                             coherent_1tg_gbs: float | None = None,
+                             expected_sku: SkuFingerprint | None = None) -> tuple[HardwareLoweringPlan, ...]:
+    """All feasible plans in stable legacy preference order."""
     profile_or_hw = _resolve_hw_profile(profile_or_hw, physical_overlay, expected_sku)
     profile = profile_or_hw if isinstance(profile_or_hw, TargetProfile) else None
     hw = profile.knowledge if profile is not None else profile_or_hw
@@ -1227,7 +1334,7 @@ def solve_hardware_plan(profile_or_hw: TargetProfile | HardwareKnowledge,
     if not choices:
         reason = ", ".join(sorted(failures)) or "no allowed compute atom"
         raise ValueError(f"no feasible hardware plan ({reason})")
-    return min(choices, key=lambda choice: choice[0])[1]
+    return tuple(plan for _, plan in sorted(choices, key=lambda choice: choice[0]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1432,7 +1539,9 @@ def _shard_cost(engines, host, accel, block, fabric, links, fractions=()):
                                 fwd_link=links.get((host, accel)), rev_link=links.get((accel, host)))
 
 
-def _candidates(ops, engines, fabric, promote, column, pipeline, last_use=None, links=None):
+def _candidates(ops, engines, fabric, promote, column, pipeline, last_use=None, links=None, *,
+                translation: TranslationHierarchy | None = None, use_coupled_pricing: bool = False,
+                uncertainty_us=0., min_margin_us=0.):
     """Enumerate single-engine and column-sharded candidates across arbitrary N engines."""
     if last_use is None:
         last_use = _last_uses(ops)
@@ -1458,7 +1567,7 @@ def _candidates(ops, engines, fabric, promote, column, pipeline, last_use=None, 
         for idx, accel in chain_engines:
             law = accel.chain[0]
             eligible = chain_eligible[idx]
-            sharding = column and op.M <= 8
+            sharding = column and (use_coupled_pricing or op.M <= 8)
             solo_us = 0.
             for j in range(i, min(len(ops), i + law.max_layers)):
                 tail = ops[j]
@@ -1481,12 +1590,24 @@ def _candidates(ops, engines, fabric, promote, column, pipeline, last_use=None, 
                 if sharding:
                     solo_us += host_times[j]
                     cost = _shard_cost(engines, primary_pool_idx, idx, block, fabric, links)
-                    if cost["us"] < solo_us and not cost["sram_spilled"]:
+                    estimate = cost["us"]
+                    if use_coupled_pricing and isfinite(estimate):
+                        # Lane simulation includes fabric service. Add only exposed
+                        # translation and pressure beyond the simulated interval.
+                        streams = tuple(EpochStream(t.weight_bytes_native,
+                                        compulsory_bytes=t.weight_bytes_native) for t in block)
+                        epoch = price_coupled_epoch(streams=streams, translation=translation,
+                            dram_gbs=fabric.cap_gbs * fabric.joint_eff, m_flight=accel.instances + 1)
+                        estimate = max(estimate, epoch.outer_us, epoch.dram_us) + epoch.tlb_us
+                        if epoch.cliff_guard or not beats_baseline(estimate, solo_us,
+                                uncertainty_us=uncertainty_us, min_margin_us=min_margin_us):
+                            continue
+                    if estimate < solo_us and not cost["sram_spilled"]:
                         fractions = (cost["host_fraction"], cost["accel_fraction"])
                         choices.append(HeteroRegion(0, primary_pool_idx, indices, "column_shard",
                                                     law.spatial[0], 1, accel.instances,
                                                     cost["cout_shards"], fractions,
-                                                    estimated_us=cost["us"], shard_engine_idx=idx))
+                                                    estimated_us=estimate, shard_engine_idx=idx))
         yield choices
 
 
@@ -1842,6 +1963,8 @@ def partition_heterogeneous(
     links: tuple[EngineLink, ...] = (), m: int = 1, ctx: int = 2048,
     codec_override: str | None = None, allow_fp16_promotion: bool = False,
     allow_column_sharding: bool = True, allow_chunk_pipeline: bool = True, heft: bool = False,
+    translation: TranslationHierarchy | None = None, use_coupled_pricing: bool = False,
+    uncertainty_us=0., min_margin_us=0.,
 ) -> HeterogeneousPlan:
     """Partition a model or a synthetic DAG across arbitrary N engines sharing a memory fabric.
 
@@ -1898,7 +2021,9 @@ def partition_heterogeneous(
         raise ValueError("expected a nonempty program")
     last_use = _last_uses(ops)
     candidates = tuple(_candidates(ops, engines, fabric, allow_fp16_promotion,
-                                   allow_column_sharding, allow_chunk_pipeline, last_use, directed))
+                                   allow_column_sharding, allow_chunk_pipeline, last_use, directed,
+                                   translation=translation, use_coupled_pricing=use_coupled_pricing,
+                                   uncertainty_us=uncertainty_us, min_margin_us=min_margin_us))
 
     def solve(choices):
         regions, cuts, us = _partition(ops, choices, engines, last_use, fabric, directed)
@@ -1931,3 +2056,6 @@ def partition_heterogeneous(
                 < simulate_heterogeneous(program, knowledge).wall_ms):
             program, estimate, checks = proposal, serial, guards
     return HeterogeneousPlan(program, checks, estimate, _plan_digest(program, engines, fabric, links))
+
+
+plan_heterogeneous = partition_heterogeneous

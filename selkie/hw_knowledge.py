@@ -408,6 +408,21 @@ class DvfsLaw(_Record):
         _numbers(self.warmup_lock_ms, self.tdp_onset_compute_ms)
 
 
+def graph_runtime_supported(hw, version, *, minimum) -> bool:
+    """Check graph availability and API version independently of resource limits."""
+    v = version
+    if isinstance(v, str):
+        if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", v):
+            v = tuple(map(int, v.split(".")[:2]))
+        elif v.isdecimal():
+            v = int(v)
+    if type(v) is int:
+        v = v // 1000, v % 1000 // 10
+    return (hw.sync.has_graph
+            and isinstance(v, tuple) and len(v) >= 2
+            and all(type(x) is int and x >= 0 for x in v) and v[:2] >= minimum)
+
+
 @dataclass(frozen=True, slots=True)
 class HardwareKnowledge(_Record):
     memory: MemoryHierarchy

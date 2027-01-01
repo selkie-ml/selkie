@@ -15,6 +15,23 @@ TAU_DEFAULT = math.log(1.02)
 ALPHA_LIFETIME_DEFAULT = 0.0025
 MIXTURE_FRACTIONS = (0.25, 0.50, 0.75, 0.9375)
 KELLY_FRACTIONS = (0.08, 0.20, 0.40, 0.65, 0.85)
+PROMOTION_TIMER_ENVELOPE = math.log(100.)
+PAIR_FRACTIONS = (.5, .8, .95, .995)
+
+
+def timer_bounded_envelope(min_timer_us, deadline_us):
+    """Declare before measuring B. A breach invalidates the entire campaign."""
+    if not all(math.isfinite(x) and x > 0 for x in (min_timer_us, deadline_us)) or deadline_us <= min_timer_us:
+        raise ValueError("invalid timer domain")
+    return math.log(deadline_us) - math.log(min_timer_us)
+
+
+def freeze_aa_tau(aa_log_ratios, timer_floor_log=0., min_tau=.01):
+    values = sorted(abs(x) for x in aa_log_ratios)
+    if (not all(map(math.isfinite, (*values, timer_floor_log, min_tau)))
+            or timer_floor_log < 0 or min_tau <= 0):
+        raise ValueError("invalid A/A pilot")
+    return max(min_tau, timer_floor_log, values[math.ceil(.95 * len(values)) - 1] if values else 0.)
 
 
 def lifetime_alpha(comparison_index: int, alpha_lifetime: float = ALPHA_LIFETIME_DEFAULT) -> float:
@@ -66,16 +83,29 @@ def evaluate_safety_proof(proof: SafetyProof, *, require_zero_ulp: bool = True,
     return not reasons, tuple(reasons)
 
 
-def block_log_contrast(block: MatchedBlock, *, max_timestamp_asymmetry: float = 0.05) -> float:
+def block_log_contrast(block: MatchedBlock, *, max_timestamp_asymmetry: float = 0.05,
+                       timer_domain_us: tuple[float, float] | None = None) -> float:
     t, u = block.slot_ns, block.start_ns
     if (block.order not in ("ABBA", "BAAB") or len(t) != 4 or len(u) != 4
             or not all(math.isfinite(x) and x > 0 for x in t)
             or not all(map(math.isfinite, u)) or any(b < a for a, b in zip(u, u[1:]))
             or not math.isfinite(max_timestamp_asymmetry) or max_timestamp_asymmetry < 0):
         raise ValueError("invalid matched block")
-    span = u[3] - u[0]
-    if span > 0 and abs((u[3] - u[2]) - (u[1] - u[0])) > max_timestamp_asymmetry * max(1., span):
+    def symmetric(points):
+        error = (points[3] - points[2]) - (points[1] - points[0])
+        return abs(error) <= max_timestamp_asymmetry * max(1., points[3] - points[0])
+
+    # Subtract the time origin before adding half-durations to preserve precision.
+    midpoints = tuple((start - u[0]) + duration / 2 for start, duration in zip(u, t))
+    if not (symmetric(u) or symmetric(midpoints)):
         raise ValueError("asymmetric timestamps")
+    if timer_domain_us is not None:
+        # Use the same units as log(deadline_us) - log(min_timer_us) so
+        # rounding at either inclusive endpoint cannot exceed the envelope.
+        lo, hi = timer_domain_us
+        t = tuple(duration / 1000 for duration in t)
+        if any(not lo <= duration <= hi for duration in t):
+            raise ValueError("slot outside declared timer domain")
     a, b, c, d = map(math.log, t)
     return (0.5 if block.order == "ABBA" else -0.5) * ((b - a) + (c - d))
 
@@ -124,12 +154,12 @@ def compare_digest_for(request: ComparisonRequest) -> str:
     return digest_json(data)
 
 
-def _validated_contrast(block: MatchedBlock, context: str) -> float:
+def _validated_contrast(block: MatchedBlock, context: str, *, timer_domain_us=None) -> float:
     if (block.order not in ("ABBA", "BAAB") or block.context_digest != context or block.state_matched is not True
             or block.telemetry_ok is not True or not block.proofs
             or any(not evaluate_safety_proof(p)[0] or p.context_digest != context for p in block.proofs)):
         raise ValueError("invalid block evidence")
-    return block_log_contrast(block)
+    return block_log_contrast(block, timer_domain_us=timer_domain_us)
 
 
 def _initial(request: ComparisonRequest, envelope: float, bets: int) -> EState:
@@ -204,6 +234,67 @@ class SequentialAbbaGate:
     def unclipped_max_ok(self, state: EState) -> bool:
         t = self.campaigns.get(state.comparison_digest)
         return t is not None and t.max_x <= state.envelope and state.status in ("pending", "crossed")
+
+
+class PairedPromotionService(SequentialAbbaGate):
+    """Update wealth once per randomized complementary pair. n_blocks counts raw blocks."""
+    def __init__(self, aa_log_ratios=(), *, timer_floor_log=0., min_timer_us=1.,
+                 deadline_us=100., min_pairs=8, max_blocks=512,
+                 alpha_lifetime=ALPHA_LIFETIME_DEFAULT):
+        super().__init__(alpha_lifetime)
+        self.tau = freeze_aa_tau(aa_log_ratios, timer_floor_log)
+        self.envelope = timer_bounded_envelope(min_timer_us, deadline_us)
+        self.timer_domain_us = (min_timer_us, deadline_us)
+        if (type(min_pairs) is not int or type(max_blocks) is not int or min_pairs < 8
+                or max_blocks < 2 * min_pairs or max_blocks % 2 or self.envelope <= self.tau):
+            raise ValueError("invalid paired campaign")
+        self.min_pairs, self.max_blocks = min_pairs, max_blocks
+        self.measurement_policy = ("paired.v2", min_timer_us, deadline_us, self.envelope, self.tau,
+                                   min_pairs, max_blocks, alpha_lifetime, PAIR_FRACTIONS)
+
+    @property
+    def min_timer_us(self):
+        return self.timer_domain_us[0]
+
+    @property
+    def deadline_us(self):
+        return self.timer_domain_us[1]
+
+    def begin(self, request):
+        if (request.envelope, request.tau) != (self.envelope, self.tau):
+            raise ValueError("paired measurement contract mismatch")
+        return super().begin(request)
+
+    def observe(self, state, block):
+        tracker = self.campaigns.get(state.comparison_digest)
+        if (tracker is None or state.status != "pending" or state.envelope != self.envelope
+                or state.tau != self.tau):
+            return replace(state, status="aborted")
+        a, b = tracker.abba_contrasts, tracker.baab_contrasts
+        try:
+            x = _validated_contrast(block, tracker.context_digest, timer_domain_us=self.timer_domain_us)
+            own, other = (a, b) if block.order == "ABBA" else (b, a)
+            if (abs(x) > state.envelope or len(block.proofs) != 4 or len(own) > len(other)
+                    or len(a) + len(b) != state.n_blocks or abs(len(a) - len(b)) > 1):
+                return replace(state, status="aborted")
+            own.append(x)
+            tracker.max_x = max(tracker.max_x, x)
+            if len(a) != len(b):
+                return replace(state, n_blocks=state.n_blocks + 1)
+            z = (a[-1] + b[-1]) / 2
+            updated = _update(state, z, tuple(f / (state.envelope + state.tau) for f in PAIR_FRACTIONS))
+        except (TypeError, ValueError, ArithmeticError, AttributeError):
+            return replace(state, status="aborted")
+        if self.dvfs_ok(updated) and _crossed(updated, self.alpha_lifetime):
+            return replace(updated, status="crossed")
+        return replace(updated, status="expired") if updated.n_blocks >= self.max_blocks else updated
+
+    def dvfs_ok(self, state):
+        if state.n_blocks < 2 * self.min_pairs or state.n_blocks % 2 or not super().dvfs_ok(state):
+            return False
+        t = self.campaigns[state.comparison_digest]
+        a, b = t.abba_contrasts, t.baab_contrasts
+        return len(a) == len(b) and max(math.fsum(a), math.fsum(b)) < -len(a) * state.tau
 
 
 def compute_pilot_envelope(pilot_contrasts: Sequence[float]) -> tuple[float, float]:

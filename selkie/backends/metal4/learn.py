@@ -21,9 +21,13 @@ from ...learn_math import digest_json
 from ...runtime.learn_artifacts import BoundLearningBackend, RoofProbeRow, physical_roof_plan
 from ...runtime.learn_contracts import (CHANNELS, BatchTimingV1, LaunchDiagnosticsV1, LearningCapabilities,
                                        LiveIdentity, RoofPacket, SafetyProof)
+from ...runtime.learn_registry import translation_hooks
 from ...target import HARDWARE_PROFILES, CounterSample, LearnKey, SkuFingerprint, TargetProfile
 from .counter_capture import (process_usage_interval, process_usage_v6,
                               sample_apple_silicon_telemetry, timestamp_us)
+
+
+discover_translation_provider, attach_translation_sidecar = translation_hooks(__package__)
 
 
 _MARKER = 0x13579BDF

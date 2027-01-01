@@ -15,6 +15,8 @@ from types import MappingProxyType
 from typing import Any, Literal
 
 from .learn_math import check_digest, check_version, digest_json
+from .hw_knowledge import graph_runtime_supported
+from .representation_contracts import TranslationHierarchy, validate_translation_hierarchy
 from .hw_knowledge import (CalibrationPoint, ChainLaw, EngineBinding, EngineLink, EngineSpec,
                            FabricSpec, GatherLaw, HardwareKnowledge, HardwareProfile,
                            M5U_REALIZED_BW_GBS, PlatformKnowledge, PoolLaw, RateEntry,
@@ -809,6 +811,30 @@ NVIDIA_SKU_ALIASES = MappingProxyType({
     "b300_sm100": "b300_288gb_sm100",
     **SM103_SKU_ALIASES,
 })
+
+
+def cuda_conditional_graph_supported(profile, *, driver_cuda_version=None) -> bool:
+    """Read-only check. Catalog projections with unknown drivers need an explicit version."""
+    if (not isinstance(profile, TargetProfile) or profile.key.backend not in ("cuda_cute", "synthetic")
+            or profile.key.arch != profile.schedule_arch or profile.has_graph is False
+            or profile.schedule_arch not in ("sm89", "sm90", "sm100", "sm103")):
+        return False
+    version = profile.key.driver if driver_cuda_version is None else driver_cuda_version
+    if isinstance(version, str):
+        version = version.removeprefix("CUDA-")
+    return graph_runtime_supported(profile.knowledge, version, minimum=(12, 4))
+
+
+cuda_conditional_graph_capability = cuda_conditional_graph_supported
+
+
+def representation_capability_digest(profile, *, translation: TranslationHierarchy | None = None,
+                                     driver_cuda_version=None) -> str:
+    if translation is not None:
+        validate_translation_hierarchy(translation)
+    return digest_json(("representation.capabilities.v1", profile.to_dict(), driver_cuda_version,
+                        cuda_conditional_graph_supported(profile, driver_cuda_version=driver_cuda_version),
+                        translation.canonical_digest() if translation else None))
 
 
 def cuda_resource_arch(profile) -> str | None:

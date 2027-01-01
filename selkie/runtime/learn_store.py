@@ -15,6 +15,8 @@ import time
 from ..learn_math import (Evidence, canonical_json, check_digest, evidence_from_dict,
                           evidence_to_dict, merge)
 from ..target import LearnKey
+from ..representation_contracts import (TRANSLATION_SIDECAR_SCHEMA, TranslationHierarchy,
+                                         validate_translation_hierarchy)
 from .learn_contracts import (CHANNEL_FIELDS, Control, LifetimeLedger, PhysicalCache, REASON_CODES,
                               channel_digest, channel_freshness, physical_regime_digest)
 
@@ -22,7 +24,9 @@ from .learn_contracts import (CHANNEL_FIELDS, Control, LifetimeLedger, PhysicalC
 _CONTROL = "control.v1.json"
 _EVIDENCE = "evidence.v1.json"
 _PHYSICAL = "physical.v2.json"
+_TRANSLATION = "translation.v1.json"
 _SCHEMAS = {_EVIDENCE: ("selkie.learn.evidence.v1", "CORRUPT_EVIDENCE"),
+            _TRANSLATION: (TRANSLATION_SIDECAR_SCHEMA, "CORRUPT_EVIDENCE"),
             _CONTROL: ("selkie.learn.control.v1", "CORRUPT_CONTROL"),
             _PHYSICAL: ("selkie.learn.physical_cache.v2", "CORRUPT_PHYSICAL")}
 _LEDGER = "lifetime.json"
@@ -126,10 +130,10 @@ def _walk(stack, path, create):
     return _private(parent, directory=True)
 
 
-def _lock(stack, parent, readonly, deadline_ns=None):
+def _lock(stack, parent, readonly, deadline_ns=None, *, name=".lock"):
     flags = os.O_RDONLY if readonly else os.O_RDWR | os.O_CREAT
     try:
-        fd = os.open(".lock", flags | _FILE_FLAGS, 0o600, dir_fd=parent)
+        fd = os.open(name, flags | _FILE_FLAGS, 0o600, dir_fd=parent)
     except FileNotFoundError:
         if readonly and not os.listdir(parent):
             return None
@@ -273,6 +277,10 @@ class LearnStore:
             pass
         return self
 
+    @property
+    def key_digest(self):
+        return self._digest
+
     def __enter__(self):
         if self._closed:
             raise ValueError("closed learning store")
@@ -353,6 +361,33 @@ class LearnStore:
                         os.fsync(q)
                     os.fsync(parent)
             raise
+
+    def _translation(self, data):
+        hierarchy = TranslationHierarchy.from_dict(data)
+        validate_translation_hierarchy(hierarchy)
+        if hierarchy.key_digest != self._digest:
+            raise ValueError("translation namespace mismatch")
+        return hierarchy
+
+    def read_translation_sidecar(self, *, deadline_ns=None) -> TranslationHierarchy | None:
+        with self._transaction(deadline_ns=deadline_ns) as (_, parent):
+            if not self._admitted(parent):
+                return None
+            return self._record(parent, _TRANSLATION, self._translation)
+
+    def _admitted(self, parent):
+        cache = self._record(parent, _PHYSICAL, self._physical)
+        if not cache or not cache.current or not cache.current.fit.channels:
+            return False
+        validate_publication(None, cache.current)
+        return True
+
+    def write_translation_sidecar(self, hierarchy: TranslationHierarchy, *, deadline_ns=None):
+        validate_translation_hierarchy(hierarchy)
+        with self._transaction(write=True, deadline_ns=deadline_ns) as (_, parent):
+            if not self._admitted(parent):
+                raise ValueError("translation requires physical admission")
+            _publish(parent, _TRANSLATION, hierarchy.to_dict(), self._translation)
 
     def _physical(self, data):
         for name in ("current", "previous"):
@@ -472,6 +507,50 @@ class LearnStore:
             if self.compare_exchange_control(current.generation, updated):
                 return updated
         raise TimeoutError("learning control contention")
+
+    @contextmanager
+    def deployment_lock(self, context, *, recovery=False):
+        """Serialize context publication and checkpoint restores outside the namespace lock."""
+        token = _LOCK_DEADLINE.set(None) if recovery else None
+        try:
+            with ExitStack() as stack:
+                with self._transaction(write=True) as (_, parent):
+                    directory = os.dup(parent)
+                    stack.callback(os.close, directory)
+                _lock(stack, directory, False, name=".deploy-" + check_digest(context))
+                yield
+        finally:
+            if token is not None:
+                _LOCK_DEADLINE.reset(token)
+
+    def fail_candidate(self, candidate, *, comparison_index=0, reason="SAFETY_FAILED", prior_monitor=None):
+        """Durably release a failed reservation even if the measurement budget expired."""
+        ctx, digest = candidate.context_digest, candidate.schedule_digest
+
+        def transition(current):
+            campaigns = tuple(replace(c, activation_reserved=False, reservation_owner=None,
+                                      reservation_expires_ns=None)
+                              if c.comparison_index == comparison_index and c.candidate_digest == digest
+                              else c for c in current.campaigns)
+            blocked = set(current.quarantine)
+            blocked.add((ctx, digest, reason, comparison_index))
+            # Atomic rename may already be visible when a directory fsync fails
+            # or the publish deadline expires. Undo only this publication.
+            monitors = tuple((prior_monitor or replace(m, status="rollback", trigger_digest=None))
+                             if comparison_index and (m.context_digest, m.selected_digest, m.comparison_index)
+                             == (ctx, digest, comparison_index) else m for m in current.monitors)
+            decisions = tuple(replace(d, e_outcome="rolled_back") if comparison_index
+                              and d.comparison_index == comparison_index and d.e_outcome == "promoted"
+                              else d for d in current.decisions)
+            return replace(current, generation=current.generation + 1, campaigns=campaigns,
+                           monitors=monitors, decisions=decisions,
+                           quarantine=tuple(sorted(blocked)))
+
+        token = _LOCK_DEADLINE.set(None)
+        try:
+            return self.update_control(transition)
+        finally:
+            _LOCK_DEADLINE.reset(token)
 
     def quarantine(self, digest: str, reason: str) -> None:
         with self._transaction(write=True) as (_, parent):

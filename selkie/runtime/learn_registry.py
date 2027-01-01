@@ -10,6 +10,7 @@ import os
 import sys
 import time
 
+from ..representation_contracts import TranslationProbeProvider, validate_translation_hierarchy
 from .learn_artifacts import BoundLearningBackend
 from .learn_contracts import CHANNELS, CalibrationBackend, LearningCapabilities, LiveIdentity
 
@@ -33,6 +34,53 @@ class LearningRegistration:
     platform: str
     module: str
     factory: str
+
+
+def translation_hooks(package):
+    """Optional post-admission probes. Discovery itself does no device work."""
+    def discover_translation_provider() -> TranslationProbeProvider | None:
+        for name in (f"{package}.w69b_translation", f"{__package__}.w69b_translation"):
+            try:
+                module = import_module(name)
+            except ModuleNotFoundError as exc:
+                if exc.name != name:
+                    raise
+                continue
+            factory = getattr(module, "discover_translation_provider", None)
+            provider = factory() if factory else module
+            if isinstance(provider, TranslationProbeProvider):
+                return provider
+        return None
+
+    def attach_translation_sidecar(store, *, key_digest, deadline_ns, cache_only=False, provider=None):
+        if key_digest != store.key_digest:
+            raise ValueError("translation namespace mismatch")
+        cached = store.read_translation_sidecar(deadline_ns=deadline_ns)
+        if cached is not None or cache_only:
+            return cached
+        physical = store.read_physical(deadline_ns=deadline_ns)
+        if not physical or not physical.current or not physical.current.fit.channels:
+            return None
+        if provider is None:
+            provider = discover_translation_provider()
+        if provider is None:
+            return None
+        result = provider.probe_translation(key_digest, deadline_ns=deadline_ns, cache_only=False)
+        if result is not None:
+            validate_translation_hierarchy(result)
+            store.write_translation_sidecar(result, deadline_ns=deadline_ns)
+        return result
+
+    return discover_translation_provider, attach_translation_sidecar
+
+
+def post_admission_translation(backend, store, *, deadline_ns, cache_only=False):
+    """Use the already selected backend's optional translation adapter."""
+    module = CALIBRATION_MODULES.get(getattr(backend, "backend", ""), type(backend).__module__)
+    _, attach = translation_hooks(module.rpartition(".")[0])
+    provider = backend if isinstance(backend, TranslationProbeProvider) else None
+    return attach(store, key_digest=store.key_digest, deadline_ns=deadline_ns,
+                  cache_only=cache_only, provider=provider)
 
 
 _registry = {}
