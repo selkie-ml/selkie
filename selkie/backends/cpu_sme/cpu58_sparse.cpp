@@ -2,6 +2,29 @@
 #include <chrono>
 #include <cmath>
 
+#ifdef SELKIE_CPU58_PLANS
+#include "w69b_stream.h"
+namespace selkie::cpu58 {
+float run_sparse_stream_dot(const float* x, const float* w, const uint8_t* mask,
+                            size_t n, bool nt) {
+    float sum = 0;
+    size_t i = 0;
+    if (nt && n >= 1024 && aligned69(w)) {
+        for (; i+4 <= n; i+=4) {
+            float values[4];
+            auto v = load69(w+i,true);
+            std::memcpy(values,&v,16);
+            for (unsigned j=0; j<4; ++j)
+                if (mask[i+j]) sum = std::fma(x[i+j],values[j],sum);
+        }
+        publish69(true);
+    }
+    for (; i<n; ++i) if (mask[i]) sum = std::fma(x[i],w[i],sum);
+    return sum;
+}
+} // namespace selkie::cpu58
+#endif
+
 namespace selkie::cpu58 {
 int size_sparse(const CpuCall& c, PlanHeader58& h) noexcept {
     auto m = h.p[0], n = h.p[1], k = h.p[2];

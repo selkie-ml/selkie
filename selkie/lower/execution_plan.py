@@ -52,9 +52,17 @@ class ExecutionPlan:
     segments: tuple[SegmentSpan, ...]
     wipe_slots: tuple[int, ...]
     kernels: tuple[KernelArtifactRef, ...]
+    cache_policy: str = "default"
+
+    def kernel_cache_key(self, kernel_id):
+        kernel = next(k for k in self.kernels if k.kernel_id == kernel_id)
+        if self.cache_policy == "default":
+            return kernel.source_key
+        return hashlib.sha256(json.dumps((kernel.source_key, self.cache_policy)).encode()).hexdigest()
 
     def with_epochs(self, epochs, **options) -> "ExecutionPlan":
         """Rebuild and verify a transformed tape against the same allocation."""
+        options.setdefault("cache_policy", self.cache_policy)
         options.setdefault("force_direct", all(s.kind != "icb" for s in self.segments))
         return build_execution_plan(
             self.bucket_m, self.slots, epochs, self.kernels, rcb_slot=self.rcb_slot,
@@ -85,6 +93,8 @@ def compute_plan_digest(plan: ExecutionPlan) -> str:
 
     tape = {f.name: getattr(plan, f.name) for f in fields(plan)
             if f.name not in ("physical", "plan_digest")}
+    if plan.cache_policy == "default":
+        del tape["cache_policy"]  # Preserve the pre-Wave 69 executable identity.
     data = json.dumps(tape, default=encode, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(data.encode()).hexdigest()
 
@@ -142,6 +152,10 @@ def _cuda_arch(profile):
 
 
 def _check_resources(plan, *, profile=None):
+    require(plan.cache_policy in ("default", "stream_cs", "stream_cs_nc", "stream_nt", "superpage_arena"),
+            "unresolved cache policy")
+    if profile is not None and plan.cache_policy != "default":
+        require(_resolved_policy(plan.cache_policy, profile, None) == plan.cache_policy, "wrong cache policy")
     require(type(plan.bucket_m) is int and plan.bucket_m in _BUCKETS, "invalid bucket_m")
     require(plan.physical is None or type(plan.physical) is PhysicalPlan, "invalid physical plan")
     require(type(plan.slots) is tuple and type(plan.kernels) is tuple, "expected resource tuples")
@@ -352,6 +366,20 @@ def _check_epoch(plan, epoch, op_ids):
     return compute
 
 
+def _conditional_target(profile, predicate):
+    # Conditional execution grants no extended register or shared-memory limits.
+    from ..target import TargetProfile
+    if type(profile) is not TargetProfile or getattr(profile, "supports_conditional_graph", None) is False:
+        return False
+    # Existing compact device-counter tapes require a classifier receipt on
+    # newly eligible architectures. A WHILE capability alone cannot certify it.
+    if predicate == "device_counter" and getattr(profile, "supports_conditional_graph", None) is not True:
+        return bool(_cuda_arch(profile))
+    return bool(_cuda_arch(profile) or (
+        profile.key.backend in ("cuda_cute", "synthetic") and profile.warp_size == 32
+        and profile.key.arch == profile.schedule_arch and profile.key.arch in ("sm89", "sm90")))
+
+
 def _conditional_counters(plan, profile, backing):
     counters = set()
     for epoch in plan.epochs:
@@ -359,7 +387,7 @@ def _conditional_counters(plan, profile, backing):
             if type(op) is not LaunchNode or op.conditional is None:
                 continue
             c = op.conditional
-            require(_cuda_arch(profile) and type(c) is BoundedConditional
+            require(type(c) is BoundedConditional and _conditional_target(profile, c.predicate)
                     and type(c.kind) is str and c.kind in ("IF", "WHILE")
                     and type(c.first_row) is int and c.first_row >= 0
                     and _positive(c.max_iters) and c.first_row + c.max_iters <= plan.bucket_m <= 8
@@ -783,6 +811,28 @@ def verify_execution_plan(plan: ExecutionPlan, *, cache_line_bytes=None,
         raise VerificationError(f"invalid execution plan: {exc}") from exc
 
 
+def _resolved_policy(policy, profile, backend):
+    if policy == "default":
+        return "default"
+    from ..representation_contracts import resolve_cache_policy
+    if profile is not None:
+        target = "cuda_cute" if (profile.schedule_arch or "").startswith("sm") else profile.key.backend
+        if backend is not None:
+            policy = resolve_cache_policy(policy, backend)
+        backend = target
+    if backend is None and policy in ("stream_cs", "stream_cs_nc", "stream_nt"):
+        return policy
+    return resolve_cache_policy(policy, backend)
+
+
+def with_cache_policy(plan, policy, *, backend=None, profile=None):
+    resolved = _resolved_policy(policy, profile, backend)
+    if plan.cache_policy == resolved:
+        return plan
+    updated = replace(plan, cache_policy=resolved)
+    return replace(updated, plan_digest=compute_plan_digest(updated))
+
+
 def build_execution_plan(bucket_m, slots, epochs, kernels, *, rcb_slot, out_slot,
                          ltw_slab_slot=-1, physical=None, force_direct=False,
                          auto_barriers=True, cache_line_bytes=None,
@@ -792,11 +842,12 @@ def build_execution_plan(bucket_m, slots, epochs, kernels, *, rcb_slot, out_slot
                          schedule_dag_opt: bool = False, eliminate_war_aliases: bool = True,
                          dag_layout_map=None, dag_allow_reorder: bool = True,
                          dag_cost_guided: bool = False, dag_preserve_pdl: bool = True,
-                         dag_profile_or_hw=None, dag_arena=None) -> ExecutionPlan:
+                         dag_profile_or_hw=None, dag_arena=None, cache_policy="default", backend=None) -> ExecutionPlan:
     """Build a deterministic verified tape from immutable resource and epoch descriptors."""
     try:
         plan = ExecutionPlan(bucket_m, "", physical, tuple(slots), rcb_slot, out_slot,
-                             ltw_slab_slot, tuple(epochs), (), (), tuple(kernels))
+                             ltw_slab_slot, tuple(epochs), (), (), tuple(kernels),
+                             _resolved_policy(cache_policy, profile, backend))
         by_id = _check_resources(plan, profile=profile)
         wipe = tuple(s.slot_id for s in plan.slots if s.storage is not StorageClass.WEIGHT_RO)
         epochs = tuple(_schedule(plan, by_id, building=True, auto_barriers=auto_barriers,

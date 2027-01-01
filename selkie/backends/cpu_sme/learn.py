@@ -23,6 +23,7 @@ from ...learn_math import Design, digest_json
 from ...runtime.learn_calibration import admit_roof_channels, load_calibration, v2_topology_digest
 from ...runtime.learn_contracts import (LearningCapabilities, LiveIdentity, PhysicalCeilings,
                                         RoofPacket, SafetyProof)
+from ...runtime.learn_registry import translation_hooks
 from ...runtime.learn_fit import physical_priors
 from ...runtime.learn_store import _root_path
 from ...target import CounterSample, DeviceKey, LearnKey, SkuFingerprint, TargetProfile
@@ -31,6 +32,11 @@ from .cost_model import bind_selector_root, curves_for_fit, publish_selector
 from .counter_capture import cpu_vendor, measure_with_perf, measure_with_rusage
 from .probe_driver import cache_geometry, cpu_limit, memory_limit, micro_roof, physical_memory, verified_episode
 from .runner import CpuSmeRunner
+
+
+# LearnStore owns publication. Discovery only instantiates the cold provider.
+discover_translation_provider, attach_translation_sidecar = translation_hooks(
+    __package__, factory="selkie.backends.w69b_translation:SidecarTranslationProbeProvider")
 
 
 def _selkie_version() -> str:

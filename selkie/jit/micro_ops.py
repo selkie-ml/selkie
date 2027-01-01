@@ -7,6 +7,7 @@ import os
 import numpy as np
 
 from . import _native, policy
+from .w69c_gather import GatherReducePlan as GatherReducePlan
 
 DEFAULTS = (1.37, -0.25, -4., 4.)
 

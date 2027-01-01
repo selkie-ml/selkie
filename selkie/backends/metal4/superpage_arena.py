@@ -16,6 +16,11 @@ from typing import Mapping
 import numpy as np
 
 from ...lower.hw_solver import select_superpage_arena
+from ...representation_contracts import TranslationHierarchy, validate_translation_hierarchy
+
+METAL_LIVE_NEGATIVE_RECEIPT = dict(device="M5 Ultra", gpu="AGXMetalG17X",
+                                   mod2M=524288, superpage_bytes=2 << 20,
+                                   va_preserves_superpage=False, eta_nt_credit=None)
 
 
 def _dtype(name):
@@ -90,9 +95,72 @@ class InterleavedSlabPlan:
     rationale: str
 
 
+@dataclass(frozen=True, slots=True)
+class SuperpageEligibility:
+    enabled: bool
+    supported: bool
+    superpage_bytes: int | None
+    va_remainder: int | None
+    rationale: str
+    fallback: str | None = None
+    eta_nt_credit: float | None = None
+
+
+def select_superpage_arena_for_translation(layout, *, profile_or_hw=None,
+                                           translation: TranslationHierarchy | None = None,
+                                           gpu_address: int | None = None,
+                                           force_enable: bool = False) -> SuperpageEligibility:
+    plan = _base_plan(layout, profile_or_hw)
+    return _eligibility(plan, profile_or_hw, translation, gpu_address, force_enable)
+
+
+def _eligibility(plan, profile_or_hw, translation, gpu_address, force_enable):
+    if translation is None:
+        page, supported, reason = plan.superpage_bytes, plan.enabled, plan.rationale
+    else:
+        validate_translation_hierarchy(translation)
+        page = translation.superpage_bytes
+        supported = bool(page and translation.engine != "metal"
+                         and translation.va_preserves_superpage is True)
+        reason = ("Target preserves superpage VA" if supported else
+                  "Metal VA preservation unsupported (M5 Ultra mod2M=524288)"
+                  if translation.engine == "metal" else "No verified superpage VA preservation")
+        if supported and len(plan.offsets) < 2:
+            supported, reason = False, "Pooling requires at least two buffers"
+        elif supported and plan.total_bytes < page:
+            supported, reason = False, "Combined allocation is smaller than one superpage"
+        elif supported and profile_or_hw is not None:
+            if not plan.enabled:
+                supported, reason = False, plan.rationale
+            elif plan.superpage_bytes != page:
+                supported, reason = False, "Superpage size disagrees with hardware profile"
+    remainder = None
+    if gpu_address is not None and page:
+        remainder = va_alignment_report(gpu_address, page)["mod_superpage"]
+        if remainder:
+            supported, reason = False, f"GPU VA remainder {remainder} bytes"
+    # An explicit packing preference cannot override a negative mapping receipt.
+    if force_enable and supported:
+        reason = f"Explicit packing requested ({reason})"
+    return SuperpageEligibility(supported, supported, page, remainder, reason,
+                                None if supported else "independent_16k_buffers")
+
+
 def plan_superpage_arena(layout: ExpertLayoutDesc, profile_or_hw=None, *,
-                         force_enable=False) -> InterleavedSlabPlan:
+                         force_enable=False, translation: TranslationHierarchy | None = None,
+                         gpu_address: int | None = None) -> InterleavedSlabPlan:
     """Compute geometry even when the target declines repacking."""
+    plan = _base_plan(layout, profile_or_hw)
+    if translation is not None or gpu_address is not None:
+        decision = _eligibility(plan, profile_or_hw, translation, gpu_address, force_enable)
+        return replace(plan, enabled=decision.enabled, superpage_bytes=decision.superpage_bytes or 0,
+                       rationale=decision.rationale)
+    if force_enable:
+        return replace(plan, enabled=True, rationale=f"Explicit packing requested ({plan.rationale})")
+    return plan
+
+
+def _base_plan(layout, profile_or_hw):
     a = layout.align_bytes
 
     def aligned(size):
@@ -110,8 +178,6 @@ def plan_superpage_arena(layout: ExpertLayoutDesc, profile_or_hw=None, *,
     if profile_or_hw is not None:
         decision = select_superpage_arena(profile_or_hw, n_buffers=len(offsets), total_bytes=total)
         enabled, page, reason = decision.enabled, decision.superpage_bytes, decision.rationale
-    if force_enable:
-        enabled, reason = True, f"Explicit packing requested ({reason})"
     return InterleavedSlabPlan(total, page, stride, offsets, aligned(payload), enabled, reason)
 
 

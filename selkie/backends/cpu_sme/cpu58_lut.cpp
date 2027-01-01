@@ -1,5 +1,23 @@
 #include "cpu58_lut.h"
 #include "cpu58_core.h"
+#ifdef SELKIE_CPU58_PLANS
+#include "w69b_stream.h"
+namespace selkie::cpu58 {
+void run_lut_stream(const uint8_t* table, const uint8_t* src, uint8_t* dst, size_t n, bool nt) {
+    size_t i = 0;
+    if (nt && aligned69(src) && aligned69(dst)) {
+        for (; n-i >= 16; i+=16) {
+            auto v = load69(src+i,true);
+            auto bytes = reinterpret_cast<unsigned char*>(&v);
+            for (unsigned j=0; j<16; ++j) bytes[j] = table[bytes[j]];
+            store69(dst+i,v,true);
+        }
+    }
+    for (; i<n; ++i) dst[i] = table[src[i]];
+    publish69(nt);
+}
+} // namespace selkie::cpu58
+#endif
 #ifdef SELKIE_NEON
 #include <arm_neon.h>
 #endif

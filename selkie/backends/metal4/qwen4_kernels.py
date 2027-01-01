@@ -44,6 +44,9 @@ inline bool fits_context(constant RoundControlBlock &rcb, uint count, uint alloc
 }
 """
 
+_CTRL_HEADER = _HEADER.replace("uint ctrl_flags, _pad[5];",
+                               "uint ctrl_flags, emit_limit_plus_one, eos_plus_one[4];")
+
 
 class Tape:
     """Describe dataflow before assigning offsets in the shared temporary arena."""
@@ -53,6 +56,7 @@ class Tape:
         self.nd, self.nq = layout.nd, layout.nq
         self.ple = getattr(layout, "ple", None)
         self.batched = False
+        self.guarded = False
         self.has_draft = layout.draft
         self.max_len = layout.max_len
         self.valid_vocab_size = getattr(layout, "valid_vocab_size", getattr(layout.c, "vocab", None))
@@ -83,6 +87,8 @@ class Tape:
 
     def emit(self, name, grid, threads, args, body, helpers="", writable_ctrl=False):
         signature, bindings = [], []
+        if self.guarded:
+            args = [*args, ("working", "RoundControlBlock", "loop_rcb")]
         if self.batched:
             args = [*args, ("batch", "Qwen4BatchCtrl", "ctrl")]
         for i, arg in enumerate([*args, ("ctrl", "Qwen4Ctrl", "qwen4_ctrl", writable_ctrl)]):
@@ -102,7 +108,14 @@ class Tape:
         # prefix. Neither may execute even partially on a rejected count.
         guard = (f"if (!fits_context(rcb, M, {self.max_len}u)) return;"
                  if self.mode in ("ar", "repair") else "")
-        header, prologue, control, group = _HEADER, "", "rcb", "tg"
+        header = (_CTRL_HEADER if (self.guarded or "emit_limit_plus_one" in body or "eos_plus_one" in body)
+                  else _HEADER)
+        prologue, control, group = "", "rcb", "tg"
+        if self.guarded:
+            control = "seed"
+            prologue = "device const RoundControlBlock &rcb = *working;\n    "
+            header = header.replace("constant RoundControlBlock &", "device const RoundControlBlock &")
+            helpers = helpers.replace("constant RoundControlBlock &", "device const RoundControlBlock &")
         if self.batched:
             grid, prologue, rows = self.batch_launch(grid, args)
             prologue += "\n    "
@@ -1652,9 +1665,10 @@ def commits(t):
 
 
 def _prediction_guard(t):
+    prob_check = " || !isfinite(ctrl->verify_probs[i])" if (t.guarded or t.has_draft) else ""
     return f"""
         for (uint i=0; i<M; ++i) {{
-            if (uint(ctrl->verify_preds[i]) >= {t.valid_vocab_size}u) {{
+            if (uint(ctrl->verify_preds[i]) >= {t.valid_vocab_size}u{prob_check}) {{
                 ctrl->accepted_len=0;
                 ctrl->bonus_token=-1;
                 ctrl->target_p_top1=NAN;
@@ -1684,31 +1698,55 @@ def _validate_commit(t):
     """, writable_ctrl=True)
 
 
-def _accept(t):
-    args = []
-    fifo = ""
-    if t.has_draft:
-        args = [("fixed", "uint", "shortlist_bitmap"), ("seen", "uint", "draft_fifo_bitmap", True),
-                ("ids", "int", "draft_fifo_ids", True), ("cursor", "uint", "draft_fifo_cursor", True)]
-        fifo = f"""
-        constexpr uint capacity = {t.fifo_cap};
-        for (uint j=0; j<n+uint(prompt); ++j) {{
-            int v = prompt && j<n ? rcb.tokens[j] : ctrl->emitted_tokens[min(j,n-1)];
-            uint b = uint(v)>>5, bit = 1u << (uint(v)&31);
+def _publish_fifo(t):
+    # A separate ordered phase follows target publication. The lookahead
+    # belongs to the next prompt chunk and is inserted only when committed.
+    args = [("fixed", "uint", "shortlist_bitmap"), ("seen", "uint", "draft_fifo_bitmap", True),
+            ("ids", "int", "draft_fifo_ids", True), ("cursor", "uint", "draft_fifo_cursor", True)]
+    t.emit("q4_fifo_commit", (1, 1, 1), (1, 1, 1), args, f"""
+        constexpr uint capacity = {t.fifo_cap}, vocab = {t.c.vocab};
+        uint n = ctrl->accepted_len;
+        if (!fits_context(rcb, n, {t.max_len}u) || ctrl->fifo_len > capacity ||
+            *cursor >= capacity) return;
+        bool prompt = (ctrl->ctrl_flags & 2u) != 0;
+        uint count = n + uint(prompt && ctrl->emit_limit_plus_one != 1u);
+        int values[9];
+        for (uint j=0; j<count; ++j) {{
+            int v = prompt ? (j<n ? rcb.tokens[j] : ctrl->bonus_token) : ctrl->emitted_tokens[j];
+            if (v < 0 || uint(v) >= vocab) return;
+            values[j] = v;
+        }}
+        for (uint j=0; j<count; ++j) {{
+            uint v = uint(values[j]), b = v>>5, bit = 1u << (v&31);
             if ((fixed[b] | seen[b]) & bit) continue;
             uint slot = ctrl->fifo_len;
             if (slot == capacity) {{
-                slot = cursor[0];
+                slot = *cursor;
                 uint old = uint(ids[slot]);
+                if (old >= vocab) return;
                 seen[old>>5] &= ~(1u << (old&31));
-                cursor[0] = (slot+1)%capacity;
+                *cursor = (slot+1)%capacity;
             }} else ctrl->fifo_len++;
-            ids[slot] = v;
+            ids[slot] = int(v);
             seen[b] |= bit;
-        }}"""
+        }}
+    """, writable_ctrl=True)
+
+
+def _accept(t):
     # Before a forced chunk the host can supply the next prompt token in the
     # otherwise output-only bonus field. This shifts across chunk boundaries.
-    t.emit("q4_accept_resolve", (1, 1, 1), (32, 1, 1), args, f"""
+    clip = """
+        if (!prompt) {
+            if (ctrl->emit_limit_plus_one) n = min(n, ctrl->emit_limit_plus_one - 1u);
+            for (uint j=0; j<n; ++j) {
+                int v = ctrl->verify_preds[ctrl->accept_path[j]];
+                for (uint e=0; e<4; ++e)
+                    if (uint(v)+1u == ctrl->eos_plus_one[e]) n = j+1;
+            }
+            if (n) last = uint(ctrl->accept_path[n-1]);
+        }""" if (t.guarded or t.has_draft) else ""
+    t.emit("q4_accept_resolve", (1, 1, 1), (32, 1, 1), [], f"""
         if (li) return;
         {_prediction_guard(t)}
         bool prompt = (ctrl->ctrl_flags & 2u) != 0;
@@ -1720,7 +1758,7 @@ def _accept(t):
                 ctrl->accept_path[n++] = int(i);
                 last=i;
             }}
-        }}
+        }}{clip}
         if (!fits_context(rcb, n, {t.max_len}u)) {{
             ctrl->accepted_len=0;
             return;
@@ -1731,7 +1769,7 @@ def _accept(t):
         for (uint j=0; j<n; ++j)
             ctrl->emitted_tokens[j] = j+1<n ? rcb.tokens[ctrl->accept_path[j+1]]
                 : (prompt && lookahead>=0 ? lookahead : ctrl->bonus_token);
-    """ + fifo, writable_ctrl=True)
+    """, writable_ctrl=True)
 
 
 def _commit_all(t):
@@ -1875,8 +1913,49 @@ def _decoder(t, kinds):
 def make_tape(layout, kind, bucket):
     # Live weights require transactional AR. The unbound throughput model
     # retains its in-place topology for comparison.
-    journal_ar = kind == "target_ar" and not layout.shape_only
+    journal_ar = kind == "loop_body" or (kind == "target_ar" and not layout.shape_only)
     t = Tape(layout, bucket, "ar" if kind == "target_ar" and not journal_ar else "verify")
+    if kind in ("loop_init", "loop_advance"):
+        args = [("state", "uint", "loop_state", True),
+                ("next", "RoundControlBlock", "loop_rcb", True)]
+        # state = requested steps, 4 encoded EOS IDs, count, error, reserved, 16 tokens.
+        if kind == "loop_init":
+            t.emit("q4_loop_init", (1, 1, 1), (1, 1, 1), args, f"""
+                state[5] = state[6] = 0;
+                ctrl->accepted_len = ctrl->ctrl_flags = ctrl->emit_limit_plus_one = 0;
+                for (uint i=0; i<4; ++i) ctrl->eos_plus_one[i]=0;
+                for (uint i=0; i<64; ++i)
+                    ((device uint *)next)[i] = ((constant uint *)&rcb)[i];
+                if (!state[0] || state[0]>16 || uint(rcb.tokens[0])>={t.c.vocab}u ||
+                    !fits_context(rcb, 1, {t.max_len}u)) {{
+                    next->active_M = 0;
+                    state[6] = 1;
+                }}
+            """, writable_ctrl=True)
+        else:
+            t.emit("q4_loop_advance", (1, 1, 1), (1, 1, 1), args, f"""
+                if (!next->active_M) return;
+                uint v = uint(ctrl->bonus_token), n = state[5];
+                if (ctrl->accepted_len != 1 || v >= {t.valid_vocab_size}u || n >= 16) {{
+                    state[6] = 1;
+                    next->active_M = 0;
+                    return;
+                }}
+                state[8+n] = v;
+                state[5] = n+1;
+                next->pos++;
+                next->tokens[0] = int(v);
+                next->row_pos[0] = uint(next->pos);
+                next->ring_cursor = uint(next->pos) & 1023u;
+                next->kv_span = uint(next->pos)+1;
+                bool hit_eos = false;
+                for (uint e=0; e<4; ++e)
+                    if (v+1 == state[1+e]) hit_eos = true;
+                if (hit_eos || n+1 >= state[0] || next->pos >= next->max_ctx ||
+                    next->pos >= {t.max_len}u) next->active_M = 0;
+            """)
+        return t
+    t.guarded = kind == "loop_body"
     if kind not in ("target_commit", "mtp_wave"):
         _decoder(t, layout.kinds)
     if kind == "target_commit":
@@ -1887,13 +1966,15 @@ def make_tape(layout, kind, bucket):
         _accept(t)
     if kind in ("target_commit", "target_vacr") or journal_ar:
         _commit_all(t)
+        if kind == "target_vacr" and layout.draft:
+            _publish_fifo(t)
     if kind == "mtp_wave" or (layout.draft and kind == "target_vacr"):
         t.mode = "wave" if kind == "mtp_wave" else "repair"
         _decoder(t, ("full_attention",))
     return t
 
 
-_BATCH_HEADER = _HEADER.replace("constant RoundControlBlock &", "thread const RoundControlBlock &") + """
+_BATCH_HEADER = _CTRL_HEADER.replace("constant RoundControlBlock &", "thread const RoundControlBlock &") + """
 struct Qwen4BatchCtrl {
     uint active_batch, batch_size, batch_idx, start_pos, seq_len, max_len, flags, _pad;
     int tokens[64];

@@ -14,6 +14,10 @@ import numpy as np
 
 from ...runtime.learn_artifacts import BoundLearningBackend, RoofProbeRow, physical_roof_plan
 from ...runtime.learn_contracts import LearningCapabilities, LiveIdentity, RoofPacket, SafetyProof
+from ...runtime.learn_registry import translation_hooks
+
+discover_translation_provider, attach_translation_sidecar = translation_hooks(__package__)
+
 
 from . import _require_platform
 

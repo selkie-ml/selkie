@@ -286,7 +286,7 @@ def test_replay_resets_counter_and_fences(condition):
     assert [e.pre_barrier for e in tape.epochs[1:]] == [
         ep.BarrierKind.BLIT_TO_DISPATCH, ep.BarrierKind.DEVICE_RAW]
     assert condition.counter_slot in tape.wipe_slots
-    graph = gr.build_cuda_graph_plan(tape, arch="sm103", profile=MIG)
+    graph = gr.build_cuda_graph_plan(tape, arch="sm103", profile=MIG, cuda_version="12.9")
     assert graph.nodes[2].conditional == condition
     with pytest.raises(ValueError, match="provenance"):
         gr._bound_graph(graph, {"body": None})
@@ -402,7 +402,7 @@ def test_conditional_ltw_rejected():
 def test_native_conditional_argument_order():
     cuda = ep.CudaResources("sm103", 1024, 32768)
     tape = _plan(INIT, replace(BODY, conditional=LOOP, tg_mem_bytes=32768), cuda=cuda)
-    node = gr.build_cuda_graph_plan(tape, arch="sm103", profile=MIG).nodes[-1]
+    node = gr.build_cuda_graph_plan(tape, arch="sm103", profile=MIG, cuda_version="12.9").nodes[-1]
     # Pass only dummy handles to a recording bridge. No toolchain or device.
     driver = gr.LiveCudaGraphDriver("sm103", library=MagicMock())
     driver.indices = {6: 3}

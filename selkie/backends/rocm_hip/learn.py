@@ -19,10 +19,12 @@ from ...runtime.learn_artifacts import BoundLearningBackend, _deadline
 from ...runtime.learn_calibration import calibration_regime, v2_topology_digest
 from ...runtime.learn_contracts import (BatchTimingV1, CHANNELS, KernelAttrsV1, LaunchDiagnosticsV1,
     LearningCapabilities, LiveIdentity, PhysicalCeilings, RoofPacket, RoofRequest, SafetyProof)
+from ...runtime.learn_registry import translation_hooks
 from ...target import CounterSample, DeviceKey, LearnKey, SkuFingerprint, TargetProfile
+from . import _require_platform
 from .learn_probes import rocm_probe_source_digest
 
-from . import _require_platform
+discover_translation_provider, attach_translation_sidecar = translation_hooks(__package__)
 
 _MIB = 1 << 20
 _SERIAL, _FORK, _DIRECT = "serial_1x1_cap", "forkjoin_4lane", "direct_launch"

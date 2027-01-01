@@ -11,6 +11,7 @@ import numpy as np
 
 from ..counters import _record_failures, counter_dram_ceiling, timing_quality, update_cusum_drift
 from ..learn_math import check_digest, digest_json
+from ..representation_contracts import RepresentationFit, RepresentationRegime
 from ..target import CusumDriftState, TargetProfile, directional_memory_us, replace_profile_consistent
 from .learn_artifacts import physical_roof_plan
 from .learn_contracts import (Admission, CHANNELS, CHANNEL_FIELDS, DAY_NS, EXPIRE_NS,
@@ -80,6 +81,23 @@ def calibration_regime(identity, implementation_digest, payload=None, *, device_
     attrs = validate_regime_payload(payload or {}, identity.profile.key.backend)
     return physical_regime_digest(identity.key.digest, digest_json(identity.sku.to_dict()),
                                   stock_digest(identity.profile), ceiling, implementation_digest, attrs)
+
+
+def representation_regime(regime: RepresentationRegime) -> str:
+    """Identity for representation evidence, downstream of physical admission."""
+    return regime.canonical_digest()
+
+
+def admit_representation_fit(fit: RepresentationFit, *, regime: RepresentationRegime,
+                             implementation_digest: str, now_ns=None) -> RepresentationFit:
+    fit.to_dict()
+    if (fit.regime_digest != representation_regime(regime)
+            or fit.implementation_digest != implementation_digest or not fit.evidence_digest
+            or fit.expires_ns <= (time.time_ns() if now_ns is None else now_ns)
+            or len(dict(fit.params)) != len(fit.params)
+            or fit.decision == "enabled" and not (fit.train_groups and fit.holdout_groups)):
+        raise ValueError("invalid or stale representation evidence")
+    return fit
 
 
 def predict_memory_us(profile, read_bytes, write_bytes, *, intercept_us=0.):
