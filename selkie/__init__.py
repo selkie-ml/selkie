@@ -7,7 +7,7 @@ __version__ = "0.3.0"
 from ._schedule import Schedule
 from .autodiff import (
     InterconnectSpec, LossSpec, OptimizerSpec, RematPlan, ShardingPlan,
-    TrainingGraph, build_training_graph, verify_training_graph,
+    TrainingGraph, build_training_graph, verify_training_graph, _register_remat_verifier,
 )
 from .contracts import (
     StaticIsolationProof, StaticIsolationPolicy, CanonicalTarget, DraftKLNeutral, OrderPolicy, PrefixInvariant,
@@ -39,7 +39,7 @@ from .train_sim import (
     TrainingConfig, TrainingSimReport, auto_tune_training, simulate_training,
     _register_auto_tuner, _register_remat_solver, _register_sharding_solver,
 )
-from .lower.checkpointing import solve_remat
+from .lower.checkpointing import solve_remat, _verify_remat_accounting
 from .lower.sharding import (
     auto_tune_training as _auto_tune_training, default_interconnect, solve_sharding, valid as _valid_sharding,
 )
@@ -47,6 +47,7 @@ from .lower.sharding import (
 from .verifier_core import _register_default_registry
 
 _register_default_registry(DEFAULT_MODEL_REGISTRY)
+_register_remat_verifier(_verify_remat_accounting)
 _register_remat_solver(solve_remat)
 _register_sharding_solver(solve_sharding, default_interconnect, _valid_sharding)
 _register_auto_tuner(_auto_tune_training)

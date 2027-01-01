@@ -180,14 +180,15 @@ def _training_program(ctx):
     import jax
     import jax.numpy as jnp
     from selkie import train_sim
-    from selkie.autodiff import OptimizerSpec, build_training_graph
-    from selkie.lower.checkpointing import solve_remat
+    from selkie.autodiff import OptimizerSpec, _register_remat_verifier, build_training_graph
+    from selkie.lower.checkpointing import _verify_remat_accounting, solve_remat
     from selkie.lower.sharding import default_interconnect, solve_sharding, valid
     from selkie.models.llama import decoder_fixture
     from selkie.target import TPU_HARDWARE_PROFILES
     from .train_emit import build_jax_training_step, hybrid_optimizer_step_jax
 
     # The remote TPU-only package omits the top-level catalog initialization.
+    _register_remat_verifier(_verify_remat_accounting)
     train_sim._register_remat_solver(solve_remat)
     train_sim._register_sharding_solver(solve_sharding, default_interconnect, valid)
     small = ctx.arch == "v5e"

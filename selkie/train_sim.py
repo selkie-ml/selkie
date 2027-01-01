@@ -498,7 +498,7 @@ def _op_cost(machine, graph, op, shapes, sizes, residual, partitions, tp, ep, im
         # traffic already includes a retained pair. A temporary pair is
         # written once per reconstruction, and dPair once in the VJP.
         scratch = 2 * rows * (2*d + f) * factor
-        pair = 4 * tokens * f
+        pair = (8 if a.get("pair_dtype") == "f32" else 4) * tokens * f
         scratch += pair * (int(replay_pair) + int(backward))
         write += scratch
         reuse += scratch + 2*tokens*d + (0 if backward else residual/split)

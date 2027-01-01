@@ -148,8 +148,8 @@ class RematPlan:
 
     @property
     def fits(self) -> bool:
-        return dict(self.segments).get("fits", self.act_budget_bytes is None
-                                       or self.peak_act_bytes <= self.act_budget_bytes)
+        peak = self.arena_peak_bytes if self.graph_fingerprint else self.peak_act_bytes
+        return self.act_budget_bytes is None or peak <= self.act_budget_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,7 +250,7 @@ def _weight_roots(spec):
     return roots
 
 
-def _forward_tape(spec, batch, length, loss):
+def _forward_tape(spec, batch, length, loss, opt=None):
     require(all(type(i) is int and i > 0 for i in (batch, length, loss.chunk_size, loss.v_tile))
             and length <= spec.max_len and loss.kind == "chunked_ce" and loss.softcap >= 0
             and type(loss.ignore_index) is int, "invalid training dimensions or loss")
@@ -267,7 +267,14 @@ def _forward_tape(spec, batch, length, loss):
     attrs.update(chunk_size=loss.chunk_size, v_tile=loss.v_tile, softcap=loss.softcap,
                  ignore_index=loss.ignore_index)
     tape, balances = [], []
+    codecs = {w.name: w.codec for p in spec.weight_packs for w in p.weights}
     for op in ops:
+        # The grouped VJP widens both banks if either uses FP32/FP16 or optimizer keeps FP32 params.
+        if op.op is OpKind.GroupedMoE and (
+                (opt is not None and opt.param_dtype == "f32")
+                or any(codecs[w] in ("f32", "fp16") for w in op.weights[:2])):
+            op = replace(op, attrs=tuple(sorted(
+                [(k, v) for k, v in op.attrs if k != "pair_dtype"] + [("pair_dtype", "f32")])))
         outputs = tuple(replace(t, shape=(batch, length, *t.shape[2:]), strides=(), space="auto")
                         for t in op.outputs)
         if "load_balance" in loss.aux_losses and op.op is OpKind.TopKRouter:
@@ -324,7 +331,7 @@ def _fused_residuals(op, tensors):
     elif op.op is TrainingOp.FusedLinearCrossEntropy:
         suffix, dtype, shape = "ce_lse", "f32", axes
     elif op.op is OpKind.GroupedMoE and {"K", "f"} <= attrs.keys():
-        suffix, dtype, shape = "moe_gu", "bf16", (*axes, attrs["K"], 2 * attrs["f"])
+        suffix, dtype, shape = "moe_gu", attrs.get("pair_dtype", "bf16"), (*axes, attrs["K"], 2 * attrs["f"])
     else:
         return ()
     name = f"internal.{out.name}.{suffix}"
@@ -448,7 +455,7 @@ def build_training_graph(spec, *, batch_size=1, seq_len=None, loss=LossSpec(), o
     length = spec.max_len if seq_len is None else seq_len
     _check_pure_descriptor((spec, loss, opt))
     roots = _weight_roots(spec)
-    tape, loss = _forward_tape(spec, batch_size, length, loss)
+    tape, loss = _forward_tape(spec, batch_size, length, loss, opt)
     backward, saved, writes = _reverse_tape(tape, roots)
     weights, total, active, groups = _inventory(spec, tape, roots, opt)
     graph = TrainingGraph(spec, batch_size, length, tape, loss, backward, saved, writes,
@@ -468,7 +475,7 @@ def verify_training_graph(graph: TrainingGraph, *, registry=None) -> None:
     packs = tuple(replace(p, weights=tuple(replace(w, tied_to=roots[w.name]) if w.tied_to else w
                                            for w in p.weights)) for p in spec.weight_packs)
     verify_model_spec(replace(spec, weight_packs=packs), registry=registry)
-    tape, loss = _forward_tape(spec, graph.batch_size, graph.seq_len, graph.loss)
+    tape, loss = _forward_tape(spec, graph.batch_size, graph.seq_len, graph.loss, graph.opt)
     require(tape == graph.forward_ops and loss == graph.loss, "invalid forward SSA or loss")
     ids = [op.op_id for op in (*tape, *graph.backward_ops)]
     require(len(ids) == len(set(ids)), "duplicate training operation")
@@ -716,6 +723,7 @@ def _replay_op_ids(graph, remat):
 def _verify_revolve_plan(graph, remat, protected, available, internal_by_op):
     visits = [v for v in graph.spec.visits if v.ops]
     metadata = dict(remat.segments)
+    require(metadata.get("ranges") == (), "Revolve requires empty native replay ranges")
     advances, _ = _simulate_revolve(remat.revolve_actions, len(visits),
                                     metadata.get("revolve_slots", len(visits)), protected)
     require(advances == metadata.get("revolve_advances", advances), "incorrect advance count")
@@ -748,6 +756,17 @@ def _verify_revolve_plan(graph, remat, protected, available, internal_by_op):
             available.add(internal_by_op[op.op_id])
 
 
+_remat_verifier = None
+
+
+def _register_remat_verifier(verifier):
+    """The package root binds the arena verifier alongside the checkpoint solver."""
+    global _remat_verifier
+    if _remat_verifier is not None and _remat_verifier is not verifier:
+        raise RuntimeError("checkpoint verifier already registered")
+    _remat_verifier = verifier
+
+
 def verify_protected_remat_plan(graph: TrainingGraph, plan: ProtectedRematPlan, *, registry=None) -> None:
     """Prove the backward saves and private residuals by forward induction over replay."""
     verify_training_graph(graph, registry=registry)
@@ -762,7 +781,10 @@ def verify_protected_remat_plan(graph: TrainingGraph, plan: ProtectedRematPlan, 
     if remat.graph_fingerprint:
         require(remat.graph_fingerprint == sha256(repr(graph).encode()).hexdigest(),
                 "remat graph fingerprint mismatch")
-    if remat.op_actions or remat.recompute_pair_ops or remat.saved_bytes_by_op:
+    # Pruned schedules retain only an upper bound without a graph fingerprint.
+    accounted = bool(remat.graph_fingerprint or remat.op_actions or remat.recompute_pair_ops
+                     or remat.saved_bytes_by_op)
+    if accounted:
         require(bool(remat.graph_fingerprint), "missing remat graph fingerprint")
         expected = dict.fromkeys((op.op_id for op in graph.forward_ops), RematAction.KEEP)
         for key in remat.recompute_op_ids:
@@ -773,7 +795,7 @@ def verify_protected_remat_plan(graph: TrainingGraph, plan: ProtectedRematPlan, 
                 for key in action.turn_recompute_ops:
                     expected[key] = RematAction.REVOLVE_DROP
         require(remat.op_actions == expected, "remat actions disagree with replay schedule")
-        require(remat.saved_bytes_by_op.keys() <= expected.keys(), "unknown remat storage owner")
+        require(remat.saved_bytes_by_op.keys() == expected.keys(), "missing or unknown remat storage owner")
         require(remat.recompute_pair_ops == frozenset(
             op.op_id for op in graph.forward_ops if op.op is OpKind.GroupedMoE
             and moe_recompute_pair_default(dict(op.attrs)["K"])), "invalid MoE pair replay")
@@ -864,11 +886,21 @@ def verify_protected_remat_plan(graph: TrainingGraph, plan: ProtectedRematPlan, 
             available.add(internal_by_op[op.op_id])
     require(available.issuperset(graph.saved_tensors), "backward saved tensor unavailable from checkpoints and replay")
     require(available.issuperset(internal_labels), "private internal residual unavailable from checkpoints and replay")
+    if accounted:
+        _remat_verifier(graph, remat)
 
 
 def validate_remat_plan_legality(graph: TrainingGraph, plan: RematPlan, *, registry=None) -> None:
     """Validate action assignments and prove that all VJP inputs are available."""
     build_protected_remat_plan(graph, plan, registry=registry)
+
+
+def _validate_remat_receipt(graph, remat):
+    """Only legacy descriptors without a solver receipt may omit accounting."""
+    if (getattr(remat, "graph_fingerprint", "") or getattr(remat, "saved_bytes_by_op", None)
+            or isinstance(remat, RematPlan) and (remat.op_actions or remat.recompute_pair_ops)):
+        require(isinstance(remat, RematPlan), "expected RematPlan for solver receipt")
+        validate_remat_plan_legality(graph, remat)
 
 
 def _matmul_flops(op, shapes, batch, length, *, backward=False):

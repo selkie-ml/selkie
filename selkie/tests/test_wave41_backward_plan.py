@@ -25,7 +25,7 @@ from selkie.lower.deterministic_reduce import (
 )
 from selkie.lower.execution_ir import BarrierKind, BufferSlot, EpochStep, FillNode, StorageClass
 from selkie.lower.execution_plan import build_execution_plan, compute_plan_digest
-from selkie.models import training_decoder, training_moe
+from selkie.models import qwen3_30b_a3b, training_decoder, training_moe
 
 
 CONFIGS = tuple(product((300, 384, 512, 1024), (1, 2, 4, 8), ("forward", "reversed", "shuffled")))
@@ -422,12 +422,27 @@ def test_backward_bindings():
         verify_backward_bindings(graph, replace(replay, segments=tuple(segments.items())), plan)
 
 
-def test_packed_moe_residual_binding():
-    graph = build_training_graph(training_moe(d_model=128, layers=1), seq_len=8)
+@pytest.mark.parametrize("k", (2, 8))
+def test_packed_moe_residual_binding(k):
+    spec = training_moe(d_model=128, layers=1) if k == 2 else qwen3_30b_a3b(
+        layers=1, d_model=128, n_heads=2, kv_heads=2, head_dim=64,
+        experts=8, top_k=k, expert_dim=128, vocab=8192, codec="bf16")
+    graph = build_training_graph(spec, seq_len=8)
     remat = solve_remat(graph, "tpu_v6e_1", policy="none")
     slots = [_slot(i, t, i) for i, b in enumerate(graph.backward_ops, len(graph.forward_ops))
              for t in b.saved_residuals]
     ce, moe, attn = slots
+    without_pair = BackwardPlan("moe", CheckpointPoolSpec((ce, attn)), ())
+    if k == 2:
+        assert remat.recompute_pair_ops == {"l0.moe"}
+        verify_backward_bindings(graph, remat, without_pair)
+        for slot in (ce, attn):
+            with pytest.raises(VerificationError, match="missing checkpoint slot"):
+                verify_backward_bindings(graph, remat, BackwardPlan("moe", CheckpointPoolSpec((slot,)), ()))
+        return
+    assert not remat.recompute_pair_ops
+    with pytest.raises(VerificationError, match="missing checkpoint slot"):
+        verify_backward_bindings(graph, remat, without_pair)
     gu = next(t for b in graph.backward_ops for t in b.saved_residuals if t.name.endswith(".moe_gu"))
     view = CheckpointViewSpec(gu, 128)
     packed = replace(moe, name="internal.l0.moe", shape=(moe.nbytes // 2,), views=(view,))

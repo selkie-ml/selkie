@@ -5,6 +5,7 @@ import sys
 from types import SimpleNamespace as NS
 
 import numpy as np
+import pytest
 
 from selkie import autodiff as ad
 from selkie.backends.tpu_pallas import train_emit as train
@@ -65,6 +66,7 @@ def _install_bf16_mock(sdk_obj):
         return out
 
     jnp.zeros = zeros
+    jnp.zeros_like = lambda x: zeros(x.shape, x.dtype)
     jnp.argsort = lambda a, stable=True: np.argsort(a, kind="stable" if stable else None)
     jnp.bincount = lambda a, length=None: np.bincount(a, minlength=length)
     lax.ragged_dot = _ragged_dot
@@ -77,6 +79,38 @@ def _install_bf16_mock(sdk_obj):
 def test_zero_torch_and_mlx_imports():
     assert "torch" not in sys.modules
     assert "mlx" not in sys.modules
+
+
+def test_native_bf16_packed_chain(sdk):
+    # Use the SDK's narrow dtype as a tag, rounding every operation to
+    # actual BF16 precision. These values all fit in the FP16 exponent range.
+    def narrow(x):
+        return bf16(np.asarray(x, np.float32)).astype(np.float16).view(BF16)
+
+    class BF16(np.ndarray):
+        def __array_ufunc__(self, ufunc, method, *args, **kwargs):
+            args = [np.asarray(x, np.float32) if isinstance(x, BF16) else x for x in args]
+            kwargs.pop("out", None)  # Augmented assignment rebinds the rounded result.
+            return narrow(getattr(ufunc, method)(*args, **kwargs))
+
+        def mean(self, *args, **kwargs):
+            return narrow(np.asarray(self, np.float32).mean(*args, **kwargs))
+
+    sdk.env["jax"].nn.sigmoid = lambda g: narrow(1 / (1 + np.exp(-np.asarray(g, np.float32))))
+    x = narrow([[[1., 1.], [.8125, 1.375]]])
+    scale = narrow([1., 1.])
+    weights = narrow([[.625, 0.], [0., 1.]])
+    rms = dict(dim=2, eps=1e-6, rot128=False)
+    lin = dict(segments=(2,), rot128=False, bias=False, softcap=0.)
+    mid = train._run_op("RMSNorm", rms, ("x",), ("y",), True, (x,), (scale,))
+    pair = train._run_op("Linear", lin, ("y",), ("z",), True, (mid,), (weights,))
+    expected = train._run_op("ElementwiseAct", {"op": "swiglu"}, ("z",), ("h",), True, (pair,), ())
+    opts = dict(bf16_matmul=True, native_bf16=True)
+    projected = train.rms_projection_vjp(x, scale, weights, **opts)
+    actual = train.fused_rms_gate_up_swiglu_vjp(x, scale, weights, **opts)
+    assert float(actual[0, 0, 0]) == .408203125
+    np.testing.assert_array_equal(np.asarray(projected), np.asarray(pair))
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
 
 
 def test_rms_projection_vjp_drops_redundant_lhs_and_zero_ulp(sdk):
@@ -229,6 +263,21 @@ def test_routed_swiglu_vjp_mixed_f32_x_with_bf16_experts(sdk):
     assert grads[3].dtype == np.float32
     assert all(ld == tag and rd == tag and pref == np.float32 for ld, rd, pref in records["ragged_dot"])
     assert all(ld == tag and rd == tag and pref == np.float32 for ld, rd, pref in records["ragged_dot_general"])
+
+
+def test_retained_pair_matches_receipt_dtype(sdk):
+    _install_bf16_mock(sdk)
+    x = np.ones((2, 4), np.float32)
+    gu = np.ones((8, 6, 4), np.float32)
+    down = np.ones((8, 4, 3), np.float32)
+    ids = np.tile(np.arange(8, dtype=np.int32), (2, 1))
+    gates = np.full(ids.shape, .125, np.float32)
+    custom_vjp(sdk, x)
+    args = x, gu, down, ids, gates
+    _, _, saved = train._routed_swiglu_vjp(*args, pair_dtype="f32")
+    assert saved[-1].dtype == np.float32 and saved[-1].nbytes == 384
+    with pytest.raises(ValueError, match="pair dtype"):
+        train._routed_swiglu_vjp(*args, pair_dtype="bf16")
 
 
 def test_standalone_module_contains_new_helpers():

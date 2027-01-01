@@ -71,7 +71,9 @@ def test_router_decisions_survive_input_replay():
     x, = op.inputs
     assert op.weights and x == "l0.mlp_norm"
     assert x in next(b.saved for b in graph.backward_ops if b.fwd_op_id == op.op_id)
-    plan = cp.solve_remat(graph, "tpu_v6e_1", policy="per_layer")
+    # Native replay can regenerate the input independently of the pinned
+    # routing decisions. JAX splits here and must retain the escaping input.
+    plan = cp.solve_remat(graph, "l4_sm89", policy="per_layer")
     assert x not in plan.checkpoint_tensors and x in plan.recompute_op_ids
     assert all(t.name in plan.checkpoint_tensors for t in op.outputs)
     assert plan.op_actions[op.op_id] is ad.RematAction.KEEP

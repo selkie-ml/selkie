@@ -6,7 +6,7 @@ import sys
 
 from selkie.autodiff import (
     RematPlan, ShardingPlan, TrainingGraph, _CONTROLS, _PE6_COEFFS, _weight_roots,
-    _verify_commit_inputs, default_protected_remat_ops, verify_training_graph,
+    _validate_remat_receipt, _verify_commit_inputs, default_protected_remat_ops, verify_training_graph,
 )
 from selkie.lower.sharding import valid as valid_sharding
 from selkie.ops import OpKind
@@ -72,46 +72,51 @@ def _normalize_remat_action(action) -> str:
     return norm
 
 
-def _validated_op_actions(remat, protected, selected):
+def _validate_op_actions(remat, protected, selected, owners):
     raw_actions = getattr(remat, "op_actions", None)
     if not raw_actions:
-        return {}
+        return
     items = raw_actions.items() if hasattr(raw_actions, "items") else raw_actions
-    normalized = {}
+    seen = set()
     for target, action in items:
         norm = _normalize_remat_action(action)
+        if target not in owners or target in seen:
+            raise ValueError(f"unknown or duplicate remat owner {target!r}")
+        seen.add(target)
         if target in protected and norm in ("remat_once_transient", "revolve_drop"):
             raise ValueError(f"cannot replay protected training operation {target!r} via {norm}")
         if target in selected and norm == "keep":
             raise ValueError(f"conflicting remat action 'keep' for recomputed operation {target!r}")
-        normalized[target] = norm
-    return normalized
+        if norm == "revolve_drop" or (norm != "keep" and target not in selected):
+            raise ValueError(f"unsupported or unselected replay for {target!r}")
 
 
 def _replay_ranges(graph, remat, sharding):
     if not remat:
         return (), ()
-    if remat.revolve_actions:
+    if getattr(remat, "revolve_actions", ()):
         raise ValueError("JAX training does not support Revolve schedules")
-    if remat.graph_fingerprint and (
+    fingerprint = getattr(remat, "graph_fingerprint", "")
+    if fingerprint and (
         remat.graph_fingerprint != _graph_fingerprint(_Ref(graph))
         or (remat.batch_size, remat.seq_len) != (graph.batch_size, graph.seq_len)
         or remat.sharding != sharding
     ):
         raise ValueError("checkpoint plan does not match the training graph, dimensions or sharding")
-    selected = set(remat.recompute_op_ids)
+    selected = set(getattr(remat, "recompute_op_ids", ()))
+    metadata = dict(getattr(remat, "segments", ()))
     protected = set(default_protected_remat_ops(graph))
     commits = [op for op in graph.forward_ops if op.op is OpKind.KVQuantCommit]
-    _verify_commit_inputs(graph, [op for op in commits if op.op_id in selected], dict(remat.segments))
+    _verify_commit_inputs(graph, [op for op in commits if op.op_id in selected], metadata)
     protected.update(op.op_id for op in commits if op.op_id not in selected)
     if selected & protected:
         raise ValueError("cannot replay protected training operations")
-    _validated_op_actions(remat, protected, selected)
+    _validate_op_actions(remat, protected, selected, {op.op_id for op in graph.forward_ops})
     indices = {i for i, op in enumerate(graph.forward_ops) if op.op_id in selected}
     if len(indices) != len(selected):
         raise ValueError("remat plan references an unknown operation")
     # Explicit op-only plans predate the planner's half-open replay ranges.
-    ranges = dict(remat.segments).get("ranges", tuple((i, i + 1) for i in sorted(indices)))
+    ranges = metadata.get("ranges", tuple((i, i + 1) for i in sorted(indices)))
     end = 0
     safe = []
     for start, stop in ranges:
@@ -128,7 +133,14 @@ def _replay_ranges(graph, remat, sharding):
         end = stop
     if indices:
         raise ValueError("recomputed operation outside remat regions")
-    return tuple(safe), remat.checkpoint_tensors
+    _validate_remat_receipt(graph, remat)
+    if fingerprint:
+        producers = {t.name: i for i, op in enumerate(graph.forward_ops) for t in op.outputs}
+        for i, op in enumerate(graph.forward_ops):
+            if op.op is OpKind.GroupedMoE and op.inputs[0] not in remat.checkpoint_tensors:
+                if not any(left <= producers[op.inputs[0]] < i < right for left, right in safe):
+                    raise ValueError("missing MoE input checkpoint across protected region")
+    return tuple(safe), getattr(remat, "checkpoint_tensors", ())
 
 
 def _validate_placement(plan):
@@ -160,6 +172,8 @@ def _program(graph, remat, sharding, arch):
             attrs["context_parallel"] = True
         if op.op.value == "GroupedMoE" and recompute_pair_ops is not None:
             attrs["recompute_pair"] = op.op_id in recompute_pair_ops
+            if getattr(remat, "graph_fingerprint", "") and not attrs["recompute_pair"]:
+                attrs.setdefault("pair_dtype", "bf16")
         if not available.issuperset(op.inputs):
             raise ValueError(f"unsupported JAX training input for {op.op.value}")
         if "features" in op.inputs:
@@ -727,6 +741,21 @@ def _build_step(program, interpret, mesh, return_counts=False, router_prices=Non
 
 def _unit_rms(x, eps=1e-6):
     return x * ((x * x).mean(-1, keepdims=True) + eps) ** -.5
+
+
+def _native_rms_linear(x, scale, weight, eps):
+    # Keep the ordinary BF16 operations (including their JAX pullbacks) in
+    # the fused region. Widening before the square changes the projection.
+    return (_unit_rms(x, eps) * scale) @ weight.T
+
+
+def _swiglu(g, u, gate_cap, up_cap):
+    import jax
+    import jax.numpy as jnp
+
+    ga = gate_cap * jnp.tanh(g / gate_cap) if gate_cap else g
+    ua = up_cap * jnp.tanh(u / up_cap) if up_cap else u
+    return ga * jax.nn.sigmoid(g) * ua
 
 
 def _rotate(x):
@@ -1302,6 +1331,9 @@ def rms_projection_vjp(x, norm_w, proj_w, *, eps=1e-6, interpret=True, fused_epi
     import jax
     import jax.numpy as jnp
 
+    if (native_bf16 and bf16_matmul and x.dtype == norm_w.dtype == proj_w.dtype == jnp.bfloat16
+            and norm_w.shape == x.shape[-1:] and proj_w.ndim == 2 and eps > 0):
+        return _native_rms_linear(x, norm_w, proj_w, eps)
     x, norm_w, proj_w, fast = _rms_project_inputs(x, norm_w, proj_w, bf16_matmul)
     dot = _training_dot(fast)
     x_dtype, w_dtype = x.dtype, proj_w.dtype
@@ -1361,6 +1393,10 @@ def fused_rms_gate_up_swiglu_vjp(x, norm_w, gate_up_w, *, eps=1e-6, gate_cap=0.,
     import jax
     import jax.numpy as jnp
 
+    if (native_bf16 and bf16_matmul and x.dtype == norm_w.dtype == gate_up_w.dtype == jnp.bfloat16
+            and norm_w.shape == x.shape[-1:] and gate_up_w.ndim == 2 and eps > 0):
+        pair = _native_rms_linear(x, norm_w, gate_up_w, eps)
+        return _swiglu(*jnp.split(pair, 2, -1), gate_cap, up_cap)
     x, norm_w, gate_up_w, fast = _rms_project_inputs(x, norm_w, gate_up_w, bf16_matmul)
     if (norm_w.shape != x.shape[-1:] or gate_up_w.ndim != 2 or gate_up_w.shape[0] % 2
             or gate_up_w.shape[1] != x.shape[-1] or eps <= 0):
@@ -1379,9 +1415,7 @@ def fused_rms_gate_up_swiglu_vjp(x, norm_w, gate_up_w, *, eps=1e-6, gate_cap=0.,
         weight = weight.astype(carrier)
         pair = project(lhs, weight)
         g, u = (a.astype(rows_f32.dtype) for a in jnp.split(pair, 2, -1))
-        a, _ = _softcap_slope(g, gate_cap)
-        b, _ = _softcap_slope(u, up_cap)
-        out = a * jax.nn.sigmoid(g) * b
+        out = _swiglu(g, u, gate_cap, up_cap)
         saved = (rows, inv, scale, weight, None if recompute_pair else pair)
         return (out.astype(carrier) if native_bf16 else out), saved
 
@@ -1415,7 +1449,7 @@ def fused_rms_gate_up_swiglu_vjp(x, norm_w, gate_up_w, *, eps=1e-6, gate_cap=0.,
 
 
 def _routed_swiglu_vjp(x, gate_up, down, ids, gates, *, interpret=True, gate_cap=0., up_cap=0.,
-                       fused_epilogue=True, recompute_pair=None):
+                       fused_epilogue=True, recompute_pair=None, pair_dtype=None):
     """Grouped projections on stable expert runs. Never gather a weight bank per row."""
     import jax
     import jax.numpy as jnp
@@ -1465,6 +1499,10 @@ def _routed_swiglu_vjp(x, gate_up, down, ids, gates, *, interpret=True, gate_cap
         pair = rdot(x_dot, w.mT, counts)
         if use_bf16:
             pair = pair.astype(jnp.bfloat16)
+        if not do_recompute and pair_dtype is not None:
+            expected = jnp.bfloat16 if pair_dtype == "bf16" else jnp.float32
+            if pair.dtype != expected:
+                raise ValueError("MoE pair dtype disagrees with checkpoint plan")
         pair_f32 = pair.astype(jnp.float32) if use_bf16 else pair
         a, b = jnp.split(pair_f32, 2, axis=-1)
         hidden = _softcap_slope(a, gate_cap)[0] * jax.nn.sigmoid(a) * _softcap_slope(b, up_cap)[0]
@@ -1889,10 +1927,7 @@ def _run_op(kind, a, inputs, outputs, interpret, xs, ws, fjepa=None, live_tokens
             return x * xs[1]
         if op == "swiglu":
             g, u = xs if len(xs) == 2 else jnp.split(x, 2, -1)
-            gc, uc = a.get("gate_cap") or 0., a.get("up_cap") or 0.
-            ga = gc * jnp.tanh(g / gc) if gc else g
-            ua = uc * jnp.tanh(u / uc) if uc else u
-            return ga * jax.nn.sigmoid(g) * ua
+            return _swiglu(g, u, a.get("gate_cap"), a.get("up_cap"))
         if op == "signed_sqrt":
             return jnp.sign(x) * jnp.sqrt(jnp.maximum(jnp.abs(x), 1e-6))
         return {"sigmoid": jax.nn.sigmoid, "silu": jax.nn.silu, "tanh": jnp.tanh}[op](x)
@@ -1968,7 +2003,7 @@ def _run_op(kind, a, inputs, outputs, interpret, xs, ws, fjepa=None, live_tokens
     if kind == "GroupedMoE":
         y = _routed_swiglu_vjp(x, ws[0], ws[1], xs[1], xs[2], interpret=interpret,
                                gate_cap=a["gate_cap"], up_cap=a["up_cap"],
-                               recompute_pair=a.get("recompute_pair"))
+                               recompute_pair=a.get("recompute_pair"), pair_dtype=a.get("pair_dtype"))
         return _conv_train(y, ws[2:], {"res": True}) if a.get("fused_conv") else y
     if kind == "FusedLinearCrossEntropy":
         # The byte projection follows the ordinary matrices and optional bias.

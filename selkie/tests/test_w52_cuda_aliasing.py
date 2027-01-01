@@ -82,6 +82,9 @@ def test_rms_reuse():
     assert _reuse(reader_completed=False) == (False, "unfinished_dw")
     assert _reuse(y_tmp_bytes=514) == (False, "insufficient_capacity")
     assert _reuse(h_offset=2) == (False, "misaligned")
+    for alignment in (6, 0, 1, True, 2.0):
+        assert _reuse(alignment=alignment, h_offset=6) == (False, "misaligned")
+    assert _reuse(alignment=2, h_offset=6) == (True, None)
     assert _reuse(h_storage="x", live_storage=("x","inv","gamma")) == (False, "overlapping_storage")
     for j in range(3):
         live = [(512,128), (640,128), (768,256)]

@@ -82,7 +82,7 @@ def test_liveness_and_budgeted_recomputation():
     cfg = TrainingConfig(batch_size=16, seq_len=2048)
     base = simulate_training(graph.spec, V6, cfg)
     assert not base.fits_mem
-    for policy in ("loop_boundary", "selective_moe", "auto"):
+    for policy in ("loop_boundary", "selective_attn", "auto"):
         plan = simulate_training(graph.spec, V6, replace(cfg, remat_policy=policy))
         assert plan.peak_mem_bytes < base.peak_mem_bytes
         # Replaying only a SwiGLU gate costs time but adds no matrix FLOPs.
@@ -94,7 +94,10 @@ def test_liveness_and_budgeted_recomputation():
             assert plan.remat_plan == solve_remat(graph, V6)
         if policy == "loop_boundary":
             assert {"l0.out", "l1.out"} <= set(plan.remat_plan.checkpoint_tensors)
-    selective = solve_remat(graph, V6, policy="selective_moe")
+    # The top-2 pair is already rebuilt and the protected router pins its input.
+    moe = solve_remat(graph, V6, policy="selective_moe")
+    assert not moe.recompute_op_ids and moe.saved_act_bytes == base.remat_plan.saved_act_bytes
+    selective = solve_remat(graph, V6, policy="selective_attn")
     best = solve_remat(graph, V6, policy="auto", act_budget_bytes=selective.peak_act_bytes)
     assert best.peak_act_bytes <= selective.peak_act_bytes < live.peak_act_bytes
     assert best.extra_ms <= selective.extra_ms + 1e-9

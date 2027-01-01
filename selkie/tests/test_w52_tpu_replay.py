@@ -16,8 +16,9 @@ TARGET = "tpu_v6e_1"
 
 
 def _plan_with(plan, **extra):
-    """Wrap a frozen RematPlan to mimic Pkg A's A0 extension fields on b4fadc7."""
+    """Legacy wire inputs carry no fingerprint or certified storage map."""
     data = {f: getattr(plan, f) for f in plan.__slots__}
+    data.update(graph_fingerprint="", saved_bytes_by_op={}, arena_peak_bytes=0)
     data.update(extra)
     return NS(**data)
 
@@ -32,12 +33,20 @@ def test_replay_ranges_accepts_a0_op_actions_and_fails_closed_on_offload():
     for actions in (
         {first_recomp: "remat_once_transient"},
         {first_recomp: "REMAT_ONCE_TRANSIENT"},
-        {"tensor_x": "keep", "tensor_y": "revolve_drop"},
-        {"tensor_x": NS(value="KEEP")},
+        {first_prot: NS(value="KEEP")},
     ):
         wrapped = _plan_with(plan, op_actions=actions)
         ranges, _ = train._replay_ranges(graph, wrapped, plan.sharding)
         assert ranges
+
+    for actions in ({"tensor_x": "keep"}, {"tensor_y": "revolve_drop"},
+                    {first_recomp: "revolve_drop"}):
+        with pytest.raises(ValueError, match="unknown|unsupported"):
+            train._replay_ranges(graph, _plan_with(plan, op_actions=actions), plan.sharding)
+    with pytest.raises(ValueError, match="unselected"):
+        train._replay_ranges(graph, NS(op_actions={first_recomp: "remat_once_transient"}), plan.sharding)
+    with pytest.raises(ValueError, match="solver receipt"):
+        train._replay_ranges(graph, _plan_with(plan, graph_fingerprint=plan.graph_fingerprint), plan.sharding)
 
     # offload_staged and unknown actions fail closed
     for bad in ("offload_staged", "OFFLOAD_STAGED", "stream_fuse_async", "bogus"):
@@ -74,9 +83,14 @@ def test_program_binds_recompute_pair_ops_from_remat_plan():
     moe_ops = [op for op in graph.forward_ops if op.op is OpKind.GroupedMoE]
     assert len(moe_ops) == 2
     base_plan = cp.solve_remat(graph, TARGET, policy="none")
+    assert base_plan.recompute_pair_ops == {op.op_id for op in moe_ops}
+    prog = train._program(graph, base_plan, base_plan.sharding, "v6e")
+    assert [e[4]["recompute_pair"] for e in prog["tape"] if e[0] == "GroupedMoE"] == [True, True]
 
     # Without recompute_pair_ops, attrs leave recompute_pair unset (fallback applies)
-    prog_none = train._program(graph, base_plan, ad.ShardingPlan(), "v6e")
+    legacy = _plan_with(base_plan)
+    del legacy.recompute_pair_ops
+    prog_none = train._program(graph, legacy, ad.ShardingPlan(), "v6e")
     moe_entries = [e for e in prog_none["tape"] if e[0] == "GroupedMoE"]
     assert all("recompute_pair" not in e[4] for e in moe_entries)
 

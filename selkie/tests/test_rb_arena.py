@@ -38,7 +38,7 @@ def test_simultaneous_closure_and_reuse():
 
 
 def _check(graph, sku, fraction):
-    tape = cp._Tape(graph, 1, 1)
+    tape = cp._Tape(graph, 1, 1, split_protected=bool(cp.resolve_profile(sku).tpu))
     budget = tape.report.peak_act_bytes * fraction // 100
     plan = cp.solve_remat(graph, sku, act_budget_bytes=budget)
     assert plan == cp.solve_remat(graph, sku, act_budget_bytes=budget)
