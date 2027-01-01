@@ -1149,7 +1149,8 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None, *, symm
     return acc
 
 
-def q4_fused_decode(x, banks, layer_idx, *, tile_k=1024, mode=None, q4_layout="legacy", k_chunk=256,
+def q4_fused_decode(x, banks, layer_idx, *, tile_k: int | tuple[int, ...] = 1024,
+                    mode=None, q4_layout="legacy", k_chunk=256,
                     residual=None, norm=None, rms_eps=1e-5, interpret=False, vmem_budget=None,
                     uniform_symmetric_scale=None, input_norm=None, dma_slots: int = 2,
                     symmetric_zero_bias: bool = False, group_size: int = 64):
@@ -1179,15 +1180,16 @@ def q4_fused_decode(x, banks, layer_idx, *, tile_k=1024, mode=None, q4_layout="l
             mode != "w4a16_centered_pair" or type(uniform_symmetric_scale) not in (float, int)
             or not 0 < uniform_symmetric_scale < float("inf")):
         raise ValueError("a positive uniform scale requires centered pairs")
+    tile_ks = (tile_k,) * len(banks) if type(tile_k) is int else tile_k
     if (q4_layout == "legacy" and mode not in ("w4a16_factored_q_pipelined", "w4a8_int8_fast_pipelined",
                                                "w4a16_mxu_pipelined")
             or type(k_chunk) is not int or k_chunk not in (256, 512, 1024, 2048, 4096)
             or k_chunk != 256 and (q4_layout not in ("bf16_pair", "byte_pair")
                                    or mode == "w4a16_factored_pair_exact")
-            or type(tile_k) is not int or tile_k % 128
-            or tile_k <= 0 or not banks or any(a.ndim != 5 or
-            a.shape[-2] != q4_packed_panel_rows(tile_k, group_size) for a in banks)
-            or tile_k % group_size):
+            or not banks or not isinstance(tile_ks, tuple) or len(tile_ks) != len(banks)
+            or any(type(tk) is not int or tk <= 0 or tk % 128 or a.ndim != 5
+                   or a.shape[-2] != q4_packed_panel_rows(tk, group_size) or tk % group_size
+                   for a, tk in zip(banks, tile_ks))):
         raise ValueError("invalid pipelined Q4 mode or panel layout")
 
     def dot(lhs, buf, slot, width, acc):
@@ -1204,7 +1206,8 @@ def q4_fused_decode(x, banks, layer_idx, *, tile_k=1024, mode=None, q4_layout="l
     # Reserve additional VMEM for the wider decoded BF16 RHS.
     extra = 0
     if "_mxu_" in mode or uniform_symmetric_scale is not None:
-        extra = max(0, min(tile_k, k_chunk)-256)*banks[0].shape[-1]*2
+        extra = max(0, min(max(tile_ks), k_chunk)-256)*banks[0].shape[-1]*2
+    tile_k = tile_ks[0] if all(t == tile_ks[0] for t in tile_ks) else tile_ks
     return _decode_stream(x, banks, layer_idx, tile_k=tile_k, q4_dot=dot,
                           integer=_integer_activations(mode), residual=residual, norm=norm, dma_slots=dma_slots,
                           rms_eps=rms_eps, interpret=interpret, vmem_budget=vmem_budget,

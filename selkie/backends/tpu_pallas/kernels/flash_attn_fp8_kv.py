@@ -1,11 +1,13 @@
 """Grouped-query FlashAttention with one ordered KV traversal per output."""
+from typing import NamedTuple
+
 import jax
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 
-from .primitives import swar_e4m3fn_decode_jax, tile_size
+from .primitives import _tile_bytes, swar_e4m3fn_decode_jax, tile_size
 
 
 def _unpack_measurement(input_bytes, dev_ms, gbs):
@@ -23,9 +25,137 @@ TRILLIUM_V6E_KV_UNPACK_LAW = {
     "int8": _unpack_measurement(1 << 29, .36255180000000004, 1480.81160264547),
 }
 DEFAULT_FAST_KV_DTYPE = "int8"
+INT4_KV_DTYPE = "int4_g64"
 FAST_KV_DTYPES = (jnp.int8, jnp.float8_e5m2, jnp.float8_e4m3fn, jnp.uint8)
 _DTYPES = {t.__name__: t for t in (*FAST_KV_DTYPES, jnp.bfloat16)}
 _DTYPES.update(bf16=jnp.bfloat16, e4m3fn=jnp.float8_e4m3fn, e5m2=jnp.float8_e5m2)
+
+
+class PackedInt4KvCache(NamedTuple):
+    """Layer-major KV. Word i stores tokens 8*i through 8*i+7, low nibble first."""
+
+    codes: jax.Array   # uint32 [L,2,B,KV,S/8,D]
+    scales: jax.Array  # BF16 [L,2,B,KV,D/64,8,S/8]
+
+
+_H64 = tuple(tuple(-.125 if (i & j).bit_count() % 2 else .125 for j in range(64))
+             for i in range(64))
+
+
+def kv_fwht_b64_jax(x):
+    """Apply the symmetric, orthonormal Walsh-Hadamard matrix per 64 channels."""
+    if not x.ndim or not x.size or x.shape[-1] % 64 or not jnp.issubdtype(x.dtype, jnp.floating):
+        raise ValueError("expected a nonempty floating array with a multiple of 64 channels")
+    rows = x.astype(jnp.float32).reshape(-1, 64)
+    return jnp.matmul(rows, jnp.asarray(_H64, jnp.float32), precision=lax.Precision.HIGHEST).reshape(x.shape)
+
+
+def _int4_components(x, fwht_b64):
+    x = kv_fwht_b64_jax(x) if fwht_b64 else x.astype(jnp.float32)
+    groups = x.reshape(*x.shape[:-1], -1, 64)
+    peak = jnp.abs(groups).max(-1)
+    # The absolute peak is nonnegative. Division preserves zero, NaN and infinity.
+    scale = (peak / 15.).astype(jnp.bfloat16)
+    unit = scale.astype(jnp.float32)
+    safe = jnp.where(unit > 0, unit, 1.)
+    q = jnp.clip(jnp.floor(groups / (2. * safe[..., None])), -8., 7.).astype(jnp.int32)
+    return (q.reshape(x.shape) & 15).astype(jnp.uint32), scale
+
+
+def quantize_kv_int4_g64(x, *, fwht_b64=False) -> PackedInt4KvCache:
+    """Pack [L,2,B,KV,S,D] along time, preserving the full HBM lane dimension."""
+    if (x.ndim != 6 or x.shape[1] != 2 or min(x.shape) < 1
+            or x.shape[-2] % 8 or x.shape[-1] % 64):
+        raise ValueError("expected [L,2,B,KV,S,D] with S divisible by 8 and D divisible by 64")
+    *prefix, s, d = x.shape
+    q, scale = _int4_components(x.reshape(*prefix, s//8, 8, d), fwht_b64)
+    shifts = 4 * jnp.arange(8, dtype=jnp.uint32)[:, None]
+    codes = (q << shifts).sum(-2, dtype=jnp.uint32)
+    return PackedInt4KvCache(codes, scale.swapaxes(-3, -1))
+
+
+def _validate_int4_cache(cache):
+    codes, scales = cache
+    if (codes.ndim != 6 or codes.shape[1] != 2 or min(codes.shape) < 1 or codes.shape[-1] % 64
+            or codes.dtype != jnp.uint32 or scales.dtype != jnp.bfloat16
+            or scales.shape != (*codes.shape[:-2], codes.shape[-1]//64, 8, codes.shape[-2])):
+        raise ValueError("invalid int4_g64 code or scale geometry or dtype")
+
+
+def _int4_level(w, k):
+    # Arithmetic right shift sign-extends the nibble and leaves room for the odd bit.
+    return ((w if k == 7 else w << (28 - 4*k)) >> 27) | 1
+
+
+def dequantize_kv_int4_g64(cache, *, fwht_b64=False):
+    """Restore a packed bank in chronological order and the original FP32 basis."""
+    _validate_int4_cache(cache)
+    codes, scales = cache
+    *prefix, s8, d = codes.shape
+    w = codes.astype(jnp.int32)
+    levels = jnp.stack([_int4_level(w, k).astype(jnp.int8) for k in range(8)], axis=-2)
+    groups = levels.reshape(*prefix, s8, 8, d//64, 64)
+    x = (groups * scales.swapaxes(-3, -1)[..., None].astype(jnp.float32)).reshape(*prefix, 8*s8, d)
+    return kv_fwht_b64_jax(x) if fwht_b64 else x
+
+
+def encode_kv_int4_g64_token(pair, *, fwht_b64=False):
+    """Return unshifted uint32 nibbles and BF16 scales for one [2,B,KV,D] token."""
+    if pair.ndim != 4 or pair.shape[0] != 2 or min(pair.shape) < 1 or pair.shape[-1] % 64:
+        raise ValueError("expected [2,B,KV,D] with D divisible by 64")
+    return _int4_components(pair, fwht_b64)
+
+
+def _as_int32_scalar(val, name):
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be an integer scalar")
+    arr = jnp.asarray(val)
+    if arr.ndim != 0 or not jnp.issubdtype(arr.dtype, jnp.integer):
+        raise ValueError(f"{name} must be an integer scalar")
+    return arr.astype(jnp.int32)
+
+
+def append_kv_int4_g64(cache, layer, pos, pair, *, fwht_b64=False) -> PackedInt4KvCache:
+    """Update one token's codes and scales. Out-of-bounds dynamic indices do nothing."""
+    _validate_int4_cache(cache)
+    codes, scales = cache
+    if (pair.shape != (*codes.shape[1:4], codes.shape[-1])
+            or type(layer) is int and not 0 <= layer < len(codes)
+            or type(pos) is int and not 0 <= pos < codes.shape[-2]*8):
+        raise ValueError("invalid int4_g64 token shape, layer or position")
+    layer_i = _as_int32_scalar(layer, "layer")
+    pos_i = _as_int32_scalar(pos, "pos")
+    q, scale = encode_kv_int4_g64_token(pair, fwht_b64=fwht_b64)
+    layers, _, b, h, s8, d = codes.shape
+    z = jnp.int32(0)
+    in_bounds = (pos_i >= 0) & (pos_i < s8*8) & (layer_i >= 0) & (layer_i < layers)
+    safe_l = jnp.clip(layer_i, 0, layers-1)
+    safe_p = jnp.clip(pos_i, 0, s8*8-1)
+    word, lane = safe_p >> 3, safe_p & 7
+    shift = jnp.asarray(4 * lane, jnp.uint32)
+
+    # Preserve the TPU (8,128) tiles. A single-word slice can make XLA
+    # transpose the head and sequence dimensions of the entire bank.
+    win_c = 8 if s8 % 8 == 0 else 1
+    w_base = (word // win_c) * win_c
+    w_off = word - w_base
+    st_c = (safe_l, z, z, z, w_base, z)
+    old = lax.dynamic_slice(codes, st_c, (1, 2, b, h, win_c, d))
+    token = q[None, ..., None, :]
+    new = (old & ~(jnp.uint32(15) << shift)) | (token << shift)
+    row_mask = (jnp.arange(win_c, dtype=jnp.int32) == w_off) & in_bounds
+    codes = lax.dynamic_update_slice(codes, jnp.where(row_mask[:, None], new, old), st_c)
+
+    win_s = 128 if s8 % 128 == 0 else 1
+    s_base = (word // win_s) * win_s
+    s_off = word - s_base
+    st_s = (safe_l, z, z, z, z, z, s_base)
+    old_scales = lax.dynamic_slice(scales, st_s, (1, 2, b, h, d//64, 8, win_s))
+    scale_mask = ((jnp.arange(8, dtype=jnp.int32)[:, None] == lane)
+                  & (jnp.arange(win_s, dtype=jnp.int32)[None, :] == s_off) & in_bounds)
+    updated = jnp.where(scale_mask, scale[None, ..., None, None], old_scales)
+    scales = lax.dynamic_update_slice(scales, updated, st_s)
+    return PackedInt4KvCache(codes, scales)
 
 
 def resolve_kv_dtype(spec):
@@ -382,9 +512,25 @@ def _validate_num_splits(num_splits: int | None) -> None:
         raise ValueError("num_splits must be a positive integer or None")
 
 
+def _validate_ring_options(fp8_dot, v_mask):
+    if fp8_dot is not None and type(fp8_dot) is not bool:
+        raise ValueError("fp8_dot must be bool or None")
+    if type(v_mask) is not bool and v_mask not in ("auto", "tail"):
+        raise ValueError("v_mask must be auto, tail or bool")
+
+
+def _decode_control(pos, s, layer_idx, layers):
+    if layers < 1 or type(layer_idx) is int and not 0 <= layer_idx < layers:
+        raise ValueError("invalid layer_idx for KV bank")
+    layer = jnp.clip(_as_int32_scalar(layer_idx, "layer_idx"), 0, layers-1)
+    length = jnp.clip(_as_int32_scalar(pos, "pos"), -1, s-1) + 1
+    return jnp.stack((length, layer))
+
+
 def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_size=None,
-                             tile_kv=512, fp8_dot=False, interpret=False, layer_idx=None,
-                             backend="pallas_decode", num_splits: int | None = None):
+                             tile_kv=512, fp8_dot: bool | None = None, interpret=False, layer_idx=None,
+                             backend="pallas_decode", num_splits: int | None = None,
+                             fwht_b64: bool = False, v_mask: str | bool = "auto"):
     """Decode [B,KV,G,D] against an inclusive prefix of [B,KV,S,D].
 
     For a carried bank pass k=[L,2,B,KV,S,D], v=None and layer_idx. DMA
@@ -393,19 +539,35 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
     return zero. Native FP8 and INT8 dots are optional lower-precision probes.
     v6e_split_kv_decode assigns num_splits programs per head, choosing
     automatically from the cache length and head count when omitted.
+    For packed INT4, k includes both planes and scales. Set fwht_b64 to
+    match the encoder. Only disable V masking for finite one-byte tails.
     """
     import math
 
     _validate_num_splits(num_splits)
+    _validate_ring_options(fp8_dot, v_mask)
     b, h, g, d = q.shape
     bank = layer_idx is not None
+    if isinstance(k, PackedInt4KvCache):
+        _validate_int4_cache(k)
+        if (backend != "v6e_batch_ring_decode" or not bank or v is not None or fp8_dot
+                or k_scale is not None or v_scale is not None or block_size is not None
+                or not 0 < g <= 8 or d != 128 or k.codes.shape[2:4] != (b, h)
+                or k.codes.shape[-1] != d):
+            raise ValueError("int4_g64 requires v6e_batch_ring_decode, D=128 and a valid layer_idx")
+        s = k.codes.shape[-2] * 8
+        control = _decode_control(pos, s, layer_idx, k.codes.shape[0])
+        out = _batch_ring_decode(kv_fwht_b64_jax(q) if fwht_b64 else q, k, control, None, None,
+                                 interpret, isinstance(pos, int) and pos == s-1)
+        return kv_fwht_b64_jax(out) if fwht_b64 else out
+    if fwht_b64:
+        raise ValueError("fwht_b64 requires int4_g64")
     s = k.shape[-2]
     if (not 0 < g <= 8 or d not in (128, 256) or s < 1 or k.shape[-4:] != (b, h, s, d)
             or k.dtype not in FAST_KV_DTYPES
             or bank and (k.ndim != 6 or k.shape[1] != 2 or v is not None)
             or not bank and (k.ndim != 4 or v is None or k.shape != v.shape or k.dtype != v.dtype)
-            or type(tile_kv) is not int or tile_kv <= 0 or tile_kv % 128
-            or jnp.ndim(pos) != 0):
+            or type(tile_kv) is not int or tile_kv <= 0 or tile_kv % 128):
         raise ValueError("invalid quantized decode geometry or dtype")
     if backend == "v6e_int8_mxu_batched" and k.dtype != jnp.int8:
         raise ValueError("native INT8 dots require int8 KV")
@@ -430,12 +592,16 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
         return a.reshape(*a.shape[:-2], -1, bk, d)
 
     arrays = (panels(k),) if bank else (panels(k), panels(v))
-    control = jnp.stack((jnp.clip(jnp.asarray(pos, jnp.int32)+1, 0, s),
-                         jnp.asarray(layer_idx if bank else 0, jnp.int32)))
+    control = _decode_control(pos, s, layer_idx if bank else 0, k.shape[0] if bank else 1)
     if backend != "pallas_decode":
+        complete = isinstance(pos, int) and pos == s-1 and s % bk == 0
+        if backend == "v6e_batch_ring_decode":
+            if not bank or blocks != 1:
+                raise ValueError("v6e_batch_ring_decode requires a layer-major bank and per-head scales")
+            return _batch_ring_decode(q, arrays, control, k_scale, v_scale, interpret, complete,
+                                      fp8_dot=fp8_dot, v_mask=v_mask)
         if backend not in PIPELINED_DECODE or fp8_dot:
             raise ValueError("invalid pipelined decode backend or dot type")
-        complete = isinstance(pos, int) and pos == s-1 and s % bk == 0
         return _pipelined_decode(q, arrays, control, k_scale, v_scale, width, bank,
                                  backend, interpret, complete, num_splits)
     hbm = pl.BlockSpec(memory_space=pl.ANY)
@@ -551,7 +717,7 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
 
 PIPELINED_DECODE = ("v6e_pipelined_bf16", "v6e_pipelined_xla_block", "v6e_batched_kv",
                     "v6e_batched_kv_exp2", "v6e_fp8_mxu_batched", "v6e_int8_mxu_batched",
-                    "v6e_native_kv_pipelined", "v6e_split_kv_decode")
+                    "v6e_native_kv_pipelined", "v6e_split_kv_decode", "v6e_batch_ring_decode")
 
 
 def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpret, complete, num_splits):
@@ -797,3 +963,190 @@ def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpre
         result = result[:, 0]
     result = result[:, :g].reshape(q.shape)
     return result * vs if blocks == 1 else result
+
+
+def _ring_value_dot(ph, vh, live_col):
+    """Keep the full V dot branchless so Mosaic can overlap it with DMA."""
+    if vh.dtype == jnp.uint8:
+        vh = swar_e4m3fn_decode_jax(vh)
+    vh = vh.astype(ph.dtype)
+    if live_col is not None:
+        vh = jnp.where(live_col, vh, jnp.zeros_like(vh))
+    return jnp.dot(ph, vh, precision=lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
+
+
+class _RingVmemError(ValueError):
+    """Even a single head cannot fit alongside the ring's input and output buffers."""
+
+
+def _batch_ring_decode(q, arrays, control, ks, vs, interpret, complete, *,
+                       fp8_dot: bool | None = None, v_mask: str | bool = "auto"):
+    """One persistent four-slot ring, with full-sequence FP32 softmax in VMEM.
+
+    Packed K/V and scales travel together. Both contractions use the same
+    slab-major token order so no token permutation is needed inside the ring.
+    """
+    b, h, g, d = q.shape
+    packed = isinstance(arrays, PackedInt4KvCache)
+    kv = arrays[0]
+    layers = kv.shape[0]
+    s = 8*kv.shape[-2] if packed else kv.shape[-3]*kv.shape[-2]
+    n, slots = b*h, 4
+    seq_rows = s//8 if packed else s
+    if packed and not interpret and seq_rows % 128:
+        raise ValueError("int4_g64 v6e_batch_ring_decode requires S divisible by 1024 for TPU alignment")
+    rows = 16 if packed else 8
+    dtype = kv.dtype if fp8_dot else jnp.bfloat16
+    scaled = bool(fp8_dot)
+    # The query, output and optional FP32 units span every head and are
+    # double-buffered. Only DMA scratch shrinks with the head group size.
+    static_io = 2 * n * (rows*d*jnp.dtype(dtype).itemsize + 8*d*4)
+    if scaled:
+        static_io += 2 * n * rows*d*4
+    head_bytes = _tile_bytes((seq_rows, d), kv.dtype)
+    if packed:
+        head_bytes += _tile_bytes((2, 8, seq_rows), arrays.scales.dtype)
+    candidates = (16, 8, 4, 2, 1) if packed else (8, 4, 2, 1)
+    ring_budget = min(24 << 20, (44 << 20) - static_io)
+    gh = next((c for c in candidates if n % c == 0 and slots*c*head_bytes <= ring_budget), 1)
+    if static_io + slots*gh*head_bytes >= (48 << 20):
+        raise _RingVmemError("v6e_batch_ring_decode exceeds VMEM budget")
+    groups = n//gh
+    factor = d**-.5 * 1.4426950408889634
+    query = q.astype(jnp.float32) * (factor if packed else ks * factor)
+    query = jnp.pad(query.reshape(groups, gh, g, d), ((0, 0), (0, 0), (0, 8-g), (0, 0)))
+    if packed:
+        half = jnp.arange(d) < 64
+        query = jnp.concatenate((jnp.where(half, query, 0.), jnp.where(half, 0., query)), axis=2)
+    # Native FP8 remains opt-in because rounding Q and P changes prefix parity.
+    if scaled:
+        query, unit = quantize_query(query, dtype)
+    else:
+        query = query.astype(dtype)
+
+    def block(r):
+        return pl.BlockSpec((groups, gh, r, d), lambda i, c: (0, 0, 0, 0))
+
+    hbm = pl.BlockSpec(memory_space=pl.ANY)
+    inputs = (query, kv.reshape(layers, 2, groups, gh, seq_rows, d))
+    specs = (block(rows), hbm)
+    scratch = (pltpu.VMEM((slots, gh, seq_rows, d), kv.dtype), pltpu.SemaphoreType.DMA((slots,)))
+    if scaled:
+        inputs += (jnp.broadcast_to(unit, query.shape),)
+        specs += (block(rows),)
+    if packed:
+        scales = arrays.scales.reshape(layers, 2, groups, gh, 2, 8, seq_rows)
+        inputs += (scales,)
+        specs += (hbm,)
+        scratch += (pltpu.VMEM((slots, gh, 2, 8, seq_rows), scales.dtype), pltpu.SemaphoreType.DMA((slots,)))
+
+    total_dma, ahead = groups*2, slots-1
+    mask_v = not packed and not complete and kv.dtype != jnp.int8 and v_mask is not False
+    gain = probability_gain(dtype) if fp8_dot else 1.
+
+    def unpack(words):
+        w = words.astype(jnp.int32)
+        return jnp.concatenate([_int4_level(w, k).astype(jnp.bfloat16) for k in range(8)], axis=0)
+
+    def kernel(ctl_ref, q_ref, kv_ref, *refs):
+        length, li = ctl_ref[0], ctl_ref[1]
+        pv = length - 1
+        if scaled:
+            units, *refs = refs
+        if packed:
+            scale_ref, o_ref, buf, sem, sbuf, ssem = refs
+        else:
+            o_ref, buf, sem = refs
+
+        def copy_seq(seq, wait):
+            slot = seq & (slots-1)
+            idx = (li, seq & 1, seq >> 1)
+            op = pltpu.make_async_copy(kv_ref.at[idx], buf.at[slot], sem.at[slot])
+            op.wait() if wait else op.start()
+            if packed:
+                sop = pltpu.make_async_copy(scale_ref.at[idx], sbuf.at[slot], ssem.at[slot])
+                sop.wait() if wait else sop.start()
+
+        for j in range(min(ahead, total_dma)):
+            copy_seq(jnp.int32(j), False)
+        if not complete:
+            ids = (8*jnp.arange(seq_rows)[None, :] + jnp.arange(8)[:, None] if packed
+                   else jnp.arange(s))
+            live = ids.reshape(1, s) <= pv
+        live_col = jnp.arange(s)[:, None] <= pv if mask_v else None
+
+        def group_body(g_i, _):
+            qg = q_ref[g_i]
+            if scaled:
+                q_unit = units[g_i]
+            seq_k = g_i << 1
+            seq_v = seq_k + 1
+
+            @pl.when(seq_k + ahead < total_dma)
+            def _pk():
+                copy_seq(seq_k + ahead, False)
+
+            copy_seq(seq_k, True)
+            kb = buf[seq_k & (slots-1)]
+            if packed:
+                k_scales = sbuf[seq_k & (slots-1)]
+            probs, denoms = [], []
+            for i in range(gh):
+                kh = kb[i]
+                if packed:
+                    kh = unpack(kh)
+                elif kv.dtype == jnp.uint8:
+                    kh = swar_e4m3fn_decode_jax(kh)
+                sc = lax.dot_general(qg[i], kh.astype(dtype), (((1,), (1,)), ((), ())),
+                                     precision=lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
+                if scaled:
+                    sc *= q_unit[i, :, :1]
+                if packed:
+                    ks0, ks1 = k_scales[i].reshape(2, s).astype(jnp.float32)
+                    sc = sc[:8]*ks0 + sc[8:]*ks1
+                if not complete:
+                    sc = jnp.where(live, sc, -jnp.inf)
+                mx = sc.max(axis=1, keepdims=True)
+                pr = jnp.exp2(sc - jnp.where(mx == -jnp.inf, 0., mx))
+                denom = jnp.maximum(pr.sum(axis=1, keepdims=True), 1.)
+                if gain != 1.:
+                    pr, denom = pr * gain, denom * gain
+                denoms.append(denom)
+                probs.append(pr if packed else pr.astype(dtype))
+
+            @pl.when(seq_v + ahead < total_dma)
+            def _pv():
+                copy_seq(seq_v + ahead, False)
+
+            copy_seq(seq_v, True)
+            vb = buf[seq_v & (slots-1)]
+            if packed:
+                v_scales = sbuf[seq_v & (slots-1)]
+            outs = []
+            for i in range(gh):
+                ph = probs[i]
+                if packed:
+                    factors = v_scales[i].reshape(2, s).astype(jnp.float32)
+                    if not complete:
+                        factors = jnp.where(live, factors, 0.)
+                    p_both = jnp.concatenate((ph*factors[:1], ph*factors[1:]), axis=0)
+                    # INT8 row scaling discards the mass of long, low-probability tails.
+                    acc = jnp.dot(p_both.astype(jnp.bfloat16), unpack(vb[i]), precision=lax.Precision.DEFAULT,
+                                  preferred_element_type=jnp.float32)
+                    oh = jnp.where(jnp.arange(d) < 64, acc[:8], acc[8:])
+                else:
+                    oh = _ring_value_dot(ph, vb[i], live_col)
+                outs.append(oh / denoms[i])
+            o_ref[g_i] = jnp.stack(outs, axis=0)
+
+        lax.fori_loop(0, groups, group_body, None)
+
+    out = pl.pallas_call(
+        kernel, name="v6e_batch_ring_decode", interpret=interpret,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1, grid=(1,), in_specs=specs, out_specs=block(8), scratch_shapes=scratch),
+        out_shape=jax.ShapeDtypeStruct((groups, gh, 8, d), jnp.float32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",), vmem_limit_bytes=48 << 20),
+    )(control, *inputs)
+    out = out[:, :, :g, :].reshape(b, h, g, d)
+    return out if packed else out * vs

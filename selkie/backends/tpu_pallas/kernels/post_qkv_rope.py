@@ -112,7 +112,7 @@ def post_qkv_rope_kv_write(
 
     def kernel(*refs):
         if inplace:
-            layer, position, *refs, bank, query, dest, tokens, tile, sem = refs
+            layer, position, *refs, bank, query, dest, tokens, tile, rsem, wsem = refs
         else:
             *refs, query, dest = refs
         source, table, *units = refs
@@ -148,20 +148,11 @@ def post_qkv_rope_kv_write(
         tokens[...] = jnp.pad(pair, ((0, 0), (0, mk_win-mk), (0, 0)))
         p = position[0]
         # Trillium HBM tile height is 32 rows for 1-byte dtypes and 8 rows for 2-byte dtypes.
-        win = 8 if jnp.dtype(dtype).itemsize >= 2 else 32
         start = pl.multiple_of(lax.div(p, jnp.int32(win)) * jnp.int32(win), win)
         window = pl.ds(start, win)
         mask = jnp.arange(win)[:, None] == (p & (win - 1))
 
-        def update(chunk, block_k, block_v, j, _):
-            i = chunk + j
-            batch, head = lax.div(i, jnp.int32(h)), lax.rem(i, jnp.int32(h))
-            idx_k = (layer[0], 0, batch, head, window, slice(None))
-            idx_v = (layer[0], 1, batch, head, window, slice(None))
-            rk = pltpu.make_async_copy(bank.at[idx_k], tile.at[0], sem.at[0])
-            rv = pltpu.make_async_copy(bank.at[idx_v], tile.at[1], sem.at[1])
-            rk.start()
-            rv.start()
+        def patch(block_k, block_v, j, slot):
             sel = jnp.arange(win)[:, None] == j
 
             def pick(block):
@@ -176,23 +167,55 @@ def post_qkv_rope_kv_write(
                 row_bits = jnp.sum(jnp.where(sel, bits, 0), axis=0, keepdims=True).astype(jnp.uint8)
                 return lax.bitcast_convert_type(row_bits, dtype)
 
-            rk.wait()
-            tile[0] = jnp.where(mask, pick(block_k), tile[0])
-            wk = pltpu.make_async_copy(tile.at[0], dest.at[idx_k], sem.at[0])
-            wk.start()
-            rv.wait()
-            tile[1] = jnp.where(mask, pick(block_v), tile[1])
-            wv = pltpu.make_async_copy(tile.at[1], dest.at[idx_v], sem.at[1])
-            wv.start()
-            wk.wait()
-            wv.wait()
+            tile[0, slot] = jnp.where(mask, pick(block_k), tile[0, slot])
+            tile[1, slot] = jnp.where(mask, pick(block_v), tile[1, slot])
+
+        def wave(chunk, n_items, block_k, block_v, t, _):
+            base = t * rmw_batch
+            count = rmw_batch if n_items == win else jnp.minimum(rmw_batch, n_items - base)
+
+            def copies(slot, write):
+                i = chunk + base + slot
+                batch, head = lax.div(i, jnp.int32(h)), lax.rem(i, jnp.int32(h))
+                for plane in (0, 1):
+                    idx = (layer[0], plane, batch, head, window, slice(None))
+                    buf = tile.at[plane, slot]
+                    if write:
+                        yield pltpu.make_async_copy(buf, dest.at[idx], wsem.at[plane, slot])
+                    else:
+                        yield pltpu.make_async_copy(bank.at[idx], buf, rsem.at[plane, slot])
+
+            def start_reads(slot, _):
+                for read in copies(slot, False):
+                    read.start()
+
+            def wait_and_patch(slot, _):
+                for read in copies(slot, False):
+                    read.wait()
+                patch(block_k, block_v, base + slot, slot)
+
+            def start_writes(slot, _):
+                for write in copies(slot, True):
+                    write.start()
+
+            def wait_writes(slot, _):
+                for write in copies(slot, True):
+                    write.wait()
+
+            # Drain both planes before the next wave reuses any slot.
+            lax.fori_loop(0, count, start_reads, None)
+            lax.fori_loop(0, count, wait_and_patch, None)
+            lax.fori_loop(0, count, start_writes, None)
+            lax.fori_loop(0, count, wait_writes, None)
 
         # Mosaic needs literal aligned VMEM starts even when the loop
         # induction variable is known to advance in whole tiles.
         for chunk in range(0, b*h, win):
             block_k = tokens[0, chunk:chunk+win, :]
             block_v = tokens[1, chunk:chunk+win, :]
-            lax.fori_loop(0, min(win, b*h-chunk), partial(update, chunk, block_k, block_v), None)
+            n_items = min(win, b*h-chunk)
+            n_waves = (n_items + rmw_batch - 1) // rmw_batch
+            lax.fori_loop(0, n_waves, partial(wave, chunk, n_items, block_k, block_v), None)
 
     specs = (pl.BlockSpec(),)*len(inputs)
     scratch, controls, aliases = (), (), {}
@@ -200,14 +223,15 @@ def post_qkv_rope_kv_write(
     out_spec = pl.BlockSpec()
     if inplace:
         win = 8 if jnp.dtype(dtype).itemsize >= 2 else 32
+        rmw_batch = min(8, win)
         mk_win = mk + (-mk % win)
         controls = (layer_idx.reshape(1), pos.reshape(1))
         aliases = {len(controls)+len(inputs): 1}
         inputs += (cache,)
         out_spec = pl.BlockSpec(memory_space=pl.ANY)
         specs += (out_spec,)
-        scratch = (pltpu.VMEM((2, mk_win, d), dtype), pltpu.VMEM((2, win, d), dtype),
-                   pltpu.SemaphoreType.DMA((2,)))
+        scratch = (pltpu.VMEM((2, mk_win, d), dtype), pltpu.VMEM((2, rmw_batch, win, d), dtype),
+                   pltpu.SemaphoreType.DMA((2, rmw_batch)), pltpu.SemaphoreType.DMA((2, rmw_batch)))
         second = jax.ShapeDtypeStruct(cache.shape, dtype)
     grid = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=len(controls), grid=(1,), in_specs=specs,
