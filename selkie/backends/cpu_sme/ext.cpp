@@ -4,9 +4,18 @@
 #include <bit>
 #include <memory>
 #include <vector>
-#include "hot_pool.h"
+#include "cpu58_core.h"
+#include "cpu58_lut.h"
+#include <cfenv>
+#include <numeric>
 #include "wipe.h"
 #include "../selkie_rt/rt_engine_vtable.h"
+#if defined(SELKIE_PORTABLE) && !defined(CPU58_EXE)
+// The standalone vtable harness links only ext.cpp and portable_kernels.cpp.
+// Keep the scalar leaves available in that two-source embedding as well.
+#include "cpu58_lut.cpp"
+#include "cpu58_ragged.cpp"
+#endif
 #ifdef SELKIE_NEON
 #include <arm_neon.h>
 #endif
@@ -15,9 +24,7 @@
 #include <mach/mach_time.h>
 #include <sys/resource.h>
 #endif
-#ifdef SELKIE_SME2
-#include <sys/sysctl.h>
-#endif
+
 
 namespace {
 // Separate module instances of this extension share the quarantine fence.
@@ -25,7 +32,7 @@ std::mutex &g_submit() {
     static auto *fence = new std::mutex;
     return *fence;
 }
-std::atomic<bool> g_quarantined{false};
+
 std::atomic<int> g_live_vtable_episodes{0};
 struct State { std::shared_ptr<Pools> pools; pid_t owner; };
 const std::shared_ptr<Pools> &get_pools(PyObject *module) {
@@ -49,7 +56,14 @@ void submit(PyObject *module, F work) {
     with_submission_lock(module, [&](Pools &p) {
         if (g_quarantined.load(std::memory_order_acquire))
             throw std::runtime_error("CPU runtime quarantined");
-        work(p);
+        try {
+            work(p);
+            if (g_quarantined.load(std::memory_order_acquire))
+                throw std::runtime_error("CPU scratch verification failed");
+        } catch (...) {
+            p.clear_tiles();
+            throw;
+        }
     });
 }
 PyObject *open_episode(PyObject *module, PyObject *) {
@@ -71,49 +85,83 @@ PyObject *reset_quarantine_for_test(PyObject *module, PyObject *) {
     Py_RETURN_NONE;
 }
 
-#ifdef SELKIE_SME2
-bool feature(const char *name) {
-    int result = 0;
-    size_t size = sizeof(result);
-    return !sysctlbyname(name, &result, &size, nullptr, 0) && result == 1;
+PyObject *timing(double v) {
+    return v < 0 ? Py_NewRef(Py_None) : PyFloat_FromDouble(v);
 }
-const bool bf16_tile = feature("hw.optional.arm.FEAT_SME_B16B16");
-const bool fp16_tile = feature("hw.optional.arm.FEAT_SME_F16F16");
-const int svl = sme_svl();
-#else
-constexpr int svl = 0;
-constexpr bool bf16_tile = false, fp16_tile = false;
-#endif
-#ifdef SELKIE_NEON
-constexpr bool neon = true;
-#else
-constexpr bool neon = false;
-#endif
+PyObject *profile_dict(const CpuIsaProfile &p) {
+    auto tiers = PyList_New(p.ntier), ids = PyList_New(p.allowed), sync = PyList_New(CPU58_MAX_TEAM+1);
+    if (!tiers || !ids || !sync) {
+        Py_XDECREF(tiers); Py_XDECREF(ids); Py_XDECREF(sync);
+        return nullptr;
+    }
+    for (unsigned i = 0; i < p.ntier; ++i) {
+        const auto &t = p.tier[i];
+        PyList_SET_ITEM(tiers, i, Py_BuildValue("{s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I}",
+            "tag", t.tag, "cores", t.cores, "per_cluster", t.per_cluster, "l1d_kib", t.l1d_kib,
+            "l2_kib", t.l2_kib, "id0", t.id0, "nids", t.nids, "flags", t.flags));
+    }
+    for (unsigned i = 0; i < p.allowed; ++i) PyList_SET_ITEM(ids, i, PyLong_FromLong(p.cpu_ids[i]));
+    for (unsigned i = 0; i <= CPU58_MAX_TEAM; ++i) PyList_SET_ITEM(sync, i, timing(p.sync_ns[i]));
+    if (PyErr_Occurred()) {
+        Py_DECREF(tiers); Py_DECREF(ids); Py_DECREF(sync);
+        return nullptr;
+    }
+    return Py_BuildValue("{s:I,s:I,s:I,s:I,s:K,s:K,s:K,s:K,s:I,s:I,s:O,s:I,s:I,s:I,s:I,"
+                         "s:N,s:N,s:N,s:N,s:N,s:N,s:N}",
+        "abi",p.abi,"size",p.size,"arch",p.arch,"tile",p.tile,
+        "built",(unsigned long long)p.built,"reported",(unsigned long long)p.reported,
+        "tested",(unsigned long long)p.tested,"usable",(unsigned long long)p.usable,
+        "svl_bytes",p.svl_bytes,"amx_tile_cfg_supported",p.amx_tile_cfg_supported,
+        "hard_affinity",p.hard_affinity ? Py_True : Py_False,
+        "ncpu",p.ncpu,"allowed",p.allowed,"fast_cap",p.fast_cap,"wide_cap",p.wide_cap,
+        "scalar_fp_in_stream_penalty_x",timing(p.penalty),"pair_ns",timing(p.pair_ns),
+        "zero_ns",timing(p.zero_ns),"cross_ns",timing(p.cross_ns),"tiers",tiers,"cpu_ids",ids,"sync_ns",sync);
+}
 
 PyObject *info(PyObject *module, PyObject *) {
     struct Stats {
-        int active, errors;
-        bool wide, fast;
-        uint64_t dispatches, barrier;
+        CpuIsaProfile profile;
+        Cpu58ProbeInfo probe;
+        Last58 last;
+        int active, capacity, parked, pins, errors;
+        bool wide, fast, full;
+        unsigned long long dispatches, barrier, skew;
     };
-    auto stats = with_submission_lock(module, [](Pools &p) {
+    auto s = with_submission_lock(module, [](Pools &p) {
         auto &pool = p.last();
-        return Stats{pool.active(), pool.qos_errors(), p.wide_allocated(), p.using_fast(),
-                     pool.dispatches(), pool.barrier_ns()};
+        return Stats{p.profile,p.probe,p.stats,pool.active(),pool.capacity(),pool.parked(),
+            pool.pin_errors(),pool.qos_errors(),p.wide_allocated(),p.using_fast(),p.benchmark_full(),
+            pool.dispatches(),pool.barrier_ns(),pool.skew_ns()};
     });
+    const auto &p = s.profile;
+    const auto &l = s.last;
     auto boolean = [](bool b) { return b ? Py_True : Py_False; };
-    return Py_BuildValue("{s:i,s:O,s:s,s:i,s:K,s:K,s:i,s:i,s:i,s:O,s:O,s:i,s:i,s:i,s:O,s:O,s:O,s:O,s:i}",
-        "actual_workers", stats.active, "wide_pool_allocated", boolean(stats.wide),
-        "qos", !neon ? "portable" : stats.fast ? "USER_INTERACTIVE" : "DEFAULT",
-        "qos_errors", stats.errors, "wake_generations", (unsigned long long)stats.dispatches,
-        "last_barrier_ns", (unsigned long long)stats.barrier, "spin_budget_ns", 500000,
-        "ncpu", cpu_count(), "svl_bytes", svl, "has_sme2", boolean(svl == 64),
-        "has_neon", boolean(neon), "max_spin_workers", worker_cap(),
-        "fast_tier_workers", std::min(12, worker_cap()),
-        "wide_tier_workers", std::min(max_workers, worker_cap()), "portable_only", boolean(!neon),
-        "quarantined", boolean(quarantined(module)),
-        "bf16_za16", boolean(svl == 64 && bf16_tile), "fp16_za16", boolean(svl == 64 && fp16_tile),
-        "live_episodes", g_live_vtable_episodes.load());
+    const bool sme = p.tile == C58_SME && (p.usable & C58_SME2);
+    auto last = Py_BuildValue("{s:i,s:i,s:i,s:i,s:i,s:O,s:N,s:N,s:N,s:K,s:z}",
+        "op",l.op,"kernel",l.kernel,"contract",l.contract,"regime",l.regime,"workers",l.workers,
+        "predicted_ns",Py_None,"wall_ns",timing(l.wall),"pack_ns",timing(l.pack),"scan_ns",timing(l.scan),
+        "traffic_bytes",(unsigned long long)l.traffic,"fallback_reason",l.reason);
+    auto pool = Py_BuildValue("{s:i,s:i,s:O,s:i,s:i,s:i,s:K,s:O}",
+        "capacity",s.capacity,"active",s.active,"owner_participates",Py_True,"parked",s.parked,
+        "pin_errors",s.pins,"qos_errors",s.errors,"completion_skew_ns",s.skew,"benchmark_full",boolean(s.full));
+    auto probe = Py_BuildValue("{s:i,s:K,s:i,s:O}","status",s.probe.status,
+        "failed_mask",(unsigned long long)s.probe.failed_mask,"permission_errno",s.probe.permission_errno,
+        "inspection_passed",boolean(s.probe.inspection_passed));
+#ifdef __APPLE__
+    const char *qos = s.fast ? "USER_INTERACTIVE" : "DEFAULT";
+#else
+    const char *qos = p.hard_affinity ? "affinity" : "default";
+#endif
+    return Py_BuildValue("{s:i,s:O,s:s,s:i,s:K,s:K,s:i,s:I,s:I,s:O,s:O,s:I,s:I,s:I,s:O,s:O,s:O,s:O,s:i,"
+                         "s:N,s:N,s:N,s:N}",
+        "actual_workers",s.active,"wide_pool_allocated",boolean(s.wide),"qos",p.usable ? qos : "portable",
+        "qos_errors",s.errors,"wake_generations",s.dispatches,"last_barrier_ns",s.barrier,
+        "spin_budget_ns",500000,"ncpu",p.ncpu,"svl_bytes",p.svl_bytes,"has_sme2",boolean(sme),
+        "has_neon",boolean(p.usable & C58_NEON),"max_spin_workers",p.wide_cap,
+        "fast_tier_workers",p.fast_cap,"wide_tier_workers",p.wide_cap,"portable_only",boolean(!p.usable),
+        "quarantined",boolean(g_quarantined.load()),"bf16_za16",boolean(sme && (p.usable & C58_B16B16)),
+        "fp16_za16",boolean(sme && (p.usable & C58_F16F16)),"live_episodes",g_live_vtable_episodes.load(),
+        "profile58",profile_dict(p),"last58",last,"probe58",probe,"pool58",pool);
 }
 
 // Process counters include all worker threads. Never sample inside a kernel.
@@ -150,13 +198,13 @@ PyObject *invalid(const char *message) {
     if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, message);
     return nullptr;
 }
-PyObject *worker_count(PyObject *, PyObject *args) {
+PyObject *worker_count(PyObject *module, PyObject *args) {
     Py_ssize_t bytes;
     int workers;
-    int fast_only = 0;
-    if (!PyArg_ParseTuple(args, "ni|p", &bytes, &workers, &fast_only)) return nullptr;
+    int fast_only = 0, full = 0;
+    if (!PyArg_ParseTuple(args, "ni|pp", &bytes, &workers, &fast_only, &full)) return nullptr;
     if (bytes < 0 || workers < 0) return invalid("invalid worker request");
-    return PyLong_FromLong(std::min(worker_cap(), target_workers(bytes, workers, fast_only)));
+    return PyLong_FromLong(get_pools(module)->target(workers, fast_only, full));
 }
 struct View {
     Py_buffer v{};
@@ -176,7 +224,7 @@ struct View {
             if (v.shape[i] <= 0 || v.shape[i] > PY_SSIZE_T_MAX / bytes) return false;
             bytes *= v.shape[i];
         }
-        return bytes == v.len;
+        return bytes == v.len && uintptr_t(v.buf) <= UINTPTR_MAX - size_t(bytes);
     }
     size_t operator[](int i) const { return size_t(v.shape[i]); }
     template<class T> T *ptr() const { return static_cast<T *>(v.buf); }
@@ -187,15 +235,15 @@ struct View {
     }
 };
 
-void launch(PyObject *module, size_t bytes, int workers, Task task, void *ctx, bool fast_only) {
+void launch(PyObject *module, size_t, int workers, Task task, void *ctx, bool fast_only, bool full) {
     submit(module, [&](Pools &p) {
-        const int count = target_workers(bytes, workers, fast_only);
-        p.select(count).dispatch(task, ctx, count);
+        const int count = p.target(workers, fast_only, full);
+        p.select(count, full).dispatch(task, ctx, count);
     });
 }
 
-constexpr int steps[] = {2, 1, 4, 1, 1};
-constexpr const char *formats[] = {"H", "f", "b", "H", "e"};
+constexpr int steps[] = {2, 1, 4, 1, 1, 2};
+constexpr const char *formats[] = {"H", "f", "b", "H", "e", "e"};
 
 struct Pack {
     const View &src;
@@ -232,11 +280,11 @@ void pack_panels(void *context, int tid, int workers) noexcept {
 PyObject *pack(PyObject *module, PyObject *args) {
     int kind, transpose, workers;
     PyObject *s, *d;
-    int fast_only = 0;
-    if (!PyArg_ParseTuple(args, "iOOpi|p", &kind, &s, &d, &transpose, &workers, &fast_only)) return nullptr;
+    int fast_only = 0, full = 0;
+    if (!PyArg_ParseTuple(args, "iOOpi|pp", &kind, &s, &d, &transpose, &workers, &fast_only, &full)) return nullptr;
     View src, dst;
     const bool bf = kind == 0 || kind == 3;
-    if (kind < 0 || kind >= 5 || workers < 0 || !src.get(s, bf ? "Hf" : formats[kind], 2) ||
+    if (kind < 0 || kind >= 6 || workers < 0 || !src.get(s, bf ? "Hf" : formats[kind], 2) ||
         !dst.get(d, formats[kind], 4, true) || dst.overlaps(src))
         return invalid("invalid panel storage");
     size_t step = steps[kind];
@@ -245,7 +293,7 @@ PyObject *pack(PyObject *module, PyObject *args) {
     Pack job{src, dst, bool(transpose), int(step)};
     Task fn = bf && src.v.itemsize == 4 ? pack_panels<uint16_t, true> :
               kind == 1 ? pack_panels<float> : kind == 2 ? pack_panels<int8_t> : pack_panels<uint16_t>;
-    launch(module, src.v.len + dst.v.len, workers, fn, &job, fast_only);
+    launch(module, src.v.len + dst.v.len, workers, fn, &job, fast_only, full);
     Py_RETURN_NONE;
 }
 
@@ -253,17 +301,18 @@ PyObject *pack(PyObject *module, PyObject *args) {
 // Guard independently of each pool thread's FPCR. Nonzero BF16 magnitudes
 // >= 2^-56 are multiples of 2^-63, hence products and sums are multiples of
 // 2^-126 even after cancellation. Use portable FMA outside this safe range.
-bool bf16_requires_portable(const void *panel, size_t bytes) noexcept {
+bool bf16_requires_portable(const void *panel, size_t bytes, [[maybe_unused]] bool exceptional = true) noexcept {
     const auto *bits = static_cast<const uint16_t *>(panel);
     constexpr unsigned threshold = (127 - 56) << 7;
     const size_t n = bytes / sizeof(uint16_t);
     size_t i = 0;
     unsigned tiny = 0;
 #ifdef SELKIE_NEON
-    auto test = [](const uint16_t *p) {
+    auto test = [=](const uint16_t *p) {
         const auto magnitude = vandq_u16(vld1q_u16(p), vdupq_n_u16(0x7fff));
         // Both signs of zero wrap to 0xffff, outside the tiny range.
-        return vcltq_u16(vsubq_u16(magnitude, vdupq_n_u16(1)), vdupq_n_u16(threshold - 1));
+        auto bad = vcltq_u16(vsubq_u16(magnitude, vdupq_n_u16(1)), vdupq_n_u16(threshold - 1));
+        return exceptional ? vorrq_u16(bad, vcgeq_u16(magnitude,vdupq_n_u16(0x7f80))) : bad;
     };
     uint16x8_t t0 = vdupq_n_u16(0), t1 = t0, t2 = t0, t3 = t0;
     for (; i + 32 <= n; i += 32) {
@@ -276,21 +325,36 @@ bool bf16_requires_portable(const void *panel, size_t bytes) noexcept {
     tiny = vmaxvq_u16(vorrq_u16(vorrq_u16(t0, t1), vorrq_u16(t2, t3)));
 #endif
     for (; i < n; ++i)
-        tiny |= ((bits[i] & 0x7fffu) - 1u < threshold - 1u);
+        tiny |= ((bits[i] & 0x7fffu) - 1u < threshold - 1u) || (exceptional && (bits[i]&0x7fff) >= 0x7f80);
     return tiny != 0;
 }
 
 PyObject *check_bf16_panel(PyObject *, PyObject *arg) {
     View panel;
     if (!panel.get(arg, "H", 4)) return invalid("invalid BF16 panel");
-    return PyBool_FromLong(bf16_requires_portable(panel.v.buf, panel.v.len));
+    // Preserve the legacy diagnostic's tiny-value predicate. Dispatch also
+    // excludes exceptional values and unsupported floating-point modes.
+    return PyBool_FromLong(bf16_requires_portable(panel.v.buf, panel.v.len, false));
 }
 
-#ifdef SELKIE_SME2
+bool fp_env58() noexcept {
+#if defined(__aarch64__)
+    uint64_t fpcr;
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+    return !(fpcr & ((3u<<22)|(1u<<24)|(1u<<19)|3u));
+#elif defined(__x86_64__)
+    uint32_t csr;
+    asm volatile("stmxcsr %0" : "=m"(csr));
+    return !(csr & 0xe040u);
+#else
+    return std::fegetround() == FE_TONEAREST;
+#endif
+}
+
 struct Bf16Scan {
     const void *a, *b;
     size_t a_bytes, b_bytes;
-    bool flags[max_workers]{};
+    ScanSlot *flags;
 
     static void scan(void *ctx, int tid, int workers) noexcept {
         auto &job = *static_cast<Bf16Scan *>(ctx);
@@ -303,39 +367,118 @@ struct Bf16Scan {
             return bf16_requires_portable(static_cast<const uint16_t *>(panel) + first * 32,
                                           (end - first) * 64);
         };
-        job.flags[tid] = slice(job.a, job.a_bytes) || slice(job.b, job.b_bytes);
+        job.flags[tid].unsafe = !fp_env58() || slice(job.a, job.a_bytes) || slice(job.b, job.b_bytes);
     }
 };
-#endif
 
-Task gemm_kernel([[maybe_unused]] int kind, [[maybe_unused]] const void *a,
-                 [[maybe_unused]] size_t a_bytes, [[maybe_unused]] const void *b,
-                 [[maybe_unused]] size_t b_bytes, [[maybe_unused]] Pools *pools = nullptr,
-                 [[maybe_unused]] int workers = 0) noexcept {
-#ifdef SELKIE_SME2
-    if (svl != 64 || (kind == 3 && !bf16_tile) || (kind == 4 && !fp16_tile))
-        return portable_gemm;
-    if (kind != 0) return sme_gemm;
-    if (pools && workers > 1 && a_bytes + b_bytes >= (1u << 20)) {
-        Bf16Scan job{a, b, a_bytes, b_bytes};
-        pools->select(12).dispatch(Bf16Scan::scan, &job, std::min(workers, 12));
-        for (bool tiny : job.flags) if (tiny) return portable_gemm;
-    } else if (bf16_requires_portable(a, a_bytes) || bf16_requires_portable(b, b_bytes)) {
-        return portable_gemm;
+struct Choice {
+    Task fn = portable_gemm;
+    int kernel = C58_SCALAR;
+    Task cleanup = nullptr;
+    const char *reason = nullptr;
+    int64_t scan = -1;
+};
+
+int contract58(int kind, int policy) {
+    if (kind == 2) {
+        return (policy == 0 || policy == C58_ORDERED || policy == C58_BOUNDED ||
+                policy == C58_INT_EXACT) ? C58_INT_EXACT : 0;
     }
-    return sme_gemm;
-#else
-    return portable_gemm;
+    if (policy < 0 || policy > C58_FULL_K || (policy == C58_FULL_K && kind != 0)) return 0;
+    if (kind == 3 || kind == 4) return policy == C58_ORDERED ? 0 : C58_LOW16;
+    return policy ? policy : C58_BOUNDED;
+}
+#ifdef SELKIE_SME2
+void checked_sme(void *ctx, int tid, int width) noexcept {
+    // Linux streaming vector length is thread-local. Never interpret a
+    // 64-byte panel with another SVL.
+    if (sme_svl() == 64) sme_gemm(ctx, tid, width);
+    else {
+        const auto &g = *static_cast<Gemm *>(ctx);
+        const auto across = (g.n+31)/32;
+        for (size_t i = tid; i < ((g.m+31)/32)*across; i += width) {
+            const size_t m = i/across*32, n = i%across*32;
+            const size_t step = steps[g.kind], stride = (g.k+step-1)/step*step*(g.kind == 2 ? 1 : g.kind == 1 ? 4 : 2);
+            for (size_t j = m; j < std::min(m+32,g.m); ++j) {
+                Gemm row = g;
+                row.a = static_cast<const char *>(g.a)+m*stride;
+                row.b = static_cast<const char *>(g.b)+n*stride;
+                row.n = std::min<size_t>(32,g.n-n);
+                row.m = j-m+1;
+                row.out = static_cast<char *>(g.out)+4*(j*g.n+n-(j-m)*row.n);
+                portable_gemm(&row, j-m, 32);
+            }
+        }
+    }
+}
 #endif
+Choice gemm_kernel(Pools &p, const Gemm &g, size_t ab, size_t bb,
+                   int w, bool full, int contract) {
+    Choice c;
+    [[maybe_unused]] const auto mask = p.profile.usable;
+    if (!g.kind) {
+        const auto start = timestamp_ns();
+        bool unsafe = !fp_env58();
+        if (w > 1 && ab+bb >= (1u<<20)) {
+            Bf16Scan scan{g.a,g.b,ab,bb,p.flags};
+            for (int i = 0; i < w; ++i) p.flags[i].unsafe = false;
+            p.select(w,full).dispatch(Bf16Scan::scan,&scan,w);
+            for (int i = 0; i < w; ++i) unsafe |= p.flags[i].unsafe;
+        } else unsafe |= bf16_requires_portable(g.a,ab) || bf16_requires_portable(g.b,bb);
+        c.scan = timestamp_ns()-start;
+        if (unsafe) {
+            c.reason = "bf16_guard";
+            return c;
+        }
+    }
+#ifdef SELKIE_SME2
+    constexpr uint64_t needs[] = {C58_B16F32,C58_SME_BASE,C58_I8I32,C58_B16B16,C58_F16F16,C58_F16F32};
+    if (contract != C58_ORDERED && p.profile.tile == C58_SME &&
+        has58(mask,C58_SME2|needs[g.kind]) && sme_svl() == 64) {
+        c.fn = checked_sme;
+        c.cleanup = sme_zero;
+        c.kernel = g.full_k ? C58_TILE_FULL : C58_TILE_BLOCKED;
+        return c;
+    }
+#endif
+    if (contract == C58_FULL_K) {
+        c.reason = "full_k_scalar";
+        return c;
+    }
+    Task fn = nullptr;
+    if (!g.kind && g.m == 1) {
+#ifdef SELKIE_NEON
+        if (mask & C58_NEON) fn = cpu58_ordered_arm;
+#elif defined(SELKIE_X86)
+        if (has58(mask,C58_AVX512F|C58_FMA)) fn = cpu58_ordered_avx512;
+        else if (has58(mask,C58_AVX2|C58_FMA)) fn = cpu58_ordered_avx2;
+#endif
+    }
+    if (!fn && (g.kind == 2 || (!g.kind && contract == C58_BOUNDED && !(g.k%2)))) {
+#ifdef SELKIE_NEON
+        fn = arm_dot58(g.k%8 ? mask & ~C58_I8MM : mask,g.kind,g.m);
+#elif defined(SELKIE_X86)
+        if (g.kind != 2 || !(g.k%4)) fn = x86_dot58(mask,g.kind);
+#endif
+    }
+    if (fn) {
+        c.fn = fn;
+        c.kernel = C58_VECTOR;
+    } else c.reason = "portable";
+    return c;
 }
 
 PyObject *gemm(PyObject *module, PyObject *args) {
     int kind, workers;
     Py_ssize_t k;
     PyObject *left, *right, *dest;
-    int fast_only = 0;
-    if (!PyArg_ParseTuple(args, "iOOOni|p", &kind, &left, &right, &dest, &k, &workers, &fast_only)) return nullptr;
-    if (kind < 0 || kind >= 5 || k <= 0 || workers < 0 || (kind == 2 && k >= 131072))
+    int fast_only = 0, full = 0;
+    int policy = 0;
+    if (!PyArg_ParseTuple(args, "iOOOni|pip", &kind, &left, &right, &dest, &k, &workers,
+                          &fast_only, &policy, &full)) return nullptr;
+    const auto contract = contract58(kind,policy);
+    if (!contract) return invalid("invalid GEMM contract");
+    if (kind < 0 || kind >= 6 || k <= 0 || workers < 0 || (kind == 2 && k >= 131072))
         return invalid("invalid GEMM or possible int32 overflow");
     View a, b, out;
     size_t step = steps[kind];
@@ -346,10 +489,13 @@ PyObject *gemm(PyObject *module, PyObject *args) {
         a[3] != step || b[3] != step) return invalid("invalid packed GEMM operands");
     Gemm job{kind, a.v.buf, b.v.buf, out.v.buf, out[0], out[1], size_t(k)};
     const size_t a_bytes = a.v.len, b_bytes = b.v.len;
-    const int count = target_workers(a_bytes + b_bytes + out.v.len, workers, fast_only);
+    job.full_k = contract == C58_FULL_K;
     submit(module, [&](Pools &p) {
-        Task fn = gemm_kernel(kind, job.a, a_bytes, job.b, b_bytes, &p, count);
-        p.select(count).dispatch(fn, &job, count);
+        const auto start = timestamp_ns();
+        const int count = p.target(workers,fast_only,full);
+        auto c = gemm_kernel(p,job,a_bytes,b_bytes,count,full,contract);
+        p.select(count,full).dispatch(c.fn,&job,count,c.cleanup);
+        record58(p,C58_GEMM,c.kernel,contract,count,start,a_bytes+b_bytes+out.v.len,c.reason,c.scan);
     });
     Py_RETURN_NONE;
 }
@@ -381,7 +527,9 @@ struct CpuEpisode {
     Buffer a, b, out, ref;
     int kind = 0, count = 0;
     size_t m = 0, n = 0, k = 0;
-    Task fn = nullptr;
+    Choice choice;
+    int contract = 0;
+    bool full = false;
     uint64_t ticks = 0, hw_ns = 0, checksum = 0;
     bool pending = false, parity_ok = true, closed = false, external = false;
     Receipt receipt{};
@@ -394,7 +542,7 @@ struct CpuEpisode {
         if (!closed) {
             closed = true;
             external = !from_runtime;
-            pools->clear_tiles(count <= 12);
+            pools->clear_tiles();
             int erase_rc = 0;
             for (auto buf : {&a, &b, &out, &ref}) {
                 if (!buf->data) continue;
@@ -480,7 +628,16 @@ int32_t cpu_wait(void *ctx, uint64_t ticket, double, SelkieRtWaitResult *result)
         *result = {};
         Gemm job{x.kind, x.a.data, x.b.data, x.out.data, x.m, x.n, x.k};
         result->start_ns = result->hw_start_ns = timestamp_ns();
-        x.pools->select(x.count).dispatch(x.fn, &job, x.count);
+        job.full_k = x.contract == C58_FULL_K;
+        auto c = x.choice;
+        if (!x.kind && !fp_env58()) c = {};
+        x.pools->select(x.count,x.full).dispatch(c.fn,&job,x.count,c.cleanup);
+        if (g_quarantined.load()) {
+            x.pools->clear_tiles();
+            return -1;
+        }
+        record58(*x.pools,C58_GEMM,c.kernel,x.contract,x.count,result->start_ns,
+                 x.a.bytes+x.b.bytes+x.out.bytes,c.reason,0,0);
         result->hw_end_ns = timestamp_ns();
         x.hw_ns = result->hw_end_ns - result->hw_start_ns;
         result->hw_ms = x.hw_ns * 1.e-6;
@@ -585,24 +742,24 @@ PyObject *resolve_vtable(PyObject *, PyObject *link) {
 
 PyObject *export_gemm_vtable(PyObject *module, PyObject *args, PyObject *kwargs) {
     static const char *names[] = {"kind", "a_packed", "b_packed", "k", "workers",
-                                  "engine_id", "ref_out", "m", "n", "fast_only", nullptr};
+                                  "engine_id", "ref_out", "m", "n", "fast_only", "contract", "benchmark_full", nullptr};
     PyObject *type, *left, *right, *ref = Py_None, *rows = nullptr, *cols = nullptr;
     Py_ssize_t k;
     const char *engine = "cpu";
-    int workers = 0, fast_only = 0;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OOOn|isOOOp", const_cast<char **>(names),
-            &type, &left, &right, &k, &workers, &engine, &ref, &rows, &cols, &fast_only)) return nullptr;
+    int workers = 0, fast_only = 0, policy = 0, full = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OOOn|isOOOpip", const_cast<char **>(names),
+            &type, &left, &right, &k, &workers, &engine, &ref, &rows, &cols, &fast_only, &policy, &full)) return nullptr;
     Py_ssize_t m = rows ? PyLong_AsSsize_t(rows) : 0;
     Py_ssize_t n = cols ? PyLong_AsSsize_t(cols) : 0;
     if ((rows && m <= 0) || (cols && n <= 0)) return invalid("invalid GEMM dimensions");
     int kind = -1;
     if (PyUnicode_Check(type)) {
-        constexpr const char *kinds[] = {"bf16", "fp32", "int8", "bf16_za16", "fp16_za16"};
-        for (int i = 0; i < 5; ++i)
+        constexpr const char *kinds[] = {"bf16", "fp32", "int8", "bf16_za16", "fp16_za16", "fp16_f32"};
+        for (int i = 0; i < 6; ++i)
             if (!PyUnicode_CompareWithASCIIString(type, kinds[i])) kind = i;
     } else {
         auto index = PyLong_AsLong(type);
-        if (index >= 0 && index < 5) kind = int(index);
+        if (index >= 0 && index < 6) kind = int(index);
     }
     if (kind < 0 || k <= 0 || workers < 0 || (kind == 2 && k >= 131072) ||
         !*engine || std::strlen(engine) >= 64) return invalid("invalid GEMM export parameters");
@@ -643,16 +800,20 @@ PyObject *export_gemm_vtable(PyObject *module, PyObject *args, PyObject *kwargs)
     x->b.allocate(b.v.len);
     x->out.allocate(m*n*4);
     if (ref != Py_None) x->ref.allocate(reference.v.len);
-    x->count = target_workers(x->a.bytes + x->b.bytes + x->out.bytes, workers, fast_only);
+    x->contract = contract58(kind,policy);
+    if (!x->contract) return invalid("invalid GEMM contract");
+    x->full = full;
+    x->count = x->pools->target(workers,fast_only,full);
     {
         std::lock_guard guard(x->pools->submit);
         if (!x->active()) throw std::runtime_error("CPU runtime quarantined");
-        x->pools->select(x->count);
+        x->pools->select(x->count,full);
         std::memcpy(x->a.data, a.v.buf, x->a.bytes);
         std::memcpy(x->b.data, b.v.buf, x->b.bytes);
         std::memset(x->out.data, 0, x->out.bytes);
         if (x->ref.data) std::memcpy(x->ref.data, reference.v.buf, x->ref.bytes);
-        x->fn = gemm_kernel(kind, x->a.data, x->a.bytes, x->b.data, x->b.bytes);
+        Gemm job{kind,x->a.data,x->b.data,x->out.data,x->m,x->n,x->k,x->contract == C58_FULL_K};
+        x->choice = gemm_kernel(*x->pools,job,x->a.bytes,x->b.bytes,x->count,full,x->contract);
         ++g_live_vtable_episodes;
     }
     auto *owner = x.release();
@@ -721,57 +882,86 @@ PyObject *close_vtable(PyObject *, PyObject *cap) {
 PyObject *moe(PyObject *module, PyObject *args) {
     int kind, workers;
     PyObject *px, *pi, *pc, *ps, *pe, *pq, *po;
-    int fast_only = 0;
-    if (!PyArg_ParseTuple(args, "iOOOOOOOi|p", &kind, &px, &pi, &pc, &ps, &pe, &pq, &po, &workers, &fast_only))
+    int fast_only = 0, full = 0, mode = 0;
+    if (!PyArg_ParseTuple(args, "iOOOOOOOi|pip", &kind, &px, &pi, &pc, &ps, &pe, &pq, &po, &workers, &fast_only, &mode, &full))
         return nullptr;
     View x, ids, codes, scales, extra, sx, out;
     const bool i8 = kind == 2;
-    if (kind < 0 || kind > 2 || workers < 0 || !x.get(px, i8 ? "b" : "f", 2) ||
+    const bool a8 = kind == 3;
+    if (mode < 0 || mode > 2 || kind < 0 || kind > 3 || workers < 0 || !x.get(px, i8 || a8 ? "b" : "f", 2) ||
         !ids.get(pi, "i", 2) || !codes.get(pc, i8 ? "b" : "I", 3) ||
-        !scales.get(ps, i8 ? "f" : kind ? "B" : "efH", i8 ? 2 : 3) ||
+        !scales.get(ps, i8 ? "f" : kind == 1 ? "B" : "efH", i8 ? 2 : 3) ||
         !out.get(po, "f", 3, true)) return invalid("invalid routed operands");
     size_t m = x[0], k = x[1], n = codes[1], e = codes[0], top = ids[1];
     if (ids[0] != m || out[0] != m || out[1] != top || out[2] != n ||
         scales[0] != e || scales[1] != n || codes[2] != (i8 ? k : k/8) ||
         (i8 && (k >= 131072 || !sx.get(pq, "f", 1) || sx[0] != m || pe != Py_None)) ||
-        (!i8 && (k % (kind ? 16 : 64) || scales[2] != k/(kind ? 16 : 64))) ||
+        (!i8 && (k % (kind == 1 ? 16 : 64) || scales[2] != k/(kind == 1 ? 16 : 64))) ||
+        (a8 && (!sx.get(pq,"f",1) || sx[0] != m)) ||
         (kind == 1 && (!extra.get(pe, "f", 1) || extra[0] != e)) ||
-        (!kind && pe != Py_None && (!extra.get(pe, "efH", 3) || extra[0] != e ||
+        ((!kind || a8) && pe != Py_None && (!extra.get(pe, "efH", 3) || extra[0] != e ||
                                     extra[1] != n || extra[2] != k/64)))
         return invalid("invalid routed dimensions or possible int32 overflow");
     for (auto src : {&x, &ids, &codes, &scales, &extra, &sx})
         if (out.overlaps(*src)) return invalid("aliased output");
-    for (size_t i = 0; i < m * top; ++i)
-        if (size_t(ids.ptr<int32_t>()[i]) >= e) return invalid("invalid expert index");
-    if (!kind) {
-        auto finite = [](const View &v) {
-            if (!v.v.obj) return true;
-            const auto fmt = v.v.format[0];
-            const auto mask = fmt == 'H' ? 0x7f80u : fmt == 'e' ? 0x7c00u : 0x7f800000u;
-            const auto size = size_t(v.v.len / v.v.itemsize);
-            for (size_t j = 0; j < size; ++j) {
-                auto bits = fmt == 'f' ? std::bit_cast<uint32_t>(v.ptr<float>()[j]) : v.ptr<uint16_t>()[j];
-                if ((bits & mask) == mask) return false;
-            }
-            return true;
+    const char *error_msg = nullptr;
+    submit(module, [&](Pools &p) {
+        struct Routes {
+            std::vector<int32_t> ids;
+            ~Routes() { erase58(ids.data(), ids.size() * sizeof(int32_t)); }
         };
-        bool valid;
         {
-            ReleaseGil release;
-            valid = finite(scales) && finite(extra);
+            Routes snapshot{std::vector<int32_t>(m * top)};
+            std::memcpy(snapshot.ids.data(), ids.v.buf, ids.v.len);
+            for (auto id : snapshot.ids) {
+                if (size_t(id) >= e) {
+                    error_msg = "invalid expert index";
+                    break;
+                }
+            }
+            if (!error_msg && (!kind || a8)) {
+                auto finite = [](const View &v) {
+                    if (!v.v.obj) return true;
+                    const auto fmt = v.v.format[0];
+                    const auto mask = fmt == 'H' ? 0x7f80u : fmt == 'e' ? 0x7c00u : 0x7f800000u;
+                    const auto size = size_t(v.v.len / v.v.itemsize);
+                    for (size_t j = 0; j < size; ++j) {
+                        auto bits = fmt == 'f' ? std::bit_cast<uint32_t>(v.ptr<float>()[j]) : v.ptr<uint16_t>()[j];
+                        if ((bits & mask) == mask) return false;
+                    }
+                    return true;
+                };
+                if (!(finite(scales) && finite(extra))) error_msg = "nonfinite Q4 affine parameter";
+            }
+            if (!error_msg && a8) {
+                for (size_t i = 0; i < m; ++i) {
+                    if (!std::isfinite(sx.ptr<float>()[i]) || sx.ptr<float>()[i] <= 0) {
+                        error_msg = "invalid A8 activation scale";
+                        break;
+                    }
+                }
+                if (!error_msg) {
+                    for (size_t i = 0; i < size_t(scales.v.len / scales.v.itemsize); ++i) {
+                        if (!(parameter58(scales.v.buf, i, scales.v.format[0]) > 0)) {
+                            error_msg = "invalid A8 weight scale";
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!error_msg) {
+                Moe job{kind, x.v.buf, snapshot.ids.data(), codes.v.buf, scales.v.buf, extra.v.buf,
+                        sx.ptr<float>(), out.ptr<float>(), m, top, n, k,
+                        scales.v.format[0], extra.v.obj ? extra.v.format[0] : char(0), e};
+                ragged58(p, job, p.target(workers, fast_only, full), full, mode);
+                if (job.invalid_id.load()) error_msg = "invalid expert index";
+            }
         }
-        if (!valid) return invalid("nonfinite Q4 affine parameter");
-    }
-    Moe job{kind, x.v.buf, ids.ptr<int32_t>(), codes.v.buf, scales.v.buf, extra.v.buf,
-            sx.ptr<float>(), out.ptr<float>(), m, top, n, k,
-            scales.v.format[0], extra.v.obj ? extra.v.format[0] : char(0), e};
-#ifdef SELKIE_NEON
-    Task fn = neon_moe;
-#else
-    Task fn = portable_moe;
-#endif
-    launch(module, x.v.len + size_t(codes.v.len / e) * m * top + out.v.len, workers, fn, &job, fast_only);
-    if (job.invalid_id.load()) return invalid("invalid expert index");
+        // Snapshot wipe/verify has completed under the submission fence.
+        if (g_quarantined.load(std::memory_order_acquire))
+            throw std::runtime_error("CPU runtime quarantined");
+    });
+    if (error_msg) return invalid(error_msg);
     Py_RETURN_NONE;
 }
 
@@ -780,9 +970,9 @@ PyObject *vector_op(PyObject *module, PyObject *args) {
     Py_ssize_t group;
     float p, q;
     PyObject *px, *pw, *pa, *po;
-    int fast_only = 0;
-    if (!PyArg_ParseTuple(args, "iOOOOnffpi|p", &kind, &px, &pw, &pa, &po, &group,
-                          &p, &q, &bf, &workers, &fast_only)) return nullptr;
+    int fast_only = 0, full = 0;
+    if (!PyArg_ParseTuple(args, "iOOOOnffpi|pp", &kind, &px, &pw, &pa, &po, &group,
+                          &p, &q, &bf, &workers, &fast_only, &full)) return nullptr;
     View x, weight, aux, out;
     if (kind < 0 || kind > 2 || workers < 0 || !x.get(px, "f", 2) ||
         !out.get(po, "f", 2, true) || x[0] != out[0] || x[1] != out[1] ||
@@ -798,12 +988,12 @@ PyObject *vector_op(PyObject *module, PyObject *args) {
         (kind == 2 && nw != count)) return invalid("invalid vector dimensions");
     Vector job{kind, x.ptr<float>(), weight.ptr<float>(), aux.ptr<float>(), out.ptr<float>(),
                x[0], width, size_t(group), nw, p, q, bool(bf)};
-#ifdef SELKIE_NEON
-    Task fn = neon_vector;
+#if defined(SELKIE_NEON) && defined(CPU58_HAS_DOT)
+    Task fn = (get_pools(module)->profile.usable & C58_DOT) ? neon_vector : portable_vector;
 #else
     Task fn = portable_vector;
 #endif
-    launch(module, x.v.len + weight.v.len + aux.v.len + out.v.len, workers, fn, &job, fast_only);
+    launch(module, x.v.len + weight.v.len + aux.v.len + out.v.len, workers, fn, &job, fast_only, full);
     Py_RETURN_NONE;
 }
 
@@ -849,12 +1039,13 @@ PyObject *wipe(PyObject *module, PyObject *args) {
 
 void noop(void *, int, int) noexcept {}
 PyObject *barrier(PyObject *module, PyObject *args) {
-    int repeats, wide, workers = 0;
-    if (!PyArg_ParseTuple(args, "ip|i", &repeats, &wide, &workers)) return nullptr;
+    int repeats, wide, workers = 0, full = 0;
+    if (!PyArg_ParseTuple(args, "ip|ip", &repeats, &wide, &workers, &full)) return nullptr;
     if (workers < 0 || repeats <= 0 || repeats > 100000) return invalid("invalid repetition count");
     std::vector<uint64_t> samples(repeats);
     submit(module, [&](Pools &p) {
-        auto &pool = p.select(wide ? max_workers : 12);
+        workers = p.target(workers ? workers : wide ? p.cap(full) : int(p.profile.fast_cap), !wide, full);
+        auto &pool = p.select(workers,full);
         pool.dispatch(noop, nullptr, workers);
         for (auto &sample : samples) {
             const auto start = timestamp_ns();
@@ -865,6 +1056,26 @@ PyObject *barrier(PyObject *module, PyObject *args) {
     auto mid = samples.begin() + repeats / 2;
     std::nth_element(samples.begin(), mid, samples.end());
     return PyFloat_FromDouble(*mid / 1000.);
+}
+
+PyObject *calibrate(PyObject *module, PyObject *args) {
+    int full = 0;
+    if (!PyArg_ParseTuple(args,"|p",&full)) return nullptr;
+    submit(module, [&](Pools &p) {
+        for (int w = 2; w <= p.cap(full); ++w) {
+            auto &pool = p.select(w,full);
+            uint64_t samples[7];
+            pool.dispatch(noop,nullptr,w);
+            for (auto &v : samples) {
+                const auto start = timestamp_ns();
+                pool.dispatch(noop,nullptr,w);
+                v = timestamp_ns()-start;
+            }
+            std::sort(samples,samples+7);
+            p.profile.sync_ns[w] = samples[3];
+        }
+    });
+    return info(module,nullptr);
 }
 
 struct Sweep {
@@ -889,16 +1100,407 @@ void sweep(void *ctx, int tid, int workers) noexcept {
 PyObject *memory(PyObject *module, PyObject *args) {
     PyObject *src, *dst;
     int mode, workers;
-    int fast_only = 0;
-    if (!PyArg_ParseTuple(args, "OOii|p", &src, &dst, &mode, &workers, &fast_only)) return nullptr;
+    int fast_only = 0, full = 0;
+    if (!PyArg_ParseTuple(args, "OOii|pp", &src, &dst, &mode, &workers, &fast_only, &full)) return nullptr;
     View a, b;
     if (workers < 0 || mode < 0 || mode > 2 || !a.get(src, "B", 1) || !b.get(dst, "B", 1, true) ||
         a[0] != b[0] || b.overlaps(a)) return invalid("invalid sweep storage");
     Sweep job{a.ptr<uint8_t>(), b.ptr<uint8_t>(), a[0], mode};
-    launch(module, a[0], workers, sweep, &job, fast_only);
+    launch(module, a[0], workers, sweep, &job, fast_only, full);
     uint64_t total = 0;
     for (auto sum : job.sums) total += sum;
     return PyLong_FromUnsignedLongLong(total);
+}
+
+struct PrivateBuffer : Buffer {
+    ~PrivateBuffer() { if (data) erase58(data,bytes); }
+};
+
+// Package A defines SELKIE_CPU58_PLANS when all four C exports are linked.
+// No weak references or dynamic symbol searches in the standalone B build.
+#ifdef SELKIE_CPU58_PLANS
+constexpr char plan_name[] = "selkie.cpu58.plan";
+struct Plan58 {
+    std::shared_ptr<Pools> pools;
+    pid_t owner = getpid();
+    CpuCall spec{};
+    uint32_t workers = 0;
+    PrivateBuffer plan, work;
+    CpuHost host() const { return host58(*pools,workers,spec.flags & C58_BENCH_FULL); }
+};
+void destroy_plan(PyObject *cap) {
+    auto plan = static_cast<Plan58 *>(PyCapsule_GetPointer(cap,plan_name));
+    if (!plan || plan->owner != getpid()) return;
+    auto pools = plan->pools;
+    std::lock_guard guard(pools->submit);
+    pools->clear_tiles();
+    delete plan;
+}
+
+struct Views58 {
+    View pinned[10];
+    CpuView input[8]{}, output[2]{};
+    int count = 0;
+    bool add(PyObject *values, bool write, CpuCall &call) {
+        if (!PyTuple_Check(values) && !PyList_Check(values)) return false;
+        const auto n = PySequence_Size(values);
+        if (n <= 0 || n > (write ? 2 : 8)) return false;
+        if (write) { call.nout = n; call.out = output; }
+        else { call.nin = n; call.in = input; }
+        for (int i = 0; i < n; ++i) {
+            auto &v = pinned[count];
+            auto &b = v.v;
+            auto &dst = (write ? output : input)[i];
+            std::unique_ptr<PyObject,decltype(&Py_DecRef)> obj(PySequence_GetItem(values,i),Py_DecRef);
+            if (!obj || PyObject_GetBuffer(obj.get(),&b,PyBUF_FORMAT|PyBUF_C_CONTIGUOUS|
+                    (write ? PyBUF_WRITABLE : 0))) return false;
+            if (!b.format || !b.format[0] || b.format[1] || b.ndim < 1 || b.ndim > 4 || !b.shape ||
+                b.len < 0 || (!b.buf && b.len)) return false;
+            switch (b.format[0]) {
+                case 'B': dst.dtype = C58_U8; break;
+                case 'b': dst.dtype = C58_I8; break;
+                case 'H': dst.dtype = C58_BF16; break;
+                case 'e': dst.dtype = C58_F16; break;
+                case 'f': dst.dtype = C58_F32; break;
+                case 'i': dst.dtype = C58_I32; break;
+                case 'I': dst.dtype = C58_U32; break;
+                case 'L': case 'Q': dst.dtype = C58_U64; break;
+                default: return false;
+            }
+            constexpr uint64_t sizes[] = {0,1,1,2,2,2,4,4,4,8};
+            uint64_t bytes = sizes[dst.dtype];
+            if (uint64_t(b.itemsize) != bytes || uintptr_t(b.buf)%bytes) return false;
+            dst.ndim = b.ndim;
+            for (int j = 0; j < b.ndim; ++j) {
+                if (b.shape[j] < 0 || (bytes && v[j] > PY_SSIZE_T_MAX/bytes)) return false;
+                bytes *= (dst.dim[j] = v[j]);
+            }
+            if (bytes != uint64_t(b.len) || uintptr_t(b.buf) > UINTPTR_MAX-bytes) return false;
+            dst.data = b.buf;
+            dst.bytes = bytes;
+            if (write) for (int j = 0; j < count; ++j) if (v.overlaps(pinned[j])) return false;
+            ++count;
+        }
+        return true;
+    }
+    bool get(CpuCall &call, PyObject *params, PyObject *in, PyObject *out) {
+        if (params != Py_None) {
+            auto n = PySequence_Size(params);
+            if (n < 0 || n > 8) return false;
+            std::fill_n(call.p,8,0);
+            for (int i = 0; i < n; ++i) {
+                auto value = PySequence_GetItem(params,i);
+                if (!value) return false;
+                call.p[i] = PyLong_AsLongLong(value);
+                Py_DECREF(value);
+                if (PyErr_Occurred()) return false;
+            }
+        }
+        return add(in,false,call) && add(out,true,call);
+    }
+};
+PyObject *plan_error(int rc) {
+    PyErr_Format(rc == C58_EISA ? PyExc_NotImplementedError : PyExc_ValueError,
+                 "CPU58 plan failed (%d)",rc);
+    return nullptr;
+}
+PyObject *prepare58(PyObject *module, PyObject *args, PyObject *kwargs) {
+    static const char *names[] = {"op","flags","p","inputs","outputs","workers",nullptr};
+    PyObject *params,*in,*out;
+    int op,flags,workers = 0;
+    if (!PyArg_ParseTupleAndKeywords(args,kwargs,"iiOOO|i",const_cast<char **>(names),
+            &op,&flags,&params,&in,&out,&workers)) return nullptr;
+    auto x = std::make_unique<Plan58>();
+    x->pools = get_pools(module);
+    x->workers = workers;
+    x->spec = {CPU58_ABI,sizeof(CpuCall),uint32_t(op),uint32_t(flags),0,0,{},nullptr,nullptr};
+    Views58 views;
+    auto call = x->spec;
+    if (op < C58_MASKED_LINEAR || op > C58_BF16_DICT || flags & ~255 || params == Py_None ||
+        x->workers > x->host().cap || !views.get(call,params,in,out)) return invalid("invalid CPU58 spec");
+    std::copy_n(call.p,8,x->spec.p);
+    int rc = 0;
+    submit(module,[&](Pools &p) {
+        auto host = x->host();
+        uint64_t bytes = 0;
+        rc = cpu58_c_size(&host,&call,&bytes);
+        if (!rc && (!bytes || bytes > PY_SSIZE_T_MAX)) rc = C58_ESPACE;
+        if (rc) return;
+        x->plan.allocate(bytes);
+        rc = cpu58_c_init(&host,&call,x->plan.data,bytes);
+        uint64_t work = 0;
+        if (!rc) rc = cpu58_c_work(&host,x->plan.data,bytes,&work);
+        if (!rc && work > PY_SSIZE_T_MAX) rc = C58_ESPACE;
+        if (!rc && work) x->work.allocate(work);
+        if (rc == C58_EVERIFY || rc == C58_EQUARANTINE) g_quarantined.store(true);
+        if (rc) p.clear_tiles();
+    });
+    if (rc) return plan_error(rc);
+    auto cap = PyCapsule_New(x.get(),plan_name,destroy_plan);
+    if (cap) x.release();
+    return cap;
+}
+PyObject *run58(PyObject *module, PyObject *args, PyObject *kwargs) {
+    static const char *names[] = {"plan","inputs","outputs","p",nullptr};
+    PyObject *cap,*in,*out,*params = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args,kwargs,"OOO|O",const_cast<char **>(names),
+            &cap,&in,&out,&params)) return nullptr;
+    auto x = static_cast<Plan58 *>(PyCapsule_GetPointer(cap,plan_name));
+    if (!x || PyCapsule_GetDestructor(cap) != destroy_plan || x->owner != getpid() ||
+        x->pools != get_pools(module)) return invalid("foreign CPU58 plan");
+    Views58 views;
+    auto call = x->spec;
+    if (!views.get(call,params,in,out)) return invalid("invalid CPU58 views");
+    int rc = 0;
+    submit(module,[&](Pools &p) {
+        auto host = x->host();
+        rc = cpu58_c_run(&host,x->plan.data,x->plan.bytes,&call,x->work.data,x->work.bytes);
+        if (x->work.bytes) erase58(x->work.data,x->work.bytes);
+        if (rc == C58_EVERIFY || rc == C58_EQUARANTINE || g_quarantined.load()) {
+            g_quarantined.store(true);
+            erase58(x->plan.data,x->plan.bytes);
+            p.clear_tiles();
+        }
+    });
+    if (rc) return plan_error(rc);
+    Py_RETURN_NONE;
+}
+#else
+PyObject *unavailable58(PyObject *module, PyObject *, PyObject *) {
+    submit(module,[](Pools &){});
+    PyErr_SetString(PyExc_NotImplementedError,"CPU58 plans unavailable (C58_EISA, Package C not linked)");
+    return nullptr;
+}
+constexpr auto prepare58 = unavailable58, run58 = unavailable58;
+#endif
+
+PyObject *lut_info(PyObject *module, PyObject *) {
+    const auto mask = get_pools(module)->profile.usable;
+    return Py_BuildValue("{s:O,s:O,s:O,s:O,s:O,s:O}",
+        "scalar",Py_True,"neon",mask&C58_NEON ? Py_True : Py_False,
+        "vpshufb",mask&C58_AVX2 ? Py_True : Py_False,
+        "vbmi",has58(mask,C58_VBMI|C58_AVX512BW) ? Py_True : Py_False,
+        "luti2",mask&C58_LUTI2 ? Py_True : Py_False,"luti4",mask&C58_LUTI4 ? Py_True : Py_False);
+}
+
+PyObject *lut_apply(PyObject *module, PyObject *args, PyObject *kwargs) {
+    static const char *names[] = {"kind","table","indices","count","backend","out",nullptr};
+    const char *kind, *backend = "auto";
+    PyObject *table, *indices, *dest = Py_None;
+    Py_ssize_t count;
+    if (!PyArg_ParseTupleAndKeywords(args,kwargs,"sOOn|sO",const_cast<char **>(names),
+                                     &kind,&table,&indices,&count,&backend,&dest)) return nullptr;
+    unsigned bits = 0, entries = 0;
+    const struct { const char *name; unsigned width, size; } formats[] = {
+        {"byte_lut16",8,16},{"byte_lut64",8,64},{"T2",2,3},{"Q2",2,4},
+        {"Q3",3,8},{"Q4",4,16},{"V16",4,16}};
+    for (auto f : formats) if (!strcmp(f.name,kind)) { bits = f.width; entries = f.size; }
+    View t,src,out;
+    if (!bits || count <= 0 || size_t(count) > (SIZE_MAX-7)/bits ||
+        !t.get(table,"B",1) || t[0] != entries || !src.get(indices,"B",1) ||
+        src[0] != (size_t(count)*bits+7)/8 ||
+        (dest != Py_None && (!out.get(dest,"B",1,true) || out.v.len != count ||
+                             out.overlaps(t) || out.overlaps(src)))) return invalid("invalid LUT storage");
+    uint64_t mask = get_pools(module)->profile.usable;
+    if (!strcmp(backend,"scalar")) mask = 0;
+    else if (strcmp(backend,"auto")) {
+        uint64_t needs = !strcmp(backend,"neon") ? C58_NEON :
+            !strcmp(backend,"vpshufb") ? C58_AVX2 :
+            !strcmp(backend,"vbmi") && entries == 64 ? C58_AVX512F|C58_AVX512BW|C58_VBMI :
+            !strcmp(backend,"luti2") && bits == 2 ? C58_SME2|C58_LUTI2 :
+            !strcmp(backend,"luti4") && entries == 16 ? C58_SME2|C58_LUTI4 : 0;
+        if (!needs || !has58(mask,needs)) return invalid("unavailable LUT backend");
+        mask = needs;
+    }
+    std::unique_ptr<PyObject,decltype(&Py_DecRef)> result(
+        dest == Py_None ? PyBytes_FromStringAndSize(nullptr,count) : Py_NewRef(dest),Py_DecRef);
+    if (!result) return nullptr;
+    auto dst = dest == Py_None ? reinterpret_cast<uint8_t *>(PyBytes_AS_STRING(result.get())) : out.ptr<uint8_t>();
+    int status = C58_OK;
+    submit(module,[&](Pools &p) {
+        PrivateBuffer copy;
+        auto x = src.ptr<uint8_t>();
+        if (bits == 8 || entries == 3) {
+            copy.allocate(src.v.len);
+            std::memcpy(copy.data,x,src.v.len);
+            x = static_cast<uint8_t *>(copy.data);
+        }
+        const auto start = timestamp_ns();
+        auto tbl = t.ptr<uint8_t>();
+        if (bits == 8) status = (entries == 16 ? byte_lut16 : byte_lut64)(tbl,x,dst,count,mask);
+        else status = packed_lut58(tbl,entries,x,bits,dst,count,mask);
+        record58(p,C58_BYTE_LUT,mask ? C58_LOOKUP : C58_SCALAR,C58_INT_EXACT,1,start,
+                 src[0]+count+entries);
+    });
+    if (status) return invalid("out-of-domain LUT index");
+    return result.release();
+}
+
+void micro_reference(Micro58 &job, Task fn) noexcept {
+    Gemm g = job.g;
+    if (job.up) {
+        auto &s = *job.scratch;
+        g.n = 32;
+        g.out = s.down;
+        fn(&g,0,1);
+        for (size_t r = 0; r < g.m; ++r) {
+            for (size_t k = 0; k < 32; ++k) {
+                const auto bits = s.down[r*32+k];
+                const float x = g.kind ? float(std::bit_cast<int32_t>(bits)) : std::bit_cast<float>(bits);
+                const float value = x/(1.f+std::exp(-x));
+                if (g.kind) {
+                    reinterpret_cast<int8_t *>(s.mid)[k/4*128+r*4+k%4] =
+                        int8_t(std::nearbyint(std::clamp(value,-128.f,127.f)));
+                } else {
+                    auto u = std::bit_cast<uint32_t>(value);
+                    s.mid[k/2*64+r*2+k%2] = (u+0x7fff+((u>>16)&1))>>16;
+                }
+            }
+        }
+        g = {job.g.kind,s.mid,job.up,job.g.out,g.m,job.g.n,32};
+    }
+    fn(&g,0,1);
+    if (job.ids) top8_58(static_cast<float *>(g.out),job.ids,g.m);
+}
+
+struct MicroCall {
+    Micro58 &job;
+    int tile;
+    Task fallback;
+    static void run(void *ctx, int, int) noexcept {
+        auto &c = *static_cast<MicroCall *>(ctx);
+#ifdef SELKIE_SME2
+        if (c.tile == C58_SME) {
+            c58_sme_micro(&c.job);
+            if (c.job.ids) top8_58(static_cast<float *>(c.job.g.out),c.job.ids,c.job.g.m);
+            return;
+        }
+#endif
+#ifdef SELKIE_AMX
+        if (c.tile == C58_AMX) return c58_amx(c.job);
+#endif
+        micro_reference(c.job,c.fallback);
+    }
+};
+
+PyObject *micro_run(PyObject *module, PyObject *args, PyObject *kwargs) {
+    static const char *names[] = {"op","kind","a","b","out","k","up","ids","variant","repeats",nullptr};
+    int op,kind,repeats = 1;
+    const char *variant = "auto";
+    PyObject *left,*right,*dest,*u = Py_None,*id = Py_None;
+    Py_ssize_t k;
+    if (!PyArg_ParseTupleAndKeywords(args,kwargs,"iiOOOn|OOsi",const_cast<char **>(names),
+            &op,&kind,&left,&right,&dest,&k,&u,&id,&variant,&repeats)) return nullptr;
+    if ((kind != 0 && kind != 2) || k <= 0 || (kind && k >= 131072) || repeats < 1 || repeats > 100000 ||
+        (op != C58_GEMM && op != C58_LORA && op != C58_ROUTER && op != C58_EAGLE))
+        return invalid("invalid microkernel");
+    const bool resident = !strcmp(variant,"za_resident"), scalar = !strcmp(variant,"scalar");
+    const bool vector = !strcmp(variant,"vector");
+    if (!resident && !scalar && !vector && strcmp(variant,"auto") && strcmp(variant,"l1") &&
+        strcmp(variant,"amx") && strcmp(variant,"sme")) return invalid("invalid microkernel variant");
+    View a,b,out,up,ids;
+    if (!out.get(dest,kind ? "i" : "f",2,true) || out[0]>32) return invalid("invalid micro output");
+    size_t m = out[0], n = out[1], step = steps[kind], groups = (size_t(k)+step-1)/step;
+    auto panel = [&](View &v, PyObject *o, size_t rows, size_t depth) {
+        return v.get(o,formats[kind],4) && v[0] == (rows+31)/32 && v[1] == depth &&
+               v[2] == 32 && v[3] == step;
+    };
+    const bool lora = op == C58_LORA, router = op == C58_ROUTER;
+    if (!panel(b,right,lora ? 32 : n,groups) || lora != (u != Py_None) ||
+        (lora && !panel(up,u,n,32/step)) || (resident && (!lora || kind || m>16)) ||
+        router != (id != Py_None) || (router && (kind || n != 64 || !ids.get(id,"i",2,true) ||
+                                               ids[0] != m || ids[1] != 8 || ids.overlaps(out))))
+        return invalid("invalid micro weights or epilogue");
+    Py_buffer peek{};
+    if (PyObject_GetBuffer(left,&peek,PyBUF_ND)) return nullptr;
+    const bool pack = peek.ndim == 2;
+    PyBuffer_Release(&peek);
+    if (pack ? (!a.get(left,kind ? "b" : "Hf",2) || a[0] != m || a[1] != size_t(k) ||
+                groups > SIZE_MAX/128) : !panel(a,left,m,groups)) return invalid("invalid micro activation");
+    for (auto v : {&a,&b,&up})
+        if (out.overlaps(*v) || (router && ids.overlaps(*v))) return invalid("aliased micro output");
+    double average = 0;
+    submit(module,[&](Pools &p) {
+        PrivateBuffer packed;
+        if (pack) packed.allocate(groups*128);
+        auto &pool = p.select(1);
+        auto mask = p.profile.usable;
+#ifdef SELKIE_AMX
+        int error = 0;
+        const bool amx = !scalar && !vector && !resident && strcmp(variant,"sme") &&
+            p.profile.tile == C58_AMX && p.profile.amx_tile_cfg_supported &&
+            has58(mask,C58_AMX_TILE|C58_AVX512F|C58_AVX512BW|C58_AVX512VL|
+                  (kind ? C58_AMX_INT8 : C58_AMX_BF16)) && c58_x86_request_amx_perm(&error);
+        if (error) p.probe.permission_errno = error;
+#endif
+        const auto start = timestamp_ns();
+        auto *data = pack ? packed.data : a.v.buf;
+        MicroScratch scratch{};
+        Micro58 job{{kind,data,b.v.buf,out.v.buf,m,n,size_t(k),!kind},up.v.buf,ids.ptr<int32_t>(),&scratch,resident};
+        int64_t pack_ns = 0, scan_ns = 0;
+        MicroCall call{job,C58_NO_TILE,portable_gemm};
+        const char *reason = nullptr;
+        for (int rep = 0; rep < repeats; ++rep) {
+            if (pack) {
+                auto before = timestamp_ns();
+                View dst;
+                Py_ssize_t shape[] = {1,Py_ssize_t(groups),32,Py_ssize_t(step)};
+                dst.v.buf = data;
+                dst.v.shape = shape;
+                Pack task{a,dst,false,int(step)};
+                if (kind) pack_panels<int8_t>(&task,0,1);
+                else if (a.v.itemsize == 4) pack_panels<uint16_t,true>(&task,0,1);
+                else pack_panels<uint16_t>(&task,0,1);
+                pack_ns += timestamp_ns()-before;
+            }
+            const auto scan = timestamp_ns();
+            const bool safe = kind || (fp_env58() && !bf16_requires_portable(data,groups*128) &&
+                !bf16_requires_portable(b.v.buf,b.v.len) &&
+                (!lora || !bf16_requires_portable(up.v.buf,up.v.len)));
+            scan_ns += timestamp_ns()-scan;
+            call.tile = C58_NO_TILE;
+            call.fallback = portable_gemm;
+            Task cleanup = nullptr;
+            if (!safe) reason = "bf16_guard";
+            if (!scalar && safe) {
+#ifdef SELKIE_SME2
+                if (!vector && strcmp(variant,"amx") && k%step == 0 && p.profile.tile == C58_SME &&
+                    has58(mask,C58_SME2|(kind ? C58_I8I32 : C58_B16F32)) && sme_svl() == 64) {
+                    call.tile = C58_SME;
+                    cleanup = sme_zero;
+                }
+#endif
+#ifdef SELKIE_AMX
+                if (amx) {
+                    call.tile = C58_AMX;
+                    cleanup = c58_amx_release;
+                }
+#endif
+                if (!call.tile && (vector || !strcmp(variant,"auto"))) {
+                    Task fn = nullptr;
+#ifdef SELKIE_NEON
+                    if (kind || k%2 == 0) fn = arm_dot58(k%8 ? mask & ~C58_I8MM : mask,kind,m);
+#elif defined(SELKIE_X86)
+                    if (k%step == 0) fn = x86_dot58(mask,kind);
+#else
+                    (void)mask;
+#endif
+                    if (fn) call.fallback = fn;
+                }
+                if (!call.tile && !vector && strcmp(variant,"auto")) reason = "tile_unavailable";
+            }
+            pool.dispatch(MicroCall::run,&call,1,cleanup);
+        }
+        const auto elapsed = timestamp_ns()-start;
+        average = double(elapsed)/repeats;
+        erase58(&scratch,sizeof scratch);
+        const auto kernel = call.tile ? (resident ? C58_ZA_RESIDENT : lora ? C58_TILE_L1 : C58_TILE_FULL)
+                                     : call.fallback == portable_gemm ? C58_SCALAR : C58_VECTOR;
+        record58(p,op,kernel,kind ? C58_INT_EXACT : C58_BOUNDED,1,start,
+                 a.v.len+b.v.len+up.v.len+out.v.len,reason,scan_ns/repeats,pack_ns/repeats);
+        p.stats.wall = elapsed/repeats;
+    });
+    return PyFloat_FromDouble(average);
 }
 
 template<auto F, typename... Extra>
@@ -915,6 +1517,13 @@ PyObject *checked(PyObject *module, PyObject *args, Extra... extra) {
     }
 }
 PyMethodDef methods[] = {
+    {"prepare58", _PyCFunction_CAST((checked<prepare58, PyObject *>)), METH_VARARGS | METH_KEYWORDS, nullptr},
+    {"run58", _PyCFunction_CAST((checked<run58, PyObject *>)), METH_VARARGS | METH_KEYWORDS, nullptr},
+    {"lut58_info", checked<lut_info>, METH_NOARGS, nullptr},
+    {"lut58_apply", _PyCFunction_CAST((checked<lut_apply, PyObject *>)), METH_VARARGS | METH_KEYWORDS, nullptr},
+    {"c58_micro_run", _PyCFunction_CAST((checked<micro_run, PyObject *>)), METH_VARARGS | METH_KEYWORDS, nullptr},
+    {"calibrate58", checked<calibrate>, METH_VARARGS, nullptr},
+    {"info", checked<info>, METH_NOARGS, nullptr},
     {"device_info", checked<info>, METH_NOARGS, nullptr},
     {"rusage_snapshot", checked<rusage_snapshot>, METH_NOARGS, nullptr},
     {"worker_count", checked<worker_count>, METH_VARARGS, nullptr},
@@ -955,7 +1564,41 @@ PyMODINIT_FUNC PyInit__selkie_cpu_sme() {
     auto state = static_cast<State *>(PyModule_GetState(module));
     std::construct_at(state);
     state->owner = getpid();
-    try { state->pools = std::make_shared<Pools>(g_submit()); }
+    try {
+        state->pools = std::make_shared<Pools>(g_submit());
+        auto &p = *state->pools;
+#ifdef CPU58_EXE
+        cpu58_profile_detailed(&p.profile, sizeof(p.profile), CPU58_EXE, &p.probe);
+#else
+        auto &profile = p.profile;
+        profile.abi = CPU58_ABI;
+        profile.size = sizeof(profile);
+        profile.ncpu = profile.allowed;
+        profile.allowed = std::min(CPU58_MAX_IDS,profile.allowed);
+        profile.ntier = 1;
+        profile.tier[0].cores = profile.tier[0].nids = profile.allowed;
+        std::iota(profile.cpu_ids,profile.cpu_ids+profile.allowed,0);
+        std::fill_n(profile.sync_ns,CPU58_MAX_TEAM+1,-1.);
+        profile.sync_ns[1] = 0;
+        profile.penalty = profile.pair_ns = profile.zero_ns = profile.cross_ns = -1;
+#endif
+        if (p.profile.ntier <= 1) p.profile.fast_cap = std::min(12u,p.profile.wide_cap);
+#ifdef SELKIE_PORTABLE
+        p.profile.built = p.profile.tested = p.profile.usable = 0;
+        p.profile.tile = C58_NO_TILE;
+        p.profile.amx_tile_cfg_supported = p.profile.svl_bytes = 0;
+        p.probe = {};
+#endif
+#ifndef SELKIE_SME2
+        if (p.profile.tile == C58_SME) p.profile.tile = C58_NO_TILE;
+        p.profile.usable &= ~(C58_SME_BASE|C58_SME2|C58_B16F32|C58_F16F32|C58_I8I32|
+                              C58_B16B16|C58_F16F16|C58_LUTI2|C58_LUTI4);
+#endif
+#ifndef SELKIE_AMX
+        if (p.profile.tile == C58_AMX) p.profile.tile = C58_NO_TILE;
+        p.profile.usable &= ~(C58_AMX_TILE|C58_AMX_INT8|C58_AMX_BF16);
+#endif
+    }
     catch (const std::exception &e) {
         Py_DECREF(module);
         PyErr_SetString(PyExc_RuntimeError, e.what());

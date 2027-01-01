@@ -1,4 +1,4 @@
-// Apple arm64 baseline translation unit. These kernels never enter streaming mode.
+// Isolated ARM64 +dotprod translation unit. These kernels never enter streaming mode.
 #include "hot_pool.h"
 
 #include <arm_neon.h>
@@ -10,13 +10,10 @@ extern const std::array<float, 256> e4m3_table;
 float rms_sum_squares(const float*, size_t) noexcept;
 void vector_suffix(const Vector&, size_t, size_t, float) noexcept;
 
+float parameter58(const void *, size_t, char) noexcept;
 namespace {
 float parameter(const void* p, size_t i, char format) {
-    if (format == 'H')
-        return std::bit_cast<float>(uint32_t(static_cast<const uint16_t*>(p)[i]) << 16);
-    const bool half = format == 'e';
-    if (!half) return static_cast<const float*>(p)[i];
-    return float(std::bit_cast<__fp16>(static_cast<const uint16_t*>(p)[i]));
+    return parameter58(p, i, format);
 }
 
 // Two little-endian words encode 16 adjacent input channels, low nibble first.
@@ -214,4 +211,9 @@ void neon_vector(void* ctx, int tid, int workers) noexcept {
         }
         vector_suffix(v, base, j, rms);
     }
+}
+
+void neon_range58(Moe &m, size_t route, size_t n, size_t end) noexcept {
+    for (; n + 4 <= end; n += 4) project<4>(m, route, n);
+    for (; n < end; ++n) project<1>(m, route, n);
 }
