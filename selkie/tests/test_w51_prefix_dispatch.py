@@ -109,7 +109,8 @@ def test_static_specializations_and_runtime_data():
 
     a, b = multilevel(512), multilevel(1024)
     assert a.mode == b.mode == pt.TWO_STAGE_CASCADE and key(a) != key(b)
-    assert schedule(ir(a)).workspace_bytes == 2 * 4 * 32 * 130 * 4
+    assert a.abi_version == 3 and a.prefix_partial_bytes == 2 * 4 * 32 * 130 * 4
+    assert schedule(ir(a)).workspace_bytes == 2 * 4 * 32 * 132 * 4
 
 
 @pytest.mark.parametrize("dtype", ["bf16", "fp16"])
@@ -121,11 +122,15 @@ def test_v3_binding_contract(dtype, monkeypatch):
         with pytest.raises(NotImplementedError, match="ABI v3"):
             emit.emit_grouped_flash_decode(request, s, arch="sm103")
     else:
-        assert emit.lower_grouped_prefix_decode(request, s, arch="sm103")["abi"] == 3
+        desc = emit.lower_grouped_prefix_decode(request, s, arch="sm103")
+        assert desc["abi"] == 3
+        records = plan.batch_size * plan.bucket_m * plan.n_heads * plan.splits
+        assert s.workspace_bytes == records * (plan.head_dim + 4) * 4
+        assert s.workspace_bytes >= desc["partial_bytes"]
 
     def lowering(bound, *, arch, abi, input_dtype):
         assert bound is plan and arch == "sm103" and abi == 3 and input_dtype == dtype
-        return dict(abi=3, route=plan.mode, partial_bytes=s.workspace_bytes, source="prefix + merge",
+        return dict(abi=3, route=plan.mode, partial_bytes=plan.prefix_partial_bytes, source="prefix + merge",
                     source_key="test", kernels=[dict(name="prefix"), dict(name="merge")])
 
     monkeypatch.setattr(cascade_attn, "lower_prefix_tree_plan", lowering)

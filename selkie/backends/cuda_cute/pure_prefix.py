@@ -103,7 +103,6 @@ def _prefill(ep, ids, prefix_len, shared, private, *, materialize=False):
     op("rmsnorm", 1, 256, (x+(t-1)*d*2, w["model.norm.weight"], y), (d, c.eps))
     op("gemv", _ceil(ep.vocab, 4), 128, (y, w["lm_head.weight"], None, b["logits"]), (ep.vocab, d))
     driver.read(ep.host, b["logits"], 4*ep.vocab)
-    ep._host_busy = False
     return np.ctypeslib.as_array((ct.c_float*ep.vocab).from_address(ep.host)).copy()
 
 
@@ -411,7 +410,8 @@ class PrefixEpisode(Episode):
     def _ready(self):
         if self.closed or self._closing or self._host_busy:
             raise RuntimeError("prefix episode closed or awaiting cleanup")
-        self.arena._entry(self.handles[0])
+        for handle in dict.fromkeys(self.handles):
+            self.arena._entry(handle)
         self.driver.bind()
         # Different output specializations export the same CUDA entry names.
         self.driver.functions.update(self._functions)
@@ -427,14 +427,18 @@ class PrefixEpisode(Episode):
             if len(prompts) != self.B or any(len(p) > self.spec.suffix_capacity for p in prompts):
                 raise ValueError("invalid suffix prompt count or length")
             result = np.zeros((self.B, self.vocab), dtype=np.float32)
-            if self._last_verify is not None or any(self.committed_lengths):
+            needs_wipe = self._last_verify is not None or any(self.committed_lengths)
+            self._host_busy = True
+            self._last_verify = None
+            self.committed_lengths = [0]*self.B
+            if needs_wipe:
                 self.driver.wipe(self.buf["prefix_cache"], 2*self.cfg.layers*self._plane_bytes)
             for b, ids in enumerate(prompts):
                 if ids:
                     private = [self._private(i, b) for i in range(self.cfg.layers)]
                     result[b] = _prefill(self, ids, self.handles[b].length, self._shared[b], private)
             self.committed_lengths = list(map(len, prompts))
-            self._last_verify = None
+            self._host_busy = False
             return result
 
     def record_layer(self, episode, layer_idx, batch):

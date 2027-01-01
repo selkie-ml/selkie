@@ -75,7 +75,7 @@ def test_cuda_contract(dtype, exact):
     for token in ("using Mask = unsigned long long", "sizeof(Mask) == 8", "using Index =",
                   "const unsigned long long* tree, const int* positions", "(bits >> u) & 1ull",
                   "u < 64", "u <= candidate", "long long x_i", "long long origin",
-                  "l_part > 0.0f && p[0] > empty", "L == 32", "D + 4", "float4",
+                  "l_part > 0.0f && m_part > empty", "L == 32", "D + 4", "float4",
                   "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32", "bf16.bf16.f32",
                   "cvt.rn.f16x2.f32", '"f"(y), "f"(x)', "cvt.f32.f16", "1.0f / 32768.0f",
                   "fabsf(v) <= 65504.0f", "cp.async.cg.shared.global", "wait_group 1",
@@ -101,6 +101,16 @@ def test_cuda_contract(dtype, exact):
                   "is_nonfinite_pair_16<DT>", "__shfl_xor_sync(mask,dot[k]", "finish_small<8"):
         assert token in small
     assert source.index("l_part > 0.0f") < source.index("p + 4 + col")
+
+
+def test_emitted_partial_poison_guards():
+    source = " ".join(lower(plan())["source"].split())
+    merge = source.split("DEV void merge(")[1].split("DEV void prefix_merge(")[0]
+    guard = "if (!isfinite(m_part)) { state.poison = true; return; }"
+    assert merge.index(guard) < merge.index("state.update(m_part*LOG2E,l_part,bad)")
+    assert "else if (bad && (isnan(m_part) || m_part == -empty)) { state.poison = true; }" in merge
+    output = source.split("DEV void output4(")[1].split("struct State")[0]
+    assert "if (poison || mass<=0) { float x=poison ? invalid : 0.f;" in output
 
 
 def test_dynamic_smem_and_descriptors():
@@ -283,6 +293,16 @@ def test_ragged_window_and_empty_partial():
     part[..., :4] = [-np.inf, 1., 1., 0.]
     out, lse = v3.cascade_v3_reference(q, pk, pk, [], [], prefix_kv_splits=2, poisoned_partials=part)
     assert not out.any() and np.isneginf(lse).all()
+    part[..., :4] = [np.nan, 0., 1., 0.]
+    out, _ = v3.cascade_v3_reference(q, pk, pk, [], [], prefix_kv_splits=2, poisoned_partials=part)
+    assert np.isnan(out).all()
+    part[..., :4] = [0., 0., 1., 0.]
+    out, lse = v3.cascade_v3_reference(q, pk, pk, [], [], prefix_kv_splits=2, poisoned_partials=part)
+    assert not out.any() and np.isneginf(lse).all()
+    part[..., :4] = [np.inf, 1., 0., 0.]
+    with np.errstate(invalid="raise"):
+        out, _ = v3.cascade_v3_reference(q, pk, pk, [], [], prefix_kv_splits=2, poisoned_partials=part)
+    assert np.isnan(out).all()
     part[..., :4] = [0., 1., 0., 0.]
     out, lse = v3.cascade_v3_reference(q, pk, pk, [], [], prefix_len=2, canon_lo=2,
                                        prefix_kv_splits=2, poisoned_partials=part)

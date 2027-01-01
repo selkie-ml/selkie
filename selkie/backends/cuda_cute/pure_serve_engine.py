@@ -486,7 +486,14 @@ class Driver:
         grid, block = xyz(grid), xyz(block)
         if max(grid[1:]) > 65535 or type(dynamic_smem) is not int or not 0 <= dynamic_smem < 2**32:
             raise ValueError("invalid CUDA grid or shared memory size")
-        args = [_P(p) for p in pointers] + [ct.c_float(v) if isinstance(v, float) else ct.c_int(v) for v in dims]
+        args = [_P(p) for p in pointers]
+        for v in dims:
+            if type(v) is float:
+                args.append(ct.c_float(v))
+            elif type(v) is int and -2**31 <= v < 2**31:
+                args.append(ct.c_int(v))
+            else:
+                raise ValueError("invalid CUDA kernel scalar argument")
         params = (_P * len(args))(*(ct.addressof(x) for x in args))
         _check(self.lib.cuLaunchKernel, self.functions[name], *grid, *block, dynamic_smem,
                self.stream, params, None)

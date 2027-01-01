@@ -244,8 +244,13 @@ DEV void output_pair(OutT* dst, float x, float y) {
     else *reinterpret_cast<unsigned*>(dst)=pack_pair_t<OUTPUT==1 ? FP16 : BF16>(x,y);
 }
 DEV void output4(OutT* dst, float4 v, float mass, bool poison) {
-    float a=mass>0 ? (poison ? invalid : 1.f/mass) : 0.f;
-    if (mass<=0) v=make_float4(0.f,0.f,0.f,0.f);
+    if (poison || mass<=0) {
+        float x=poison ? invalid : 0.f;
+        output_pair(dst,x,x);
+        output_pair(dst+2,x,x);
+        return;
+    }
+    float a=1.f/mass;
     output_pair(dst,v.x*a,v.y*a);
     output_pair(dst+2,v.z*a,v.w*a);
 }
@@ -274,12 +279,19 @@ DEV void combine(float4& v, float4 t, float2 ab) {
 }
 template<int N, int STEP>
 DEV void merge(State& state, float4 (&v)[N], const float* p, int col) {
-    float l_part=p[1];
-    if (l_part > 0.0f && p[0] > empty) {
-        float2 ab=state.update(p[0]*LOG2E,l_part,p[2]!=0.f);
+    float m_part = p[0], l_part = p[1];
+    bool bad = p[2] != 0.f;
+    if (l_part > 0.0f && m_part > empty) {
+        if (!isfinite(m_part)) {
+            state.poison = true;
+            return;
+        }
+        float2 ab=state.update(m_part*LOG2E,l_part,bad);
         #pragma unroll
         for (int i=0;i<N;++i)
             combine(v[i],*reinterpret_cast<const float4*>(p + 4 + col + i*STEP),ab);
+    } else if (bad && (isnan(m_part) || m_part == -empty)) {
+        state.poison = true;
     }
 }
 template<int N, int STEP>
@@ -1064,13 +1076,13 @@ def cascade_v3_reference(q, prefix_k, prefix_v, suffix_k, suffix_v, *,
             # Reduce in two passes, independently of the CUDA online recurrence.
             peaks, masses, nums, bad = zip(*parts)
             peaks, masses = np.stack(peaks), np.stack(masses)
-            valid = (masses > 0) & (peaks > -np.inf)
+            valid = (masses > 0) & np.isfinite(peaks)
             top = np.where(valid, peaks, -np.inf).max(axis=0)
             w = np.exp(np.where(valid, peaks, -np.inf) - np.where(top > -np.inf, top, 0.))
             mass = (w * np.where(valid, masses, 0.)).sum(axis=0)
             num = (w[..., None] * np.where(valid[..., None], np.stack(nums), 0.)).sum(axis=0)
             result = num / np.where(mass > 0, mass, 1.)[..., None]
-            poison = np.zeros((kv, g), bool)
+            poison = ((masses > 0) & np.isposinf(peaks)).any(axis=0)
             for idx, flags in enumerate(bad):
                 poison |= flags & (valid[idx] | np.isnan(peaks[idx]) | np.isposinf(peaks[idx]))
             result[poison] = np.nan

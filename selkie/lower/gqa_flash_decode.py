@@ -381,7 +381,8 @@ def select_split_kv(ir: GQAFlashDecodeIR, resources: DecodeResources, *, ctx: in
     if mode == "two_stage_cascade" and hasattr(prefix, "bucket_m"):
         rows = prefix.batch_size * prefix.bucket_m * prefix.n_heads
         levels = max(1, getattr(prefix, "cascade_levels", 2) - 1)
-        prefix_bytes = max(prefix_bytes, levels * rows * prefix.splits * (prefix.head_dim + 2) * 4)
+        pad = 4 if getattr(prefix, "abi_version", 2) >= 3 else 2
+        prefix_bytes = max(prefix_bytes, levels * rows * prefix.splits * (prefix.head_dim + pad) * 4)
     cascade = (prefix_bytes > 0 or mode == "two_stage_cascade"
                or getattr(prefix, "uses_two_stage", False) or getattr(prefix, "route", "") == "two_stage")
     if cascade:

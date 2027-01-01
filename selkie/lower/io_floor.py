@@ -310,7 +310,7 @@ def attention_io_floor(
     pairs = rising * past_len + rising * (rising + 1) // 2
     pairs += (query_len - rising) * (window_size or 0)
     pairs *= batch * n_q_heads
-    n_kv = batch * distinct
+    n_kv = batch * distinct if batch and query_len else 0
     if shared_prefix_len or irregular:
         left = max(0, past_len + 1 - window_size) if window_size is not None else 0
         shared = max(0, shared_prefix_len - left)
@@ -397,6 +397,10 @@ def expected_active_experts(tokens: int, num_experts: int, top_k: int) -> float:
         raise ValueError("top_k exceeds the expert count")
     if not tokens or not top_k:
         return 0.0
+    if tokens == 1:
+        return float(top_k)
+    if tokens == 2:
+        return top_k * (2 * num_experts - top_k) / num_experts
     if top_k == num_experts:
         return float(num_experts)
     return -num_experts * expm1(tokens * log1p(-top_k / num_experts))

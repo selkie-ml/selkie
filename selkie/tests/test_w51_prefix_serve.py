@@ -12,7 +12,9 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from selkie.backends.cuda_cute import cascade_attn, emit, pure_serve_engine as native, serve_adapter
+from selkie.backends.cuda_cute import (
+    cascade_attn, emit, pure_prefix, pure_serve_engine as native, serve_adapter,
+)
 from selkie.backends.cuda_cute.pure_prefix import PrefixArena, PrefixEpisode, PrefixSessionSpec
 from selkie.lower import gqa_flash_decode as gqa, prefix_tree as pt
 
@@ -259,6 +261,9 @@ def test_driver_launch_grid():
     for grid, smem in (((1, 65536), 0), ((1, 1, 65536), 0), ((1,), -1)):
         with pytest.raises(ValueError):
             d.launch_grid("test", grid, (1,), (), dynamic_smem=smem)
+    for scalar in (True, 2**31, -2**31-1):
+        with pytest.raises(ValueError, match="invalid CUDA kernel scalar argument"):
+            d.launch_grid("test", (1,), (1,), (), (scalar,))
 
 
 def test_engine_eager_decode_and_prefill():
@@ -304,6 +309,42 @@ def verify(ep):
     controls = dict(plen=[2, 2], slen_committed=[0, 0], active_m=[4, 3],
                     tree_mask=[[1, 3, 5, 13], [1, 3, 5, 0]])
     return ep.verify([[1]*4]*2, controls=controls, positions=[[2, 3, 3, 4]]*2)
+
+
+def test_prefill_wipe_failure_invalidates_batch(monkeypatch):
+    with closing(PrefixArena(*model())) as a, closing(session(a, a.build([1, 2], namespace="a"))) as ep:
+        ep.prefill_suffix([[3], [4]])
+        verify(ep)
+        with monkeypatch.context() as patch:
+            patch.setattr(a.driver, "fail_wipe", True)
+            with pytest.raises(RuntimeError, match="wipe failed"):
+                ep.prefill_suffix([[], []])
+        assert ep._last_verify is None and ep.committed_lengths == [0, 0]
+        assert ep._host_busy
+
+
+def test_prefill_second_stream_failure_stays_busy(monkeypatch):
+    prefill = pure_prefix._prefill
+
+    def fail_second(ep, ids, *args):
+        if ids == (4,):
+            raise RuntimeError("second stream")
+        return prefill(ep, ids, *args)
+
+    with closing(PrefixArena(*model())) as a, closing(session(a, a.build([1, 2], namespace="a"))) as ep:
+        monkeypatch.setattr(pure_prefix, "_prefill", fail_second)
+        with pytest.raises(RuntimeError, match="second stream"):
+            ep.prefill_suffix([[3], [4]])
+        assert ep._host_busy and ep.committed_lengths == [0, 0]
+
+
+def test_ready_rejects_stale_second_handle():
+    with closing(PrefixArena(*model())) as a:
+        h = a.build([1, 2], namespace="a")
+        with closing(session(a, h)) as ep:
+            ep.handles = (h, replace(h, generation=h.generation+1))
+            with pytest.raises(ValueError, match="stale"):
+                ep._ready()
 
 
 def test_verify_commit_compacts_both_planes():
