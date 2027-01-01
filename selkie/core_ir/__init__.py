@@ -24,6 +24,15 @@ from .interp import (
     CoreTrapError, InterpResult, cast_with_rounding, run_graph, bf16_round_f64,
     fp8_e4m3fn_round_f64,
 )
+from .lower_from_spec import (
+    lower_from_spec, compute_spec_physical_bytes, recover_source_ops, build_fp64_graph,
+    build_mamba2_graph, build_dit_graph, build_ragged_moe_graph, build_early_exit_graph,
+    lower_gated_conv_glu, recover_commit_bindings, recover_weight_packs,
+)
+from .vjp_core import (
+    Save, SaveAction, VJP, VerifiedForward, build_vjp, validate_save_actions, vjp_to_canonical_obj,
+    vjp_from_canonical_obj,
+)
 
 __all__ = (
     "OrderPolicy", "VerificationError", "require", "D", "SymExpr", "SymConst", "SymVar",
@@ -40,4 +49,9 @@ __all__ = (
     "can_reorder_across", "can_reassociate", "graph_to_canonical_obj", "graph_digest",
     "VerificationReport", "verify_graph", "verify_no_reorder", "CoreTrapError", "InterpResult",
     "cast_with_rounding", "run_graph", "bf16_round_f64", "fp8_e4m3fn_round_f64",
+    "lower_from_spec", "compute_spec_physical_bytes", "recover_source_ops", "build_fp64_graph",
+    "build_mamba2_graph", "build_dit_graph", "build_ragged_moe_graph", "build_early_exit_graph",
+    "recover_commit_bindings", "recover_weight_packs", "lower_gated_conv_glu",
+    "Save", "SaveAction", "VJP", "VerifiedForward", "build_vjp", "validate_save_actions",
+    "vjp_to_canonical_obj", "vjp_from_canonical_obj",
 )
