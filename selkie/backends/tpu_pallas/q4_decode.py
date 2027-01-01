@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from ...lower.tpu_schedule import packed_panel_rows
+from ...lower.tpu_schedule import packed_panel_rows as packed_panel_rows
 from .kernels.flash_attn_fp8_kv import (
     DEFAULT_FAST_KV_DTYPE as DEFAULT_FAST_KV_DTYPE, FAST_KV_DTYPES, PIPELINED_DECODE,
     _block_width, dequantize_kv, encode_kv, flash_attn_fp8_kv, flash_attn_fp8_kv_decode,
@@ -18,7 +18,9 @@ from .kernels.flash_attn_fp8_kv import (
 )
 from .kernels.post_qkv_rope import post_qkv_rope_kv_write
 from .kernels.primitives import swar_e4m3fn_decode_jax
-from .kernels.ragged_gmm_moe import PackedTpuMoeWeights, q4_fused_decode, ragged_gmm_moe
+from .kernels.ragged_gmm_moe import (
+    PackedTpuMoeWeights, q4_fused_decode, q4_packed_panel_rows, ragged_gmm_moe,
+)
 from .train_emit import _rope_tables, _rotary
 
 
@@ -46,11 +48,21 @@ class DecodeSpec:
     def norm_widths(self):
         return (self.d_model,)*2 + (self.head_dim,)*(2 if self.qk_norm else 0)
 
-    def storage(self, batch, context, *, fp8=False, kv_dtype=None):
-        """Logical panel bytes including metadata padding, BF16 router and FP32 norms."""
+    def storage(self, batch, context, *, fp8=False, kv_dtype=None, group_size: int = 64,
+                tile_k: int | None = None):
+        """Logical panel bytes including metadata padding, BF16 router and FP32 norms.
+
+        Pass tile_k to account for per-tile metadata alignment padding (e.g. G128 at tile_k=512).
+        """
         d, f, e = self.d_model, self.intermediate, self.experts
-        expert = 4*(packed_panel_rows("q4_g64", d)*2*f + packed_panel_rows("q4_g64", f)*d)
-        dense = sum(4*n*packed_panel_rows("q4_g64", k) for n, k in self.projections)
+        def rows(k):
+            if tile_k is None:
+                return q4_packed_panel_rows(k, group_size)
+            if type(tile_k) is not int or tile_k <= 0 or tile_k % group_size or k % tile_k:
+                raise ValueError("tile_k must be a positive multiple of group_size dividing projection K")
+            return (k // tile_k) * q4_packed_panel_rows(tile_k, group_size)
+        expert = 4*(q4_packed_panel_rows(d, group_size)*2*f + q4_packed_panel_rows(f, group_size)*d)
+        dense = sum(4*n*rows(k) for n, k in self.projections)
         fixed = dense + 2*d*e + 4*sum(self.norm_widths)
         quantized = fp8 or (kv_dtype is not None and resolve_kv_dtype(kv_dtype) in FAST_KV_DTYPES)
         kv = 2*batch*self.kv_heads*context*self.head_dim*(1 if quantized else 2)
@@ -67,20 +79,15 @@ QWEN3_30B_A3B = DecodeSpec(48, 2048, 32, 4, 128, 768, 1_000_000., 1e-6, True, 12
 
 
 def recommended_dense_q4_mode(batch, *, layout=None):
-    """Live-verified Pass 11 Trillium dense Q4 decode mode recommendation.
+    """Recommend a dense mode for the existing layout.
 
-    Default to pure-BF16 wide MXU reconstruction across all batches B=1..64:
-    w4a8_byte_mxu_bf16 beats w4a16_factored_pair, w4a8_byte_factored_bf16, and
-    w4a16_centered_mxu_bf16 at every batch size on Llama-3-8B (249.5 / 952.3 /
-    3,241.6 / 7,905.8 tok/s INT8-KV, 7,992.8 E5M2-KV, cos=0.999993, Gaussian
-    G64 rel_l2=0.00079) and Qwen3-8B (241.7 / 921.0 / 3,091.8 / 7,447.3 tok/s
-    INT8-KV, 7,544.5 E5M2-KV, cos=0.999993, Gaussian G64 rel_l2=0.00099).
-    This helper never changes the mode or repacks the banks of make_decode.
+    Pass 12 measured 7–12% higher throughput and 4–5x lower Gaussian G64
+    error for factored BF16 byte pairs versus wide MXU at B <= 16 on v6e.
     """
     if type(batch) is not int or not 1 <= batch <= 64:
         raise ValueError("expected 1..64 decode rows")
     if layout == "byte_pair":
-        return "w4a8_byte_mxu_bf16"
+        return "w4a8_byte_factored_bf16" if batch <= 16 else "w4a8_byte_mxu_bf16"
     if layout not in (None, "bf16_pair"):
         raise ValueError("expected bf16_pair or byte_pair")
     return "w4a16_factored_pair" if batch <= 16 else "w4a16_centered_mxu_bf16"
@@ -306,7 +313,7 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                 compact_routes=False, expert_chunk=128, fuse_qkv_norm=False, block_size=None,
                 fuse_post_qkv=False, dma_slots=2, interleaved_rope=False,
                 symmetric_zero_bias: bool = False, vmem_resident: bool = False,
-                fuse_o_residual_norm: bool = False):
+                fuse_o_residual_norm: bool = False, group_size: int = 64):
     """Build a stack over layer-major banks, with one carried [L,2,B,KV,S,D] cache.
 
     The optional trace returns per-layer residuals and selected expert IDs for
@@ -321,6 +328,8 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
     vmem_resident mixes routes in the coarse expert kernel. The optional
     zero-bias certification applies to both dense and expert banks.
     """
+    if type(group_size) is not int or group_size not in (64, 128):
+        raise ValueError("group_size must be 64 or 128")
     layout = "byte_pair" if mode.startswith("w4a8") else "bf16_pair"
     if mode in ("w4a16_mxu_pipelined", "w4a8_int8_fast_pipelined"):
         layout = "legacy"
@@ -339,7 +348,8 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
             raise ValueError("inconsistent layer count")
         if isinstance(first_layer, int) and not 0 <= first_layer <= spec.layers - cache.shape[0]:
             raise ValueError("invalid cache segment")
-        if spec.experts and (weights.experts is None or weights.experts.q4_layout != layout):
+        if spec.experts and (weights.experts is None or weights.experts.q4_layout != layout
+                             or weights.experts.group_size != group_size):
             raise ValueError("expert panels do not match decode layout")
         if (scales is None) != (cache.dtype == jnp.bfloat16):
             raise ValueError("expected BF16 cache or scaled one-byte cache")
@@ -360,7 +370,7 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                 return q4_fused_decode(a, panels, i, mode=variant, q4_layout=layout,
                                        tile_k=a.shape[-1]//panels[0].shape[2], k_chunk=k_chunk,
                                        uniform_symmetric_scale=uniform_symmetric_scale,
-                                       symmetric_zero_bias=symmetric_zero_bias,
+                                       symmetric_zero_bias=symmetric_zero_bias, group_size=group_size,
                                        rms_eps=spec.eps, dma_slots=dma_slots, interpret=interpret, **kwargs)
 
             qkv = (stream(x, banks[:1], input_norm=n1) if fuse_qkv_norm else
@@ -409,9 +419,48 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                                 lambda: layer(i, state, mode, fusion))
             return layer(i, state, mode, fusion)
 
-        result, history = lax.scan(step, (x, cache), jnp.arange(cache.shape[0], dtype=jnp.int32))
+        result, history = lax.scan(step, (x.astype(jnp.float32), cache),
+                                   jnp.arange(cache.shape[0], dtype=jnp.int32))
         if trace == "routes":
             return (result[0], history), result[1]
         return (history, result[1]) if trace else result
 
     return decode
+
+
+def make_decode_burst(spec, mode, *, burst_steps: int = 1, return_history: bool = False, **kwargs):
+    """Feed the residual stream through consecutive positions in one device loop.
+
+    Donate argument 4 of the jitted function to reuse the cache allocation.
+    Dynamic positions must be in bounds for the entire burst.
+    """
+    if type(burst_steps) is not int or burst_steps not in (1, 4, 8, 16):
+        raise ValueError("burst_steps must be 1, 4, 8 or 16")
+    if kwargs.get("trace") and (burst_steps > 1 or return_history):
+        raise ValueError("trace requires a single decode step without return_history")
+    decode = make_decode(spec, mode, **kwargs)
+
+    def burst(x, weights, pos, scales, cache, *, first_layer=0):
+        if cache.shape[-2] < burst_steps:
+            raise ValueError("cache shorter than burst_steps")
+        if isinstance(pos, int) and not 0 <= pos <= cache.shape[-2] - burst_steps:
+            raise ValueError("burst position outside cache")
+        if burst_steps == 1 and not return_history:
+            return decode(x, weights, pos, scales, cache, first_layer=first_layer)
+        x = x.astype(jnp.float32)
+
+        def body(t, state):
+            cur, kv, *history = state
+            pos_t = jnp.asarray(pos, jnp.int32) + jnp.int32(t)
+            nxt, kv = decode(cur, weights, pos_t, scales, kv, first_layer=first_layer)
+            if return_history:
+                return nxt, kv, history[0].at[t].set(nxt)
+            return nxt, kv
+
+        if return_history:
+            history = jnp.zeros((burst_steps, *x.shape), x.dtype)
+            _, cache, history = lax.fori_loop(0, burst_steps, body, (x, cache, history))
+            return history, cache
+        return lax.fori_loop(0, burst_steps, body, (x, cache))
+
+    return burst
