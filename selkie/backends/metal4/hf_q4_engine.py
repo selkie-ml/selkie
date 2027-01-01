@@ -93,10 +93,22 @@ def _exclusive(method):
     return guarded
 
 
+def _text_config(raw):
+    if raw.get("model_type") == "mistral3" and isinstance(raw.get("text_config"), dict):
+        text = dict(raw["text_config"], model_type="mistral")
+        for key in ("quantization", "quantization_config", "tie_word_embeddings", "eos_token_id"):
+            if key in raw:
+                text.setdefault(key, raw[key])
+        return text
+    return raw
+
+
 def is_hf_q4_checkpoint(raw_config: dict) -> bool:
     """Recognize the affine layout before opening any weight files."""
-    if (not isinstance(raw_config, dict)
-            or raw_config.get("model_type") not in ("qwen3", "qwen3_moe", "qwen2", "llama")):
+    if not isinstance(raw_config, dict):
+        return False
+    raw_config = _text_config(raw_config)
+    if raw_config.get("model_type") not in ("qwen3", "qwen3_moe", "qwen2", "llama", "mistral"):
         return False
     quant = raw_config.get("quantization") or raw_config.get("quantization_config")
     return (isinstance(quant, dict) and quant.get("group_size") == 64
@@ -104,19 +116,28 @@ def is_hf_q4_checkpoint(raw_config: dict) -> bool:
             and quant.get("quant_method", "mlx") == "mlx")
 
 
-def _config(raw, tensors, *, allow_bf16_router_weights: bool = False):
+def _config(raw, tensors, *, allow_bf16_router_weights: bool = False, table_encoding=None):
+    raw = _text_config(raw)
     if type(allow_bf16_router_weights) is not bool:
         raise ValueError("allow_bf16_router_weights must be a boolean")
     qwen = raw["model_type"] in ("qwen3", "qwen3_moe")
     moe = raw["model_type"] == "qwen3_moe"
     arch = {"qwen3": "Qwen3ForCausalLM", "qwen2": "Qwen2ForCausalLM",
             "qwen3_moe": "Qwen3MoeForCausalLM",
-            "llama": "LlamaForCausalLM"}[raw["model_type"]]
+            "llama": "LlamaForCausalLM", "mistral": "MistralForCausalLM"}[raw["model_type"]]
     if any(name.endswith(".bias") for name in tensors):
         raise ValueError("unsupported projection bias tensor")
+    window = raw.get("sliding_window") if raw.get("use_sliding_window", True) else None
+    kind = "sliding_attention" if window is not None else "full_attention"
+    max_window_layers = raw.get("max_window_layers")
+    if (window is not None and not raw.get("layer_types")
+            and isinstance(max_window_layers, int) and not isinstance(max_window_layers, bool)
+            and max_window_layers < raw["num_hidden_layers"]):
+        raise ValueError("mixed sliding and full attention layers are unsupported")
     if (raw.get("architectures", [arch]) != [arch] or raw.get("hidden_act", "silu") != "silu"
-            or raw.get("use_sliding_window", bool(raw.get("sliding_window")))
-            or any(t != "full_attention" for t in raw.get("layer_types") or ())
+            or raw.get("hidden_activation", "silu") != "silu"
+            or (raw.get("use_sliding_window") and window is None)
+            or any(t != kind for t in raw.get("layer_types") or ())
             or raw.get("attention_bias") or raw.get("mlp_bias") or raw.get("rope_traditional")
             or raw.get("partial_rotary_factor", 1) != 1 or raw.get("qk_norm", qwen) != qwen
             or raw.get("use_qk_norm", qwen) != qwen):
@@ -132,8 +153,13 @@ def _config(raw, tensors, *, allow_bf16_router_weights: bool = False):
     tied = raw.get("tie_word_embeddings", False)
     if type(tied) is not bool:
         raise ValueError("tie_word_embeddings must be boolean")
-    embed_q4 = tensors["model.embed_tokens.weight"][1]["dtype"] == "U32"
-    head_q4 = embed_q4 if tied else tensors["lm_head.weight"][1]["dtype"] == "U32"
+    if table_encoding is None:
+        embed_q4 = tensors["model.embed_tokens.weight"][1]["dtype"] == "U32"
+        head_q4 = embed_q4 if tied else tensors["lm_head.weight"][1]["dtype"] == "U32"
+    else:
+        embed_q4, head_q4 = table_encoding
+        if tied:
+            embed_q4 = head_q4
     eos = raw.get("eos_token_id")
     eos = () if eos is None else (eos,) if isinstance(eos, int) else tuple(eos)
     router_dtype = "F32"
@@ -173,7 +199,7 @@ def _config(raw, tensors, *, allow_bf16_router_weights: bool = False):
         tie_word_embeddings=tied, max_position_embeddings=raw.get("max_position_embeddings", 4096),
         embed_quantized=embed_q4, lm_head_quantized=head_q4,
         eos_token_ids=tuple(_integer(i, 0, raw["vocab_size"]-1, "eos_token_id") for i in eos),
-        router_dtype=router_dtype,
+        router_dtype=router_dtype, sliding_window=window,
         **(moe_config(raw) if moe else {}),
     )
 
@@ -190,19 +216,25 @@ def _headers(directory, stack):
     mapping = None
     if index.exists():
         mapping = json.loads(index.read_bytes(), object_pairs_hook=_unique)["weight_map"]
-        if not isinstance(mapping, dict) or not mapping:
+        if (not isinstance(mapping, dict) or not mapping
+                or not all(isinstance(shard, str) for shard in mapping.values())):
             raise ValueError("expected a nonempty weight_map")
         filenames = sorted(set(mapping.values()))
+    elif ((directory / "model-00001-of-00001.safetensors").is_file()
+          and not (directory / "model.safetensors").exists()):
+        filenames = ["model-00001-of-00001.safetensors"]
     else:
         filenames = ["model.safetensors"]
     tensors = {}
     for filename in filenames:
-        if Path(filename).name != filename or not filename.endswith(".safetensors"):
+        if Path(filename).name != filename or "\\" in filename or not filename.endswith(".safetensors"):
             raise ValueError(f"invalid checkpoint shard name {filename!r}")
         f = stack.enter_context((directory / filename).open("rb", buffering=0))
         size = f.seek(0, 2)
         f.seek(0)
-        header_len = int.from_bytes(f.read(8), "little")
+        if size < 8:
+            raise ValueError(f"invalid safetensors header size in {filename}")
+        header_len, = struct.unpack("<Q", f.read(8))
         if not 2 <= header_len <= min(100_000_000, size - 8):
             raise ValueError(f"invalid safetensors header size in {filename}")
         header = json.loads(f.read(header_len), object_pairs_hook=_unique)
@@ -213,6 +245,8 @@ def _headers(directory, stack):
         for name, entry in header.items():
             if name in tensors or (mapping is not None and mapping.get(name) != filename):
                 raise ValueError(f"duplicate or misindexed tensor {name}")
+            if not isinstance(entry, dict) or not isinstance(entry.get("data_offsets"), list):
+                raise ValueError(f"invalid offsets for {name}")
             start, end = entry["data_offsets"]
             if type(start) is not int or type(end) is not int or not 0 <= start < end:
                 raise ValueError(f"invalid offsets for {name}")
@@ -230,11 +264,27 @@ def _headers(directory, stack):
     return tensors, len(filenames)
 
 
+def _text_headers(raw, directory, stack):
+    headers, shards = _headers(directory, stack)
+    if raw.get("model_type") != "mistral3":
+        return headers, shards
+    text = {}
+    for name, entry in headers.items():
+        if name.startswith(("vision_tower.", "multi_modal_projector.", "model.vision_tower.",
+                            "model.multi_modal_projector.")):
+            continue
+        key = name.removeprefix("language_model.").replace("model.language_model.", "model.", 1)
+        if key in text:
+            raise ValueError(f"duplicate Mistral text tensor {key}")
+        text[key] = entry
+    return text, shards
+
+
 def _load(directory, ext, stack, *, allow_bf16_router_weights: bool = False):
     raw = json.loads((directory / "config.json").read_bytes(), object_pairs_hook=_unique)
     if not is_hf_q4_checkpoint(raw):
         raise ValueError("unsupported model or quantization, expected affine Q4 group_size=64")
-    tensors, shards = _headers(directory, stack)
+    tensors, shards = _text_headers(raw, directory, stack)
     config = _config(raw, tensors, allow_bf16_router_weights=allow_bf16_router_weights)
     sizes, layout = weight_layout(config)
     missing = layout.keys() - tensors.keys()
@@ -306,6 +356,155 @@ def load_hf_q4_weights(model_dir, *, ext=None,
                          allow_bf16_router_weights=allow_bf16_router_weights)
         except (KeyError, TypeError) as exc:
             raise ValueError(f"malformed or missing checkpoint field or tensor {exc}") from exc
+
+
+def _gguf_numpy(codes, fmt, rows, width, rope, destinations):
+    """Reference conversion in bounded row chunks, using the stored BF16 grid."""
+    from selkie.numeric import bf16_fence_np
+    from selkie.weight_bundle import decode_gguf_blocks
+
+    def plane(i, dtype):
+        buf, off = destinations[i]
+        columns = width if not quantized else width // (8 if i == 0 else 64)
+        return np.frombuffer(buf, dtype, offset=off, count=rows*columns).reshape(rows, columns)
+
+    quantized = len(destinations) == 3
+    out = plane(0, "<u4" if quantized else "<u2")
+    if quantized:
+        scales, biases = plane(1, "<u2"), plane(2, "<u2")
+    step = max(1, (1 << 20) // width)
+    for start in range(0, rows, step):
+        stop = min(start + step, rows)
+        src = codes[start:stop]
+        if rope:
+            r = np.arange(start, stop)
+            src = codes[r // rope * rope + 2 * (r % (rope // 2)) + (r % rope >= rope // 2)]
+        if fmt.startswith("gguf_"):
+            x = decode_gguf_blocks(src, fmt)
+        elif fmt == "bf16":
+            x = (src.astype(np.uint32) << 16).view(np.float32)
+        else:
+            x = src.astype(np.float32, copy=False)
+        if not np.isfinite(x).all():
+            raise ValueError("nonfinite GGUF weights")
+        if not quantized:
+            y = bf16_fence_np(x)
+            if not np.isfinite(y).all():
+                raise ValueError("GGUF BF16 overflow")
+            out[start:stop] = y.view(np.uint32) >> 16
+            continue
+        x = x.reshape(stop-start, -1, 64)
+        b = bf16_fence_np(x.min(axis=-1))
+        high = x.max(axis=-1)
+        s = bf16_fence_np(np.maximum(high-b, 0) / np.float32(15))
+        s[(high > b) & (s == 0)] = np.finfo(np.float32).tiny
+        if not (np.isfinite(s).all() and np.isfinite(b).all()):
+            raise ValueError("GGUF affine parameter overflow")
+        biases[start:stop] = b.view(np.uint32) >> 16
+        scales[start:stop] = s.view(np.uint32) >> 16
+        q = np.divide(x-b[..., None], s[..., None], where=s[..., None] > 0, out=np.zeros_like(x))
+        q = np.rint(q).clip(0, 15).astype(np.uint32).reshape(stop-start, -1, 8)
+        out[start:stop] = np.bitwise_or.reduce(q << (4*np.arange(8, dtype=np.uint32)), axis=-1)
+
+
+def _gguf_layout(bundle, quantize_embed, quantize_lm_head):
+    from selkie.serve.hf_loader import _gg_name, gguf_metadata_to_hf_config
+
+    meta, entries = bundle.gguf_metadata, bundle.entries
+    raw = gguf_metadata_to_hf_config(meta, {name: e.shape for name, e in entries.items()})
+    arch = raw["model_type"]
+    if (arch not in ("llama", "mistral", "qwen2", "qwen3") or raw.get("num_experts")
+            or raw.get("attn_logit_softcapping") or raw.get("final_logit_softcapping")
+            or raw.get("v_head_dim", raw.get("head_dim")) != raw.get("head_dim")
+            or meta.get(arch+".partial_rotary_factor", 1.) != 1.
+            or any(meta.get(arch+"."+key, "silu") != "silu" for key in ("hidden_act", "hidden_activation"))):
+        raise ValueError("expected a dense Llama/Mistral/Qwen2/Qwen3 SiLU GGUF")
+    raw.setdefault("rms_norm_eps", 1e-5)
+    c = _config(raw, entries, table_encoding=(quantize_embed, quantize_lm_head))
+    if any(v % 64 for v in (c.hidden_size, c.intermediate_size, c.q_dim, c.kv_dim)):
+        raise ValueError("GGUF projection widths must be multiples of 64")
+    sizes, layout = weight_layout(c)
+    jobs = []
+    expected = {name for name in layout if name.endswith(".weight")}
+    for name, entry in entries.items():
+        if name == "rope_freqs.weight":
+            from selkie.weight_bundle import decode_packed
+            with bundle.mapped(names=(name,)) as planes:
+                freqs = np.asarray(decode_packed(entry.scheme, planes[name]), dtype=np.float32).reshape(-1)
+            if not (np.isfinite(freqs).all() and np.allclose(freqs, 1.0, atol=1e-6, rtol=0.0)):
+                raise ValueError("unsupported non-unit GGUF rope_freqs.weight")
+            continue
+        key = _gg_name(name)
+        if key != "lm_head.weight":
+            key = "model." + key
+        if key not in expected:
+            raise ValueError(f"unexpected GGUF tensor {name}")
+        expected.remove(key)
+        _, _, dtype, shape = layout[key]
+        rows, width = (1, *shape) if len(shape) == 1 else shape
+        keys = [key]
+        if dtype == "U32":
+            width *= 8
+            keys.extend(key.removesuffix("weight")+s for s in ("scales", "biases"))
+        if entry.shape != (rows, width):
+            raise ValueError(f"invalid GGUF shape for {name}, expected {(rows, width)}")
+        rope = c.head_dim if (arch in ("llama", "mistral") and
+                              name.endswith((".attn_q.weight", ".attn_k.weight"))) else 0
+        jobs.append((name, rows, width, rope, [layout[k][:2] for k in keys]))
+    if expected:
+        raise ValueError(f"missing GGUF tensor for {min(expected)}")
+    return c, sizes, jobs
+
+
+def load_gguf_q4_weights(gguf_path, *, ext=None, quantize_embed: bool = False,
+                         quantize_lm_head: bool = True) -> HFQ4Weights:
+    """Read a standalone GGUF directly into the native fused weight planes."""
+    from selkie.weight_bundle import WeightBundle, _GGML, _maps, _view
+    from selkie.weight_stream import madvise_dontneed
+
+    if type(quantize_embed) is not bool or type(quantize_lm_head) is not bool:
+        raise ValueError("expected boolean GGUF table encoding options")
+    bundle = WeightBundle(gguf_path)
+    try:
+        config, sizes, jobs = _gguf_layout(bundle, quantize_embed, quantize_lm_head)
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"invalid GGUF metadata {exc}") from exc
+    if ext is not None and hasattr(ext, "device_info"):
+        limit = ext.device_info().get("max_buffer_length")
+        if limit is not None and max(sizes.values()) > limit:
+            raise ValueError("Q4 weight family exceeds Metal maxBufferLength")
+    buffers = {name: np.zeros(size, np.uint8) if ext is None else ext.alloc_weight_buffer(size)
+               for name, size in sizes.items()}
+    types = {info[0]: kind for kind, info in _GGML.items()}
+    dense = 0
+    entries = bundle.entries
+    # Both converters check finiteness during decode. Borrow the physical
+    # plane directly to avoid a separate scan through every block scale.
+    with _maps() as files:
+        for name, rows, width, rope, planes in jobs:
+            destinations = [(buffers[family], offset) for family, offset in planes]
+            fmt = entries[name].scheme.format
+            if len(planes) == 1:
+                dense += rows*width*2
+                convert = getattr(ext, "dequant_gguf_to_bf16_into", None)
+            else:
+                convert = getattr(ext, "repack_gguf_to_q4_g64_into", None)
+            physical = dict(entries[name].parts[0][3])["codes"]
+            data = _view(files, physical)
+            if convert is None:
+                _gguf_numpy(data, fmt, rows, width, rope, destinations)
+            else:
+                convert(data, types[fmt], rows, width, rope,
+                        *(item for plane in destinations for item in plane))
+            del data
+            madvise_dontneed(files[physical.path], physical.offset, physical.nbytes)
+    for buf in buffers.values():
+        if ext is None:
+            buf.setflags(write=False)
+        else:
+            buf.seal()
+    total = sum(sizes.values())
+    return HFQ4Weights(config, buffers, HFQ4WeightStats(total, total-dense, dense, len(jobs), 1))
 
 
 def _integer(value, lower, upper, name):

@@ -17,6 +17,7 @@ from ...lower.execution_plan import (
     LaunchNode, StorageClass, build_execution_plan, make_rcb,
 )
 from . import inkling_ms_kernels as msl
+from .inkling_ms_hf import is_inkling_checkpoint, load_snapshot, rot128_pack_col_panel_i8
 from .runner import Metal4Runner
 
 BUCKETS = (1, 3, 4, 8, 16)
@@ -324,6 +325,11 @@ class InklingMSWeights:
                     raise ValueError(f"wrong weight dtype for {key}: {actual}")
                 if tuple(k for k in x.shape if k != 1) != tuple(k for k in shape if k != 1):
                     raise ValueError(f"wrong weight geometry for {key}: {x.shape}, expected {shape}")
+
+    @classmethod
+    def from_hf_dir(cls, model_dir, *, ext=None) -> InklingMSWeights:
+        """Load text weights into sealed Metal buffers or owned NumPy arrays."""
+        return cls(*load_snapshot(model_dir, ext, InklingMSConfig))
 
     @classmethod
     def synthetic(cls, config, seed=1, force_routes=False):

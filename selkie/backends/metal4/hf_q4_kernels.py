@@ -75,9 +75,12 @@ class HFQ4Config:
     shared_expert: bool = False
     eos_token_ids: tuple[int, ...] = ()
     router_dtype: str = "F32"
+    sliding_window: int | None = None
 
     def __post_init__(self):
-        if (self.model_type not in ("qwen3", "qwen3_moe", "qwen2", "llama")
+        if self.sliding_window is not None and (type(self.sliding_window) is not int or self.sliding_window <= 0):
+            raise ValueError("Expected a positive integer sliding_window")
+        if (self.model_type not in ("qwen3", "qwen3_moe", "qwen2", "llama", "mistral")
                 or self.has_qk_norm != self.model_type.startswith("qwen3")):
             raise ValueError("Expected Qwen3 with QK norm or Qwen2/Llama without QK norm")
         if self.router_dtype not in ("F32", "BF16"):
@@ -711,6 +714,27 @@ _FLASH_SIMD = """
                 simdgroup_store(acc[j],@Y+r*N+col+j*8,N);
         }
 """
+
+
+def _windowed_attention(body, window, flash):
+    if window is None:
+        return body
+    # A flash tile can contain unsorted queries. Start at the earliest
+    # visible key in the tile, then mask each query independently.
+    prefix = f"    constexpr uint SLIDING_WINDOW = {min(window, 1 << 29)}u;\n"
+    if not flash:
+        return prefix + """
+    uint pos = c.pos[row];
+    uint first_k = pos >= SLIDING_WINDOW ? pos - SLIDING_WINDOW + 1u : 0u;
+""" + body.replace("uint t = tg.z*4+sg", "uint t = first_k+tg.z*4+sg")
+    return prefix + (body.replace("for(uint b=0;", """
+    uint earliest=simd_min(lane<live ? c.pos[row+lane] : CAP);
+    uint first_k=earliest>=SLIDING_WINDOW ? earliest-SLIDING_WINDOW+1u : 0u;
+    for(uint b=first_k;""")
+        .replace("b+lane<=c.pos[row+r];", "b+lane<=c.pos[row+r] && b+lane+SLIDING_WINDOW>c.pos[row+r];")
+        .replace("bool lo=b+lane<end, hi=b+lane+32<end;", """
+            uint begin=end>SLIDING_WINDOW ? end-SLIDING_WINDOW : 0u;
+            bool lo=b+lane>=begin && b+lane<end, hi=b+lane+32>=begin && b+lane+32<end;"""))
 
 
 def _flash_attention(nax):
@@ -1839,6 +1863,7 @@ kernel void {name}(
         else:
             body = (_ATTENTION.replace("@REDUCE", _REDUCE_ATTN)
                     .replace("@OUTPUT", _FINISH if self.prefill else _PARTIAL))
+        body = _windowed_attention(body, c.sliding_window, flash)
         grid = (heads if flash else c.num_key_value_heads, (self.rows+tile-1)//tile, splits)
         flash_nax = flash and self.use_nax
         suffix = "_nax" if flash_nax else ""

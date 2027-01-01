@@ -17,8 +17,8 @@ Hybrid invariants at caps 64 and 128:
 - ``map162`` on ``shared=True, rows_cap=128`` pairs ``tile=32`` with the dedicated
   dual-tile large-bucket kernel ``ms_s1_map_bkt_m32_{gate,down}`` (``Dual=true``,
   6,144 B TG) so routes ``m=16..31`` are never dropped.
-- ``L_CUT`` is strictly bounded to ``1 <= L_CUT <= 8`` because scalar
-  ``nvfp4<Gate>`` unrolls ``for (uint j = 0; j < 8; j++)``.
+- Both mapped buckets use the same INT8 inputs, INT32 sums and per-row beta.
+  Both small-run kernels unroll eight rows, so ``1 <= L_CUT <= 8``.
 - ``ms_classify_runs_l{4,6,8}`` uses a grid-stride loop and ``static_assert(MRUNS<=256u)``.
 - ``bf16_nax`` emitted MSL never mentions ``map162`` (symbol hygiene invariant).
 """
@@ -470,6 +470,18 @@ def moe_s1_hybrid_source(c, moe_mode: str) -> str:
         values = ",".join(f"uint2({x}u,{y}u)" for x, y in pairs)
         kernels.append(f"constant uint2 MAP162[162]={{{values}}};\n")
         kernels.append(_MAP162_HELPERS)
+        # Routing and classification each use one threadgroup. Fuse them
+        # to pay for the now mandatory quantize-down -> small-down barrier.
+        for tile, cutoff in ((16, 4), (16, 6), (32, 6)):
+            kernels.append(f"""
+kernel void ms_router_top8_t{tile}_classify_l{cutoff}(LAYER,FP(bias,3),GRID) {{
+    threadgroup uint chosen[RMAX*8], starts[128], counts[128];
+    threadgroup float selected[RMAX*8];
+    router_top8<{tile}>(ctl,a,bias,tid,chosen,starts,selected,counts);
+    threadgroup_barrier(mem_flags::mem_device);
+    classify_runs<{cutoff}u>(a,tid);
+}}
+""")
         variants = (
             ("map_m16", 16, False),
             ("map_m32", 32, False),
@@ -504,12 +516,16 @@ kernel void ms_q_map_a8_{stage}(BASE,GRID) {{
     quantize_s1<{gate}>(a,g.y,tid,v,tmp);
 }}
 """)
+        signature = ("LAYER,device const uint *w [[buffer(3)]],device const uchar *idx [[buffer(4)]],"
+                     "FP(beta,5),GRID" if mapped else "EXPERT")
+        project = f"map162_bucket<{gate}>(a,z,w,idx,beta,pos,tid)" if mapped else (
+            f"nvfp4<{gate}>(a,z,w,scales,outer,pos,tid)")
         kernels.append(f"""
-kernel void ms_nvfp4_bucket_{stage}(EXPERT) {{
+kernel void ms_nvfp4_bucket_{stage}({signature}) {{
     if(g.y>=a.ns[0]) return;
     uint3 pos=g;
     pos.y=a.small[g.y];
-    nvfp4<{gate}>(a,z,w,scales,outer,pos,tid);
+    {project};
 }}
 """)
         for variant, tile, bucketed in variants:
@@ -612,6 +628,79 @@ inline void stage_weights(device const uint *w,device const uchar *s,ulong wp,th
     dst[1]=map_four(w0>>16,pair);
     dst[2]=map_four(w1,pair);
     dst[3]=map_four(w1>>16,pair);
+}
+inline float map_val(uint c,uint2 pair) {
+    uint wl=(c&4u) ? pair.y : pair.x;
+    float mag=float((wl>>((c&3u)<<3))&255u);
+    return (c&8u) ? -mag : mag;
+}
+inline void decode_map162_f4(uint w,uint2 pair,thread float4 &a,thread float4 &b) {
+    a=float4(map_val(w&15u,pair),map_val((w>>4)&15u,pair),
+             map_val((w>>8)&15u,pair),map_val((w>>12)&15u,pair));
+    b=float4(map_val((w>>16)&15u,pair),map_val((w>>20)&15u,pair),
+             map_val((w>>24)&15u,pair),map_val((w>>28)&15u,pair));
+}
+// Every 32-element INT8xINT8 sum has |sum| <= 32*127*127 = 516,128 << 2^24,
+// so FP32 dot4 is bit-exact with exact int32 accumulation.
+inline float dot16_i8(device const char *p,float4 a,float4 b,float4 c,float4 d) {
+    uint4 v=uint4(*reinterpret_cast<device const packed_uint4*>(p));
+    return (dot(a,float4(as_type<char4>(v.x)))+dot(b,float4(as_type<char4>(v.y)))) +
+           (dot(c,float4(as_type<char4>(v.z)))+dot(d,float4(as_type<char4>(v.w))));
+}
+// Run length changes the tiling only. Use the same signed bytes and
+// per-output-row beta as s1_project, including for the up half of gate.
+template<bool Gate>
+inline void map162_bucket(device Arena &a,constant Visit &z,device const uint *w,
+                          device const uchar *scales,device const float *outer,uint3 g,uint tid) {
+    (void)z;
+    if(g.y>=a.n_runs[0]) return;
+    LANES;
+    constexpr uint N=Gate ? F : D, K=Gate ? D : F;
+    uint expert=a.run_expert[g.y], start=a.run_start[g.y], len=a.run_len[g.y];
+    uint sub=lane/8, klane=lane%8;
+    uint col=Gate ? g.x*8+warp*2+(sub&1) : g.x*16+warp*4+sub;
+    uint row=expert*(Gate ? 2*N : N)+col+(Gate && sub>=2 ? N : 0);
+    uint src_id[8]={};
+    #pragma unroll
+    for(uint j=0;j<8;j++) if(j<len) src_id[j]=Gate ? a.lhs[start+j] : start+j;
+    int32_t acc[8]={};
+    for(uint base=0;base<K;base+=256) {
+        bool tail=base+256>K;
+        uint k=base+klane*(tail ? 16 : 32);
+        ulong block=(ulong(row)*ulong(K)+ulong(k))/16;
+        auto wp=w+block*2;
+        uint4 bits=tail ? uint4(wp[0],wp[1],0,0) : uint4(*reinterpret_cast<device const packed_uint4*>(wp));
+        uint2 p0=MAP162[scales[block]];
+        float4 aa,bb,cc,dd,ee,ff,gg,hh;
+        decode_map162_f4(bits.x,p0,aa,bb);
+        decode_map162_f4(bits.y,p0,cc,dd);
+        if(!tail) {
+            uint2 p1=MAP162[scales[block+1]];
+            decode_map162_f4(bits.z,p1,ee,ff);
+            decode_map162_f4(bits.w,p1,gg,hh);
+        }
+        #pragma unroll
+        for(uint j=0;j<8;j++) if(j<len) {
+            auto input=a.moe_q+src_id[j]*K+k;
+            float d0=dot16_i8(input,aa,bb,cc,dd);
+            float d1=tail ? 0.f : dot16_i8(input+16,ee,ff,gg,hh);
+            acc[j]+=int32_t(d0+d1);
+        }
+    }
+    #pragma unroll
+    for(uint j=0;j<8;j++) if(j<len) {
+        int32_t sum=acc[j];
+        sum+=simd_shuffle_xor(sum,ushort(4));
+        sum+=simd_shuffle_xor(sum,ushort(2));
+        sum+=simd_shuffle_xor(sum,ushort(1));
+        float v=float(sum)*(outer[row]*a.moe_sx[src_id[j]]);
+        float other=Gate ? simd_shuffle_down(v,ushort(16)) : 0.f;
+        if(!klane && (!Gate || sub<2)) {
+            uint dst=(start+j)*N+col;
+            if(Gate) a.hidden[dst]=activate(v,other,true);
+            else a.projected[dst]=bfloat(v);
+        }
+    }
 }
 template<bool Gate>
 inline void quantize_s1(device Arena &a,uint row,uint tid,threadgroup float *v,threadgroup float *tmp) {

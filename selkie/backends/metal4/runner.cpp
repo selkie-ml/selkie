@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <map>
@@ -1913,6 +1914,255 @@ PyObject *pack_q4_g64_bf16_weights(PyObject *args, PyObject *kw) {
     for (auto *w : buffers) w->sealed = true;  // Never exported while writable.
     return result.release();
 }
+struct BufferExport {
+    Py_buffer view{};
+    ~BufferExport() { if (view.obj) PyBuffer_Release(&view); }
+    bool get(PyObject *obj, int flags = PyBUF_SIMPLE) {
+        return PyObject_GetBuffer(obj, &view, flags) == 0;
+    }
+};
+
+PyObject *pack_rot128_col_panel_i8(PyObject *args, PyObject *kw) {
+    PyObject *input, *rows, *cols;
+    if (!parse(args, kw, "OOO", {"src_buf", "n_rows", "k_cols"}, &input, &rows, &cols)) return nullptr;
+    healthy();
+    const size_t n = number(rows), k = number(cols, 131072);
+    require(n && k && k%128 == 0, "expected positive rows and whole rot128 blocks");
+    BufferExport src;
+    if (!src.get(input, PyBUF_FORMAT | PyBUF_C_CONTIGUOUS)) return nullptr;
+    auto &v = src.view;
+    const char *fmt = v.format;
+    if (fmt && (*fmt == '@' || *fmt == '=' || *fmt == '<')) ++fmt;
+    const bool bf = fmt && !strcmp(fmt, "H") && v.itemsize == 2;
+    require((bf || (fmt && !strcmp(fmt, "f") && v.itemsize == 4)) &&
+            v.ndim == 2 && size_t(v.shape[0]) == n && size_t(v.shape[1]) == k &&
+            n <= PY_SSIZE_T_MAX/(4*k) && size_t(v.len) == n*k*v.itemsize,
+            "expected a contiguous [n_rows,k_cols] uint16 or float32 buffer");
+    const char *data = static_cast<const char *>(v.buf);
+    const size_t count = (n+63)/64;
+    auto device = MTLCreateSystemDefaultDevice();
+    OwnedPy result(PyTuple_New(2), Py_DecRef);
+    if (!result) return nullptr;
+    auto panels = reinterpret_cast<WeightBuffer *>(newWeightBuffer(device, count*k*64));
+    if (!panels) return nullptr;
+    PyTuple_SET_ITEM(result.get(), 0, reinterpret_cast<PyObject *>(panels));
+    auto scales = reinterpret_cast<WeightBuffer *>(newWeightBuffer(device, n*4));
+    if (!scales) return nullptr;
+    PyTuple_SET_ITEM(result.get(), 1, reinterpret_cast<PyObject *>(scales));
+    auto *out = reinterpret_cast<int8_t *>(panels->backing->data);
+    auto *sx = reinterpret_cast<float *>(scales->backing->data);
+    {
+        GilRelease gil;
+        std::atomic<bool> error{false};
+        auto *failed = &error;
+        dispatch_apply(count, DISPATCH_APPLY_AUTO, ^(size_t p) {
+            q4::Nearest rounding;
+            constexpr uint32_t masks[] = {0x81c3725bu, 0x45ab239du, 0x0379cae5u, 0x9bd10687u};
+            auto *panel = out + p*k*64;
+            const size_t live = std::min(size_t(64), n-p*64);
+            if (live < 64) memset(panel, 0, k*64);
+            // Keep a full row off the worker stack even for K=131072.
+            float *x = static_cast<float *>(malloc(k*sizeof(float)));
+            if (!x) { /* reported by the submitting thread */ failed->store(true); return; }
+            for (size_t col = 0; col < live; ++col) {
+                size_t r = 64*p + col;
+                if (bf) {
+                    for (size_t j = 0; j < k; ++j) x[j] = q4::bf16(data + 2*(r*k+j));
+                } else memcpy(x, data + 4*r*k, k*4);
+                float peak = 1.e-8f;
+                for (size_t base = 0; base < k; base += 128) {
+                    auto *y = x+base;
+                    for (int s = 1; s < 128; s *= 2)
+                        for (int i = 0; i < 128; i += 2*s)
+                            for (int j = i; j < i+s; ++j) {
+                                float a = y[j], b = y[j+s];
+                                y[j] = a+b;
+                                y[j+s] = a-b;
+                            }
+                    for (int j = 0; j < 128; ++j) {
+                        bool neg = (masks[j%4] >> (j/4)) & 1u;
+                        y[j] *= neg ? -0.08838834764831844f : 0.08838834764831844f;
+                        peak = std::isfinite(y[j]) ? std::max(peak, std::fabs(y[j])) : INFINITY;
+                    }
+                }
+                sx[r] = peak/127.f;
+                float gain = 127.f/peak;
+                for (size_t j = 0; j < k; ++j) {
+                    float z = std::isfinite(peak) ? x[j]*gain : 0.f;
+                    panel[j*64+col] = int8_t(std::clamp(std::nearbyintf(z), -127.f, 127.f));
+                }
+            }
+            free(x);
+        });
+        if (error.load()) throw std::bad_alloc();
+    }
+    panels->sealed = scales->sealed = true;
+    return result.release();
+}
+
+namespace gguf {
+inline float half(const uint8_t *p) {
+    __fp16 h;
+    memcpy(&h, p, 2);
+    return h;
+}
+inline uint16_t roundBF(float x) {
+    uint32_t bits;
+    memcpy(&bits, &x, 4);
+    return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+inline float expand(uint16_t b) {
+    return q4::bf16(reinterpret_cast<const char *>(&b));
+}
+
+struct Layout { size_t values, bytes; };
+Layout layout(int type) {
+    switch (type) {
+        case 0: return {1,4};
+        case 1: case 30: return {1,2};
+        case 2: return {32,18};
+        case 8: return {32,34};
+        case 12: return {256,144};
+        case 14: return {256,210};
+        default: throw std::invalid_argument("unsupported GGML type");
+    }
+}
+
+// Match weight_bundle.decode_gguf_blocks, including its FP32 operation order.
+void decode(const uint8_t *p, int type, size_t count, float *x) {
+    if (type == 0) {
+        memcpy(x, p, 4*count);
+    } else if (type == 1 || type == 30) {
+        for (size_t i = 0; i < count; ++i)
+            x[i] = type == 1 ? half(p+2*i) : q4::bf16(reinterpret_cast<const char *>(p+2*i));
+    } else if (type == 2 || type == 8) {
+        for (size_t i = 0; i < count; i += 32, p += type == 2 ? 18 : 34) {
+            float d = half(p);
+            for (int j = 0; j < 32; ++j) {
+                int q = type == 8 ? int(int8_t(p[2+j])) : ((p[2+j%16] >> (4*(j/16))) & 15)-8;
+                x[i+j] = d*q;
+            }
+        }
+    } else if (type == 12) {
+        for (int g = 0; g < 8; ++g) {
+            int lo = p[4+g%4], hi = p[8+g%4], tail = p[12+g%4];
+            int sc = g < 4 ? lo & 63 : (tail & 15) | ((lo >> 6) << 4);
+            int mn = g < 4 ? hi & 63 : (tail >> 4) | ((hi >> 6) << 4);
+            float d = half(p)*sc, m = half(p+2)*mn;
+            for (int j = 0; j < 32; ++j) {
+                int q = (p[16+32*(g/2)+j] >> (4*(g%2))) & 15;
+                x[g*32+j] = d*q-m;
+            }
+        }
+    } else {
+        for (int g = 0; g < 16; ++g) {
+            float d = half(p+208)*int8_t(p[192+g]);
+            for (int j = 0; j < 16; ++j) {
+                int i = g*16+j;
+                int lo = (p[64*(i/128)+i%64] >> (4*((i/64)%2))) & 15;
+                int hi = (p[128+32*(i/128)+i%32] >> (2*((i/32)%4))) & 3;
+                x[i] = d*((lo | (hi << 4))-32);
+            }
+        }
+    }
+}
+
+bool affine(const float *x, uint8_t *words, uint8_t *scales, uint8_t *biases) {
+    float low = x[0], high = x[0];
+    for (int j = 1; j < 64; ++j) {
+        low = std::min(low, x[j]);
+        high = std::max(high, x[j]);
+    }
+    uint16_t bias = roundBF(low);
+    float b = expand(bias);
+    uint16_t scale = high > b ? roundBF((high-b)/15.f) : 0;
+    if (high > b && !scale) scale = 0x0080;
+    float s = expand(scale);
+    if (!std::isfinite(b) || !std::isfinite(s)) return false;
+    memcpy(biases, &bias, 2);
+    memcpy(scales, &scale, 2);
+    for (int j = 0; j < 8; ++j) {
+        uint32_t word = 0;
+        if (s) for (int i = 0; i < 8; ++i) word |= q4::code(x[j*8+i], b, s) << (4*i);
+        memcpy(words+4*j, &word, 4);
+    }
+    return true;
+}
+
+PyObject *convert(PyObject *args, PyObject *kw, bool quant) {
+    PyObject *input, *kind, *rows, *cols, *dim, *buf[3], *off[3];
+    if (quant) {
+        if (!parse(args, kw, "OOOOOOOOOOO", {"src_buf","ggml_type","n_rows","k_cols","rope_head_dim",
+                   "words_buf","words_off","scales_buf","scales_off","biases_buf","biases_off"},
+                   &input,&kind,&rows,&cols,&dim,&buf[0],&off[0],&buf[1],&off[1],&buf[2],&off[2])) return nullptr;
+    } else if (!parse(args, kw, "OOOOOOO", {"src_buf","ggml_type","n_rows","k_cols","rope_head_dim",
+                      "dst_buf","dst_off"}, &input,&kind,&rows,&cols,&dim,&buf[0],&off[0])) return nullptr;
+    const int type = indexOf(kind);
+    const Layout block = layout(type);
+    const size_t n = number(rows), k = number(cols), head = number(dim);
+    require(n && k && n <= PY_SSIZE_T_MAX/4/k && !(k%block.values) && (!quant || !(k%64)),
+            "invalid GGUF dimensions");
+    require(!head || (!(head%2) && !(n%head)), "invalid GGUF RoPE head dimension");
+    const size_t stride = k/block.values*block.bytes;
+    BufferExport src, dst[3];
+    if (!src.get(input)) return nullptr;
+    require(size_t(src.view.len) == n*stride, "incorrect GGUF source byte length");
+    const auto *data = static_cast<const uint8_t *>(src.view.buf);
+    uint8_t *targets[3] = {};
+    const size_t sizes[] = {quant ? n*k/2 : n*k*2, n*k/32, n*k/32};
+    for (int i = 0; i < (quant ? 3 : 1); ++i) {
+        if (!dst[i].get(buf[i], PyBUF_WRITABLE)) return nullptr;
+        size_t offset = number(off[i]), capacity = dst[i].view.len;
+        require(offset <= capacity && sizes[i] <= capacity-offset, "GGUF destination too small");
+        targets[i] = static_cast<uint8_t *>(dst[i].view.buf)+offset;
+        uintptr_t start = uintptr_t(targets[i]), end = start+sizes[i];
+        require(end <= uintptr_t(data) || start >= uintptr_t(data)+n*stride, "GGUF input overlaps output");
+        for (int j = 0; j < i; ++j)
+            require(end <= uintptr_t(targets[j]) || start >= uintptr_t(targets[j])+sizes[j],
+                    "overlapping GGUF destinations");
+    }
+    auto *out = targets[0], *scales = targets[1], *biases = targets[2];
+    {
+        GilRelease gil;
+        std::atomic<bool> error{false};
+        auto *failed = &error;
+        dispatch_apply(n, DISPATCH_APPLY_AUTO, ^(size_t r) {
+            q4::Nearest rounding;
+            size_t row = head ? r/head*head + 2*(r%(head/2)) + (r%head >= head/2) : r;
+            float x[256];
+            for (size_t col = 0; col < k; col += 256) {
+                size_t len = std::min(size_t(256), k-col), index = r*k+col;
+                decode(data+row*stride+col/block.values*block.bytes, type, len, x);
+                for (size_t i = 0; i < len; ++i) {
+                    if (!std::isfinite(x[i])) { failed->store(true); return; }
+                    if (!quant) {
+                        uint16_t bits = roundBF(x[i]);
+                        if (!std::isfinite(expand(bits))) { failed->store(true); return; }
+                        memcpy(out+2*(index+i), &bits, 2);
+                    }
+                }
+                if (quant) for (size_t i = 0; i < len; i += 64) {
+                    size_t group = (index+i)/64;
+                    if (!affine(x+i, out+group*32, scales+group*2, biases+group*2)) {
+                        failed->store(true);
+                        return;
+                    }
+                }
+            }
+        });
+        require(!error.load(), "nonfinite GGUF weight or parameter overflow");
+    }
+    Py_RETURN_NONE;
+}
+} // namespace gguf
+
+PyObject *repack_gguf_to_q4_g64_into(PyObject *args, PyObject *kw) {
+    return gguf::convert(args, kw, true);
+}
+PyObject *dequant_gguf_to_bf16_into(PyObject *args, PyObject *kw) {
+    return gguf::convert(args, kw, false);
+}
+
 PyObject *seal_weight_buffer(PyObject *args, PyObject *kw) {
     PyObject *obj;
     if (!parse(args, kw, "O", {"wbuf"}, &obj)) return nullptr;
@@ -2166,6 +2416,8 @@ PyMethodDef methods[] = {
     METHOD(episode_stats), METHOD(read_output), METHOD(read_slot_bytes), METHOD(write_slot_bytes),
     METHOD(read_slot_range), METHOD(write_slot_range), METHOD(alloc_weight_buffer), METHOD(seal_weight_buffer),
     METHOD(pack_q4_g64_bf16_weights),
+    METHOD(pack_rot128_col_panel_i8), METHOD(repack_gguf_to_q4_g64_into),
+    METHOD(dequant_gguf_to_bf16_into),
     METHOD(_verify_slot_for_test), METHOD(close_episode), {nullptr, nullptr, 0, nullptr}
 };
 #undef METHOD
