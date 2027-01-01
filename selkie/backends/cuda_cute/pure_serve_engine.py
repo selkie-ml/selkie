@@ -15,7 +15,7 @@ from threading import RLock
 import numpy as np
 
 from selkie.pack import pack_q4_g64
-from . import pure_decode, pure_moe
+from . import pure_decode, pure_moe, pure_wave48
 
 
 @dataclass(frozen=True)
@@ -159,6 +159,18 @@ def _awq_panel(n: int, k: int) -> bool:
 def _fast_layout(cfg, q4):
     return (cfg.head_dim == 128 and cfg.width % 8 == cfg.ffn % 8 == 0
             and not q4 and cfg.group_size % 8 == 0)
+
+
+def select_kernel_profile(driver, cfg, bf16, requested=None):
+    """Resolve the module before the first checkpoint tensor is repacked."""
+    if requested is not None and requested not in pure_wave48.DEVICES.values():
+        pure_decode.profile_config(requested)
+        return requested
+    eligible = pure_wave48.eligible_profile(driver, cfg, bf16=bf16,
+                                            pair_packed=cfg.group_size == 128 and not bf16)
+    if eligible and requested in (None, eligible):
+        return eligible
+    return pure_decode.device_profile(driver.compute_major, driver.compute_minor)
 
 
 def _vocab_stride(vocab):
@@ -360,7 +372,7 @@ class Driver:
         self.compute_major, self.compute_minor, self.sm_count = map(attr, (75, 76, 16))
         self.free_mem, self.total_mem = self.memory()
         self.functions = {}
-        self.kernel_profile = pure_decode.device_profile(self.compute_major, self.compute_minor)
+        self.kernel_profile = None
 
     def memory(self) -> tuple[int, int]:
         free, total = _Z(), _Z()
@@ -392,6 +404,8 @@ class Driver:
         info.update(_attributes(lib, "cuFuncGetAttribute", fn, dict(
             max_threads_per_block=0, shared_bytes=1, const_bytes=2, local_bytes=3,
             num_regs=4, ptx_version=5, binary_version=6, max_dynamic_shared_bytes=8)))
+        if "local_bytes" in info:
+            info["local_size_bytes"] = info["local_bytes"]
         blocks = ct.c_int()
         if _optional_query(lib, "cuOccupancyMaxActiveBlocksPerMultiprocessor",
                            _ref(blocks), fn, block_threads, _Z(dynamic_smem)):
@@ -403,13 +417,13 @@ class Driver:
 
     def load_kernels(self, cfg: _Decoder, bf16: bool, kernel_profile=None):
         if kernel_profile is None:
-            kernel_profile = getattr(self, "kernel_profile", None) or pure_decode.device_profile(
-                self.compute_major, self.compute_minor)
+            kernel_profile = select_kernel_profile(self, cfg, bf16, getattr(self, "kernel_profile", None))
         self.bf16 = bf16
         self.pair_packed = cfg.group_size == 128 and not bf16
         src = _source(cfg.head_dim, bf16, cfg.group_size or 128, pair_packed=self.pair_packed,
                       kernel_profile=kernel_profile)
-        self.functions = self._module(src, _BASE_KERNELS + pure_decode.kernel_names(kernel_profile))
+        names = dict.fromkeys(_BASE_KERNELS + pure_decode.kernel_names(kernel_profile))
+        self.functions = self._module(src, names)
         if cfg.moe_experts:
             self.moe_functions = self._module(pure_moe.source(), pure_moe.KERNELS)
             self.functions.update(self.moe_functions)
@@ -978,9 +992,8 @@ class Episode:
     """One aligned arena, including KV, all graph arguments and the prefill workspace."""
     def __init__(self, driver: Driver, cfg: _Decoder, weights: dict[str, int], capacity: int,
                  prompt_len: int, vocab: int, *, fast_path=None, awq_mode=None, kv_splits=1,
-                 batch_size=1, kernel_profile=None, moe_b4_mode="mma"):
-        if not 0 < prompt_len <= capacity or batch_size not in pure_decode.BATCHES:
-            raise ValueError("invalid KV cache range or batch size")
+                 batch_size=1, kernel_profile=None, moe_b4_mode="mma",
+                 attn_splits_override: dict[int, int] | None = None):
         if kv_splits not in (1, 2, 4):
             raise ValueError("expected 1, 2 or 4 KV splits")
         # Legacy drivers expose only the Pass 3 entry points. A loaded module
@@ -990,6 +1003,13 @@ class Episode:
         self.profile = pure_decode.profile_config(self.kernel_profile)
         if loaded is not None and loaded != self.kernel_profile:
             raise ValueError("kernel profile differs from the loaded CUDA module")
+        wave48 = (self.kernel_profile in pure_wave48.DEVICES.values()
+                  and pure_wave48.eligible_profile(driver, cfg, bf16=getattr(driver, "bf16", False),
+                                                  pair_packed=getattr(driver, "pair_packed", True))
+                  == self.kernel_profile)
+        batches = pure_wave48.EXTENDED_BATCHES if wave48 else pure_decode.BATCHES
+        if not 0 < prompt_len <= capacity or batch_size not in batches:
+            raise ValueError("invalid KV cache range or batch size for the loaded kernel profile")
         self.driver, self.cfg, self.weights = driver, cfg, weights
         self.capacity, self.prompt_len, self.vocab = capacity, prompt_len, vocab
         self.graph = None
@@ -1015,7 +1035,7 @@ class Episode:
         half_ok = group == 128 and not getattr(driver, "bf16", False)
         mma_ok = (half_ok and supported and d % 128 == f % 128 == q % 128 == 0
                   and getattr(driver, "compute_major", 0) >= 8 and getattr(driver, "pair_packed", True))
-        self.fast_path = supported and ((d >= 512 or (batch_size > 1 and mma_ok))
+        self.fast_path = supported and ((wave48 or d >= 512 or (batch_size > 1 and mma_ok))
                                         if fast_path is None else fast_path)
         if awq_mode == "mma" and not mma_ok:
             raise ValueError("mma requires FP16 pair-packed G128 AWQ on SM80+ with compatible dimensions")
@@ -1027,6 +1047,21 @@ class Episode:
             raise ValueError("half2 AWQ requires FP16 and group size 128")
         self.awq_mode = awq_mode if group else None
         self.kv_splits = kv_splits if group and kv <= 1024 and awq_mode != "mma" else 1
+        self.dispatch = {}
+        self.attn_splits_override = dict(attn_splits_override or {})
+        self.attention_splits = self.fast_splits
+        if wave48:
+            self.dispatch = {op: pure_wave48.dispatch(self.kernel_profile, batch_size, op, attn_splits_override)
+                             for op in pure_wave48.EPILOGUES}
+            self.prompt_dispatch = pure_wave48.dispatch(self.kernel_profile, 1, "qkv", attn_splits_override)
+            self.fast_splits = (self.prompt_dispatch.attn_splits
+                                if 1 in self.attn_splits_override
+                                else min(self.fast_splits, self.prompt_dispatch.attn_splits))
+            self.attention_splits = (self.dispatch["qkv"].attn_splits
+                                     if (batch_size in self.attn_splits_override or capacity > 512)
+                                     else 1)
+        elif attn_splits_override:
+            raise ValueError("attention split override requires a compatible Wave 48 profile")
         expanded = 2 * d * max(q, f) if prompt_len > 1 and (group or self.q4) else 0
         parts = max(self.splits*(cfg.head_dim+2), self.fast_splits*132 if self.fast_path else 0)
         sizes = dict(slot=8*batch_size, ids=prompt_len*4, angles=t*cfg.head_dim*4,
@@ -1035,9 +1070,18 @@ class Episode:
                      gate=t*f*2, up=t*f*2, parts=4*parts*cfg.heads*batch_size,
                      logits=self.vocab_pad*4*batch_size, token=4*batch_size, candidates=64*8*batch_size,
                      expanded=expanded)
+        if wave48 and self.fast_path:
+            sizes["parts"] = max(self.prompt_dispatch.attention_bytes(cfg.heads),
+                                 self.dispatch["qkv"].attention_bytes(cfg.heads))
+            if self.awq_mode == "mma":
+                scratch = max(self.dispatch["qkv"].partial_bytes(q, kv),
+                              self.dispatch["residual"].partial_bytes(d),
+                              self.dispatch["gate_up_swiglu"].partial_bytes(f))
+                if scratch:
+                    sizes["tmma_partial"] = scratch
         if cfg.moe_experts:
             pure_moe.workspace(self, sizes, moe_b4_mode)
-        elif self.awq_mode == "mma" and self.profile.direct_mma and batch_size > 1:
+        elif self.fast_path and self.awq_mode == "mma" and self.profile.direct_mma and batch_size > 1:
             self._ensure_direct_mma()
         self.size = sum(_ceil(size, 256)*256 for size in sizes.values())
         self.host_size = max(8 + prompt_len*4, 8*batch_size, sizes["logits"])
@@ -1271,7 +1315,17 @@ class Episode:
         logits = b["logits"] + seq*self.vocab_pad*4
         # Single-token prompts in a batch also use the GEMV specialization.
         mode = "h2_w" if batch == 1 and self.awq_mode == "mma" else self.awq_mode
-        tile = batch if mode == "mma" else min(batch, 16 if c.group_size else 4)
+        plan = self.dispatch.get("qkv")
+        if plan and batch == 1:
+            plan = self.prompt_dispatch
+        tmma = plan is not None and plan.use_tmma and mode == "mma"
+        tile = batch
+        if mode != "mma":
+            # Exact SIMT tiles for explicit arithmetic comparisons, including B2 h2_w.
+            candidates = (16, 4, 1) if mode else (4, 1)
+            if plan and mode == "h2_w":
+                candidates = (16, 4, 2, 1)
+            tile = next(size for size in candidates if batch % size == 0)
         tiles = batch // tile
         rows = 4 if c.group_size else 1
 
@@ -1309,7 +1363,14 @@ class Episode:
                 second = b["up"]
                 outputs += n
             args.extend((dst, second, third))
-            if mode == "mma":
+            if tmma:
+                projection = self.dispatch[kind]
+                pointers = (*args, b.get("tmma_partial"))
+                dims = (n, k, kdim)
+                op(projection.name, *projection.grid(n, kdim), pointers, dims)
+                if projection.reduction:
+                    op(projection.reduction, *projection.reduce_grid(n, kdim), pointers, dims)
+            elif mode == "mma":
                 warps, nt, _, wm = pure_decode.mma_geometry_2d(tile, kind, self.kernel_profile)
                 # Round each matrix independently so a warp never straddles two.
                 count = _ceil(n, 8*nt)
@@ -1320,8 +1381,9 @@ class Episode:
                 count *= wm
             else:
                 warps, count = 4, outputs // rows
-            op(pure_decode.linear_name(mode, kind, tile), _ceil(count, warps)*tiles,
-               32*warps, tuple(args), (n, k, kdim, tiles, splits))
+            if not tmma:
+                op(pure_decode.linear_name(mode, kind, tile), _ceil(count, warps)*tiles,
+                   32*warps, tuple(args), (n, k, kdim, tiles, splits))
             if separate:
                 op("swiglu", _ceil(batch*n, 256), 256, (b["gate"], b["up"]), (batch*n,))
 
@@ -1345,11 +1407,18 @@ class Episode:
             if c.moe_experts:
                 pure_moe.attention(self, batch, keys, values, slot)
             else:
-                splits = self.fast_splits
-                grouped = batch > 1 and self.profile.grouped_attn and h % kv == 0 and h > kv
-                heads = kv*_ceil(h//kv, 4) if grouped else h
-                op("attention_decode_grouped" if grouped else "attention_decode_fast", batch*heads*splits,
-                   pure_decode.GROUPED_THREADS if grouped else 256,
+                if plan:
+                    splits = self.attention_splits if plan.use_double_buf_gqa else self.fast_splits
+                    attn_name, _, attn_threads = plan.attention(h, kv)
+                    attn_heads = kv if plan.use_double_buf_gqa else h
+                    launch = (attn_name, batch*attn_heads*splits, attn_threads)
+                else:
+                    splits = self.fast_splits
+                    grouped = batch > 1 and self.profile.grouped_attn and h % kv == 0 and h > kv
+                    heads = kv*_ceil(h//kv, 4) if grouped else h
+                    launch = ("attention_decode_grouped" if grouped else "attention_decode_fast",
+                              batch*heads*splits, pure_decode.GROUPED_THREADS if grouped else 256)
+                op(*launch,
                    (b["q"], keys, values, slot, b["context"], b["parts"]), (h, kv, self.capacity, splits))
                 if splits > 1:
                     op("merge_fast", batch*h, 16, (b["parts"], slot, b["context"]), (h, splits))
@@ -1364,10 +1433,9 @@ class Episode:
         if batch == 1:
             op("gemv", _ceil(self.vocab, 4), 128, (y, w["lm_head.weight"], None, logits), (self.vocab, d))
         elif not self._gemm(w["lm_head.weight"], y, logits, batch, self.vocab_pad, d, True):
-            head_tile = min(batch, 16)
-            head_tiles = batch // head_tile
-            op(f"gemv_batch_b{head_tile}", _ceil(self.vocab_pad, 4)*head_tiles, 128,
-               (y, w["lm_head.weight"], logits), (self.vocab_pad, d, head_tiles))
+            head, head_tiles, count = pure_decode.head_geometry(batch)
+            op(head, _ceil(self.vocab_pad, 4)*head_tiles, 128,
+               (y, w["lm_head.weight"], logits), (self.vocab_pad, d, count))
         op("argmax_fast", 64*batch, 256, (logits, b["candidates"]), (self.vocab, self.vocab_pad))
         op("argmax_finish", batch, 256, (b["candidates"], b["token"]+4*seq))
         return True
