@@ -1009,7 +1009,8 @@ def evaluate_split_k_cost(*, grid: int, cores: int, split_k: int, m: int, n: int
 def _cost(hw, q, a, law, n, grid, split, join, rho, *, launch, turnaround,
           serial_drain_us: float | None = None,
           split_overlay: SplitCostOverlay | None = None,
-          working_set_bytes: int = 0, coherent_1tg_gbs: float | None = None):
+          working_set_bytes: int = 0, coherent_1tg_gbs: float | None = None,
+          use_wave71_pricing: bool = False, alpha_drain: float = 1.0, occ_per_cu: int = 1):
     """Issued work and compulsory traffic, including the split reduction, in microseconds."""
     main = hw.memory.main_level()
     reads, writes, partials = _matrix_bytes(q, a, split, law.layout)
@@ -1026,25 +1027,44 @@ def _cost(hw, q, a, law, n, grid, split, join, rho, *, launch, turnaround,
                     + q.M * (q.K + q.N) * a.ep_alu_ops / (1e6 * alu * clock)
                     + a.extra_launches * launch)
     cores = hw.execution.cores
-    if split_overlay or working_set_bytes or coherent_1tg_gbs is not None:
+    if use_wave71_pricing or split_overlay or working_set_bytes or coherent_1tg_gbs is not None:
         cache = hw.memory.outer_cache()
         tile_m = _round_up(max(min(q.M, 64), a.min_gemm_m), _tile_quanta(a)[0])
         tile_ops = 2 * tile_m * n * _round_up(ceil(q.K / split), a.atom_k)
         padded_m = _round_up(max(q.M, a.min_gemm_m), a.small_m_tile_m)
         lhs = ceil(padded_m * q.K * a.a_bits / 8)
+        drain = hw.sync.serial_drain_us if serial_drain_us is None else serial_drain_us
+        weights, replicated = reads - lhs + coalescing, lhs
+        if use_wave71_pricing:
+            _ints(occ_per_cu)
+            _numbers(alpha_drain)
+            cores *= occ_per_cu
+            # Each N panel reads disjoint K slices. The first LHS is already
+            # in reads. The shared evaluator multiplies replicated by split.
+            weights = reads + coalescing
+            replicated = (ceil(q.N / n) - 1) * lhs / split
+            # Scale only physically non-negative drain exposure (legacy signed
+            # residuals like T4 must not produce negative barrier times).
+            drain = max(0., drain) * alpha_drain
+            if split_overlay:
+                split_overlay = replace(
+                    split_overlay,
+                    barrier_drain_us=max(0., split_overlay.barrier_drain_us) * alpha_drain)
+            if split > 1:
+                join = "two_stage"
         cost = evaluate_split_k_cost(
             grid=grid, cores=cores, split_k=split, m=padded_m, n=q.N, k=q.K,
-            weight_bytes=reads - lhs + coalescing,
-            replicated_input_bytes=lhs, output_bytes=writes, acc_bytes=ceil(a.acc_bits / 8),
+            weight_bytes=weights,
+            replicated_input_bytes=replicated, output_bytes=writes, acc_bytes=ceil(a.acc_bits / 8),
             working_set_bytes=working_set_bytes, dram_read_gbs=main.read_gbs,
             dram_write_gbs=main.write_gbs, l2_write_gbs=cache.write_gbs if cache else None,
             l2_bytes=cache.full_hit_bytes if cache else 0, l2_gbs=cache.read_gbs if cache else None,
             coherent_1tg_gbs=hw.memory.coherent_1tg_gbs if coherent_1tg_gbs is None else coherent_1tg_gbs,
             t_tile_us=tile_ops * cores / (1e6 * throughput), rho=rho, alu_tops=alu, clock=clock,
-            serial_drain_us=hw.sync.serial_drain_us if serial_drain_us is None else serial_drain_us,
+            serial_drain_us=drain,
             issue_us=launch, join=join,
             split_overlay=split_overlay, rw_turnaround_us_per_gb=turnaround)
-        return cost.total_us + epilogue, dict(
+        evidence = dict(
             memory_us=cost.memory_us, compute_us=cost.compute_us, serial_k_us=cost.serial_k_us,
             epilogue_us=epilogue,
             overlap_us=rho * min(cost.compute_us, cost.memory_us), occupancy=cost.eta_wave,
@@ -1052,6 +1072,9 @@ def _cost(hw, q, a, law, n, grid, split, join, rho, *, launch, turnaround,
             coalescing_bytes=coalescing, workspace_us=cost.workspace_us, reduction_us=cost.reduction_us,
             barrier_us=cost.barrier_us, join_us=cost.join_us, eta_mem=cost.eta_mem, eta_wave=cost.eta_wave,
             sustained_tops=a.sustained_tops, dvfs_ratio=clock, issued_ops=tile_ops * grid * split)
+        if use_wave71_pricing:
+            evidence["waves"] = cost.waves
+        return cost.total_us + epilogue, evidence
 
     # Preserve historical calibration for callers without split or working-set evidence.
     # Normalize shorter panels to the legacy 64-column service quantum.
@@ -1086,7 +1109,8 @@ def _k_step(a, law, qk):
     return lcm(qk, vector_bits // gcd(a.a_bits, vector_bits), vector_bits // gcd(a.b_bits, vector_bits))
 
 
-def _staging(hw, q, a, dma, single, m, n, qk, launch, turnaround):
+def _staging(hw, q, a, dma, single, m, n, qk, launch, turnaround, *,
+             use_wave71_pricing=False, alpha_drain=1., occ_per_cu=1):
     sp = hw.memory.scratchpad()
     cap = _scratchpad_capacity(sp)
     drain = hw.execution.k_drain_max
@@ -1137,7 +1161,9 @@ def _staging(hw, q, a, dma, single, m, n, qk, launch, turnaround):
                 # Occupancy scales both bodies equally. Join and workspace
                 # costs are identical, so compare an unsplit full wave.
                 return min((direct, panel), key=lambda p: _cost(
-                    hw, q, a, p[0], n, hw.execution.cores, 1, "none", 1., launch=launch, turnaround=turnaround)[0])
+                    hw, q, a, p[0], n, hw.execution.cores, 1, "none", 1., launch=launch,
+                    turnaround=turnaround, use_wave71_pricing=use_wave71_pricing,
+                    alpha_drain=alpha_drain, occ_per_cu=occ_per_cu)[0])
         return direct
     return best
 
@@ -1167,7 +1193,8 @@ def _padding(sp, law, a, k):
 
 
 def _candidate(hw, profile, q, a, rejected, split, panel_width=64, *, split_overlay=None,
-               working_set_bytes=0, coherent_1tg_gbs=None):
+               working_set_bytes=0, coherent_1tg_gbs=None, use_wave71_pricing: bool = False,
+               alpha_drain: float = 1.0, occ_per_cu: int = 1):
     e, sync, mem = hw.execution, hw.sync, hw.memory
     sp, cache = mem.scratchpad(), mem.outer_cache()
     dma = _uses_dma(hw)
@@ -1182,7 +1209,9 @@ def _candidate(hw, profile, q, a, rejected, split, panel_width=64, *, split_over
                                    q.dispatch_mode is None and graph_saving > sync.graph_launch_us)
     launch = sync.issue_us if use_graph or q.dispatch_mode == "device" else eager
     turnaround = profile.rw_turnaround_us_per_gb if profile else None
-    law, k, pad, live, cap = _staging(hw, q, a, dma, single, m, n, qk, launch, turnaround)
+    law, k, pad, live, cap = _staging(
+        hw, q, a, dma, single, m, n, qk, launch, turnaround,
+        use_wave71_pricing=use_wave71_pricing, alpha_drain=alpha_drain, occ_per_cu=occ_per_cu)
     if dma and sp is not None and law.mode == "vmem_dma_double_buf":
         # Prefer overlap, then the longest aligned K step and widest N panel.
         # Keep the failed allocation for guardrail diagnostics if none fit.
@@ -1211,13 +1240,17 @@ def _candidate(hw, profile, q, a, rejected, split, panel_width=64, *, split_over
     # A single call keeps all its accumulators live. Limit grouping to the
     # independent chains in that call before applying the cache bound.
     limit = groups * ilp if single else 16
+    if use_wave71_pricing:
+        from .w71a_insights import chiplet_topology_for_target
+
+        limit = min(limit, chiplet_topology_for_target(profile or hw).domain_l2_bytes // strip)
     swizzle = max((g for g in (2, 4, 8, 16) if g <= limit and _swizzle_fits(cache, g, strip)), default=1)
     grid = ceil(q.M / m) * ceil(q.N / n)
     measured = profile is not None and bool(profile.joins) and split > 1 and sync.has_atomic_ltw
     delta = (profile.ltw_delta_us(split, grid, ceil(m * n * a.acc_bits / 8))
              if measured else .5 - sync.ltw_net_win_fraction)
     win = sync.has_atomic_ltw and delta < (-.05 if measured else 0.) and _ltw_fits(sync, q, a, split)
-    if split_overlay and split_overlay.two_stage:
+    if use_wave71_pricing or (split_overlay and split_overlay.two_stage):
         win = False
     join = "none" if split == 1 else "ltw_slab" if win else "two_stage"
     threshold = mem.main_level().full_hit_bytes // 2
@@ -1232,7 +1265,8 @@ def _candidate(hw, profile, q, a, rejected, split, panel_width=64, *, split_over
     estimate, evidence = _cost(hw, q, a, law, n, grid, split, join, rho,
                                launch=launch, turnaround=turnaround, serial_drain_us=drain_us,
                                split_overlay=split_overlay, working_set_bytes=working_set_bytes,
-                               coherent_1tg_gbs=coherent_1tg_gbs)
+                               coherent_1tg_gbs=coherent_1tg_gbs, use_wave71_pricing=use_wave71_pricing,
+                               alpha_drain=alpha_drain, occ_per_cu=occ_per_cu)
     if q.dispatch_mode != "device":
         dispatch = count * launch + (sync.graph_launch_us if use_graph else 0.)
         evidence["dispatch_us"] = dispatch
@@ -1266,11 +1300,14 @@ def solve_hardware_plan(profile_or_hw: TargetProfile | HardwareKnowledge,
                         coherent_1tg_gbs: float | None = None,
                         expected_sku: SkuFingerprint | None = None,
                         translation: TranslationHierarchy | None = None, use_coupled_pricing: bool = False,
-                        uncertainty_us=0., min_margin_us=0.) -> HardwareLoweringPlan:
+                        uncertainty_us=0., min_margin_us=0., use_wave71_pricing: bool = False,
+                        alpha_drain: float = 1.0, occ_per_cu: int = 1) -> HardwareLoweringPlan:
     """Rank feasible atoms by end-to-end cost. The dtype policy names stored weights."""
     plans = enumerate_hardware_plans(profile_or_hw, query, physical_overlay=physical_overlay,
                                     split_overlay=split_overlay, working_set_bytes=working_set_bytes,
-                                    coherent_1tg_gbs=coherent_1tg_gbs, expected_sku=expected_sku)
+                                    coherent_1tg_gbs=coherent_1tg_gbs, expected_sku=expected_sku,
+                                    use_wave71_pricing=use_wave71_pricing,
+                                    alpha_drain=alpha_drain, occ_per_cu=occ_per_cu)
     best = plans[0]
     if not use_coupled_pricing or translation is None:
         return best
@@ -1325,7 +1362,9 @@ def enumerate_hardware_plans(profile_or_hw: TargetProfile | HardwareKnowledge,
                              physical_overlay: PhysicalCalibrationOverlay | None = None,
                              split_overlay: SplitCostOverlay | None = None, working_set_bytes: int = 0,
                              coherent_1tg_gbs: float | None = None,
-                             expected_sku: SkuFingerprint | None = None) -> tuple[HardwareLoweringPlan, ...]:
+                             expected_sku: SkuFingerprint | None = None,
+                             use_wave71_pricing: bool = False, alpha_drain: float = 1.0,
+                             occ_per_cu: int = 1) -> tuple[HardwareLoweringPlan, ...]:
     """All feasible plans in stable legacy preference order."""
     profile_or_hw = _resolve_hw_profile(profile_or_hw, physical_overlay, expected_sku)
     profile = profile_or_hw if isinstance(profile_or_hw, TargetProfile) else None
@@ -1340,6 +1379,7 @@ def enumerate_hardware_plans(profile_or_hw: TargetProfile | HardwareKnowledge,
     for a in hw.atoms:
         if not _precision_allowed(query, a):
             continue
+        # Include wave-aligned non-powers of two within the caller's G5 allowlist.
         splits = [s for s in query.split_k_candidates if _legal_split(hw.execution, query, a, s)]
         if not splits:
             failures.add("G5_SPLIT_K_LEGAL")
@@ -1352,7 +1392,8 @@ def enumerate_hardware_plans(profile_or_hw: TargetProfile | HardwareKnowledge,
         for split, width in ((s, w) for s in splits for w in widths):
             plan = _candidate(hw, profile, query, a, rejected, split, width,
                               split_overlay=split_overlay, working_set_bytes=working_set_bytes,
-                              coherent_1tg_gbs=coherent_1tg_gbs)
+                              coherent_1tg_gbs=coherent_1tg_gbs, use_wave71_pricing=use_wave71_pricing,
+                              alpha_drain=alpha_drain, occ_per_cu=occ_per_cu)
             failed = [name for name, ok in plan.guardrails if not ok]
             if failed:
                 failures.update(failed)
