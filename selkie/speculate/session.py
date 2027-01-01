@@ -16,18 +16,29 @@ from .shortlist import DynamicShortlist
 from .tier0 import ByteTable, Tier0Speculator, _zero_row
 from .types import (
     CandidateTree, DecodeMode, DraftAdapter, EpisodeTelemetry, RoundTelemetry,
-    SamplingConfig, TargetAdapter, WipeReceipt, validate_tree,
+    OfferLaw, SamplingConfig, TargetAdapter, WipeReceipt, validate_tree,
 )
 from .verifier import gumbel_field, verify_tree_exact
 
 
 def _clear_laws(tree):
-    for siblings in tree.laws.values():
+    _wipe_offers(tree.laws)
+
+
+def _wipe_offers(laws):
+    for siblings in laws.values():
         for law in siblings:
             for data in (law.ids, law.probs):
                 if data.flags.writeable:
                     data.fill(0)
-    tree.laws.clear()
+    laws.clear()
+
+
+def _margin(logits):
+    if len(logits) == 1:
+        return np.finfo(np.float64).max
+    second, first = np.partition(np.asarray(logits, dtype=np.float64), -2)[-2:]
+    return min(float(first) - float(second), np.finfo(np.float64).max)
 
 
 def _combine(receipts):
@@ -174,10 +185,17 @@ class TieredSpeculator:
     """Reuse requires a successful episode and clean wipe. Adapters own backend storage."""
 
     def __init__(self, target: TargetAdapter, draft: DraftAdapter | None = None,
-                 *, use_tier0=True, table=None, static_ids=None, costs=None):
+                 *, use_tier0=True, table=None, static_ids=None, costs=None,
+                 online_stop: bool = False, ewma_gamma: float | None = None,
+                 r4_escape_margin: float | None = None, stop_a: float = 1.,
+                 stop_b: float = 0., draft_step_ms: float | None = None):
         self.target = target
         self.draft = draft
         self.costs = costs
+        self.online_stop = online_stop
+        self.draft_step_ms = draft_step_ms
+        self.ewma_gamma, self.r4_escape_margin = ewma_gamma, r4_escape_margin
+        self.stop_a, self.stop_b = stop_a, stop_b
         vocab = target.capabilities.vocab_size
         if draft is not None and draft.capabilities.vocab_size != vocab:
             raise ValueError("expected draft rows in the target vocabulary")
@@ -235,7 +253,10 @@ class TieredSpeculator:
             seeds = np.random.SeedSequence(sampling.seed).spawn(2)
             self._proposal_rng, self._verify_rng = map(np.random.default_rng, seeds)
             costs = self.costs or self.target.cost_model(len(prompt))
-            self.router = self._own(AdaptiveRouter(costs, sampling, verify_widths=caps.verify_widths))
+            self.router = self._own(AdaptiveRouter(
+                costs, sampling, verify_widths=caps.verify_widths, online_stop=self.online_stop,
+                ewma_gamma=self.ewma_gamma, r4_escape_margin=self.r4_escape_margin,
+                stop_a=self.stop_a, stop_b=self.stop_b, draft_step_ms=self.draft_step_ms))
             self.shortlist = self._own(DynamicShortlist(
                 self.static_ids, prompt, vocab_size=caps.vocab_size))
             if self.table is not None:
@@ -283,8 +304,70 @@ class TieredSpeculator:
             rows_mat=cache.rows if (cache is not None and recent is cache._rows_list) else None,
             include_laws=False)
 
+    def _online_chain(self, route, widths, stack):
+        router = self.router
+        tv = router.costs.verify_ms
+        depth = min(max(widths) - 1, self.draft.capabilities.max_draft_depth)
+        if depth <= 0 or router.should_escape_r4(route=route):
+            return Action("R4", 1, tv[1], 1.), None, ()
+        td = router.step_cost(depth)
+        stack.callback(self.draft.release_round)
+        row = self.draft.prepare_round(self._root, self._pos, self.shortlist)
+        mode = self.sampling.mode
+        stop = self.sampling.terminal_ids.__contains__
+        laws, path, probs = {}, (), []
+        stack.callback(_wipe_offers, laws)
+        survival = length = 1.
+        evals = 0
+        for j in range(1, depth + 1):
+            draft = row(path)
+            evals += 1
+            if not len(draft.ids):
+                break
+            votes = self.tier0.query_votes((self._root, *path)) if route == "R2" else None
+            greedy = mode == DecodeMode.GREEDY
+            ids, q = q_fused(draft, votes, stop, temperature=1. if greedy else .8,
+                             nucleus=not greedy)
+            # Conditional on the prefix, both the gate and q are fixed before
+            # drawing X_j. A stop leaves the target alone. Otherwise integrating
+            # the retained offer gives min(p,q) + (p-q)_+ = p at this node.
+            if mode == DecodeMode.REJECTION:
+                confidence = router.predict_step_prob(None, pre_draw_top1=q[0])
+            else:
+                confidence = router.predict_step_prob(_margin(draft.logits))
+            if not router.should_continue_draft(j, confidence, probs, draft_step_ms=td):
+                ids.fill(0)
+                q.fill(0)
+                break
+            if mode == DecodeMode.REJECTION:
+                laws[path] = [OfferLaw(ids, q)]
+                token = int(self._proposal_rng.choice(ids, p=q))
+            else:
+                if greedy:
+                    token = int(ids[0])
+                else:
+                    noise = gumbel_field(self.sampling.seed, self._pos + j, ids)
+                    token = int(ids[np.argmax(np.log(q) + noise)])
+                laws[path] = [OfferLaw.dirac(token)]
+                ids.fill(0)
+                q.fill(0)
+            probs.append(confidence)
+            survival *= confidence
+            length += survival
+            path += (token,)
+            if stop(token):
+                break
+        if not path:
+            return Action("R4", 1, tv[1] + evals * td, 1.), None, ()
+        width = min(w for w in widths if w > len(path))
+        tree = CandidateTree((self._root, *path), (-1, *range(len(path))), laws,
+                             width, route, length)
+        return Action(route, width, tv[width] + evals * td, length), tree, ()
+
     def _draft_tree(self, action, stack, copies=None):
         widths = self.router.widths(action.route)
+        if self.online_stop and widths:
+            return self._online_chain(action.route, widths, stack)
         if action.route == "R2" and copies is not None and 12 not in copies and 8 not in copies:
             widths = tuple(m for m in widths if m <= 8)
         if not widths:
@@ -337,15 +420,18 @@ class TieredSpeculator:
 
     def _verify(self, tree, remaining):
         validate_tree(tree, self.target.capabilities.vocab_size, self.sampling.terminal_ids)
+        need_bonus_logits = self.online_stop and self.r4_escape_margin is not None
         handle, rows = self.target.verify_tree(
             tree, return_taps=self.draft is not None,
-            return_argmax=self.sampling.mode == DecodeMode.GREEDY)
+            return_argmax=self.sampling.mode == DecodeMode.GREEDY and not need_bonus_logits)
         try:
             decision = verify_tree_exact(tree, rows, self.sampling, self._pos + 1,
                                          self._verify_rng, max_tokens=remaining,
                                          vocab_size=self.target.capabilities.vocab_size)
             if any(not 0 <= t < self.target.capabilities.vocab_size for t in decision.emitted):
                 raise ValueError("target emitted a token outside its vocabulary")
+            if self.online_stop and np.ndim(rows) == 2:
+                self.router.observe_bonus_margin(_margin(rows[decision.path_nodes[-1]]))
             taps = self.target.commit_path(handle, decision.path_nodes, decision.emitted)
         except BaseException:
             self.target.abort_verify(handle)
@@ -375,7 +461,7 @@ class TieredSpeculator:
             native_done = False
             decision = taps = None
             has_inflight = getattr(self.draft, "has_inflight_r3", False)
-            if (self.sampling.mode == DecodeMode.GREEDY
+            if (not self.online_stop and self.sampling.mode == DecodeMode.GREEDY
                     and getattr(self.draft, "supports_native_r3", False)
                     and not getattr(self.target, "audit_rows", False)
                     and (has_inflight or action.route == "R3")):
@@ -392,7 +478,9 @@ class TieredSpeculator:
                     tree = CandidateTree((self._root,), (-1,), {}, 1, "R4", 1.)
                 decision, taps = self._verify(tree, remaining)
             emitted = decision.emitted
-            self.router.observe(action, emitted, copies, censored=len(emitted) == remaining,
+            # A short chain in a padded bucket exposes no additional edge.
+            observed = replace(action, width=len(tree.tokens)) if self.online_stop else action
+            self.router.observe(observed, emitted, copies, censored=len(emitted) == remaining,
                                 shadows=shadows)
         self.shortlist.observe_committed(emitted)
         if self.draft is not None and not native_done:
