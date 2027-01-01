@@ -13,8 +13,16 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 import time
+from types import SimpleNamespace
 
+from ..contracts import OrderPolicy
+from . import physical_pricing
 from .async_pipeline import AsyncPipelinePlan, pipeline_digest, validate_pipeline
+from .contraction_functor import (
+    EpilogueDAG, EpilogueSlot, FunctorOpKind, MainloopSkeleton, PrologueDAG, PrologueSlot,
+    ScatterMode, check_mpp_execution_scope, check_quant_legality, check_scatter_legality,
+    classify_prologue_strategy, decode_fused_slot, functor_digest, scatter_traffic_bytes,
+)
 from .contraction_ir import (
     CodecKind, CoissueMode, ContractionFamily, ContractionSchedule, ContractionSpec, EpilogueKind, FP8Format,
 )
@@ -198,6 +206,8 @@ def get_target_descriptor(name: str) -> TargetResourceDescriptor:
 
 def native_rejection(spec: ContractionSpec, schedule: ContractionSchedule, arch: str) -> str:
     """Shared eligibility for lazy backend delegates and timing candidates."""
+    if spec.prologue_digest or spec.epilogue_digest:
+        return "unregistered_functor"
     if schedule.requires_matrix_features or schedule.cache_policy != "default":
         return "unsupported_native_transformation"
     try:
@@ -261,17 +271,29 @@ class CompilerResourceReport:
     lds_bytes: int
     active_waves: int | None = None
     acc_regs: int | None = None
+    tmem_cols: int = 0
 
     def __post_init__(self):
+        _count(self.tmem_cols, "tmem_cols")
         for name in ("regs", "spill_bytes", "lds_bytes"):
             _count(getattr(self, name), name)
         for name in ("active_waves", "acc_regs"):
             if (value := getattr(self, name)) is not None:
                 _count(value, name)
 
+    def __getstate__(self):
+        return [self.regs, self.spill_bytes, self.lds_bytes, self.active_waves, self.acc_regs, self.tmem_cols]
+
+    def __setstate__(self, state):
+        self.__init__(*state)  # Legacy five-field reports default to zero TMEM columns.
+
 
 def check_compiler_report(report: CompilerResourceReport,
-                          target: TargetResourceDescriptor) -> tuple[bool, str]:
+                          target: TargetResourceDescriptor, *,
+                          family: ContractionFamily | None = None) -> tuple[bool, str]:
+    if (family in (None, _NAX) and target.arch.replace("_", "") in ("sm103", "sm103a")
+            and report.tmem_cols > 512):
+        return False, "tmem_cols_exceeds_512"
     if report.spill_bytes:
         return False, "spill_bytes_nonzero"
     if report.lds_bytes > target.sram_cap_bytes - int(target.is_tpu):
@@ -398,6 +420,318 @@ def estimate_registers(schedule: ContractionSchedule, spec: ContractionSpec,
     return base + acc + a_frag + max(b_frag, unpack)
 
 
+def functor_target_overlay(target: TargetResourceDescriptor) -> TargetResourceDescriptor:
+    """Opt-in capacities for the fused kernels, independent of legacy tuning tables."""
+    if target.name == "l4_sm89":
+        return replace(target, l2_bytes=48 << 20, sram_pool_bytes=102400,
+                       reserved_sram_bytes=1024, sram_cap_bytes=101376)
+    if target.name == "gfx942":
+        return replace(target, l2_bytes=256 << 20)
+    return target
+
+
+def _read_tier_bandwidth_gbs(live_bytes: float, target: TargetResourceDescriptor, *,
+                             alpha_pin: float = .65, rw: bool = True) -> tuple[float, float]:
+    """Mix endpoint service times at the exact modeled hit fraction."""
+    full = target.l2_bytes
+    h = 0. if full <= 0 or live_bytes <= 0 else min(1., max(0., alpha_pin * full / live_bytes))
+    profile = SimpleNamespace(l2_bytes=full, l2_gbs=target.l2_gbs, dram_read_gbs=target.dram_gbs,
+                              dram_rw_gbs=target.dram_gbs, l2_tail_bytes=0, l2_tail_gbs=0)
+    if full <= 0:
+        return physical_pricing.read_bandwidth_gbs(0, profile, pressure_bytes=0, rw=rw), 0.
+    fast = physical_pricing.read_bandwidth_gbs(full, profile, pressure_bytes=0, rw=rw)
+    dram = physical_pricing.read_bandwidth_gbs(2 * full, profile, pressure_bytes=0, rw=rw)
+    if h == 1.:
+        return fast, h
+    if h == 0.:
+        return dram, h
+    return 1. / (h / fast + (1. - h) / dram), h
+
+
+def tier_bandwidth_bytes_per_us(live_bytes: float, target: TargetResourceDescriptor, *,
+                                alpha_pin: float = .65, rw: bool = True) -> tuple[float, float]:
+    gbs, h = _read_tier_bandwidth_gbs(live_bytes, target, alpha_pin=alpha_pin, rw=rw)
+    return gbs * 1000., h
+
+
+def compute_functor_residency(
+    schedule: ContractionSchedule, target: TargetResourceDescriptor, *, regs_per_thread: int,
+    lds_bytes: int = 0, variant_tag: str = "default", compiler_report: CompilerResourceReport | None = None,
+    dual_acc: int = 1, tmem_chunk_regs: int = 16, acc_regs: int | None = None,
+) -> tuple[Residency, str | None]:
+    """Pack the usable pool once per core. Compiler totals include fragment loads."""
+    target = functor_target_overlay(target)
+    arch = target.arch.replace("_", "")
+    _count(dual_acc, "dual_acc", 1)
+    if compiler_report is not None:
+        regs_per_thread, lds_bytes = compiler_report.regs, compiler_report.lds_bytes
+        if compiler_report.acc_regs is not None:
+            acc_regs = compiler_report.acc_regs
+    if target.sram_pool_bytes:
+        target = replace(target, sram_pool_bytes=target.sram_pool_bytes - target.reserved_sram_bytes)
+    unified = arch == "gfx942"
+    if unified:
+        if acc_regs is None:
+            acc_regs = 0
+        _count(acc_regs, "acc_regs")
+        # Replace the legacy separate banks for this path only.
+        target = replace(target, rf_words_simd=32768, acc_rf_words_simd=None)
+    tmem = arch in ("sm103", "sm103a") and schedule.dispatch_family == _NAX
+    if tmem and dual_acc > 1 and compiler_report is None:
+        _count(tmem_chunk_regs, "tmem_chunk_regs")
+        regs_per_thread += tmem_chunk_regs
+    res = compute_residency(schedule, target, regs_per_thread=regs_per_thread, lds_bytes=lds_bytes,
+                            variant_tag=variant_tag, compiler_report=compiler_report)
+    groups = res.resident_tgs_core
+    per_simd = _ceil(schedule.waves_tg, target.simds_core)
+    if tmem:
+        min_cols = _align(dual_acc * schedule.bn, 32)
+        cols = max(min_cols, compiler_report.tmem_cols if compiler_report else 0)
+        groups = min(groups, 512 // cols)
+        if cols > 512:
+            return replace(res, resident_tgs_core=0, waves_per_simd=0), "tmem"
+    if unified:
+        words = _align(max(1, regs_per_thread + acc_regs), 8)
+        groups = min(groups, 32768 // (64 * words) // per_simd)
+        if max(regs_per_thread, acc_regs) > 256:
+            groups = 0
+    if arch == "apple10" and (lds_bytes > 16384 or regs_per_thread > 128):
+        groups = 0
+    if compiler_report and not check_compiler_report(compiler_report, target, family=schedule.dispatch_family)[0]:
+        groups = 0
+    return (replace(res, resident_tgs_core=groups, waves_per_simd=groups * per_simd),
+            None if groups else "resources")
+
+
+def eta_math(waves_per_simd: int, target: TargetResourceDescriptor, family: ContractionFamily) -> float:
+    if target.is_tpu or (family == _NAX and target.arch.replace("_", "") in ("sm103", "sm103a", "apple10")):
+        return 1.
+    return min(1., .52 + .48 * (max(1, waves_per_simd) - 1) / 2)
+
+
+def default_serial_drain_us(target: TargetResourceDescriptor, hw=None) -> float:
+    sync = getattr(hw, "sync", None)
+    if hasattr(sync, "serial_drain_us"):
+        return float(sync.serial_drain_us)
+    return 7. if target.arch == "apple10" else 0.
+
+
+def coissue_overlap_phi(target: TargetResourceDescriptor, out_dtype: str) -> float:
+    if target.arch == "apple10":
+        if out_dtype in ("f32", "fp32"):
+            return .870
+        if out_dtype in ("f16", "fp16", "bf16"):
+            return .697
+    return 0.
+
+
+_SLOT_OPS = {
+    PrologueSlot.Identity: (FunctorOpKind.INPUT,),
+    PrologueSlot.ScaleAffineReg: (FunctorOpKind.SCALE_AFFINE,),
+    EpilogueSlot.LinearComb: (FunctorOpKind.LINEAR_COMB, FunctorOpKind.DUAL_SWIGLU),
+    EpilogueSlot.WarpQuant: (FunctorOpKind.QUANT_INT8_TILE,),
+    EpilogueSlot.WeightedScatter: (FunctorOpKind.SCATTER_ADD,),
+}
+
+
+def _check_slots(spec, s, pro, epi, *, registered=False):
+    """Envelope registration has spec hashes but need not retain the DAG objects."""
+    if ((pro is not None and not isinstance(pro, PrologueDAG))
+            or (epi is not None and not isinstance(epi, EpilogueDAG))):
+        return "digest_mismatch"
+    split = s.split_k > 1
+    if split and (epi is not None or spec.epilogue_digest) and not s.epilogue_ops:
+        return "split_k_epilogue"
+    for expected, entries, dag, slots in (
+        (spec.prologue_digest, s.prologue_ops, pro, PrologueSlot),
+        (spec.epilogue_digest, s.epilogue_ops, epi, EpilogueSlot),
+    ):
+        digest = functor_digest(dag)
+        if registered and dag is None:
+            digest = expected
+        if expected and not entries:
+            return "digest_mismatch"
+        if (registered or expected) and digest != expected:
+            return "digest_mismatch"
+        for entry in entries:
+            if not digest and not entry.lstrip().startswith("["):
+                continue  # Legacy registered operation name.
+            try:
+                skeleton, slot, index, actual = decode_fused_slot(entry)
+                slot = slots(slot)
+            except ValueError:
+                return "digest_mismatch"
+            if actual != digest or (dag is not None and index >= len(dag.nodes)):
+                return "digest_mismatch"
+            if split and slots is EpilogueSlot and slot != EpilogueSlot.PartialF32Store:
+                return "split_k_epilogue"
+            if (skeleton == MainloopSkeleton.SplitK_Stage1) != split:
+                return "digest_mismatch"
+            if slot == EpilogueSlot.PartialF32Store:
+                if not split:
+                    return "digest_mismatch"
+                continue  # The referenced terminal operation runs in the reducer.
+            if dag is not None:
+                op = dag.nodes[index].op
+                if op not in _SLOT_OPS[slot]:
+                    return "digest_mismatch"
+                if op == FunctorOpKind.DUAL_SWIGLU and skeleton not in (
+                        MainloopSkeleton.DualAcc_PairedRHS, MainloopSkeleton.AsyncCoissue):
+                    return "digest_mismatch"
+    return None
+
+
+def verify_registered_functor_digests(spec: ContractionSpec, reg: RegisteredImplementation,
+                                      pro=None, epi=None) -> str | None:
+    if reg.spec_digest != spec.digest():
+        return "digest_mismatch"
+    return _check_slots(spec, reg.candidate.schedule, pro, epi, registered=True)
+
+
+def _dual_count(spec, epi):
+    paired = epi and any(node.op == FunctorOpKind.DUAL_SWIGLU for node in epi.nodes)
+    return 2 if spec.rhs_up_layout or paired else 1
+
+
+def _functor_allocations(spec, s, target, dual):
+    """Analytic VGPR, shared memory and accumulator counts before TMEM load chunks."""
+    threads = s.waves_tg * target.wave_size
+    lanes = 4 if (target.arch, s.family) == ("apple10", _MMA) else 1
+    elements = lanes * s.bm * s.bn
+    acc = _ceil(dual * elements, threads)
+    acc_regs = 0
+    regs = estimate_registers(s, spec, target)
+    regs -= _ceil((2 if spec.rhs_up_layout else 1) * elements, threads)
+    if target.arch.replace("_", "") in ("sm103", "sm103a") and s.family == _NAX:
+        # Only one fragment of a TMEM accumulator is live at a time.
+        regs += 16
+    elif target.arch == "gfx942" and s.family == _MMA:
+        acc_regs = acc
+    else:
+        regs += acc
+    lds = 0 if s.family == _VEC else 2 * (s.bm + dual * s.bn) * s.bk
+    if target.name == "l4_sm89" and dual == 2 and s.family == _MMA and s.bk == 32:
+        # Stage-2 paired L4 kernels use two stages with eight padding elements.
+        lds = 2 * 2 * (s.bm + dual * s.bn) * (s.bk + 8)
+        regs = {(64, 128, 4): 244, (128, 64, 8): 125}.get((s.bm, s.bn, s.waves_tg), regs)
+    return regs, _align(lds, target.sram_quantum), acc_regs
+
+
+def _functor_resources(spec, s, target, dual, report):
+    if report:
+        regs, lds, acc_regs = report.regs, report.lds_bytes, report.acc_regs
+    else:
+        regs, lds, acc_regs = _functor_allocations(spec, s, target, dual)
+    return compute_functor_residency(s, target, regs_per_thread=regs, lds_bytes=lds,
+                                      dual_acc=dual, compiler_report=report, acc_regs=acc_regs)
+
+
+def _numeric_fence_ok(pro, epi, hoist, loose):
+    for node in pro.nodes if pro else ():
+        if (node.op == FunctorOpKind.SCALE_AFFINE and (hoist or not loose)
+                and node.fence not in ("bf16_fence_np", "bf16_fence", "fp16_rne")):
+            return False
+    if loose:
+        return True
+    for node in epi.nodes if epi else ():
+        if node.op == FunctorOpKind.QUANT_INT8_TILE:
+            if not node.pre_quant_fence or node.fence not in (
+                    "", "rne", "fdiv.rn.f32", "pre_quant_rne_fdiv_rn", "fdiv_rn"):
+                return False
+        if node.op == FunctorOpKind.DUAL_SWIGLU and node.fence not in ("", "expf", "strict_expf", "fp32_expf"):
+            return False
+    return True
+
+
+def _valid_warp_count(s, warps_m, warps_n):
+    return (type(warps_m) is int and type(warps_n) is int and warps_m > 0 and warps_n > 0
+            and warps_m * warps_n == s.waves_tg)
+
+
+def check_functor_admissibility(
+    spec: ContractionSpec, s: ContractionSchedule, target: TargetResourceDescriptor, *,
+    pro: PrologueDAG | None = None, epi: EpilogueDAG | None = None, order=OrderPolicy.EXACT,
+    hw=None, report=None, cost=None, execution_scope="uniform", warps_m=None, warps_n=None,
+    fanout=1, store_materialized=False, uses_async_dma=None, rf_pass=True, specialized_sts=False,
+    has_fence_proxy_async=False, m_in=1, stages=2, sram_free_bytes=None, async_loss_us=0.,
+    r_valu_ops_us=None, is_matrix=True, fixed_rank=True, gamma_folded=False,
+    standalone_fence_removed=False, t_tokens=None,
+) -> str | None:
+    target = functor_target_overlay(target)
+    if reason := _check_slots(spec, s, pro, epi):
+        return reason
+    loose = order == OrderPolicy.BOUNDED and not spec.approx_firewall
+    if (not loose and (gamma_folded or standalone_fence_removed)
+            or not _numeric_fence_ok(pro, epi, s.hoist_zero_point, loose)):
+        return "numeric_fence"
+    if s.hoist_zero_point:
+        try:
+            spec._validate_hoist(s, order, spec.rhs_layout)
+        except ValueError:
+            return "numeric_fence"
+    if reason := check_mpp_execution_scope(target.arch, execution_scope, *s.physical_mn, is_matrix=is_matrix):
+        return reason
+    if s.dispatch_family not in target.eligible_families:
+        return "ineligible_family"
+    try:
+        spec.validate_schedule(s, order=order, arch=target.arch)
+    except ValueError as exc:
+        return str(exc)
+    warps_m = s.waves_tg if warps_m is None else warps_m
+    warps_n = 1 if warps_n is None else warps_n
+    if not _valid_warp_count(s, warps_m, warps_n):
+        return "warp_split"
+    dual = _dual_count(spec, epi)
+    res, reason = _functor_resources(spec, s, target, dual, report)
+    if reason:
+        return reason
+    if target.name == "l4_sm89" and spec.m >= 128 and res.waves_per_simd < 3:
+        return "occupancy"
+    if pro:
+        b_x = 4 if spec.lhs_dtype == "f32" else 2
+        staged = stages * (m_in * s.bm * b_x + dual * s.bn * 2) * s.bk
+        if sram_free_bytes is None:
+            used = report.lds_bytes if report else _functor_allocations(spec, s, target, dual)[1]
+            sram_free_bytes = target.sram_cap_bytes - used
+        b_tier, _ = tier_bandwidth_bytes_per_us(spec.m * spec.k * b_x, target)
+        baseline = _functor_resources(spec, s, target, dual, None)[0] if report else res
+        _, reason = classify_prologue_strategy(
+            pro, m=spec.m, n=spec.n, k=spec.k, bm=s.bm, bn=s.bn, split_k=s.split_k, b_x=b_x,
+            sram_free_bytes=sram_free_bytes,
+            fanout=fanout, store_materialized=store_materialized,
+            uses_async_dma=s.family != _VEC if uses_async_dma is None else uses_async_dma,
+            rf_pass=rf_pass, specialized_sts=specialized_sts, has_fence_proxy_async=has_fence_proxy_async,
+            stages_fit_cap=staged <= target.sram_cap_bytes,
+            has_residency_cliff=res.waves_per_simd < baseline.waves_per_simd,
+            issue_us=target.issue_us, drain_us=default_serial_drain_us(target, hw),
+            b_tier_bytes_us=b_tier, async_loss_us=async_loss_us,
+            r_valu_ops_us=(target.valu_tops_core * target.active_cores * 1e6
+                           if r_valu_ops_us is None else r_valu_ops_us))
+        if reason:
+            return reason
+    for node in epi.nodes if epi else ():
+        if node.op == FunctorOpKind.QUANT_INT8_TILE:
+            # Dense layouts use group_size=1 to denote no grouping.
+            group = spec.rhs_layout.group_size
+            if group == 1 and spec.rhs_layout.codec in (CodecKind.BF16, CodecKind.FP16):
+                group = None
+            reason = check_quant_legality(
+                node.group_size, bn=s.bn, n=spec.n, codec_group_size=group,
+                warps_m=warps_m, warps_n=warps_n,
+                pre_quant_fence=node.pre_quant_fence, loose=loose)
+        elif node.op == FunctorOpKind.SCATTER_ADD:
+            reason = check_scatter_legality(
+                node.scatter_mode, target_arch=target.arch, is_tpu=target.is_tpu, loose=loose,
+                t=spec.m if t_tokens is None else t_tokens, n=spec.n, top_k=node.top_k,
+                b_atomic=2 if node.scatter_mode == ScatterMode.ATOMIC_BF162 else 4,
+                l2_bytes=target.l2_bytes, fixed_rank=fixed_rank)
+        if reason:
+            return reason
+    if cost is not None and getattr(cost, "gain_us", cost) <= 0:
+        return "no_gain"
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class ScheduleCostEstimate:
     schedule_id: str
@@ -447,12 +781,195 @@ def _rhs_work(spec: ContractionSpec, target: TargetResourceDescriptor,
     return size, cycles
 
 
+@dataclass(frozen=True, slots=True)
+class FunctorGainBreakdown:
+    candidate_schedule: ContractionSchedule
+    waves_per_simd: int
+    eta_math: float
+    h_l2: float
+    b_tier_bytes_us: float
+    body0_us: float
+    bodyf_us: float
+    saved_us: float
+    stall_us: float
+    gain_us: float
+    reject_reason: str | None
+    n_bar: int = 0
+    epi_bytes: int = 0
+    saved_bytes: int = 0
+    fused_io_bytes: int = 0
+    saved_launches: int = 0
+    atomic_rmw_bytes: int = 0
+    extra_bytes: int = 0
+
+
+def _functor_body_us(spec, s, target, waves, dual, io_bytes):
+    """Price compulsory traffic and issued math with independent occupancy knees."""
+    active, chunk = spec.split_partition(s)
+    grid = _ceil(spec.m, s.bm) * _ceil(spec.n, s.bn) * active
+    q_tail = _align(grid, target.active_cores) / grid
+    depth = min(spec.k, chunk * spec.leaf_k)
+    tops = target.valu_tops_core if s.family == _VEC else target.matrix_tops_core
+    math = 2 * dual * grid * s.bm * s.bn * depth / (tops * target.active_cores * 1e6)
+    rhs, _ = _rhs_work(spec, target, spec.n, spec.k)
+    if dual == 2 and not spec.rhs_up_layout:
+        rhs *= 2
+    lhs = spec.m * spec.k * (4 if spec.lhs_dtype == "f32" else 2)
+    mem = (lhs + rhs + io_bytes) / (1000 * target.dram_gbs)
+    eta_mem = target.wave_bw_table[min(max(1, waves), max(target.wave_bw_table))]
+    return q_tail * max(math / eta_math(waves, target, s.family), mem / eta_mem)
+
+
+def score_functor_gain(
+    spec: ContractionSpec, s: ContractionSchedule, target: TargetResourceDescriptor, *,
+    base_schedule: ContractionSchedule | None = None, pro: PrologueDAG | None = None,
+    epi: EpilogueDAG | None = None, report: CompilerResourceReport | None = None,
+    base_report: CompilerResourceReport | None = None, order=OrderPolicy.EXACT, hw=None,
+    warps_m=None, warps_n=None, t_tokens=None, standalone_alu_us=None, fused_alu_us=None,
+    pipe_drain_us=None, serial_drain_us=None, **guards,
+) -> FunctorGainBreakdown:
+    """Compare a fused tile against the same unfused contraction and standalone work.
+
+    Time overrides are in microseconds. The baseline report describes the single
+    projection kernel, including when two such projections feed a paired kernel.
+    """
+    target = functor_target_overlay(target)
+    base = base_schedule or s
+    dual = _dual_count(spec, epi)
+    baseline, _ = _functor_resources(spec, base, target, 1, base_report)
+    res, _ = _functor_resources(spec, s, target, dual, report)
+    waves = res.waves_per_simd
+    eta = eta_math(waves, target, s.family)
+    m, n, k = spec.m, spec.n, spec.k
+    out_b = 4 if spec.epilogue.out_dtype == "f32" else 2
+    size = m * n * out_b
+    # Both paths produce exactly one terminal result. Charge eliminated
+    # intermediate writes/reads separately, so they never enter the body twice.
+    output = size
+    live = saved_bytes = launches = reads = alu_ops = duplicated_ops = 0
+    n_bar = epi_bytes = atomic = extra = 0
+    if pro and any(node.op == FunctorOpKind.SCALE_AFFINE for node in pro.nodes):
+        dma = guards.get("uses_async_dma")
+        if dma is None:
+            dma = s.family != _VEC
+        if (m <= 64 and not guards.get("store_materialized")
+                and not (dma and guards.get("fanout", 1) > 1)):
+            live += m * k * (4 if spec.lhs_dtype == "f32" else 2)
+            saved_bytes += 2 * live
+            launches += 1
+            alu_ops += 2 * m * k
+            duplicated_ops += 2 * m * k * (_ceil(n, s.bn) * s.split_k - 1)
+    # Stage one only writes FP32 partials. Terminal work remains in the reducer.
+    terminal = epi.nodes if epi and s.split_k == 1 else ()
+    for i, node in enumerate(terminal):
+        if node.op == FunctorOpKind.INPUT:
+            continue
+        launches += 1
+        if node.op == FunctorOpKind.LINEAR_COMB:
+            aux = sum(size if terminal[i - 1 - d].coord == "MN" else n * out_b for d in node.args[1:])
+            reads += aux
+            live += size
+            saved_bytes += 2 * size + aux
+            alu_ops += m * n * max(1, len(node.args) - 1)
+        elif node.op == FunctorOpKind.DUAL_SWIGLU:
+            live += 3 * size
+            saved_bytes += 4 * size
+            alu_ops += 6 * m * n
+        elif node.op == FunctorOpKind.QUANT_INT8_TILE:
+            live += size
+            saved_bytes += 2 * size
+            output = m * n + m * (n // node.group_size) * 4
+            alu_ops += 5 * m * n
+            # Counterfactual SMEM reduction for a split group. This remains
+            # ineligible for WarpQuant even when its estimated gain is positive.
+            if (_valid_warp_count(s, warps_m, warps_n) and warps_n > 1
+                    and (s.bn // warps_n) % node.group_size):
+                n_bar += 2
+                epi_bytes += 2 * s.bm * warps_n * 4
+        elif node.op == FunctorOpKind.SCATTER_ADD:
+            t = m if t_tokens is None else t_tokens
+            mode = node.scatter_mode
+            traffic, passes = scatter_traffic_bytes(mode, t=t, n=n, top_k=node.top_k, out_elem_bytes=out_b)
+            extra += traffic
+            launches -= passes
+            live += size
+            saved_bytes += 2 * size
+            output = t * n * out_b
+            if mode != ScatterMode.EXCLUSIVE_GATHER:
+                # The atomic RMW or the cast produces the terminal output.
+                atomic += 2 * node.top_k * t * n * (2 if mode == ScatterMode.ATOMIC_BF162 else 4)
+                saved_bytes += output
+                output = 0
+            alu_ops += m * n
+
+    bw, h = tier_bandwidth_bytes_per_us(live, target)
+    drain = default_serial_drain_us(target, hw) if serial_drain_us is None else serial_drain_us
+    rate = guards.get("r_valu_ops_us") or target.valu_tops_core * target.active_cores * 1e6
+    if s.split_k > 1 and not launches:
+        standalone_alu_us = fused_alu_us = 0.
+    if standalone_alu_us is None:
+        standalone_alu_us = alu_ops / rate
+    if fused_alu_us is None:
+        fused_alu_us = (alu_ops + duplicated_ops) / rate + guards.get("async_loss_us", 0.)
+    saved = launches * (target.issue_us + drain) + max(saved_bytes / bw, standalone_alu_us)
+    body0 = _functor_body_us(spec, base, target, baseline.waves_per_simd, dual, output)
+    bodyf = _functor_body_us(spec, s, target, waves, dual, output + reads)
+    if s.split_k > 1:
+        bodyf += 2 * spec.workspace_bytes(s) / (1000 * target.dram_gbs) + target.issue_us + drain
+    # Auxiliary passes and atomic service cannot hide under matrix issue.
+    bodyf += extra / bw + atomic / (1000 * target.l2_gbs)
+    ctas = _ceil(m, s.bm) * _ceil(n, s.bn) * spec.split_partition(s)[0]
+    b_lds = target.lds_gbs * 1000 / target.active_cores
+    if pipe_drain_us is None:
+        # Stage-2 L4 split row-max exposed ~24 us across five rounds of two barriers.
+        pipe_drain_us = 2.4 if target.name == "l4_sm89" else target.bar_us
+    phi = (coissue_overlap_phi(target, spec.epilogue.out_dtype)
+           if s.coissue_mode == CoissueMode.SAME_TG_SIMT_EPILOGUE else 0.)
+    stall = _ceil(ctas, target.active_cores) * (n_bar * pipe_drain_us + epi_bytes / b_lds)
+    stall += (1 - phi) * fused_alu_us
+    gain = body0 + saved - bodyf - stall
+    reason = check_functor_admissibility(
+        spec, s, target, pro=pro, epi=epi, order=order, hw=hw, report=report, cost=gain,
+        warps_m=warps_m, warps_n=warps_n, t_tokens=t_tokens, **guards)
+    if reason == "warp_split" and n_bar and gain <= 0:
+        reason = "no_gain"
+    return FunctorGainBreakdown(s, waves, eta, h, bw, body0, bodyf, saved, stall, gain, reason,
+                                n_bar, epi_bytes, saved_bytes, output + reads, launches, atomic, extra)
+
+
+def select_rebalanced_schedule(
+    spec: ContractionSpec, base_schedule: ContractionSchedule, target: TargetResourceDescriptor, *,
+    pro: PrologueDAG | None = None, epi: EpilogueDAG | None = None,
+    reports: dict[tuple[int, int, int], CompilerResourceReport] | None = None,
+    report: CompilerResourceReport | None = None, **options,
+) -> tuple[FunctorGainBreakdown | None, tuple[FunctorGainBreakdown, ...]]:
+    """Compare both aspects independently. A single report covers only the original
+    tile. Per-tile reports are keyed by (BM, BN, waves_tg) and take precedence.
+    """
+    s = base_schedule
+    tiles = [(s.bm, s.bn, s.waves_tg), (2 * s.bm, s.bn // 2, 2 * s.waves_tg)]
+    scored = []
+    for bm, bn, waves in tiles:
+        if (bn < 8 or any(x & (x - 1) for x in (bm, bn, waves))
+                or waves * target.wave_size > target.max_threads_tg):
+            continue
+        candidate = replace(s, bm=bm, bn=bn, waves_tg=waves)
+        evidence = (reports or {}).get((bm, bn, waves), report if candidate == s else None)
+        scored.append(score_functor_gain(spec, candidate, target, base_schedule=s, pro=pro, epi=epi,
+                                         report=evidence, **options))
+    winner = max((b for b in scored if b.reject_reason is None), key=lambda b: b.gain_us, default=None)
+    return winner, tuple(scored)
+
+
 def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
               target: TargetResourceDescriptor, strict: bool, numerics_id: str | None = None, *,
               registered: RegisteredImplementation | None = None,
               split_overlay: SplitCostOverlay | None = None, working_set_bytes: float = 0.
               ) -> ScheduleCostEstimate:
     s, report = candidate.schedule, candidate.compiler_report
+    fused = bool(spec.prologue_digest or spec.epilogue_digest)
+    if fused:
+        target = functor_target_overlay(target)
     family = s.dispatch_family
     vector = family == _VEC and s.stage_b == "reg"
     dual = 2 if spec.epilogue.kind == EpilogueKind.DUAL_SWIGLU else 1
@@ -466,8 +983,18 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
     staged = 0 if vector else 2 * (s.bm + dual * s.bn) * s.bk
     regs = report.regs if report else estimate_registers(s, spec, target)
     lds = report.lds_bytes if report else _align(staged, target.sram_quantum)
+    acc_regs = None
+    if fused and report is None:
+        regs, lds, acc_regs = _functor_allocations(spec, s, target, dual)
     overflow = max(0, regs - target.max_regs)
     reason = s.dispatch_rejection
+    if fused and registered is None:
+        reason = "unregistered_functor"
+    elif registered is not None:
+        if registered.target_name != target.name or registered.candidate.schedule_id != candidate.schedule_id:
+            reason = "digest_mismatch"
+        else:
+            reason = verify_registered_functor_digests(spec, registered) or reason
     plan = candidate.pipeline_plan
     if plan is not None:
         numerics_id = numerics_id or spec.digest()
@@ -494,7 +1021,7 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
         if report:
             report = replace(report, lds_bytes=lds)
     if report and not reason:
-        reason = check_compiler_report(report, target)[1]
+        reason = check_compiler_report(report, target, family=family)[1]
     if not reason:
         if strict and (not candidate.strict_ulp_safe or s.hoist_zero_point):
             reason = "strict_ulp_required"
@@ -506,8 +1033,21 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
             reason = "lds_exceeds_sram_cap"
         elif registered is None and (family != _VEC or s.cache_policy != "default"):
             reason = native_rejection(spec, s, target.arch)
-    occupancy = compute_residency(s, target, regs_per_thread=regs, lds_bytes=lds,
-                                  variant_tag=candidate.variant_tag, compiler_report=report)
+    if fused:
+        # Remove any device reservation already included in the pipeline total
+        # before packing kernel allocations into the remaining per-core pool.
+        kernel_lds = lds - min(plan.reservation_bytes, target.reserved_sram_bytes) if plan else lds
+        kernel_report = replace(report, lds_bytes=kernel_lds) if report and plan else report
+        occupancy, failure = compute_functor_residency(
+            s, target, regs_per_thread=regs, lds_bytes=kernel_lds, dual_acc=dual, acc_regs=acc_regs,
+            variant_tag=candidate.variant_tag, compiler_report=kernel_report)
+        if failure and not reason:
+            reason = failure
+        if not reason and target.name == "l4_sm89" and spec.m >= 128 and occupancy.waves_per_simd < 3:
+            reason = "occupancy"
+    else:
+        occupancy = compute_residency(s, target, regs_per_thread=regs, lds_bytes=lds,
+                                      variant_tag=candidate.variant_tag, compiler_report=report)
     resident = occupancy.resident_tgs_core
     if not resident and not reason:
         reason = "zero_residency"
@@ -726,6 +1266,17 @@ def m_bucket(m: int) -> int:
     return m
 
 
+def _cache_payload(obj):
+    """Preserve legacy report identities, including reports nested in registrations."""
+    def fields(items):
+        data = dict(items)
+        if data.get("tmem_cols") == 0:
+            del data["tmem_cols"]
+        return data
+
+    return asdict(obj, dict_factory=fields)
+
+
 def build_cache_key(spec: ContractionSpec, target: TargetResourceDescriptor, *,
                     split_policy: str = "default_1248", toolchain_id: str | None = None,
                     atom_digest: str = "", pipeline_digest: str = "",
@@ -745,7 +1296,7 @@ def build_cache_key(spec: ContractionSpec, target: TargetResourceDescriptor, *,
     if split_overlay:
         payload["split_overlay"] = asdict(split_overlay)
     if target.registered_implementations:
-        payload["implementations"] = sorted(_digest(asdict(r)) for r in target.registered_implementations)
+        payload["implementations"] = sorted(_digest(_cache_payload(r)) for r in target.registered_implementations)
     return _digest(payload), payload
 
 
@@ -1035,11 +1586,11 @@ def autotune_contraction(spec: ContractionSpec, target: TargetResourceDescriptor
         pipeline_digest=_search_digest(pipeline_digest(c.pipeline_plan) if c.pipeline_plan else ""
                                        for c in candidates or ()))
     search_id = _digest(dict(
-        target=asdict(target),
+        target=_cache_payload(target),
         candidates=None if candidates is None else sorted({
-            _digest(dict(id=c.schedule_id, report=asdict(c.compiler_report) if c.compiler_report else None))
+            _digest(dict(id=c.schedule_id, report=_cache_payload(c.compiler_report) if c.compiler_report else None))
             for c in candidates}),
-        reports={k: asdict(v) for k, v in (compiler_reports or {}).items()}))
+        reports={k: _cache_payload(v) for k, v in (compiler_reports or {}).items()}))
     record, source = cache._lookup(key, strict)
     if record and record.get("search_id") == search_id and record["coverage"] == "complete":
         hit = _restore(record, spec, target, strict, candidates, compiler_reports, split_overlay=split_overlay)
@@ -1184,6 +1735,9 @@ def _envelope_point(spec, target, roofline, candidates, receipts, split_overlay,
         if key in rejected:
             continue
         registration = registrations.get(key)
+        if registration is None and (spec.prologue_digest or spec.epilogue_digest):
+            rejected[key] = "unregistered_functor"
+            continue
         receipt = measured.get(key)
         reports = {report for report in (
             c.compiler_report, registration.candidate.compiler_report if registration else None,
