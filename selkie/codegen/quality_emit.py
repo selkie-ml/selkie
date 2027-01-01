@@ -9,7 +9,8 @@ from textwrap import indent
 import numpy as np
 
 from ..core_ir.quality_epilogue import (
-    MAX_RES_FP32_CHUNK, MAX_RES_FP32_SCRATCH_BYTES, PrecisionContract, R1TopKEpilogueSpec,
+    MAX_RES_FP32_CHUNK, MAX_RES_FP32_SCRATCH_BYTES, PrecisionContract, RISK_GATE_MASKS,
+    RISK_GATE_MODES, R1TopKEpilogueSpec,
 )
 from ..quality_uplift import EpilogueAttrs, expand_paired_scales, kv_fwht_b64
 from ..rope import RoPESpec
@@ -243,37 +244,185 @@ def _r1_pallas_vmem_bytes(top_k: int, hidden_dim: int, group_size: int) -> tuple
     return k_tile, bytes_used
 
 
+def _kernel_2d(backend, name, args, body):
+    """Emit a fixed-grid 2D kernel (grid=(top_k, B), block=(32, 1, 1)) with Metal buffer bindings."""
+    if backend == "msl":
+        params = []
+        for i, arg in enumerate(args):
+            decl = "device " + arg if "*" in arg else "constant " + arg.replace("unsigned int ", "unsigned int& ")
+            params.append(f"{decl} [[buffer({i})]]")
+        params.append("uint2 gid [[threadgroup_position_in_grid]]")
+        params.append("unsigned int lane [[thread_index_in_simdgroup]]")
+        signature = "kernel void"
+    else:
+        signature = 'extern "C" __global__ void'
+        params = args
+        body = "const unsigned int k = blockIdx.x;\nconst unsigned int t = blockIdx.y;\nconst unsigned int lane = threadIdx.x;\n" + body
+    arguments = ",\n    ".join(params)
+    if backend == "msl":
+        body = "const unsigned int k = gid.x;\nconst unsigned int t = gid.y;\n" + body
+    return f"{signature} {name}(\n    {arguments}) {{\n{indent(body, '    ')}\n}}\n"
+
+
+def emit_r1_forced_token_guard(target, *, hidden_dim=4096, group_size=64) -> str:
+    """Emit a NaN-safe forced-token (risk==00) bypass guard kernel.
+
+    Guards greedy lm_head bypass with isfinite(rstd[t]) and optional 1-row Q8_G64
+    dot(h_t, W_lm_q8[forced_id]) (4,224 B at D=4096, G=64) so NaNs are never swallowed.
+    """
+    target_spec = _resolve(target)
+    backend = target_spec.backend
+    if type(group_size) is not int or group_size != 64:
+        raise ValueError("Q8_G64 requires group_size=64")
+    if type(hidden_dim) is not int or hidden_dim <= 0 or hidden_dim > 0xFFFFFFFF or hidden_dim % group_size:
+        raise ValueError("hidden_dim must be a positive 32-bit multiple of group_size")
+    groups = hidden_dim // group_size
+    if backend == "pallas":
+        return f"""# NaN-safe guard for DFA-forced (risk==00) greedy lm_head bypass.
+def r1_greedy_forced_bypass_guard(h, rstd, W_lm_q8, scales_f16, dfa_risk_bits, forced_ids, *, verify_row_dot=False):
+    def _one(h_row, rstd_val, risk_val, fid):
+        def _check(_):
+            finite_rstd = jnp.isfinite(rstd_val) & (rstd_val > 0)
+            finite_h = jnp.all(jnp.isfinite(h_row))
+            if verify_row_dot:
+                safe_fid = jnp.where((fid >= 0) & (fid < W_lm_q8.shape[0]), fid, 0)
+                w = W_lm_q8[safe_fid].astype(jnp.float32).reshape(({groups}, 64))
+                w = w * scales_f16[safe_fid].astype(jnp.float32)[:, None]
+                dot = jnp.sum(w.reshape(({hidden_dim},)) * h_row.astype(jnp.float32), dtype=jnp.float32)
+                valid_fid = (fid >= 0) & (fid < W_lm_q8.shape[0])
+                return ~(finite_rstd & finite_h & valid_fid & jnp.isfinite(dot))
+            return ~(finite_rstd & finite_h)
+        return jax.lax.cond((risk_val & 3) == 0, _check, lambda _: jnp.bool_(False), operand=None)
+    return jax.lax.map(lambda args: _one(*args), (h, rstd, dfa_risk_bits, forced_ids)).astype(jnp.uint8)
+"""
+    byte, half = ("char", "half") if backend == "msl" else ("signed char", "__half")
+    u64 = _U64[backend]
+    shfl = ("simd_shuffle_down(acc, offset)" if backend == "msl"
+            else "__shfl_down(acc, offset, 32)" if backend == "hip"
+            else "__shfl_down_sync(0xffffffffu, acc, offset)")
+    shfl_bad = ("simd_shuffle_down(bad_h, offset)" if backend == "msl"
+                else "__shfl_down(bad_h, offset, 32)" if backend == "hip"
+                else "__shfl_down_sync(0xffffffffu, bad_h, offset)")
+    return _kernel_2d(
+        backend,
+        "r1_greedy_forced_bypass_guard",
+        ("const float* h", "const float* rstd", f"const {byte}* W_lm_q8",
+         f"const {half}* scales_f16", "const unsigned char* dfa_risk_bits",
+         "const unsigned int* forced_ids", "unsigned char* fallback_flags",
+         "unsigned int tokens", "unsigned int vocab_size",
+         "unsigned int verify_row_dot"),
+        f"""// Fixed grid (1, B), blockDim.x=32; sets fallback_flags[t]=1 on any non-finite rstd, h, or row dot.
+(void)k;
+if (t >= tokens) return;
+const unsigned int raw = (dfa_risk_bits != nullptr) ? static_cast<unsigned int>(dfa_risk_bits[t]) : 3u;
+if ((raw & 3u) != 0u || raw > 7u) {{
+    if (lane == 0u) fallback_flags[t] = 0u;
+    return;
+}}
+if (!isfinite(rstd[t]) || rstd[t] <= 0.0f) {{
+    if (lane == 0u) fallback_flags[t] = 1u;
+    return;
+}}
+const {u64} h_row = static_cast<{u64}>(t) * {hidden_dim}ull;
+float bad_h = 0.0f;
+if (verify_row_dot == 0u) {{
+    // Always verify hidden state h[t] is finite so NaN/+-Inf can NEVER be swallowed.
+    for (unsigned int g = 0; g < {groups}u; ++g) {{
+        const {u64} d0 = static_cast<{u64}>(g) * 64ull + lane;
+        const {u64} d1 = d0 + 32ull;
+        if (!isfinite(h[h_row + d0]) || !isfinite(h[h_row + d1])) bad_h = 1.0f;
+    }}
+    for (int offset = 16; offset > 0; offset >>= 1) {{
+        bad_h += {shfl_bad};
+    }}
+    if (lane == 0u) fallback_flags[t] = (bad_h != 0.0f) ? 1u : 0u;
+    return;
+}}
+const unsigned int id = forced_ids[t];
+if (id >= vocab_size) {{
+    if (lane == 0u) fallback_flags[t] = 1u;
+    return;
+}}
+const {u64} w_row = static_cast<{u64}>(id) * {hidden_dim}ull;
+const {u64} s_row = static_cast<{u64}>(id) * {groups}ull;
+float acc = 0.0f;
+for (unsigned int g = 0; g < {groups}u; ++g) {{
+    const float scale = selkie_f16_to_f32(scales_f16[s_row + g]);
+    const {u64} d0 = static_cast<{u64}>(g) * 64ull + lane;
+    const {u64} d1 = d0 + 32ull;
+    const float h0 = h[h_row + d0];
+    const float h1 = h[h_row + d1];
+    if (!isfinite(h0) || !isfinite(h1)) bad_h = 1.0f;
+    acc += h0 * (static_cast<float>(W_lm_q8[w_row + d0]) * scale);
+    acc += h1 * (static_cast<float>(W_lm_q8[w_row + d1]) * scale);
+}}
+for (int offset = 16; offset > 0; offset >>= 1) {{
+    acc += {shfl};
+    bad_h += {shfl_bad};
+}}
+if (lane == 0u) fallback_flags[t] = (bad_h == 0.0f && isfinite(acc)) ? 0u : 1u;""",
+    )
+
+
 def emit_r1_topk_lmhead_q8(target, *, top_k=8, hidden_dim=4096, group_size=64,
-                          mode="overwrite_q8", vocab_size=151936) -> str:
-    """Consume unique candidate IDs produced by the stage-one Q4 scan."""
+                          mode="overwrite_q8", vocab_size=151936,
+                          risk_gate_mode="always", dfa_sha256=None) -> str:
+    """Emit fixed-grid (top_k, B) 100% HBM R1_topK_lmhead_q8 with uniform per-lane risk gating.
+
+    Consumes unique candidate IDs selected strictly *after* DFA masking.
+    Zero dynamic cudaMemcpyAsync, zero pinned-host hot-4K fallback (CUDA Graph safe).
+    """
     target_spec = _resolve(target)
     backend = target_spec.backend
     spec = R1TopKEpilogueSpec(top_k=top_k, hidden_dim=hidden_dim, group_size=group_size,
-                              mode=mode, vocab_size=vocab_size)
+                              mode=mode, vocab_size=vocab_size,
+                              risk_gate_mode=risk_gate_mode, dfa_sha256=dfa_sha256)
     groups = hidden_dim // group_size
     delta = mode == "delta_q8"
     weights = "delta_W_lm_q8" if delta else "W_lm_q8"
-    note = (f"Stage 1 Q4 scan supplies {top_k} unique topk_ids (logit descending, id ascending). "
-            f"Stage 2 Q8_G64 {mode}, read_bytes={spec.topk_read_bytes} per token, stateless.")
+    risk_mask = spec.risk_mask
+    note = (f"Post-DFA-mask Q4 scan supplies {top_k} unique topk_ids (logit descending, id ascending). "
+            f"Stage 2 Q8_G64 {mode}, read_bytes={spec.topk_read_bytes} per token, stateless, "
+            f"risk_gate_mode={spec.risk_gate_mode} (mask=0x{risk_mask:x}), "
+            f"resident_bytes={spec.separate_q8_resident_bytes}.")
     if backend == "pallas":
         k_tile, vmem_bytes = _r1_pallas_vmem_bytes(top_k, hidden_dim, group_size)
         target_spec.check_vmem(vmem_bytes)
         d_pad = _pallas_align(hidden_dim, 128)
         update = "add" if delta else "set"
+        if spec.risk_gate_mode == "always":
+            dispatch = """    if h.ndim == 1:
+        return _one_token(h, logits, topk_ids)
+    return jax.vmap(_one_token)(h, logits, topk_ids)"""
+        else:
+            dispatch = f"""    def _gated_token(args):
+        h_row, logit_row, ids_row, raw_val = args
+        force_active = (raw_val & 4) != 0
+        safe_risk = jnp.where((raw_val >= 0) & (raw_val <= 7), raw_val & 3, 3)
+        active = force_active | ((({risk_mask} >> safe_risk) & 1) != 0)
+        return jax.lax.cond(active, lambda _: _one_token(h_row, logit_row, ids_row), lambda _: logit_row, operand=None)
+    if h.ndim == 1:
+        return _gated_token((h, logits, topk_ids, jnp.asarray(3 if dfa_risk_bits is None else dfa_risk_bits, jnp.int32)))
+    risks = jnp.full((h.shape[0],), 3, jnp.int32) if dfa_risk_bits is None else dfa_risk_bits.astype(jnp.int32)
+    return jax.lax.map(_gated_token, (h, logits, topk_ids, risks))"""
+        sig_risk = "" if spec.risk_gate_mode == "always" else ", dfa_risk_bits=None"
         return f"""# {note}
 # Supports unbatched [D]/[V]/[K] and batched [B, D]/[B, V]/[B, K]; k_tile={k_tile}, vmem_bytes={vmem_bytes}.
-def r1_topk_lmhead_q8(h, logits, topk_ids, {weights}, scales_f16, *, interpret=False):
+def r1_topk_lmhead_q8(h, logits, topk_ids, {weights}, scales_f16{sig_risk}, *, interpret=False):
     def _one_token(h_row, logit_row, ids_row):
         def dot_tile(x_ref, w_ref, s_ref, out_ref):
             w = w_ref[...].astype(jnp.float32).reshape((-1, {groups}, 64))
             w = w * s_ref[...].astype(jnp.float32)[..., None]
             products = w.reshape((-1, {hidden_dim})) * x_ref[...].astype(jnp.float32)
             out_ref[...] = jnp.sum(products, axis=-1, dtype=jnp.float32)
+        vocab = logit_row.shape[0]
+        valid_ids = (ids_row >= 0) & (ids_row < vocab)
+        safe_ids = jnp.where(valid_ids, ids_row, 0)
         scores_parts = []
         for start in range(0, {top_k}, {k_tile}):
             stop = min(start + {k_tile}, {top_k})
             tile_k = stop - start
-            tile_ids = ids_row[start:stop]
+            tile_ids = safe_ids[start:stop]
             # Pad vector length to TPU {d_pad} alignment when lowering via BlockSpec.
             dot = pl.pallas_call(
                 dot_tile,
@@ -282,37 +431,55 @@ def r1_topk_lmhead_q8(h, logits, topk_ids, {weights}, scales_f16, *, interpret=F
             )
             scores_parts.append(dot(h_row, {weights}[tile_ids], scales_f16[tile_ids]))
         scores = jnp.concatenate(scores_parts, axis=0) if len(scores_parts) > 1 else scores_parts[0]
-        return logit_row.at[ids_row].{update}(scores)
-    if h.ndim == 1:
-        return _one_token(h, logits, topk_ids)
-    return jax.vmap(_one_token)(h, logits, topk_ids)
+        def _scatter(i, acc):
+            ok = valid_ids[i]
+            idx = safe_ids[i]
+            val = scores[i]
+            return jax.lax.cond(ok, lambda r: r.at[idx].{update}(val), lambda r: r, acc)
+        return jax.lax.fori_loop(0, {top_k}, _scatter, logit_row)
+{dispatch}
 """
+    if hidden_dim > 0xFFFFFFFF:
+        raise ValueError("hidden_dim exceeds 32-bit bound")
     byte, half = ("char", "half") if backend == "msl" else ("signed char", "__half")
     u64 = _U64[backend]
     update = "+=" if delta else "="
-    return _kernel(backend, "r1_topk_lmhead_q8",
-                   ("const float* h", "float* logits", "const unsigned int* topk_ids",
-                    f"const {byte}* {weights}", f"const {half}* scales_f16",
-                    "unsigned int tokens", "unsigned int vocab_size"),
-                   f"""// {note}
+    shfl = ("simd_shuffle_down(acc, offset)" if backend == "msl"
+            else "__shfl_down(acc, offset, 32)" if backend == "hip"
+            else "__shfl_down_sync(0xffffffffu, acc, offset)")
+    return _kernel_2d(backend, "r1_topk_lmhead_q8",
+                      ("const float* h", "float* logits", "const unsigned int* topk_ids",
+                       f"const {byte}* {weights}", f"const {half}* scales_f16",
+                       "unsigned int tokens", "unsigned int vocab_size",
+                       "const unsigned char* dfa_risk_bits"),
+                      f"""// {note}
+// Fixed grid ({top_k}, B), blockDim.x=32 (1 warp per candidate, 0 shared mem, 0 spills).
+// dfa_risk_bits[t] bit 0..1: risk class (0..3); bit 2 (0x4): force-active override (logprobs/sampling/spec/guard fallback).
 // All flattened pointer offsets widened to 64-bit unsigned to prevent 32-bit wrap.
-const unsigned int t = i / {top_k}u;
-if (t >= tokens) return;
-const unsigned int id = topk_ids[i];
+if (k >= {top_k}u || t >= tokens) return;
+const unsigned int raw = (dfa_risk_bits != nullptr) ? static_cast<unsigned int>(dfa_risk_bits[t]) : 3u;
+const bool force_active = (raw & 4u) != 0u;
+const unsigned int risk = (raw <= 7u) ? (raw & 3u) : 3u;
+if (!force_active && ((({risk_mask}u >> risk) & 1u) == 0u)) return;
+const unsigned int id = topk_ids[static_cast<{u64}>(t) * {top_k}ull + k];
 if (id >= vocab_size) return;
 const {u64} w_row = static_cast<{u64}>(id) * {hidden_dim}ull;
 const {u64} s_row = static_cast<{u64}>(id) * {groups}ull;
 const {u64} h_row = static_cast<{u64}>(t) * {hidden_dim}ull;
-float dot = 0.0f;
+float acc = 0.0f;
 for (unsigned int g = 0; g < {groups}u; ++g) {{
     const float scale = selkie_f16_to_f32(scales_f16[s_row + g]);
-    for (unsigned int j = 0; j < 64u; ++j) {{
-        const unsigned int d = g * 64u + j;
-        const float w = float({weights}[w_row + d]) * scale;
-        dot += h[h_row + d] * w;
-    }}
+    const {u64} d0 = static_cast<{u64}>(g) * 64ull + lane;
+    const {u64} d1 = d0 + 32ull;
+    acc += h[h_row + d0] * (static_cast<float>({weights}[w_row + d0]) * scale);
+    acc += h[h_row + d1] * (static_cast<float>({weights}[w_row + d1]) * scale);
 }}
-logits[static_cast<{u64}>(t) * static_cast<{u64}>(vocab_size) + id] {update} dot;""")
+for (int offset = 16; offset > 0; offset >>= 1) {{
+    acc += {shfl};
+}}
+if (lane == 0u) {{
+    logits[static_cast<{u64}>(t) * static_cast<{u64}>(vocab_size) + id] {update} acc;
+}}""")
 
 
 def emit_quality_epilogues(target, attrs: EpilogueAttrs, *, hidden_dim=4096, head_dim=128,
@@ -349,7 +516,12 @@ def emit_quality_epilogues(target, attrs: EpilogueAttrs, *, hidden_dim=4096, hea
         snippets["r1_topk_lmhead_q8"] = emit_r1_topk_lmhead_q8(
             target, top_k=r1_topk.top_k, hidden_dim=hidden_dim,
             group_size=r1_topk.group_size, mode=r1_topk.mode,
-            vocab_size=r1_topk.vocab_size)
+            vocab_size=r1_topk.vocab_size,
+            risk_gate_mode=r1_topk.risk_gate_mode,
+            dfa_sha256=r1_topk.dfa_sha256)
+        if r1_topk.risk_gate_mode != "always":
+            snippets["r1_greedy_forced_bypass_guard"] = emit_r1_forced_token_guard(
+                target, hidden_dim=hidden_dim, group_size=r1_topk.group_size)
         if target.backend == "pallas":
             _, r1_vmem = _r1_pallas_vmem_bytes(r1_topk.top_k, hidden_dim, r1_topk.group_size)
             vmem_bytes = max(vmem_bytes, r1_vmem)
@@ -368,6 +540,10 @@ def emit_quality_epilogues(target, attrs: EpilogueAttrs, *, hidden_dim=4096, hea
     metadata = dict(**asdict(attrs), **router_meta, flash_attn_vgpr_delta=0,
                     scratch_bytes=_scratch(chunk, hidden_dim),
                     r1_topk_read_bytes=r1_topk.topk_read_bytes if r1_topk else 0,
+                    r1_separate_resident_bytes=r1_topk.separate_q8_resident_bytes if r1_topk else 0,
+                    risk_gate_mode=r1_topk.risk_gate_mode if r1_topk else "always",
+                    risk_mask=r1_topk.risk_mask if r1_topk else RISK_GATE_MASKS["always"],
+                    dfa_sha256=r1_topk.dfa_sha256 if r1_topk else None,
                     kv_mode="paired_smooth" if attrs.q_rope_mul_s else attrs.k_pack_op,
                     epilogue_ops=tuple(snippets), vmem_bytes=vmem_bytes)
     identity = (asdict(target), metadata, asdict(r1_topk) if r1_topk else None, rope, source)
@@ -458,13 +634,26 @@ def ref_k_pack_kv_fwht_b64(k: np.ndarray) -> np.ndarray:
 
 
 def ref_r1_topk_lmhead_q8(h_f32, q4_logits_f32, w_lm_q8_int8, w_lm_q8_scales_f16, *,
-                          top_k=8, group_size=64, mode="overwrite_q8"
+                          top_k=8, group_size=64, mode="overwrite_q8",
+                          dfa_legal_mask=None,
+                          dfa_risk_bits=None,
+                          risk_gate_mode="always",
+                          dfa_sha256=None,
+                          rstd_f32=None,
+                          forced_token_ids=None,
+                          return_logprobs=False,
+                          temperature_sampling=False,
+                          spec_verify=False
                           ) -> tuple[np.ndarray, np.ndarray, int]:
-    """Refine exactly K rows per token using a fixed FP32 reduction along D.
+    """Refine up to K post-DFA-mask candidate rows per token using FP32 reduction along D.
 
-    Note: NumPy pairwise FP32 sum may differ from sequential scalar FP32 loops on
-    catastrophic cancellation inputs; use documented FP32 tolerance when comparing
-    against scalar device reductions.
+    - Enforces DFA-before-R1 ordering: when dfa_legal_mask is supplied, illegal tokens
+      are masked out strictly *before* selecting top_k candidates (never mixing Q8 and Q4
+      scales across unconstrained vs constrained top-K). Untouched logits stay bit-exact.
+    - When dfa_risk_bits is supplied, risk_gate_mode gates each lane uniformly via
+      ((risk_mask >> risk_bits[t]) & 1).
+    - On DFA-forced (risk==00) bypassed lanes in greedy mode, guards against silently
+      swallowing NaNs via isfinite(rstd[t]) or a 1-row Q8_G64 dot check.
     """
     h = np.asarray(h_f32, dtype=np.float32)
     logits = np.asarray(q4_logits_f32, dtype=np.float32)
@@ -472,21 +661,125 @@ def ref_r1_topk_lmhead_q8(h_f32, q4_logits_f32, w_lm_q8_int8, w_lm_q8_scales_f16
     if h.ndim not in (1, 2) or logits.shape[:-1] != h.shape[:-1] or logits.ndim != h.ndim:
         raise ValueError("expected h and logits shaped [D], [V] or [T, D], [T, V]")
     d, vocab = h.shape[-1], logits.shape[-1]
+    if risk_gate_mode not in RISK_GATE_MODES:
+        raise ValueError(f"risk_gate_mode must be one of {sorted(RISK_GATE_MODES)}")
     spec = R1TopKEpilogueSpec(top_k=top_k, group_size=group_size, hidden_dim=d,
-                              vocab_size=vocab, mode=mode)
+                              vocab_size=vocab, mode=mode,
+                              risk_gate_mode=risk_gate_mode, dfa_sha256=dfa_sha256)
     if weights.shape != (vocab, d) or weights.dtype != np.int8:
         raise ValueError("expected int8 weights [V, D]")
     if scales.shape != (vocab, d // group_size) or scales.dtype != np.float16:
         raise ValueError("expected float16 scales [V, D // group_size]")
+    batch_shape = h.shape[:-1]
+    n_tok = 1 if h.ndim == 1 else h.shape[0]
+    if dfa_legal_mask is not None:
+        legal_arr = np.asarray(dfa_legal_mask, dtype=bool)
+        if legal_arr.shape != logits.shape:
+            raise ValueError("dfa_legal_mask shape must match logits")
+        legal_2d = np.atleast_2d(legal_arr)
+    else:
+        legal_2d = None
+    if dfa_risk_bits is not None:
+        risk_arr = np.asarray(dfa_risk_bits)
+        if risk_arr.shape != batch_shape or risk_arr.dtype.kind not in "iu":
+            raise ValueError("dfa_risk_bits must be integer array matching batch shape")
+        risk_1d = np.atleast_1d(risk_arr).astype(np.int64)
+        if np.any((risk_1d < 0) | (risk_1d > 3)):
+            raise ValueError("dfa_risk_bits entries must be in 0..3")
+    else:
+        risk_1d = None
+    if rstd_f32 is not None:
+        rstd_arr = np.asarray(rstd_f32, dtype=np.float32)
+        if rstd_arr.shape != batch_shape:
+            raise ValueError("rstd_f32 must match batch shape")
+        rstd_1d = np.atleast_1d(rstd_arr)
+    else:
+        rstd_1d = None
+    if forced_token_ids is not None:
+        fid_arr = np.asarray(forced_token_ids)
+        if fid_arr.shape != batch_shape or fid_arr.dtype.kind not in "iu":
+            raise ValueError("forced_token_ids must be integer array matching batch shape")
+        fid_1d = np.atleast_1d(fid_arr).astype(np.int64)
+    else:
+        fid_1d = None
+
     out = logits.copy()
-    ids = np.empty((*h.shape[:-1], top_k), dtype=np.int64)
-    for x, row, selected in zip(np.atleast_2d(h), np.atleast_2d(out), np.atleast_2d(ids)):
-        # Stable sorting preserves ascending vocabulary ID within each tie.
-        selected[:] = np.argsort(-row, kind="stable")[:top_k]
-        w = weights[selected].astype(np.float32).reshape(top_k, -1, group_size)
-        w *= scales[selected].astype(np.float32)[..., None]
-        scores = np.sum(w.reshape(top_k, d) * x, axis=1, dtype=np.float32)
+    ids = np.full((*batch_shape, top_k), -1, dtype=np.int64)
+    total_read_bytes = 0
+    risk_mask = spec.risk_mask
+    row_bytes = spec.row_bytes_q8_g64
+    bypass_allowed = not (return_logprobs or temperature_sampling or spec_verify)
+
+    h_2d = np.atleast_2d(h)
+    out_2d = np.atleast_2d(out)
+    ids_2d = np.atleast_2d(ids)
+    for t in range(n_tok):
+        x = h_2d[t]
+        row = out_2d[t]
+        selected = ids_2d[t]
+        risk = 3 if risk_1d is None else int(risk_1d[t])
+        active = bool((risk_mask >> risk) & 1)
+        if not active and risk == 0:
+            if not bypass_allowed:
+                active = True
+            else:
+                # Fail-closed NaN/Inf guard on greedy 00 forced bypass:
+                # NEVER silently swallow non-finite rstd (incl. <=0) or non-finite h[t]!
+                h_finite = bool(np.isfinite(x).all())
+                if fid_1d is not None:
+                    fid_check = int(fid_1d[t])
+                    if not (0 <= fid_check < vocab):
+                        raise ValueError("forced_token_id out of vocab bounds")
+                    if legal_2d is not None:
+                        legal_idx_check = np.flatnonzero(legal_2d[t])
+                        if legal_idx_check.size != 1 or int(legal_idx_check[0]) != fid_check:
+                            raise ValueError(
+                                "forced_token_id does not match singleton DFA legal token"
+                            )
+                if rstd_1d is None and fid_1d is None:
+                    # Neither guard available -> fail closed, run R1!
+                    active = True
+                else:
+                    rstd_ok = True if rstd_1d is None else bool(np.isfinite(rstd_1d[t]) and rstd_1d[t] > 0.0)
+                    if not rstd_ok or not h_finite:
+                        if fid_1d is not None:
+                            row[int(fid_1d[t])] = np.float32(np.nan)
+                        else:
+                            active = True
+                    elif rstd_1d is None and fid_1d is not None:
+                        fid = int(fid_1d[t])
+                        # 1-row Q8_G64 dot check (4,224 B at D=4096, G=64).
+                        total_read_bytes += row_bytes
+                        w1 = weights[fid].astype(np.float32).reshape(-1, group_size)
+                        w1 *= scales[fid].astype(np.float32)[:, None]
+                        score1 = np.sum(w1.reshape(d) * x, dtype=np.float32)
+                        if not np.isfinite(score1):
+                            row[fid] = np.float32(np.nan)
+                        continue
+                if not active:
+                    continue
+        elif not active:
+            continue
+
+        # Select top_k strictly AFTER DFA masking (sort only legal indices so
+        # illegal tokens with -inf/NaN can never be selected).
+        if legal_2d is not None:
+            legal_idx = np.flatnonzero(legal_2d[t])
+            if legal_idx.size == 0:
+                continue
+            k_eff = min(top_k, legal_idx.size)
+            order = np.argsort(-row[legal_idx], kind="stable")[:k_eff]
+            chosen = legal_idx[order]
+        else:
+            k_eff = top_k
+            # Stable sorting preserves ascending vocabulary ID within each tie.
+            chosen = np.argsort(-row, kind="stable")[:k_eff]
+        selected[:k_eff] = chosen
+        w = weights[chosen].astype(np.float32).reshape(k_eff, -1, group_size)
+        w *= scales[chosen].astype(np.float32)[..., None]
+        scores = np.sum(w.reshape(k_eff, d) * x, axis=1, dtype=np.float32)
         if mode == "delta_q8":
-            scores += row[selected]
-        row[selected] = scores
-    return out, ids, spec.topk_read_bytes
+            scores += row[chosen]
+        row[chosen] = scores
+        total_read_bytes += k_eff * row_bytes
+    return out, ids, (spec.topk_read_bytes if dfa_legal_mask is None and dfa_risk_bits is None else total_read_bytes)

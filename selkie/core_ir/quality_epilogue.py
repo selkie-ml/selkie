@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields, replace
 import math
 import re
-from typing import Any
+from typing import Any, Literal
 
 from ..contracts import VerificationError
 from ..quality_uplift import (
@@ -20,8 +20,13 @@ MAX_RES_FP32_SCRATCH_BYTES = 32 * 1024 * 1024
 EPILOGUE_ATTRS_KEY = "wave63.epilogue_attrs"
 TRANSFORM_MANIFEST_KEY = "wave63.transform_manifest"
 PRECISION_CONTRACT_KEY = "wave63.precision_contract"
-R1_TOPK_SPEC_KEY = "wave63.r1_topk_lmhead_q8"
-_KEYS = (EPILOGUE_ATTRS_KEY, TRANSFORM_MANIFEST_KEY, PRECISION_CONTRACT_KEY, R1_TOPK_SPEC_KEY)
+LEGACY_R1_TOPK_SPEC_KEY = "wave63.r1_topk_lmhead_q8"
+R1_TOPK_SPEC_KEY = "wave64.r1_topk_lmhead_q8"
+RISK_GATE_MODES = frozenset({"always", "skip00", "skip00_and_01"})
+RISK_GATE_MASKS = {"always": 0b1111, "skip00": 0b1110, "skip00_and_01": 0b1100}
+_R1_KEYS = (R1_TOPK_SPEC_KEY, LEGACY_R1_TOPK_SPEC_KEY)
+_KEYS = (EPILOGUE_ATTRS_KEY, TRANSFORM_MANIFEST_KEY, PRECISION_CONTRACT_KEY, R1_TOPK_SPEC_KEY,
+         LEGACY_R1_TOPK_SPEC_KEY)
 _MANIFEST_TENSOR_DTYPES = {
     "smooth_s": "float32",
     "gamma_fp32": "float32",
@@ -94,6 +99,8 @@ class R1TopKEpilogueSpec:
     hysteresis_gamma: float = 0.0
     stateless: bool = True
     prefix_deterministic: bool = True
+    risk_gate_mode: Literal["always", "skip00", "skip00_and_01"] = "always"
+    dfa_sha256: str | None = None
 
     def __post_init__(self):
         if type(self.enabled) is not bool:
@@ -117,6 +124,27 @@ class R1TopKEpilogueSpec:
             flag = getattr(self, name)
             if type(flag) is not bool or self.enabled and not flag:
                 raise ValueError(f"R1_topK requires {name}=True")
+        if type(self.risk_gate_mode) is not str or self.risk_gate_mode not in RISK_GATE_MODES:
+            raise ValueError(
+                f"risk_gate_mode must be one of {sorted(RISK_GATE_MODES)}, got {self.risk_gate_mode!r}"
+            )
+        if self.dfa_sha256 is not None and (
+            type(self.dfa_sha256) is not str or not re.fullmatch("[0-9a-f]{64}", self.dfa_sha256)
+        ):
+            raise ValueError("dfa_sha256 must be a 64-char lowercase hex SHA-256 digest or None")
+        if self.risk_gate_mode != "always":
+            if not self.enabled:
+                raise ValueError("gated risk_gate_mode requires enabled=True")
+            if self.dfa_sha256 is None:
+                raise ValueError(f"risk_gate_mode={self.risk_gate_mode!r} requires dfa_sha256")
+            if self.trigger_tau != 0 or self.hysteresis_gamma != 0:
+                raise ValueError(
+                    f"risk_gate_mode={self.risk_gate_mode!r} requires trigger_tau=0 and hysteresis_gamma=0"
+                )
+
+    @property
+    def risk_mask(self) -> int:
+        return RISK_GATE_MASKS[self.risk_gate_mode]
 
     @property
     def row_bytes_q8_g64(self) -> int:
@@ -125,6 +153,50 @@ class R1TopKEpilogueSpec:
     @property
     def topk_read_bytes(self) -> int:
         return self.top_k * self.row_bytes_q8_g64 if self.enabled else 0
+
+    @property
+    def separate_q8_resident_bytes(self) -> int:
+        """Exact HBM footprint of separate full Q8_G64 table (641,777,664 B at V=151936, D=4096, G=64)."""
+        return self.vocab_size * self.row_bytes_q8_g64 if self.enabled else 0
+
+
+def default_risk_gate_mode(dfa_sha256: str | None) -> str:
+    """Default to 'skip00' when an authenticated DFA sidecar is attached, else 'always'."""
+    return "skip00" if dfa_sha256 is not None else "always"
+
+
+def can_bypass_lmhead_for_forced_token(
+    *,
+    risk: int,
+    deg: int,
+    hard_constrained_greedy: bool,
+    rstd_is_finite: bool,
+    return_logprobs: bool = False,
+    temperature_sampling: bool = False,
+    spec_verify: bool = False,
+    beam_scoring: bool = False,
+    eos_or_stop_checked: bool = True,
+) -> tuple[bool, str]:
+    """Validate all preconditions for skipping lm_head on a DFA-forced (risk==00) lane."""
+    if type(risk) is not int or risk != 0:
+        return False, "risk != 0 (not DFA-forced 00 state)"
+    if type(deg) is not int or deg != 1:
+        return False, "deg != 1"
+    if hard_constrained_greedy is not True:
+        return False, "bypass permitted only for hard-constrained greedy decoding"
+    if return_logprobs:
+        return False, "return_logprobs requested"
+    if temperature_sampling:
+        return False, "temperature_sampling enabled"
+    if spec_verify:
+        return False, "spec_verify enabled"
+    if beam_scoring:
+        return False, "beam_scoring enabled"
+    if eos_or_stop_checked is not True:
+        return False, "EOS/stop/max_tokens check required"
+    if rstd_is_finite is not True:
+        return False, "non-finite rstd guard triggered (cannot bypass lm_head)"
+    return True, "ok"
 
 
 def to_canonical_tuple(obj):
@@ -223,6 +295,11 @@ _LEGACY_PRECISION_FIELDS = frozenset({
     "rstd_dtype", "rope_dtype", "lse_dtype", "gamma_fold_dtype", "residual_dtype",
     "hidden_dim", "flash_attn_inner_loop_modified", "flash_attn_vgpr_delta",
 })
+_LEGACY_R1_FIELDS = frozenset({
+    "enabled", "top_k", "base_format", "residual_format", "mode", "group_size",
+    "hidden_dim", "vocab_size", "trigger_tau", "hysteresis_gamma", "stateless",
+    "prefix_deterministic",
+})
 
 
 def extract_quality_epilogue(graph: CoreGraph) -> dict[str, Any]:
@@ -234,26 +311,35 @@ def extract_quality_epilogue(graph: CoreGraph) -> dict[str, Any]:
             payload[key] = from_canonical_tuple(data)
             if not isinstance(payload[key], dict):
                 raise ValueError(f"expected mapping for {key}")
-    for key in _KEYS[:-1]:
+    for key in (EPILOGUE_ATTRS_KEY, TRANSFORM_MANIFEST_KEY, PRECISION_CONTRACT_KEY):
         if key not in payload:
             raise ValueError(f"missing {key}")
+    if R1_TOPK_SPEC_KEY in payload and LEGACY_R1_TOPK_SPEC_KEY in payload:
+        raise ValueError("duplicate r1_topk_lmhead_q8 annotation versions")
     meta = payload[TRANSFORM_MANIFEST_KEY]
     _validate_manifest_meta(meta)
 
     def contract(key, cls):
         # Accept exact Wave-63 PrecisionContract (migrating router fields to strict f32 defaults),
+        # and explicitly migrate valid Wave-63 R1 payloads to risk_gate_mode="always",
         # while still rejecting any partially missing or unknown field.
         keys = payload[key].keys()
         expected = {f.name for f in fields(cls)}
+        if key == LEGACY_R1_TOPK_SPEC_KEY and cls is R1TopKEpilogueSpec:
+            if keys != _LEGACY_R1_FIELDS:
+                raise ValueError(f"invalid fields in {key}")
+            return cls(**payload[key], risk_gate_mode="always", dfa_sha256=None)
         if keys != expected and not (cls is PrecisionContract and keys == _LEGACY_PRECISION_FIELDS):
             raise ValueError(f"invalid fields in {key}")
         return cls(**payload[key])
 
+    r1_key = R1_TOPK_SPEC_KEY if R1_TOPK_SPEC_KEY in payload else (
+        LEGACY_R1_TOPK_SPEC_KEY if LEGACY_R1_TOPK_SPEC_KEY in payload else None
+    )
     return dict(manifest_meta=meta,
                 attrs=contract(EPILOGUE_ATTRS_KEY, EpilogueAttrs),
                 precision=contract(PRECISION_CONTRACT_KEY, PrecisionContract),
-                r1_topk=contract(R1_TOPK_SPEC_KEY, R1TopKEpilogueSpec)
-                if R1_TOPK_SPEC_KEY in payload else None)
+                r1_topk=contract(r1_key, R1TopKEpilogueSpec) if r1_key is not None else None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,6 +359,9 @@ class QualityEpilogueReport:
     checks: tuple[str, ...]
     violations: tuple[str, ...]
     manifest_authenticated: bool = False
+    risk_gate_mode: str = "always"
+    dfa_sha256: str | None = None
+    r1_separate_resident_bytes: int = 0
 
 
 _FLASH = ("flash_attn", "flash_attention", "attn_inner", "wgmma_attn", "fa_inner",
@@ -284,6 +373,10 @@ _FORBIDDEN_FLASH_OPS = frozenset({
 })
 _R1 = ("r1_topk", "r1_top_k", "lmhead_q8", "lm_head_q8")
 _R1_BOOL_STATE = ("rolling_quantile", "episode_quantile", "stateful", "mutable_state")
+_RISK_BITS_TAGS = ("dfa_risk_bits", "dfa_risk")
+_PROPOSAL_TAGS = ("lm_head", "lmhead", "q4_topk", "q4_top1", "proposal")
+_BAD_RISK_SOURCES = frozenset({"proposal", "q4_topk", "q4_top1", "logits", "post_lmhead"})
+_BAD_TOPK_ORDERS = frozenset({"pre_dfa_mask", "pre_mask", "before_dfa", "before_dfa_mask", "unconstrained"})
 _FP32_TAGS = ("rstd", "rope", "lse", "gamma_fold")
 _FP32_RE = re.compile(r"(?<![a-z0-9])(rstd|rope|lse|gamma_fold)(?![a-z0-9])")
 _ID_KEYS = frozenset({"op", "kind", "stage", "tag", "name", "mode", "source_op_kind"})
@@ -341,9 +434,21 @@ def _mutable_slot_names(graph: CoreGraph, inherited: frozenset[str] = frozenset(
 
 
 def _walk_graphs(graph: CoreGraph, inherited: frozenset[str] = frozenset(),
-                 inherited_tainted: frozenset[int] = frozenset()):
+                 inherited_tainted: frozenset[int] = frozenset(),
+                 inherited_risk: frozenset[int] = frozenset(),
+                 inherited_proposal: frozenset[int] = frozenset(),
+                 inherited_risk_slots: frozenset[str] = frozenset(),
+                 inherited_trusted_risk: frozenset[int] = frozenset(),
+                 inherited_pre_dfa: frozenset[int] = frozenset()):
     mutable = _mutable_slot_names(graph, inherited)
     tainted = _mutable_value_taint(graph, mutable, inherited_tainted)
+    proposal_tainted, risk_vals, trusted_risk, pre_dfa_tainted = _trace_proposal_and_risk_values(
+        graph,
+        inherited_proposal=inherited_proposal,
+        inherited_risk=inherited_risk,
+        inherited_trusted_risk=inherited_trusted_risk,
+        inherited_pre_dfa=inherited_pre_dfa,
+    )
     children = []
     for node in graph.nodes:
         if not node.regions:
@@ -351,36 +456,95 @@ def _walk_graphs(graph: CoreGraph, inherited: frozenset[str] = frozenset(),
         # SSA IDs are local. Cond consumes the predicate before the carried values.
         carried = node.inputs[1:] if node.op is CoreOp.StructuredCond else node.inputs
         dirty = {i for i, value in enumerate(carried) if value in tainted}
+        dirty_prop = {i for i, value in enumerate(carried) if value in proposal_tainted}
+        dirty_risk = {i for i, value in enumerate(carried) if value in risk_vals}
+        dirty_trusted = {i for i, value in enumerate(carried) if value in trusted_risk}
+        dirty_pre_dfa = {i for i, value in enumerate(carried) if value in pre_dfa_tainted}
         while True:
             nested = []
             results = set()
+            results_prop = set()
+            results_risk = set()
+            results_trusted = set()
+            results_pre_dfa = set()
             for region in node.regions:
                 args = frozenset(v for i, v in enumerate(region.inputs) if i in dirty)
-                walk = list(_walk_graphs(region, mutable, args))
+                args_prop = frozenset(v for i, v in enumerate(region.inputs) if i in dirty_prop)
+                args_risk = frozenset(v for i, v in enumerate(region.inputs) if i in dirty_risk)
+                args_trusted = frozenset(v for i, v in enumerate(region.inputs) if i in dirty_trusted)
+                args_pre_dfa = frozenset(v for i, v in enumerate(region.inputs) if i in dirty_pre_dfa)
+                walk = list(_walk_graphs(
+                    region, mutable, args, args_risk, args_prop,
+                    inherited_risk_slots, args_trusted, args_pre_dfa,
+                ))
                 nested.extend(walk)
-                results.update(i for i, v in enumerate(region.outputs) if v in walk[0][2])
+                # Per-result taint: only propagate taint for results actually tainted in the region!
+                r_mut, r_risk, r_prop, r_trust, r_pre = (
+                    walk[0][2], walk[0][3], walk[0][4], walk[0][6], walk[0][7],
+                )
+                results.update(i for i, v in enumerate(region.outputs) if v in r_mut)
+                results_risk.update(i for i, v in enumerate(region.outputs) if v in r_risk)
+                results_prop.update(i for i, v in enumerate(region.outputs) if v in r_prop)
+                results_trusted.update(i for i, v in enumerate(region.outputs) if v in r_trust)
+                results_pre_dfa.update(i for i, v in enumerate(region.outputs) if v in r_pre)
             # A while result can taint another argument on the next iteration.
-            if node.op is not CoreOp.StructuredWhile or results <= dirty:
-                break
-            dirty.update(results)
+            if node.op is CoreOp.StructuredWhile and not (
+                results <= dirty and results_prop <= dirty_prop and results_risk <= dirty_risk
+                and results_pre_dfa <= dirty_pre_dfa
+            ):
+                dirty.update(results)
+                dirty_prop.update(results_prop)
+                dirty_risk.update(results_risk)
+                dirty_trusted &= results_trusted
+                dirty_pre_dfa.update(results_pre_dfa)
+                continue
+            break
         children.extend(nested)
         if results:
             tainted.update(v for i, v in enumerate(node.outputs) if i in results)
             tainted = _mutable_value_taint(graph, mutable, frozenset(tainted))
-    yield graph, mutable, tainted
+        if results_prop:
+            proposal_tainted.update(v for i, v in enumerate(node.outputs) if i in results_prop)
+        if results_risk:
+            risk_vals.update(v for i, v in enumerate(node.outputs) if i in results_risk)
+        if results_trusted:
+            trusted_risk.update(v for i, v in enumerate(node.outputs) if i in results_trusted)
+        if results_pre_dfa:
+            pre_dfa_tainted.update(v for i, v in enumerate(node.outputs) if i in results_pre_dfa)
+        if results_prop or results_risk or results_trusted or results_pre_dfa:
+            proposal_tainted, risk_vals, trusted_risk, pre_dfa_tainted = _trace_proposal_and_risk_values(
+                graph,
+                inherited_proposal=frozenset(proposal_tainted),
+                inherited_risk=frozenset(risk_vals),
+                inherited_trusted_risk=frozenset(trusted_risk),
+                inherited_pre_dfa=frozenset(pre_dfa_tainted),
+            )
+    yield graph, mutable, tainted, risk_vals, proposal_tainted, inherited_risk_slots, trusted_risk, pre_dfa_tainted
     yield from children
     if graph.visit_templates:
         # Resolve VisitInstance.slot_bindings so a read-only template formal bound
-        # to a writable caller slot is tracked as mutable.
+        # to a writable caller slot or risk alias is tracked inside the template body.
         template_mut: dict[int, set[str]] = {}
+        template_risk_slots: dict[int, set[str]] = {}
+        all_slots_by_name = {s.name: s for s in graph.state_slots}
         for inst in graph.visit_templates.instances:
             bound = template_mut.setdefault(inst.template_id, set())
+            rbound = template_risk_slots.setdefault(inst.template_id, set())
             for formal, actual in inst.slot_bindings:
                 if actual in mutable:
                     bound.add(formal)
+                actual_alias = all_slots_by_name[actual].alias_key if actual in all_slots_by_name else ""
+                if (
+                    _is_risk_bits_name(formal)
+                    or _is_risk_bits_name(actual)
+                    or _is_risk_bits_name(actual_alias)
+                    or actual in inherited_risk_slots
+                ):
+                    rbound.add(formal)
         for template in graph.visit_templates.templates:
             inherited_t = frozenset(template_mut.get(template.template_id, ()))
-            yield from _walk_graphs(template.body, inherited_t)
+            inherited_r = frozenset(template_risk_slots.get(template.template_id, ()))
+            yield from _walk_graphs(template.body, inherited_t, inherited_risk_slots=inherited_r)
 
 
 def _node_fp32_tags(kind_norm: str, items: tuple[tuple[str, Any], ...]) -> tuple[str, ...]:
@@ -414,6 +578,94 @@ def _is_r1_node(kind_norm: str, items: tuple[tuple[str, Any], ...]) -> bool:
             if any(tag in vn for tag in _R1):
                 return True
     return False
+
+
+def _is_risk_bits_name(text: str) -> bool:
+    norm = _norm_token(text)
+    return any(tag in norm for tag in _RISK_BITS_TAGS)
+
+
+_TRUSTED_RISK_PROP_OPS = frozenset({
+    CoreOp.Cast, CoreOp.View, CoreOp.Broadcast, CoreOp.Split, CoreOp.Concat,
+})
+
+
+def _trace_proposal_and_risk_values(
+    body: CoreGraph,
+    *,
+    inherited_proposal: frozenset[int] = frozenset(),
+    inherited_risk: frozenset[int] = frozenset(),
+    inherited_trusted_risk: frozenset[int] = frozenset(),
+    inherited_pre_dfa: frozenset[int] = frozenset(),
+) -> tuple[set[int], set[int], set[int], set[int]]:
+    """Track proposal-derived values, risk values, trusted step-input risk, and pre-DFA candidates."""
+    proposal_tainted: set[int] = set(inherited_proposal)
+    risk_vals: set[int] = set(inherited_risk)
+    pre_dfa_tainted: set[int] = set(inherited_pre_dfa)
+    input_ids = set(body.inputs)
+    for v in body.values:
+        if v.name and _is_risk_bits_name(v.name):
+            risk_vals.add(v.id)
+    # Trusted risk originates EXCLUSIVELY from step graph inputs (or inherited trusted region inputs).
+    trusted_risk: set[int] = set(inherited_trusted_risk) | (input_ids & risk_vals)
+    for node in body.nodes:
+        kind = _norm_token(node.meta.source_op_kind)
+        items = tuple(_items(node.meta.attrs + node.params))
+        # Flag any upstream candidate producer declaring pre-DFA ordering (incl. CoreOp.TopK).
+        has_bad_order = any(
+            (key in ("dfa_mask_applied", "topk_after_dfa") and value is not True)
+            or (key == "topk_order" and (not isinstance(value, str) or _norm_token(value) != "post_dfa_mask"))
+            for key, value in items
+        )
+        if has_bad_order:
+            pre_dfa_tainted.update(node.outputs)
+        if _is_r1_node(kind, items):
+            continue
+        if any(k == "role" and isinstance(v, str) and _is_risk_bits_name(v) for k, v in items):
+            risk_vals.update(node.outputs)
+        is_prop = any(tag in kind for tag in _PROPOSAL_TAGS) or any(
+            k in _ID_KEYS and isinstance(v, str) and any(tag in _norm_token(v) for tag in _PROPOSAL_TAGS)
+            for k, v in items
+        ) or any(
+            k in ("proposal_derived", "from_proposal") and _is_active_flag(v) for k, v in items
+        ) or any(
+            k == "risk_source" and isinstance(v, str) and _norm_token(v) in _BAD_RISK_SOURCES
+            for k, v in items
+        )
+        if is_prop:
+            proposal_tainted.update(node.outputs)
+    changed = True
+    while changed:
+        changed = False
+        for node in body.nodes:
+            if node.regions:
+                # Regions are handled precisely per-result by _walk_graphs.
+                continue
+            if _is_r1_node(_norm_token(node.meta.source_op_kind), tuple(_items(node.meta.attrs + node.params))):
+                continue
+            if any(inp in proposal_tainted for inp in node.inputs):
+                for out_id in node.outputs:
+                    if out_id not in proposal_tainted:
+                        proposal_tainted.add(out_id)
+                        changed = True
+            if any(inp in pre_dfa_tainted for inp in node.inputs):
+                for out_id in node.outputs:
+                    if out_id not in pre_dfa_tainted:
+                        pre_dfa_tainted.add(out_id)
+                        changed = True
+            if node.op in _PROPAGATING_OPS and any(inp in risk_vals for inp in node.inputs):
+                for out_id in node.outputs:
+                    if out_id not in risk_vals:
+                        risk_vals.add(out_id)
+                        changed = True
+            if node.op in _TRUSTED_RISK_PROP_OPS and node.inputs and all(
+                inp in trusted_risk for inp in node.inputs
+            ):
+                for out_id in node.outputs:
+                    if out_id not in trusted_risk:
+                        trusted_risk.add(out_id)
+                        changed = True
+    return proposal_tainted, risk_vals, trusted_risk, pre_dfa_tainted
 
 
 def _mutable_value_taint(body: CoreGraph, mutable: frozenset[str],
@@ -525,10 +777,17 @@ def _trace_quant_and_router_weights(body: CoreGraph, allow_bf16_router: bool):
     return quant_tainted, router_w_ids, router_w_narrow
 
 
-def _node_violations(graph: CoreGraph, regime: str, precision: PrecisionContract | None = None):
+def _node_violations(graph: CoreGraph, regime: str, precision: PrecisionContract | None = None,
+                     r1_spec: R1TopKEpilogueSpec | None = None):
     allow_bf16_router = False if precision is None else precision.allow_bf16_router_weights
-    for body, mutable, tainted in _walk_graphs(graph):
+    for body, mutable, tainted, risk_vals, proposal_tainted, inherited_risk_slots, trusted_risk, pre_dfa_tainted in _walk_graphs(graph):
         mutable_aliases = {s.alias_key for s in body.state_slots if s.name in mutable}
+        all_slots_by_name = {s.name: s for s in body.state_slots}
+        risk_slot_names = set(inherited_risk_slots) | {
+            s.name for s in body.state_slots
+            if _is_risk_bits_name(s.name) or _is_risk_bits_name(s.alias_key)
+        }
+        risk_slot_aliases = {s.alias_key for s in body.state_slots if s.name in risk_slot_names}
         values_by_id = {v.id: v for v in body.values}
         quant_tainted, router_w_ids, router_w_narrow = _trace_quant_and_router_weights(
             body, allow_bf16_router
@@ -536,6 +795,21 @@ def _node_violations(graph: CoreGraph, regime: str, precision: PrecisionContract
         for slot in sorted(mutable):
             if any(tag in _norm_token(slot) for tag in _R1):
                 yield f"R1_topK mutable state slot {slot}"
+        # Carbon's _mutable_value_taint contract: dfa_risk_bits must be a step graph input,
+        # never a StateSlot (mutable, immutable, or aliased).
+        for slot_name in sorted(risk_slot_names):
+            yield f"dfa_risk_bits must be a step graph input, never StateSlot {slot_name}"
+        if body.visit_templates:
+            for inst in body.visit_templates.instances:
+                for formal, actual in inst.slot_bindings:
+                    actual_alias = all_slots_by_name[actual].alias_key if actual in all_slots_by_name else ""
+                    if (
+                        _is_risk_bits_name(formal)
+                        or _is_risk_bits_name(actual)
+                        or _is_risk_bits_name(actual_alias)
+                        or actual in risk_slot_names
+                    ):
+                        yield f"dfa_risk_bits forbids template StateSlot binding {formal}->{actual}"
         for i, node in enumerate(body.nodes):
             kind = _norm_token(node.meta.source_op_kind)
             where = f"node {i} {kind or node.op.name}"
@@ -543,6 +817,40 @@ def _node_violations(graph: CoreGraph, regime: str, precision: PrecisionContract
             inp_names = tuple(
                 values_by_id[inp_id].name for inp_id in node.inputs if inp_id in values_by_id
             )
+
+            # 0) dfa_risk_bits provenance: step graph input only, never StateRead/StateWrite/proposal.
+            effect_touches_risk_slot = any(
+                e.slot in risk_slot_names
+                or e.alias_key in risk_slot_aliases
+                or _is_risk_bits_name(e.slot)
+                or _is_risk_bits_name(e.alias_key)
+                for e in node.effects
+            )
+            mentions_risk = (
+                _is_risk_bits_name(kind)
+                or effect_touches_risk_slot
+                or any(k in _ID_KEYS and isinstance(v, str) and _is_risk_bits_name(v) for k, v in items)
+                or any(k == "role" and isinstance(v, str) and _is_risk_bits_name(v) for k, v in items)
+                or any(out_id in risk_vals for out_id in node.outputs)
+                or (
+                    node.op in (CoreOp.StateRead, CoreOp.StateWrite)
+                    and any(inp in risk_vals for inp in node.inputs)
+                )
+            )
+            if mentions_risk:
+                if node.op in (CoreOp.StateRead, CoreOp.StateWrite):
+                    yield f"{where} dfa_risk_bits must be a step graph input, forbids {node.op.name}"
+                if any(inp in tainted for inp in node.inputs):
+                    yield f"{where} dfa_risk_bits consumes mutable state dataflow"
+                if any(inp in proposal_tainted for inp in node.inputs):
+                    yield f"{where} dfa_risk_bits forbids proposal-derived input"
+                if node.outputs and any(out_id in risk_vals and out_id not in trusted_risk for out_id in node.outputs):
+                    yield f"{where} dfa_risk_bits must originate exclusively from a step graph input"
+                for key, value in items:
+                    if key in ("proposal_derived", "from_proposal") and _is_active_flag(value):
+                        yield f"{where} dfa_risk_bits forbids {key}={value!r}"
+                    if key == "risk_source" and isinstance(value, str) and _norm_token(value) in _BAD_RISK_SOURCES:
+                        yield f"{where} dfa_risk_bits forbids risk_source={value!r}"
 
             # 1) FP32 precision check: inspect scoped dtype keys AND actual output tensor dtypes.
             fp32_tags = _node_fp32_tags(kind, items)
@@ -584,7 +892,7 @@ def _node_violations(graph: CoreGraph, regime: str, precision: PrecisionContract
                     if key == "flash_attn_inner_loop_modified" and value is not False:
                         yield f"{where} FlashAttention inner loop modified"
 
-            # 3) R1_topK statelessness & prefix determinism (incl. effects, slot bindings, SSA dataflow).
+            # 3) R1_topK statelessness, prefix determinism, DFA-before-R1 order & risk_bits contract.
             if _is_r1_node(kind, items):
                 if node.op is CoreOp.StateWrite:
                     yield f"{where} R1_topK forbids StateWrite"
@@ -593,6 +901,17 @@ def _node_violations(graph: CoreGraph, regime: str, precision: PrecisionContract
                     yield f"{where} R1_topK uses a mutable state slot"
                 if any(inp in tainted for inp in node.inputs):
                     yield f"{where} R1_topK consumes mutable state dataflow"
+                has_risk_input = any(inp in risk_vals for inp in node.inputs)
+                for inp in node.inputs:
+                    if inp in risk_vals and inp in proposal_tainted:
+                        yield f"{where} R1_topK dfa_risk_bits input forbids proposal-derived dataflow"
+                    if inp in risk_vals and inp not in trusted_risk:
+                        yield f"{where} R1_topK dfa_risk_bits input must originate from a step graph input"
+                    if inp in pre_dfa_tainted:
+                        yield f"{where} R1_topK consumes pre-DFA-mask candidate selection"
+                if r1_spec is not None and r1_spec.risk_gate_mode != "always" and not has_risk_input:
+                    yield f"{where} R1_topK gated mode {r1_spec.risk_gate_mode!r} requires a dfa_risk_bits step input"
+                has_affirmative_dfa_order = False
                 for key, value in items:
                     if key in _R1_BOOL_STATE and _is_active_flag(value):
                         yield f"{where} R1_topK forbids {key}={value!r}"
@@ -600,6 +919,32 @@ def _node_violations(graph: CoreGraph, regime: str, precision: PrecisionContract
                         yield f"{where} R1_topK forbids state_slot={value!r}"
                     if key in ("stateless", "prefix_deterministic") and value is not True:
                         yield f"{where} R1_topK requires {key}=True"
+                    if key in ("dfa_mask_applied", "topk_after_dfa"):
+                        if value is not True:
+                            yield f"{where} R1_topK requires strict boolean {key}=True (got {value!r})"
+                        else:
+                            has_affirmative_dfa_order = True
+                    if key == "topk_order":
+                        if not isinstance(value, str) or _norm_token(value) != "post_dfa_mask":
+                            yield f"{where} R1_topK forbids topk_order={value!r} (must be 'post_dfa_mask')"
+                        else:
+                            has_affirmative_dfa_order = True
+                    if key in ("proposal_derived", "from_proposal") and _is_active_flag(value):
+                        yield f"{where} R1_topK forbids proposal-derived risk ({key}={value!r})"
+                    if key == "risk_source" and isinstance(value, str) and _norm_token(value) in _BAD_RISK_SOURCES:
+                        yield f"{where} R1_topK forbids risk_source={value!r}"
+                    if r1_spec is not None:
+                        if key == "risk_gate_mode" and value != r1_spec.risk_gate_mode:
+                            yield f"{where} R1_topK risk_gate_mode={value!r} conflicts with {r1_spec.risk_gate_mode!r}"
+                        if key == "risk_mask" and (type(value) is not int or value != r1_spec.risk_mask):
+                            yield f"{where} R1_topK risk_mask={value!r} conflicts with {r1_spec.risk_mask!r}"
+                        if key == "dfa_sha256" and value != r1_spec.dfa_sha256:
+                            yield f"{where} R1_topK dfa_sha256={value!r} conflicts with {r1_spec.dfa_sha256!r}"
+                        if r1_spec.risk_gate_mode != "always" and key in ("trigger_tau", "hysteresis_gamma"):
+                            if type(value) not in (int, float) or value != 0:
+                                yield f"{where} R1_topK gated mode requires {key}=0, got {value!r}"
+                if r1_spec is not None and r1_spec.risk_gate_mode != "always" and not has_affirmative_dfa_order:
+                    yield f"{where} R1_topK gated mode requires affirmative post-DFA-mask ordering evidence"
 
             # 4) Tier-0 quality policy checks across all nested mappings & sequences.
             regimes = [regime, *(v for k, v in items if k == "quant_regime" and isinstance(v, str) and v != regime)]
@@ -763,7 +1108,11 @@ def verify_quality_epilogue(graph: CoreGraph, *, manifest: TransformManifest | N
             check(r1.stateless and r1.prefix_deterministic, "R1_topK stateless and prefix_deterministic")
             check(r1.hidden_dim == precision.hidden_dim,
                   f"R1_topK hidden_dim {r1.hidden_dim} must match precision.hidden_dim {precision.hidden_dim}")
-        errors = tuple(_node_violations(graph, attrs.quant_regime, precision))
+            if r1.risk_gate_mode != "always":
+                check(r1.dfa_sha256 is not None, "R1_topK gated mode requires dfa_sha256")
+                check(r1.trigger_tau == 0 and r1.hysteresis_gamma == 0,
+                      "R1_topK gated mode requires trigger_tau=0 and hysteresis_gamma=0")
+        errors = tuple(_node_violations(graph, attrs.quant_regime, precision, r1))
         violations.extend(errors)
         if not errors:
             checks.append("nested precision, FlashAttention isolation, Tier-0 policy and R1_topK state")
@@ -775,4 +1124,7 @@ def verify_quality_epilogue(graph: CoreGraph, *, manifest: TransformManifest | N
         not violations, digest, len(CoreOp), chunk, scratch, precision.flash_attn_vgpr_delta,
         kv_mode, attrs.q_rope_mul_s, attrs.k_pack_op, bool(r1 and r1.enabled),
         r1.top_k if r1 else 0, r1.topk_read_bytes if r1 else 0, tuple(checks), tuple(violations),
-        manifest_authenticated=manifest_auth)
+        manifest_authenticated=manifest_auth,
+        risk_gate_mode=r1.risk_gate_mode if r1 else "always",
+        dfa_sha256=r1.dfa_sha256 if r1 else None,
+        r1_separate_resident_bytes=r1.separate_q8_resident_bytes if r1 else 0)

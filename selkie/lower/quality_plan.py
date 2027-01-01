@@ -88,15 +88,24 @@ class Tier0QualityPlan:
         return sha256(json.dumps(inputs, sort_keys=True, allow_nan=False).encode()).digest()
 
 
+def r1_resident_bytes(r1_topk: R1TopKEpilogueSpec | None) -> int:
+    """Exact HBM resident bytes for a separate Q8_G64 table (641,777,664 B at V=151936, D=4096, G=64)."""
+    if r1_topk is None or not r1_topk.enabled:
+        return 0
+    return r1_topk.separate_q8_resident_bytes
+
+
 def estimate_quality_epilogue_cost(
     attrs: EpilogueAttrs, *, hidden_dim: int = 4096, r1_topk: R1TopKEpilogueSpec | None = None,
-    kv_rows: int = 1, kv_heads: int = 8, head_dim: int = 128, r1_extra_resident_bytes: int = 0,
+    kv_rows: int = 1, kv_heads: int = 8, head_dim: int = 128,
+    r1_extra_resident_bytes: int | None = None,
     r1_rows: int = 1,
 ) -> QualityEpilogueCost:
     """Price the specified R1 and KV rows outside FlashAttention.
 
     Plans store one token's R1 cost. The SKU planner scales it by active rows.
-    Reserve transient reads separately from additional resident Q8 weights.
+    Separate Q8_G64 resident bytes default to V * (D + (D // G) * 2)
+    (641,777,664 B at V=151,936, D=4096, G=64) when r1_topk is enabled.
     Only R1 has a measured latency, extrapolated in proportion to bytes read.
     """
     precision = PrecisionContract(hidden_dim=hidden_dim)
@@ -106,6 +115,8 @@ def estimate_quality_epilogue_cost(
     require(scratch <= MAX_RES_FP32_SCRATCH_BYTES, "FP32 residual scratch exceeds 32 MiB")
     require(all(type(n) is int and n > 0 for n in (kv_rows, kv_heads, head_dim, r1_rows)),
             "expected positive integer KV dimensions and r1_rows")
+    if r1_extra_resident_bytes is None:
+        r1_extra_resident_bytes = r1_resident_bytes(r1_topk)
     require(type(r1_extra_resident_bytes) is int and r1_extra_resident_bytes >= 0,
             "invalid R1 resident bytes")
     if r1_topk is not None and r1_topk.enabled:
@@ -301,7 +312,7 @@ def build_tier0_quality_plan(
     head_dim: int = 128, rotary_dim: int = 128, layout: str = "neox",
     kv_heads: int = 8, kv_rows: int = 1, head_q4_active: bool = False,
     r1_topk: R1TopKEpilogueSpec | bool | None = None, r1_byte_budget: int | None = None,
-    r1_extra_resident_bytes: int = 0,
+    r1_extra_resident_bytes: int | None = None,
     a8_all_rfwht128: bool = False, kv_cache_mode: str = "kv_int4",
     profile: PostTier0Profile | None = None, supernode_table: SupernodeTable | None = None,
     max_extra_bytes: int | None = None, max_extra_ms=None, max_distortion_mbpb=None,
@@ -353,6 +364,10 @@ def build_tier0_quality_plan(
     spec, auto = maybe_select_r1_topk(head_q4_active=head_q4_active, hidden_dim=hidden_dim,
                                       vocab_size=vocab_size, r1_topk=r1_topk,
                                       available_bytes=r1_byte_budget)
+    if r1_extra_resident_bytes is None:
+        r1_extra_resident_bytes = r1_resident_bytes(spec)
+    require(type(r1_extra_resident_bytes) is int and r1_extra_resident_bytes >= 0,
+            "invalid R1 resident bytes")
     cost = estimate_quality_epilogue_cost(attrs, hidden_dim=hidden_dim, r1_topk=spec,
                                           kv_rows=kv_rows, kv_heads=kv_heads, head_dim=head_dim,
                                           r1_extra_resident_bytes=r1_extra_resident_bytes)
