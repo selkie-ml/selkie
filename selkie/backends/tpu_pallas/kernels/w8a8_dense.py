@@ -553,7 +553,7 @@ def hyper_connection_down_and_inject(x, down, inject, down_scale, *, arch="v6e",
 
 def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, norm=None,
                    q4_dot=None, integer=True, interpret=False, vmem_budget=None, guard_rounding=False,
-                   rms_eps=1e-5, q4_extra_bytes=0, input_norm=None):
+                   rms_eps=1e-5, q4_extra_bytes=0, input_norm=None, dma_slots: int = 2):
     """One row owner streams one projection, a gated FFN, or O + residual + FFN.
 
     All weights use [L,Nt,Kt,panel_rows,Ntile]. One DMA queue spans K, N,
@@ -561,6 +561,8 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
     """
     m, width = x.shape
     count = len(banks)
+    if type(dma_slots) is not int or dma_slots not in (2, 3, 4):
+        raise ValueError("dma_slots must be 2, 3 or 4")
     if (count not in (1, 2, 3) or not 0 < m <= 64 or not jnp.issubdtype(x.dtype, jnp.floating)
             or any(a.ndim != 5 for a in banks) or type(tile_k) is not int
             or tile_k <= 0 or tile_k % 128):
@@ -596,10 +598,10 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
         raise ValueError("expected per-output [L,N] scales")
     rows = m + (-m % 8)
     largest = max(inputs)
-    # Two compiler buffers for external rows and scales, ping-pong panels,
+    # Two compiler buffers for external rows and scales, the panel ring,
     # hidden, carrier, residual and live gate/up accumulators.
     panel_bytes = pr*tn*(1 if q4_dot is None else 4)
-    live = (2*panel_bytes + q4_extra_bytes + 8*rows*(width + outputs[-1] + (width if count == 3 else 0))
+    live = (dma_slots*panel_bytes + q4_extra_bytes + 8*rows*(width + outputs[-1] + (width if count == 3 else 0))
             + 64*(sum(outputs) if scales else 0) + 64*width
             + rows*(4*mid_width + 2*largest + 4*width + 16*tn + 512))
     if guard_rounding:
@@ -608,6 +610,10 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
         live += 2*rows*128*4
     check_memory_bounds(live, configured=48 << 20, reservation=vmem_budget)
     limit = min(48 << 20, max(16 << 20, live + (4 << 20)))
+    offsets = [0]
+    for bank in banks:
+        offsets.append(offsets[-1] + bank.shape[1]*bank.shape[2])
+    ahead = dma_slots - 1
 
     def kernel(li, src, *refs):
         weights = refs[:count]
@@ -617,17 +623,30 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
             *extra, out, risk = io
         else:
             *extra, out = io
-        zero = jnp.int32(0)
 
         def copy(stage, j, p, slot):
             return pltpu.make_async_copy(weights[stage].at[li[0], j, p], buf.at[slot], sem.at[slot])
 
-        copy(0, zero, zero, zero).start()
+        def slot(seq):
+            return lax.rem(seq, jnp.int32(3)) if dma_slots == 3 else seq & (dma_slots-1)
+
+        def start(stage, seq):
+            nt, kt = banks[stage].shape[1:3]
+            local = seq - offsets[stage]
+            j = lax.div(local, jnp.int32(kt))
+            if stage == count-2 and not split_after:
+                # Gate and up panels alternate in consumption order.
+                j = (j >> 1) + (j & 1)*(nt//2)
+            copy(stage, j, lax.rem(local, jnp.int32(kt)), slot(seq)).start()
+
+        for seq in range(min(ahead, offsets[-1])):
+            stage = next(i for i in range(count) if seq < offsets[i+1])
+            start(stage, jnp.int32(seq))
 
         def run(stage, activation, dest, gated=False):
             nt, kt = banks[stage].shape[1:3]
             k = inputs[stage]
-            offset = sum(a.shape[1]*a.shape[2] for a in banks[:stage])
+            offset = offsets[stage]
             if integer:
                 codes, factor = quantize_int8(activation)
                 if guard_rounding and stage > 0:
@@ -645,26 +664,27 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
                 codes = activation.astype(jnp.bfloat16)
             carrier[:, :k] = codes
 
-            def project(j, nxt, order):
+            def project(j, order):
                 def step(p, acc):
-                    slot = (offset + order*kt + p) & 1
-                    last = p == kt-1
-                    done = last & (order == nt-1)
+                    seq = offset + order*kt + p
+                    current = slot(seq)
+                    future = seq + ahead
+                    # The next free slot precedes current in the ring. A
+                    # short projection may fit entirely in the lookahead.
+                    for target in range(stage, count):
+                        lo, hi = offsets[target:target+2]
+                        if lo >= offsets[stage+1] + ahead:
+                            break
 
-                    @pl.when(~done)
-                    def prefetch():
-                        copy(stage, jnp.where(last, nxt, j), jnp.where(last, 0, p+1), slot ^ 1).start()
+                        @pl.when((future >= lo) & (future < hi))
+                        def prefetch():
+                            start(target, future)
 
-                    if stage+1 < count:
-                        @pl.when(done)
-                        def next_projection():
-                            copy(stage+1, zero, zero, slot ^ 1).start()
-
-                    copy(stage, j, p, slot).wait()
+                    copy(stage, j, p, current).wait()
                     lhs = carrier[:, pl.ds(p*tile_k, tile_k)]
                     if q4_dot is not None:
-                        return q4_dot(lhs, buf, slot, tile_k, acc)
-                    return acc + _int_dot(lhs, buf[slot])
+                        return q4_dot(lhs, buf, current, tile_k, acc)
+                    return acc + _int_dot(lhs, buf[current])
 
                 dtype = jnp.int32 if q4_dot is None else jnp.float32
                 acc = lax.fori_loop(0, kt, step, jnp.zeros((rows, tn), dtype))
@@ -675,11 +695,11 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
 
             def emit(j, _):
                 if gated:
-                    gate = project(j, j+nt//2, j*2)
-                    up = project(j+nt//2, j+1, j*2+1)
+                    gate = project(j, j*2)
+                    up = project(j+nt//2, j*2+1)
                     value = jax.nn.silu(gate)*up
                 else:
-                    value = project(j, j+1, j)
+                    value = project(j, j)
                 dest[:, pl.ds(j*tn, tn)] = value
 
             lax.fori_loop(0, nt//2 if gated else nt, emit, None)
@@ -726,7 +746,7 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
         in_specs=(whole((rows, width)),) + (pl.BlockSpec(memory_space=pl.ANY),)*count
                  + tuple(whole(a.shape) for a in metadata),
         out_specs=out_spec,
-        scratch_shapes=(vmem((2, pr, tn), banks[0].dtype), pltpu.SemaphoreType.DMA((2,)),
+        scratch_shapes=(vmem((dma_slots, pr, tn), banks[0].dtype), pltpu.SemaphoreType.DMA((dma_slots,)),
                         vmem((rows, largest), jnp.int8 if integer else jnp.bfloat16),
                         vmem((rows, mid_width or 128), jnp.float32),
                         vmem((rows, width if count == 3 else 128), jnp.float32)))

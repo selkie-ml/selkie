@@ -16,9 +16,10 @@ from .kernels.flash_attn_fp8_kv import (
     _block_width, dequantize_kv, encode_kv, flash_attn_fp8_kv, flash_attn_fp8_kv_decode,
     probability_gain, quantize_query, resolve_kv_dtype,
 )
+from .kernels.post_qkv_rope import post_qkv_rope_kv_write
 from .kernels.primitives import swar_e4m3fn_decode_jax
 from .kernels.ragged_gmm_moe import PackedTpuMoeWeights, q4_fused_decode, ragged_gmm_moe
-from .train_emit import _rotary
+from .train_emit import _rope_tables, _rotary
 
 
 @dataclass(frozen=True)
@@ -66,19 +67,20 @@ QWEN3_30B_A3B = DecodeSpec(48, 2048, 32, 4, 128, 768, 1_000_000., 1e-6, True, 12
 
 
 def recommended_dense_q4_mode(batch, *, layout=None):
-    """Live-verified Pass 10 Trillium dense Q4 decode mode recommendation.
+    """Live-verified Pass 11 Trillium dense Q4 decode mode recommendation.
 
-    Default to BF16 activations across all layouts at B>=64 (pure-BF16 wide
-    MXU reconstruction cuts Llama-3-8B B=64 ctx=1024 INT8-KV from 10.86 ms to
-    8.73 ms / 7,328 tok/s on byte_pair and 9.49 ms / 6,743 tok/s on bf16_pair
-    centered with 0.327% Gaussian rel_l2). Lower-batch byte_pair returns
-    w4a8_byte_pair (opt into INT8 activations after checking residual drift).
+    Default to pure-BF16 wide MXU reconstruction across all batches B=1..64:
+    w4a8_byte_mxu_bf16 beats w4a16_factored_pair, w4a8_byte_factored_bf16, and
+    w4a16_centered_mxu_bf16 at every batch size on Llama-3-8B (249.5 / 952.3 /
+    3,241.6 / 7,905.8 tok/s INT8-KV, 7,992.8 E5M2-KV, cos=0.999993, Gaussian
+    G64 rel_l2=0.00079) and Qwen3-8B (241.7 / 921.0 / 3,091.8 / 7,447.3 tok/s
+    INT8-KV, 7,544.5 E5M2-KV, cos=0.999993, Gaussian G64 rel_l2=0.00099).
     This helper never changes the mode or repacks the banks of make_decode.
     """
     if type(batch) is not int or not 1 <= batch <= 64:
         raise ValueError("expected 1..64 decode rows")
     if layout == "byte_pair":
-        return "w4a8_byte_mxu_bf16" if batch >= 64 else "w4a8_byte_pair"
+        return "w4a8_byte_mxu_bf16"
     if layout not in (None, "bf16_pair"):
         raise ValueError("expected bf16_pair or byte_pair")
     return "w4a16_factored_pair" if batch <= 16 else "w4a16_centered_mxu_bf16"
@@ -105,7 +107,7 @@ def route_top_k(x, router, top_k, *, logits_first=False):
     return ids, scores / scores.sum(axis=-1, keepdims=True)
 
 
-def rope_token(x, pos, spec, qk):
+def rope_token(x, pos, spec, qk, *, interleaved=False):
     b, d, kv = len(x), spec.head_dim, spec.kv_heads
     q, k, v = jnp.split(x, (spec.n_heads*d, (spec.n_heads+kv)*d), axis=-1)
 
@@ -113,7 +115,7 @@ def rope_token(x, pos, spec, qk):
         a = a.reshape(b, -1, d)
         if spec.qk_norm:
             a = rms_norm(a, qk[j], spec.eps)
-        return _rotary(a, jnp.asarray(pos), d, theta=spec.theta)
+        return _rotary(a, jnp.asarray(pos), d, theta=spec.theta, interleaved=interleaved)
 
     return rotate(q, 0).reshape(b, kv, -1, d), jnp.stack((rotate(k, 1), v.reshape(b, kv, d)))
 
@@ -301,7 +303,8 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
 
 def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256, interpret=False,
                 trace=False, mxu_prefix=0, expert_mode=None, uniform_symmetric_scale=None,
-                compact_routes=False, expert_chunk=128, fuse_qkv_norm=False, block_size=None):
+                compact_routes=False, expert_chunk=128, fuse_qkv_norm=False, block_size=None,
+                fuse_post_qkv=False, dma_slots=2, interleaved_rope=False):
     """Build a stack over layer-major banks, with one carried [L,2,B,KV,S,D] cache.
 
     The optional trace returns per-layer residuals and selected expert IDs for
@@ -310,12 +313,17 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
     K and N tiles are inferred from each projection bank. Pack with
     [L, N//tn, K//tile_k, packed_rows, tn], using a common tn within each
     fused stream. QKV may use a different tn from O and the FFN.
+    fuse_post_qkv=True selects split KV writes. "inplace" instead updates
+    aligned cache tiles through a Pallas input/output alias.
     """
     layout = "byte_pair" if mode.startswith("w4a8") else "bf16_pair"
     if mode in ("w4a16_mxu_pipelined", "w4a8_int8_fast_pipelined"):
         layout = "legacy"
     if fusion not in (0, 2, 3) or mxu_prefix and layout != "bf16_pair":
         raise ValueError("invalid decode fusion or prefix")
+    if type(fuse_post_qkv) is not bool and fuse_post_qkv not in ("split", "inplace"):
+        raise ValueError("fuse_post_qkv must be False, True, split or inplace")
+    fuse_mode = "split" if fuse_post_qkv is True else fuse_post_qkv
 
     def decode(x, weights, pos, scales, cache, *, first_layer=0):
         # For contexts larger than HBM, the caller may stage consecutive
@@ -332,6 +340,9 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                                    or scales.shape[:-2] != cache.shape[:-2] or scales.shape[-1] != 1):
             raise ValueError("invalid scaled one-byte cache")
 
+        if fuse_mode:
+            cos_sin = _rope_tables(jnp.asarray(pos), spec.head_dim, spec.theta, 1.)
+
         def layer(local, state, variant, fuse):
             i = first_layer + local
             x, cache = state
@@ -342,13 +353,21 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                 return q4_fused_decode(a, panels, i, mode=variant, q4_layout=layout,
                                        tile_k=a.shape[-1]//panels[0].shape[2], k_chunk=k_chunk,
                                        uniform_symmetric_scale=uniform_symmetric_scale,
-                                       rms_eps=spec.eps, interpret=interpret, **kwargs)
+                                       rms_eps=spec.eps, dma_slots=dma_slots, interpret=interpret, **kwargs)
 
             qkv = (stream(x, banks[:1], input_norm=n1) if fuse_qkv_norm else
                    stream(rms_norm(x, n1, spec.eps), banks[:1]))
-            q, pair = rope_token(qkv, pos, spec, qk)
             scale = None if scales is None else scales[local]
-            cache = append_kv(cache, local, pos, pair, scale, block_size=block_size)
+            if fuse_mode:
+                q, cache = post_qkv_rope_kv_write(
+                    qkv, pos, n_heads=spec.n_heads, kv_heads=spec.kv_heads, head_dim=spec.head_dim,
+                    theta=spec.theta, eps=spec.eps, q_norm=qk[0] if spec.qk_norm else None,
+                    k_norm=qk[1] if spec.qk_norm else None, interleaved=interleaved_rope,
+                    cache=cache, layer_idx=local, scales=scale, block_size=block_size,
+                    fuse_kv_write=fuse_mode, cos_sin=cos_sin, interpret=interpret)
+            else:
+                q, pair = rope_token(qkv, pos, spec, qk, interleaved=interleaved_rope)
+                cache = append_kv(cache, local, pos, pair, scale, block_size=block_size)
             a = decode_attention(q, cache, pos, scale, backend=backend, interpret=interpret,
                                  tile_kv=tile_kv, layer_idx=local, block_size=block_size)
             ids = None

@@ -326,7 +326,7 @@ def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a1
     and _k128/_k256 batch two/four independently scaled groups.
     Coarse _pipelined variants stagger the two projection DMAs, using
     independent group sums or wider BF16 contractions (w4a16_mxu_pipelined).
-    k_chunk selects 128, 256, 512 or 1024 decoded K rows per contraction.
+    k_chunk selects up to 2048 decoded K rows per unpack.
     Factored and INT8 dots always use one 64-row group.
     Multitile down uses the full width if smaller, or a dividing subchunk.
     layer_idx addresses coarse [layers*experts, ...] panel banks directly.
@@ -526,6 +526,13 @@ def pack_q4_split_pairs(panel, tile_k, q4_layout="byte_pair"):
     return xp.concatenate((packed, panel[..., tile_k//8:, :]), axis=-2)
 
 
+_BYTE_FACTORED = ("w4a8_byte_factored_bf16", "w4a8_split_u8_factored_bf16")
+
+
+def _integer_activations(mode):
+    return mode.startswith("w4a8") and "_mxu_" not in mode and "_factored_" not in mode
+
+
 def _split_mode(layout, mode):
     choices = {
         "bf16_pair": ("w4a16_factored_pair", "w4a16_factored_pair_exact", "w4a16_centered_pair", "w4a16_mxu_pair",
@@ -533,7 +540,7 @@ def _split_mode(layout, mode):
                       "w4a16_mxu_pair_bf16", "w4a16_centered_mxu_bf16"),
         "byte_pair": ("w4a8_byte_pair", "w4a8_split_u8", "w4a8_byte_pair_pipelined",
                       "w4a8_split_u8_pipelined", "w4a8_byte_mxu_bf16", "w4a8_byte_mxu_f32",
-                      "w4a8_split_u8_mxu_bf16"),
+                      "w4a8_split_u8_mxu_bf16", *_BYTE_FACTORED),
         "native_u4": ("w4a8_native_u4", "w4a8_native_i4"),
     }.get(layout)
     if not choices or mode not in (None, "auto", *choices):
@@ -851,11 +858,11 @@ def _unpack_groups(words, mode):
             # Contract q-8 directly. Symmetric groups then have zero correction.
             return rhs - jnp.bfloat16(24)
         return rhs - jnp.bfloat16(16) if "exact" in mode else rhs
-    if mode in ("w4a8_byte_pair", "w4a8_byte_pair_pipelined", "w4a8_byte_mxu_bf16", "w4a8_byte_mxu_f32"):
+    if mode.startswith("w4a8_byte_"):
         lo = pltpu.bitcast(words & 0x0f0f0f0f, jnp.int8)
         hi = pltpu.bitcast((words >> 4) & 0x0f0f0f0f, jnp.int8)
         return jnp.concatenate((lo, hi), axis=1)
-    if mode in ("w4a8_split_u8", "w4a8_split_u8_pipelined", "w4a8_split_u8_mxu_bf16"):
+    if mode.startswith("w4a8_split_u8"):
         b = pltpu.bitcast(words, jnp.uint8)
         return jnp.concatenate((b & 15, b >> 4), axis=1).astype(jnp.int8)
     if mode == "w4a8_native_u4":
@@ -932,7 +939,7 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None):
             acc += _bf16_dot(lhs[:, start:stop], jnp.concatenate(blocks, axis=0))
         return acc
     pipelined = mode.endswith("_pipelined")
-    wide = mode == "w4a8_split_u8_pipelined" or k_chunk > 256 and mode in (
+    wide = mode in ("w4a8_split_u8_pipelined", *_BYTE_FACTORED) or k_chunk > 256 and mode in (
         "w4a8_byte_pair_pipelined", "w4a16_factored_pair_pipelined",
         "w4a8_split_u8", "w4a8_byte_pair", "w4a16_factored_pair", "w4a16_centered_pair")
     if pipelined or wide:
@@ -947,13 +954,15 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None):
             stop = min(start+batch, groups)
             words = buf[slot, 8*start:8*stop, :].reshape(stop-start, 8, -1)
             rhs = _unpack_groups(words, mode)
+            if mode in _BYTE_FACTORED:
+                rhs = rhs.astype(jnp.bfloat16)
             for first in range(start, stop, len(partial)):
                 # Issue both independent dots before consuming either result.
                 dots = []
                 for g in range(first, min(first+len(partial), stop)):
                     a = lhs[:, g*64:(g+1)*64]
                     w = rhs[g-start]
-                    dots.append(_int_dot(a, w) if mode.startswith("w4a8") else _bf16_dot(a, w))
+                    dots.append(_int_dot(a, w) if _integer_activations(mode) else _bf16_dot(a, w))
                 for g, dot in enumerate(dots, first):
                     value = dot.astype(jnp.float32)*meta[0][g:g+1] + sums[:, g:g+1]*meta[1][g:g+1]
                     partial[g % len(partial)] += value
@@ -1005,15 +1014,16 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None):
 
 def q4_fused_decode(x, banks, layer_idx, *, tile_k=1024, mode=None, q4_layout="legacy", k_chunk=256,
                     residual=None, norm=None, rms_eps=1e-5, interpret=False, vmem_budget=None,
-                    uniform_symmetric_scale=None, input_norm=None):
+                    uniform_symmetric_scale=None, input_norm=None, dma_slots: int = 2):
     """Stream rank-5 Q4 banks for one projection, FFN, or O + residual + FFN.
 
     Factored mode computes the original FP16 affine values in FP32. Use
     w4a16_mxu_pipelined to retain the legacy BF16 weight rounding boundary.
     For split layouts, pass the same q4_layout used by pack_q4_split_pairs.
-    Byte-layout MXU modes keep BF16 activations. The _bf16 variants round
-    metadata before reconstruction and can lose accuracy for affine groups.
-    MXU pairs contract 256, 512 or 1024 decoded rows per dot. For factored
+    Byte-layout MXU and factored BF16 modes keep BF16 activations. Only
+    MXU _bf16 variants round metadata before reconstruction. Byte factored
+    modes contract 0..15 directly with the original FP32 scale and bias.
+    MXU pairs contract up to 2048 decoded rows per dot. For factored
     and byte pairs the default retains the single-group unpack for A/B
     comparisons. Larger chunks batch unpacking, preserving per-group dots.
     For centered pairs, uniform_symmetric_scale explicitly overrides panel
@@ -1030,7 +1040,7 @@ def q4_fused_decode(x, banks, layer_idx, *, tile_k=1024, mode=None, q4_layout="l
         raise ValueError("a positive uniform scale requires centered pairs")
     if (q4_layout == "legacy" and mode not in ("w4a16_factored_q_pipelined", "w4a8_int8_fast_pipelined",
                                                "w4a16_mxu_pipelined")
-            or type(k_chunk) is not int or k_chunk not in (256, 512, 1024)
+            or type(k_chunk) is not int or k_chunk not in (256, 512, 1024, 2048)
             or k_chunk != 256 and (q4_layout not in ("bf16_pair", "byte_pair")
                                    or mode == "w4a16_factored_pair_exact")
             or type(tile_k) is not int or tile_k % 128
@@ -1049,9 +1059,11 @@ def q4_fused_decode(x, banks, layer_idx, *, tile_k=1024, mode=None, q4_layout="l
         return _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk)
 
     # Reserve additional VMEM for the wider decoded BF16 RHS.
-    extra = max(0, min(tile_k, k_chunk)-256)*banks[0].shape[-1]*2
+    extra = 0
+    if "_mxu_" in mode or uniform_symmetric_scale is not None:
+        extra = max(0, min(tile_k, k_chunk)-256)*banks[0].shape[-1]*2
     return _decode_stream(x, banks, layer_idx, tile_k=tile_k, q4_dot=dot,
-                          integer=mode.startswith("w4a8") and "_mxu_" not in mode, residual=residual, norm=norm,
+                          integer=_integer_activations(mode), residual=residual, norm=norm, dma_slots=dma_slots,
                           rms_eps=rms_eps, interpret=interpret, vmem_budget=vmem_budget,
                           q4_extra_bytes=extra, input_norm=input_norm)
 
@@ -1156,7 +1168,7 @@ def _project_fused_multitile_tpu(x, routes, weights, interpret, q4_decode, k_chu
                     op.start()
 
             load.wait()
-            integer = q4_decode.startswith("w4a8") and "_mxu_" not in q4_decode and not dma_only
+            integer = _integer_activations(q4_decode) and not dma_only
             if integer:
                 codes, sx = quantize_int8(x_buf[s])
             gu_copy.wait()
@@ -1870,7 +1882,7 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
     grouped = coarse_only or q4_decode in ("w4a16_factored", "w4a16_factored_q", "w4a16_factored_q_fast",
                             "w4a16_factored_bits", "w4a16_factored_q_k128", "w4a16_factored_q_k256",
                             "w4a8_int8", "w4a8_int8_fast")
-    chunks = (64, 128, 256, 512, 1024) if grouped else (128, 256, 512, 1024)
+    chunks = (64, 128, 256, 512, 1024, 2048) if grouped else (128, 256, 512, 1024, 2048)
     if (not grouped and q4_decode not in ("legacy", "magic_f32", "bf16_vpu", "w4a16_magic_bf16")
             or grouped and not weights.fused_multitile
             or (coarse_only or q4_decode in ("w4a8_int8", "w4a8_int8_fast")) and not weights.coarse_panels

@@ -48,7 +48,7 @@ def gaussian_bank(rng, layers, n, k, tn, tk):
 def test_mode(b, expected):
     assert dec.recommended_dense_q4_mode(b) == expected
     assert dec.recommended_dense_q4_mode(b, layout="bf16_pair") == expected
-    expected_byte = "w4a8_byte_mxu_bf16" if b >= 64 else BYTE
+    expected_byte = "w4a8_byte_mxu_bf16"
     assert dec.recommended_dense_q4_mode(b, layout="byte_pair") == expected_byte
     with pytest.raises(ValueError):
         dec.recommended_dense_q4_mode(b, layout="legacy")

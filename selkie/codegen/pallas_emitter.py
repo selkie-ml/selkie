@@ -4,10 +4,12 @@ Each program owns whole rows. Both passes of a split run in that program.
 Stable ranks need a single block spanning the batch. Scatter outputs are
 published from disjoint row tiles once the grid has completed.
 """
+from inspect import getsource
 from math import prod
 from textwrap import indent
 
 from .common import PALLAS_TPU_V6E, make_kernel, schedule_program, shape_of, strides
+from .rope_mxu import rope_mxu128
 
 
 _DTYPE = dict(f32="float32", f16="float16", i32="int32", i8="int8",
@@ -45,46 +47,14 @@ def as_float(x):
     return x if x.dtype == jnp.float32 else x.astype(jnp.float32)
 """
 
-_ROPE_MXU = """
-def rope_mxu128(x, cos, sin, width):
-    # Build the signed permutations in the kernel without captured arrays.
-    r = lax.iota(jnp.int32, 128)[:, None]
-    c = lax.iota(jnp.int32, 128)[None, :]
-    swap = ((r ^ 1) == c).astype(jnp.bfloat16)
-    # Lane numbers are nonnegative. A shift avoids signed floor division
-    # and its device-specific sign lowering during offline export.
-    half = c >> 1
-    low = (r == half).astype(jnp.float32)
-    high = ((r - 64) == half).astype(jnp.float32)
-    sign = jnp.where((c & 1) == 1, 1.0, -1.0)
-    repeat = jnp.concatenate((low, high), axis=1).astype(jnp.bfloat16)
-    signed = jnp.concatenate((low * sign, high * sign), axis=1).astype(jnp.bfloat16)
-
-    def dm3(a, weights):
-        # Each column selects one lane. Carry the two rounding residuals
-        # through the same permutation and accumulate in float32.
-        a = a.reshape(-1, 128)
-        h0 = a.astype(jnp.bfloat16)
-        residual = a - h0.astype(jnp.float32)
-        h1 = residual.astype(jnp.bfloat16)
-        h2 = (residual - h1.astype(jnp.float32)).astype(jnp.bfloat16)
-
-        def dot(t):
-            return lax.dot_general(t, weights, (((1,), (0,)), ((), ())),
-                                   precision=lax.Precision.DEFAULT,
-                                   preferred_element_type=jnp.float32)
-        return (dot(h0) + dot(h1) + dot(h2)).reshape(x.shape[:-1] + (width,))
-
-    swapped = dm3(x, swap)
-    return x * dm3(cos, repeat) + swapped * dm3(sin, signed)
-
+_ROPE_MXU = getsource(rope_mxu128) + """
 def rope_prefix(x, cos, sin):
     width = x.shape[-1]
     use_mxu = (width >= 256 and width % 256 == 0 and lax is not None
                and getattr(jnp, 'bfloat16', jnp.float32) != jnp.float32)
     if use_mxu:
         angles = x.shape[:-1] + (width // 2,)
-        return rope_mxu128(x, jnp.broadcast_to(cos, angles), jnp.broadcast_to(sin, angles), width)
+        return rope_mxu128(x, jnp.broadcast_to(cos, angles), jnp.broadcast_to(sin, angles), width, lax, jnp)
     # Unit-stride slices for small rotations and array-module execution.
     lanes = x.reshape(x.shape[:-1] + (width // 2, 2))
     even, odd = lanes[..., 0], lanes[..., 1]
