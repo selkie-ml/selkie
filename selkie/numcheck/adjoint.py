@@ -1,10 +1,12 @@
 """Directional derivative checks for continuous primals and explicit surrogates."""
 from __future__ import annotations
 
+from fractions import Fraction
 from math import inf
 
 import numpy as np
 
+from selkie.numeric import exact_fraction
 from selkie.numcheck.types import CheckRecord
 
 
@@ -146,3 +148,78 @@ def check_anchored_adjoint(jvp, vjp, x, v, u, *, ref_vjp=None, surrogate=None,
     details.append(("anchor_error", anchor))
     return CheckRecord("anchored_adjoint", mismatch, limit, bool(ok),
                        max(mismatch, anchor), "fp64", tuple(details))
+
+
+def check_directional_adjoint_certified(fn, x, v, u, uJv, *, E=None, M3=None,
+                                        adjoint_error=0., cell=None) -> CheckRecord:
+    """Check a projected derivative using caller-certified directional bounds.
+
+    E bounds each evaluation of u·f. Snap the nominal step down to a binary
+    grid where both endpoints are exact. Rational projections avoid charging
+    the evaluation budget for rounding in the checker itself.
+    """
+    def record(status, count=0, error=inf, limit=0., h=None):
+        return CheckRecord("directional_adjoint", error, limit, status == "PROVED",
+                           error, "central_difference",
+                           (("status", status), ("steps", count), ("h", h)))
+
+    try:
+        evaluation, third, adjoint, derivative = map(exact_fraction, (E, M3, adjoint_error, uJv))
+    except (ArithmeticError, TypeError, ValueError):
+        return record("UNKNOWN")
+    if evaluation <= 0 or third <= 0 or adjoint < 0:
+        return record("UNKNOWN")
+    dtype = np.asarray(x).dtype
+    x, v, u = _directions(x, v, u)
+    if not all(np.isfinite(t).all() for t in (x, v, u)):
+        return record("UNKNOWN")
+    try:
+        base = np.cbrt(float(3*evaluation/third))
+    except OverflowError:
+        return record("UNKNOWN")
+    center = None if cell is None else np.copy(cell(x))
+    checked = []
+    for j in (-2, -1, 0, 1, 2):
+        nominal = np.ldexp(base, j)
+        if not np.isfinite(nominal) or nominal <= 0:
+            continue
+        for bits in range(53, 0, -1):
+            m, e = np.frexp(nominal)
+            h = np.ldexp(np.floor(np.ldexp(m, bits)), e-bits)
+            if not h:
+                break
+            with np.errstate(over="ignore"):
+                plus, minus = ((x + s*h*v).astype(dtype) for s in (1, -1))
+            if not np.isfinite(plus).all() or not np.isfinite(minus).all():
+                break
+            t = Fraction(h)
+            if all(Fraction(float(a))-Fraction(c) == Fraction(c)-Fraction(float(b)) == t*Fraction(d)
+                   for a, b, c, d in zip(plus.flat, minus.flat, x.flat, v.flat)):
+                if cell is not None and any(not np.array_equal(cell(z), center) for z in (plus, minus)):
+                    break
+                a, b = np.copy(fn(plus)), np.asarray(fn(minus))
+                if a.shape != u.shape or b.shape != u.shape:
+                    raise ValueError("cotangent shape mismatch")
+                try:
+                    difference = resolution = Fraction(0)
+                    for w, r, l in zip(u.flat, a.flat, b.flat):
+                        weight = exact_fraction(w)
+                        difference += weight*(exact_fraction(r)-exact_fraction(l))
+                        # A large common offset can swallow the whole step
+                        # before the checker ever sees the endpoints.
+                        for y in (r, l):
+                            if isinstance(y, (float, np.floating)):
+                                resolution += abs(weight*exact_fraction(np.spacing(y)))/4
+                except (ArithmeticError, TypeError, ValueError):
+                    return record("UNKNOWN")
+                slope = difference/(2*t)
+                limit = evaluation/t + third*t*t/6 + adjoint
+                error = abs(slope-derivative)
+                if resolution > evaluation and error <= limit + resolution/t:
+                    break
+                checked.append((error/limit, float(error), float(limit), float(h)))
+                break
+    if not checked:
+        return record("UNKNOWN")
+    ratio, error, limit, h = max(checked)
+    return record("PROVED" if ratio <= 1 else "REFUTED", len(checked), error, limit, h)

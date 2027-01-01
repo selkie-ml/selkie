@@ -6,13 +6,18 @@ import time
 
 import numpy as np
 
+from selkie.algebra.fidelity import gamma_rational
 from selkie.contracts import CanonicalTarget
+from selkie.numeric import (
+    EnvResolution, IEEE_F32, UNRESOLVED_ENV_EXIT_CODE, UNRESOLVED_ENV_STATUS,
+    precision_env_key, propagate, validate_env,
+)
 
 from .bank import ALL_LANES, make_two_pass_inputs
 from .budget import BudgetGovernor, TIER_BUDGETS
 from .diagnose import build_autopsy, classify_failure
 from .invariants import execution_counts, wipe_succeeded
-from .oracle import check_atomic_policy, compare_tensors, kl_metrics
+from .oracle import check_atomic_policy, compare_tensors, condition_bound, kl_metrics, storage_error
 from .registry import default_registry
 from .report import resolve_exit_code
 from .shrink import shrink_recipe, with_command
@@ -62,6 +67,46 @@ class _Costs:
 
 class _DeadlineReached(Exception):
     pass
+
+
+def case_digest(spec, *, backend="cpu", arch=None):
+    """Process-local commitment to the live descriptor, factories and target."""
+    from selkie.algebraic_proof import digest_payload
+    from .cegar import _program
+
+    env = dict(spec.metadata).get("env", IEEE_F32)
+    factories = (spec.make_inputs, spec.make_candidate, spec.make_reference,
+                 spec.probes, spec.atomic_inputs, spec.surrogate_primal)
+    return digest_payload("case.v1", spec, backend, arch, precision_env_key(env),
+                          tuple((id(f), _program(f)) for f in factories if f is not None))
+
+
+def _matches_case(spec, goal, kernel, backend, arch):
+    """The trusted lowering must independently reconstruct the entire goal."""
+    env = dict(spec.metadata).get("env", IEEE_F32)
+    build = getattr(kernel, "goal_for_case", None)
+    return (env.resolution is not EnvResolution.UNRESOLVED_ENV and callable(build)
+            and getattr(goal, "env", None) == precision_env_key(env)
+            and getattr(goal, "facts", None) == case_digest(spec, backend=backend, arch=arch)
+            and goal == build(spec, backend=backend, arch=arch))
+
+
+def bind_tier_a_case(spec, goal, proof, *, kernel=None, backend="cpu", arch=None):
+    """Leave unmatched cases on the ordinary numerical path."""
+    if not _matches_case(spec, goal, kernel, backend, arch):
+        return spec
+    binding = (backend, arch, goal, proof, kernel)
+    return replace(spec, metadata=(*spec.metadata, ("tier_a", binding)))
+
+
+def _exact_case(spec, env, backend, arch):
+    from .cegar import verify_tier_a_bypass
+
+    target, revision, goal, proof, kernel = dict(spec.metadata)["tier_a"]
+    return ((backend, arch) == (target, revision)
+            and spec.metadata[-1][0] == "tier_a"
+            and _matches_case(replace(spec, metadata=spec.metadata[:-1]), goal, kernel, backend, arch)
+            and verify_tier_a_bypass(goal, proof, kernel=kernel, env=env))
 
 
 class _Measured:
@@ -120,6 +165,88 @@ class _Measured:
         return {name: np.copy(value) for name, value in output.items()}
 
 
+def _attention_bound(arrays, window, name, bits):
+    """Propagate cancellation in the two equivalent softmax pullback schedules.
+
+    Both subtract a probability-weighted mean from each live u·v. Bound
+    the two dots before subtracting, even when the resulting gradient is zero.
+    """
+    q, k, v, u = (arrays[key] for key in ("q", "k", "v", "u"))
+    t, d = q.shape[-2:]
+    scale = d**-.5
+    lag = np.arange(t)[:, None] - np.arange(t)
+    scores = (q @ k.swapaxes(-1, -2))*scale + arrays["mask"]
+    scores = np.where((lag >= 0) & (lag < window), scores, -np.inf)
+    exp = np.exp(scores - scores.max(-1, keepdims=True))
+    prob = exp / exp.sum(-1, keepdims=True)
+    if name == "y":
+        return condition_bound(prob, v.swapaxes(-1, -2), bits=bits, split_k=2)
+    mass = abs(u) @ abs(v).swapaxes(-1, -2)
+    ds = prob * (mass + (prob*mass).sum(-1, keepdims=True))
+    error = np.nextafter(ds * float(gamma_rational(2*d + t + 2, bits)), np.inf)
+    if name == "dmask":
+        return error
+    if name == "dk":
+        ds, error = ds.swapaxes(-1, -2), error.swapaxes(-1, -2)
+    operand = q if name == "dk" else k
+    return scale*condition_bound(ds, operand.swapaxes(-1, -2), bits=bits, e_a=error)
+
+
+def probe_bound(spec, inputs, reference, inactive=None, *, output=None):
+    """Use declared scalar stages or output-major dot operands when available.
+
+    Otherwise compare a single floating boundary at the observed scale. This
+    is a probe threshold, never a certificate for an opaque program.
+    """
+    meta = dict(spec.metadata)
+    env = meta.get("env", IEEE_F32)
+    validate_env(env)
+    bits = env.accumulator_bits
+    ref = np.abs(np.asarray(reference, np.float64))
+    inactive = inactive or {}
+    arrays = {k: np.where(inactive.get(k, False), 0., np.asarray(x, np.float64))
+              for k, x in inputs.items()
+              if np.asarray(x).dtype.kind == "f"}
+    eta = 2.**env.emin if env.input_ftz or env.output_ftz else env.subnormal_quantum
+    fence = np.asarray(meta.get("e_fence", 0.), float) + storage_error(ref, env)
+    if env.machine and env.machine.G:
+        lanes = [np.broadcast_to(x, ref.shape) for x in arrays.values()]
+        errors = np.empty(ref.shape)
+        for i in np.ndindex(ref.shape):
+            box = [(x[i], x[i]) for x in lanes]
+            bound = propagate(env.machine.G, box, env=env)
+            if bound.status != "PROVED":
+                raise ValueError(bound.reason)
+            errors[i] = bound.error
+        return errors + fence
+    if (spec.family == "attention" and output in ("y", "dq", "dk", "dmask")
+            and {"q", "k", "v", "u", "mask"} <= arrays.keys() and "window" in inputs):
+        return _attention_bound(arrays, inputs["window"], output, bits) + eta + fence
+    names = meta.get("dot_inputs")
+    if names is None:
+        names = next((pair for pair in (("a", "b"), ("x", "w"))
+                      if all(k in arrays for k in pair)), None)
+    if names:
+        a, b = (arrays[k] for k in names)
+        if a.ndim and b.ndim and b.shape[-1] == a.shape[-1]:
+            k = a.shape[-1]
+            daz = 2.**env.emin if env.input_ftz else 0.
+            bound = condition_bound(a, b, bits=bits, split_k=meta.get("split_k"),
+                                    eta_subnormal=(2*k+1)*eta,
+                                    e_a=np.where(abs(a) < daz, abs(a), 0.),
+                                    e_b=np.where(abs(b) < daz, abs(b), 0.))
+            if bound.shape == ref.shape:
+                return bound + fence
+        if "dot_inputs" in meta:
+            raise ValueError("invalid declared dot operands")
+    if len(arrays) == 1:
+        x = next(iter(arrays.values()))
+        if x.ndim and x.shape[:-1] == ref.shape:
+            k = x.shape[-1]
+            return condition_bound(x, np.ones(k), bits=bits, eta_subnormal=k*eta, e_fence=fence)
+    return condition_bound(ref[..., None], [1.], bits=bits, eta_subnormal=eta, e_fence=fence)
+
+
 def _observations(spec, op, inputs, inactive, tier, checks, costs):
     with costs.charge("stage"):
         clean, poison = make_two_pass_inputs(inputs, inactive)
@@ -154,9 +281,10 @@ def _observations(spec, op, inputs, inactive, tier, checks, costs):
                                   tol_class="byte_exact", details=(("output", name),)), a, b
             else:
                 discrete = b.dtype.kind in "iub"
-                m = compare_tensors(a, b, atol=0. if discrete else 1e-7, rtol=0. if discrete else 1e-5)
+                limit = 0. if discrete else probe_bound(spec, inputs, b, inactive, output=name)
+                m = compare_tensors(a, b, atol=limit)
                 yield CheckRecord(label, m["ratio"], 1., m["passed"], m["max_abs"],
-                                  "exact" if discrete else "atol_rtol"), a, b
+                                  "exact" if discrete else "condition_bound"), a, b
             if not replay and name == "logits":
                 kl = kl_metrics(a, b)
                 limit = CanonicalTarget().max_kl_mbpb
@@ -240,6 +368,8 @@ def run_suite(*, tier=Tier.QUICK, backend="cpu", ops=None, checks=None, seed=300
                               max_new_compiles_override=max_new_compiles)
     costs = _Costs(clock)
     cases, errors, autopsies, repros = [], [], [], []
+    bypasses = 0
+    unresolved = False
     info = {}
     try:
         adapter = registry.resolve_backend(backend)
@@ -318,6 +448,19 @@ def run_suite(*, tier=Tier.QUICK, backend="cpu", ops=None, checks=None, seed=300
         observations = []
         error = None
         try:
+            meta = dict(spec.metadata)
+            env = meta.get("env", IEEE_F32)
+            validate_env(env)
+            if env.resolution is EnvResolution.UNRESOLVED_ENV:
+                unresolved = True
+                raise ValueError(UNRESOLVED_ENV_STATUS)
+            if (not mutation and not repro and "tier_a" in meta
+                    and _exact_case(spec, env, backend, arch)):
+                bypasses += 1
+                record = CheckRecord("tier_a", 0., 0., True, tol_class="BIT")
+                cases.append(dict(name=spec.name, shape=shape, lanes=lanes, checks=(record,),
+                                  verdict="✓", error=None))
+                continue
             current = adapter.info() if costs.packed else info
             needs_compile = current.get("needs_compile", False) or (
                 cold and not costs.packed and current.get("has_compile_cache", False))
@@ -386,10 +529,13 @@ def run_suite(*, tier=Tier.QUICK, backend="cpu", ops=None, checks=None, seed=300
     status, verdict = {ExitCode.PASS: ("pass", "✓"), ExitCode.NUMERICAL_FAIL: ("fail", "✗"),
                        ExitCode.INCOMPLETE_BUDGET: ("skipped_due_to_budget", "⊘"),
                        ExitCode.INFRA_ERROR: ("infra_error", "✗")}[code]
+    if unresolved and not autopsies:
+        status, code = UNRESOLVED_ENV_STATUS, UNRESOLVED_ENV_EXIT_CODE
     records = [r for case in cases for r in case["checks"]]
     kl = max((r.metric for r in records if r.name == "kl_mbpb"), default=0.)
     summary = dict(verdict=verdict, total=len(records), passed=sum(bool(c.passed) for c in records),
-                   kl_bpb=kl / 1000., kl_mbpb=kl, errors=tuple(errors))
+                   kl_bpb=kl / 1000., kl_mbpb=kl, errors=tuple(errors),
+                   tier_a_bypasses=bypasses, numerical_calls=costs.launches)
     return NumcheckReport(1, code == ExitCode.PASS, status, code, tier, backend, seed,
                           costs.receipt(governor, cold, info), tuple(cases),
                           tuple(a.failure_key for a in autopsies), tuple(autopsies),
