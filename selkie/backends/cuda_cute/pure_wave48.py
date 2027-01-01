@@ -318,7 +318,7 @@ __device__ __forceinline__ void tmma_smem_impl(const uint4* x, Matrix a, Matrix 
                 if(m>=BM) continue;
                 float y=sum[t][j][i];
                 if constexpr(SK>1)
-                    partial[((plane*SK+sp)*BM+m)*width+offset+r]=y;
+                    partial[((size_t(plane)*SK+sp)*BM+m)*size_t(width)+size_t(offset)+size_t(r)]=y;
                 else {
                     float u=0.f;
                     if constexpr(dual) u=up[t][j][i];
@@ -333,13 +333,14 @@ template<int BM, int OP, int SK>
 __device__ __forceinline__ void tmma_reduce(const uint4*, Matrix a, Matrix b, Matrix c,
         B* out, B* k, B* v, const float* partial, int N, int, int KV) {
     int width=OP==QKV ? N+2*KV : (OP==GATE_UP ? 2*N : N);
-    int idx=blockIdx.x*blockDim.x+threadIdx.x, stride=BM*width;
+    size_t idx=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    size_t stride=size_t(BM)*size_t(width);
     if(idx>=stride) return;
     float y=0.f, up=0.f;
     #pragma unroll
     for(int s=0;s<SK;++s) {
-        y+=partial[s*stride+idx];
-        if constexpr(OP==GATE_UP_SWIGLU) up+=partial[(SK+s)*stride+idx];
+        y+=partial[size_t(s)*stride+idx];
+        if constexpr(OP==GATE_UP_SWIGLU) up+=partial[size_t(SK+s)*stride+idx];
     }
     int row=idx/width, r=idx%width, n=N;
     if constexpr(OP==QKV) {

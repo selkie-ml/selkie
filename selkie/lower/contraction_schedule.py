@@ -560,13 +560,15 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
         steps = q * _ceil(depth, s.bk)
         shared = steps * (2 * lds * target.active_cores / (1000 * target.lds_gbs) + target.bar_us)
         tile = max(math, deq) + (1 - target.overlap_pipe) * min(math, deq) + shared
-    merge = traffic / (1000 * target.dram_gbs) + (target.issue_us if traffic else 0.)
+    workspace_us = traffic / (1000 * target.dram_gbs)
+    merge = workspace_us + (target.issue_us if traffic else 0.)
     if split_overlay:
         # Service is measured per resident wave. The final grid tail and
         # device-wide join are priced separately from in-group barriers.
         service_factor = (full * service(resident) + service(rem)) / q
+        # The serial floor divides K by active. Price the longest padded-tree partition.
         cost = evaluate_split_k_cost(
-            grid=grid // active, cores=target.active_cores, split_k=active, m=spec.m, n=spec.n, k=spec.k,
+            grid=grid // active, cores=target.active_cores, split_k=active, m=spec.m, n=spec.n, k=depth * active,
             acc_bytes=4 * dual, weight_bytes=rhs * _ceil(spec.n, width) * active,
             replicated_input_bytes=lhs * _ceil(spec.m, s.bm), output_bytes=output * grid,
             t_tile_us=tile / q, dram_read_gbs=target.dram_gbs / service_factor,
@@ -575,6 +577,10 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
             rho=target.overlap_mem, split_overlay=split_overlay)
         mem = max(cost.memory_us, (rhs + lhs + output) * grid / (1000 * target.l2_gbs))
         tile, merge = cost.compute_us, cost.join_us
+        if active == 1 and traffic:
+            # A requested split still emits a reducer for the single partial.
+            issue = target.issue_us if split_overlay.issue_us is None else split_overlay.issue_us
+            merge = workspace_us + split_overlay.barrier_drain_us + issue
     total = target.issue_us + max(mem, tile) + (1 - target.overlap_mem) * min(mem, tile) + merge
     if split_overlay and cost.serial_k_us:
         # Preserve the per-threadgroup floor after accounting for repeated L2 reads.
@@ -632,12 +638,15 @@ def _shape(estimate: ScheduleCostEstimate) -> tuple[int, int, int]:
 def build_stratified_shortlist(spec: ContractionSpec, target: TargetResourceDescriptor,
                                candidates: Iterable[ScheduleCandidate] | None = None, *,
                                max_candidates: int = 8, strict_ulp: bool | None = None,
-                               compiler_reports: dict[str, CompilerResourceReport] | None = None
+                               compiler_reports: dict[str, CompilerResourceReport] | None = None,
+                               split_overlay: SplitCostOverlay | None = None
                                ) -> list[ScheduleCostEstimate]:
     """Reserve family slots, diversify within 2% of the fastest, then anchor and refill."""
     _count(max_candidates, "max_candidates", 1)
     if max_candidates > 8:
         raise ValueError("max_candidates must be <= 8")
+    if split_overlay:
+        split_overlay.validate_sku(target.name)
     strict = is_strict_ulp(spec, strict_ulp=strict_ulp)
     if candidates is None:
         candidates = enumerate_default_candidates(spec, target, include_approximate=not strict)
@@ -662,7 +671,7 @@ def build_stratified_shortlist(spec: ContractionSpec, target: TargetResourceDesc
             spec.validate_schedule(candidate.schedule)
         except ValueError:
             continue
-        estimate = _estimate(spec, candidate, target, strict, numerics_id)
+        estimate = _estimate(spec, candidate, target, strict, numerics_id, split_overlay=split_overlay)
         if estimate.feasible:
             pools[estimate.schedule.dispatch_family].append(estimate)
 
@@ -886,7 +895,8 @@ _Timer = Callable[[ScheduleCostEstimate], int | tuple[int, CompilerResourceRepor
 
 def _time_candidate(request_id: str, spec: ContractionSpec, target: TargetResourceDescriptor,
                     estimate: ScheduleCostEstimate, strict: bool, timer: _Timer,
-                    warmups: int, replays: int, deadline: int) -> tuple[TimingReceipt, ScheduleCostEstimate]:
+                    warmups: int, replays: int, deadline: int,
+                    split_overlay: SplitCostOverlay | None = None) -> tuple[TimingReceipt, ScheduleCostEstimate]:
     samples = []
     warmed = 0
     status, reason = "ok", ""
@@ -902,7 +912,7 @@ def _time_candidate(request_id: str, spec: ContractionSpec, target: TargetResour
                     raise ValueError("invalid compiler report")
                 if report != estimate.candidate.compiler_report:
                     candidate = replace(estimate.candidate, compiler_report=report)
-                    estimate = _estimate(spec, candidate, target, strict)
+                    estimate = _estimate(spec, candidate, target, strict, split_overlay=split_overlay)
                 if not estimate.feasible:
                     reason = estimate.reject_reason
                     status = {"spill_bytes_nonzero": "rejected_spill",
@@ -940,7 +950,8 @@ def _winner_record(winner: ScheduleCostEstimate, receipt: TimingReceipt, coverag
 
 def _restore(record: dict, spec: ContractionSpec, target: TargetResourceDescriptor, strict: bool,
              candidates: Iterable[ScheduleCandidate] | None,
-             reports: dict[str, CompilerResourceReport] | None
+             reports: dict[str, CompilerResourceReport] | None,
+             split_overlay: SplitCostOverlay | None = None
              ) -> tuple[ScheduleCostEstimate, TimingReceipt] | None:
     """Rebuild from the bound identity and recheck legality against this request."""
     try:
@@ -979,7 +990,7 @@ def _restore(record: dict, spec: ContractionSpec, target: TargetResourceDescript
         # the updated register count would still allow it to run.
         if candidate.compiler_report != receipt.compiler_report:
             return None
-        winner = _estimate(spec, candidate, target, strict)
+        winner = _estimate(spec, candidate, target, strict, split_overlay=split_overlay)
         if winner.feasible:
             return winner, receipt
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
@@ -1000,13 +1011,16 @@ def autotune_contraction(spec: ContractionSpec, target: TargetResourceDescriptor
                          budget_ms: float = 180., warmups: int = 2, replays: int = 5,
                          split_policy: str = "default_1248", toolchain_id: str | None = None,
                          strict_ulp: bool | None = None,
-                         compiler_reports: dict[str, CompilerResourceReport] | None = None
+                         compiler_reports: dict[str, CompilerResourceReport] | None = None,
+                         split_overlay: SplitCostOverlay | None = None
                          ) -> AutotuneResult:
     """Time individual launches cooperatively. An in-flight call must return to stop."""
     if type(budget_ms) not in (float, int) or not 0 < budget_ms <= 200:
         raise ValueError("budget_ms must be in (0, 200]")
     _count(warmups, "warmups")
     _count(replays, "replays", 1)
+    if split_overlay:
+        split_overlay.validate_sku(target.name)
     start = time.monotonic_ns()
     deadline = start + int(budget_ms * 1_000_000)
     strict = is_strict_ulp(spec, strict_ulp=strict_ulp)
@@ -1016,6 +1030,7 @@ def autotune_contraction(spec: ContractionSpec, target: TargetResourceDescriptor
         candidates = tuple(candidates)
     key, _ = build_cache_key(
         spec, target, split_policy=split_policy, toolchain_id=toolchain_id, strict_ulp=strict,
+        split_overlay=split_overlay,
         atom_digest=_search_digest(c.atom_digest for c in candidates or ()),
         pipeline_digest=_search_digest(pipeline_digest(c.pipeline_plan) if c.pipeline_plan else ""
                                        for c in candidates or ()))
@@ -1027,7 +1042,7 @@ def autotune_contraction(spec: ContractionSpec, target: TargetResourceDescriptor
         reports={k: asdict(v) for k, v in (compiler_reports or {}).items()}))
     record, source = cache._lookup(key, strict)
     if record and record.get("search_id") == search_id and record["coverage"] == "complete":
-        hit = _restore(record, spec, target, strict, candidates, compiler_reports)
+        hit = _restore(record, spec, target, strict, candidates, compiler_reports, split_overlay=split_overlay)
         if hit:
             winner, receipt = hit
             return AutotuneResult(key, True, source, record["coverage"],
@@ -1035,7 +1050,7 @@ def autotune_contraction(spec: ContractionSpec, target: TargetResourceDescriptor
                                   winner, receipt, (receipt,))
 
     shortlist = build_stratified_shortlist(spec, target, candidates, strict_ulp=strict,
-                                            compiler_reports=compiler_reports)
+                                            compiler_reports=compiler_reports, split_overlay=split_overlay)
     coverage = "complete"
     receipts, estimates = [], {}
     for estimate in shortlist:
@@ -1043,7 +1058,7 @@ def autotune_contraction(spec: ContractionSpec, target: TargetResourceDescriptor
             coverage = "partial"
             break
         receipt, updated = _time_candidate(key, spec, target, estimate, strict, timer_fn,
-                                           warmups, replays, deadline)
+                                           warmups, replays, deadline, split_overlay=split_overlay)
         receipts.append(receipt)
         estimates[receipt.schedule_id] = updated
         if receipt.status == "budget_exceeded" or time.monotonic_ns() >= deadline:

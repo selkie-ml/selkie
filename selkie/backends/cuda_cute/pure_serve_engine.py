@@ -1057,9 +1057,10 @@ class Episode:
             self.fast_splits = (self.prompt_dispatch.attn_splits
                                 if 1 in self.attn_splits_override
                                 else min(self.fast_splits, self.prompt_dispatch.attn_splits))
-            self.attention_splits = (self.dispatch["qkv"].attn_splits
-                                     if (batch_size in self.attn_splits_override or capacity > 512)
-                                     else 1)
+            qkv = self.dispatch["qkv"]
+            self.attention_splits = (qkv.attn_splits if qkv.use_double_buf_gqa
+                                     and (batch_size in self.attn_splits_override or capacity > 512)
+                                     else self.fast_splits)
         elif attn_splits_override:
             raise ValueError("attention split override requires a compatible Wave 48 profile")
         expanded = 2 * d * max(q, f) if prompt_len > 1 and (group or self.q4) else 0

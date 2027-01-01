@@ -763,6 +763,7 @@ def check_hardware_guardrails(hw: HardwareKnowledge, plan: HardwareLoweringPlan,
                               and plan.sync_mode in ("none", "ltw_slab", "two_stage")
                               and (plan.sync_mode == "none") == (plan.split_k == 1)),
         ("G6_NO_EMULATED_CLIFF", _precision_allowed(query, a)
+                                  and (not plan.hoist_zero_point or query.order is not OrderPolicy.EXACT)
                                   and (plan.a_dtype, plan.b_dtype, plan.acc_dtype)
                                   == (a.a_dtype, a.b_dtype, a.acc_dtype)),
         ("G7_LTW_PROFITABLE", sched.sync_mode == ("ltw_slab" if plan.sync_mode == "ltw_slab" else "none")
@@ -920,9 +921,10 @@ def _cost(hw, q, a, law, n, grid, split, join, rho, *, split_overlay: SplitCostO
         cache = hw.memory.outer_cache()
         tile_m = _round_up(max(min(q.M, 64), a.min_gemm_m), _tile_quanta(a)[0])
         tile_ops = 2 * tile_m * n * _round_up(ceil(q.K / split), a.atom_k)
-        lhs = ceil(_round_up(max(q.M, a.min_gemm_m), a.small_m_tile_m) * q.K * a.a_bits / 8)
+        padded_m = _round_up(max(q.M, a.min_gemm_m), a.small_m_tile_m)
+        lhs = ceil(padded_m * q.K * a.a_bits / 8)
         cost = evaluate_split_k_cost(
-            grid=grid, cores=cores, split_k=split, m=q.M, n=q.N, k=q.K,
+            grid=grid, cores=cores, split_k=split, m=padded_m, n=q.N, k=q.K,
             weight_bytes=reads - lhs + coalescing,
             replicated_input_bytes=lhs, output_bytes=writes, acc_bytes=ceil(a.acc_bits / 8),
             working_set_bytes=working_set_bytes, dram_read_gbs=main.read_gbs,

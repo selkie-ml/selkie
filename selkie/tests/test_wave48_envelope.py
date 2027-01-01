@@ -452,6 +452,23 @@ def test_solver_panels_and_overlay(monkeypatch):
         hw.solve_hardware_plan(profile, query, split_overlay=replace(overlay, sku_fingerprint="other"))
 
 
+def test_exact_plan_rejects_zero_point_hoisting():
+    knowledge = REFERENCE_TARGET_PROFILES["m5_ultra_80c"].hw
+    query = hw.WorkloadQuery(allowed_dtypes=("s8",), order=OrderPolicy.EXACT)
+    plan = hw.solve_hardware_plan(knowledge, query)
+    assert dict(hw.check_hardware_guardrails(knowledge, plan, query))["G6_NO_EMULATED_CLIFF"]
+    hoisted = replace(plan, hoist_zero_point=True)
+    assert not dict(hw.check_hardware_guardrails(knowledge, hoisted, query))["G6_NO_EMULATED_CLIFF"]
+
+
+def test_overlay_prices_padded_workspace():
+    knowledge = REFERENCE_TARGET_PROFILES["m5_ultra_80c"].hw
+    query = hw.WorkloadQuery(M=1, N=4096, K=4096, allowed_dtypes=("s8",), split_k_candidates=(2,))
+    plan = hw.solve_hardware_plan(knowledge, query, split_overlay=SplitCostOverlay(1.))
+    atom = next(a for a in knowledge.atoms if a.tag == plan.atom_tag)
+    assert dict(plan.rationale)["workspace_bytes"] == hw._matrix_bytes(query, atom, plan.split_k, plan.layout)[2]
+
+
 def test_schedule_merge_overlay():
     target = cs.get_target_descriptor("l4_sm89")
     vector = ContractionSchedule(VEC, 4, 64, 32, 4, 4)
@@ -469,6 +486,48 @@ def test_schedule_merge_overlay():
     assert limited.total_us == pytest.approx(target.issue_us + 250. + before.t_merge_us)
     assert cs.build_cache_key(SPEC, target, split_overlay=slow)[0] != cs.build_cache_key(
         SPEC, target, split_overlay=overlay)[0]
+
+
+def test_serial_k_floor_uses_longest_partition():
+    target = cs.get_target_descriptor("l4_sm89")
+    spec = replace(SPEC, k=12288)
+    vector = ContractionSchedule(VEC, 4, 64, 32, 4, 4)
+    overlay = SplitCostOverlay(1., serial_k_us_per_4k=1000.)
+    cost = cs.estimate_schedule_cost(spec, vector, target, split_overlay=overlay)
+    # The padded tree assigns 4096 K elements to the longest split.
+    assert cost.total_us == pytest.approx(target.issue_us + 1000. + cost.t_merge_us)
+
+
+@pytest.mark.parametrize("issue", [None, 0., .5])
+def test_overlay_keeps_single_active_partition_merge(issue):
+    target = cs.get_target_descriptor("l4_sm89")
+    spec = replace(SPEC, k=32)
+    vector = ContractionSchedule(VEC, 4, 64, 32, 2, 4)
+    overlay = SplitCostOverlay(3., issue_us=issue, serial_k_us_per_4k=1000.)
+    cost = cs.estimate_schedule_cost(spec, vector, target, split_overlay=overlay)
+    assert cost.split_k_traffic_bytes == 2 * spec.m * spec.n * 4
+    workspace_us = cost.split_k_traffic_bytes / (1000 * target.dram_gbs)
+    assert cost.t_merge_us == pytest.approx(3. + (target.issue_us if issue is None else issue) + workspace_us)
+    assert cost.total_us == pytest.approx(target.issue_us + 1000. * 32 / 4096 + cost.t_merge_us)
+
+
+def test_autotune_overlay_receipts_round_trip():
+    target = cs.get_target_descriptor("l4_sm89")
+    overlay = SplitCostOverlay(7., issue_us=.5)
+    candidates = [cs.ScheduleCandidate(ContractionSchedule(VEC, 4, 64, 32, 2, 4))]
+    specs = {b: replace(SPEC, m=b) for b in (1, 4)}
+    options = dict(cache=cs.MicroAutotuneCache(), candidates=candidates, split_overlay=overlay)
+    receipts = {}
+    for b, spec in specs.items():
+        tuned = cs.autotune_contraction(spec, target, timer_fn=lambda _: (200_000, cs.CompilerResourceReport(32, 0, 0)),
+                                        **options)
+        assert tuned.winner.t_merge_us >= 7.5
+        hit = cs.autotune_contraction(spec, target, timer_fn=pytest.fail, **options)
+        assert hit.cache_hit and hit.winner == tuned.winner
+        receipts[b] = tuned.receipts
+    report = cs.evaluate_pareto_envelope(specs, target, roofline=RooflineParams(270, 108, 32e6),
+        candidates_by_batch={b: candidates for b in specs}, receipts_by_batch=receipts, split_overlay=overlay)
+    assert [p.measured_us for p in report.points] == [200, 200]
 
 
 def test_cache_and_wave_overrides():

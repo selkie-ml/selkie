@@ -87,7 +87,30 @@ def test_b2_pair_comparison():
             assert "tmma_partial" not in ep.buf and not any(k.endswith(".w_mma") for k in w)
 
 
+def test_b1_attention_splits_match_launch():
+    cfg = adapter._layout(_config())
+    weights = dict.fromkeys(cfg.shapes, 1024) | {"freq": 2048}
+    with ExitStack() as stack:
+        d = BatchDriver(stack)
+        d.sm_count, d.kernel_profile, d.launch = 58, "p48_l4", Mock()
+        with closing(native.BatchEpisode(d, cfg, weights, 640, 1, 37, 1)) as ep:
+            ep._record()
+            launch = next(c.args for c in d.launch.call_args_list if c.args[0] == "attention_decode_fast")
+            assert ep.dispatch["qkv"].attn_splits == 8
+            assert ep.attention_splits == launch[-1][-1] == 5
+
+
 _BATCHES = (1, 2, 3, 4, 6, 8, 12, 16, 32, 64)
+
+
+def test_split_k_scratch_offsets_use_size_t():
+    src = native._source(128, False, pair_packed=True, kernel_profile="p48_l4")
+    src = "".join(src.split())
+    assert "partial[((size_t(plane)*SK+sp)*BM+m)*size_t(width)+size_t(offset)+size_t(r)]=y" in src
+    assert "size_tidx=size_t(blockIdx.x)*blockDim.x+threadIdx.x" in src
+    assert "size_tstride=size_t(BM)*size_t(width)" in src
+    assert "partial[size_t(s)*stride+idx]" in src
+    assert "partial[size_t(SK+s)*stride+idx]" in src
 
 
 @pytest.mark.parametrize("profile", ["p48_mig", "p48_l4"])
