@@ -13,12 +13,14 @@ import numpy as np
 from selkie.rope import RoPESpec
 from selkie.serve.engine import BackendChecks, LogitsEngine
 
+from . import _require_platform
+
 if TYPE_CHECKING:
     from selkie.serve.hf_loader import BackendCapability, LoadedHFModel
 
 
 def available() -> bool:
-    if not Path("/dev/kfd").exists() or not Path("/usr/bin/hipcc").exists():
+    if sys.platform == "win32" or not Path("/dev/kfd").exists() or not Path("/usr/bin/hipcc").exists():
         return False
     from .graph_runner import LiveHipGraphDriver
     try:
@@ -107,6 +109,7 @@ def _bundle_reader(loaded):
 
 
 def from_hf_bundle(loaded_hf: LoadedHFModel, **kwargs) -> LogitsEngine:
+    _require_platform()
     from selkie.serve.hf_loader import adapter_options
 
     options = adapter_options(loaded_hf, "rocm_hip", kwargs)

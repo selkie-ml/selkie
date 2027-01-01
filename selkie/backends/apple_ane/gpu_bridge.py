@@ -24,7 +24,7 @@ import threading
 import numpy as np
 
 from ..base import WipeReceipt
-from .build_ext import build_command as _ane_build_command
+from .build_ext import _require_platform, build_command as _ane_build_command
 from .mil_emit import MilArtifact
 from .mil_verify import verify_package
 
@@ -101,6 +101,7 @@ def _check_process():
 
 
 def load_ane_gpu_bridge_ext():
+    _require_platform()
     _check_process()
     with _BUILD_LOCK:
         ext, reason = _extension()
@@ -146,6 +147,7 @@ class AneGpuBridge:
 
     def __init__(self, programs, *, mode=BridgeMode.SINGLE_SHOT_PREARMED,
                  depth=4, scrub=True, max_unsatisfied_gpu_waits=1, ext=None):
+        _require_platform()
         _check_process()
         programs = tuple(programs)
         _check_options(len(programs), depth, scrub, max_unsatisfied_gpu_waits)

@@ -29,7 +29,7 @@ from ...target import CounterSample, DeviceKey, LearnKey, SkuFingerprint, Target
 from . import build_ext
 from .cost_model import bind_selector_root, curves_for_fit, publish_selector
 from .counter_capture import cpu_vendor, measure_with_perf, measure_with_rusage
-from .probe_driver import cache_geometry, cpu_limit, memory_limit, micro_roof, verified_episode
+from .probe_driver import cache_geometry, cpu_limit, memory_limit, micro_roof, physical_memory, verified_episode
 from .runner import CpuSmeRunner
 
 
@@ -61,7 +61,7 @@ def _host_identity(limit, affinity, implementation):
     rates = (priors.get(arch) or priors["arm64_neon"]).params
     read, write, rw = (rates[f"dram_{d}_gbs"].mean for d in ("read", "write", "rw"))
     cores = probe.compute_units or os.cpu_count() or 1
-    ram = int(probe.memory_gib * 2**30) if probe.memory_gib else os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    ram = int(probe.memory_gib * 2**30) if probe.memory_gib else physical_memory()
     sku = probe.raw_name or platform.machine()
     key = DeviceKey("cpu_sme", probe.fingerprint or sku, sku, arch, cores, 1,
                     f"workers={limit},affinity={affinity}", platform.release(), platform.system(),
@@ -111,6 +111,8 @@ def _apple_ports():
 
 @lru_cache(1)
 def _memory_channels():
+    if sys.platform == "win32":
+        return 0
     # Count populated EDAC channels once per controller, not once per DIMM/rank.
     populated = set()
     for path in Path("/sys/devices/system/edac/mc").glob("mc[0-9]*/dimm*/dimm_location"):

@@ -1,4 +1,11 @@
 """TPU backend. Import runtime or probe_driver explicitly to initialize JAX."""
+import sys
+
+
+def _require_platform():
+    if sys.platform == "win32":
+        from selkie.serve.engine import BackendUnavailableError
+        raise BackendUnavailableError("TPU Pallas is unavailable on Windows", backend="tpu_pallas")
 
 
 def optional_sdks():

@@ -5,10 +5,11 @@ from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 import math
 from pathlib import Path
+import sys
 from typing import TYPE_CHECKING
 
 from selkie.serve.engine import BackendChecks, LogitsEngine
-from . import pure_decode, pure_moe, pure_serve_engine as native
+from . import cuda_libs, pure_decode, pure_moe, pure_serve_engine as native
 from .pure_serve_engine import _Decoder, _unique
 
 if TYPE_CHECKING:
@@ -17,7 +18,7 @@ if TYPE_CHECKING:
 
 def available() -> bool:
     from .nvcc_probe import cuda_available
-    return Path("/dev/nvidiactl").exists() and cuda_available()
+    return (sys.platform == "win32" or Path("/dev/nvidiactl").exists()) and cuda_available()
 
 
 def _check_q4(shapes):
@@ -327,8 +328,8 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
                            "Use --quant auto to select the checkpoint format.")
     path = Path(model_path)
     with ExitStack() as resources:
-        with checks.require("device unavailable", "libcuda.so.1 and an NVIDIA GPU with a working CUDA driver",
-                            "Run `nvidia-smi` and check the NVIDIA driver and GPU access in Linux or WSL2."):
+        with checks.require("device unavailable", f"{cuda_libs.driver_name()} and an NVIDIA GPU with a working CUDA driver",
+                            "Run `nvidia-smi` and check the NVIDIA driver and GPU access in Windows, Linux or WSL2."):
             driver = native.Driver(resources)
         checks.detected += f", sm_{driver.compute_major}{driver.compute_minor}"
         config = checks.config(path, object_pairs_hook=_unique)

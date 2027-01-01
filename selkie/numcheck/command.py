@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 from typing import Callable
 
+from .._platform import configure_utf8_stdio
 from .types import ExitCode, Tier
 
 
@@ -54,6 +55,8 @@ def _names(args):
 
 
 def run_numcheck(args, *, backend_dispatch=None, registry=None):
+    configure_utf8_stdio()
+
     from .registry import default_registry
     from .report import dumps, format_report
     from .runner import run_suite

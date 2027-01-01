@@ -8,6 +8,7 @@ from importlib.metadata import PackageNotFoundError, version
 import json
 from pathlib import Path
 import platform
+import sys
 from statistics import median
 
 import numpy as np
@@ -20,6 +21,8 @@ from ...runtime.learn_contracts import (BatchTimingV1, CHANNELS, KernelAttrsV1, 
     LearningCapabilities, LiveIdentity, PhysicalCeilings, RoofPacket, RoofRequest, SafetyProof)
 from ...target import CounterSample, DeviceKey, LearnKey, SkuFingerprint, TargetProfile
 from .learn_probes import rocm_probe_source_digest
+
+from . import _require_platform
 
 _MIB = 1 << 20
 _SERIAL, _FORK, _DIRECT = "serial_1x1_cap", "forkjoin_4lane", "direct_launch"
@@ -153,6 +156,7 @@ class RocmLearningBackend(BoundLearningBackend):
     device_ceilings = None
 
     def __init__(self, *, driver_factory=None, collector=None, **bindings):
+        _require_platform()
         super().__init__(**bindings)
         self._factory, self._driver = driver_factory, collector
         self._owned = collector is None
@@ -367,6 +371,8 @@ class RocmLearningBackend(BoundLearningBackend):
 
 
 def open_calibration_backend(target="auto", **bindings) -> RocmLearningBackend | None:
+    if sys.platform == "win32":
+        return None
     if isinstance(target, TargetProfile):
         if target.key.backend not in ("rocm_hip", "synthetic") or target.key.arch != "gfx942":
             return None

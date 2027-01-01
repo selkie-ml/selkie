@@ -4,16 +4,14 @@ from __future__ import annotations
 
 import ctypes as ct
 import math
-import os
 import re
-import sys
 from collections.abc import Sequence
 from contextlib import ExitStack
-from glob import glob
-from pathlib import Path
 
 import numpy as np
 
+from . import cuda_libs
+from .cuda_libs import nvrtc_candidates as _nvrtc_candidates
 from selkie.rope import RoPESpec, compute_inv_freq_f32, compute_rope_mscale_f32
 
 __all__ = (
@@ -550,68 +548,16 @@ def build_glue_cuda_source(post_qkv_specs: Sequence[RoPESpec] = (),
     return unit.render()
 
 
-P, I, U, Z, U64 = ct.c_void_p, ct.c_int, ct.c_uint, ct.c_size_t, ct.c_uint64
+P, I, Z, U64 = ct.c_void_p, ct.c_int, ct.c_size_t, ct.c_uint64
 ref = ct.byref
 # All driver handles are pointer-sized. Device addresses use CUdeviceptr.
-_DRIVER_ABI = {
-    "cuInit": (U,), "cuDeviceGet": (P, I), "cuDeviceGetName": (P, I, I),
-    "cuDeviceGetAttribute": (P, I, I), "cuDevicePrimaryCtxRetain": (P, I),
-    "cuDevicePrimaryCtxRelease_v2": (I,), "cuCtxGetCurrent": (P,), "cuCtxSetCurrent": (P,),
-    "cuMemGetInfo_v2": (P, P), "cuMemAlloc_v2": (P, Z), "cuMemFree_v2": (U64,),
-    "cuMemcpyHtoD_v2": (U64, P, Z), "cuMemcpyDtoH_v2": (P, U64, Z),
-    "cuMemsetD16_v2": (U64, ct.c_ushort, Z),
-    "cuStreamCreate": (P, U), "cuStreamDestroy_v2": (P,), "cuStreamSynchronize": (P,),
-    "cuModuleLoadData": (P, P), "cuModuleUnload": (P,), "cuModuleGetFunction": (P, P, ct.c_char_p),
-    "cuFuncGetAttribute": (P, I, P), "cuLaunchKernel": (P, U, U, U, U, U, U, U, P, P, P),
-    "cuStreamBeginCapture_v2": (P, I), "cuStreamEndCapture": (P, P),
-    "cuGraphInstantiateWithFlags": (P, P, U64), "cuGraphDestroy": (P,),
-    "cuGraphExecDestroy": (P,), "cuGraphLaunch": (P, P),
-    "cuGetErrorString": (I, P),
-}
-
-
-def _nvrtc_candidates():
-    roots = [Path(os.environ["CUDA_HOME"])] if os.getenv("CUDA_HOME") else []
-    roots.append(Path("/usr/local/cuda"))
-    paths = [p for root in roots for p in sorted(glob(str(root / "lib64/libnvrtc.so*")))]
-    paths += sorted(glob("/usr/local/cuda-*/lib64/libnvrtc.so*"), reverse=True)
-    paths += ["libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so"]
-    paths += sorted(glob("/usr/local/lib/python*/dist-packages/nvidia/cu*/lib/libnvrtc.so*"))
-    for directory in sys.path:
-        if Path(directory).name in ("site-packages", "dist-packages"):
-            packages = Path(directory) / "nvidia"
-            paths.extend(sorted(glob(str(packages / "cu*/lib/libnvrtc.so*"))))
-            roots.extend(packages.glob("cu*/"))
-    roots += [Path(p).parent.parent for p in paths if "/" in p]
-    seen = set()
-    for path in paths:
-        try:
-            lib = ct.CDLL(path)
-        except OSError:
-            continue
-        actual = Path(path)
-        if "/" not in path and Path("/proc/self/maps").exists():
-            for line in Path("/proc/self/maps").read_text().splitlines():
-                mapped = line.split()[-1]
-                if mapped.startswith("/") and Path(mapped).name.startswith(path):
-                    actual = Path(mapped)
-                    break
-        if actual.resolve() in seen:
-            continue
-        seen.add(actual.resolve())
-        first = [actual.parent.parent, actual.resolve().parent.parent] if actual.is_absolute() else []
-        for root in dict.fromkeys(first + roots):
-            inc = root / "include"
-            if all((inc / h).is_file() for h in ("cuda_bf16.h", "cuda_fp16.h")):
-                yield lib, str(actual), inc
-                break
+_DRIVER_ABI = cuda_libs._CUDA
 
 
 def _compile_image(lib, inc, target, source, name):
     def rtc(fn, *args):
         status = getattr(lib, "nvrtc" + fn)(*args)
         if status:
-            lib.nvrtcGetErrorString.restype = ct.c_char_p
             raise RuntimeError(f"nvrtc{fn}: {lib.nvrtcGetErrorString(status).decode()}")
 
     options = ["--std=c++17", "--gpu-architecture=" + target, "-I" + str(inc)]
@@ -685,9 +631,7 @@ class CudaGlueRuntime:
             self._owner.close()
 
     def _open(self, owner):
-        self.lib = ct.CDLL("libcuda.so.1")
-        for name, types in _DRIVER_ABI.items():
-            getattr(self.lib, name).argtypes = types
+        self.lib = cuda_libs.load_cuda_driver()
         self.call("cuInit", 0)
         device, previous, ctx = I(), P(), P()
         self.call("cuDeviceGet", ref(device), self.device)

@@ -24,6 +24,7 @@ extern "C" int launch_real(int index, int x, int y, int z, int threads,
 }
 """
     lib = compile_cuda_library(source + host, arch)
+    lib.launch_real.restype = ct.c_int
     lib.launch_real.argtypes = [ct.c_int]*5 + [ct.c_void_p, ct.POINTER(ct.c_void_p)]
 
     def bind(name, grid, threads, *args, stream=None):

@@ -283,7 +283,7 @@ class _Adapter:
         self.receipts, self.support = [], {}
 
     def available(self):
-        if self.quarantined:
+        if sys.platform == "win32" or self.quarantined:
             return False
         try:
             if self.ext is None:
@@ -329,6 +329,8 @@ class _Adapter:
                 raise RuntimeError("ANE warm wipe failed")
 
     def run_case(self, spec, *, shape=None, arch=None, cold=False):
+        from .build_ext import _require_platform
+        _require_platform()
         if not self.available():
             raise RuntimeError("apple_ane unavailable_on_host: native ANE required")
         if spec.name not in {s.name for s in cases()}:

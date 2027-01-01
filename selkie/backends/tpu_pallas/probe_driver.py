@@ -8,12 +8,15 @@ import math
 import os
 from pathlib import Path
 import platform
+import sys
 from statistics import median
 from time import monotonic_ns, perf_counter_ns
 
 import numpy as np
 
 from selkie.target import DeviceKey, ProbeMeasurement, TargetProfile, TPU_HARDWARE_PROFILES
+
+from . import _require_platform
 
 MIB = 1 << 20
 _IDENTITY = ("device_kind", "num_devices", "TPU_ACCELERATOR_TYPE", "jaxlib_version", "libtpu_version")
@@ -717,6 +720,8 @@ class _Probes:
 
 
 def available():
+    if sys.platform == "win32":
+        return False
     try:
         import jax
         return jax.default_backend() == "tpu"
@@ -728,6 +733,7 @@ class TpuProbeDriver:
     """Explicit synthetic mode runs numerical checks on CPU. Live mode requires TPU."""
 
     def __init__(self, *, synthetic=False, sku=None):
+        _require_platform()
         import jax
         import jaxlib
         self.synthetic = synthetic
@@ -955,6 +961,7 @@ def calibration_rates(blocks):
 def run_tpu_calibration_probes(*, deadline_ns, clock_ns=None, driver=None, blocks=3, repeats=15,
                                dma_tile=_TILE):
     """A driver owns its buffers and returns (fenced_ns, checksum, reference) per call."""
+    _require_platform()
     clock = clock_ns or monotonic_ns
     def check():
         if clock() >= deadline_ns:

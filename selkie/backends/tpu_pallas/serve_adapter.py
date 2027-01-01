@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 import numpy as np
 
 from selkie.serve.engine import BackendChecks, BackendUnavailableError, LogitsEngine
 from selkie.serve.hf_loader import BackendCapability, LoadedHFModel, adapter_options, capability, load_hf_model
+
+from . import _require_platform
 
 
 def supports_hf_family(family_name: str, quant_format: str = "bf16") -> BackendCapability:
@@ -16,6 +19,7 @@ def supports_hf_family(family_name: str, quant_format: str = "bf16") -> BackendC
 
 
 def _device():
+    _require_platform()
     checks = BackendChecks("tpu_pallas", "TPU")
     with checks.require("JAX/TPU unavailable", "JAX with a visible TPU device",
                         "Install JAX with libtpu on a TPU host or select cpu_sme."):
@@ -24,6 +28,8 @@ def _device():
 
 
 def available():
+    if sys.platform == "win32":
+        return False
     if not (Path("/dev/accel0").exists() or Path("/dev/vfio").is_dir()):
         return False
     try:
@@ -191,6 +197,7 @@ class _TpuEngine(LogitsEngine):
 
 
 def from_hf_bundle(loaded_hf: LoadedHFModel, *, calibration=None, **kwargs) -> _TpuEngine:
+    _require_platform()
     opts = adapter_options(loaded_hf, "tpu_pallas", kwargs)
     device = _device()
     checks = BackendChecks("tpu_pallas", "TPU")

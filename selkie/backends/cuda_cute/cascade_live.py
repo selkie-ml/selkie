@@ -6,7 +6,6 @@ from contextlib import ExitStack
 import ctypes as ct
 import json
 import math
-import os
 from pathlib import Path
 import statistics
 import sys
@@ -14,7 +13,7 @@ from hashlib import sha256
 
 import numpy as np
 
-from . import cascade_v3 as v3
+from . import cascade_v3 as v3, cuda_libs
 
 H_Q, H_KV, D, G = 32, 8, 128, 4
 WARMUPS, REPEATS, RACES, SEED = 3, 7, 3, 20270101
@@ -39,16 +38,6 @@ Ptr = ct.c_uint64
 F = ct.c_float
 
 
-def _load(names):
-    errs = []
-    for n in names:
-        try:
-            return ct.CDLL(n)
-        except OSError as e:
-            errs.append(str(e))
-    raise OSError(" / ".join(errs))
-
-
 def _check(name, status):
     if status != 0:
         raise RuntimeError(f"{name} failed with code {status}")
@@ -66,8 +55,7 @@ def _bind(lib, name, *argtypes, versioned=False, restype=I):
 
 
 def compile_nvrtc(source: str, label: str, cc="10.3"):
-    root = os.environ.get("CUDA_HOME", "/usr/local/cuda")
-    rtc = _load(("libnvrtc.so.13", f"{root}/lib64/libnvrtc.so.13", "libnvrtc.so.12"))
+    rtc = cuda_libs.load_nvrtc()
     rtc_create = _bind(rtc, "nvrtcCreateProgram", ct.POINTER(P), ct.c_char_p, ct.c_char_p, I, P, P)
     rtc_compile = _bind(rtc, "nvrtcCompileProgram", P, I, ct.POINTER(ct.c_char_p))
     rtc_log_sz = _bind(rtc, "nvrtcGetProgramLogSize", P, ct.POINTER(Z))
@@ -109,7 +97,7 @@ def compile_nvrtc(source: str, label: str, cc="10.3"):
 
 class CudaDriver:
     def __init__(self, stack: ExitStack):
-        self.lib = lib = _load(("libcuda.so.1", "/usr/lib/x86_64-linux-gnu/libcuda.so.1"))
+        self.lib = lib = cuda_libs.load_cuda_driver()
         _check("cuInit", _bind(lib, "cuInit", U)(0))
         self.dev = I()
         _check("cuDeviceGet", _bind(lib, "cuDeviceGet", ct.POINTER(I), I)(ct.byref(self.dev), 0))

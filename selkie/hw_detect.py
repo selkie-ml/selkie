@@ -11,6 +11,9 @@ from pathlib import Path
 import platform
 import re
 import subprocess
+import sys
+
+from ._platform import logical_cpu_count, total_ram_bytes, windows_cpu_brand
 
 
 @dataclass(frozen=True)
@@ -166,6 +169,8 @@ def _nvidia(host):
 
 
 def _amd(host):
+    if host.system == "Windows":
+        return None
     properties = {}
     node_name = ""
     for path in host.paths("/sys/class/kfd/kfd/topology/nodes/*/properties"):
@@ -212,6 +217,8 @@ def _amd(host):
 
 
 def _tpu(host):
+    if host.system == "Windows":
+        return None
     devices = host.paths("/dev/accel*")
     bounds = host.env.get("TPU_CHIPS_PER_HOST_BOUNDS", "")
     keys = ("TPU_ACCELERATOR_TYPE", "TPU_TYPE", "TPU_VERSION", "TPU_NAME",
@@ -229,7 +236,14 @@ def _tpu(host):
 
 
 def _cpu(host):
-    if host.system == "Darwin":
+    if host.system == "Windows":
+        brand = windows_cpu_brand()
+        machine = host.machine
+        name = brand or platform.processor() or machine
+        vendor = flags = ""
+        ram = total_ram_bytes() or 0
+        source = "registry" if brand else "platform"
+    elif host.system == "Darwin":
         name = host.sysctl("machdep.cpu.brand_string")
         machine = host.machine
         vendor = host.sysctl("machdep.cpu.vendor")
@@ -254,7 +268,7 @@ def _cpu(host):
         mem = re.search(r"MemTotal:\s+(\d+)", host.read("/proc/meminfo"))
         ram = int(mem[1]) * 1024 if mem else 0
         source = "lscpu" if summary else "/proc/cpuinfo" if info else "platform"
-    if not ram and hasattr(os, "sysconf"):
+    if not ram and host.system != "Windows" and hasattr(os, "sysconf"):
         try:
             ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
         except (ValueError, OSError):
@@ -285,7 +299,8 @@ def _cpu(host):
     if not (name or arch):
         return None
     return HardwareProbeResult(
-        raw_name=name or machine, vendor=vendor or "cpu", arch=arch, compute_units=os.cpu_count(),
+        raw_name=name or machine, vendor=vendor or "cpu", arch=arch,
+        compute_units=logical_cpu_count() if host.system == "Windows" else os.cpu_count(),
         memory_gib=ram / 2**30 if ram > 0 else None, confidence=.9 if tokens else .45,
         diagnostics={"isa_flags": sorted(isa), "machine": machine}, source=source)
 
@@ -324,7 +339,9 @@ def detect_hardware(prefer_platform=None, allow_subprocess=True, *, runner=None,
     """
     errors = {}
     try:
-        host = _Host(system if system is not None else platform.system(),
+        if system is None:
+            system = "Windows" if sys.platform == "win32" else platform.system()
+        host = _Host(system,
                      machine if machine is not None else platform.machine(),
                      os.environ if environ is None else environ,
                      (runner or _command) if allow_subprocess else None,

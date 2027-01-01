@@ -1227,8 +1227,9 @@ class MockCudaGraphDriver:
 
 
 def compile_cuda_library(source: str, arch: str) -> ct.CDLL:
-    """Build and load from private tmpfs, including compiler intermediates."""
+    """Keep the library and compiler intermediates inside the private cache."""
     from .nvcc_probe import ram_cache_root, ram_cuda_env
+    from . import cuda_libs
     from .cuda_driver import _check_toolkit, load_ram_cdll, nvcc_path, nvcc_version
 
     nvcc = nvcc_path()
@@ -1240,13 +1241,12 @@ def compile_cuda_library(source: str, arch: str) -> ct.CDLL:
     code = "sm_103a" if arch == "sm103" and "tcgen05." in source else "sm_" + arch[2:]
     with tempfile.TemporaryDirectory(dir=ram_cache_root("graph_runner"), prefix="selkie_cuda_") as tmp:
         os.chmod(tmp, 0o700)
-        src, so = Path(tmp, "graph.cu"), Path(tmp, "graph.so")
-        src.write_text(source, encoding="utf-8")
+        src, so = Path(tmp, "graph.cu"), Path(tmp, "graph" + cuda_libs.dll_suffix())
+        src.write_text(cuda_libs.shared_source(source), encoding="utf-8")
         # A bound kernel can be registered by a different shared object from
         # the graph driver. Both must use the same CUDA runtime registry.
         flags = ["-DSELKIE_ENABLE_CONDITIONS", "-lcuda"] if "selkie_graph_load_conditions" in source else []
-        subprocess.run([nvcc, "-std=c++17", "-O3", "-shared", "--cudart=shared", "-Xcompiler", "-fPIC",
-                        "-Xlinker", "-rpath", "-Xlinker", str(Path(nvcc).resolve().parent.parent / "lib64"),
+        subprocess.run([nvcc, "-std=c++17", "-O3", *cuda_libs.shared_flags(nvcc),
                         f"-arch={code}", str(src), *flags, "-o", str(so)],
                        env=ram_cuda_env(tmp), cwd=tmp, check=True)
         return load_ram_cdll(so.read_bytes())
@@ -1295,6 +1295,8 @@ def _native_api(library):
         "stats": [ptr, pointer(u), pointer(u)],
         "wipe_and_destroy": [ptr, pointer(u), pointer(size)],
     }
+    if hasattr(library, "selkie_graph_device"):
+        signatures.update(device=[pointer(i)], function=[pointer(ptr), ptr])
     for name, signature in signatures.items():
         fn = getattr(library, "selkie_graph_" + name)
         fn.argtypes, fn.restype = signature, i
@@ -1389,12 +1391,15 @@ class LiveCudaGraphDriver:
         validate_kernel_binding_geometry(node, binding)
         if collector is None:
             device = ct.c_int()
-            _call(self.lib.cudaGetDevice, ct.byref(device))
+            get_device = getattr(self.lib, "selkie_graph_device", None) or self.lib.cudaGetDevice
+            get_device.argtypes, get_device.restype = [ct.POINTER(ct.c_int)], ct.c_int
+            _call(get_device, ct.byref(device))
             with CudaTier0Collector(device.value) as active:
                 return self.query_bound_kernel_attrs(node, binding, image_digest=image_digest, collector=active)
         symbol, _ = binding(node, self._slot_pointer)
         fn = ct.c_void_p()
-        resolve = self.lib.cudaGetFuncBySymbol
+        resolve = getattr(self.lib, "selkie_graph_function", None) or self.lib.cudaGetFuncBySymbol
+        resolve.restype = ct.c_int
         resolve.argtypes = [ct.POINTER(ct.c_void_p), ct.c_void_p]
         _call(resolve, ct.byref(fn), symbol)
         resources = collector.function_resources(fn, node.kernel_name, prod(node.threads), self._dynamic_smem(node))

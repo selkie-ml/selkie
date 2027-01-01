@@ -24,6 +24,7 @@ EXTRA = r"experiments/|metal4/|apple_ane/|cpu_sme/|tpu_pallas/|reviews/|workers/
 _LAYOUT_LEAVES = ("algebra/layout", "algebra/ring")
 _OPTIONAL_LEAVES = (*_LAYOUT_LEAVES, "rope")
 CORE = (
+    "_platform",
     "_schedule",
     "algebraic_proof",
     "contracts",
@@ -48,6 +49,7 @@ CORE = (
     "models/qwen4",
 )
 GENERIC = (
+    "cuda_libs",
     "cascade_attn",
     "causal_slice_lower",
     "emit",
@@ -213,7 +215,7 @@ def manifest(source=source, *, numcheck=True, include_layout=True, base_leaves=N
         + "from selkie.schedule import NVIDIA_ARCHES as _ARCHES\n_library_fd_lock = Lock()\n_next_library_fd = 3\n"
         + extract(
             CUDA + "nvcc_probe",
-            "ram_cache_root ram_cuda_env arch_capabilities nvcc_path nvcc_version "
+            "_windows_cache_root _cleanup_dll unload_ram_cdll ram_cache_root ram_cuda_env arch_capabilities nvcc_path nvcc_version "
             "_nvcc_output _release _checked_toolchain _device_arch cuda_available load_ram_cdll _check_toolkit",
         )
     )

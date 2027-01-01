@@ -14,6 +14,7 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import tarfile
 import uuid
 
@@ -21,6 +22,7 @@ import uuid
 _ROOT = Path(__file__).resolve().parents[3]
 # Standalone import closure. Adding a sibling module must never export it.
 _EXPLICIT_ALLOWLIST: tuple[str, ...] = (
+    "selkie/_platform.py",
     "selkie/_schedule.py",
     "selkie/algebra/__init__.py",
     "selkie/algebra/fidelity.py",
@@ -149,6 +151,11 @@ _EXPLICIT_ALLOWLIST: tuple[str, ...] = (
 
 def _allowlisted(repo_root, extra_plugins=()):
     """Open every component without following links, including parent directories."""
+    if sys.platform == "win32":
+        if __package__:
+            from . import _require_platform
+            _require_platform()
+        raise ValueError("TPU staging requires POSIX directory descriptors")
     directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     root = os.open(repo_root, directory)
     try:

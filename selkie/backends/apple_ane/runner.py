@@ -15,7 +15,7 @@ import numpy as np
 
 from ..base import (BackendRunnerBase, CompiledBuckets, EpisodeBindings, RoundReceipt,
                     RoundTicket, WipeReceipt)
-from .build_ext import apple_ane_available, load_apple_ane_ext
+from .build_ext import _require_platform, apple_ane_available, load_apple_ane_ext
 from .lane_manager import wipeable_inputs
 from .mil_emit import MilArtifact
 from .mil_verify import eval_mil_numpy, verify_package
@@ -278,6 +278,7 @@ class AppleAneRunner(BackendRunnerBase):
     available = staticmethod(available)
 
     def __init__(self, *, depth=4, scrub=False, ext=None):
+        _require_platform()
         if type(depth) is not int or not 1 <= depth <= 4 or type(scrub) is not bool:
             raise ValueError("expected depth 1 to 4 and a boolean scrub flag")
         self.depth = depth

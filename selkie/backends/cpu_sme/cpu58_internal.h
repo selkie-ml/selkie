@@ -8,9 +8,9 @@ struct Cpu58ProbeInfo {
     uint64_t failed_mask;
     uint32_t inspection_passed;
 };
-extern "C" int32_t cpu58_profile_detailed(CpuIsaProfile*, uint32_t, const char*,
+extern "C" CPU58_PROFILE_API int32_t cpu58_profile_detailed(CpuIsaProfile*, uint32_t, const char*,
                                           Cpu58ProbeInfo*) noexcept;
-extern "C" int32_t cpu58_profile_timeout(CpuIsaProfile*, uint32_t, const char*,
+extern "C" CPU58_PROFILE_API int32_t cpu58_profile_timeout(CpuIsaProfile*, uint32_t, const char*,
                                          Cpu58ProbeInfo*, uint32_t timeout_ms) noexcept;
 
 constexpr uint32_t kMagic58 = 0x43353850u, kVersion58 = 1;

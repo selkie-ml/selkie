@@ -262,6 +262,20 @@ cudaError_t bind_demo(Session *s, Node node, unsigned *word) {
 }
 }  // namespace
 
+#ifdef _WIN32
+// GetProcAddress only sees exports from this DLL, not its cudart dependency.
+extern "C" int selkie_graph_device(int *device) {
+    return cudaGetDevice(device);
+}
+extern "C" int selkie_graph_function(void **function, const void *symbol) {
+    if (!function) return cudaErrorInvalidValue;
+    cudaFunction_t fn = nullptr;
+    CHECK(cudaGetFuncBySymbol(&fn, symbol));
+    *function = fn;
+    return cudaSuccess;
+}
+#endif
+
 extern "C" int selkie_graph_session_create(void **out, int arch_sm, int pdl_overlap,
                                            unsigned count, const size_t *sizes) {
     if (!out) return cudaErrorInvalidValue;

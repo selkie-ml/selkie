@@ -9,7 +9,7 @@ from threading import Lock
 
 import numpy as np
 
-from .build_ext import load_apple_ane_ext
+from .build_ext import _require_platform, load_apple_ane_ext
 from .mil_verify import verify_package
 
 
@@ -18,6 +18,7 @@ _IDENTIFIER = re.compile(r"^[0-9a-fA-F]+(?:_[0-9a-fA-F]+)*$")
 
 def wipe_staged(path, dev, ino):
     """Recover a known stage using its recorded identity. Never discover by glob."""
+    _require_platform()
     path = Path(path)
     errors = []
     wiped = 0
@@ -121,6 +122,7 @@ class AneLaneManager:
 
     def __init__(self, artifact, *, depth=4, weight_dtype="fp16", scrub=True,
                  placement="dual_unbound", ext=None):
+        _require_platform()
         if (placement != self.placement or type(depth) is not int or not 1 <= depth <= 4
                 or weight_dtype != "fp16" or artifact.spatial_bucket < 32 or scrub is not True):
             raise ValueError("dual_unbound requires FP16, S >= 32, scrub=True and depth 1..4")

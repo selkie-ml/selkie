@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from ._audit import reserved_identifier, reserved_in_batch
+from ._platform import configure_utf8_stdio
 from .registry import DEFAULT_REGISTRY
 from .contracts import VerificationError
 from .models import build_model_spec, qwen4_speculative_pair
@@ -1177,6 +1178,8 @@ def _tune(args):
 
 
 def main(argv: list[str] | None = None, *, registry=None) -> int:
+    configure_utf8_stdio()
+
     from importlib.metadata import PackageNotFoundError, version as _pkg_version
     from .lower.execution_policy import register_execution_policy_args
     from .numcheck.command import register_subparser

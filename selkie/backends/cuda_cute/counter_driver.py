@@ -17,6 +17,8 @@ from ...counters import timing_quality
 from ...runtime.learn_artifacts import _deadline
 from ...runtime.learn_contracts import BatchTimingV1, KernelAttrsV1
 from ...target import CounterSample, SkuFingerprint
+from . import cuda_libs
+from .cuda_libs import _CUDA, _NVML, _NVRTC
 from .counter_capture import cuda_record_to_counter_sample, parse_ncu_csv
 
 __all__ = ("cuda_driver_available", "query_device_identity", "sample_nvml_telemetry",
@@ -25,96 +27,12 @@ __all__ = ("cuda_driver_available", "query_device_identity", "sample_nvml_teleme
 
 
 _Handle = ct.c_void_p
-_HandleOut = ct.POINTER(_Handle)
-_IntOut = ct.POINTER(ct.c_int)
-_UIntOut = ct.POINTER(ct.c_uint)
-_Buffer = ct.POINTER(ct.c_char)
-_Strings = ct.POINTER(ct.c_char_p)
-_DevicePtr = ct.c_uint64
-
-_CUDA = {
-    "cuInit": (ct.c_uint,),
-    "cuDeviceGetCount": (_IntOut,),
-    "cuDeviceGet": (_IntOut, ct.c_int),
-    "cuDeviceGetName": (_Buffer, ct.c_int, ct.c_int),
-    "cuDeviceGetPCIBusId": (_Buffer, ct.c_int, ct.c_int),
-    "cuDriverGetVersion": (_IntOut,),
-    "cuDeviceGetAttribute": (_IntOut, ct.c_int, ct.c_int),
-    "cuDeviceTotalMem_v2": (ct.POINTER(ct.c_size_t), ct.c_int),
-    "cuDeviceGetUuid_v2": (_Buffer, ct.c_int),
-    "cuCtxGetCurrent": (_HandleOut,),
-    "cuCtxSetCurrent": (_Handle,),
-    "cuDevicePrimaryCtxRetain": (_HandleOut, ct.c_int),
-    "cuDevicePrimaryCtxRelease_v2": (ct.c_int,),
-    "cuStreamCreate": (_HandleOut, ct.c_uint),
-    "cuStreamDestroy_v2": (_Handle,),
-    "cuStreamSynchronize": (_Handle,),
-    "cuStreamBeginCapture_v2": (_Handle, ct.c_int),
-    "cuStreamEndCapture": (_Handle, _HandleOut),
-    "cuStreamWaitEvent": (_Handle, _Handle, ct.c_uint),
-    "cuGraphInstantiateWithFlags": (_HandleOut, _Handle, ct.c_uint64),
-    "cuGraphInstantiate": (_HandleOut, _Handle, _HandleOut, _Buffer, ct.c_size_t),
-    "cuGraphInstantiate_v2": (_HandleOut, _Handle, _HandleOut, _Buffer, ct.c_size_t),
-    "cuGraphUpload": (_Handle, _Handle),
-    "cuGraphLaunch": (_Handle, _Handle),
-    "cuGraphExecDestroy": (_Handle,),
-    "cuGraphDestroy": (_Handle,),
-    "cuGraphGetNodes": (_Handle, _HandleOut, ct.POINTER(ct.c_size_t)),
-    "cuGraphGetEdges": (_Handle, _HandleOut, _HandleOut, ct.POINTER(ct.c_size_t)),
-    "cuGraphGetEdges_v2": (_Handle, _HandleOut, _HandleOut, _Handle, ct.POINTER(ct.c_size_t)),
-    "cuEventCreate": (_HandleOut, ct.c_uint),
-    "cuEventDestroy_v2": (_Handle,),
-    "cuEventRecord": (_Handle, _Handle),
-    "cuEventSynchronize": (_Handle,),
-    "cuEventElapsedTime": (ct.POINTER(ct.c_float), _Handle, _Handle),
-    "cuEventElapsedTime_v2": (ct.POINTER(ct.c_float), _Handle, _Handle),
-    "cuModuleLoadData": (_HandleOut, ct.c_void_p),
-    "cuModuleUnload": (_Handle,),
-    "cuModuleGetFunction": (_HandleOut, _Handle, ct.c_char_p),
-    "cuFuncGetAttribute": (_IntOut, ct.c_int, _Handle),
-    "cuOccupancyMaxActiveBlocksPerMultiprocessor": (_IntOut, _Handle, ct.c_int, ct.c_size_t),
-    "cuMemAlloc_v2": (ct.POINTER(_DevicePtr), ct.c_size_t),
-    "cuMemFree_v2": (_DevicePtr,),
-    "cuMemcpyHtoD_v2": (_DevicePtr, ct.c_void_p, ct.c_size_t),
-    "cuMemcpyDtoH_v2": (ct.c_void_p, _DevicePtr, ct.c_size_t),
-    "cuMemsetD8Async": (_DevicePtr, ct.c_ubyte, ct.c_size_t, _Handle),
-    "cuMemsetD32Async": (_DevicePtr, ct.c_uint, ct.c_size_t, _Handle),
-    # Function, grid xyz, block xyz, shared bytes, stream, kernelParams, extra.
-    "cuLaunchKernel": (_Handle, *(ct.c_uint,) * 7, _Handle, _HandleOut, _HandleOut),
-}
-_NVRTC = {
-    "nvrtcVersion": (_IntOut, _IntOut),
-    "nvrtcCreateProgram": (_HandleOut, ct.c_char_p, ct.c_char_p, ct.c_int, _Strings, _Strings),
-    "nvrtcCompileProgram": (_Handle, ct.c_int, _Strings),
-    "nvrtcGetProgramLogSize": (_Handle, ct.POINTER(ct.c_size_t)),
-    "nvrtcGetProgramLog": (_Handle, _Buffer),
-    "nvrtcGetCUBINSize": (_Handle, ct.POINTER(ct.c_size_t)),
-    "nvrtcGetCUBIN": (_Handle, _Buffer),
-    "nvrtcDestroyProgram": (_HandleOut,),
-}
-_NVML = {
-    "nvmlInit_v2": (),
-    "nvmlShutdown": (),
-    "nvmlDeviceGetHandleByPciBusId_v2": (ct.c_char_p, _HandleOut),
-    "nvmlDeviceGetClockInfo": (_Handle, ct.c_int, _UIntOut),
-    "nvmlDeviceGetPowerUsage": (_Handle, _UIntOut),
-    "nvmlDeviceGetEnforcedPowerLimit": (_Handle, _UIntOut),
-    "nvmlDeviceGetPowerManagementLimit": (_Handle, _UIntOut),
-    "nvmlDeviceGetTemperature": (_Handle, ct.c_int, _UIntOut),
-    "nvmlDeviceGetCurrentClocksThrottleReasons": (_Handle, ct.POINTER(ct.c_uint64)),
-    "nvmlDeviceGetMigMode": (_Handle, _UIntOut, _UIntOut),
-}
 
 
-def _library(name, signatures):
-    """All three APIs return integer status codes. Some symbols are version-specific."""
-    lib = ct.CDLL(name)
-    for symbol, args in signatures.items():
-        fn = getattr(lib, symbol, None)
-        if fn is not None:
-            fn.argtypes = args
-            fn.restype = ct.c_int
-    return lib
+def _library(loader, signatures=None):
+    if callable(loader):
+        return loader()
+    return cuda_libs.load_library(loader, signatures)
 
 
 def _call(fn, *args):
@@ -126,7 +44,7 @@ def _call(fn, *args):
 def cuda_driver_available() -> bool:
     """Probe the driver without creating a context or loading a framework."""
     try:
-        cu = _library("libcuda.so.1", _CUDA)
+        cu = _library(cuda_libs.load_cuda_driver)
         count = ct.c_int()
         _call(cu.cuInit, 0)
         _call(cu.cuDeviceGetCount, byref(count))
@@ -145,7 +63,7 @@ def sample_nvml_telemetry(pci_bus_id: bytes | str) -> dict:
                               "power_limit_mw", "mig_mode"))
     bus = pci_bus_id.encode() if isinstance(pci_bus_id, str) else pci_bus_id
     try:
-        nvml = _library("libnvidia-ml.so.1", _NVML)
+        nvml = _library(cuda_libs.load_nvml)
         if nvml.nvmlInit_v2():
             return snapshot
         try:
@@ -184,7 +102,7 @@ def sample_nvml_telemetry(pci_bus_id: bytes | str) -> dict:
 
 
 def query_device_identity(device_ordinal: int = 0) -> dict:
-    cu = _library("libcuda.so.1", _CUDA)
+    cu = _library(cuda_libs.load_cuda_driver)
     _call(cu.cuInit, 0)
     dev, version = ct.c_int(), ct.c_int()
     name, bus = ct.create_string_buffer(256), ct.create_string_buffer(32)
@@ -231,13 +149,7 @@ def query_device_identity(device_ordinal: int = 0) -> dict:
 def compile_cubin_nvrtc(source: str, arch_target: str, *, name: str = "kernel.cu",
                         options: Sequence[str] = ()) -> tuple[bytes, str]:
     """Compile in memory for a real SM target. Include compiler diagnostics on failure."""
-    for library in ("libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so"):
-        try:
-            rtc = _library(library, _NVRTC)
-            break
-        except OSError:
-            if library == "libnvrtc.so":
-                raise
+    rtc = _library(cuda_libs.load_nvrtc)
     major, minor = ct.c_int(), ct.c_int()
     _call(rtc.nvrtcVersion, byref(major), byref(minor))
     program = ct.c_void_p()
@@ -302,7 +214,7 @@ class CudaTier0Collector:
         self.identity = query_device_identity(self.device_ordinal)
         self.sku = self.identity["sku"]
         dev = self.identity["device"]
-        cu = self.cu = _library("libcuda.so.1", _CUDA)
+        cu = self.cu = _library(cuda_libs.load_cuda_driver)
         self._elapsed = getattr(cu, "cuEventElapsedTime_v2", None) or cu.cuEventElapsedTime
         with ExitStack() as stack:
             previous, ctx = ct.c_void_p(), ct.c_void_p()

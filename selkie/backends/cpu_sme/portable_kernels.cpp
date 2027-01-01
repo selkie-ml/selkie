@@ -26,7 +26,8 @@ float bf16(float x) {
 }
 
 float half_value(uint16_t u) {
-#if defined(__FLT16_MANT_DIG__)
+// Windows SDK installations need not ship the compiler-rt half converters.
+#if defined(__FLT16_MANT_DIG__) && !defined(_WIN32)
     return static_cast<float>(std::bit_cast<_Float16>(u));
 #else
     const unsigned e = (u >> 10) & 31, m = u & 1023;
@@ -37,7 +38,7 @@ float half_value(uint16_t u) {
 }
 
 float round_half(float x) {
-#if defined(__FLT16_MANT_DIG__)
+#if defined(__FLT16_MANT_DIG__) && !defined(_WIN32)
     return static_cast<float>(static_cast<_Float16>(x));
 #else
     if (!std::isfinite(x)) return x;

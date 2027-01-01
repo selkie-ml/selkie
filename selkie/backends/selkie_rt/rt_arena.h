@@ -5,12 +5,32 @@
 #include <new>
 #include <utility>
 #include <type_traits>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <malloc.h>
+#endif
 
 namespace rt {
+inline void free_aligned(void *p) noexcept {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
 inline bool secure_erase(void *p, size_t n) noexcept {
     if (!n) return true;
 #if defined(__APPLE__)
     if (!memset_s(p,n,0,n)) return true;
+#elif defined(_WIN32)
+    SecureZeroMemory(p,n);
+    return true;
 #elif defined(__GLIBC__) || defined(__FreeBSD__) || defined(__OpenBSD__)
     explicit_bzero(p,n);
     return true;
@@ -52,11 +72,15 @@ public:
     RtArena(RtArena&& a) noexcept : base(std::exchange(a.base,nullptr)),
         capacity(std::exchange(a.capacity,0)),used(std::exchange(a.used,0)),
         failed(a.failed),quarantine(a.quarantine),canary(a.canary),count(a.count) {}
-    ~RtArena() { if(base) { wipe_and_verify(); std::free(base); } }
+    ~RtArena() { if(base) { wipe_and_verify(); free_aligned(base); } }
     bool open(size_t bytes) noexcept {
         if(base || !bytes || bytes>SIZE_MAX-63 || quarantine) return false;
         capacity=(bytes+63)&~size_t(63);
+#ifdef _WIN32
+        base=static_cast<unsigned char*>(_aligned_malloc(capacity,64));
+#else
         base=static_cast<unsigned char*>(std::aligned_alloc(64,capacity));
+#endif
         if(!base) { capacity=0; return false; }
         std::memset(base,0,capacity);
         return true;
@@ -116,8 +140,13 @@ void* operator new(size_t n) {
 void* operator new[](size_t n) { return ::operator new(n); }
 void* operator new(size_t n,std::align_val_t alignment) {
     if(rt::counter) ++*rt::counter;
+#ifdef _WIN32
+    void *p=_aligned_malloc(n?n:1,size_t(alignment));
+    if(!p) throw std::bad_alloc();
+#else
     void *p=nullptr;
     if(posix_memalign(&p,size_t(alignment),n?n:1)) throw std::bad_alloc();
+#endif
     return p;
 }
 void* operator new[](size_t n,std::align_val_t a) { return ::operator new(n,a); }
@@ -125,8 +154,8 @@ void operator delete(void *p) noexcept { std::free(p); }
 void operator delete[](void *p) noexcept { std::free(p); }
 void operator delete(void *p,size_t) noexcept { std::free(p); }
 void operator delete[](void *p,size_t) noexcept { std::free(p); }
-void operator delete(void *p,std::align_val_t) noexcept { std::free(p); }
-void operator delete[](void *p,std::align_val_t) noexcept { std::free(p); }
-void operator delete(void *p,size_t,std::align_val_t) noexcept { std::free(p); }
-void operator delete[](void *p,size_t,std::align_val_t) noexcept { std::free(p); }
+void operator delete(void *p,std::align_val_t) noexcept { rt::free_aligned(p); }
+void operator delete[](void *p,std::align_val_t) noexcept { rt::free_aligned(p); }
+void operator delete(void *p,size_t,std::align_val_t) noexcept { rt::free_aligned(p); }
+void operator delete[](void *p,size_t,std::align_val_t) noexcept { rt::free_aligned(p); }
 #endif

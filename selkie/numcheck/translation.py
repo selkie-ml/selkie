@@ -1,9 +1,6 @@
 """Structural admission followed by differential and adversarial evidence."""
-from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from math import isfinite
-import signal
-import threading
 import time
 from typing import Literal
 
@@ -43,37 +40,6 @@ class TranslationResult:
 
 class _MissingEvidence(Exception):
     pass
-
-
-@contextmanager
-def _time_limit(deadline):
-    """Interrupt blocking Python callbacks where a private alarm is available.
-
-    Never take over a caller's alarm. Always check elapsed monotonic time,
-    including when native work delays delivery or a callback catches timeout.
-    """
-    def expire(*_):
-        raise TimeoutError
-
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError
-    alarm = (threading.current_thread() is threading.main_thread()
-             and hasattr(signal, "setitimer")
-             and signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
-             and signal.getitimer(signal.ITIMER_REAL) == (0., 0.))
-    if alarm:
-        signal.signal(signal.SIGALRM, expire)
-    try:
-        if alarm:
-            signal.setitimer(signal.ITIMER_REAL, remaining)
-        yield
-    finally:
-        if alarm:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, signal.SIG_DFL)
-        if time.monotonic() >= deadline:
-            raise TimeoutError
 
 
 def _rebuild(reconstruct, *args):
@@ -298,6 +264,44 @@ def _measure(specs, contract, deadline, *, adversarial):
     return report.checks_summary["total"]
 
 
+def _run_tier(name, deadline, source, emitted, contract, reconstruct, env, cases, tier):
+    if name == "structural":
+        if env.resolution is EnvResolution.UNRESOLVED_ENV:
+            raise _MissingEvidence(UNRESOLVED_ENV_STATUS)
+        _structure(source, emitted, contract, reconstruct, env)
+        cases = tuple(cases)
+        for case in cases:
+            if type(case) is not CaseSpec:
+                raise _MissingEvidence("expected paired CaseSpec")
+            require(dict(case.metadata).get("env", env) == env, "case precision mismatch")
+        return cases
+    if name == "differential":
+        specs = tuple(_case(case, contract, env) for case in cases)
+    else:
+        traps = select_traps(numeric_env_cliff_basis(env), k=12)
+        cancellation = synthesize_witnesses(None, [(-1., 1.)]*4, env, 0,
+                                            max_witnesses=1)[0]
+        traps += (
+            CliffTrap("joint_cancel", tuple(cancellation), ("joint",)),
+            CliffTrap("half_ulp", (1.,) + (2.**(-env.mbits-1),)*255, ("joint",)),
+            CliffTrap("q4_hoist", (1039., 1038., 1024., 1025.), ("joint",)),
+            CliffTrap("fast_scale", (8, 126, 7, 127, *range(256)), ("joint",)),
+            CliffTrap("top1", (1., 1., 1.+2.**-env.mbits), ("joint",)),
+        )
+        tier["traps"] = tuple(t.id for t in traps)
+        specs = [_case(case, contract, env, trap) for case in cases for trap in traps]
+        # A scalar scale operand cannot carry a vector sweep.
+        # Replay each code independently at its first live lane.
+        for case in cases:
+            if "scale_input" in dict(case.metadata):
+                for code in range(256):
+                    trap = CliffTrap(f"fast_scale_{code}", (code,), ("joint",))
+                    specs.append(_case(case, contract, env, trap))
+        specs = tuple(specs)
+    tier["checks"] = _measure(specs, contract, deadline, adversarial=name == "adversarial")
+    return cases
+
+
 def validate_translation(source, emitted, *, contract, reconstruct=None, env=IEEE_F32,
                          cases=(), budget_s=45.0, tier_budgets=(5.0, 20.0, 20.0)):
     """Validate a tape, (tape, slice[, exposure]), or typed kernel recipe.
@@ -312,6 +316,9 @@ def validate_translation(source, emitted, *, contract, reconstruct=None, env=IEE
     tiers = {}
     status, reasons = "unverified", ()
     try:
+        # Some standalone backend archives only import the translation types.
+        from selkie._platform import run_with_timeout
+
         if len(tier_budgets) != 3 or not isfinite(budget_s) or budget_s <= 0:
             raise _MissingEvidence("invalid or exhausted time budget")
         end = start + min(budget_s, 45.)
@@ -320,41 +327,14 @@ def validate_translation(source, emitted, *, contract, reconstruct=None, env=IEE
             before = time.monotonic()
             deadline = min(end, before + min(limit, cap)) if isfinite(limit) else before
             tier = tiers[name] = {"status": "unverified"}
-            with _time_limit(deadline):
-                if name == "structural":
-                    if env.resolution is EnvResolution.UNRESOLVED_ENV:
-                        raise _MissingEvidence(UNRESOLVED_ENV_STATUS)
-                    _structure(source, emitted, contract, reconstruct, env)
-                    cases = tuple(cases)
-                    for case in cases:
-                        if type(case) is not CaseSpec:
-                            raise _MissingEvidence("expected paired CaseSpec")
-                        require(dict(case.metadata).get("env", env) == env, "case precision mismatch")
-                else:
-                    if name == "differential":
-                        specs = tuple(_case(case, contract, env) for case in cases)
-                    else:
-                        traps = select_traps(numeric_env_cliff_basis(env), k=12)
-                        cancellation = synthesize_witnesses(None, [(-1., 1.)]*4, env, 0,
-                                                            max_witnesses=1)[0]
-                        traps += (
-                            CliffTrap("joint_cancel", tuple(cancellation), ("joint",)),
-                            CliffTrap("half_ulp", (1.,) + (2.**(-env.mbits-1),)*255, ("joint",)),
-                            CliffTrap("q4_hoist", (1039., 1038., 1024., 1025.), ("joint",)),
-                            CliffTrap("fast_scale", (8, 126, 7, 127, *range(256)), ("joint",)),
-                            CliffTrap("top1", (1., 1., 1.+2.**-env.mbits), ("joint",)),
-                        )
-                        tier["traps"] = tuple(t.id for t in traps)
-                        specs = [_case(case, contract, env, trap) for case in cases for trap in traps]
-                        # A scalar scale operand cannot carry a vector sweep.
-                        # Replay each code independently at its first live lane.
-                        for case in cases:
-                            if "scale_input" in dict(case.metadata):
-                                for code in range(256):
-                                    trap = CliffTrap(f"fast_scale_{code}", (code,), ("joint",))
-                                    specs.append(_case(case, contract, env, trap))
-                        specs = tuple(specs)
-                    tier["checks"] = _measure(specs, contract, deadline, adversarial=name == "adversarial")
+            details = {}
+            try:
+                cases = run_with_timeout(deadline - time.monotonic(), _run_tier, name, deadline,
+                                         source, emitted, contract, reconstruct, env, cases, details)
+            finally:
+                tier.update(details)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
             tier.update(status="pass", elapsed_s=time.monotonic() - before)
         status = "pass"
     except (ValueError, AssertionError, IndexError, KeyError) as exc:

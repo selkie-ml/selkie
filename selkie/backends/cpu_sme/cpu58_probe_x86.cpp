@@ -1,6 +1,15 @@
 #include "cpu58_internal.h"
 #include <cerrno>
+#ifdef _WIN32
+#include "cpu58_win.h"
+#include <immintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+#endif
+#ifndef _MSC_VER
 #include <cpuid.h>
+#endif
 #ifdef __linux__
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -8,6 +17,21 @@
 
 namespace {
 constexpr unsigned tile_state = 3u << 17;
+#ifdef _WIN32
+// XGETBV is legal only after CPUID reports OSXSAVE.
+__attribute__((target("xsave"), noinline))
+unsigned xcr0() noexcept { return unsigned(_xgetbv(0)); }
+#endif
+void cpuid(unsigned leaf, unsigned subleaf, unsigned& a, unsigned& b,
+           unsigned& c, unsigned& d) noexcept {
+#ifdef _MSC_VER
+    int regs[4];
+    __cpuidex(regs, leaf, subleaf);
+    a = regs[0]; b = regs[1]; c = regs[2]; d = regs[3];
+#else
+    __cpuid_count(leaf, subleaf, a, b, c, d);
+#endif
+}
 }
 
 uint64_t c58_reported() noexcept {
@@ -16,19 +40,24 @@ uint64_t c58_reported() noexcept {
     constexpr unsigned long arch_get_cpuid = 0x1011;
     if (syscall(SYS_arch_prctl, arch_get_cpuid, 0UL) == 0) return 0;
 #endif
-    const unsigned max_leaf = __get_cpuid_max(0, nullptr);
-    if (max_leaf < 1) return 0;
     unsigned a, b, c, d;
-    __cpuid(1, a, b, c, d);
+    unsigned max_leaf;
+    cpuid(0, 0, max_leaf, b, c, d);
+    if (max_leaf < 1) return 0;
+    cpuid(1, 0, a, b, c, d);
     if (!(c & (1u << 27)) || !(c & (1u << 28))) return 0;
+#ifdef _WIN32
+    const auto xcr = xcr0();
+#else
     unsigned xcr, high;
     asm volatile("xgetbv" : "=a"(xcr), "=d"(high) : "c"(0));
+#endif
     if ((xcr & 6) != 6) return 0;
     uint64_t mask = 0;
     if (c & (1u << 12)) mask |= C58_FMA;
     if (c & (1u << 29)) mask |= C58_F16C;
     if (max_leaf < 7) return mask;
-    __cpuid_count(7, 0, a, b, c, d);
+    cpuid(7, 0, a, b, c, d);
     if (b & (1u << 5)) mask |= C58_AVX2;
     if ((xcr & 0xe6) == 0xe6 && (b & (1u << 16))) {
         mask |= C58_AVX512F;
@@ -40,13 +69,13 @@ uint64_t c58_reported() noexcept {
         if (d & (1u << 23)) mask |= C58_AVX512FP16;
         if (a >= 1) {
             unsigned sub, ebx, ecx, edx;
-            __cpuid_count(7, 1, sub, ebx, ecx, edx);
+            cpuid(7, 1, sub, ebx, ecx, edx);
             if (sub & (1u << 5)) mask |= C58_X86_BF16;
         }
     }
     if (max_leaf >= 0xd && (xcr & tile_state) == tile_state && (d & (1u << 24))) {
         const unsigned flags = d;
-        __cpuid_count(0xd, 0, a, b, c, d);
+        cpuid(0xd, 0, a, b, c, d);
         if ((a & tile_state) == tile_state) {
             mask |= C58_AMX_TILE;
             if (flags & (1u << 22)) mask |= C58_AMX_BF16;
@@ -63,6 +92,8 @@ bool c58_x86_request_amx_perm(int* error) noexcept {
     if (syscall(SYS_arch_prctl, req_xcomp_perm, xtiledata) ||
         syscall(SYS_arch_prctl, get_xcomp_perm, &granted)) *error = errno;
     else *error = (granted & tile_state) == tile_state ? 0 : EACCES;
+#elif defined(_WIN32)
+    *error = (GetEnabledXStateFeatures() & tile_state) == tile_state ? 0 : ENOTSUP;
 #else
     *error = ENOTSUP;
 #endif
@@ -232,6 +263,10 @@ TARGET58("amx-tile") bool tile(uint32_t id) {
 }
 
 bool c58_run_leaf(ProbeRecord& r) noexcept {
+#ifdef _WIN32
+    if (((r.leaf_id >= AMX_TILE && r.leaf_id <= AMX_BF16) || r.leaf_id == TIMING_AMX) &&
+        !c58_x86_request_amx_perm(&r.permission_errno)) return false;
+#endif
     const auto mask = c58_reported();
     const uint64_t bit = r.leaf_id == TIMING_AMX ? C58_AMX_TILE : UINT64_C(1) << r.leaf_id;
     if (!(mask & bit)) return false;
@@ -271,7 +306,9 @@ bool c58_run_leaf(ProbeRecord& r) noexcept {
 #endif
 #ifdef CPU58_HAS_AMX_TILE
     case AMX_TILE: case AMX_INT8: case AMX_BF16: case TIMING_AMX: {
+#ifndef _WIN32
         if (!c58_x86_request_amx_perm(&r.permission_errno)) return false;
+#endif
         r.amx_tile_cfg_supported = 1;
         if (r.leaf_id != TIMING_AMX) return tile(r.leaf_id);
         r.pair_ns = c58_median_ns(pairs, 2048);

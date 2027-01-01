@@ -1,7 +1,13 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <memory>
+#ifdef _WIN32
+#include <process.h>
+static inline int process_id() noexcept { return _getpid(); }
+#else
 #include <unistd.h>
+static inline pid_t process_id() noexcept { return getpid(); }
+#endif
 #include "rt_engine_loop.h"
 #include "rt_sha256.h"
 
@@ -575,7 +581,7 @@ struct Adapter {
 };
 struct Session {
     PyObject_HEAD
-    struct Process { const pid_t owner=getpid(); } process;
+    struct Process { const decltype(process_id()) owner=process_id(); } process;
     RtEngineLoop *loop;
     Adapter *adapters;
     size_t bytes;
@@ -588,12 +594,12 @@ Py new_session(PyTypeObject *type,Py args,Py kw) {
     return self;
 }
 bool local(Session *s) {
-    if(s->process.owner==getpid()) return true;
+    if(s->process.owner==process_id()) return true;
     PyErr_SetString(PyExc_RuntimeError,"runtime session inherited across fork");
     return false;
 }
 void close_loop(Session *s,bool error=false) {
-    if(s->process.owner!=getpid() || !s->loop || s->loop->closed) return;
+    if(s->process.owner!=process_id() || !s->loop || s->loop->closed) return;
 #if PY_VERSION_HEX >= 0x030C0000
     Py exc=PyErr_GetRaisedException();
     {Release release; s->loop->close(error);}
@@ -608,7 +614,7 @@ void close_loop(Session *s,bool error=false) {
 int traverse(Py self,visitproc visit,void *arg) {
     auto s=reinterpret_cast<Session*>(self);
     Py_VISIT(Py_TYPE(self));
-    if(s->process.owner!=getpid()) return 0;
+    if(s->process.owner!=process_id()) return 0;
     if(s->adapters) for(int i=0;i<3;i++) {
         Py_VISIT(s->adapters[i].obj);
         // The worker-local ticket is accessed only with the GIL.
@@ -618,7 +624,7 @@ int traverse(Py self,visitproc visit,void *arg) {
 }
 void finalize(Py self) {
     auto s=reinterpret_cast<Session*>(self);
-    if(s->process.owner!=getpid()) return;
+    if(s->process.owner!=process_id()) return;
     s->busy=true;
     close_loop(s);
     s->busy=false;
@@ -626,7 +632,7 @@ void finalize(Py self) {
 int clear(Py self) {
     auto s=reinterpret_cast<Session*>(self);
     // The parent's worker threads and their locks cannot be used in the child.
-    if(s->process.owner!=getpid()) return 0;
+    if(s->process.owner!=process_id()) return 0;
     finalize(self);
     delete[] std::exchange(s->adapters,nullptr);
     return 0;
@@ -636,7 +642,7 @@ void dealloc(Py self) {
     PyObject_GC_UnTrack(self);
     auto s=reinterpret_cast<Session*>(self);
     clear(self);
-    if(s->process.owner==getpid()) delete s->loop;
+    if(s->process.owner==process_id()) delete s->loop;
     auto type=Py_TYPE(self);
     type->tp_free(self);
     Py_DECREF(type);

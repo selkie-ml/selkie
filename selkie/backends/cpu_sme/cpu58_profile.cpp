@@ -1,3 +1,4 @@
+#define CPU58_PROFILE_API CPU58_API
 #include "cpu58_internal.h"
 #include <algorithm>
 #include <cerrno>
@@ -5,6 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#include "cpu58_win.h"
+#include <cwchar>
+#else
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -12,10 +17,11 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 #ifdef __APPLE__
 #include <crt_externs.h>
 #include <sys/sysctl.h>
-#else
+#elif !defined(_WIN32)
 extern char** environ;
 #endif
 #ifdef __linux__
@@ -28,9 +34,13 @@ extern char** environ;
 #endif
 
 uint64_t c58_now_ns() noexcept {
+#ifdef _WIN32
+    return win_time_ns();
+#else
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return uint64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+#endif
 }
 
 namespace {
@@ -56,6 +66,125 @@ bool valid(const ProbeRecord& r, LeafSpec58 leaf) noexcept {
 
 // Read through EOF, including one extra byte to detect trailing garbage.
 // The same deadline also covers helpers that close stdout and then hang.
+#ifdef _WIN32
+bool collect(HANDLE process, HANDLE pipe, ProbeRecord* records, size_t count,
+             bool single, uint64_t deadline) noexcept {
+    DWORD left = DWORD(count * sizeof(*records));
+    auto* dst = reinterpret_cast<char*>(records);
+    bool eof = false, exited = false;
+    while (c58_now_ns() < deadline) {
+        if (!eof) {
+            DWORD available = 0;
+            if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) {
+                if (GetLastError() != ERROR_BROKEN_PIPE) return false;
+                eof = true;
+            } else if (available) {
+                DWORD got = 0;
+                if (available > left || !ReadFile(pipe, dst, available, &got, nullptr) || !got)
+                    return false;
+                dst += got;
+                left -= got;
+                continue;
+            }
+        }
+        if (exited && eof) {
+            DWORD code;
+            return !left && GetExitCodeProcess(process, &code) &&
+                   (code == 0 || (single && code == 2 && !records->passed &&
+                                  records->status == C58_EISA));
+        }
+        if (exited) Sleep(1);
+        else {
+            const auto status = WaitForSingleObject(process, 1);
+            if (status == WAIT_FAILED) return false;
+            exited = status == WAIT_OBJECT_0;
+        }
+    }
+    return false;
+}
+
+struct Handle {
+    HANDLE value = nullptr;
+    void close() {
+        if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
+        value = nullptr;
+    }
+    ~Handle() { close(); }
+};
+
+bool spawn_windows(const char* path, const LeafSpec58* leaf, ProbeRecord* records,
+                   size_t count, uint32_t timeout_ms) noexcept {
+    // CPython passes UTF-8. The nested helper's CRT argv[0] may use an ANSI
+    // code page, so get its executable path from the loader instead.
+    wchar_t exe[32768], cmd[32768], name[64]{};
+    if (leaf) {
+        const DWORD n = GetModuleFileNameW(nullptr, exe, 32768);
+        if (!n || n >= 32768 || !MultiByteToWideChar(CP_UTF8, 0, leaf->name, -1, name, 64))
+            return false;
+    } else if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, exe, 32768))
+        return false;
+    if (std::wcschr(exe, L'"') ||
+        std::swprintf(cmd, 32768, L"\"%ls\" %ls%ls", exe, leaf ? L"--leaf " : L"--all", name) < 0)
+        return false;
+
+    Handle read, write, job;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    if (!CreatePipe(&read.value, &write.value, &sa, 0) ||
+        !SetHandleInformation(read.value, HANDLE_FLAG_INHERIT, 0)) return false;
+    // Only stdout is inherited, even if the embedding process has other
+    // inheritable handles. In particular a leaf must not retain the outer pipe.
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdOutput = write.value;
+    SIZE_T bytes = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+    auto attrs = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(std::malloc(bytes));
+    if (!attrs || !InitializeProcThreadAttributeList(attrs, 1, 0, &bytes)) {
+        std::free(attrs);
+        return false;
+    }
+    startup.lpAttributeList = attrs;
+    PROCESS_INFORMATION pi{};
+    const bool created = UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            &write.value, sizeof(HANDLE), nullptr, nullptr) &&
+        CreateProcessW(exe, cmd, nullptr, nullptr, TRUE,
+                       EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                       nullptr, nullptr, &startup.StartupInfo, &pi);
+    DeleteProcThreadAttributeList(attrs);
+    std::free(attrs);
+    if (!created) return false;
+    write.close();
+    Handle process{pi.hProcess}, thread{pi.hThread};
+    // Assign before resuming so a timeout cannot orphan an active leaf.
+    bool ready = true;
+    if (!leaf) {
+        job.value = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        ready = job.value && SetInformationJobObject(job.value, JobObjectExtendedLimitInformation,
+                     &limits, sizeof(limits)) && AssignProcessToJobObject(job.value, pi.hProcess);
+    }
+    if (ready && ResumeThread(pi.hThread) != DWORD(-1) &&
+        collect(pi.hProcess, read.value, records, count, leaf != nullptr,
+                c58_now_ns() + uint64_t(timeout_ms) * 1000000)) return true;
+    const bool terminated_job = job.value && ready && TerminateJobObject(job.value, 120);
+    if (!terminated_job && !TerminateProcess(pi.hProcess, 120)) return false;
+    constexpr DWORD cleanup_ms = 2000;
+    const auto start = GetTickCount64();
+    if (WaitForSingleObject(pi.hProcess, cleanup_ms) != WAIT_OBJECT_0) return false;
+    if (terminated_job) {
+        // The last leaf can briefly keep a temporary .exe mapped after
+        // its parent exits. Drain the job before returning to Python.
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+        while (GetTickCount64() - start < cleanup_ms &&
+               QueryInformationJobObject(job.value, JobObjectBasicAccountingInformation,
+                                         &accounting, sizeof(accounting), nullptr) &&
+               accounting.ActiveProcesses) Sleep(1);
+    }
+    return false;
+}
+#else
 bool collect(pid_t pid, int fd, ProbeRecord* records, size_t count,
              bool single, uint64_t deadline) noexcept {
     size_t left = count * sizeof(*records);
@@ -93,6 +222,7 @@ bool collect(pid_t pid, int fd, ProbeRecord* records, size_t count,
     while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
     return false;
 }
+#endif
 
 #ifdef __linux__
 bool cpu_file(int id, const char* key, char* value, size_t bytes) noexcept {
@@ -219,15 +349,42 @@ void darwin_topology(CpuIsaProfile& p) noexcept {
 }
 #endif
 
+#ifdef _WIN32
+void windows_topology(CpuIsaProfile& p) noexcept {
+    p.ncpu = std::max(1u, uint32_t(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)));
+    WORD groups[64], count = 64;
+    const auto process = GetCurrentProcess();
+    DWORD_PTR mask = 0, system = 0;
+    if (!GetProcessGroupAffinity(process, &count, groups) || !count) return;
+    if (count == 1 && (!GetProcessAffinityMask(process, &mask, &system) || !mask)) return;
+    for (WORD i = 0; i < count; ++i) {
+        const auto active = GetActiveProcessorCount(groups[i]);
+        for (DWORD j = 0; j < active && p.allowed < CPU58_MAX_IDS; ++j) {
+            if (count == 1 && !(mask & (DWORD_PTR(1) << j))) continue;
+            p.cpu_ids[p.allowed++] = 64 * groups[i] + int(j);
+        }
+    }
+    if (!p.allowed) return;
+    p.ntier = p.hard_affinity = 1;
+    p.tier[0] = {C58_FAST, p.allowed, 0, 0, 0, 0, p.allowed, C58_INFERRED | C58_PINNABLE};
+}
+#endif
+
 void topology(CpuIsaProfile& p) noexcept {
+#ifdef _WIN32
+    windows_topology(p);
+    const auto online = p.ncpu;
+#else
     p.ncpu = std::max(1L, sysconf(_SC_NPROCESSORS_CONF));
 #ifdef __linux__
     linux_topology(p);
 #elif defined(__APPLE__)
     darwin_topology(p);
 #endif
+    const auto online = p.allowed ? p.allowed : uint32_t(std::max(1L, sysconf(_SC_NPROCESSORS_ONLN)));
+#endif
     if (!p.allowed) {
-        p.allowed = std::min(CPU58_MAX_IDS, uint32_t(std::max(1L, sysconf(_SC_NPROCESSORS_ONLN))));
+        p.allowed = std::min(CPU58_MAX_IDS, online);
         for (uint32_t i = 0; i < p.allowed; ++i) p.cpu_ids[i] = i;
         p.ntier = 1;
         p.tier[0] = {C58_UNKNOWN, p.allowed, 0, 0, 0, 0, p.allowed, C58_INFERRED};
@@ -239,6 +396,9 @@ void topology(CpuIsaProfile& p) noexcept {
 
 bool c58_spawn(const char* path, const LeafSpec58* leaf, ProbeRecord* records,
                size_t count, uint32_t timeout_ms) noexcept {
+#ifdef _WIN32
+    if (!spawn_windows(path, leaf, records, count, timeout_ms)) return false;
+#else
     int fds[2];
 #ifdef __linux__
     if (pipe2(fds, O_CLOEXEC)) return false;
@@ -277,6 +437,7 @@ bool c58_spawn(const char* path, const LeafSpec58* leaf, ProbeRecord* records,
                                    c58_now_ns() + uint64_t(timeout_ms) * 1000000);
     close(fds[0]);
     if (!ok) return false;
+#endif
     for (size_t i = 0; i < count; ++i)
         if (!valid(records[i], leaf ? *leaf : kLeaves58[i])) return false;
     return true;
@@ -337,7 +498,7 @@ void c58_resolve(CpuIsaProfile& p, bool parent_permission) noexcept {
     }
 }
 
-extern "C" int32_t cpu58_profile_timeout(CpuIsaProfile* dst, uint32_t bytes, const char* path,
+extern "C" CPU58_API int32_t cpu58_profile_timeout(CpuIsaProfile* dst, uint32_t bytes, const char* path,
                                          Cpu58ProbeInfo* info, uint32_t timeout_ms) noexcept {
     if (!dst || !timeout_ms) return C58_EINVAL;
     if (bytes < sizeof(*dst)) return C58_ESPACE;
@@ -393,7 +554,7 @@ extern "C" int32_t cpu58_profile_timeout(CpuIsaProfile* dst, uint32_t bytes, con
     }
 #endif
     bool permission = false;
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(_WIN32)) && defined(__x86_64__)
     if ((p.reported | p.tested) & C58_AMX_TILE) {
         int error = 0;
         permission = c58_x86_request_amx_perm(&error);
@@ -404,11 +565,11 @@ extern "C" int32_t cpu58_profile_timeout(CpuIsaProfile* dst, uint32_t bytes, con
     return C58_OK;
 }
 
-extern "C" int32_t cpu58_profile_detailed(CpuIsaProfile* dst, uint32_t bytes, const char* path,
+extern "C" CPU58_API int32_t cpu58_profile_detailed(CpuIsaProfile* dst, uint32_t bytes, const char* path,
                                           Cpu58ProbeInfo* info) noexcept {
     return cpu58_profile_timeout(dst, bytes, path, info, 10000);
 }
 
-extern "C" int32_t cpu58_profile(CpuIsaProfile* dst, uint32_t bytes, const char* path) noexcept {
+extern "C" CPU58_API int32_t cpu58_profile(CpuIsaProfile* dst, uint32_t bytes, const char* path) noexcept {
     return cpu58_profile_detailed(dst, bytes, path, nullptr);
 }

@@ -3,20 +3,21 @@ import ctypes as ct
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import traceback
 
 import numpy as np
 
-from . import blackwell_ultra as ultra
+from . import blackwell_ultra as ultra, cuda_libs
 
-CUDA = Path("/usr/local/cuda-13.2")
 P, U, Q = ct.c_void_p, ct.c_uint32, ct.c_uint64
 
 
 class Attribute(ct.Structure):
-    _fields_ = [("id", U), ("pad", U), ("dimensions", U * 3), ("rest", U * 13)]
+    # CUlaunchAttributeValue is a 64-byte union with 8-byte alignment.
+    _fields_ = [("id", U), ("pad", U), ("dimensions", U * 3), ("rest", Q * 6)]
 
 
 class Config(ct.Structure):
@@ -29,12 +30,15 @@ def check(rc):
         raise RuntimeError(f"CUDA return code {rc}")
 
 
+def _toolkit():
+    if sys.platform == "win32":
+        return cuda_libs.toolkit_root()
+    return Path("/usr/local/cuda-13.2")
+
+
 def nvrtc(src, *, minimum_version=False):
-    try:
-        lib = ct.CDLL(str(CUDA / "lib64/libnvrtc.so.13"))
-    except OSError:
-        lib = ct.CDLL("libnvrtc.so.13")
-    major, minor = U(), U()
+    lib = cuda_libs.load_nvrtc(preferred_dir=_toolkit() / ("bin" if sys.platform == "win32" else "lib64"))
+    major, minor = ct.c_int(), ct.c_int()
     check(lib.nvrtcVersion(ct.byref(major), ct.byref(minor)))
     version = (major.value, minor.value)
     if version < (13, 2) or (not minimum_version and version != (13, 2)):
@@ -66,7 +70,8 @@ def assemble(src, scratch):
         root.chmod(0o700)
         source, binary = root / "probe.ptx", root / "probe.cubin"
         source.write_text(src)
-        p = subprocess.run([CUDA/"bin/ptxas", "-arch=sm_103a", "-v", source, "-o", binary],
+        ptxas = _toolkit() / "bin" / ("ptxas.exe" if sys.platform == "win32" else "ptxas")
+        p = subprocess.run([ptxas, "-arch=sm_103a", "-v", source, "-o", binary],
                            capture_output=True, text=True, timeout=8)
         return p.returncode, b"" if p.returncode else binary.read_bytes(), p.stderr+p.stdout
 
@@ -97,11 +102,11 @@ def _matrix(operand):
 class Driver:
     def __init__(self, scratch):
         self.scratch = scratch
-        self.cu = ct.CDLL("libcuda.so.1")
+        self.cu = cuda_libs.load_cuda_driver()
         self.cache = {}
         self.modules = []
         check(self.cu.cuInit(0))
-        version = U()
+        version = ct.c_int()
         check(self.cu.cuDriverGetVersion(ct.byref(version)))
         self.version = version.value
 
@@ -252,6 +257,7 @@ class TensorMap(ct.Structure):
         desc = cls.from_buffer(data, -ct.addressof(data) % 128)
         encode = cu.cuTensorMapEncodeTiled
         p, i, u, q = ct.c_void_p, ct.c_int, ct.c_uint32, ct.c_uint64
+        encode.restype = ct.c_int
         encode.argtypes = [p, i, u, p, p, p, p, p, i, i, i, i]
         encode.errcheck = cu.cuFuncGetAttribute.errcheck
         # UINT8 preserves packed NVFP4 and BF16 alike. No interleave, no OOB.

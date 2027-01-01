@@ -16,6 +16,7 @@ from ...counters import (KernelCounterRecord, ResidualCalibrator, _capture_cover
 from ...lower.counter_guided import _fits_capture_window
 from ...models.llama import decoder_fixture
 from ...ops import OpKind
+from . import cuda_libs
 from .cert_parity import _bind, _call, device_arrays
 from .sku import sku_profile
 from .graph_runner import compile_cuda_library
@@ -200,21 +201,17 @@ def _counters(rows, pairs, elapsed_us, baseline_us, shape, parallel=True):
 
 
 def _cupti(lib):
-    from .cuda_driver import nvcc_path
-    toolkit = Path(nvcc_path()).resolve().parent.parent
-    wheel_paths = [p for root in sys.path for package in ("cu13", "cuda_cupti")
-                   for p in Path(root, "nvidia", package, "lib").glob("libcupti.so.*")]
-    for path in ("libcupti.so.13", "libcupti.so", toolkit/"lib64/libcupti.so",
-                 toolkit/"extras/CUPTI/lib64/libcupti.so", *wheel_paths):
-        try:
-            cup = ct.CDLL(str(path))
-            break
-        except OSError:
-            continue
-    else:
-        raise RuntimeError("CUDA toolkit CUPTI library unavailable")
+    try:
+        cup = cuda_libs.load_cupti()
+    except OSError as exc:
+        raise RuntimeError("CUDA toolkit CUPTI library unavailable") from exc
     if not hasattr(lib, "trace_reset"):
         raise RuntimeError("CUDA toolkit CUPTI activity headers unavailable")
+    lib.trace_request.argtypes = [ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
+    lib.trace_request.restype = None
+    lib.trace_complete.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_void_p, ct.c_size_t, ct.c_size_t]
+    lib.trace_complete.restype = None
+    _bind(lib.trace_read, ct.POINTER(_Interval))
     lib.trace_reset.argtypes = [ct.c_void_p]
     lib.trace_reset.restype = None
     lib.trace_reset(cup.cuptiActivityGetNextRecord)
@@ -303,13 +300,19 @@ def _worker(quick):
     os.umask(0o077)
     stage = Path.cwd()
     marker = _validate_live_path(stage/".selkie_cuda_stage_marker")
-    if (not Path(__file__).resolve().is_relative_to(stage) or stage.stat().st_mode & 0o077
+    # The Windows path validator confines the stage to the private user cache.
+    # Windows reports synthetic permission bits even for a private directory.
+    if (not Path(__file__).resolve().is_relative_to(stage)
+            or (sys.platform != "win32" and stage.stat().st_mode & 0o077)
             or marker.read_text().strip() != "selkie_cuda_cute_stage_v1"):
-        raise RuntimeError("overlap worker requires a private marked RAM stage")
+        raise RuntimeError("overlap worker requires a private marked stage")
     toolkit = Path(nvcc_path()).resolve().parent.parent
     extra = toolkit/"extras/CUPTI/include"
     if extra.is_dir():
-        os.environ["CPLUS_INCLUDE_PATH"] = str(extra)
+        if sys.platform == "win32":
+            os.environ["INCLUDE"] = os.pathsep.join(filter(None, (str(extra), os.getenv("INCLUDE"))))
+        else:
+            os.environ["CPLUS_INCLUDE_PATH"] = str(extra)
     lib = compile_cuda_library(emit_cuda_training_source(_plan()) + _HOST + _ACTIVITY, "sm89")
     _bind(lib.overlap_trial, *([ct.c_void_p]*5 + [ct.c_int]*5), ct.POINTER(ct.c_float))
     try:

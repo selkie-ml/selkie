@@ -6,7 +6,6 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 import ctypes
 import errno
-import fcntl
 from functools import lru_cache
 import json
 from math import isfinite
@@ -15,7 +14,6 @@ import os
 from pathlib import Path
 import platform
 import re
-import resource
 import sys
 import stat
 import struct
@@ -24,6 +22,15 @@ import tempfile
 from time import perf_counter_ns
 from typing import Any, Protocol, TypeVar
 import xml.etree.ElementTree as ET
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import resource
+except ImportError:
+    resource = None
 
 from ...counters import CaptureMode, CounterGranularity, KernelCounterRecord, normalize_record
 from .runner import rusage_delta
@@ -79,7 +86,8 @@ def measure_with_rusage(fn: Callable[[], _T], runner: _Runner | None = None) -> 
         from .runner import CpuSmeRunner
         runner = CpuSmeRunner()
     before = runner.rusage_snapshot()
-    linux = sys.platform.startswith("linux") and not before.get("available", before.get("supported"))
+    linux = (resource is not None and sys.platform.startswith("linux")
+             and not before.get("available", before.get("supported")))
     if linux:
         start = resource.getrusage(resource.RUSAGE_SELF)
     result = fn()
@@ -99,11 +107,13 @@ def cpu_vendor():
     if machine in ("x86_64", "amd64", "i386", "i686"):
         if sys.platform == "darwin":
             return "intel"
-        try:
-            with open("/proc/cpuinfo", encoding="ascii", errors="replace") as f:
-                info = f.read(4096)
-        except OSError:
-            info = platform.processor()
+        info = platform.processor()
+        if sys.platform != "win32":
+            try:
+                with open("/proc/cpuinfo", encoding="ascii", errors="replace") as f:
+                    info = f.read(4096)
+            except OSError:
+                pass
         if "AuthenticAMD" in info:
             return "amd"
         if "GenuineIntel" in info:
@@ -111,19 +121,22 @@ def cpu_vendor():
     return "generic"
 
 
-_OPTIONAL_PERF_ERRORS = {errno.EACCES, errno.EPERM, errno.ENOSYS, errno.ENODEV, errno.EOPNOTSUPP}
+_OPTIONAL_PERF_ERRORS = {errno.EACCES, errno.EPERM, errno.ENOSYS, errno.ENODEV,
+                         getattr(errno, "EOPNOTSUPP", errno.ENOSYS)}
 _denied_pid = None
 
 
 def _perf_event_open(event, leader):
     nr = {"x86_64": 298, "aarch64": 241, "arm64": 241, "riscv64": 241}.get(platform.machine())
-    if sys.platform != "linux" or nr is None:
+    if sys.platform != "linux" or nr is None or fcntl is None:
         raise OSError(errno.ENOSYS, "perf_event_open")
     # PERF_ATTR_SIZE_VER0, PERF_TYPE_HARDWARE. Start disabled, EL0 only.
     attr = ctypes.create_string_buffer(64)
     struct.pack_into("=IIQ", attr, 0, 0, len(attr), event)
     struct.pack_into("=Q", attr, 40, 1 | 1 << 5 | 1 << 6)
     syscall = ctypes.CDLL(None, use_errno=True).syscall
+    syscall.argtypes = [ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_int, ctypes.c_ulong]
     syscall.restype = ctypes.c_long
     return syscall(nr, ctypes.byref(attr), 0, -1, leader, 8)  # PERF_FLAG_FD_CLOEXEC
 
@@ -166,6 +179,8 @@ class PerfCounterProvider:
         self._stack.callback(setattr, self, "available", False)
 
     def open(self):
+        if fcntl is None or sys.platform == "win32":
+            return self
         if not self.available and _denied_pid != os.getpid():
             try:
                 self._optional(self._open)
@@ -440,6 +455,8 @@ def capture_xctrace_cpu_counters(
     """
     if not cmd or isinstance(cmd, (str, bytes)) or not cmd[0]:
         raise ValueError("expected a nonempty command argument vector")
+    if sys.platform == "win32":
+        raise RuntimeError("xctrace CPU counters are unavailable on Windows")
     options = build_recording_options(counting_mode, process_bucket_ms=process_bucket_ms,
                                       high_frequency=high_frequency)
 

@@ -15,12 +15,8 @@ from threading import Lock
 from time import time_ns
 from weakref import WeakValueDictionary
 
+from ._platform import IS_WINDOWS, atomic_replace, fsync_dir, lock_file, unlock_file
 from .weight_bundle import WeightBundle, read_bundle_header_manifest
-
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
 
 
 _DOMAIN = b"selkie.repack_cache.v2\0"
@@ -123,22 +119,17 @@ class RepackCache:
             return
         try:
             with path.open("a+b") as f:
-                if fcntl:
-                    try:
-                        fcntl.flock(f, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-                    except BlockingIOError:
-                        yield False
-                        return
-                yield True
+                try:
+                    lock_file(f.fileno(), nonblocking=not blocking)
+                except BlockingIOError:
+                    yield False
+                    return
+                try:
+                    yield True
+                finally:
+                    unlock_file(f.fileno())
         finally:
             lock.release()
-
-    def _sync_directory(self):
-        fd = os.open(self.root, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
 
     def cleanup(self):
         for path in self.root.glob(".tmp.*"):
@@ -212,9 +203,9 @@ class RepackCache:
                     f.flush()
                     _stamp(temps[1])
                     os.fsync(f)
-                os.replace(temps[0], payload)
-                os.replace(temps[1], payload.with_suffix(".json"))
-                self._sync_directory()
+                atomic_replace(temps[0], payload)
+                atomic_replace(temps[1], payload.with_suffix(".json"))
+                fsync_dir(self.root)
             finally:
                 for tmp in temps:
                     tmp.unlink(missing_ok=True)
@@ -225,12 +216,13 @@ class RepackCache:
     def _pinned(path):
         if _PINS[path]:
             return True
-        if fcntl and path.exists():
+        if path.exists():
             with path.open("rb") as f:
                 try:
-                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_file(f.fileno(), nonblocking=True)
                 except BlockingIOError:
                     return True
+                unlock_file(f.fileno())
         return False
 
     @contextmanager
@@ -241,8 +233,7 @@ class RepackCache:
                 raise KeyError(key)
             handle = path.open("rb")
             try:
-                if fcntl:
-                    fcntl.flock(handle, fcntl.LOCK_SH)
+                lock_file(handle.fileno(), shared=True)
             except OSError:
                 handle.close()
                 raise
@@ -256,7 +247,10 @@ class RepackCache:
     def unpin(self, key):
         with self._locked(key):
             handles = self._pins[key]
-            handles.pop().close()
+            with handles.pop() as handle:
+                # LOCK_UN would also release a forked parent's flock.
+                if IS_WINDOWS:
+                    unlock_file(handle.fileno())
             if not handles:
                 del self._pins[key]
             path = self.root / (key + ".bin")

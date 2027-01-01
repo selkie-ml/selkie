@@ -5,6 +5,7 @@ import json
 import os
 import random
 import stat
+import sys
 
 import numpy as np
 import pytest
@@ -189,7 +190,10 @@ def test_store_permissions_atomicity_and_lifetime(tmp_path, monkeypatch):
     e = summarize([row(0)], design=D)
     with LearnStore.open(K, root=root) as store:
         assert store.merge_evidence(e, design=D) == e
-        assert calls[-3:] == ["file", "rename", "dir"]
+        if sys.platform != "win32":
+            assert calls[-3:] == ["file", "rename", "dir"]
+        else:
+            assert calls[-2:] == ["file", "rename"]
         assert store.read_evidence() == e
         assert store.reserve_comparison(ID(0)) == 1
         assert store.compare_exchange_control(0, Control(K.digest, 1))
@@ -197,8 +201,9 @@ def test_store_permissions_atomicity_and_lifetime(tmp_path, monkeypatch):
         store.quarantine(ID(0), "SAFETY_FAILED")
         with pytest.raises(ValueError):
             store.quarantine(ID(1), "some private log")
-        for p in [root, *root.rglob("*")]:
-            assert stat.S_IMODE(p.stat().st_mode) == (0o700 if p.is_dir() else 0o600)
+        if sys.platform != "win32":
+            for p in [root, *root.rglob("*")]:
+                assert stat.S_IMODE(p.stat().st_mode) == (0o700 if p.is_dir() else 0o600)
         def fail(*args, **kw):
             raise OSError("interrupted")
         monkeypatch.setattr(os, "replace", fail)
@@ -233,10 +238,11 @@ def test_symlinks_and_table_guard(tmp_path, monkeypatch):
         LearnStore.open(K)
     root = tmp_path/"learn"
     root.mkdir(mode=0o755)
-    root.chmod(0o755)
-    with pytest.raises(PermissionError):
-        LearnStore.open(K, root=root)
-    root.chmod(0o700)
+    if sys.platform != "win32":
+        root.chmod(0o755)
+        with pytest.raises(PermissionError):
+            LearnStore.open(K, root=root)
+        root.chmod(0o700)
     with LearnStore.open(K, root=root) as store:
         ns = root/K.digest
         ns.rename(root/"old")

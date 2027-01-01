@@ -1,6 +1,14 @@
 #define __STDC_WANT_LIB_EXT1__ 1
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#ifdef _WIN32
+#include <malloc.h>
+#include <process.h>
+static inline int process_id() noexcept { return _getpid(); }
+#else
+#include <unistd.h>
+static inline pid_t process_id() noexcept { return getpid(); }
+#endif
 #include <bit>
 #include <memory>
 #include <vector>
@@ -34,7 +42,7 @@ std::mutex &g_submit() {
 }
 
 std::atomic<int> g_live_vtable_episodes{0};
-struct State { std::shared_ptr<Pools> pools; pid_t owner; };
+struct State { std::shared_ptr<Pools> pools; decltype(process_id()) owner; };
 const std::shared_ptr<Pools> &get_pools(PyObject *module) {
     return static_cast<State *>(PyModule_GetState(module))->pools;
 }
@@ -172,7 +180,7 @@ PyObject *rusage_snapshot(PyObject *, PyObject *) {
     bool sampled = false;
 #ifdef RUSAGE_INFO_V6
     struct rusage_info_v6 v6{};
-    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V6, reinterpret_cast<rusage_info_t *>(&v6)) == 0) {
+    if (proc_pid_rusage(process_id(), RUSAGE_INFO_V6, reinterpret_cast<rusage_info_t *>(&v6)) == 0) {
         cycles = v6.ri_cycles;
         instructions = v6.ri_instructions;
         energy = v6.ri_energy_nj;
@@ -183,7 +191,7 @@ PyObject *rusage_snapshot(PyObject *, PyObject *) {
 #ifdef RUSAGE_INFO_V4
     // The running kernel may predate the build SDK. Never use a partial V6 result.
     struct rusage_info_v4 v4{};
-    if (!sampled && proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t *>(&v4)) == 0) {
+    if (!sampled && proc_pid_rusage(process_id(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t *>(&v4)) == 0) {
         cycles = v4.ri_cycles;
         instructions = v4.ri_instructions;
         source = "proc_pid_rusage_v4";
@@ -191,7 +199,7 @@ PyObject *rusage_snapshot(PyObject *, PyObject *) {
     }
 #else
     struct rusage_info_v2 v2{};
-    if (!sampled && proc_pid_rusage(getpid(), RUSAGE_INFO_V2, reinterpret_cast<rusage_info_t *>(&v2)) == 0) {
+    if (!sampled && proc_pid_rusage(process_id(), RUSAGE_INFO_V2, reinterpret_cast<rusage_info_t *>(&v2)) == 0) {
         source = "proc_pid_rusage_v2";  // No retired instruction or cycle fields.
         sampled = true;
     }
@@ -235,18 +243,28 @@ PyObject *worker_count(PyObject *module, PyObject *args) {
     if (bytes < 0 || workers < 0) return invalid("invalid worker request");
     return PyLong_FromLong(get_pools(module)->target(workers, fast_only, full));
 }
+inline char canonical_buffer_format(char fmt, Py_ssize_t itemsize) noexcept {
+    if (sizeof(long) == 4 && itemsize == 4) {
+        if (fmt == 'l') return 'i';
+        if (fmt == 'L') return 'I';
+    }
+    return fmt;
+}
+
 struct View {
     Py_buffer v{};
     View() = default;
     View(const View &) = delete;
     ~View() { if (v.obj) PyBuffer_Release(&v); }
+    char format() const noexcept { return canonical_buffer_format(v.format[0], v.itemsize); }
     bool get(PyObject *obj, const char *formats, int dims, bool write = false) {
         if (PyObject_GetBuffer(obj, &v, PyBUF_C_CONTIGUOUS | PyBUF_FORMAT |
                                (write ? PyBUF_WRITABLE : 0))) return false;
-        if (!v.buf || !v.shape || v.ndim != dims || !v.format || !v.format[0] || v.format[1] ||
-            !strchr(formats, v.format[0])) return false;
-        auto item = v.format[0] == 'B' || v.format[0] == 'b' ? 1 :
-                    v.format[0] == 'e' || v.format[0] == 'H' ? 2 : 4;
+        if (!v.buf || !v.shape || v.ndim != dims || !v.format || !v.format[0] || v.format[1])
+            return false;
+        const char fmt = format();
+        if (!strchr(formats, fmt)) return false;
+        auto item = fmt == 'B' || fmt == 'b' ? 1 : fmt == 'e' || fmt == 'H' ? 2 : 4;
         if (v.itemsize != item || uintptr_t(v.buf) % item) return false;
         Py_ssize_t bytes = item;
         for (int i = 0; i < dims; ++i) {
@@ -371,6 +389,8 @@ bool fp_env58() noexcept {
     uint64_t fpcr;
     asm volatile("mrs %0, fpcr" : "=r"(fpcr));
     return !(fpcr & ((3u<<22)|(1u<<24)|(1u<<19)|3u));
+#elif defined(_WIN32)
+    return !(_mm_getcsr() & 0xe040u);
 #elif defined(__x86_64__)
     uint32_t csr;
     asm volatile("stmxcsr %0" : "=m"(csr));
@@ -537,11 +557,20 @@ struct Buffer {
     void *data = nullptr;
     size_t bytes = 0;
     void allocate(size_t n) {
+#ifdef _WIN32
+        data = _aligned_malloc(n, 64);
+        if (!data) throw std::bad_alloc();
+#else
         if (posix_memalign(&data, 64, n)) throw std::bad_alloc();
+#endif
         bytes = n;
     }
     void reset() noexcept {
+#ifdef _WIN32
+        _aligned_free(data);
+#else
         std::free(data);
+#endif
         data = nullptr;
         bytes = 0;
     }
@@ -550,7 +579,7 @@ struct Buffer {
 
 struct CpuEpisode {
     Table table{};
-    const pid_t owner = getpid();
+    const decltype(process_id()) owner = process_id();
     std::shared_ptr<Pools> pools;
     char engine[64]{};
     Buffer a, b, out, ref;
@@ -609,7 +638,7 @@ struct CpuEpisode {
 int32_t cpu_submit(void *ctx, const SelkieRtSubmitArgs *args, uint64_t *ticket) noexcept {
     try {
         auto &x = *static_cast<CpuEpisode *>(ctx);
-        if (x.owner != getpid() || !args || !ticket) return -1;
+        if (x.owner != process_id() || !args || !ticket) return -1;
         std::lock_guard guard(x.pools->submit);
         if (!x.active() || x.pending) return -1;
         x.pending = true;
@@ -650,7 +679,7 @@ inline uint64_t fast_checksum64(const void *ptr, size_t n) noexcept {
 int32_t cpu_wait(void *ctx, uint64_t ticket, double, SelkieRtWaitResult *result) noexcept {
     try {
         auto &x = *static_cast<CpuEpisode *>(ctx);
-        if (x.owner != getpid() || !result) return -1;
+        if (x.owner != process_id() || !result) return -1;
         std::lock_guard guard(x.pools->submit);
         if (!x.active() || !x.pending || ticket != x.ticks + 1) return -1;
         x.pending = false;
@@ -684,7 +713,7 @@ int32_t cpu_wait(void *ctx, uint64_t ticket, double, SelkieRtWaitResult *result)
 int32_t cpu_wipe_and_verify(void *ctx, Receipt *result) noexcept {
     try {
         auto &x = *static_cast<CpuEpisode *>(ctx);
-        if (x.owner != getpid() || !result) return -1;
+        if (x.owner != process_id() || !result) return -1;
         std::lock_guard guard(x.pools->submit);
         *result = x.close(true);
         return result->status;
@@ -694,7 +723,7 @@ int32_t cpu_wipe_and_verify(void *ctx, Receipt *result) noexcept {
 int32_t cpu_device_info(void *ctx, SelkieRtDeviceInfo *info) noexcept {
     try {
         auto &x = *static_cast<CpuEpisode *>(ctx);
-        if (x.owner != getpid() || !info) return -1;
+        if (x.owner != process_id() || !info) return -1;
         std::lock_guard guard(x.pools->submit);
         *info = {};
         info->abi_version = SELKIE_RT_ABI_VERSION;
@@ -711,7 +740,7 @@ int32_t cpu_device_info(void *ctx, SelkieRtDeviceInfo *info) noexcept {
 void cpu_destroy_ctx(void *ctx) noexcept {
     try {
         auto *x = static_cast<CpuEpisode *>(ctx);
-        if (x->owner != getpid()) return;
+        if (x->owner != process_id()) return;
         {
             std::lock_guard guard(x->pools->submit);
             if (x->close(false).status) return;  // Pin every failed wipe.
@@ -747,7 +776,7 @@ CpuEpisode *episode(PyObject *cap) {
     }
     auto *table = static_cast<Table *>(PyCapsule_GetPointer(cap, capsule_name));
     auto *x = static_cast<CpuEpisode *>(table->ctx);
-    if (x->owner == getpid()) return x;
+    if (x->owner == process_id()) return x;
     PyErr_SetString(PyExc_RuntimeError, "CPU vtable inherited across fork");
     return nullptr;
 }
@@ -951,7 +980,7 @@ PyObject *moe(PyObject *module, PyObject *args) {
             if (!error_msg && (!kind || a8)) {
                 auto finite = [](const View &v) {
                     if (!v.v.obj) return true;
-                    const auto fmt = v.v.format[0];
+                    const auto fmt = v.format();
                     const auto mask = fmt == 'H' ? 0x7f80u : fmt == 'e' ? 0x7c00u : 0x7f800000u;
                     const auto size = size_t(v.v.len / v.v.itemsize);
                     for (size_t j = 0; j < size; ++j) {
@@ -971,7 +1000,7 @@ PyObject *moe(PyObject *module, PyObject *args) {
                 }
                 if (!error_msg) {
                     for (size_t i = 0; i < size_t(scales.v.len / scales.v.itemsize); ++i) {
-                        if (!(parameter58(scales.v.buf, i, scales.v.format[0]) > 0)) {
+                        if (!(parameter58(scales.v.buf, i, scales.format()) > 0)) {
                             error_msg = "invalid A8 weight scale";
                             break;
                         }
@@ -981,7 +1010,7 @@ PyObject *moe(PyObject *module, PyObject *args) {
             if (!error_msg) {
                 Moe job{kind, x.v.buf, snapshot.ids.data(), codes.v.buf, scales.v.buf, extra.v.buf,
                         sx.ptr<float>(), out.ptr<float>(), m, top, n, k,
-                        scales.v.format[0], extra.v.obj ? extra.v.format[0] : char(0), e};
+                        scales.format(), extra.v.obj ? extra.format() : char(0), e};
                 ragged58(p, job, p.target(workers, fast_only, full), full, mode);
                 if (job.invalid_id.load()) error_msg = "invalid expert index";
             }
@@ -1173,7 +1202,7 @@ struct PrivateBuffer : Buffer {
 constexpr char plan_name[] = "selkie.cpu58.plan";
 struct Plan58 {
     std::shared_ptr<Pools> pools;
-    pid_t owner = getpid();
+    decltype(process_id()) owner = process_id();
     CpuCall spec{};
     uint32_t workers = 0;
     PrivateBuffer plan, work;
@@ -1182,7 +1211,7 @@ struct Plan58 {
 };
 void destroy_plan(PyObject *cap) {
     auto plan = static_cast<Plan58 *>(PyCapsule_GetPointer(cap,plan_name));
-    if (!plan || plan->owner != getpid()) return;
+    if (!plan || plan->owner != process_id()) return;
     auto pools = plan->pools;
     std::lock_guard guard(pools->submit);
     pools->clear_tiles();
@@ -1208,7 +1237,7 @@ struct Views58 {
                     (write ? PyBUF_WRITABLE : 0))) return false;
             if (!b.format || !b.format[0] || b.format[1] || b.ndim < 1 || b.ndim > 4 || !b.shape ||
                 b.len < 0 || (!b.buf && b.len)) return false;
-            switch (b.format[0]) {
+            switch (v.format()) {
                 case 'B': dst.dtype = C58_U8; break;
                 case 'b': dst.dtype = C58_I8; break;
                 case 'H': dst.dtype = C58_BF16; break;
@@ -1306,7 +1335,7 @@ PyObject *run58(PyObject *module, PyObject *args, PyObject *kwargs) {
     if (!PyCapsule_IsValid(cap,plan_name) || PyCapsule_GetDestructor(cap) != destroy_plan)
         return invalid("foreign CPU58 plan");
     auto x = static_cast<Plan58 *>(PyCapsule_GetPointer(cap,plan_name));
-    if (!x || x->owner != getpid() || x->pools != get_pools(module))
+    if (!x || x->owner != process_id() || x->pools != get_pools(module))
         return invalid("foreign CPU58 plan");
     Views58 views;
     auto call = x->spec;
@@ -1565,7 +1594,7 @@ PyObject *micro_run(PyObject *module, PyObject *args, PyObject *kwargs) {
 
 template<auto F, typename... Extra>
 PyObject *checked(PyObject *module, PyObject *args, Extra... extra) {
-    if (static_cast<State *>(PyModule_GetState(module))->owner != getpid()) {
+    if (static_cast<State *>(PyModule_GetState(module))->owner != process_id()) {
         PyErr_SetString(PyExc_RuntimeError, "CPU pool inherited across fork, create a fresh runner");
         return nullptr;
     }
@@ -1610,7 +1639,7 @@ PyMethodDef methods[] = {
 
 void shutdown(void *module) {
     auto state = static_cast<State *>(PyModule_GetState(static_cast<PyObject *>(module)));
-    if (state && state->owner == getpid()) std::destroy_at(state);
+    if (state && state->owner == process_id()) std::destroy_at(state);
 }
 PyModuleDef definition = {
     PyModuleDef_HEAD_INIT, "_selkie_cpu_sme", nullptr, sizeof(State),
@@ -1623,7 +1652,7 @@ PyMODINIT_FUNC PyInit__selkie_cpu_sme() {
     if (!module) return nullptr;
     auto state = static_cast<State *>(PyModule_GetState(module));
     std::construct_at(state);
-    state->owner = getpid();
+    state->owner = process_id();
     try {
         state->pools = std::make_shared<Pools>(g_submit());
         auto &p = *state->pools;

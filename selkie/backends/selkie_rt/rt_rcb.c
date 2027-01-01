@@ -9,7 +9,7 @@ int selkie_rt_rcb_funded(const SelkieRtCreditEntry *entry) {
     /* Active costs are at most 35 * UINT64_MAX. Idle costs are at most
        5 * UINT64_MAX. Hence cost fits in 70 bits, but cost * rate can
        require 134 bits. Keep every bit above bit 63 in a separate limb. */
-    typedef __uint128_t Wide;
+    typedef unsigned __int128 Wide;
     Wide cost = (Wide)entry->elapsed_ns + entry->fixed_ns + entry->jitter_ns
                 + (Wide)entry->width * entry->row_cost_ns;
     if (entry->idle) {

@@ -162,6 +162,7 @@ extern "C" int run_sparse_abba(cudaStream_t stream, void** a, void** b, int batc
 @lru_cache(maxsize=1)
 def _library():
     lib = compile_cuda_library(emit.emit_qwen4_kernels("sm89") + _HOST, "sm89")
+    lib.run_sparse_abba.restype = ct.c_int
     lib.run_sparse_abba.argtypes = [ct.c_void_p, ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_void_p),
                                     ct.c_int, ct.c_int, ct.c_int, ct.POINTER(ct.c_float)]
     return lib

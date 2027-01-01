@@ -26,7 +26,8 @@ def test_frozen_header(compiler, std, lang):
 
 
 def test_live_probe():
-    signals = (signal.SIGILL, signal.SIGBUS, signal.SIGSEGV, signal.SIGFPE)
+    signals = tuple(getattr(signal, n) for n in ("SIGILL", "SIGBUS", "SIGSEGV", "SIGFPE")
+                    if hasattr(signal, n))
     before = [signal.getsignal(sig) for sig in signals]
     result = build.probe_host()
     assert [signal.getsignal(sig) for sig in signals] == before

@@ -22,6 +22,7 @@ import time
 import numpy as np
 
 from . import build_ext
+from . import _winbuild
 from .build_ext import CpuIsaProfile
 
 CPU58_ABI = 1
@@ -113,14 +114,26 @@ def _library() -> ct.CDLL:
             return _cached[1]
         tmp = tempfile.mkdtemp(prefix="cpu58-", dir=build_ext._exec_build_root())
         try:
-            path = Path(tmp, "plans.so")
+            win = sys.platform == "win32"
+            path = Path(tmp, "plans.dll" if win else "plans.so")
             compiler, flags, _, _ = build_ext._matrix(neon=False)
             sources = [Path(__file__).resolve().with_name(f"cpu58_{name}.cpp")
                        for name in ("plans", "sparse", "kv", "dfa", "dict")]
             link = "-dynamiclib" if sys.platform == "darwin" else "-shared"
-            subprocess.run([*compiler, *flags, link, *sources, "-o", path], cwd=tmp, check=True,
-                           env=dict(os.environ, TMPDIR=tmp, PYTHONDONTWRITEBYTECODE="1"))
-            lib = ct.CDLL(str(path))
+            cmd = [*compiler, *flags, link, *sources]
+            if win:
+                cmd.extend(_winbuild.link_flags(compiler[0]))
+                cache = _winbuild.cache(compiler[0], "plans", build_ext._digest(False), cmd)
+            if not win or not _winbuild.validate_cache(cache, (path.name,)):
+                subprocess.run([*cmd, "-o", path], cwd=tmp, check=True,
+                               env=dict(os.environ, TMPDIR=tmp, PYTHONDONTWRITEBYTECODE="1"))
+                if win:
+                    _winbuild.publish(cache, path)
+            if win:
+                with _winbuild.dll_search(compiler[0]):
+                    lib = ct.CDLL(str(cache / path.name))
+            else:
+                lib = ct.CDLL(str(path))
             host, call, size = ct.POINTER(CpuHost), ct.POINTER(CpuCall), ct.POINTER(_U64)
             lib.cpu58_c_size.argtypes = [host, call, size]
             lib.cpu58_c_init.argtypes = [host, call, _Ptr, _U64]
@@ -131,7 +144,10 @@ def _library() -> ct.CDLL:
         except BaseException:
             _cleanup(pid, tmp)
             raise
-        atexit.register(_cleanup, pid, tmp)
+        if win:
+            _cleanup(pid, tmp)
+        else:
+            atexit.register(_cleanup, pid, tmp)
         _cached = pid, lib
         return lib
 

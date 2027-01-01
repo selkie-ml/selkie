@@ -14,6 +14,7 @@ import tempfile
 from types import MappingProxyType
 from typing import Any, Literal
 
+from ._platform import atomic_replace, fsync_dir
 from .learn_math import check_digest, check_version, digest_json
 from .hw_knowledge import (CalibrationPoint, ChainLaw, EngineBinding, EngineLink, EngineSpec,
                            FabricSpec, GatherLaw, HardwareKnowledge, HardwareProfile,
@@ -1418,16 +1419,12 @@ def _atomic_json(path, data, validate=None):
             os.fsync(stream.fileno())
         if validate is not None:
             validate(temp)
-        temp.replace(path)
+        atomic_replace(temp, path)
         temp = None
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
-    directory = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    fsync_dir(path.parent)
 
 
 def _reject_constant(value):

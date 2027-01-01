@@ -5,17 +5,23 @@ import ctypes as ct
 from functools import lru_cache
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import platform
 import re
-import shutil
+import stat
 from statistics import median
 import subprocess
+import sys
 import tempfile
 from threading import Lock
 from time import perf_counter
+from types import SimpleNamespace
 from uuid import UUID
+import weakref
 
+from . import cuda_libs
+
+from ..._platform import win_retry_sharing
 from ...probe import join_delta
 from ...target import (DeviceKey, ProbeMeasurement, TargetProfile, cache_plateau_gbs,
                        detect_cache_knee)
@@ -27,8 +33,37 @@ _BLOCKS = 7
 _ARCHES = ("sm75", "sm80", "sm89", "sm90", "sm100", "sm103")
 
 
+def _windows_cache_root(subdir):
+    if configured := os.getenv("SELKIE_CUDA_CACHE_ROOT"):
+        root = Path(configured)
+    elif local := os.getenv("LOCALAPPDATA"):
+        root = Path(local) / "selkie/cuda_cache"
+    else:
+        root = Path(tempfile.gettempdir()) / "selkie_cuda_cache"
+    child = PureWindowsPath(subdir)
+    if not root.is_absolute() or not root.name or ".." in root.parts:
+        raise ValueError("expected an absolute private CUDA cache directory")
+    if child.anchor or any(":" in p or p.endswith((".", " ")) for p in child.parts):
+        raise ValueError("expected a relative cache subdirectory without '..'")
+    path = root.joinpath(*child.parts)
+    # Check each ancestor before creating anything below it. Junctions and
+    # other reparse points can redirect writes just like symbolic links.
+    for directory in (*reversed(path.parents), path):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            directory.mkdir(mode=0o700, exist_ok=True)
+            info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise PermissionError(f"unsafe CUDA cache directory: {directory}")
+    return path
+
+
 def ram_cache_root(subdir: str = "") -> Path:
-    """Create private cache directories without following links in shared RAM."""
+    """Create private cache directories on Linux tmpfs or in the Windows user profile."""
+    if sys.platform == "win32":
+        return _windows_cache_root(subdir)
     shm = Path("/dev/shm")
     root = Path(os.environ.get("SELKIE_CUDA_CACHE_ROOT", "/dev/shm/.selkie_cache"))
     child = Path(subdir)
@@ -96,10 +131,7 @@ class _Device(ct.Structure):
 
 
 def nvcc_path() -> str | None:
-    for location in (os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH")):
-        if location and (path := shutil.which(str(Path(location, "bin", "nvcc")))):
-            return path
-    return shutil.which("nvcc") or shutil.which("/usr/local/cuda/bin/nvcc")
+    return cuda_libs.find_nvcc()
 
 
 def nvcc_version(compiler: str | None = None) -> tuple[int, int] | None:
@@ -132,7 +164,7 @@ def _device_arch() -> str:
     # Detect the actual visible device before compiling. An sm80-only binary
     # would silently execute the FP8 stub on an Ada GPU.
     try:
-        cuda = ct.CDLL("libcuda.so.1")
+        cuda = cuda_libs.load_cuda_driver()
         device, major, minor = ct.c_int(), ct.c_int(), ct.c_int()
         if cuda.cuInit(0) or cuda.cuDeviceGet(ct.byref(device), 0):
             raise RuntimeError("no usable CUDA device at ordinal 0")
@@ -169,8 +201,44 @@ _library_fd_lock = Lock()
 _next_library_fd = 3
 
 
+def _cleanup_dll(owner, path):
+    # Windows holds an image section open until its last loader reference goes.
+    if not cuda_libs.free_library(owner) and owner._handle:
+        raise OSError(f"FreeLibrary failed for {path}")
+    win_retry_sharing(lambda: path.unlink(missing_ok=True))
+    win_retry_sharing(path.parent.rmdir)
+    return True
+
+
+def unload_ram_cdll(lib: ct.CDLL | None) -> bool:
+    cleanup = vars(lib).get("unload") if lib is not None else None
+    return bool(cleanup and cleanup())
+
+
 def load_ram_cdll(so_bytes: bytes, label: str = "selkie_cuda") -> ct.CDLL:
-    """Load an ELF library from RAM even when /dev/shm is mounted noexec."""
+    """Use a private DLL on Windows or a Linux memfd even on noexec tmpfs."""
+    if sys.platform == "win32":
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", label):
+            raise ValueError("invalid DLL label")
+        cuda_libs.register_cuda_dll_dirs()
+        directory = tempfile.mkdtemp(prefix=f"{label}_", dir=str(ram_cache_root("dlls")))
+        path = Path(directory, "image.dll")
+        owner = SimpleNamespace(_handle=0)
+        try:
+            with path.open("xb") as image:
+                image.write(so_bytes)
+            lib = ct.CDLL(str(path))
+            # A finalizer holding lib itself would keep it alive forever.
+            # Share one release token with free_library and explicit unload.
+            owner._handle = lib._handle
+            lib._selkie_owner = owner
+            lib.unload = weakref.finalize(lib, _cleanup_dll, owner, path)
+            lib.unload.atexit = True
+            return lib
+        except BaseException:
+            _cleanup_dll(owner, path)
+            raise
+
     import fcntl
 
     # dlopen caches paths after close. Give each image a fresh /proc/self/fd name.
@@ -192,10 +260,10 @@ def _build(nvcc, flags, version):
     start = perf_counter()
     with tempfile.TemporaryDirectory(prefix="selkie_cuda_", dir=str(ram_cache_root("nvcc_probe"))) as tmp:
         os.chmod(tmp, 0o700)
-        source, library = Path(tmp, "probe.cu"), Path(tmp, "probe.so")
-        source.write_text(probe_cuda_source(), encoding="utf-8")
+        source, library = Path(tmp, "probe.cu"), Path(tmp, "probe" + cuda_libs.dll_suffix())
+        source.write_text(cuda_libs.shared_source(probe_cuda_source()), encoding="utf-8")
         result = subprocess.run([nvcc, *flags, str(source), "-o", str(library)],
-                                env=ram_cuda_env(tmp), capture_output=True, text=True, timeout=180)
+                                cwd=tmp, env=ram_cuda_env(tmp), capture_output=True, text=True, timeout=180)
         if result.returncode:
             raise RuntimeError("CUDA probe compilation failed\n" + (result.stdout + result.stderr)[-8000:])
         image = library.read_bytes()
@@ -434,7 +502,7 @@ class NvccProbeDriver:
 
     def _nvcc_device_key(self, compiler, arch, toolkit, output, build, call):
         self._toolkit_version = toolkit
-        flags = ("-std=c++17", "-O3", "-shared", "-Xcompiler=-fPIC", "-arch=sm_"+arch[2:])
+        flags = ("-std=c++17", "-O3", *cuda_libs.shared_flags(), "-arch=sm_"+arch[2:])
         try:
             self._lib, version, self.compile_s = build(compiler, flags, output)
         except (OSError, subprocess.SubprocessError) as exc:

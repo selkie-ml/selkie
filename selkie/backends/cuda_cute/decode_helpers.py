@@ -81,6 +81,7 @@ extern "C" int selkie_graph_add_child(Session* s, cudaGraph_t child) {
 @lru_cache(maxsize=6)
 def _driver_library(arch=DEFAULT_ARCH):
     lib = _native_api(compile_cuda_library(graph_cuda_source()+_CHILD, arch))
+    lib.selkie_graph_add_child.restype = ct.c_int
     lib.selkie_graph_add_child.argtypes = [ct.c_void_p,ct.c_void_p]
     return lib
 
