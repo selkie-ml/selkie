@@ -297,10 +297,10 @@ HIP_STUB(hipStreamCreateWithFlags) HIP_STUB(hipEventCreateWithFlags)
 HIP_STUB(hipStreamWaitEvent) HIP_STUB(hipGraphGetNodes) HIP_STUB(hipGraphGetEdges)
 HIP_STUB(hipGraphExecDestroy)
 static bool timed;
-static int fault, destroyed, untimed, timed_copies;
+static int fault, created, destroyed, untimed, timed_copies, read_grid;
 int hipMemsetAsync(void* p, int value, size_t size, hipStream_t) { memset(p,value,size); return 0; }
 int hipMemcpy(void* dst, const void* src, size_t size, int) { memcpy(dst,src,size); return 0; }
-int hipEventCreate(hipEvent_t *event) { *event=event; return 0; }
+int hipEventCreate(hipEvent_t *event) { ++created; *event=event; return 0; }
 int hipEventRecord(hipEvent_t, hipStream_t) { timed=true; return 0; }
 int hipEventDestroy(hipEvent_t) { ++destroyed; return 0; }
 int hipStreamSynchronize(hipStream_t) { return fault==2 ? 73 : 0; }
@@ -309,8 +309,8 @@ void host_read(uint4*, unsigned long long*, size_t);
 """
     # Shrink the reuse-distance floor to exercise two wraparound slots in 2 KiB.
     bridge = bridge.replace("512ull<<20", "1024ull")
-    for op in ("copy", "read"):
-        bridge = bridge.replace(f"selkie_hip_stream_{op}<<<", f"host_{op}<<<")
+    bridge = bridge.replace("selkie_hip_stream_copy<<<", "host_copy<<<")
+    bridge = re.sub(r"selkie_hip_stream_read<<<(\w+),256,0,s>>>", r"read_grid = \1, host_read", bridge)
     source = stub + re.sub(r"<<<.*?>>>|#include <hip/.*?>", "", bridge)
     source += """
 void host_copy(uint4* x, uint4* y, size_t n) {
@@ -338,6 +338,18 @@ extern "C" int exercise_sweep(int copy, int inject) {
     int reps = inject==4 ? 3 : 2;
     int rc=selkie_hip_bw_sweep(nullptr,src,dst,sink,1,2048,1024,copy?1024:0,0,2,reps,times);
     return untimed==2 && destroyed==2 ? rc : -99;
+}
+extern "C" int exercise_read_grid(int grid, int inner) {
+    uint4 src[256]{}, dst[256]{};
+    Word sink[2432*4]{};
+    double times[2]{};
+    blockIdx.x=threadIdx.x=0;
+    gridDim.x=blockDim.x=1;
+    selkie_hip_init_pattern(src,256,11);
+    timed=false; fault=created=destroyed=untimed=read_grid=0;
+    int rc=selkie_hip_bw_sweep_rotating(nullptr,src,dst,sink,grid,4096,1024,0,0,2,2,inner,times);
+    if (rc || created!=2 || destroyed!=created || untimed!=2) return -99;
+    return read_grid;
 }
 """
     image = tmp_path_factory.mktemp("host_hip") / "query.so"

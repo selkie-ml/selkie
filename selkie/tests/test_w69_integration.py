@@ -426,7 +426,9 @@ def test_stream_policy_binding_and_numerics(backend, resolved, monkeypatch):
         target, h = B300, _measured()
     else:
         # Exercise a memory-bound CPU projection with matched LDNP evidence.
-        target = replace(cpu.CpuLearningBackend().identity().profile, alu_f32_tops=1., cache_gbs=1000.)
+        target = replace_profile_consistent(cpu.CpuLearningBackend().identity().profile,
+                                            dram_read_gbs=13.0, alu_f32_tops=1., cache_gbs=1000.)
+        assert target.knowledge.memory.main_level().read_gbs == 13.0
         h = _measured("cpu")
     solver = hw_solver.solve_hardware_plan(target, query, working_set_bytes=8 << 20,
                                            use_coupled_pricing=True, translation=h)

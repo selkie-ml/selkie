@@ -606,7 +606,10 @@ class Session:
         self.routes = None
         self.w71_config = None
         if W71BindingConfig:
-            cfg = w71_config or W71BindingConfig(use_mfma_flash_decode=os.getenv("W71B_ATTN_MFMA") == "1")
+            cfg = w71_config or W71BindingConfig(
+                use_mfma_flash_decode=os.getenv("W71B_ATTN_MFMA") == "1",
+                use_fused_moe_router=os.getenv("SELKIE_W71_FUSED_ROUTER") == "1",
+            )
             enabled = (cfg.enabled or os.getenv("SELKIE_W71_BINDING") == "1"
                        if w71_binding is None else w71_binding)
             self.w71_config = replace(cfg, enabled=enabled)

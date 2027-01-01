@@ -57,6 +57,7 @@ def _session(model, batch, *, caps=(), weights=None, cus=304, **options):
 @pytest.mark.parametrize("enabled,caps", [(False, CAPS), (True, frozenset()), (True, CAPS)])
 def test_sessions(model, batch, enabled, caps, monkeypatch):
     monkeypatch.delenv("SELKIE_W71_BINDING", raising=False)
+    monkeypatch.delenv("SELKIE_W71_FUSED_ROUTER", raising=False)
     for opt in ("GFX942_Q4_M4_MFMA", "GFX942_ATTN_M4_SPLITS", "GFX942_GQA_B4_T4"):
         monkeypatch.delenv(opt, raising=False)
     s, calls = _session(model, batch, caps=caps, w71_binding=True if enabled else None)
@@ -112,7 +113,7 @@ def test_sessions(model, batch, enabled, caps, monkeypatch):
     if c.experts:
         region = s.moe_bindings["decode.0.gate"]
         assert s.trace_routes and calls[region.router_kernel][0][4] == s.routes
-        assert (region.router_kernel == "moe_router_topk_fused") == active
+        assert region.router_kernel == "moe_router_topk"
         assert region.fusion.alpha_drain == (1.727 if batch == 64 else 1.653)
         assert s.moe_work == moe_group_workspace_bytes(batch * 1024 * c.top, c.experts)
         if batch >= 16:
@@ -208,7 +209,7 @@ def test_combined_workload_dispatch():
         is("moe_bf16_grouped_finite") || is("q4_g64_gemv_bf16_stream")
         int s_wave_counts[4][257];
     """)
-    cfg = binding.W71BindingConfig(enabled=True, use_b1_b4_stream_nt=True)
+    cfg = binding.W71BindingConfig(enabled=True, use_b1_b4_stream_nt=True, use_fused_moe_router=True)
     for batch, flags in ((1, 0), (16, 4), (64, 2)):
         s, calls = _session(MOE, batch, caps=caps, w71_config=cfg)
         assert calls["gqa_decode_attn_w71b_bf16"][1][8:] == [flags]

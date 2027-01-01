@@ -17,13 +17,16 @@ import pytest
 from selkie.backends.rocm_hip import graph_runner, learn, learn_probes, real_model as real, stage_open
 from selkie.backends.rocm_hip import w71c_cert as cert
 from selkie.contracts import VerificationError
+from selkie.learn_math import Design
 from selkie.lower import execution_plan as ep, w71a_solver, w71c_binding as binding
 from selkie.lower.w71a_subbyte import certify_subbyte_tensor
 from selkie.representation_contracts import ContractValidationError
+from selkie.runtime.learn_calibration import admit_roof_channels
 from selkie.runtime.learn_contracts import RoofRequest
+from selkie.runtime.learn_fit import physical_priors
 from selkie.tests import test_execution_plan as plans
 from selkie.tests.test_rocm_hip import _HOST_HIP
-from selkie.tests.test_w67b_hip import DATA, DIGEST, Replay
+from selkie.tests.test_w67b_hip import DATA, DIGEST, Replay, host_bridge
 from selkie.tests.test_w71c_binding import MOE, _session, _weights
 
 
@@ -120,7 +123,8 @@ def _native_session(native, model, batch, prefix, **options):
 
 @pytest.mark.parametrize("batch,prefix", [(1, 65535), (16, 4096), (64, 1023), (64, 1024)])
 def test_moe_prefill_router_boundary(native, batch, prefix):
-    session, calls = _native_session(native, MOE, batch, prefix)
+    cfg = binding.W71BindingConfig(enabled=True, use_fused_moe_router=True)
+    session, calls = _native_session(native, MOE, batch, prefix, w71_config=cfg)
     for prefill in (True, False):
         calls.clear()
         session.forward(prefill)
@@ -152,6 +156,44 @@ def _check_bandwidth(packet, inner):
         key = f'bw_{attrs["read_bytes"] >> 20}_{attrs["write_bytes"] >> 20}'
         assert row.raw_us == tuple(DATA["blocks"][int(attrs["block_id"])][key])
         assert attrs["batch_us"] == tuple(t * inner for t in row.raw_us)
+
+
+def test_rotating_grid_and_event_cleanup(host_bridge):
+    source = learn_probes.ROCM_LEARN_PROBES_SOURCE
+    for op in ("read", "write", "copy", "mixed"):
+        assert f"selkie_hip_stream_{op}<<<launch_grid,256,0,s>>>" in source
+    assert "first_wave_checksum(final_offset+wb/16, (rb-wb)/16, launch_grid)" in source
+    assert host_bridge.exercise_read_grid(2432, 4) == 608
+    assert host_bridge.exercise_read_grid(2432, 1) == 2432
+    assert host_bridge.exercise_read_grid(1, 4) == 1
+
+
+def test_turnaround_block_median_and_spread():
+    def fit(taus):
+        d = Replay()
+
+        def sweep(stream, src, dst, sink, grid, arena, rb, wb, cursor, warmups, repeats, inner, times):
+            block = d.calls.get((rb, wb), 0)
+            d.calls[rb, wb] = block + 1
+            us = 1.9 + rb / 4200e3 + wb / 4400e3 + min(rb, wb) * taus[block] / 1e9
+            times[:] = [us * inner] * repeats
+            return 0
+
+        d.selkie_hip_bw_sweep_rotating = sweep
+        backend = learn.RocmLearningBackend(collector=d)
+        identity = backend.identity()
+        design = Design(key_digest=identity.key.digest, physical_priors=physical_priors(identity.profile))
+        request = RoofRequest(identity.key.digest, design.design_digest, backend.probe_source_digest,
+                              "selkie.learn.roof.v2", ("bw",), cold_proof=backend.cold_proof,
+                              arena_bytes=backend.arena_bytes)
+        packet = backend.calibration_packet(request, deadline_ns=2**63 - 1)
+        return admit_roof_channels(packet, identity=identity, request=request, design=design)
+
+    # Fixed directional rates isolate ~12% turnaround jitter from ~1% RW spread.
+    stable = fit((47., 50., 53.))
+    assert stable.bw_accepted, stable.decisions
+    assert stable.rw_turnaround_us_per_gb == pytest.approx(50.)
+    assert fit((47., 50., 110.)).decisions[0].reasons == ("BLOCK_SPREAD",)
 
 
 def test_rotating_calibration_host_driver():
@@ -289,6 +331,7 @@ def test_real_solver_without_monkeypatch():
 @pytest.mark.parametrize("mfma", [0, 1])
 @pytest.mark.parametrize("finite", [False, True])
 def test_dispatch_matrix(native, monkeypatch, model, batch, mfma, finite):
+    monkeypatch.delenv("SELKIE_W71_FUSED_ROUTER", raising=False)
     monkeypatch.setenv("W71B_ATTN_MFMA", str(mfma))
     session, calls = _native_session(native, model, batch, 1024, weights=_weights(model, finite))
     attn = session.attn_binding
@@ -311,9 +354,19 @@ def test_dispatch_matrix(native, monkeypatch, model, batch, mfma, finite):
         assert proj.finite_dequant_active == (finite and batch >= 16)
         assert any("_finite" in name for name in calls) == (finite and batch >= 16)
         if moe:
-            router = calls["moe_router_topk_fused"]
+            router = calls["moe_router_topk"]
             assert router[0][4] == (None if guarded else session.routes)
             assert ("moe_bf16_grouped_finite" in calls) == (finite and batch >= 16)
+
+
+def test_router_environment_opt_in(monkeypatch):
+    monkeypatch.setenv("SELKIE_W71_FUSED_ROUTER", "1")
+    _, calls = _session(MOE, 1, caps=CAPS, w71_binding=True)
+    assert "moe_router_topk_fused" in calls
+    cfg = binding.W71BindingConfig(enabled=True)
+    session, calls = _session(MOE, 1, caps=CAPS, w71_config=cfg)
+    assert session.moe_bindings["decode.0.gate"].router_kernel == "moe_router_topk"
+    assert "moe_router_topk" in calls
 
 
 def test_explicit_toggles_and_b1_grid(monkeypatch):
@@ -375,7 +428,9 @@ def test_bound_plan_workspace_and_transform():
 def test_isolated_archive_profiles(tmp_path, monkeypatch):
     monkeypatch.setenv("SELKIE_W71_BINDING", "1")
     monkeypatch.setenv("W71B_ATTN_MFMA", "1")
-    assert "export SELKIE_W71_BINDING=1 W71B_ATTN_MFMA=1" in stage_open.script("dry", "pass4-cert")
+    monkeypatch.setenv("SELKIE_W71_FUSED_ROUTER", "1")
+    expected = "export SELKIE_W71_BINDING=1 W71B_ATTN_MFMA=1 SELKIE_W71_FUSED_ROUTER=1"
+    assert expected in stage_open.script("dry", "pass4-cert")
     audit, payload = stage_open.build()
     assert audit["hits"] == 0
     root = tmp_path / "runtime"

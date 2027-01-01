@@ -7,13 +7,12 @@ import hashlib
 import json
 from math import prod
 from types import MappingProxyType
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from ..contracts import VerificationError, require
 from ..dsl import AlgebraicExposureCertificate, AlgebraicRuleId, CausalSlicePlan, WorkWindow
 from ..ir import AccessMode, Tcgen05Tile, WipeSpan
 from ..ops import OpKind
-from ..representation_contracts import Q4LaunchV1, moe_group_workspace_bytes
 from ..verifier import (
     verify_algebraic_exposure_soundness, verify_static_isolation, verify_causal_slice_soundness,
     verify_codec_provenance_receipts, verify_execution_plan_static_isolation,
@@ -28,8 +27,11 @@ from .execution_ir import (
     _check_width, _disjoint_by_proof, _name, _positive, epoch_partition_proofs,
     _span_partition_certified, _valid_partition, expand_binding_effects, make_rcb, verify_partition_proof,
 )
-from .launch_geometry import LaunchGeometryV1, validate_launch_geometry
 from .physical_ir import PhysicalPlan, encoder_windows
+
+if TYPE_CHECKING:
+    from ..representation_contracts import Q4LaunchV1
+    from .launch_geometry import LaunchGeometryV1
 
 
 RCB_FLAG_DRAFT_ENABLED = 4
@@ -58,7 +60,7 @@ class ExecutionPlan:
     cache_policy: str = "default"
     # The storage verifier requires exactly the original slots, even for
     # empty bindings. Only bound tapes need an additional descriptor slot.
-    launch_geometries: InitVar[tuple[tuple[str, LaunchGeometryV1], ...]] = field(default=(), kw_only=True)
+    launch_geometries: InitVar["tuple[tuple[str, LaunchGeometryV1], ...]"] = field(default=(), kw_only=True)
 
     def __new__(cls, *args, launch_geometries=(), **kwargs):
         if cls is ExecutionPlan and launch_geometries != ():
@@ -80,7 +82,7 @@ class ExecutionPlan:
         return hashlib.sha256(json.dumps((kernel.source_key, self.cache_policy)).encode()).hexdigest()
 
     @property
-    def q4_launches(self) -> Mapping[str, Q4LaunchV1]:
+    def q4_launches(self) -> "Mapping[str, Q4LaunchV1]":
         return MappingProxyType(dict(getattr(self, "_q4_launches", ())))
 
     def with_epochs(self, epochs, **options) -> "ExecutionPlan":
@@ -102,8 +104,8 @@ class ExecutionPlan:
 
 @dataclass(frozen=True, slots=True)
 class _BoundExecutionPlan(ExecutionPlan):
-    launch_geometries: tuple[tuple[str, LaunchGeometryV1], ...] = field(default=(), kw_only=True)
-    _q4_launches: tuple[tuple[str, Q4LaunchV1], ...] = field(default=(), kw_only=True)
+    launch_geometries: "tuple[tuple[str, LaunchGeometryV1], ...]" = field(default=(), kw_only=True)
+    _q4_launches: "tuple[tuple[str, Q4LaunchV1], ...]" = field(default=(), kw_only=True)
 
     def storage_plan(self) -> ExecutionPlan:
         return ExecutionPlan(**{f.name: getattr(self, f.name) for f in fields(ExecutionPlan)})
@@ -835,6 +837,8 @@ def _check_launch_geometries(plan, q4_launches=None):
     if not plan.launch_geometries:
         require(not q4_launches, "unmatched Q4 launch entries on unbound plan")
         return
+    from ..representation_contracts import Q4LaunchV1, moe_group_workspace_bytes
+    from .launch_geometry import LaunchGeometryV1, validate_launch_geometry
     ids = {op.op_id for epoch in plan.epochs for op in epoch.ops if isinstance(op, LaunchNode)}
     seen = set()
     q4_bound = set()

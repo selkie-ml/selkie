@@ -1,6 +1,8 @@
 """Wave 71 launch, fusion and dequantization contracts external to CoreIR."""
+from array import array
 from dataclasses import dataclass, fields
 import re
+import sys
 from typing import Literal, Self
 
 from selkie.representation_contracts import (
@@ -13,11 +15,15 @@ LAUNCH_GEOMETRY_ABI_VERSION = 1
 SUBBYTE_FINITE_ENDPOINT_LIMIT = 32768.0
 
 
-def packed_metadata_pairs(scales, biases):
-    """Canonical proof bytes are row-major (scale, bias) pairs after device rounding."""
-    import numpy as np
-
-    return np.column_stack((scales, biases)).astype("<f8", copy=False)
+def packed_metadata_bytes(scales, biases) -> bytes:
+    """Canonical proof bytes are row-major little-endian float64 (scale, bias) pairs."""
+    buf = array("d")
+    for s, b in zip(scales, biases, strict=True):
+        buf.append(float(s))
+        buf.append(float(b))
+    if sys.byteorder != "little":
+        buf.byteswap()
+    return buf.tobytes()
 
 
 def _wire_value(field, value, *, reading):

@@ -14,7 +14,7 @@ from selkie.representation_contracts import (
 )
 from .launch_geometry import (
     SUBBYTE_FINITE_ENDPOINT_LIMIT, ChipletTopology, FusionDecisionV1, LaunchGeometryV1,
-    SubbyteDequantContractV1, packed_metadata_pairs, validate_launch_geometry,
+    SubbyteDequantContractV1, validate_launch_geometry,
 )
 
 MI300X_CHIPLET_TOPOLOGY = ChipletTopology(
@@ -53,7 +53,7 @@ def _certify(chunks, q_max, limit, quant_codec, arch, strict):
     for scales, biases in chunks:
         # Canonical little-endian pairs make the proof independent of chunking,
         # strides and whether the caller supplied separate arrays.
-        pairs = packed_metadata_pairs(scales, biases)
+        pairs = np.column_stack((scales, biases)).astype("<f8", copy=False)
         digest.update(pairs.tobytes())
         count += len(pairs)
         s, b = pairs.T
@@ -134,7 +134,7 @@ class W71BindingConfig:
     use_b64_cta_xcd: bool = True
     use_b1_fast_attn_reduce: bool = True
     use_mfma_flash_decode: bool = False
-    use_fused_moe_router: bool = True
+    use_fused_moe_router: bool = False
     use_b1_b4_stream_nt: bool = False
     arch: str = "gfx942"
     topology: ChipletTopology = MI300X_CHIPLET_TOPOLOGY

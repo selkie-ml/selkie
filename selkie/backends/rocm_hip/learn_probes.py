@@ -376,6 +376,12 @@ static int bw_sweep_impl(hipStream_t s, uint4 *src, uint4 *dst, Word *sink, int 
     // Distinct-slot guarantee within each timed window prevents an earlier intra-window
     // launch from masking a suppressed final copy/read on slot wraparound.
     if (slots < size_t(inner)) return -1;
+    // Keep the four-way unrolled loop active even for 32 MiB rotating sweeps.
+    int launch_grid = grid;
+    if (inner > 1) {
+        while (launch_grid > 304 && size_t(launch_grid) * 256ull * 16ull * 4ull > (16ull << 20))
+            launch_grid /= 2;
+    }
     size_t base_slot = cursor % slots;
     return with_window(s, [&](HipWindow& window) -> int {
         auto slot_offset = [&](size_t step) -> size_t {
@@ -386,10 +392,10 @@ static int bw_sweep_impl(hipStream_t s, uint4 *src, uint4 *dst, Word *sink, int 
             size_t offset = slot_offset(step);
             uint4 *x = src + offset, *y = dst + offset;
             unsigned seed = unsigned(cursor) + unsigned(step) + 1u;
-            if (!wb) selkie_hip_stream_read<<<grid,256,0,s>>>(x, sink, rb/16);
-            else if (!rb) selkie_hip_stream_write<<<grid,256,0,s>>>(y, seed, wb/16);
-            else if (rb==wb) selkie_hip_stream_copy<<<grid,256,0,s>>>(x, y, rb/16);
-            else selkie_hip_stream_mixed<<<grid,256,0,s>>>(x, y, sink, rb/16, wb/16, seed);
+            if (!wb) selkie_hip_stream_read<<<launch_grid,256,0,s>>>(x, sink, rb/16);
+            else if (!rb) selkie_hip_stream_write<<<launch_grid,256,0,s>>>(y, seed, wb/16);
+            else if (rb==wb) selkie_hip_stream_copy<<<launch_grid,256,0,s>>>(x, y, rb/16);
+            else selkie_hip_stream_mixed<<<launch_grid,256,0,s>>>(x, y, sink, rb/16, wb/16, seed);
             return hipGetLastError();
         };
         for (int i=0; i<warmups; ++i) CHECK_HIP(enqueue(size_t(i)));
@@ -411,7 +417,7 @@ static int bw_sweep_impl(hipStream_t s, uint4 *src, uint4 *dst, Word *sink, int 
         if (rb>wb) {
             Word actual=0;
             CHECK_HIP(hipMemcpy(&actual, sink, sizeof(actual), hipMemcpyDeviceToHost));
-            if (!actual || actual!=first_wave_checksum(final_offset+wb/16, (rb-wb)/16, grid)) return -5;
+            if (!actual || actual!=first_wave_checksum(final_offset+wb/16, (rb-wb)/16, launch_grid)) return -5;
         }
         uint4 actual{}, expected{};
         if (wb && rb) {
@@ -449,7 +455,7 @@ ROCM_BW_ROTATING_INNER = 4
 
 @lru_cache(maxsize=1)
 def rocm_probe_source_digest():
-    return sha256((ROCM_LEARN_PROBES_SOURCE + "\n// wave71b.hip.v3").encode()).hexdigest()
+    return sha256((ROCM_LEARN_PROBES_SOURCE + "\n// wave71b.hip.v4").encode()).hexdigest()
 
 
 VALID_LOCAL, VALID_SMEM, VALID_REGS, VALID_MAX_THREADS, VALID_OCC = 1, 2, 4, 8, 16

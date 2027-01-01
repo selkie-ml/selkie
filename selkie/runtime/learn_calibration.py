@@ -428,7 +428,13 @@ def _fit_channel(channel, train, held, profile, incumbent, bounds, evidence, now
         infos.append(info)
         checks.append((test, design, base))
     logs = np.log(estimates)
-    if np.max(np.ptp(logs, axis=0)) > .06:
+    spread_logs = logs
+    if bw and turnaround:
+        # Turnaround is a small residual. Check stability of the implied RW bandwidth.
+        read, write, tau = np.asarray(estimates).T
+        rw = 2.0 / (1.0 / read + 1.0 / write + tau / 1e6)
+        spread_logs = np.log(np.column_stack((read, write, rw)))
+    if np.max(np.ptp(spread_logs, axis=0)) > .06:
         raise ValueError("BLOCK_SPREAD")
     center = np.exp(np.median(logs, axis=0))
     names = _RATES if bw else CHANNEL_FIELDS[channel]

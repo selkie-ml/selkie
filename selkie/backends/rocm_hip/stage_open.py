@@ -211,7 +211,7 @@ def script(
     if write_table:
         args += ["--write-table", "receipts/" + TABLE]
     settings = []
-    for name in ("SELKIE_W71_BINDING", "W71B_ATTN_MFMA"):
+    for name in ("SELKIE_W71_BINDING", "W71B_ATTN_MFMA", "SELKIE_W71_FUSED_ROUTER"):
         value = os.getenv(name, "0")
         if value not in ("0", "1"):
             raise ValueError(f"{name} must be 0 or 1")

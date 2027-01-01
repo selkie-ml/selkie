@@ -11,7 +11,7 @@ import numpy as np
 from ..dsl import CODEC_REGISTRY
 from ..representation_contracts import ContractValidationError, digest_json
 from .launch_geometry import (
-    SUBBYTE_FINITE_ENDPOINT_LIMIT, SubbyteDequantContractV1, max_endpoint_magnitude, packed_metadata_pairs,
+    SUBBYTE_FINITE_ENDPOINT_LIMIT, SubbyteDequantContractV1, max_endpoint_magnitude, packed_metadata_bytes,
 )
 
 _UNSIGNED_SUBBYTE_CODEC_RE = re.compile(r"^(?:awq_u|u|uint)([1-8])(?:_[a-z0-9]+)?$")
@@ -156,8 +156,8 @@ def certify_subbyte_tensor(biases, scales, *, codes=None, raw_values=None,
                                          strict=True))
     contracts = tuple(g.contract for g in groups)
     if not options.get("allow_repair", True) and contracts[0].quant_codec == "q4_g64":
-        pairs = packed_metadata_pairs([c.scale_f16 for c in contracts], [c.bias_f16 for c in contracts])
-        digest = sha256(pairs.tobytes()).hexdigest()
+        raw_pairs = packed_metadata_bytes([c.scale_f16 for c in contracts], [c.bias_f16 for c in contracts])
+        digest = sha256(raw_pairs).hexdigest()
     else:
         digest = digest_json((biases.shape, [c.canonical_digest() for c in contracts]))
     worst = max(groups, key=lambda g: g.max_endpoint)

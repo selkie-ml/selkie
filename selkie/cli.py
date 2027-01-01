@@ -99,17 +99,18 @@ def _serving_engine(args):
         raise RuntimeError("Serving requires the selkie package entry point")
     options = dict(backend=args.backend, quant=args.quant, max_model_len=args.max_model_len,
                    served_model_name=args.served_model_name)
-    if getattr(args, "execution_policy", None) is not None and args.backend != "echo":
+    if getattr(args, "execution_policy", None) is not None:
         from .lower.execution_policy import policy_config_from_args
         policy_cfg = policy_config_from_args(args)
-        # The current resolver passes arbitrary kwargs through to strict adapters.
-        if "execution_policy" in signature(resolver).parameters:
-            options["execution_policy"] = policy_cfg.policy.value
-        else:
-            raise ValueError(
-                f"Serving backend {args.backend!r} does not support "
-                f"--execution-policy {policy_cfg.policy.value}"
-            )
+        if args.backend != "echo":
+            # The current resolver passes arbitrary kwargs through to strict adapters.
+            if "execution_policy" in signature(resolver).parameters:
+                options["execution_policy"] = policy_cfg.policy.value
+            else:
+                raise ValueError(
+                    f"Serving backend {args.backend!r} does not support "
+                    f"--execution-policy {policy_cfg.policy.value}"
+                )
     return resolver(args.model, **options)
 
 
