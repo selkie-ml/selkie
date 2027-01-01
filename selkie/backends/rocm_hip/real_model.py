@@ -445,9 +445,14 @@ MI300X_CUS = 304
 
 
 def q4_decode_unsplit_blocks(m: int, n: int) -> int:
-    """Grid CTA count for Wave 66A's 4xBM16 direct-packed Q4 decode schedule."""
-    bn = 16 if n <= 4096 else 32
-    return ((m + 15) // 16) * ((n + bn - 1) // bn)
+    """Count unsplit CTAs for the default HIP q4_tile_hint(m, n, 0)."""
+    if m <= 16:
+        bm, bn = 16, 16 if n <= 4096 else 32
+    elif m >= 128 and n >= 128:
+        bm, bn = 64, 128
+    else:
+        bm, bn = 64, 64 if n >= 16384 else 32 if n > 4096 else 16
+    return ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
 
 
 def moe_group_workspace_bytes(routes: int, experts: int) -> int:
@@ -554,7 +559,7 @@ class Session:
         if c.experts:
             if weights.variant == 2:
                 self.router_logits = alloc(4 * rows * c.experts)
-                if weights.q4:
+                if weights.q4 and rows >= 16:
                     self.moe_work_bytes = moe_group_workspace_bytes(rows * c.top, c.experts)
                     self.moe_work = alloc(self.moe_work_bytes)
             self.ids, self.probs = (alloc(4 * rows * c.top) for _ in range(2))
@@ -617,7 +622,7 @@ class Session:
                   and n == self.w.shape.d and k % 256 == 0
                   and q4_decode_unsplit_blocks(m, n) < MI300X_CUS):
                 kernel = "q4_g64_mfma_split"
-            tile = (16 if m <= 64 else 64) if mfma else 1
+            tile = (16 if m <= 16 else 64) if mfma else 1
             options = []
             if fused or mfma or force_vec or m < 64:
                 options.append(direct_packed(kernel, tile_m=tile, **storage))
@@ -673,7 +678,7 @@ class Session:
             self.op(
                 choice.kernel_key,
                 [x, w, meta, None, y, residual, self.q4_partial],
-                [rows, n, k, 2, *flags, 6432 if rows > 64 else 32, splits],
+                [rows, n, k, 2, *flags, 6432 if rows > 16 else 32, splits],
             )
             return
         if meta and choice.kernel_key == "q4_g64_mfma_gemm":
@@ -773,7 +778,7 @@ class Session:
                     down.meta,
                 ]
                 moe_dims = [m, c.experts, c.top, c.d, c.f, int(self.w.q4)]
-                if self.moe_work is not None:
+                if self.moe_work is not None and m >= 16:
                     moe_ptrs.append(self.moe_work)
                     moe_dims = [m, c.experts, c.top, c.d, c.f, 2, self.moe_work_bytes]
                     self.op("moe_bf16_grouped", moe_ptrs, moe_dims)

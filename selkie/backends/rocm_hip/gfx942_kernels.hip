@@ -2900,9 +2900,8 @@ int launch_q4_bf16(hipStream_t stream, void **p, const int *d, M4Mode mode = M4M
 
 inline int q4_tile_hint(int m, int n, int hint) {
     if (hint) return hint;
-    // Prefer 4x BM16 direct-packed tiles (zero B-LDS, BK=512/256, 4x CTAs)
-    // through M=64 to saturate all 304 CUs without BM64's 64-stage K-loop.
-    if (m <= 64) return n <= 4096 ? 16 : 32;
+    // Above 16 rows, BM64 avoids rereading weights across BM16 tiles.
+    if (m <= 16) return n <= 4096 ? 16 : 32;
     if (m >= 128 && n >= 128) return 128;
     return n >= 16384 ? 6464 : n > 4096 ? 6432 : 64;
 }
@@ -3146,7 +3145,7 @@ int dispatch(const char *op, hipStream_t stream, void **p, const int *d, const f
         auto bf = [p](int j) { return static_cast<uint16_t *>(p[j]); };
         auto x = static_cast<uint4 *>(p[0]);
         unsigned tiles = (size_t(nq) + size_t(2)*nk) / 16;
-        if (m <= 64) {
+        if (m <= 16) {
             RUN((q4_g64_mfma_qkv<16>), dim3(tiles, blocks(m,16)), 256, x, panel(1), panel(3),
                 panel(5), bf(7), bf(8), bf(9), m, nq, nk, k);
         } else {
@@ -3239,7 +3238,7 @@ int dispatch(const char *op, hipStream_t stream, void **p, const int *d, const f
                 auto x = static_cast<uint4 *>(p[0]);
                 auto g = packed<__half>(p+1), u = packed<__half>(p+4);
                 auto out = static_cast<uint16_t *>(p[7]);
-                if (d[0] <= 64) {
+                if (d[0] <= 16) {
                     RUN((q4_g64_mfma_dual<16>), dim3(blocks(d[1],32), blocks(d[0],16)), 256,
                         x, g, u, out, d[0], d[1], d[2]);
                 } else {

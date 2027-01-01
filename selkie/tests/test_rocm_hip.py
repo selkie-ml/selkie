@@ -1210,8 +1210,9 @@ def test_pass5_session_storage_and_dispatch(batch, pad, monkeypatch):
             path = "gemv" if vector else "mfma"
             assert f"q4_g64_{path}_qkv" in names and f"q4_g64_{path}_dual" in names
             partial = [(p, d) for op, p, d, *_ in calls if op == "q4_g64_mfma_split"]
-            assert [d[7] for _, d in partial] == ([4, 8] if batch == 16 else [])
+            assert [d[7] for _, d in partial] == ([4, 8] if large else [])
             for p, d in partial:
+                assert d[6] == (32 if batch == 16 else 6432)
                 assert d[3:6] == [2, 1, 1] and spans[p[6]] >= 4 * batch * c.d * d[7]
         fused = [d for op, _, d, *_ in calls if op == "q4_g64_mfma_gemm"]
         gemv = [(p, d) for op, p, d, *_ in calls if op == "q4_g64_gemv_bf16"]
@@ -1224,7 +1225,7 @@ def test_pass5_session_storage_and_dispatch(batch, pad, monkeypatch):
             assert split4 == []
         else:
             assert not split4 and not gemv and fused[-1] == [batch, c.vocab, c.d, 2, 0, 0, 0]
-            assert len(fused) == (8 if prefill else 1 if batch == 16 else 3)
+            assert len(fused) == (8 if prefill else 1 if large else 3)
         if prefill:
             assert [d[5] for d in fused[:7]] == [0, 0, 0, 1, 0, 0, 1]
     if vector:
@@ -1935,7 +1936,8 @@ int main(int argc, char **argv) {
         }
     }
     assert(q4_tile_hint(16,4096,0) == 16 && q4_tile_hint(16,12288,0) == 32);
-    assert(q4_tile_hint(64,4096,0) == 16 && q4_tile_hint(64,12288,0) == 32);
+    assert(q4_tile_hint(32,4096,0) == 64 && q4_tile_hint(32,12288,0) == 6432);
+    assert(q4_tile_hint(64,4096,0) == 64 && q4_tile_hint(64,12288,0) == 6432);
     assert(q4_tile_hint(65,4096,0) == 64 && q4_tile_hint(128,4096,0) == 128);
     d[3] = 1;
     for (int m : {1,4,8,15,16,64,65536}) for (int out : {0,1}) {

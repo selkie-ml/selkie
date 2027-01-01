@@ -635,8 +635,9 @@ static void test_4x_bm16_b64_and_rope() {
     for (int i = 0; i < 16 * N; ++i) assert(y16_n32[i] == y16_b[i]);
 
     // Dispatch checks: q4_tile_hint, q4_g64_mfma_qkv, q4_g64_mfma_dual, B=1 1col, moe d[5]==2.
-    assert(q4_tile_hint(64, 4096, 0) == 16);
-    assert(q4_tile_hint(64, 12288, 0) == 32);
+    assert(q4_tile_hint(16, 4096, 0) == 16 && q4_tile_hint(16, 12288, 0) == 32);
+    assert(q4_tile_hint(32, 4096, 0) == 64 && q4_tile_hint(32, 12288, 0) == 6432);
+    assert(q4_tile_hint(64, 4096, 0) == 64 && q4_tile_hint(64, 12288, 0) == 6432);
     assert(q4_tile_hint(65, 4096, 0) == 64);
     assert(q4_tile_hint(128, 4096, 0) == 128);
     assert(q4_tile_hint(64, 4096, 6432) == 6432);
@@ -644,18 +645,22 @@ static void test_4x_bm16_b64_and_rope() {
     alignas(16) int span[64]{};
     void *p[14];
     for (auto &ptr : p) ptr = span;
-    int qkv_d[] = {64, 4096, 1024, 4096};
-    g_launches.clear(); g_grids.clear();
-    assert(launch("q4_g64_mfma_qkv", nullptr, p, qkv_d, nullptr, 2) == hipSuccess);
-    assert(g_launches.front().find("q4_g64_mfma_qkv<16>") != std::string::npos);
-    assert(g_grids.front().x == 384 && g_grids.front().y == 4);
+    for (int m : {16, 17, 32, 64}) {
+        const char *tile = m == 16 ? "<16>" : "<64>";
+        p[3] = p[6] = span;
+        int qkv_d[] = {m, 4096, 1024, 4096};
+        g_launches.clear(); g_grids.clear();
+        assert(launch("q4_g64_mfma_qkv", nullptr, p, qkv_d, nullptr, 2) == hipSuccess);
+        assert(g_launches.front().find(std::string("q4_g64_mfma_qkv") + tile) != std::string::npos);
+        assert(g_grids.front().x == 384 && g_grids.front().y == 1);
 
-    p[3] = nullptr; p[6] = nullptr;
-    int dual_d[] = {64, 12288, 4096, 1, 1};
-    g_launches.clear(); g_grids.clear();
-    assert(launch("q4_g64_mfma_dual", nullptr, p, dual_d, nullptr, 2) == hipSuccess);
-    assert(g_launches.front().find("q4_g64_mfma_dual<16>") != std::string::npos);
-    assert(g_grids.front().x == 384 && g_grids.front().y == 4);
+        p[3] = p[6] = nullptr;
+        int dual_d[] = {m, 12288, 4096, 1, 1};
+        g_launches.clear(); g_grids.clear();
+        assert(launch("q4_g64_mfma_dual", nullptr, p, dual_d, nullptr, 2) == hipSuccess);
+        assert(g_launches.front().find(std::string("q4_g64_mfma_dual") + tile) != std::string::npos);
+        assert(g_grids.front().x == 384 && g_grids.front().y == 1);
+    }
 
     // B=1 O/down occupancy knob: 512 blocks default vs 1024 blocks with GFX942_Q4_M1_1COL=1.
     p[3] = nullptr;
@@ -830,31 +835,45 @@ def test_real_model_wave66a_session_wiring():
         return SimpleNamespace(shape=c, variant=2, q4=True, embed=16, norm=16,
                                layers=[layer], head=mat(c.vocab, c.d))
 
-    # Dense B=64 drops split-K completely and enables RoPE tables.
     for model_name in ("Qwen3-8B", "Llama-3-8B"):
-        driver, alloc, calls, _ = make_driver(with_write=True)
-        sess = real.Session(driver, alloc, make_weights(model_name), 64, 1024, capacity=2048)
-        assert sess.q4_partial is None
-        assert sess.rope_cos is not None and sess.rope_sin is not None
-        calls.clear()
-        sess.forward(False)
-        assert not any(op == "q4_g64_mfma_split" for op, *_ in calls)
-        rope_call = next(c for c in calls if c[0] == "qk_norm_rope_kv_table_bf16")
-        assert len(rope_call[1]) == 10 and len(rope_call[2]) == 7
+        weights = make_weights(model_name)
+        c = weights.shape
+        for batch, hint in ((16, 32), (32, 6432), (64, 6432)):
+            driver, alloc, calls, _ = make_driver()
+            sess = real.Session(driver, alloc, weights, batch, 1024, capacity=2048)
+            assert sess.q4_partial is not None
+            assert sess.rope_cos is not None and sess.rope_sin is not None
+            sess.forward(False)
+            split = [(p[6], d[2], d[6]) for op, p, d, *_ in calls if op == "q4_g64_mfma_split"]
+            assert split == [(sess.q4_partial, k, hint) for k in (c.d, c.f)]
+            rope_call = next(c for c in calls if c[0] == "qk_norm_rope_kv_table_bf16")
+            assert len(rope_call[1]) == 10 and len(rope_call[2]) == 7
 
-    # MoE B=64 allocates grouped workspace (sized for prefill rows=64*1024) and invokes moe_bf16_grouped.
-    driver, alloc, calls, spans = make_driver(with_write=True)
     moe_w = make_weights("Qwen3-30B-A3B")
-    sess = real.Session(driver, alloc, moe_w, 64, 1024, capacity=2048)
-    assert sess.q4_partial is None
     assert real.moe_group_workspace_bytes(64 * 8, 128) == 5696
-    assert sess.moe_work_bytes == real.moe_group_workspace_bytes(64 * 1024 * 8, 128)
-    assert spans[sess.moe_work] == sess.moe_work_bytes
-    calls.clear()
-    sess.forward(False)
-    moe_call = next(c for c in calls if c[0] == "moe_bf16_grouped")
-    assert len(moe_call[1]) == 14 and moe_call[1][13] == sess.moe_work
-    assert moe_call[2][5] == 2 and moe_call[2][6] == sess.moe_work_bytes
+    for batch in (1, 4, 16, 64):
+        driver, alloc, calls, spans = make_driver()
+        sess = real.Session(driver, alloc, moe_w, batch, 1024, capacity=2048)
+        assert sess.q4_partial is None
+        assert sess.moe_work_bytes == real.moe_group_workspace_bytes(batch * 1024 * 8, 128)
+        assert spans[sess.moe_work] == sess.moe_work_bytes
+        for prefill in (True, False):
+            calls.clear()
+            sess.forward(prefill)
+            [moe_call] = [c for c in calls if c[0].startswith("moe_bf16_")]
+            if prefill or batch >= 16:
+                assert moe_call[0] == "moe_bf16_grouped"
+                assert len(moe_call[1]) == 14 and moe_call[1][13] == sess.moe_work
+                assert moe_call[2][5:] == [2, sess.moe_work_bytes]
+            else:
+                assert moe_call[0] == "moe_bf16_decode"
+                assert len(moe_call[1]) == 13 and moe_call[2][5:] == [1]
+
+    driver, alloc, calls, _ = make_driver()
+    sess = real.Session(driver, alloc, moe_w, 1, 15, capacity=2048)
+    assert sess.moe_work is None and sess.moe_work_bytes == 0
+    sess.forward(True)
+    assert [op for op, *_ in calls if op.startswith("moe_bf16_")] == ["moe_bf16_decode"]
 
 
 def test_wave66a_analytic_reductions():
@@ -869,8 +888,11 @@ def test_wave66a_analytic_reductions():
     assert new_gu == 3864 and new_down == 10304
     assert (old_gu + old_down) / (new_gu + new_down) > 12.7
 
-    # Dense B=64: 4x BM16 grid saturation & split-K elimination.
-    assert real.q4_decode_unsplit_blocks(64, 4096) == 1024 >= real.MI300X_CUS
+    # O/down need split-K to cover the MI300X, while wider projections can run unsplit.
     assert real.q4_decode_unsplit_blocks(16, 4096) == 256 < real.MI300X_CUS
+    assert real.q4_decode_unsplit_blocks(64, 4096) == 256 < real.MI300X_CUS
+    assert real.q4_decode_unsplit_blocks(64, 12288) == 384 >= real.MI300X_CUS
+    assert real.q4_decode_unsplit_blocks(64, 16384) == 256
+    assert real.q4_decode_unsplit_blocks(128, 4096) == 64
     # 64 K-stages (BM64 BK=64) -> 8 K-stages (BM16 BN=16 BK=512) / 16 (BM16 BN=32 BK=256).
     assert 4096 // 64 == 64 and 4096 // 512 == 8 and 4096 // 256 == 16
