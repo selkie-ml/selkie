@@ -45,6 +45,8 @@ Once Move 1 (Compositional Semantic Core IR) and Move 2 (Executable Refinement) 
 - **Bounded e-graph algebraic rewrite discovery.** Search equivalent expressions under two-tier numerical error budgets.
 - **Deep CPU & SIMD/SME2/LUT optimization.** Target matrix extensions, zero-multiply low-bit table lookup, dynamic sparsity and cache-aware streaming.
 - **Formal correctness proof infrastructure.** Require proof-carrying rewrites and layout bijections, static floating-point and quantization error bounds, and static verification of kernel race freedom, uniformity and bounds.
+- **Offline AOT `CoreIR` Hugging Face importer (`selkie import-hf`).** Export model graphs in an isolated out-of-process `meta`-device subprocess into portable `.selkie_ir` artifacts, keeping the Selkie runtime permanently zero-PyTorch and zero-MLX.
+- **Zero-byte symbolic config tracing.** Trace 8B–51B Hugging Face configurations in 35–123 ms without downloading or materializing weight tensors.
 
 ## Explicitly Scoped Out Until the Core Spine Is Solid (Deliberate Non-Goals for Now)
 

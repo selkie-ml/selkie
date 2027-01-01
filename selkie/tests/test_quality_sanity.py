@@ -26,7 +26,7 @@ _PROBE = "Status: CLEAN\nRepeat status: "
 def _answer(text):
     if text.startswith("Remember"):
         return re.search(r"The passkey is (\d+)", text)[1]
-    if text.startswith(("What is 8", "8 * 6")):
+    if text.startswith(("What is 8", "2*3+1=7")):
         return "47"
     if text.startswith("Write only"):
         return "def inc(x):\n    return x + 1"
@@ -72,7 +72,7 @@ class Faithful(LogitsEngine):
                     answer = replacement
             for token in (*answer.encode(), 256):
                 values = _vector(token)
-                if self.poison is not None and text.startswith("In one"):
+                if self.poison is not None and text.startswith(("In one", "At dawn")):
                     values[0] = self.poison
                 yield values
         finally:
@@ -112,15 +112,18 @@ class Callback:
         values = np.stack([self.single(ids) for ids in prompts])
         first = bytes(i for i in prompts[0] if i != 256)
         shared = first.startswith(b"Shared")
-        if first.startswith(b"In one") and self.fault == "parity":
+        if first.startswith((b"In one", b"At dawn")) and self.fault == "parity":
             values[0, 0] = 9
         if shared or first.startswith(b"Label"):
             if self.fault == ("shared" if shared else "heterogeneous"):
                 values[0] = values[1]
+            if self.fault == "slot_bug":
+                values[0, 0] = 4.5
             if isinstance(self.fault, float):
-                values[0, 0] = self.fault
+                # Uniform batch-vs-solo numerical shift across all rows.
+                values[:, 0] = self.fault
             if self.fault == "tie" and values[0, 256] == 10:
-                values[0, ord(".")] = 10.01
+                values[:, ord(".")] = 10.01
             if self.fault == "nonfinite":
                 values[0, 0] = np.inf
             if self.fault == "wipe" and not self.stale:
@@ -160,8 +163,8 @@ def test_clean_release():
     assert r["summary"]["needle_1k_passed"] is None
     assert [count for count, _ in engine.needles] == [4088]
     assert all(.4 < position / count < .6 for count, position in engine.needles)
-    # One solo and one sequential batch episode for each distinct label.
-    assert len(engine.tags) == 80 and len(set(engine.tags)) == 40
+    # One solo, one distinct batch, and one identical-siblings batch per distinct label.
+    assert len(engine.tags) == 120 and len(set(engine.tags)) == 40
     assert engine.tags[:2] == ["KAC7236", "KEF134F"]
     assert r["footer"] == format_footer(r) == (
         "Parity KL 0.00 mBPB · Greedy Match 100.0% · 4K Needle PASS · 0 NaN · 0 Batch Leak")
@@ -173,6 +176,7 @@ def test_defaults():
     assert cfg.parity_max_new_tokens == 16 and cfg.smoke_max_new_tokens == 24
     assert cfg.batch_isolation_max_new_tokens == 8
     assert cfg.batch_isolation_max_kl_mbpb == .5 and cfg.batch_isolation_leak_kl_mbpb == 1
+    assert cfg.batch_isolation_sibling_max_kl_mbpb == .05
     assert cfg.is_instruct is None
 
 
@@ -214,7 +218,7 @@ def test_template_sidecar_and_prompt_modes(tmp_path):
     tok = load_tokenizer(tmp_path)
     assert tok.chat_template == template and _is_instruct(tok, cfg)
     assert not _is_instruct(tok, replace(cfg, is_instruct=False))
-    assert _format_prompt(tok, "test", is_instruct=False, base_mode="math") == "8 * 6 - 1 = "
+    assert _format_prompt(tok, "test", is_instruct=False, base_mode="math") == "2*3+1=7\n8*6-1="
     chat = "<|im_start|>user\ntest<|im_end|>\n<|im_start|>assistant\n"
     assert _format_prompt(tok, "test", is_instruct=True) == chat + "<think>\n\n</think>\n\n"
     assert _format_prompt(tok, "<think>", is_instruct=True).count("<think>") == 1
@@ -239,9 +243,11 @@ def test_needle_format(instruct):
 
 
 def test_completion_and_instruct_smoke():
-    _run(Faithful(overrides={"8 * 6": "47. Done", '{"ok": false': '{"ok":true,"n":47}\nNext'}))
+    _run(Faithful(overrides={"2*3+1=7": "47. Done", '{"ok": false': '{"ok":true,"n":47}\nNext'}))
+    _run(Faithful(overrides={"def inc": "1 + x\n\ndef dec(x):\n    return x - 1"}))
     cfg = QualitySanityConfig(is_instruct=True, smoke_max_new_tokens=64)
     _run(Faithful(), config=cfg)
+    _run(Faithful(overrides={"Write only": "```python\ndef inc(x):\n    return x + 1\n```"}), config=cfg)
     overrides = {"What is 8": "47. Done", "Write only": "x + 1",
                  "Return only": '{"ok":true,"n":47}\nNext'}
     r = _run(Faithful(overrides=overrides), "smoke", config=cfg)
@@ -348,10 +354,11 @@ def test_context_too_short():
 
 
 @pytest.mark.parametrize("name,prefix,reply", [
-    ("math", "8 * 6", "147"),
-    ("math", "8 * 6", "470"),
+    ("math", "2*3+1=7", "147"),
+    ("math", "2*3+1=7", "470"),
     ("python", "def inc", "def inc("),
     ("python", "def inc", "x - 1"),
+    ("python", "def inc", "x + 2"),
     ("json", '{"ok": false', "{bad}"),
     ("json", '{"ok": false', '{"ok":true,"n":NaN}'),
     ("json", '{"ok": false', '{"ok":true,"n":Infinity}'),
@@ -365,12 +372,23 @@ def test_smoke(name, prefix, reply):
     assert not r["checks"]["smoke"]["results"][name]
 
 
+@pytest.mark.parametrize("reply", [
+    "```python\ndef inc(x):\n    return x - 1\n```",
+    "```python\ndef inc(x):\n    return (\n```",
+    "Here it is:\n```python\ndef inc(x):\n    return x + 1\n```",
+])
+def test_fenced_python_rejects_bad_replies(reply):
+    cfg = QualitySanityConfig(is_instruct=True, smoke_max_new_tokens=64)
+    r = _run(Faithful(overrides={"Write only": reply}), "smoke", config=cfg)
+    assert not r["checks"]["smoke"]["results"]["python"]
+
+
 @pytest.mark.parametrize("answer,metric", [
     ("bad\ufffd", "utf8_error_count"), ("a b c d " * 4, "repetition_loop_count"),
     ("abcd" * 4, "repetition_loop_count"), ("", "invalid_output_count"),
 ])
 def test_coherence(answer, metric):
-    r = _run(Faithful(overrides={"In one": answer}), "coherence",
+    r = _run(Faithful(overrides={"At dawn": answer}), "coherence",
              config=QualitySanityConfig(parity_max_new_tokens=32))
     assert r["checks"]["coherence"][metric] > 0
 
@@ -392,7 +410,7 @@ def test_text_only_serve_engine():
     _run(engine, "coherence")
 
 
-@pytest.mark.parametrize("fault", ["heterogeneous", "shared", "nonfinite", "wipe"])
+@pytest.mark.parametrize("fault", ["heterogeneous", "shared", "nonfinite", "wipe", "slot_bug"])
 def test_isolation(fault):
     result = _run(Callback(fault).target(), "batch_isolation")["checks"]["batch_isolation"]
     if fault == "wipe":
@@ -400,26 +418,34 @@ def test_isolation(fault):
         assert result["sibling_leak_count"] == result["sentinel_leak_count"] == 4
     elif fault == "nonfinite":
         assert result["nonfinite_count"] > 0
+    elif fault == "slot_bug":
+        assert result["sibling_kl_leak_count"] > 0 and result["ident_spread_kl_mbpb"] > .05
     else:
         assert result["sentinel_leak_count"] > 0 and result["sibling_leak_count"] > 0
+        assert result["same_input_vs_distinct_siblings_kl_mbpb"] > .05
 
 
-@pytest.mark.parametrize("logit,expected,leaks", [(2.67, .18, 0), (3.84, .70, 0), (4.5, 1.41, 4)])
-def test_isolation_drift(logit, expected, leaks):
-    r = _run(Callback(logit).target(), None if expected <= .5 else "batch_isolation")
+@pytest.mark.parametrize("logit,expected,extreme", [(2.67, .18, 0), (3.84, .70, 0), (4.5, 1.41, 40)])
+def test_isolation_drift(logit, expected, extreme):
+    # Uniform B=1 vs batched reduction-order drift has 0 sibling leak.
+    r = _run(Callback(logit).target())
     result = r["checks"]["batch_isolation"]
-    assert result["max_kl_mbpb"] == pytest.approx(expected, abs=.005)
+    assert result["solo_vs_batched_kl_mbpb"] == pytest.approx(expected, abs=.005)
     assert result["max_kl_mbpb"] == r["summary"]["batch_max_kl_mbpb"]
+    assert result["same_input_vs_distinct_siblings_kl_mbpb"] == 0.0
+    assert result["ident_spread_kl_mbpb"] == 0.0
     assert result["sentinel_leak_count"] == 0
-    assert result["sibling_leak_count"] == result["extreme_kl_leak_count"] == leaks
-    assert r["summary"]["batch_leak_count"] == leaks
+    assert result["sibling_leak_count"] == 0
+    assert result["extreme_kl_leak_count"] == extreme
+    assert r["summary"]["batch_leak_count"] == 0
 
 
 def test_isolation_near_tie():
     r = _run(Callback("tie").target())
     result = r["checks"]["batch_isolation"]
-    assert result["ids_mismatch_count"] == 4 and result["sibling_leak_count"] == 0
-    assert 0 < result["max_kl_mbpb"] < .5
+    assert result["ids_mismatch_count"] == 40 and result["sibling_leak_count"] == 0
+    assert result["same_input_vs_distinct_siblings_kl_mbpb"] == 0.0
+    assert 0 < result["solo_vs_batched_kl_mbpb"] < .5
 
 
 @pytest.mark.parametrize("fault,leaks", [("tie", 0), ("wipe", 4), ("shared", 2)])
@@ -429,6 +455,8 @@ def test_isolation_without_scores(fault, leaks):
     target.run = lambda prompts, limit, **kwargs: run(prompts, limit, scores=False)
     result = _run(target, "batch_isolation")["checks"]["batch_isolation"]
     assert not result["kl_available"] and result["max_kl_mbpb"] is None
+    assert result["same_input_vs_distinct_siblings_kl_mbpb"] is None
+    assert result["solo_vs_batched_kl_mbpb"] is None
     assert result["sibling_leak_count"] == result["sentinel_leak_count"] == leaks
 
 

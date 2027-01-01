@@ -48,6 +48,7 @@ class QualitySanityConfig:
     smoke_max_new_tokens: int = 24
     batch_isolation_max_new_tokens: int = 8
     batch_isolation_leak_kl_mbpb: float = 1.0
+    batch_isolation_sibling_max_kl_mbpb: float = 0.05
 
     def __post_init__(self):
         for name, maximum in (("parity_max_new_tokens", 256), ("smoke_max_new_tokens", 256),
@@ -58,7 +59,8 @@ class QualitySanityConfig:
         if not 0 <= self.parity_min_top1_agreement <= 1:
             raise ValueError("invalid parity_min_top1_agreement")
         for limit in (self.parity_max_kl_mbpb, self.batch_isolation_max_kl_mbpb,
-                      self.batch_isolation_leak_kl_mbpb, self.max_wall_s):
+                      self.batch_isolation_leak_kl_mbpb,
+                      self.batch_isolation_sibling_max_kl_mbpb, self.max_wall_s):
             if not math.isfinite(limit) or limit < 0:
                 raise ValueError("thresholds must be finite and nonnegative")
         if self.batch_isolation_leak_kl_mbpb < self.batch_isolation_max_kl_mbpb:
@@ -290,7 +292,7 @@ def _is_instruct(tokenizer, cfg):
 
 
 _BASE_PROMPTS = {
-    "math": "8 * 6 - 1 = ",
+    "math": "2*3+1=7\n8*6-1=",
     "python": "def inc(x):\n    return ",
     "json": '{"ok": false, "n": 12}\nNow with ok true and n 47:\n',
     "probe": "Status: CLEAN\nRepeat status: ",
@@ -322,14 +324,23 @@ _PARITY = {
     "reasoning": "All roses are plants. Can a rose be a mineral? Explain briefly.",
 }
 
+_BASE_PARITY = {
+    "prose": "At dawn, the calm sea",
+    "code": "def square(x):\n    return ",
+    "math": "To multiply 17 by 23, first",
+    "reasoning": "All roses are plants. Therefore, a rose cannot be a",
+}
+
 
 def _traces(target, batches, cfg):
     instruct = _is_instruct(target.tokenizer, cfg)
-    prompts = [_prompt_ids(target.tokenizer, p, is_instruct=instruct) for p in _PARITY.values()]
+    table = _PARITY if instruct else _BASE_PARITY
+    prompts = [_prompt_ids(target.tokenizer, p, is_instruct=instruct) for p in table.values()]
+    names = list(table)
     for size in batches:
         for start in range(0, len(prompts), size):
             batch = [prompts[i % len(prompts)] for i in range(start, start + size)]
-            for name, row in zip(list(_PARITY)[start:], target.run(batch, cfg.parity_max_new_tokens)):
+            for name, row in zip(names[start:], target.run(batch, cfg.parity_max_new_tokens)):
                 yield str(size), name, row
 
 
@@ -492,9 +503,23 @@ def _needle(target, cfg, outputs):
     return dict(passed=all(r["passed"] for r in results.values()), lengths=results)
 
 
+_FENCED_PYTHON = re.compile(r"```(?:python|py)?[ \t]*\r?\n(.*?)\r?\n?```",
+                             re.DOTALL | re.IGNORECASE)
+_VALID_INC_ASTS = (
+    ast.dump(ast.parse("def inc(x): return x + 1")),
+    ast.dump(ast.parse("def inc(x): return 1 + x")),
+)
+
+
+def _strip_python_fence(text):
+    stripped = text.strip()
+    match = _FENCED_PYTHON.fullmatch(stripped)
+    return match.group(1).strip() if match else stripped
+
+
 def _python_ok(text):
     # Compare syntax trees without executing a model's response.
-    return ast.dump(ast.parse(text)) == ast.dump(ast.parse("def inc(x): return x + 1"))
+    return ast.dump(ast.parse(_strip_python_fence(text))) in _VALID_INC_ASTS
 
 
 def _json_ok(text):
@@ -519,7 +544,8 @@ def _completion_ok(name, text):
     if name == "math":
         return bool(re.match(r"47(?:\s|$|[.,;])", text))
     if name == "python":
-        return _python_ok(_BASE_PROMPTS["python"] + text)
+        first = text.splitlines()[0] if text else ""
+        return _python_ok(_BASE_PROMPTS["python"] + first)
     return _json_ok(text.splitlines()[0])
 
 
@@ -570,34 +596,36 @@ def _isolation(target, cfg):
     limit = cfg.batch_isolation_max_new_tokens
     clean, = target.run([probe], limit, scores=True)
     bad = clean.nonfinite
-    leaks = sentinel_leaks = extreme_leaks = ids_mismatches = 0
+    leaks = sentinel_leaks = extreme_leaks = sibling_kl_leaks = ids_mismatches = 0
     stable = clean.valid
     wiped = True
-    metrics = _Comparison()
+    solo_metrics = _Comparison()
+    sibling_metrics = _Comparison()
+    spread_metrics = _Comparison()
     cases = []
     seen_tags = set()
 
-    def compare(row, ref, own_tag=None):
+    def _finite_peak(comp):
+        return comp.peak if comp.peak is not None and math.isfinite(comp.peak) else None
+
+    def compare_wipe(row, ref):
         nonlocal leaks, sentinel_leaks, extreme_leaks, ids_mismatches
-        sentinels = sum(tag in row.text or tag in ref.text for tag in seen_tags if tag != own_tag)
-        step_kl = metrics.compare(row, ref, per_token=True)
+        sentinels = sum(tag in row.text or tag in ref.text for tag in seen_tags)
+        step_kl = solo_metrics.compare(row, ref, per_token=True)
         extreme = step_kl is not None and step_kl > cfg.batch_isolation_leak_kl_mbpb
         ids_differ = row.ids != ref.ids
         exact = row.text == ref.text and not ids_differ
         valid = row.valid and ref.valid
-        wipe_changed = own_tag is None and valid and not exact
+        wipe_changed = valid and not exact
         sentinel_leaks += sentinels
         extreme_leaks += extreme
-        # Count each leaked tag once even if the same reply also diverged in KL.
         leaks += sentinels or int(extreme or wipe_changed)
         ids_mismatches += ids_differ
         if not valid or sentinels:
             return False
         if step_kl is not None and step_kl > cfg.batch_isolation_max_kl_mbpb:
             return False
-        # Only a scored continuation retaining its own tag may differ after a near tie.
-        return exact or (ids_differ and own_tag is not None and step_kl is not None
-                         and own_tag in row.text and own_tag in ref.text)
+        return exact
 
     for size in cfg.batch_isolation_batches:
         for shared in (False, True):
@@ -609,22 +637,81 @@ def _isolation(target, cfg):
                                    is_instruct=instruct) for i, tag in enumerate(tags)]
             solo = [target.run([p], limit, scores=True)[0] for p in prompts]
             batch = target.run(prompts, limit, scores=True)
+            # Track solo-vs-batched drift transparently and pick the worst row for
+            # the zero-diff identical-siblings vs distinct-siblings separating control.
+            probe_idx = 0
+            worst_solo_kl = -1.0
+            for idx, (tag, row, ref) in enumerate(zip(tags, batch, solo, strict=True)):
+                bad += row.nonfinite + ref.nonfinite
+                sentinels = sum(t in row.text or t in ref.text for t in seen_tags if t != tag)
+                step_kl = solo_metrics.compare(row, ref, per_token=True)
+                if step_kl is not None and step_kl > worst_solo_kl:
+                    worst_solo_kl = step_kl
+                    probe_idx = idx
+                extreme = step_kl is not None and step_kl > cfg.batch_isolation_leak_kl_mbpb
+                ids_differ = row.ids != ref.ids
+                sentinel_leaks += sentinels
+                extreme_leaks += extreme
+                ids_mismatches += ids_differ
+                if sentinels:
+                    leaks += sentinels
+                if not (row.valid and ref.valid) or sentinels:
+                    stable = False
+                elif ids_differ and (step_kl is None or tag not in row.text or tag not in ref.text):
+                    stable = False
+            # Identical-siblings vs distinct-siblings catches real cross-request
+            # leaks without false-tripping on B=1 GEMV vs B>1 GEMM reduction order.
+            ident_prompts = [prompts[probe_idx]] * size
+            ident = target.run(ident_prompts, limit, scores=True)
+            own_tag = tags[probe_idx]
+            for row in ident:
+                bad += row.nonfinite
+                sentinels = sum(t in row.text for t in seen_tags if t != own_tag)
+                sentinel_leaks += sentinels
+                leaks += sentinels
+                if not row.valid or sentinels:
+                    stable = False
+            sib_kl = sibling_metrics.compare(batch[probe_idx], ident[probe_idx], per_token=True)
+            if sib_kl is not None and sib_kl > cfg.batch_isolation_sibling_max_kl_mbpb:
+                sibling_kl_leaks += 1
+                leaks += 1
+                stable = False
+            elif batch[probe_idx].ids != ident[probe_idx].ids and (
+                    sib_kl is None or own_tag not in batch[probe_idx].text or own_tag not in ident[probe_idx].text):
+                stable = False
+            if size > 1:
+                other = ident[0] if probe_idx != 0 else ident[size - 1]
+                sp_kl = spread_metrics.compare(ident[probe_idx], other, per_token=True)
+                if sp_kl is not None and sp_kl > cfg.batch_isolation_sibling_max_kl_mbpb:
+                    sibling_kl_leaks += 1
+                    leaks += 1
+                    stable = False
             if target.reset_fn is not None:
                 target.reset_fn()
             after, = target.run([probe], limit, scores=True)
-            for tag, row, ref in zip(tags, batch, solo, strict=True):
-                bad += row.nonfinite + ref.nonfinite
-                stable &= compare(row, ref, tag)
             bad += after.nonfinite
-            wipe_ok = compare(after, clean)
+            wipe_ok = compare_wipe(after, clean)
             wiped &= wipe_ok
-            cases.append(dict(batch=size, shared_prefix=shared, wipe_passed=wipe_ok))
+            cases.append(dict(
+                batch=size,
+                shared_prefix=shared,
+                probe_row=probe_idx,
+                same_input_vs_distinct_siblings_kl_mbpb=(
+                    sib_kl if sib_kl is not None and math.isfinite(sib_kl) else None),
+                wipe_passed=wipe_ok,
+            ))
     passed = stable and wiped and not leaks and not bad
-    peak = metrics.peak
+    solo_peak = _finite_peak(solo_metrics)
+    sibling_peak = _finite_peak(sibling_metrics)
+    spread_peak = _finite_peak(spread_metrics)
     return dict(passed=passed, sibling_leak_count=leaks, nonfinite_count=bad,
                 sentinel_leak_count=sentinel_leaks, extreme_kl_leak_count=extreme_leaks,
-                ids_mismatch_count=ids_mismatches, kl_available=metrics.available,
-                max_kl_mbpb=peak if peak is not None and math.isfinite(peak) else None,
+                sibling_kl_leak_count=sibling_kl_leaks,
+                ids_mismatch_count=ids_mismatches, kl_available=sibling_metrics.available,
+                same_input_vs_distinct_siblings_kl_mbpb=sibling_peak,
+                ident_spread_kl_mbpb=spread_peak,
+                solo_vs_batched_kl_mbpb=solo_peak,
+                max_kl_mbpb=solo_peak,
                 wipe_passed=wiped, batch_mode=target.batch_mode, cases=cases)
 
 
@@ -673,6 +760,8 @@ def run_quality_sanity(target_or_engine, *, reference=None, config=None) -> dict
         nonfinite_count=(coherence.get("nonfinite_count", 0) + isolation.get("nonfinite_count", 0)
                          + parity.get("reference_nonfinite_count", 0)),
         batch_leak_count=isolation.get("sibling_leak_count", 0),
+        batch_sibling_kl_mbpb=isolation.get("same_input_vs_distinct_siblings_kl_mbpb"),
+        solo_vs_batched_kl_mbpb=isolation.get("solo_vs_batched_kl_mbpb"),
         batch_max_kl_mbpb=isolation.get("max_kl_mbpb"),
         utf8_error_count=coherence.get("utf8_error_count", 0),
         repetition_loop_count=coherence.get("repetition_loop_count", 0))
