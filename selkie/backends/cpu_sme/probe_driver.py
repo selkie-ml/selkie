@@ -118,16 +118,19 @@ class CpuSmeProbeDriver:
         self.runner = CpuSmeRunner(workers=workers, fast_only=False)
         self.receipt = None
         info = device_info()
+        self.profile58, self.probe58 = info["profile58"], info["probe58"]
         self.native = sme2_available()
         self.fast, self.wide = info["fast_tier_workers"], info["wide_tier_workers"]
         arch = "sme2" if self.native else "neon" if info["has_neon"] else "portable"
+        if self.profile58["arch"] == 2 and self.profile58["usable"]:
+            arch = "amx" if self.profile58["tile"] == 2 else "x86_64"
         sku = _cpu_brand()
         self._key = DeviceKey(
             backend="cpu_sme", device_uuid=f"{sku}-{platform.machine()}-{info['ncpu']}",
             sku=sku, arch=arch, cores=info["ncpu"], dies=1,
             partition=f"workers={self.runner.workers},tiers={self.fast}/{self.wide}",
             os_build=platform.release(), driver=platform.system(), runtime=platform.python_version(),
-            sdk=platform.python_implementation(), compiler="xcrun clang++" if info["has_neon"] else "c++",
+            sdk=platform.python_implementation(), compiler="xcrun clang++" if platform.system() == "Darwin" else "c++",
             flags=(arch, f"svl_bytes={info['svl_bytes']}"), abi=1, probe_rev=1)
 
     def device_key(self) -> DeviceKey:

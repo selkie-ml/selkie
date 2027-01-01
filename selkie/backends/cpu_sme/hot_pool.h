@@ -11,7 +11,8 @@
 #include <stdexcept>
 #include <time.h>
 #include <unistd.h>
-#ifdef SELKIE_NEON
+#include "cpu58_internal.h"
+#ifdef __APPLE__
 #include <mach/mach_time.h>
 #include <pthread/qos.h>
 #endif
@@ -21,6 +22,7 @@ struct Gemm {
     const void *a, *b;
     void *out;
     size_t m, n, k;
+    bool full_k = false;
 };
 struct Moe {
     int kind;
@@ -75,7 +77,7 @@ int sme_svl() noexcept;
 #endif
 
 inline uint64_t timestamp_ns() noexcept {
-#ifdef SELKIE_NEON
+#ifdef __APPLE__
     static const auto scale = [] {
         mach_timebase_info_data_t info{};
         mach_timebase_info(&info);
@@ -97,152 +99,308 @@ inline void relax_cpu() noexcept {
     std::atomic_signal_fence(std::memory_order_seq_cst);
 #endif
 }
-inline int cpu_count() {
-    static const int count = std::max(1L, sysconf(_SC_NPROCESSORS_ONLN));
-    return count;
+inline constexpr int max_workers = CPU58_MAX_TEAM;
+inline int worker_cap() noexcept {
+    return std::clamp<long>(sysconf(_SC_NPROCESSORS_CONF) - 4, 1, max_workers);
 }
-inline int worker_cap() { return std::max(1, cpu_count() - 4); }
-inline constexpr int max_workers = 24;
-inline int target_workers(size_t, int requested, bool fast_only = false) noexcept {
-    if (fast_only) return std::min({requested ? requested : 10, 12, worker_cap()});
-    // Large M5 Ultra kernels also run faster on the 12-worker high-QoS tier.
-    return requested ? std::min(requested, max_workers) : 12;
-}
+struct Last58 {
+    int op = 0, kernel = 0, contract = 0, regime = 0, workers = 0;
+    int64_t wall = -1, pack = -1, scan = -1;
+    uint64_t traffic = 0;
+    const char *reason = nullptr;
+};
+struct alignas(64) ScanSlot { bool unsafe; };
 
-// The owner serializes submissions. Publishing the generation releases the
-// descriptor. Acquiring each completion makes the output stores visible.
+// One producer under Pools::submit. The only shared state read by an idle
+// worker is its own mailbox and the bounded-spin switch.
 class HotPool {
+    static constexpr uint64_t spin_ns = 500000;
     struct alignas(64) Worker {
-        HotPool *pool;
-        int index;
-        pthread_t thread;
-        std::atomic<uint64_t> done{0};
+        HotPool *pool{};
+        int index{};
+        pthread_t thread{};
+        pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+        pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
+        alignas(64) std::atomic<uint64_t> generation{0};
+        std::atomic<bool> parked{false};
+        Task fn{};
+        void *ctx{};
+        int width{};
+        Task dirty{};
+        alignas(64) std::atomic<uint64_t> done{0};
+        uint64_t finish{};
+        ~Worker() {
+            pthread_cond_destroy(&wake);
+            pthread_mutex_destroy(&lock);
+        }
     };
-    Worker workers_[max_workers];
-    alignas(64) std::atomic<uint64_t> generation_{0};
-    alignas(64) std::atomic<bool> hot_{false};
-    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t wake_ = PTHREAD_COND_INITIALIZER;
-    Task fn_ = nullptr;
-    void *ctx_ = nullptr;
-    int active_ = 0;
-    int count_ = 0;
+    std::unique_ptr<Worker[]> slots_;
+    [[maybe_unused]] const CpuIsaProfile &profile_;
+    const int capacity_;
     [[maybe_unused]] const bool fast_;
-    int used_ = 0;
-    std::atomic<int> qos_errors_{0};
-    uint64_t dispatches_ = 0, last_barrier_ns_ = 0;
+    int created_ = 0, active_ = 0;
+    std::atomic<bool> hot_{false};
+    std::atomic<int> pin_errors_{0}, qos_errors_{0};
+    uint64_t generation_ = 0, dispatches_ = 0, barrier_ = 0, skew_ = 0;
+    Task owner_dirty_ = nullptr;
+    inline static thread_local bool executing_ = false;
 
+    struct FpEnvGuard {
+#if defined(__aarch64__)
+        uint64_t saved = 0;
+        bool changed = false;
+        FpEnvGuard() noexcept {
+            constexpr uint64_t kMask = (3ULL << 22) | (1ULL << 24) | (1ULL << 19) | 3ULL;
+            asm volatile("mrs %0, fpcr" : "=r"(saved));
+            if (saved & kMask) {
+                uint64_t clean = saved & ~kMask;
+                asm volatile("msr fpcr, %0" :: "r"(clean));
+                changed = true;
+            }
+        }
+        ~FpEnvGuard() {
+            if (changed) asm volatile("msr fpcr, %0" :: "r"(saved));
+        }
+#elif defined(__x86_64__)
+        uint32_t saved = 0;
+        bool changed = false;
+        FpEnvGuard() noexcept {
+            constexpr uint32_t kMask = 0xe040u;
+            asm volatile("stmxcsr %0" : "=m"(saved));
+            if (saved & kMask) {
+                uint32_t clean = saved & ~kMask;
+                asm volatile("ldmxcsr %0" :: "m"(clean));
+                changed = true;
+            }
+        }
+        ~FpEnvGuard() {
+            if (changed) asm volatile("ldmxcsr %0" :: "m"(saved));
+        }
+#else
+        FpEnvGuard() noexcept = default;
+#endif
+    };
+    static void invoke(Task fn, void *ctx, int id, int width) noexcept {
+        FpEnvGuard fp;
+        executing_ = true;
+        fn(ctx, id, width);
+        executing_ = false;
+    }
+#ifdef __linux__
+    bool pin(int index) noexcept {
+        const int id = profile_.cpu_ids[index];
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        if (id >= 0 && id < CPU_SETSIZE) {
+            CPU_SET(id, &set);
+            if (!pthread_setaffinity_np(pthread_self(), sizeof(set), &set)) return true;
+        }
+        ++pin_errors_;
+        return false;
+    }
+#endif
+    struct OwnerPin {
+#ifdef __linux__
+        HotPool &pool;
+        cpu_set_t saved;
+        bool restore = false;
+        explicit OwnerPin(HotPool &p) noexcept : pool(p) {
+            if (!p.profile_.hard_affinity) return;
+            if (pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved)) ++p.pin_errors_;
+            else restore = p.pin(0);
+        }
+        ~OwnerPin() {
+            if (restore && pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved))
+                ++pool.pin_errors_;
+        }
+#else
+        explicit OwnerPin(HotPool &) noexcept {}
+#endif
+    };
     static void *start(void *p) noexcept {
         auto &w = *static_cast<Worker *>(p);
         w.pool->run(w);
         return nullptr;
     }
     void run(Worker &w) noexcept {
-#ifdef SELKIE_NEON
+#ifdef __APPLE__
         if (pthread_set_qos_class_self_np(fast_ ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_DEFAULT, 0))
             ++qos_errors_;
+#elif defined(__linux__)
+        if (profile_.hard_affinity) pin(w.index);
 #endif
         uint64_t seen = 0;
         for (;;) {
-            if (generation_.load(std::memory_order_acquire) == seen) {
-                pthread_mutex_lock(&lock_);
-                while (generation_.load(std::memory_order_acquire) == seen)
-                    pthread_cond_wait(&wake_, &lock_);
-                pthread_mutex_unlock(&lock_);
+            if (w.generation.load(std::memory_order_acquire) == seen) {
+                pthread_mutex_lock(&w.lock);
+                // The two seq_cst operations pair with publish: either the
+                // producer sees parked or the predicate sees its generation.
+                w.parked.store(true);
+                while (w.generation.load() == seen) pthread_cond_wait(&w.wake, &w.lock);
+                w.parked.store(false);
+                pthread_mutex_unlock(&w.lock);
             }
-            seen = generation_.load(std::memory_order_acquire);
-            if (!fn_) return;
-            const bool active = w.index < active_;
-            if (active) fn_(ctx_, w.index, active_);
+            seen = w.generation.load(std::memory_order_acquire);
+            if (!w.fn) return;
+            invoke(w.fn, w.ctx, w.index, w.width);
+            w.finish = timestamp_ns();
+            const auto end = w.finish + spin_ns;
             w.done.store(seen, std::memory_order_release);
-            if (!active) continue;
-            const uint64_t end = timestamp_ns() + 500000;
             while (hot_.load(std::memory_order_relaxed) &&
-                   generation_.load(std::memory_order_acquire) == seen && timestamp_ns() < end)
+                   w.generation.load(std::memory_order_acquire) == seen && timestamp_ns() < end)
                 relax_cpu();
         }
     }
-    void stop() noexcept {
-        pthread_mutex_lock(&lock_);
-        fn_ = nullptr;
-        generation_.fetch_add(1, std::memory_order_release);
-        pthread_cond_broadcast(&wake_);
-        pthread_mutex_unlock(&lock_);
-        for (int i = 0; i < count_; ++i) pthread_join(workers_[i].thread, nullptr);
-        pthread_cond_destroy(&wake_);
-        pthread_mutex_destroy(&lock_);
+    void publish(Worker &w, Task fn, void *ctx, int width) noexcept {
+        w.fn = fn;
+        w.ctx = ctx;
+        w.width = width;
+        w.generation.store(generation_);
+        if (w.parked.load()) {
+            pthread_mutex_lock(&w.lock);
+            pthread_cond_signal(&w.wake);
+            pthread_mutex_unlock(&w.lock);
+        }
     }
-
+    void wait(Worker &w, uint64_t deadline) noexcept {
+        while (w.done.load(std::memory_order_acquire) != generation_) {
+            if (timestamp_ns() < deadline) relax_cpu();
+            else sched_yield();
+        }
+        w.ctx = nullptr;
+    }
+    void stop() noexcept {
+        park();
+        ++generation_;
+        for (int i = 1; i <= created_; ++i) publish(slots_[i], nullptr, nullptr, 0);
+        for (int i = 1; i <= created_; ++i) pthread_join(slots_[i].thread, nullptr);
+    }
 public:
-    explicit HotPool(bool fast) : fast_(fast) {
-        const int n = std::min(fast ? 12 : max_workers, worker_cap());
-        for (; count_ < n; ++count_) {
-            auto &w = workers_[count_];
+    HotPool(const CpuIsaProfile &profile, int capacity, bool fast)
+        : slots_(capacity > 1 ? new Worker[capacity] : nullptr),
+          profile_(profile), capacity_(capacity), fast_(fast) {
+        for (int i = 1; i < capacity; ++i) {
+            auto &w = slots_[i];
             w.pool = this;
-            w.index = count_;
+            w.index = i;
             if (pthread_create(&w.thread, nullptr, start, &w)) {
                 stop();
                 throw std::runtime_error("could not start CPU workers");
             }
+            ++created_;
         }
     }
     HotPool(const HotPool &) = delete;
-    ~HotPool() { stop(); }
+    ~HotPool() { clear_tiles(); stop(); }
+    static bool busy() noexcept { return executing_; }
     void park() noexcept { hot_.store(false, std::memory_order_release); }
-    void dispatch(Task fn, void *ctx, int requested = 0) noexcept {
-        pthread_mutex_lock(&lock_);
-        fn_ = fn;
-        ctx_ = ctx;
-        active_ = requested ? std::min(requested, count_) : count_;
-        used_ = std::max(used_, active_);
+    int dispatch(Task fn, void *ctx, int requested = 0, Task cleanup = nullptr) noexcept {
+        if (busy()) return C58_EBUSY;
+        if (!fn || requested < 0) return C58_EINVAL;
+        const int width = requested ? std::min(requested, capacity_) : capacity_;
+        active_ = width;
+        if (width == 1) {
+            barrier_ = skew_ = 0;
+            invoke(fn, ctx, 0, 1);
+            // Always clean owner-thread state on the submitting thread itself.
+            if (cleanup) invoke(cleanup, nullptr, 0, 1);
+            return C58_OK;
+        }
+        OwnerPin pin(*this);
+        ++generation_;
         ++dispatches_;
         hot_.store(true, std::memory_order_release);
-        const auto id = generation_.fetch_add(1, std::memory_order_release) + 1;
-        pthread_cond_broadcast(&wake_);
-        pthread_mutex_unlock(&lock_);
-        const auto deadline = timestamp_ns() + 500000;
-        for (int i = 0; i < count_; ++i) {
-            while (workers_[i].done.load(std::memory_order_acquire) != id) {
-                if (timestamp_ns() < deadline) relax_cpu();
-                else sched_yield();
-            }
+        for (int i = 1; i < width; ++i) {
+            if (cleanup) slots_[i].dirty = cleanup;
+            publish(slots_[i], fn, ctx, width);
         }
-        last_barrier_ns_ = timestamp_ns() - (deadline - 500000);
-        ctx_ = nullptr;
+        const auto start = timestamp_ns();
+        invoke(fn, ctx, 0, width);
+        if (cleanup) invoke(cleanup, nullptr, 0, width);
+        uint64_t first = timestamp_ns(), last = first;
+        for (int i = 1; i < width; ++i) {
+            auto &w = slots_[i];
+            wait(w, start + spin_ns);
+            first = std::min(first, w.finish);
+            last = std::max(last, w.finish);
+        }
+        skew_ = last - first;
+        barrier_ = timestamp_ns() - start;
+        return C58_OK;
     }
+    int capacity() const noexcept { return capacity_; }
     int active() const noexcept { return active_; }
     int qos_errors() const noexcept { return qos_errors_; }
+    int pin_errors() const noexcept { return pin_errors_; }
     uint64_t dispatches() const noexcept { return dispatches_; }
-    uint64_t barrier_ns() const noexcept { return last_barrier_ns_; }
+    uint64_t barrier_ns() const noexcept { return barrier_; }
+    uint64_t skew_ns() const noexcept { return skew_; }
+    int parked() const noexcept {
+        int n = 0;
+        for (int i = 1; i <= created_; ++i) n += slots_[i].parked.load();
+        return n;
+    }
     void clear_tiles() noexcept {
-#ifdef SELKIE_SME2
-        if (used_) dispatch(sme_zero, nullptr, used_);
-#endif
-        used_ = 0;
         park();
+        ++generation_;
+        for (int i = 1; i <= created_; ++i)
+            if (slots_[i].dirty) publish(slots_[i], slots_[i].dirty, nullptr, capacity_);
+        for (int i = 1; i <= created_; ++i) {
+            auto &w = slots_[i];
+            if (w.dirty) {
+                wait(w, 0);
+                w.dirty = nullptr;
+            }
+        }
+        owner_dirty_ = nullptr;
     }
 };
 
-// A single submission fence covers both tiers and every episode wipe.
 class Pools {
-    HotPool fast_{true};
-    std::unique_ptr<HotPool> wide_;
-    HotPool *last_ = &fast_;
 public:
     std::mutex &submit;
-    explicit Pools(std::mutex &fence) : submit(fence) {}
+    CpuIsaProfile profile{};
+    Cpu58ProbeInfo probe{};
+    Last58 stats{};
+    ScanSlot flags[max_workers]{};
+private:
+    HotPool local_{profile, 1, true};
+    std::unique_ptr<HotPool> fast_, wide_, benchmark_;
+    HotPool *last_ = &local_;
+    bool full_ = false;
+public:
+    explicit Pools(std::mutex &fence) : submit(fence) {
+        profile.wide_cap = worker_cap();
+        profile.fast_cap = std::min(12u, profile.wide_cap);
+        profile.allowed = std::max(1L, sysconf(_SC_NPROCESSORS_CONF));
+    }
+    int cap(bool full = false) const noexcept {
+        return full ? std::min(CPU58_MAX_TEAM, profile.allowed) : profile.wide_cap;
+    }
+    int target(int requested, bool fast_only, bool full = false) const noexcept {
+        if (fast_only) return std::min(requested ? requested : 10, int(profile.fast_cap));
+        return requested ? std::min(requested, cap(full)) : full ? cap(true) : int(profile.fast_cap);
+    }
     bool wide_allocated() const noexcept { return bool(wide_); }
-    bool using_fast() const noexcept { return last_ == &fast_; }
+    bool using_fast() const noexcept { return last_ == &local_ || last_ == fast_.get(); }
+    bool benchmark_full() const noexcept { return full_; }
     const HotPool &last() const noexcept { return *last_; }
-    HotPool &select(int workers) {
-        if (workers > 12 && !wide_) wide_ = std::make_unique<HotPool>(false);
-        HotPool *next = workers <= 12 ? &fast_ : wide_.get();
+    HotPool &select(int workers, bool full = false) {
+        if (HotPool::busy()) throw std::runtime_error("nested CPU submission");
+        HotPool *next = &local_;
+        if (workers > 1) {
+            const bool fast = !full && workers <= int(profile.fast_cap);
+            auto &tier = full ? benchmark_ : fast ? fast_ : wide_;
+            if (!tier) tier = std::make_unique<HotPool>(profile, fast ? int(profile.fast_cap) : cap(full), fast);
+            next = tier.get();
+        }
         if (next != last_) last_->park();
+        full_ = full;
         last_ = next;
         return *next;
     }
-    void clear_tiles(bool fast_only = false) noexcept {
-        fast_.clear_tiles();
-        if (!fast_only && wide_) wide_->clear_tiles();
+    void clear_tiles(bool = false) noexcept {
+        for (auto tier : {&local_, fast_.get(), wide_.get(), benchmark_.get()})
+            if (tier) tier->clear_tiles();
     }
 };

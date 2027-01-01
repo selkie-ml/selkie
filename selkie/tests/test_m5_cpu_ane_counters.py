@@ -82,11 +82,16 @@ def _toc_with_tables(schemas):
 
 def test_worker_tiers():
     ext = load_cpu_sme_ext()
-    cap = ext.device_info()["max_spin_workers"]
+    info = ext.device_info()
+    fast = info["profile58"]["fast_cap"]
+    wide = info["profile58"]["wide_cap"]
+    assert info["fast_tier_workers"] == fast
+    assert info["wide_tier_workers"] == wide
+    assert info["max_spin_workers"] == wide
     for size in (0, (2 << 20) - 1, 2 << 20, 8 << 20, 32 << 20):
-        assert ext.worker_count(size, 0) == min(12, cap)
-        for requested in (1, 12, 13, 24, 32):
-            assert ext.worker_count(size, requested) == min(requested, 24, cap)
+        assert ext.worker_count(size, 0) == fast
+        for requested in (1, 12, 13, 24, 32, wide, wide + 1):
+            assert ext.worker_count(size, requested) == min(requested, wide)
 
 
 @pytest.mark.parametrize("length", [1, 7, 8, 9, 31, 32, 33, 63, 64, 73])

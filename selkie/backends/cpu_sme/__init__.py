@@ -1,9 +1,9 @@
 """CPU-only Selkie backend. Importing this package does not build the extension."""
 from .build_ext import available, device_info, load_cpu_sme_ext, sme2_available
-from .runner import CpuSmeRunner, EpisodeArena
+from .runner import Contract58, CpuSmeRunner, EpisodeArena
 from .probe_driver import CpuSmeProbeDriver
 
-__all__ = ("emit_custom_op", "CpuSmeRunner", "CpuSmeProbeDriver", "EpisodeArena", "available", "device_info",
+__all__ = ("Contract58", "emit_custom_op", "CpuSmeRunner", "CpuSmeProbeDriver", "EpisodeArena", "available", "device_info",
            "load_cpu_sme_ext", "sme2_available")
 
 

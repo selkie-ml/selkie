@@ -10,6 +10,8 @@ from numbers import Real
 import os
 from pathlib import Path
 import re
+import resource
+import sys
 import stat
 import subprocess
 import tempfile
@@ -69,8 +71,16 @@ def measure_with_rusage(fn: Callable[[], _T], runner: _Runner | None = None) -> 
         from .runner import CpuSmeRunner
         runner = CpuSmeRunner()
     before = runner.rusage_snapshot()
+    linux = sys.platform.startswith("linux") and not before.get("supported")
+    if linux:
+        start = resource.getrusage(resource.RUSAGE_SELF)
     result = fn()
-    return result, rusage_delta(before, runner.rusage_snapshot())
+    delta = rusage_delta(before, runner.rusage_snapshot())
+    if linux:
+        end = resource.getrusage(resource.RUSAGE_SELF)
+        delta.update(d_user_ns=round((end.ru_utime-start.ru_utime)*1e9),
+                     d_system_ns=round((end.ru_stime-start.ru_stime)*1e9))
+    return result, delta
 
 
 def _xml(xml: str) -> ET.Element:
@@ -238,7 +248,8 @@ def normalize_cpu_sme_record(
                                if isinstance(k, str) and k.strip()}
     metrics.update({"cpu_sme.wall_us": wall_us, "cpu_sme.workers": workers})
     if rusage:
-        for key in ("ipc", "d_cycles", "d_instructions", "freq_ghz", "d_cntvct_ns"):
+        for key in ("ipc", "d_cycles", "d_instructions", "freq_ghz", "d_cntvct_ns",
+                    "d_user_ns", "d_system_ns", "d_wall_ns"):
             metrics["cpu_sme." + key.removeprefix("d_")] = rusage.get(key)
     if xctrace:
         for key in ("super_core_pct", "perf_core_pct"):

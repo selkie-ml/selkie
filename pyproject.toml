@@ -64,6 +64,7 @@ selkie = [
     "**/*.cu",
     "**/*.cuh",
     "**/*.hip",
+    "**/*.S",
 ]
 
 [tool.pytest.ini_options]

@@ -54,7 +54,7 @@ auto operand(const void* base, size_t i) {
     else if constexpr (Kind == 1) return static_cast<const float*>(base)[i];
     else {
         uint16_t bits = static_cast<const uint16_t*>(base)[i];
-        if constexpr (Kind == 4) return half_value(bits);
+        if constexpr (Kind == 4 || Kind == 5) return half_value(bits);
         return std::bit_cast<float>(uint32_t(bits) << 16);
     }
 }
@@ -62,10 +62,10 @@ auto operand(const void* base, size_t i) {
 template<int Kind>
 void matmul(const Gemm& g, int tid, int workers) {
     using Sum = std::conditional_t<Kind == 2, int32_t, float>;
-    constexpr size_t step = Kind == 0 ? 2 : Kind == 2 ? 4 : 1;
+    constexpr size_t step = Kind == 0 || Kind == 5 ? 2 : Kind == 2 ? 4 : 1;
     const size_t stride = ((g.k + step - 1) / step) * 32 * step;
     const size_t panels = (g.n + 31) / 32;
-    const size_t tile = Kind >= 3 ? g.k : 256;
+    const size_t tile = Kind == 3 || Kind == 4 || g.full_k ? g.k : 256;
     for (size_t t = tid; t < g.m * panels; t += workers) {
         size_t row = t / panels, col = t % panels * 32;
         const size_t a = row / 32 * stride + row % 32 * step;
@@ -168,6 +168,7 @@ void portable_gemm(void* ctx, int tid, int workers) noexcept {
         case 2: return matmul<2>(g, tid, workers);
         case 3: return matmul<3>(g, tid, workers);
         case 4: return matmul<4>(g, tid, workers);
+        case 5: return matmul<5>(g, tid, workers);
     }
 }
 
@@ -244,4 +245,13 @@ void portable_vector(void* ctx, int tid, int workers) noexcept {
         float rms = v.kind == 0 ? std::sqrt(rms_sum_squares(v.x + base, d) / d + v.p) : 1;
         vector_suffix(v, base, 0, rms);
     }
+}
+
+float parameter58(const void *p, size_t i, char format) noexcept {
+    return parameter(p, i, format);
+}
+void portable_range58(Moe &m, size_t route, size_t begin, size_t end) noexcept {
+    const auto expert = m.expert(route);
+    for (size_t n = begin; n < end; ++n)
+        m.out[route*m.n+n] = project(m, route/m.top, expert, n);
 }
