@@ -475,6 +475,22 @@ class Driver:
     def write(self, dst: int, src: int, size: int):
         _check(self.lib.cuMemcpyHtoDAsync_v2, _P(dst), _P(src), _Z(size), self.stream)
 
+    def launch_grid(self, name: str, grid: tuple, block: tuple, pointers: tuple,
+                    dims: tuple = (), dynamic_smem: int = 0):
+        def xyz(shape):
+            if (not isinstance(shape, tuple) or not 1 <= len(shape) <= 3
+                    or any(type(n) is not int or not 0 < n < 2**31 for n in shape)):
+                raise ValueError("invalid CUDA launch dimensions")
+            return shape + (1,) * (3 - len(shape))
+
+        grid, block = xyz(grid), xyz(block)
+        if max(grid[1:]) > 65535 or type(dynamic_smem) is not int or not 0 <= dynamic_smem < 2**32:
+            raise ValueError("invalid CUDA grid or shared memory size")
+        args = [_P(p) for p in pointers] + [ct.c_float(v) if isinstance(v, float) else ct.c_int(v) for v in dims]
+        params = (_P * len(args))(*(ct.addressof(x) for x in args))
+        _check(self.lib.cuLaunchKernel, self.functions[name], *grid, *block, dynamic_smem,
+               self.stream, params, None)
+
     def read(self, dst: int, src: int, size: int):
         _check(self.lib.cuMemcpyDtoHAsync_v2, _P(dst), _P(src), _Z(size), self.stream)
         self.sync()
@@ -993,7 +1009,9 @@ class Episode:
     def __init__(self, driver: Driver, cfg: _Decoder, weights: dict[str, int], capacity: int,
                  prompt_len: int, vocab: int, *, fast_path=None, awq_mode=None, kv_splits=1,
                  batch_size=1, kernel_profile=None, moe_b4_mode="mma",
-                 attn_splits_override: dict[int, int] | None = None):
+                 attn_splits_override: dict[int, int] | None = None,
+                 prefix_workspace: dict[str, int] | None = None, prefix_runtime=None):
+        self.prefix_runtime = prefix_runtime
         if kv_splits not in (1, 2, 4):
             raise ValueError("expected 1, 2 or 4 KV splits")
         # Legacy drivers expose only the Pass 3 entry points. A loaded module
@@ -1087,8 +1105,14 @@ class Episode:
             pure_moe.workspace(self, sizes, moe_b4_mode)
         elif self.fast_path and self.awq_mode == "mma" and self.profile.direct_mma and batch_size > 1:
             self._ensure_direct_mma()
+        if prefix_workspace is not None:
+            sizes.update(cache=0, parts=0)
+            sizes.update(prefix_workspace)
         self.size = sum(_ceil(size, 256)*256 for size in sizes.values())
         self.host_size = max(8 + prompt_len*4, 8*batch_size, sizes["logits"])
+        if prefix_workspace is not None:
+            self.host_size = max(self.host_size, sizes["slot"] + sizes.get("prefix_ctrl", 0),
+                                 sizes["token"], sizes.get("prefix_commit_idx", 0))
         with ExitStack() as stack:
             self._device_stack = stack.enter_context(ExitStack())
             self._host_stack = stack.enter_context(ExitStack())
@@ -1403,29 +1427,32 @@ class Episode:
                 pure_moe.stage_attention(self, i)
             norm(layer+"input_layernorm")
             project("qkv", attn, ("q", "k", "v"), y, b["q"], qdim, d)
-            keys = b["cache"] + (2*i*self.batch_size+seq)*self.stride
-            values = keys + self.batch_size*self.stride
-            op("qknorm_rope_kv_append", batch*(h+kv), 16,
-               (b["q"], b["k"], b["v"], keys, values, b["angles"], slot,
-                w.get(attn+"q_norm.weight"), w.get(attn+"k_norm.weight")), (h, kv, self.capacity, c.eps))
-            if c.moe_experts:
-                pure_moe.attention(self, batch, keys, values, slot)
+            if self.prefix_runtime is not None:
+                self.prefix_runtime.record_layer(self, i, batch)
             else:
-                if plan:
-                    splits = self.attention_splits if plan.use_double_buf_gqa else self.fast_splits
-                    attn_name, _, attn_threads = plan.attention(h, kv)
-                    attn_heads = kv if plan.use_double_buf_gqa else h
-                    launch = (attn_name, batch*attn_heads*splits, attn_threads)
+                keys = b["cache"] + (2*i*self.batch_size+seq)*self.stride
+                values = keys + self.batch_size*self.stride
+                op("qknorm_rope_kv_append", batch*(h+kv), 16,
+                   (b["q"], b["k"], b["v"], keys, values, b["angles"], slot,
+                    w.get(attn+"q_norm.weight"), w.get(attn+"k_norm.weight")), (h, kv, self.capacity, c.eps))
+                if c.moe_experts:
+                    pure_moe.attention(self, batch, keys, values, slot)
                 else:
-                    splits = self.fast_splits
-                    grouped = batch > 1 and self.profile.grouped_attn and h % kv == 0 and h > kv
-                    heads = kv*_ceil(h//kv, 4) if grouped else h
-                    launch = ("attention_decode_grouped" if grouped else "attention_decode_fast",
-                              batch*heads*splits, pure_decode.GROUPED_THREADS if grouped else 256)
-                op(*launch,
-                   (b["q"], keys, values, slot, b["context"], b["parts"]), (h, kv, self.capacity, splits))
-                if splits > 1:
-                    op("merge_fast", batch*h, 16, (b["parts"], slot, b["context"]), (h, splits))
+                    if plan:
+                        splits = self.attention_splits if plan.use_double_buf_gqa else self.fast_splits
+                        attn_name, _, attn_threads = plan.attention(h, kv)
+                        attn_heads = kv if plan.use_double_buf_gqa else h
+                        launch = (attn_name, batch*attn_heads*splits, attn_threads)
+                    else:
+                        splits = self.fast_splits
+                        grouped = batch > 1 and self.profile.grouped_attn and h % kv == 0 and h > kv
+                        heads = kv*_ceil(h//kv, 4) if grouped else h
+                        launch = ("attention_decode_grouped" if grouped else "attention_decode_fast",
+                                  batch*heads*splits, pure_decode.GROUPED_THREADS if grouped else 256)
+                    op(*launch,
+                       (b["q"], keys, values, slot, b["context"], b["parts"]), (h, kv, self.capacity, splits))
+                    if splits > 1:
+                        op("merge_fast", batch*h, 16, (b["parts"], slot, b["context"]), (h, splits))
             project("residual", attn, ("o",), b["context"], x, d, qdim)
             norm(layer+"post_attention_layernorm")
             if c.moe_experts:

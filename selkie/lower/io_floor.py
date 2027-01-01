@@ -17,7 +17,7 @@ __all__ = (
     "IOAccounting", "IOAccess", "ClassicalGemm", "QuantizedGemm", "IOFloor", "RematIOFloor",
     "dram_cut_fast_memory_bytes", "packed_weight_bytes", "hk_gemm_bytes",
     "hk_gemm_heterogeneous_bytes", "quantized_gemm_io_floor", "attention_io_floor",
-    "moe_io_floor", "elementwise_chain_io_floor", "remat_knapsack_io_floor",
+    "tree_attention_io_floor", "moe_io_floor", "elementwise_chain_io_floor", "remat_knapsack_io_floor",
     "compute_io_floor", "account_io",
 )
 
@@ -266,6 +266,10 @@ def attention_io_floor(
     cache: Literal["expanded", "latent"] = "expanded", d_latent: int = 0,
     d_rope: int = 0, d_nope: int = 0, w_uk_bytes: int = 0, w_uv_bytes: int = 0,
     tier: str = "dram", certified: bool = False,
+    shared_prefix_len: int = 0,
+    radix_edges: Sequence[tuple[int, int, tuple[int, ...]]] | None = None,
+    tree_ancestor_masks: Sequence[int] | None = None,
+    shared_kv_commit_len: int = 0,
 ) -> IOFloor:
     """Causal attention over expanded GQA or a shared MLA latent cache.
 
@@ -274,11 +278,21 @@ def attention_io_floor(
     Take the cheaper capacity bound to allow either implementation.
     Windowed attention and memories too small for a complete row pair
     can stream channels outside this tiling model.
+
+    shared_prefix_len aliases past rows. shared_kv_commit_len counts new
+    rows committed once across streams. Each radix edge owns a separate
+    interval and lists the depths of its descendant queries. Edges cover
+    all keys except candidates explicitly described by stream-local masks.
+    Masks use consecutive positions and can describe one template or the
+    whole batch. Use tree_attention_io_floor for ragged or tied positions.
     """
     _counts(batch, query_len, past_len, d_latent, d_rope, d_nope, w_uk_bytes, w_uv_bytes)
     _counts(n_q_heads, n_kv_heads, head_dim_k, head_dim_v, fast_memory_bytes, minimum=1)
     if type(kv_commit) is not bool:
         raise ValueError("expected a boolean KV commit flag")
+    _counts(shared_prefix_len, shared_kv_commit_len)
+    if shared_prefix_len > past_len or shared_kv_commit_len > query_len:
+        raise ValueError("shared rows exceed the corresponding extent")
     q, kv, o, p = map(_rate, (q_bytes, kv_bytes, o_bytes, p_bytes))
 
     # A rising arithmetic progression followed by a constant-width tail.
@@ -288,12 +302,56 @@ def attention_io_floor(
         _counts(window_size, minimum=1)
         distinct = min(distinct, window_size + query_len - 1)
         rising = min(query_len, max(0, window_size - past_len))
+    irregular = radix_edges is not None or tree_ancestor_masks is not None
     if distinct_kv_len is not None:
         _counts(distinct_kv_len)
-        distinct = distinct_kv_len
+        if not shared_prefix_len and not irregular:
+            distinct = distinct_kv_len
     pairs = rising * past_len + rising * (rising + 1) // 2
     pairs += (query_len - rising) * (window_size or 0)
     pairs *= batch * n_q_heads
+    n_kv = batch * distinct
+    if shared_prefix_len or irregular:
+        left = max(0, past_len + 1 - window_size) if window_size is not None else 0
+        shared = max(0, shared_prefix_len - left)
+        n_kv = batch * (past_len - left) - (batch - 1) * shared if batch and query_len else 0
+        if radix_edges is not None:
+            n_kv = pairs = 0
+            for lo, hi, depths in radix_edges:
+                _counts(lo, hi, *depths)
+                if lo >= hi or (depths and (not batch or not query_len)):
+                    raise ValueError("invalid radix edge")
+                end = lo
+                for depth in sorted(depths):
+                    start = max(lo, depth + 1 - window_size) if window_size is not None else lo
+                    stop = min(hi, depth + 1)
+                    n_kv += max(0, stop - max(end, start))
+                    pairs += n_q_heads * max(0, stop - start)
+                    end = max(end, stop)
+        elif tree_ancestor_masks is not None:
+            pairs = batch * n_q_heads * sum(
+                past_len if window_size is None else min(past_len, max(0, window_size - i - 1))
+                for i in range(query_len))
+        else:
+            n_kv += batch * query_len
+        if tree_ancestor_masks is not None:
+            masks = tree_ancestor_masks
+            if len(masks) not in (query_len, batch * query_len):
+                raise ValueError("invalid candidate mask count")
+            for b in range(batch):
+                union = 0
+                for i in range(query_len):
+                    mask = masks[i if len(masks) == query_len else b * query_len + i]
+                    _counts(mask)
+                    if mask.bit_length() > i + 1:
+                        raise ValueError("noncausal candidate mask")
+                    if window_size is not None:
+                        mask &= -1 << max(0, i + 1 - window_size)
+                    union |= mask
+                    pairs += n_q_heads * mask.bit_count()
+                n_kv += union.bit_count()
+        if distinct_kv_len is not None and distinct_kv_len != n_kv:
+            raise ValueError("distinct_kv_len disagrees with the physical union")
 
     if cache == "expanded":
         q_width = head_dim_k
@@ -311,20 +369,22 @@ def attention_io_floor(
 
     rows = batch * n_q_heads * query_len
     kv_row = kv_width * kv
-    read = ceil(rows * q_width * q) + ceil(batch * distinct * kv_heads * kv_row) + weights
+    read = ceil(rows * q_width * q) + ceil(n_kv * kv_heads * kv_row) + weights
     write = ceil(rows * head_dim_v * o)
     if kv_commit:
-        write += ceil(batch * query_len * kv_heads * kv_row)
+        commits = batch * query_len - max(0, batch - 1) * shared_kv_commit_len
+        write += ceil(commits * kv_heads * kv_row)
 
     fast = fast_memory_bytes
     qo_row = q_width * q + head_dim_v * o
     model = "sound_lower_bound" if certified else f"attention_{cache}:v1"
-    if certified and (window_size is not None or fast < qo_row + kv_row):
+    if certified and (shared_prefix_len or irregular or window_size is not None or fast < qo_row + kv_row):
         return _floor(read, write, None, model, tier, certified, fast)
     flash = max(0, ceil(pairs * qo_row * kv_row / (2 * fast)) - 2 * fast)
     # Dense materialization computes QK and PV over the distinct key set.
-    qk = _heterogeneous_hk(rows * distinct * q_width, q, kv, p, fast)
-    pv = _heterogeneous_hk(rows * distinct * head_dim_v, p, kv, o, fast)
+    work = pairs if irregular else rows * distinct
+    qk = _heterogeneous_hk(work * q_width, q, kv, p, fast)
+    pv = _heterogeneous_hk(work * head_dim_v, p, kv, o, fast)
     materialized = 2 * ceil(pairs * p) + qk + pv
     return _floor(read, write, min(flash, materialized), model, tier, certified, fast)
 
@@ -340,6 +400,53 @@ def expected_active_experts(tokens: int, num_experts: int, top_k: int) -> float:
     if top_k == num_experts:
         return float(num_experts)
     return -num_experts * expm1(tokens * log1p(-top_k / num_experts))
+
+
+def tree_attention_io_floor(plan, ctrl=None, *, fast_memory_bytes: int, q_bytes: float = 2.0,
+                            kv_bytes: float = 2.0, o_bytes: float = 2.0, p_bytes: float = 2.0,
+                            kv_commit: bool = False, tier: str = "dram",
+                            certified: bool = False) -> IOFloor:
+    """Count live queries and their physical KV union without expanding long prefixes."""
+    _counts(fast_memory_bytes, minimum=1)
+    if type(kv_commit) is not bool:
+        raise ValueError("expected a boolean KV commit flag")
+    q, kv, o, p = map(_rate, (q_bytes, kv_bytes, o_bytes, p_bytes))
+    h, d, fast = plan.n_heads, plan.head_dim, fast_memory_bytes
+    committed = [0] * plan.batch_size
+    candidates = [0] * plan.batch_size
+    # All queries in a stream share the same prefix and committed endpoints.
+    # Their interval union is the longest visible tail at each endpoint.
+    prefixes = [(0, 0)] * plan.batch_size
+    live = pairs = 0
+    for b, lo, hi, count, mask in plan.visible_rows(ctrl):
+        live += 1
+        pairs += h * (hi - lo + count + mask.bit_count())
+        committed[b] = max(committed[b], count)
+        candidates[b] |= mask
+        if hi - lo > prefixes[b][1] - prefixes[b][0]:
+            prefixes[b] = lo, hi
+    if plan.bands:
+        spans = (IOAccess("band", index, max(lo, band.lo), min(hi, band.hi), "read")
+                 for index, band in enumerate(plan.bands)
+                 for lo, hi in prefixes[band.first_stream:band.stop_stream]
+                 if lo < band.hi and hi > band.lo)
+    else:
+        spans = (IOAccess("prefix", 0, lo, hi, "read") for lo, hi in prefixes)
+    # One unit per row until the union is complete, including fractional KV sizes.
+    prefix = compute_io_floor(tuple(spans), fast_memory_bytes=fast).compulsory_read_bytes
+    n_kv = prefix + sum(committed) + sum(mask.bit_count() for mask in candidates)
+    kv_row = 2 * d * kv
+    read = ceil(live * h * d * q) + ceil(n_kv * plan.kv_heads * kv_row)
+    write = ceil(live * h * d * o)
+    if kv_commit:
+        write += ceil(live * plan.kv_heads * kv_row)
+    if certified:
+        return _floor(read, write, None, "sound_lower_bound", tier, certified, fast)
+    flash = max(0, ceil(pairs * d * (q + o) * kv_row / (2 * fast)) - 2 * fast)
+    qk = _heterogeneous_hk(pairs * d, q, kv, p, fast)
+    pv = _heterogeneous_hk(pairs * d, p, kv, o, fast)
+    return _floor(read, write, min(flash, 2 * ceil(pairs * p) + qk + pv),
+                  "attention_tree:v1", tier, certified, fast)
 
 
 def moe_io_floor(

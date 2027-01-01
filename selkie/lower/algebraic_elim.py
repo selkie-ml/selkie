@@ -4,6 +4,7 @@ Costs describe one invocation. Numerical receipts refer to the supplied bindings
 An analytical schedule alone never authorizes a floating-point reassociation.
 """
 from dataclasses import dataclass, replace
+from typing import Literal
 
 import numpy as np
 
@@ -570,3 +571,81 @@ def lower_elimination(region, cert, *, capabilities=frozenset(), policy=None,
 def lower_mla_absorption(region, cert, *, capabilities=frozenset(), policy=None):
     ir = lower_elimination(region, cert, capabilities=capabilities, policy=policy)
     return AbsorbedMLA(region, cert, policy) if ir is not None and cert.rule == "A.mla" else None
+
+
+@dataclass(frozen=True, slots=True)
+class SharedPrefixRegion:
+    """A common history with private tails, or a forest of candidate projections."""
+    shared_prefix_streams: int
+    prefix_len: int
+    suffix_lens: tuple[int, ...]
+    n_heads: int
+    kv_heads: int
+    head_dim: int
+    elem_bytes: int = 2
+    kind: Literal["decode", "radix_prefill", "tree"] = "decode"
+    parents: tuple[int, ...] = ()
+    experts: int = 0
+    top_k: int = 0
+    op_id: str = "shared_prefix"
+
+    def __post_init__(self):
+        require(self.kind in ("decode", "radix_prefill", "tree")
+                and isinstance(self.op_id, str) and self.op_id, "invalid prefix region")
+        require(all(type(x) is int and x > 0 for x in (self.shared_prefix_streams,
+                self.n_heads, self.kv_heads, self.head_dim, self.elem_bytes))
+                and self.n_heads % self.kv_heads == 0, "invalid prefix geometry")
+        require(type(self.suffix_lens) is tuple and type(self.parents) is tuple
+                and (len(self.suffix_lens) == self.shared_prefix_streams
+                     or (self.kind == "tree" and not self.suffix_lens))
+                and all(type(x) is int and x >= 0 for x in (
+                    self.prefix_len, self.experts, self.top_k, *self.suffix_lens))
+                and self.top_k <= self.experts and bool(self.top_k) == bool(self.experts),
+                "invalid prefix lengths or expert selection")
+        require(bool(self.parents) == (self.kind == "tree")
+                and all(type(p) is int and -1 <= p < i for i, p in enumerate(self.parents)),
+                "expected topologically ordered tree parents")
+
+
+@dataclass(frozen=True, slots=True)
+class PrefixFactoringPlan:
+    region: SharedPrefixRegion
+    logical_tokens: int
+    distinct_tokens: int
+    logical_pairs: int
+    distinct_pairs: int
+    kv_write_bytes_saved: int
+    projection_flops_saved: int
+
+
+def plan_prefix_factoring(region: SharedPrefixRegion, *,
+                          projection_flops_per_token: int) -> PrefixFactoringPlan:
+    """Count per-layer projection and commit savings. Pair counts are per query head."""
+    require(isinstance(region, SharedPrefixRegion) and type(projection_flops_per_token) is int
+            and projection_flops_per_token >= 0, "invalid prefix projection cost")
+
+    def triangular(n):
+        return n * (n + 1) // 2
+
+    if region.kind == "tree":
+        depths = []
+        internal = set(region.parents)
+        for parent in region.parents:
+            depths.append(1 if parent < 0 else depths[parent] + 1)
+        paths = [depth for i, depth in enumerate(depths) if i not in internal]
+        logical, distinct = sum(paths), len(depths)
+        pairs, unique_pairs = sum(map(triangular, paths)), sum(depths)
+    else:
+        prefix, tails = region.prefix_len, region.suffix_lens
+        logical = region.shared_prefix_streams * prefix + sum(tails)
+        distinct = prefix + sum(tails)
+        # Decode evaluates one query per stream, including its current KV in the tail.
+        pairs = unique_pairs = logical
+        if region.kind == "radix_prefill":
+            pairs = sum(triangular(prefix + u) for u in tails)
+            unique_pairs = triangular(prefix) + sum(prefix * u + triangular(u) for u in tails)
+    saved = logical - distinct
+    row_bytes = 2 * region.kv_heads * region.head_dim * region.elem_bytes
+    return PrefixFactoringPlan(region, logical, distinct, pairs, unique_pairs,
+                               0 if region.kind == "decode" else saved * row_bytes,
+                               saved * projection_flops_per_token)

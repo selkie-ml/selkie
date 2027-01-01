@@ -1,4 +1,4 @@
-"""Offline two-level KV cascade planning and NumPy attention references.
+"""Offline KV cascade planning and NumPy attention references.
 
 Pass 2 consumes the entire tree in one CTA. Only the cascade writes FP32
 prefix states in Pass 0, pays a device barrier and merges in Pass 1.
@@ -8,10 +8,11 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import math
+import struct
 from typing import Literal
 
 import numpy as np
@@ -23,9 +24,12 @@ from .fusion_cost import FusionCostProfile
 SINGLE_CTA_TREE = "single_cta_tree"
 TWO_STAGE_CASCADE = "two_stage_cascade"
 FLAT_FALLBACK = "flat_fallback"
-MAX_TREE_DEPTH = 2
-MAX_BUCKET_M = 16
-MAX_SPLITS = 32
+MAX_TREE_DEPTH = 8
+MAX_BUCKET_M = 32
+MAX_SPLITS = 64
+LEGACY_MAX_BUCKET_M = 16
+LEGACY_MAX_SPLITS = 32
+PHYSICAL_CASCADE_PASSES = 2
 
 
 def _uint(x):
@@ -64,7 +68,7 @@ class PrefixTreeControlIO:
             require(count <= M, "active_m exceeds bucket_m")
             for m in range(M):
                 bits = self.tree_mask[b*M + m]
-                require(bits < 2**32, "tree_mask exceeds uint32")
+                require(bits < 2**64, "tree_mask exceeds uint64")
                 require(bits < (1 << (m+1)) if m < count else bits == 0,
                         "future or inactive candidate bit")
 
@@ -102,6 +106,13 @@ class CascadePlatformProfile:
     barrier_low_us: float
     barrier_high_us: float
     compaction_us: float = 0.0
+    simt_fp32_tflops: float | None = None
+    bf16_tc_tflops: float | None = None
+    fp16_tc_tflops: float | None = None
+    l2_bytes: int | None = None
+    target_ctas_per_cu: int = 2
+    max_ctas_per_cu: int = 4
+    l2_spill_fraction: float = 0.6
 
     def __post_init__(self):
         require(type(self.name) is str and self.name and _positive(self.n_cu)
@@ -109,22 +120,42 @@ class CascadePlatformProfile:
                                       self.barrier_high_us, self.compaction_us)))
                 and min(self.dram_read_gbs, self.l2_gbs) > 0 and self.compaction_us >= 0
                 and 0 <= self.barrier_low_us <= self.barrier_high_us, "invalid cascade profile")
+        for rate in (self.simt_fp32_tflops, self.bf16_tc_tflops, self.fp16_tc_tflops):
+            require(rate is None or (_finite(rate) and rate > 0), "invalid compute rate")
+        require((self.l2_bytes is None or _positive(self.l2_bytes))
+                and _positive(self.target_ctas_per_cu, self.max_ctas_per_cu)
+                and _finite(self.l2_spill_fraction) and 0 < self.l2_spill_fraction <= 1,
+                "invalid residency or cache budget")
 
     @classmethod
     def from_fusion_cost_profile(cls, profile: FusionCostProfile, *,
                                  barrier_low_us=None, barrier_high_us=None):
         raw = profile.raw_barrier_us
+        rates = dict(profile.matrix_tops_by_dtype)
+        # Fusion pricing uses the short projection burst rate on L4.
+        bf16 = (L4_SM89.bf16_tc_tflops if profile.sku in ("l4_24gb_sm89", L4_SM89.name)
+                else rates.get("bf16"))
         return cls(profile.sku, profile.n_cores, profile.dram_read_gbs, profile.l2_gbs,
                    raw if barrier_low_us is None else barrier_low_us,
-                   raw if barrier_high_us is None else barrier_high_us)
+                   raw if barrier_high_us is None else barrier_high_us,
+                   simt_fp32_tflops=profile.vector_tflops or None, bf16_tc_tflops=bf16,
+                   fp16_tc_tflops=rates.get("fp16"), l2_bytes=profile.l2_bytes or None)
 
 
 M5U_80C = CascadePlatformProfile("m5u_80c", 80, 1017.82, 2200., 4.1, 6.4, 2.5)
 MI300X = CascadePlatformProfile("mi300x", 304, 4524.8665, 13877.889, 5., 7., 2.)
-B300_MIG1G = CascadePlatformProfile("b300_mig1g", 18, 800.7453, 1933.4529, 2., 2., 1.5)
+B300_MIG1G = CascadePlatformProfile("b300_mig1g", 18, 800.7453, 1933.4529, 2., 2., 1.5,
+                                    8.651617025942144, 239.76482410697835, 238.39739407639266,
+                                    15_859_712)
+B300_FULL = CascadePlatformProfile("b300_288gb_sm103", 148, 6800., 17000., .65, .65,
+                                   simt_fp32_tflops=80., bf16_tc_tflops=1575.,
+                                   fp16_tc_tflops=1600., l2_bytes=134_217_728)
 # The 58-CU profile uses serial_drain_us for the RAW barrier.
-L4_SM89 = CascadePlatformProfile("l4_sm89", 58, 270., 1900., 1.4, 1.4)
-PLATFORM_PROFILES = {p.name: p for p in (M5U_80C, MI300X, B300_MIG1G, L4_SM89)}
+L4_SM89 = CascadePlatformProfile("l4_sm89", 58, 270., 1900., 1.4, 1.4,
+                                 simt_fp32_tflops=27., bf16_tc_tflops=108.,
+                                 fp16_tc_tflops=108., l2_bytes=50_331_648)
+PLATFORM_PROFILES = {p.name: p for p in (M5U_80C, MI300X, B300_MIG1G, B300_FULL, L4_SM89)}
+PLATFORM_PROFILES.update(b300_mig1g_sm103=B300_MIG1G, l4_24gb_sm89=L4_SM89)
 Profile = CascadePlatformProfile | FusionCostProfile | str
 
 
@@ -219,6 +250,33 @@ def effective_prefix_len(prefix_len, suffix_len, window=None, canon_lo=0):
 
 
 @dataclass(frozen=True, slots=True)
+class PrefixBand:
+    first_stream: int
+    stop_stream: int
+    lo: int
+    hi: int
+    level: int
+
+
+@dataclass(frozen=True, slots=True)
+class CascadePolicy:
+    kernel_path: Literal["simt", "bf16_tc", "fp16_tc"]
+    workload: Literal["decode", "verify", "radix"]
+    requested_splits: int = MAX_SPLITS
+    min_keys_per_split: int = 64
+    workspace_limit_bytes: int | None = None
+    allow_occupancy_only: bool = True
+
+    def __post_init__(self):
+        require(self.kernel_path in ("simt", "bf16_tc", "fp16_tc")
+                and self.workload in ("decode", "verify", "radix")
+                and _positive(self.requested_splits, self.min_keys_per_split)
+                and self.requested_splits <= MAX_SPLITS
+                and (self.workspace_limit_bytes is None or _uint(self.workspace_limit_bytes))
+                and type(self.allow_occupancy_only) is bool, "invalid cascade policy")
+
+
+@dataclass(frozen=True, slots=True)
 class PrefixTreePlan:
     parents: tuple[int, ...]
     streams: tuple[int, ...]
@@ -246,10 +304,79 @@ class PrefixTreePlan:
     control_io: PrefixTreeControlIO | None = None
     reason: str = ""
     n_cu: int = 0
+    abi_version: int = 2
+    cascade_levels: int = 2
+    physical_passes: int = PHYSICAL_CASCADE_PASSES
+    bands: tuple[PrefixBand, ...] = ()
+    policy: CascadePolicy | None = None
 
     @property
     def pass0_skipped(self):
         return self.mode != TWO_STAGE_CASCADE
+
+    @property
+    def prefix_partial_bytes(self):
+        if self.pass0_skipped:
+            return 0
+        return _partial_bytes(self, self.splits, self.head_dim)
+
+    def visible_rows(self, ctrl: PrefixTreeControlIO | None = None):
+        """Expose verified per-query intervals and candidate bits for I/O accounting."""
+        verify(self)
+        return _visible_rows(self, ctrl)
+
+    @property
+    def prefix_tile_table(self) -> tuple[tuple[int, int, int], ...]:
+        """Map a banded grid's z index to (partial level, band index, local tile)."""
+        return tuple((band.level, index, tile) for index, band in enumerate(self.bands)
+                     for tile in range(_band_tiles(self, band)))
+
+
+def _partial_bytes(plan, splits, width):
+    return (4 * max(1, plan.cascade_levels - 1) * splits * plan.batch_size
+            * plan.bucket_m * plan.n_heads * (width + 2))
+
+
+def _validate_bands(bands, levels, batch, prefix):
+    require(type(bands) is tuple and (levels <= 2 or bands), "missing prefix bands")
+    if not bands:
+        return
+    by_stream = [[] for _ in range(batch)]
+    for band in bands:
+        require(isinstance(band, PrefixBand) and all(map(_uint, (
+            band.first_stream, band.stop_stream, band.lo, band.hi, band.level)))
+            and band.first_stream < band.stop_stream <= batch and band.lo < band.hi <= prefix
+            and band.level < levels - 1, "invalid prefix band")
+        for b in range(band.first_stream, band.stop_stream):
+            by_stream[b].append(band)
+    for path in by_stream:
+        prev = PrefixBand(0, batch, 0, 0, -1)
+        for band in sorted(path, key=lambda x: x.level):
+            require(prev.level < band.level and prev.hi == band.lo
+                    and prev.first_stream <= band.first_stream and band.stop_stream <= prev.stop_stream,
+                    "crossing groups or broken prefix partition")
+            prev = band
+        require(prev.hi == prefix, "incomplete prefix partition")
+
+
+def check_backend_compatibility(plan: PrefixTreePlan, backend: str) -> None:
+    m, sk, d = plan.bucket_m, plan.splits, plan.head_dim
+    scalar = d % 32 == 0 and d <= 256
+    tc = plan.policy is not None and plan.policy.kernel_path != "simt"
+    require(_positive(m, sk, d) and m <= MAX_BUCKET_M and sk <= MAX_SPLITS,
+            "invalid backend geometry")
+    if backend == "cuda_v2":
+        ok = (m <= LEGACY_MAX_BUCKET_M and sk <= LEGACY_MAX_SPLITS and scalar
+              and plan.cascade_levels == 2 and not plan.bands)
+    elif backend == "cuda_v3":
+        ok = d in (64, 128) if tc else scalar
+    elif backend == "metal4":
+        ok = sk in (1, 2, 4, 8) and plan.q_macro in (16, 32)
+    elif backend == "tpu_pallas":
+        ok = sk <= 32 and d in (128, 256)
+    else:
+        raise VerificationError("unknown prefix backend")
+    require(ok, f"unsupported prefix geometry for {backend}")
 
 
 def validate_tree_dag(parents, streams, positions, prefix=0, window=None, *,
@@ -300,6 +427,256 @@ def _layout(parents, streams, positions, B, M, prefix, suffix_len, ctrl):
     return rows
 
 
+def align16(x: int) -> int:
+    require(_uint(x), "invalid byte extent")
+    return (x + 15) & ~15
+
+
+def pack_device_controls(plan: PrefixTreePlan, ctrl: PrefixTreeControlIO, *,
+                         positions: tuple[int, ...]) -> bytes:
+    """Pack the five v3 arrays, padding each extent (including the last) to 16 bytes."""
+    verify(plan)
+    require(isinstance(ctrl, PrefixTreeControlIO), "missing device controls")
+    _layout(plan.parents, plan.streams, plan.positions, plan.batch_size, plan.bucket_m,
+            plan.prefix, plan.suffix_len, ctrl)
+    require(type(positions) is tuple and len(positions) == plan.batch_size * plan.bucket_m,
+            "invalid positions shape")
+    slen = tuple(s + n for s, n in zip(ctrl.slen_committed, ctrl.active_m))
+    result = bytearray()
+    for code, values in (("i", ctrl.plen), ("i", slen), ("i", ctrl.active_m),
+                         ("i", positions), ("Q", ctrl.tree_mask)):
+        limit = 1 << (64 if code == "Q" else 31)
+        require(all(_uint(x) and x < limit for x in values), "device control out of range")
+        result.extend(struct.pack(f"<{len(values)}{code}", *values))
+        result.extend(bytes(align16(len(result)) - len(result)))
+    return bytes(result)
+
+
+def _visible_rows(plan, ctrl=None):
+    """Yield stream, prefix interval, committed count and candidate bits per live query."""
+    ctrl = plan.control_io if ctrl is None else ctrl
+    rows = _layout(plan.parents, plan.streams, plan.positions, plan.batch_size,
+                   plan.bucket_m, plan.prefix, plan.suffix_len, ctrl)
+    for b, row in enumerate(rows):
+        p, s = plan.prefix, plan.suffix_len
+        if ctrl is not None:
+            p, s = ctrl.plen[b], ctrl.slen_committed[b]
+            row = row[:ctrl.active_m[b]]
+        origin = min((pos for pos, _ in row), default=0)
+        for m, (pos, bits) in enumerate(row):
+            if ctrl is not None:
+                bits = ctrl.tree_mask[b * plan.bucket_m + m]
+            left = 0
+            if plan.window is not None:
+                left = max(0, p + s + pos - origin + 1 - plan.window)
+                bits &= sum(1 << j for j in range(m + 1) if p + s + row[j][0] - origin >= left)
+            yield b, min(p, max(plan.canon_lo, left)), p, max(0, s - max(0, left - p)), bits
+
+
+@dataclass(frozen=True, slots=True)
+class CascadeDecision:
+    mode: str
+    splits: int
+    reason: str
+    p_star: float
+    ai_flat: float
+    ai_factored: float
+    ridge: float
+    prefix_ctas: int
+    partial_rw_bytes: int
+    saved_kv_bytes: int
+    occupancy_only: bool = False
+    f_eff: float = 0.0
+    phi_tile: float = 1.0
+    phi_flat: float = 1.0
+    phi_factored: float = 1.0
+    predicted_speedup: float = 1.0
+    l2_spill_bytes: int = 0
+    mla_excluded: bool = False
+    exact_pairs: int = 0
+
+
+def _wave_fill(ctas, hw, target):
+    waves = (ctas + hw.n_cu - 1) // hw.n_cu
+    return ctas / (hw.n_cu * max(waves, min(target, hw.max_ctas_per_cu)))
+
+
+def _partial_cost(plan, hw, splits, width):
+    traffic = 2 * _partial_bytes(plan, splits, width)
+    cache = 0 if plan.partial_in_dram else int(2 * hw.l2_spill_fraction * (hw.l2_bytes or 0))
+    spill = max(0, traffic - cache)
+    us = ((traffic - spill) / hw.l2_gbs + spill / hw.dram_read_gbs) / 1000
+    return traffic, spill, us
+
+
+def _band_tiles(plan, band):
+    rows = (band.stop_stream - band.first_stream) * plan.bucket_m * (plan.n_heads // plan.kv_heads)
+    return (rows + plan.q_macro - 1) // plan.q_macro
+
+
+def _prefix_grid(plan):
+    """Count concurrent tiles, distinct rows and staged row reads across visible bands."""
+    if not plan.bands:
+        return plan.z_tiles, plan.p_eff, plan.z_tiles * plan.p_eff
+    tiles = distinct = staged = 0
+    for band in plan.bands:
+        span = max(0, band.hi - max(band.lo, plan.prefix - plan.p_eff))
+        z = _band_tiles(plan, band)
+        tiles += z
+        distinct += span
+        staged += span * z
+    return tiles, distinct, staged
+
+
+def _split_budget(plan, policy):
+    cap = policy.requested_splits
+    if policy.workspace_limit_bytes is not None:
+        cap = min(cap, policy.workspace_limit_bytes // _partial_bytes(plan, 1, plan.head_dim))
+    return cap
+
+
+def _select_v3_splits(plan, hw, policy, tiles, row_bytes):
+    """Price legal wave sizes at or above the residency target, subject to caller caps."""
+    budget = _split_budget(plan, policy)
+    cap = min(budget, plan.p_eff // policy.min_keys_per_split)
+    grid = plan.kv_heads * tiles
+    target = min(hw.target_ctas_per_cu, hw.max_ctas_per_cu)
+    needed = (target * hw.n_cu + grid - 1) // grid
+    goal = 1 << (needed - 1).bit_length()
+    # Measured near-fill includes 32 CTAs for a 36-slot grid.
+    if (hw.name in (B300_MIG1G.name, "b300_mig1g_sm103") and hw.n_cu == 18
+            and (plan.n_heads, plan.kv_heads, plan.head_dim) == (32, 8, 128)
+            and tiles in (1, 2, 4) and plan.p_eff >= 256 and cap >= 4):
+        return 4
+    if not cap or cap < min(goal, budget):
+        return 0
+    # A workspace or explicit split limit permits a smaller grid. Short spans
+    # alone cannot justify underfill. Compare the next wave against its merge.
+    candidates = [min(cap, goal)]
+    if 2 * goal <= cap:
+        candidates.append(2 * goal)
+
+    def cost(s):
+        fill = _wave_fill(grid * s, hw, target)
+        _, _, merge = _partial_cost(plan, hw, s, plan.head_dim)
+        return plan.p_eff * row_bytes / (1000 * hw.dram_read_gbs * fill) + merge, s
+
+    return min(candidates, key=cost)
+
+
+def decide_cascade(plan: PrefixTreePlan, *, profile: Profile, policy: CascadePolicy,
+                   effective_tflops: float | None = None, flat_gbs: float | None = None,
+                   p2_us: float | None = None, overlap_us: float = 0.,
+                   barrier_us: float | None = None, absorbed_mla: bool = False,
+                   d_latent: int = 0, d_rope: int = 0) -> CascadeDecision:
+    """Price one prefix launch and one merge, independent of logical depth.
+
+    Sustained measurements already include tile padding and wave losses. A measured
+    p2 includes suffix work and merge traffic. overlap_us accounts for the difference
+    between isolated stage timings and their combined timing.
+    """
+    hw = _profile(profile)
+    require(isinstance(policy, CascadePolicy) and type(absorbed_mla) is bool,
+            "invalid decision inputs")
+    for rate in (effective_tflops, flat_gbs):
+        require(rate is None or (_finite(rate) and rate > 0), "invalid sustained rate")
+    barrier = hw.barrier_high_us if barrier_us is None else barrier_us
+    require(_finite(barrier) and barrier >= 0 and _finite(overlap_us)
+            and (p2_us is None or _finite(p2_us)) and 0 <= overlap_us <= (p2_us or 0),
+            "invalid stage timing")
+    b, m, h, kv, d = plan.batch_size, plan.bucket_m, plan.n_heads, plan.kv_heads, plan.head_dim
+    r, g, span = b * m, h // kv, plan.p_eff
+    private = plan.suffix_len + m
+    width, row_bytes, flops = d, 2 * kv * d * plan.elem_bytes, 4 * h * d
+    if absorbed_mla:
+        require(_positive(d_latent) and _uint(d_rope) and kv == 1, "invalid latent geometry")
+        width, row_bytes = d_latent, (d_latent + d_rope) * plan.elem_bytes
+        flops = 2 * h * (2 * d_latent + d_rope)
+    tiles, distinct, staged = _prefix_grid(plan)
+    phi_tile = r * g * span / (staged * plan.q_macro) if staged else 1.
+    if absorbed_mla:
+        # Give the latent route its optimistic single-read bound. Expanded
+        # GQA query tiles do not describe the aliased latent implementation.
+        staged = distinct
+    exact_pairs = h * sum(hi - lo + committed + mask.bit_count()
+                          for _, lo, hi, committed, mask in _visible_rows(plan))
+    ai = flops / row_bytes
+    factored = ai * r * (span + private) / (distinct + b * private)
+    peak = {"simt": hw.simt_fp32_tflops, "bf16_tc": hw.bf16_tc_tflops,
+            "fp16_tc": hw.fp16_tc_tflops}[policy.kernel_path]
+    ridge = 1000 * (peak or effective_tflops or 0) / hw.dram_read_gbs
+    sk = 1 if absorbed_mla else _select_v3_splits(plan, hw, policy, tiles, row_bytes)
+    ctas = kv * tiles * max(1, sk)
+    traffic, spill, partial_us = _partial_cost(plan, hw, max(1, sk), width)
+    phi_flat = _wave_fill(b * kv, hw, 1)
+    phi_1 = _wave_fill(ctas, hw, hw.target_ctas_per_cu)
+    occupancy = r == 1
+    reads = r if policy.workload == "verify" else plan.b_a_reads
+    if absorbed_mla:
+        reads = b
+    saved = (reads * span - staged) * row_bytes
+    bw = flat_gbs or hw.dram_read_gbs
+    # The single-query baseline sustains only its occupied fraction of DRAM.
+    if occupancy and flat_gbs is None:
+        bw *= phi_flat
+    measured = effective_tflops is not None
+    flat = reads / (1 if measured else phi_flat)
+    if peak and not measured:
+        flat *= max(1., ai * bw / (phi_flat * 1000 * peak))
+    throughput = effective_tflops or (peak or 0) * phi_tile * phi_1
+    compute = r * ai * bw / (1000 * throughput) if throughput else math.inf
+    tier = hw.l2_gbs if span * row_bytes <= max(1, sk) * (hw.l2_bytes or 0) else hw.dram_read_gbs
+    memory = (distinct / hw.dram_read_gbs + (staged - distinct) / tier) * bw / max(1, span)
+    staged_cost = max(compute, memory / (1 if measured else phi_1))
+    if occupancy:
+        staged_cost = max(compute, 1 / phi_1)
+    if absorbed_mla:
+        # Both routes perform the same latent contractions. Use the compute
+        # ceiling for both to isolate the incremental cost of the partials.
+        flat = max(b, r * ai / ridge) if ridge else b
+        staged_cost = max(flat, staged / max(1, span))
+    f_eff = flat - staged_cost
+    unit_us = row_bytes / (1000 * bw)
+    baseline = flat * span * unit_us
+    overhead = barrier + partial_us
+    elapsed = staged_cost * span * unit_us + overhead
+    if p2_us is not None:
+        private_us = b * private * unit_us
+        baseline += private_us
+        elapsed = staged_cost * span * unit_us + p2_us - overlap_us
+        overhead = p2_us - overlap_us - private_us
+    star = math.ceil(overhead / (unit_us * f_eff)) if f_eff > 0 else math.inf
+    speedup = baseline / elapsed if span and elapsed else 1.
+
+    if not span:
+        reason = "empty_effective_prefix"
+    elif absorbed_mla:
+        reason = "absorbed_mla"
+    elif not ridge:
+        reason = "missing_compute_rate"
+    elif not sk:
+        reason = "split_budget"
+    elif policy.kernel_path == "simt" and not occupancy and r * g >= 3:
+        reason = "shared_simt"
+    elif factored > ridge:
+        reason = "compute_ridge"
+    elif occupancy and (not policy.allow_occupancy_only or sk == 1):
+        reason = "occupancy_disabled"
+    elif not occupancy and saved <= traffic:
+        reason = "partial_traffic"
+    elif f_eff <= 0 or span <= star or speedup <= 1:
+        reason = "below_or_at_crossover"
+    else:
+        reason = "occupancy_only" if occupancy else "above_crossover"
+    admitted = reason in ("above_crossover", "occupancy_only")
+    if not admitted and reason != "below_or_at_crossover":
+        star = math.inf
+    return CascadeDecision(TWO_STAGE_CASCADE if admitted else SINGLE_CTA_TREE,
+                           sk if admitted else 1, reason, star, ai, factored, ridge, ctas,
+                           traffic, saved, occupancy and admitted, f_eff, phi_tile, phi_flat,
+                           phi_1, speedup, spill, absorbed_mla, exact_pairs)
+
+
 def plan_tree(parents: Sequence[int], streams: Sequence[int], positions: Sequence[int],
               prefix: int, window: int | None, splits: int, *, profile: Profile,
               barrier_us: float | None = None, H: int, KV: int, D: int, elem: int = 2,
@@ -308,7 +685,8 @@ def plan_tree(parents: Sequence[int], streams: Sequence[int], positions: Sequenc
               tile: SharedPrefixAttnTile | None = None, control_io: PrefixTreeControlIO | None = None,
               cascade_levels: int = 2, allow_split_clamp: bool = True, branch_mode: str = "auto",
               assumed_branches: int | None = None, delta_t_occ_us: float = 0.,
-              z_eff: float | None = None) -> PrefixTreePlan:
+              z_eff: float | None = None, policy: CascadePolicy | None = None,
+              bands: tuple[PrefixBand, ...] = (), abi_version: int | None = None) -> PrefixTreePlan:
     """Plan one visit class. Call separately for global and sliding-window visits.
 
     Prefix and committed suffix lengths bound the corresponding CTRL_IO columns.
@@ -332,6 +710,36 @@ def plan_tree(parents: Sequence[int], streams: Sequence[int], positions: Sequenc
     macro, z, reads = query_tile_read_counts(B, M, H, KV, D, r_pass2)
     _layout(parents, streams, positions, B, M, prefix, suffix_len, control_io)
     hw = _profile(profile)
+    require(_positive(splits, elem) and splits <= MAX_SPLITS and type(partial_in_dram) is bool
+            and (policy is None or isinstance(policy, CascadePolicy))
+            and (abi_version is None or (type(abi_version) is int and abi_version in (2, 3))),
+            "invalid prefix plan inputs")
+    _validate_bands(bands, cascade_levels, B, prefix)
+    extended = (policy is not None or M > LEGACY_MAX_BUCKET_M or splits > LEGACY_MAX_SPLITS
+                or cascade_levels > 2 or bool(bands))
+    require(abi_version != 2 or not extended, "extended geometry requires ABI v3")
+    if extended or abi_version == 3:
+        if policy is None:
+            policy = CascadePolicy("bf16_tc" if D in (64, 128) else "simt",
+                                   "radix" if bands else "verify" if M > 1 else "decode")
+        if splits < policy.requested_splits:
+            policy = replace(policy, requested_splits=splits)
+        span = effective_prefix_len(prefix, suffix_len + 1, window, canon_lo)
+        plan = PrefixTreePlan(
+            parents, streams, positions, prefix, window, 1, SINGLE_CTA_TREE,
+            suffix_len=suffix_len, canon_lo=canon_lo, p_eff=span, p_star=math.inf, q_macro=macro,
+            z_tiles=z, b_a_reads=reads, bucket_m=M, batch_size=B, n_heads=H, kv_heads=KV,
+            head_dim=D, elem_bytes=elem, partial_in_dram=partial_in_dram, r_pass2=r_pass2,
+            profile_name=hw.name, control_io=control_io, n_cu=hw.n_cu, abi_version=3,
+            cascade_levels=cascade_levels, bands=bands, policy=policy)
+        if bands:
+            plan = replace(plan, z_tiles=sum(_band_tiles(plan, band) for band in bands))
+        if tile is not None and tile.suffix_mode == "fallback":
+            return replace(plan, mode=FLAT_FALLBACK, reason="tile_fallback")
+        decision = decide_cascade(plan, profile=hw, policy=policy, barrier_us=barrier_us)
+        require(allow_split_clamp or decision.splits == splits, "Split-K guard violated")
+        return replace(plan, mode=decision.mode, splits=decision.splits, reason=decision.reason,
+                       p_star=decision.p_star)
     sk = _visit_splits(splits, KV, z, hw.n_cu, B, hw.name)
     require(allow_split_clamp or sk == splits, "Split-K guard violated")
     span = effective_prefix_len(prefix, suffix_len, window, canon_lo)
@@ -366,7 +774,8 @@ def plan_tree(parents: Sequence[int], streams: Sequence[int], positions: Sequenc
         suffix_len=suffix_len, canon_lo=canon_lo, p_eff=span, p_star=star, q_macro=macro,
         z_tiles=z, b_a_reads=reads, bucket_m=M, batch_size=B, n_heads=H, kv_heads=KV,
         head_dim=D, elem_bytes=elem, partial_in_dram=partial_in_dram, r_pass2=r_pass2,
-        profile_name=hw.name, control_io=control_io, reason=reason, n_cu=hw.n_cu)
+        profile_name=hw.name, control_io=control_io, reason=reason, n_cu=hw.n_cu,
+        cascade_levels=cascade_levels)
 
 
 def verify(plan: PrefixTreePlan, tape=None, *, profile: Profile | None = None,
@@ -376,23 +785,46 @@ def verify(plan: PrefixTreePlan, tape=None, *, profile: Profile | None = None,
     p = plan
     require(all(type(v) is tuple for v in (p.parents, p.streams, p.positions)), "mutable topology")
     validate_tree_dag(p.parents, p.streams, p.positions, p.prefix, p.window,
-                      suffix_len=p.suffix_len, canon_lo=p.canon_lo)
+                      suffix_len=p.suffix_len, canon_lo=p.canon_lo, cascade_levels=p.cascade_levels)
+    require(type(p.abi_version) is int and p.abi_version in (2, 3)
+            and type(p.physical_passes) is int and p.physical_passes == PHYSICAL_CASCADE_PASSES,
+            "unsupported prefix ABI or pass count")
     counts = query_tile_read_counts(p.batch_size, p.bucket_m, p.n_heads, p.kv_heads,
                                     p.head_dim, p.r_pass2)
+    _validate_bands(p.bands, p.cascade_levels, p.batch_size, p.prefix)
+    if p.bands:
+        require(counts[0] == p.q_macro, "invalid prefix tile width")
+        counts = counts[0], sum(_band_tiles(p, band) for band in p.bands), counts[2]
     require(_positive(p.elem_bytes, p.splits, p.q_macro, p.z_tiles, p.b_a_reads)
             and p.splits <= MAX_SPLITS and type(p.partial_in_dram) is bool
             and counts == (p.q_macro, p.z_tiles, p.b_a_reads), "invalid plan geometry")
+    if p.abi_version == 2:
+        require(p.bucket_m <= LEGACY_MAX_BUCKET_M and p.splits <= LEGACY_MAX_SPLITS
+                and p.cascade_levels <= 2 and not p.bands and p.policy is None,
+                "unsupported legacy prefix plan")
+    else:
+        require(p.policy is None or isinstance(p.policy, CascadePolicy), "invalid prefix policy")
     _layout(p.parents, p.streams, p.positions, p.batch_size, p.bucket_m,
             p.prefix, p.suffix_len, p.control_io)
     require(_uint(p.p_eff) and p.p_eff == effective_prefix_len(
-        p.prefix, p.suffix_len, p.window, p.canon_lo), "incorrect effective prefix")
+        p.prefix, p.suffix_len + (p.abi_version == 3), p.window, p.canon_lo),
+        "incorrect effective prefix")
     require(p.mode in (SINGLE_CTA_TREE, TWO_STAGE_CASCADE, FLAT_FALLBACK)
             and (p.mode == TWO_STAGE_CASCADE or p.splits == 1), "invalid route or splits")
     if p.mode != FLAT_FALLBACK:
         require((_finite(p.p_star) or p.p_star == math.inf)
                 and (p.mode == TWO_STAGE_CASCADE) == (p.p_eff > 0 and p.p_eff > p.p_star),
                 "route disagrees with crossover")
-    if enforce_split_guard and p.splits > 1:
+    if enforce_split_guard and p.abi_version == 3 and p.mode == TWO_STAGE_CASCADE:
+        policy = p.policy or CascadePolicy("bf16_tc", "decode")
+        require(p.splits <= _split_budget(p, policy)
+                and p.splits * policy.min_keys_per_split <= p.p_eff, "Split-K budget exceeded")
+        hw = _profile(profile) if profile is not None else PLATFORM_PROFILES.get(p.profile_name)
+        if hw is not None:
+            tiles, _, _ = _prefix_grid(p)
+            sk = _select_v3_splits(p, hw, policy, tiles, 2 * p.kv_heads * p.head_dim * p.elem_bytes)
+            require(sk == p.splits, "Split-K guard violated")
+    elif enforce_split_guard and p.abi_version == 2 and p.splits > 1:
         cu, name = p.n_cu, p.profile_name
         if profile is not None:
             hw = _profile(profile)

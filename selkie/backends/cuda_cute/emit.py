@@ -5,6 +5,7 @@ toolkit. Matrix operands are output-major [M,K], [N,K]. Grid comments specify
 blocks, not threads.
 """
 from dataclasses import dataclass
+import math
 
 import numpy as np
 
@@ -1013,6 +1014,70 @@ def _flash_scales(codec, k_scale, v_scale):
     return tuple(f"{s}f" for s in scales)
 
 
+def lower_grouped_prefix_decode(ir: GQAFlashDecodeIR, schedule: SplitKVSchedule, *, arch: str,
+                                pdl_overlap: bool = False) -> dict:
+    """Validate segmented bindings before asking the cascade backend for its launch descriptor."""
+    from importlib import import_module
+    from inspect import signature
+    from selkie.lower.prefix_tree import (
+        FLAT_FALLBACK, SINGLE_CTA_TREE, check_backend_compatibility, verify,
+    )
+
+    plan = ir.prefix_plan
+    verify(plan)
+    if plan.mode == FLAT_FALLBACK:
+        raise ValueError("segmented KV requires an explicit fallback")
+    if (ir.batch, ir.m_tokens, ir.h_q, ir.h_kv, ir.d_k, ir.d_v, ir.window) != (
+            plan.batch_size, plan.bucket_m, plan.n_heads, plan.kv_heads, plan.head_dim,
+            plan.head_dim, plan.window or 0):
+        raise ValueError("prefix geometry or window mismatch")
+    codec = ir.kv_codec
+    if (ir.q_dtype not in ("bf16", "fp16") or ir.q_dtype != codec.dtype
+            or ir.out_dtype != "fp32" or plan.elem_bytes != 2
+            or (plan.policy and plan.policy.kernel_path not in ("simt", ir.q_dtype + "_tc"))):
+        raise ValueError("expected matching 16-bit prefix inputs and FP32 output")
+    if (codec.scale_kind != "constant" or codec.k_scale != 1 or codec.v_scale != 1
+            or np.float32(ir.effective_logit_scale) != np.float32(ir.d_k ** -.5)):
+        raise ValueError("unsupported prefix scaling")
+    if (ir.kv_source.is_aliased or ir.layout != "BSHD" or ir.ring_capacity or ir.paged_kv is not None
+            or ir.sink is not None or ir.n_sink_tokens or (ir.gate is not None and ir.gate is not False)
+            or pdl_overlap):
+        raise ValueError("unsupported segmented decode binding")
+    if schedule.split_k != plan.splits:
+        raise ValueError("prefix split count mismatch")
+    if plan.mode == SINGLE_CTA_TREE:
+        if schedule.route != "direct" or schedule.workspace_bytes:
+            raise ValueError("single CTA tree requires direct decode without workspace")
+    elif schedule.route != "cascade" or schedule.workspace_bytes < plan.prefix_partial_bytes:
+        raise ValueError("expected cascade schedule with sufficient prefix workspace")
+
+    arch = _decode_arch(arch)
+    # Resolve the optional binding only after package initialization. Its
+    # graph runner consumes the base emitters defined in this module.
+    lower_prefix_tree_plan = import_module(f"{__package__}.cascade_attn").lower_prefix_tree_plan
+    if plan.abi_version == 2 and codec.dtype == "bf16":
+        check_backend_compatibility(plan, "cuda_v2")
+        return lower_prefix_tree_plan(plan, arch=arch)
+    check_backend_compatibility(plan, "cuda_v3")
+    if not {"abi", "input_dtype"} <= signature(lower_prefix_tree_plan).parameters.keys():
+        raise NotImplementedError("installed CUDA cascade backend lacks ABI v3 support")
+    desc = lower_prefix_tree_plan(plan, arch=arch, abi=3, input_dtype=codec.dtype)
+    # ABI v3 may pad each FP32 record to a float4 boundary.
+    stride = desc.get("partial_stride", plan.head_dim + 2)
+    shape = desc.get("partial_shape")
+    expected = 0
+    if not plan.pass0_skipped:
+        if stride not in (plan.head_dim + 2, plan.head_dim + 4):
+            raise ValueError("inconsistent CUDA cascade v3 partial stride")
+        expected = plan.prefix_partial_bytes // (plan.head_dim + 2) * stride
+    if (desc.get("abi") != 3 or desc.get("route") != plan.mode or not desc.get("source")
+            or len(desc.get("kernels", ())) != (1 if plan.pass0_skipped else 2)
+            or desc.get("partial_bytes") != expected
+            or (shape is not None and not plan.pass0_skipped and 4 * math.prod(shape) != expected)):
+        raise ValueError("inconsistent CUDA cascade v3 descriptor")
+    return desc
+
+
 def emit_grouped_flash_decode(ir: GQAFlashDecodeIR, schedule: SplitKVSchedule, *, arch: str,
                               pdl_overlap: bool = False) -> str:
     """Emit the selected D=128 BSHD route. FP8 launches append float k_scale, v_scale.
@@ -1021,13 +1086,15 @@ def emit_grouped_flash_decode(ir: GQAFlashDecodeIR, schedule: SplitKVSchedule, *
     Split also launches merge_128(scratch,[gate,]out,128,S) with one CTA per row.
     Both stages use 128 threads and zero dynamic shared memory.
     """
+    if ir.prefix_plan is not None:
+        return lower_grouped_prefix_decode(ir, schedule, arch=arch, pdl_overlap=pdl_overlap)["source"]
     arch = _decode_arch(arch)
     codec = ir.kv_codec
     verify_cuda_flash(ir.h_q, ir.h_kv, ir.d_k, codec.dtype, d_v=ir.d_v)
     if (ir.d_k != 128 or ir.d_v != 128 or ir.m_tokens != 1 or ir.layout != "BSHD"
             or ir.kv_source.is_aliased or codec.scale_kind != "constant"
             or ir.window or ir.ring_capacity or ir.sink is not None or ir.n_sink_tokens
-            or ir.prefix_plan is not None or np.float32(ir.effective_logit_scale) != np.float32(128 ** -.5)
+            or np.float32(ir.effective_logit_scale) != np.float32(128 ** -.5)
             or ir.q_dtype != "fp32" or ir.out_dtype != "fp32"):
         raise ValueError("expected dense single-token BSHD grouped decode with D=128 and FP32 Q/O")
     if schedule.route not in ("direct", "split") or schedule.g_cta not in (4, min(4, ir.group_size)):
