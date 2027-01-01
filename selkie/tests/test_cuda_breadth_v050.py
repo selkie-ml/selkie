@@ -1,6 +1,7 @@
 """CUDA breadth contracts, offline arithmetic and optional live parity."""
 from contextlib import ExitStack, closing
 import ctypes as ct
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -473,8 +474,19 @@ def test_hf_runtime_q4_lockstep(tmp_path, monkeypatch):
             assert sum(name == "panel_gemv_batch" for name, *_ in engine._driver.calls) == 7
 
 
+def _load_cert_module():
+    mod = sys.modules.get("cert_cuda_breadth_v050")
+    if mod is None:
+        path = Path(__file__).resolve().parents[2] / "tools" / "cert_cuda_breadth_v050.py"
+        spec = importlib.util.spec_from_file_location("cert_cuda_breadth_v050", path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["cert_cuda_breadth_v050"] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
 def test_cert_native_target_and_failure_receipt(tmp_path, monkeypatch):
-    from tools import cert_cuda_breadth_v050 as cert
+    cert = _load_cert_module()
     path = _model(tmp_path, "gpt_oss")
     monkeypatch.setattr(native, "Driver", _TraceDriver)
     with closing(cuda.create_serve_engine(path)) as engine:
@@ -503,7 +515,7 @@ def test_cert_native_target_and_failure_receipt(tmp_path, monkeypatch):
 
 
 def test_cert_ragged_slots_and_limits(tmp_path, monkeypatch):
-    from tools import cert_cuda_breadth_v050 as cert
+    cert = _load_cert_module()
 
     monkeypatch.setattr(native, "Driver", _TraceDriver)
     with closing(cuda.create_serve_engine(_model(tmp_path, "gpt_oss"), max_model_len=6)) as engine:
@@ -525,7 +537,7 @@ def test_cert_ragged_slots_and_limits(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("batch", [1, 4, 16, 64])
 def test_cert_benchmark_at_1024(tmp_path, monkeypatch, batch):
-    from tools import cert_cuda_breadth_v050 as cert
+    cert = _load_cert_module()
 
     monkeypatch.setattr(native, "Driver", _TraceDriver)
     with closing(cuda.create_serve_engine(_model(tmp_path, "mistral"))) as engine:

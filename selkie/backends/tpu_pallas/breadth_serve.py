@@ -375,9 +375,9 @@ def _ff(x, w, project, p, deepseek):
 
     def dense(base):
         gate = project(x, w[base+"gate_proj.weight"])
-        act = p.get("hidden_activation", p.get("hidden_act"))
-        if act in ("gelu_pytorch_tanh", "gelu", "geglu"):
-            gate = jax.nn.gelu(gate, approximate=act == "gelu_pytorch_tanh")
+        act = p.get("hidden_activation", p.get("hidden_act")) or ""
+        if act.startswith(("gelu", "geglu")):
+            gate = jax.nn.gelu(gate, approximate=act.endswith("_tanh"))
         else:
             gate = jax.nn.silu(gate)
         return project(gate * project(x, w[base+"up_proj.weight"]), w[base+"down_proj.weight"])

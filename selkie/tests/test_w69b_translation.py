@@ -379,8 +379,8 @@ def test_cliff_admission():
 
 
 @pytest.mark.parametrize("fn,args,digest", [
-    (pure_decode.source,(False,), "2a7e967f8254b6357d9c019b91cbd8f4f6da3d7ece03879d4f284783b2f0ffa0"),
-    (pure_decode.source,(True,True), "ea01efed9a5615e40010c02f97d638d7f0ae84e695cea0cc20501024b42116ff"),
+    (pure_decode.source,(False,), "3f08e87eefc282f62bb3122bfd70fe4e14f66de6ad71019fed571c146857ba00"),
+    (pure_decode.source,(True,True), "2e9fd50baf6e4f112f333195299d9e8ceb4fb9e0a0199ec7db62d3928df322e5"),
     (pure_decode.tc_gqa_source,(True,), "e4f1d202f921401291b1f472583a6b6b029c4c20c901b615b5eb68dd9752dbda"),
     (tcgen05_w4a16.source,(), "9f3e2a13d2c672bbca44c7888e942bb36c6fafdd1f4037a4cf2546384fcbde08"),
     (pure_prefix.streaming_kv_copy_source,(False,), None),

@@ -37,7 +37,7 @@ float __fmul_rn(float a,float b) { return a*b; }
 """ + native._ATTENTION + r"""
 extern "C" void run(float* q, float* k, float* v, float* out, float* parts,
                     int length, int heads, int kv, int cap, int splits) {
-    int slot[2]={0,length-1};
+    int slot[2]={0,splits ? length-1 : 0};
     for(idx=0;idx<heads*(splits ? splits : length);idx++)
         attention(q,k,v,slot,out,parts,splits ? 1 : length,heads,kv,cap,splits);
     if(splits) for(idx=0;idx<heads;idx++) merge(parts,slot,out,heads,splits);

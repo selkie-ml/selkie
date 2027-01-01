@@ -79,7 +79,7 @@ def validate_checkpoint(raw, names, source, quant):
     if p["attention_bias"] or p.get("mlp_bias"):
         raise ValueError("Projection biases are unsupported")
     if mt == "gemma3_text":
-        if any(text.get(k, "gelu_pytorch_tanh") not in ("gelu_pytorch_tanh", "gelu", "geglu")
+        if any(not str(text.get(k, "gelu")).startswith(("gelu", "geglu"))
                for k in ("hidden_act", "hidden_activation")):
             raise ValueError("Expected Gemma GELU activation")
     elif any(text.get(k, "silu") != "silu" for k in ("hidden_act", "hidden_activation")):
