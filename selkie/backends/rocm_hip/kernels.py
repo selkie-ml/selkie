@@ -526,6 +526,26 @@ class Prepared:
             return (*step.dims[:-1], 2)
         return step.dims
 
+    def query_kernel_attrs(self, variant, block_threads=0, dynamic_smem_bytes=0):
+        """Return per-dispatch resources using exactly the dimensions supplied to launch."""
+        from .learn_probes import _image_digest
+
+        image_digest = _image_digest(self.driver.kernels._name)
+        result = []
+        for step in self.steps:
+            dims = self.dimensions(step, variant)
+            count = 3 if step.op == MOE else 1
+            for index in range(count):
+                query_dims = dims if not index else tuple(dims) + (0,) * (15 - len(dims)) + (index,)
+                result.append(self.driver.query_kernel_attrs(step.op, variant, query_dims,
+                                                              block_threads, dynamic_smem_bytes,
+                                                              image_digest=image_digest))
+        return tuple(result)
+
+    def kernel_resource_facts(self, variant, *, key_digest, schedule_digest, **options):
+        return tuple(a.to_resource_facts(key_digest=key_digest, schedule_digest=schedule_digest, source="runtime")
+                     for a in self.query_kernel_attrs(variant, **options))
+
     def launch(self, variant):
         if self.name in (*GEMMS, Q4, MOE):
             validate_lds_variant(variant)

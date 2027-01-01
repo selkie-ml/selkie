@@ -5,10 +5,47 @@ import io
 import json
 import math
 import subprocess
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import mkdtemp
 
-from selkie.counters import normalize_record
+from selkie.counters import CAPTURE_MODES, CaptureMode, normalize_record
+
+
+@dataclass(frozen=True, slots=True)
+class RocmCaptureEvidence:
+    mode: CaptureMode
+    run_id: str
+    pass_id: str
+    per_iter_flush: bool = False
+    flush_bytes: int = 0
+    working_set_bytes: int = 0
+    graph_working_set_bytes: int = 0
+    perturbation_pct: float | None = None
+    whole_graph_verified: bool = False
+    cache_bytes: int = 0
+
+
+def resolve_rocm_capture_mode(evidence: RocmCaptureEvidence | None,
+                              fallback: CaptureMode = "hot_isolated_invalid") -> CaptureMode:
+    if evidence is None:
+        if fallback not in CAPTURE_MODES:
+            raise ValueError("invalid fallback capture mode")
+        return fallback
+    e = evidence
+    if (not isinstance(e, RocmCaptureEvidence) or type(e.mode) is not str or e.mode not in CAPTURE_MODES or
+            any(type(s) is not str or not s.strip() for s in (e.run_id, e.pass_id)) or
+            any(type(n) is not int or n < 0 for n in
+                (e.flush_bytes, e.cache_bytes, e.working_set_bytes, e.graph_working_set_bytes)) or
+            type(e.per_iter_flush) is not bool or type(e.whole_graph_verified) is not bool or
+            e.whole_graph_verified != (e.mode == "in_situ_whole_graph") or
+            e.perturbation_pct is not None and (type(e.perturbation_pct) not in (int, float)
+                                               or not math.isfinite(e.perturbation_pct))):
+        raise ValueError("invalid or contradictory rocprof capture evidence")
+    if e.mode == "cold_flushed_micro" and (not e.cache_bytes or not e.per_iter_flush or e.flush_bytes < 2*e.cache_bytes):
+        return "hot_isolated_invalid"
+    return e.mode
+
 
 STALL_PMC = ("SQ_INSTS_VALU", "SQ_WAIT_INST_LDS", "SQ_WAIT_INST_VMEM")
 PMC = (
@@ -47,16 +84,20 @@ def _sdk_rows(process):
         info = data["dispatch_info"]
         trace = traces.get(info["dispatch_id"], {})
         row = {
+            "process_id": process.get("pid", process.get("process_id")),
             **trace,
             **data,
             **info,
             "kernel_name": kernels[info["kernel_id"]],
-            "vgpr_count": callback.get("arch_vgpr_count"),
+            "vgpr_count": callback.get("arch_vgpr_count", callback.get("vgpr_count",
+                info.get("vgpr_count", info.get("arch_vgpr_count")))),
+            "scratch_size": callback.get("scratch_size", info.get("scratch_size", trace.get("scratch_size"))),
             "accum_vgpr_count": callback.get("accum_vgpr_count", info.get("accum_vgpr_count")),
         }
         for metric in callback["records"]:
             name = counters[_handle(metric["counter_id"])]
-            yield dict(row, counter_name=name, counter_value=metric["value"])
+            yield dict(row, counter_name=name, counter_value=metric["value"],
+                       instance_id=metric.get("instance_id", metric.get("instance")))
 
 
 def _shape(value):
@@ -79,7 +120,15 @@ def _duration(row):
     return (int(end) - int(start)) / 1000
 
 
-def _record(row, raw, capture_mode):
+def _record(row, raw, capture_mode, *, evidence: RocmCaptureEvidence | None = None):
+    capture_mode = resolve_rocm_capture_mode(evidence, capture_mode)
+    scope = {k: _handle(row[k]) for k in ("process_id", "agent_id", "queue_id") if k in row}
+    if evidence:
+        scope.update(run_id=evidence.run_id, pass_id=evidence.pass_id)
+    # Dispatch numbers are process-local. Legacy unscoped SDK exports lack a run identity.
+    if scope and "dispatch_id" in row:
+        scope["dispatch_id"] = row["dispatch_id"]
+
     def get(*names):
         return next((metrics[k] for k in names if k in metrics), None)
 
@@ -113,12 +162,25 @@ def _record(row, raw, capture_mode):
     # Instruction density is a proxy for tensor activity.
     density = pct(mfma, get("SQ_BUSY_CU_CYCLES", "GRBM_COUNT"))
     conflicts = get("SQ_LDS_BANK_CONFLICT", "SQ_LDS_ADDR_CONFLICT")
-    regs = row.get("vgpr_count", row.get("arch_vgpr_count"))
+    regs = row.get("vgpr_count", row.get("arch_vgpr_count", get("VGPR_COUNT")))
     # Preserve reported resource counts once per dispatch, even in long CSV.
     resources = {}
     for key in ("accum_vgpr_count", "agpr_count", "private_segment_size", "scratch_size"):
-        if row.get(key) not in (None, "N/A"):
-            resources[key.upper()] = int(row[key])
+        value = row.get(key, get(key.upper()))
+        if value not in (None, "N/A"):
+            resources[key.upper()] = int(value)
+    if regs not in (None, "N/A"):
+        resources["VGPR_Count"] = int(regs)
+    if evidence or scope:
+        for direction, size, count in (("read", "FETCH_SIZE", read), ("write", "WRITE_SIZE", write)):
+            if count is not None:
+                source = size + "_KiB" if get(size) is not None else "estimated_64B_requests"
+                resources[f"dram_{direction}_bytes"] = count
+                resources[f"dram_{direction}_bytes_from_{source}"] = count
+        if density is not None:
+            resources["mfma_instruction_density_pct"] = density
+        if mfma is not None and get("SQ_WAVES"):
+            resources["mfma_per_wave"] = mfma / get("SQ_WAVES")
     cycles = get("GRBM_COUNT")
 
     # The SDK counts work items. The shared schema counts workgroups.
@@ -133,7 +195,13 @@ def _record(row, raw, capture_mode):
         raise ValueError("invalid workgroup size")
     groups = tuple((n + t - 1) // t for n, t in zip(work, threads, strict=True))
     return normalize_record(
-        "rocm_hip",
+        "rocm_hip", capture_source="rocprofv3", capture_backend="rocm_hip",
+        op_ids=tuple(f"{k}={v}" for k, v in scope.items()),
+        per_iter_flush=bool(evidence and evidence.per_iter_flush),
+        flush_bytes=evidence.flush_bytes if evidence else 0,
+        working_set_bytes=evidence.working_set_bytes if evidence else 0,
+        graph_working_set_bytes=evidence.graph_working_set_bytes if evidence else 0,
+        perturbation_pct=evidence.perturbation_pct if evidence else None,
         op_name=name,
         kernel_family=row.get("kernel_family", name),
         capture_mode=capture_mode,
@@ -141,7 +209,7 @@ def _record(row, raw, capture_mode):
         gpu_us=us,
         grid=groups,
         threads=threads,
-        registers_per_thread=int(regs) if regs is not None else None,
+        registers_per_thread=resources.get("VGPR_Count"),
         cycles=int(cycles) if cycles is not None and cycles.is_integer() else None,
         bytes_accessed=sum(measured) if measured else None,
         cache_hit_pct=cache,
@@ -149,53 +217,76 @@ def _record(row, raw, capture_mode):
         dram_write_gbs=None if write is None else write / (1000 * us),
         smem_bank_conflict_pct=pct(conflicts, get("SQ_INSTS_LDS")),
         tensor_unit_pct=density,
-        extra_vendor_metrics=tuple(sorted({**resources, **raw}.items())),
+        extra_vendor_metrics=tuple(sorted({**raw, **resources}.items())),
     )
 
 
-def _parse(rows, capture_mode):
+def _instance(row, default=None):
+    for key in ("instance_id", "instance", "hardware_instance", "counter_instance_id"):
+        if row.get(key) not in (None, ""):
+            return str(_handle(row[key])).strip() or None
+    return default
+
+
+def _parse(rows, capture_mode, *, evidence: RocmCaptureEvidence | None = None):
+    resolve_rocm_capture_mode(evidence, capture_mode)
+    seen = {}
     grouped = {}
     for index, source in enumerate(rows):
         row = {k.strip().lower(): v for k, v in source.items() if v is not None and v != ""}
+        if "pid" in row:
+            row.setdefault("process_id", row["pid"])
         identity = tuple(_handle(row.get(key)) for key in ("process_id", "agent_id", "queue_id"))
         key = (*identity, row.get("dispatch_id", row.get("start_timestamp", index)))
         prior, metrics = grouped.setdefault(key, (row, {}))
         if prior.get("kernel_name") != row.get("kernel_name") or _duration(prior) != _duration(row):
             raise ValueError("inconsistent dispatch identity")
+        instance = _instance(row)
         if "counter_name" in row:
-            pairs = [(row["counter_name"], row.get("counter_value"))]
+            pairs = [(row["counter_name"], row.get("counter_value"), instance)]
         elif "counters" in row:
             counters = row["counters"]
             pairs = (
-                counters.items()
+                ((name, value, instance) for name, value in counters.items())
                 if isinstance(counters, dict)
-                else ((entry["name"], entry["value"]) for entry in counters)
+                else ((entry["name"], entry["value"], _instance(entry, instance)) for entry in counters)
             )
         else:
             pairs = (
-                (k, v)
+                (k, v, instance)
                 for k, v in source.items()
                 if k.upper().startswith(("SQ_", "TCC_", "GRBM_", "TA_", "FETCH_", "WRITE_"))
             )
-        for name, value in pairs:
+        for name, value, instance_id in pairs:
             if value in (None, "", "N/A"):
                 continue
             number = float(value)
             if isinstance(value, bool) or not math.isfinite(number) or number < 0:
                 raise ValueError(f"invalid counter {name}")
-            # Per-instance values can repeat under one counter handle.
+            if name.upper() in ("SCRATCH_SIZE", "VGPR_COUNT", "ACCUM_VGPR_COUNT", "PRIVATE_SEGMENT_SIZE"):
+                if not number.is_integer():
+                    raise ValueError("non-integral kernel resource count")
+                name = "VGPR_Count" if name.upper() == "VGPR_COUNT" else name.upper()
+            name, values = seen.setdefault((key, name.casefold()), (name, {}))
+            if values and (None in values) != (instance_id is None):
+                raise ValueError("mixed aggregate and per-instance rocprof counter")
+            if instance_id in values:
+                if instance_id is not None or values[instance_id] != number:
+                    raise ValueError("conflicting duplicate rocprof counter")
+                continue
+            values[instance_id] = number
             metrics[name] = metrics.get(name, 0.0) + number
-    return tuple(_record(row, metrics, capture_mode) for row, metrics in grouped.values())
+    return tuple(_record(row, metrics, capture_mode, evidence=evidence) for row, metrics in grouped.values())
 
 
-def parse_rocprof_csv(payload, *, capture_mode="in_situ_whole_graph"):
+def parse_rocprof_csv(payload, *, capture_mode="in_situ_whole_graph", evidence: RocmCaptureEvidence | None = None):
     """Read long counter_collection CSV or a wide dispatch table."""
     if isinstance(payload, Path):
         payload = payload.read_text()
-    return _parse(csv.DictReader(io.StringIO(payload.lstrip("\ufeff"))), capture_mode)
+    return _parse(csv.DictReader(io.StringIO(payload.lstrip("\ufeff"))), capture_mode, evidence=evidence)
 
 
-def parse_rocprof_json(payload, *, capture_mode="in_situ_whole_graph"):
+def parse_rocprof_json(payload, *, capture_mode="in_situ_whole_graph", evidence: RocmCaptureEvidence | None = None):
     """Join SDK counter callbacks to dispatch timing or parse flat dispatch rows."""
     if isinstance(payload, Path):
         payload = payload.read_text()
@@ -206,13 +297,18 @@ def parse_rocprof_json(payload, *, capture_mode="in_situ_whole_graph"):
             return tuple(
                 record
                 for process in payload["rocprofiler-sdk-tool"]
-                for record in _parse(_sdk_rows(process), capture_mode)
+                for record in _parse(_sdk_rows(process), capture_mode, evidence=evidence)
             )
         payload = payload.get("dispatches", payload.get("counter_collection", [payload]))
-    return _parse(payload, capture_mode)
+    return _parse(payload, capture_mode, evidence=evidence)
 
 
-def _pass(bench, kernel, out, variant, iters, counters):
+def _pass(bench, kernel, out, variant, iters, counters, *, evidence: RocmCaptureEvidence | None = None, timeout_s=None):
+    resolve_rocm_capture_mode(evidence)
+    if evidence and (evidence.mode != "hot_isolated_invalid" or evidence.per_iter_flush or evidence.flush_bytes):
+        raise ValueError("isolated rocm_prof_bench cannot verify graph execution or cache eviction")
+    if timeout_s is not None and (not math.isfinite(timeout_s) or timeout_s <= 0):
+        raise ValueError("expected a positive finite timeout")
     run = Path(mkdtemp(dir=out, prefix="rocprof_"))
     cmd = [
         "/usr/bin/rocprofv3",
@@ -231,11 +327,11 @@ def _pass(bench, kernel, out, variant, iters, counters):
         "--iters",
         str(iters),
     ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, **({"timeout": timeout_s} if timeout_s is not None else {}))
     records = tuple(
         record
         for path in sorted(run.rglob("*counter_collection.csv"))
-        for record in parse_rocprof_csv(path, capture_mode="hot_isolated_invalid")
+        for record in parse_rocprof_csv(path, capture_mode="hot_isolated_invalid", evidence=evidence)
     )
     requested = {counter.upper() for counter in counters}
     if not any(name.upper() in requested for r in records for name, _ in r.extra_vendor_metrics):
@@ -248,7 +344,18 @@ def _pass(bench, kernel, out, variant, iters, counters):
     return records[-iters * per_step :]
 
 
-def run_rocprof_capture(bench, kernel, out_dir, variant=0, iters=3):
+def _pass_options(evidence, timeout_s, suffix=None):
+    options = {}
+    if evidence is not None:
+        options["evidence"] = evidence if suffix is None else replace(
+            evidence, pass_id=f"{evidence.pass_id}-{suffix}")
+    if timeout_s is not None:
+        options["timeout_s"] = timeout_s
+    return options
+
+
+def run_rocprof_capture(bench, kernel, out_dir, variant=0, iters=3, *,
+                        evidence: RocmCaptureEvidence | None = None, timeout_s=None):
     """Retry unsupported WRITE_SIZE and split incompatible counter groups.
 
     Each dispatch keeps its own timing. Never combine rates from different runs.
@@ -265,7 +372,7 @@ def run_rocprof_capture(bench, kernel, out_dir, variant=0, iters=3):
     fallback = tuple("TCC_EA0_WRREQ" if c == "WRITE_SIZE" else c for c in PMC)
     for group in (PMC, fallback):
         try:
-            return _pass(bench, kernel, out, variant, iters, group + matrix)
+            return _pass(bench, kernel, out, variant, iters, group + matrix, **_pass_options(evidence, timeout_s))
         except (subprocess.CalledProcessError, RuntimeError):
             continue
     groups = (
@@ -274,15 +381,18 @@ def run_rocprof_capture(bench, kernel, out_dir, variant=0, iters=3):
         ("TCC_HIT_sum", "TCC_MISS_sum", "TA_BUSY_avr", "GRBM_COUNT"),
         ("FETCH_SIZE", "TCC_EA0_WRREQ", "TCC_EA0_RDREQ"),
     )
-    return tuple(record for group in groups for record in _pass(bench, kernel, out, variant, iters, group))
+    return tuple(record for index, group in enumerate(groups) for record in _pass(
+        bench, kernel, out, variant, iters, group, **_pass_options(evidence, timeout_s, index)))
 
 
-def capture_with_stalls(bench, kernel, out_dir, variant=2, iters=3):
+def capture_with_stalls(bench, kernel, out_dir, variant=2, iters=3, *,
+                        evidence: RocmCaptureEvidence | None = None, timeout_s=None):
     """Isolate optional counters so an unsupported name cannot drop the main pass."""
-    records = list(run_rocprof_capture(bench, kernel, out_dir, variant, iters))
+    records = list(run_rocprof_capture(bench, kernel, out_dir, variant, iters, evidence=evidence, timeout_s=timeout_s))
     for counter in STALL_PMC:
         try:
-            records.extend(_pass(bench, kernel, Path(out_dir), variant, iters, (counter,)))
+            records.extend(_pass(bench, kernel, Path(out_dir), variant, iters, (counter,),
+                                 **_pass_options(evidence, timeout_s, counter)))
         except (subprocess.CalledProcessError, RuntimeError):
             continue
     return tuple(records)
@@ -293,3 +403,25 @@ def diagnose_rocm_counters(records, profile):
     from selkie.lower.counter_guided import diagnose_rewrites
 
     return diagnose_rewrites(records, profile)
+
+
+def rocm_record_to_counter_sample(record, *, sku, kernel_class, group_id, candidate_id,
+                                  static_attrs=None, raw_us=(), anchor_drift_pct=None, parity_ok=None,
+                                  tier="tier1_diagnostic", diagnostic_only=True):
+    """Profiler replays never constitute Tier-0 evidence, even with verified eviction."""
+    from selkie.counters import timing_quality
+    from selkie.target import CounterSample
+
+    attrs = dict(static_attrs or {})
+    attrs.update(diagnostic_only=True, capture_source="rocprofv3", op_ids=record.op_ids,
+                 scratch_bytes=record.scratch_bytes, regs=record.registers_per_thread)
+    metrics = {k.upper(): v for k, v in record.extra_vendor_metrics}
+    for direction, key, rate in (("read", "FETCH_SIZE", record.dram_read_gbs),
+                                 ("write", "WRITE_SIZE", record.dram_write_gbs)):
+        if rate is not None:
+            attrs[f"dram_{direction}_bytes"] = round(rate * 1000 * record.gpu_us)
+            attrs[f"dram_{direction}_source"] = key + "_KiB" if key in metrics else "estimated_64B_requests"
+    return CounterSample("tier1_diagnostic", sku, kernel_class, group_id, candidate_id, record.gpu_us,
+                         record.perturbation_pct, anchor_drift_pct, **timing_quality(raw_us),
+                         diagnostic_only=True, static_attrs=attrs, raw_us=tuple(raw_us),
+                         parity_ok=parity_ok, record=record)

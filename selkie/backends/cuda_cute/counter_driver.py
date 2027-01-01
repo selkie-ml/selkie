@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+import csv
+from dataclasses import dataclass
 import ctypes as ct
 from ctypes import byref
 import math
 from statistics import median
 import subprocess
+import time
 
 from ...counters import timing_quality
+from ...runtime.learn_artifacts import _deadline
+from ...runtime.learn_contracts import BatchTimingV1, KernelAttrsV1
 from ...target import CounterSample, SkuFingerprint
 from .counter_capture import cuda_record_to_counter_sample, parse_ncu_csv
 
 __all__ = ("cuda_driver_available", "query_device_identity", "sample_nvml_telemetry",
            "compile_cubin_nvrtc", "CudaTier0Collector", "collect_ncu_diagnostic",
-           "device_timer_sample")
+           "device_timer_sample", "CapturedGraph", "NCU_LEARN_METRICS", "reset_ncu_permission_cache")
 
 
 _Handle = ct.c_void_p
@@ -35,6 +40,8 @@ _CUDA = {
     "cuDeviceGetPCIBusId": (_Buffer, ct.c_int, ct.c_int),
     "cuDriverGetVersion": (_IntOut,),
     "cuDeviceGetAttribute": (_IntOut, ct.c_int, ct.c_int),
+    "cuDeviceTotalMem_v2": (ct.POINTER(ct.c_size_t), ct.c_int),
+    "cuDeviceGetUuid_v2": (_Buffer, ct.c_int),
     "cuCtxGetCurrent": (_HandleOut,),
     "cuCtxSetCurrent": (_Handle,),
     "cuDevicePrimaryCtxRetain": (_HandleOut, ct.c_int),
@@ -42,6 +49,19 @@ _CUDA = {
     "cuStreamCreate": (_HandleOut, ct.c_uint),
     "cuStreamDestroy_v2": (_Handle,),
     "cuStreamSynchronize": (_Handle,),
+    "cuStreamBeginCapture_v2": (_Handle, ct.c_int),
+    "cuStreamEndCapture": (_Handle, _HandleOut),
+    "cuStreamWaitEvent": (_Handle, _Handle, ct.c_uint),
+    "cuGraphInstantiateWithFlags": (_HandleOut, _Handle, ct.c_uint64),
+    "cuGraphInstantiate": (_HandleOut, _Handle, _HandleOut, _Buffer, ct.c_size_t),
+    "cuGraphInstantiate_v2": (_HandleOut, _Handle, _HandleOut, _Buffer, ct.c_size_t),
+    "cuGraphUpload": (_Handle, _Handle),
+    "cuGraphLaunch": (_Handle, _Handle),
+    "cuGraphExecDestroy": (_Handle,),
+    "cuGraphDestroy": (_Handle,),
+    "cuGraphGetNodes": (_Handle, _HandleOut, ct.POINTER(ct.c_size_t)),
+    "cuGraphGetEdges": (_Handle, _HandleOut, _HandleOut, ct.POINTER(ct.c_size_t)),
+    "cuGraphGetEdges_v2": (_Handle, _HandleOut, _HandleOut, _Handle, ct.POINTER(ct.c_size_t)),
     "cuEventCreate": (_HandleOut, ct.c_uint),
     "cuEventDestroy_v2": (_Handle,),
     "cuEventRecord": (_Handle, _Handle),
@@ -58,6 +78,7 @@ _CUDA = {
     "cuMemcpyHtoD_v2": (_DevicePtr, ct.c_void_p, ct.c_size_t),
     "cuMemcpyDtoH_v2": (ct.c_void_p, _DevicePtr, ct.c_size_t),
     "cuMemsetD8Async": (_DevicePtr, ct.c_ubyte, ct.c_size_t, _Handle),
+    "cuMemsetD32Async": (_DevicePtr, ct.c_uint, ct.c_size_t, _Handle),
     # Function, grid xyz, block xyz, shared bytes, stream, kernelParams, extra.
     "cuLaunchKernel": (_Handle, *(ct.c_uint,) * 7, _Handle, _HandleOut, _HandleOut),
 }
@@ -77,6 +98,8 @@ _NVML = {
     "nvmlDeviceGetHandleByPciBusId_v2": (ct.c_char_p, _HandleOut),
     "nvmlDeviceGetClockInfo": (_Handle, ct.c_int, _UIntOut),
     "nvmlDeviceGetPowerUsage": (_Handle, _UIntOut),
+    "nvmlDeviceGetEnforcedPowerLimit": (_Handle, _UIntOut),
+    "nvmlDeviceGetPowerManagementLimit": (_Handle, _UIntOut),
     "nvmlDeviceGetTemperature": (_Handle, ct.c_int, _UIntOut),
     "nvmlDeviceGetCurrentClocksThrottleReasons": (_Handle, ct.POINTER(ct.c_uint64)),
     "nvmlDeviceGetMigMode": (_Handle, _UIntOut, _UIntOut),
@@ -118,7 +141,8 @@ _NVML_ERRORS = (OSError, AttributeError, RuntimeError, ct.ArgumentError)
 def sample_nvml_telemetry(pci_bus_id: bytes | str) -> dict:
     """Sample the physical parent selected by PCI ID, even with remapped CUDA ordinals."""
     snapshot = dict.fromkeys(("graphics_clock_mhz", "sm_clock_mhz", "mem_clock_mhz",
-                              "power_mw", "temp_c", "throttle_reasons", "mig_mode"))
+                              "power_mw", "temp_c", "throttle_reasons", "raw_throttle_reasons",
+                              "power_limit_mw", "mig_mode"))
     bus = pci_bus_id.encode() if isinstance(pci_bus_id, str) else pci_bus_id
     try:
         nvml = _library("libnvidia-ml.so.1", _NVML)
@@ -139,11 +163,16 @@ def sample_nvml_telemetry(pci_bus_id: bytes | str) -> dict:
                     pass
                 return None
 
+            raw = read("CurrentClocksThrottleReasons", kind=ct.c_uint64)
+            # Clear benign idle/app/sw-power-governor/sync-boost/display bits (0x117);
+            # keep HW slowdown, SW/HW thermal slowdown, power brake, and unknown bits fail-closed.
             snapshot.update(graphics_clock_mhz=read("ClockInfo", 0),
                             sm_clock_mhz=read("ClockInfo", 1),
                             mem_clock_mhz=read("ClockInfo", 2),
                             power_mw=read("PowerUsage"), temp_c=read("Temperature", 0),
-                            throttle_reasons=read("CurrentClocksThrottleReasons", kind=ct.c_uint64))
+                            power_limit_mw=read("EnforcedPowerLimit") or read("PowerManagementLimit"),
+                            raw_throttle_reasons=raw,
+                            throttle_reasons=None if raw is None else raw & ~0x117)
             current, pending = ct.c_uint(), ct.c_uint()
             if not nvml.nvmlDeviceGetMigMode(handle, byref(current), byref(pending)):
                 snapshot["mig_mode"] = bool(current.value)
@@ -181,7 +210,18 @@ def query_device_identity(device_ordinal: int = 0) -> dict:
         normalized += " mig"
     driver_major = version.value // 1000
     sku = SkuFingerprint("nvidia", arch, normalized, sm_count, l2_bytes, driver_major)
+    uuid = ct.create_string_buffer(16)
+    uuid_ok = getattr(cu, "cuDeviceGetUuid_v2", None) and not cu.cuDeviceGetUuid_v2(uuid, dev)
+    ram = ct.c_size_t()
+    if getattr(cu, "cuDeviceTotalMem_v2", None):
+        _call(cu.cuDeviceTotalMem_v2, byref(ram), dev)
+    try:
+        max_threads_per_sm = attr(39)
+    except (KeyError, RuntimeError):
+        max_threads_per_sm = None
     return dict(device=dev.value, device_name=device_name, arch=arch, arch_target=arch,
+                device_uuid=uuid.raw.hex() if uuid_ok and any(uuid.raw) else bus.value.decode(),
+                ram_bytes=ram.value or None, max_threads_per_sm=max_threads_per_sm,
                 compute_cap=(major, minor), sm_count=sm_count, l2_bytes=l2_bytes,
                 max_smem_per_sm=attr(81), max_threads_per_block=attr(1), regs_per_sm=attr(82),
                 warp_size=attr(10), cuda_driver_version=version.value, driver_major=driver_major,
@@ -234,6 +274,20 @@ def _dimensions(shape):
     return dims
 
 
+@dataclass(slots=True)
+class CapturedGraph:
+    collector: CudaTier0Collector
+    executable: ct.c_void_p
+    nodes: int
+    edges: int
+
+    def replay(self, count=1):
+        if not self.executable or count < 1:
+            raise ValueError("expected a live CUDA graph and a positive replay count")
+        for _ in range(count):
+            _call(self.collector.cu.cuGraphLaunch, self.executable, self.collector.stream)
+
+
 class CudaTier0Collector:
     """Own a primary context reference and a nonblocking stream on the calling thread."""
 
@@ -273,8 +327,15 @@ class CudaTier0Collector:
     def close(self):
         if self._stack is not None:
             stack, self._stack = self._stack, None
-            with stack:
+            try:
                 _call(self.cu.cuStreamSynchronize, self.stream)
+            except BaseException as primary:
+                try:
+                    stack.close()
+                except BaseException as cleanup:
+                    primary.add_note(f"CUDA resource release also failed: {cleanup!r}")
+                raise
+            stack.close()
 
     def _require_open(self):
         if self._stack is None:
@@ -294,8 +355,12 @@ class CudaTier0Collector:
         threads = math.prod(_dimensions(block_threads))
         if threads >= 2**31 or type(dynamic_smem_bytes) is not int or not 0 <= dynamic_smem_bytes < 2**32:
             raise ValueError("invalid block size or dynamic shared memory")
-        fn, value = ct.c_void_p(), ct.c_int()
+        fn = ct.c_void_p()
         _call(self.cu.cuModuleGetFunction, byref(fn), module, symbol.encode())
+        return self.function_resources(fn, symbol, threads, dynamic_smem_bytes)
+
+    def function_resources(self, fn, symbol, threads, dynamic_smem_bytes=0):
+        value = ct.c_int()
         attrs = dict(fn=fn, symbol=symbol, block_threads=threads, dynamic_smem_bytes=dynamic_smem_bytes)
         for index, field in enumerate(("max_threads_per_block", "static_smem_bytes",
                                        "const_size_bytes", "local_bytes", "regs")):
@@ -305,6 +370,14 @@ class CudaTier0Collector:
               threads, ct.c_size_t(dynamic_smem_bytes))
         attrs["occupancy_blocks_per_sm"] = value.value
         return attrs
+
+    def kernel_attrs_v1(self, resources, *, image_digest) -> KernelAttrsV1:
+        r = resources
+        return KernelAttrsV1("cuda_cute", r["symbol"], image_digest, r["block_threads"],
+                             r.get("dynamic_smem_bytes", 0), r.get("regs"), r.get("local_bytes"),
+                             r.get("static_smem_bytes"), r.get("max_threads_per_block"),
+                             r.get("occupancy_blocks_per_sm"), self.identity.get("max_threads_per_sm"),
+                             self.identity["warp_size"], "sm")
 
     def alloc(self, nbytes: int) -> int:
         self._require_open()
@@ -348,22 +421,197 @@ class CudaTier0Collector:
         _call(self.cu.cuMemsetD8Async, ct.c_uint64(dst), ct.c_ubyte(value),
               ct.c_size_t(nbytes), self.stream)
 
-    def _time(self, launch, warmups, repeats):
+    def _time(self, launch, warmups, repeats, *, deadline_ns=None, clock_ns=time.monotonic_ns):
         self._require_open()
         if warmups < 0 or repeats < 1:
             raise ValueError("expected nonnegative warmups and positive repeats")
         for _ in range(warmups):
+            if deadline_ns is not None:
+                _deadline(deadline_ns, clock_ns)
             launch()
         raw = []
         ms = ct.c_float()
         for _ in range(repeats):
+            if deadline_ns is not None:
+                _deadline(deadline_ns, clock_ns)
             _call(self.cu.cuEventRecord, self.start, self.stream)
             launch()
             _call(self.cu.cuEventRecord, self.end, self.stream)
             _call(self.cu.cuEventSynchronize, self.end)
             _call(self._elapsed, byref(ms), self.start, self.end)
             raw.append(ms.value * 1000.)
+        if deadline_ns is not None:
+            _deadline(deadline_ns, clock_ns)
         return _statistics(raw)
+
+    @contextmanager
+    def capture_graph(self, enqueue):
+        self._require_open()
+        cu = self.cu
+        graph, executable = _Handle(), _Handle()
+        with ExitStack() as cleanup:
+            _call(cu.cuStreamSynchronize, self.stream)
+            # Mode 1 (CU_STREAM_CAPTURE_MODE_THREAD_LOCAL). Keep begin/end on this collector's thread.
+            _call(cu.cuStreamBeginCapture_v2, self.stream, 1)
+            try:
+                enqueue()
+            finally:
+                # Even an invalidated capture must be ended before the stream can be reused.
+                try:
+                    status = cu.cuStreamEndCapture(self.stream, byref(graph))
+                finally:
+                    if graph:
+                        cleanup.callback(_call, cu.cuGraphDestroy, graph)
+            if status or not graph:
+                raise RuntimeError(f"CUDA end capture failed ({status})")
+            nodes, edges = ct.c_size_t(), ct.c_size_t()
+            _call(cu.cuGraphGetNodes, graph, None, byref(nodes))
+            if getattr(cu, "cuGraphGetEdges_v2", None):
+                _call(cu.cuGraphGetEdges_v2, graph, None, None, None, byref(edges))
+            else:
+                _call(cu.cuGraphGetEdges, graph, None, None, byref(edges))
+            try:
+                if getattr(cu, "cuGraphInstantiateWithFlags", None):
+                    _call(cu.cuGraphInstantiateWithFlags, byref(executable), graph, 0)
+                else:
+                    instantiate = getattr(cu, "cuGraphInstantiate_v2", None) or cu.cuGraphInstantiate
+                    _call(instantiate, byref(executable), graph, None, None, 0)
+            finally:
+                if executable:
+                    cleanup.callback(_call, cu.cuGraphExecDestroy, executable)
+            if not executable:
+                raise RuntimeError("missing executable graph")
+            cleanup.callback(_call, cu.cuStreamSynchronize, self.stream)
+            if getattr(cu, "cuGraphUpload", None):
+                _call(cu.cuGraphUpload, executable, self.stream)
+            captured = CapturedGraph(self, executable, nodes.value, edges.value)
+            try:
+                yield captured
+            finally:
+                captured.executable = None
+
+    @contextmanager
+    def capture_forkjoin_graph(self, lanes, ops_by_lane_fn):
+        """One callable per node. Each receives its lane index and nonblocking stream."""
+        ops = tuple(ops_by_lane_fn)
+        if lanes != 4 or len(ops) <= lanes:
+            raise ValueError("expected four populated lanes")
+        cu = self.cu
+        with ExitStack() as cleanup:
+            workers = [_Handle() for _ in range(lanes)]
+            fork, joins = _Handle(), [_Handle() for _ in workers]
+            for stream in workers:
+                try:
+                    _call(cu.cuStreamCreate, byref(stream), 1)
+                finally:
+                    if stream:
+                        cleanup.callback(_call, cu.cuStreamDestroy_v2, stream)
+            for event in (fork, *joins):
+                try:
+                    _call(cu.cuEventCreate, byref(event), 2)
+                finally:
+                    if event:
+                        cleanup.callback(_call, cu.cuEventDestroy_v2, event)
+
+            def enqueue():
+                _call(cu.cuEventRecord, fork, self.stream)
+                for stream in workers:
+                    _call(cu.cuStreamWaitEvent, stream, fork, 0)
+                for i, op in enumerate(ops):
+                    op(i % lanes, workers[i % lanes])
+                for stream, event in zip(workers, joins):
+                    _call(cu.cuEventRecord, event, stream)
+                    _call(cu.cuStreamWaitEvent, self.stream, event, 0)
+
+            with self.capture_graph(enqueue) as graph:
+                if (graph.nodes, graph.edges) != (len(ops), len(ops) - lanes):
+                    raise RuntimeError("invalid CUDA fork/join topology")
+                yield graph
+
+    def time_graph(self, replay_fn, *, inner_rows=16, warmups=6, repeats=15,
+                   deadline_ns=None, clock_ns=time.monotonic_ns) -> dict:
+        if inner_rows < 1:
+            raise ValueError("expected a positive replay count")
+
+        def batch():
+            for _ in range(inner_rows):
+                replay_fn()
+
+        times = self._time(batch, warmups, repeats, deadline_ns=deadline_ns, clock_ns=clock_ns)["raw_us"]
+        result = _statistics(t / inner_rows for t in times)
+        graph = getattr(replay_fn, "__self__", None)
+        nodes = getattr(graph, "nodes", 1)
+        mode = "graph_parallel" if getattr(graph, "edges", 0) == nodes - 4 else "graph_chain"
+        timing = BatchTimingV1("cuda_event", mode, inner_rows, nodes, times, result["raw_us"], None, None)
+        return dict(result, batch_us=times, inner_rows=inner_rows, batch_timing=timing)
+
+    def measure_direct_launch(self, enqueue_fn, *, launches, warmups=6, repeats=15, inner_reps=1,
+                              deadline_ns=None, clock_ns=time.monotonic_ns) -> dict:
+        if launches < 1 or inner_reps < 1:
+            raise ValueError("expected positive launch and batch counts")
+
+        def batch():
+            for _ in range(launches * inner_reps):
+                enqueue_fn()
+
+        times = self._time(batch, warmups, repeats, deadline_ns=deadline_ns, clock_ns=clock_ns)["raw_us"]
+        return dict(_statistics(t / inner_reps for t in times), batch_us=times, inner_rows=inner_reps)
+
+    def stabilize_clocks(self, burn_fn, anchor_fn, *, deadline_ns=None, clock_ns=time.monotonic_ns,
+                         max_windows=12, required_stable=3, spread_pct=2.0) -> dict:
+        if min(max_windows, required_stable) < 1 or spread_pct < 0:
+            raise ValueError("invalid clock stabilization window")
+        history = []
+        for window in range(1, max_windows + 1):
+            if deadline_ns is not None:
+                _deadline(deadline_ns, clock_ns)
+            burn_fn()
+            anchor = anchor_fn()
+            anchor = anchor["median_us"] if isinstance(anchor, dict) else anchor
+            nvml = sample_nvml_telemetry(self.identity["pci_bus_id"])
+            core, memory = nvml.get("sm_clock_mhz"), nvml.get("mem_clock_mhz")
+            available = bool(core and memory)
+            history.append((core, memory) if available else (anchor,))
+            recent = history[-required_stable:]
+            stable = (len(recent) == required_stable and len({len(x) for x in recent}) == 1 and
+                      all(min(x) > 0 and 100 * (max(x) - min(x)) <= spread_pct * min(x)
+                          for x in zip(*recent)))
+            if stable:
+                break
+        limit = nvml.get("power_limit_mw")
+        return dict(clock_core_mhz=core or None, clock_memory_mhz=memory or None, temperature_c=nvml.get("temp_c"),
+                    power_limit_w=limit / 1000 if limit else None, throttled=bool(nvml.get("throttle_reasons")),
+                    throttle_reasons=nvml.get("throttle_reasons"), raw_throttle_reasons=nvml.get("raw_throttle_reasons"),
+                    stable=stable, windows=window, nvml_available=available)
+
+    def measure_perturbation_pct(self, workload_fn, *, warmups=3, repeats=9) -> float:
+        """Alternate matched outer windows with and without per-iteration events."""
+        if warmups < 0 or repeats < 1:
+            raise ValueError("invalid perturbation sample counts")
+        with ExitStack() as cleanup:
+            start, end = _Handle(), _Handle()
+            for event in (start, end):
+                _call(self.cu.cuEventCreate, byref(event), 0)
+                cleanup.callback(_call, self.cu.cuEventDestroy_v2, event)
+
+            def batch(instrument):
+                for _ in range(4):
+                    if instrument:
+                        _call(self.cu.cuEventRecord, start, self.stream)
+                    workload_fn()
+                    if instrument:
+                        _call(self.cu.cuEventRecord, end, self.stream)
+
+            times = ([], [])
+            for i in range(-warmups, repeats):
+                for instrument in (i % 2, 1 - i % 2):
+                    elapsed = self._time(lambda: batch(instrument), 0, 1)["median_us"]
+                    if i >= 0:
+                        times[instrument].append(elapsed)
+            ratio = 100 * (median(times[1]) / median(times[0]) - 1)
+            if not math.isfinite(ratio):
+                raise RuntimeError("invalid CUDA event perturbation")
+            return ratio
 
     def launch_and_time(self, fn, grid, block, args, *, shared_mem=0, warmups: int = 1,
                         repeats: int = 7) -> dict:
@@ -385,30 +633,49 @@ class CudaTier0Collector:
 
     def build_tier0_sample(self, *, kernel_class: str, group_id: str, candidate_id: str,
                            timing: dict, resources=None, static_attrs=None,
-                           anchor_drift_pct=None, parity_ok=None) -> CounterSample:
+                           anchor_drift_pct=None, parity_ok=None, perturbation_pct: float = 0.0,
+                           kernel_attrs: KernelAttrsV1 | Sequence[KernelAttrsV1] | None = None) -> CounterSample:
         self._require_open()
         attrs = {**(static_attrs or {}), **(resources or {})}
         attrs.pop("fn", None)
-        attrs.update(nvml=sample_nvml_telemetry(self.identity["pci_bus_id"]),
-                     mig_parent_telemetry=self.identity["mig_parent_telemetry"])
+        if kernel_attrs is not None:
+            attrs["kernel_attrs"] = (kernel_attrs.to_dict() if isinstance(kernel_attrs, KernelAttrsV1)
+                                     else tuple(item.to_dict() for item in kernel_attrs))
+        if "nvml" not in attrs:
+            attrs["nvml"] = sample_nvml_telemetry(self.identity["pci_bus_id"])
+        attrs["mig_parent_telemetry"] = self.identity["mig_parent_telemetry"]
         return CounterSample(
             "tier0_calibration", self.sku, kernel_class, group_id, candidate_id,
-            duration_us=timing["median_us"], raw_us=timing["raw_us"], perturbation_pct=0.0,
+            duration_us=timing["median_us"], raw_us=timing["raw_us"], perturbation_pct=perturbation_pct,
             iqr_over_median=timing["iqr_over_median"], p95_over_median=timing["p95_over_median"],
             anchor_drift_pct=anchor_drift_pct, parity_ok=parity_ok, static_attrs=attrs,
             diagnostic_only=False,
         )
 
 
+NCU_LEARN_METRICS = ("gpu__time_duration.sum", "dram__bytes_read.sum", "dram__bytes_write.sum",
+                     "lts__t_sector_hit_rate.pct", "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct")
+_permission_denied = set()
+
+
+def reset_ncu_permission_cache():
+    _permission_denied.clear()
+
+
 def collect_ncu_diagnostic(cmd, *, sku: SkuFingerprint, kernel_class="diagnostic",
                            group_id="ncu", candidate_id="ncu", timeout_s=60.0, metrics=None,
+                           manifest=None, probe_dram_amplification: float | None = None, cache_permission=False,
                            run_fn=None, mig_parent_telemetry=False) -> tuple[list[CounterSample], dict]:
     """Run one NCU invocation. Never retry a permission failure or profile a MIG parent."""
     if mig_parent_telemetry or "mig" in sku.norm_device_name:
         return [], {"status": "skipped_mig"}
+    if cache_permission and sku in _permission_denied:
+        return [], {"status": "unavailable_perm"}
     if not cmd or isinstance(cmd, (str, bytes)) or not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError("expected a command argument vector and positive timeout")
-    argv = ["ncu", "--csv", "--page", "raw", "--units", "base"]
+    argv = ["ncu", "--csv", "--page", "raw", "--print-units", "base"]
+    if metrics is None:
+        metrics = NCU_LEARN_METRICS
     if metrics:
         names = metrics.split(",") if isinstance(metrics, str) else list(metrics)
         if "gpu__time_duration.sum" not in names:
@@ -423,14 +690,19 @@ def collect_ncu_diagnostic(cmd, *, sku: SkuFingerprint, kernel_class="diagnostic
         return [], {"status": "unavailable", "error": str(exc)}
     stdout, stderr = result.stdout or "", result.stderr or ""
     if "ERR_NVGPUCTRPERM" in stdout or "ERR_NVGPUCTRPERM" in stderr:
+        if cache_permission:
+            _permission_denied.add(sku)
         return [], {"status": "unavailable_perm"}
     if result.returncode:
-        return [], {"status": "error", "returncode": result.returncode, "stderr": stderr}
-    records = parse_ncu_csv(stdout, capture_mode="cold_flushed_micro", cache_control_all=False,
-                            perturbation_pct=None)
-    samples = [cuda_record_to_counter_sample(r, sku=sku, kernel_class=kernel_class,
-                                             group_id=group_id, candidate_id=candidate_id)
-               for r in records]
+        return [], {"status": "error", "returncode": result.returncode, "stderr": stderr or stdout}
+    try:
+        records = parse_ncu_csv(stdout, capture_mode="cold_flushed_micro", cache_control_all=False,
+                                perturbation_pct=None, manifest=manifest)
+        samples = [cuda_record_to_counter_sample(r, sku=sku, kernel_class=kernel_class,
+                    group_id=group_id, candidate_id=candidate_id, probe_dram_amplification=probe_dram_amplification)
+                   for r in records]
+    except (ValueError, TypeError, KeyError, OverflowError, csv.Error) as exc:
+        return [], {"status": "parse_error", "error": str(exc)}
     return samples, {"status": "ok" if samples else "empty"}
 
 

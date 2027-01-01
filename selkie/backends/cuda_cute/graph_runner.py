@@ -1375,12 +1375,37 @@ class LiveCudaGraphDriver:
     def download(self, slot, data):
         self._call("transfer", self._handle, self.indices[slot], data.ctypes.data, data.nbytes, 0)
 
-    def add_kernel_node(self, node, binding=None):
+    @staticmethod
+    def _dynamic_smem(node):
         # Emitter footprints include static arrays. Only dynamic storage
         # is passed to CUDA, or the explicit size for external kernels.
         uses_dynamic = (not node.kernel_shape or node.kernel_name.endswith("_tiled")
                         or node.kernel_name == "selkie_hyper_connection_read")
-        dynamic = node.shared_bytes if uses_dynamic and node.causal_guard is None else 0
+        return node.shared_bytes if uses_dynamic and node.causal_guard is None else 0
+
+    def query_bound_kernel_attrs(self, node, binding, *, image_digest, collector=None):
+        """Resolve a runtime host symbol to a CUfunction without creating a graph node."""
+        from .counter_driver import CudaTier0Collector, _call
+        validate_kernel_binding_geometry(node, binding)
+        if collector is None:
+            device = ct.c_int()
+            _call(self.lib.cudaGetDevice, ct.byref(device))
+            with CudaTier0Collector(device.value) as active:
+                return self.query_bound_kernel_attrs(node, binding, image_digest=image_digest, collector=active)
+        symbol, _ = binding(node, self._slot_pointer)
+        fn = ct.c_void_p()
+        resolve = self.lib.cudaGetFuncBySymbol
+        resolve.argtypes = [ct.POINTER(ct.c_void_p), ct.c_void_p]
+        _call(resolve, ct.byref(fn), symbol)
+        resources = collector.function_resources(fn, node.kernel_name, prod(node.threads), self._dynamic_smem(node))
+        return collector.kernel_attrs_v1(resources, image_digest=image_digest)
+
+    def kernel_resource_facts(self, node, binding, *, key_digest, schedule_digest, **options):
+        attrs = self.query_bound_kernel_attrs(node, binding, **options)
+        return attrs.to_resource_facts(key_digest=key_digest, schedule_digest=schedule_digest)
+
+    def add_kernel_node(self, node, binding=None):
+        dynamic = self._dynamic_smem(node)
         dims = (*node.grid, *node.threads, dynamic, node.pdl_overlap)
         if binding is None:
             if node.conditional or node.cuda:

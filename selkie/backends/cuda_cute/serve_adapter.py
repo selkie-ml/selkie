@@ -174,10 +174,31 @@ def _layout(config: dict) -> _Decoder:
 _generation = ContextVar("cuda_generation", default=None)
 
 
+def load_cached_cuda_calibration(profile, root=None):
+    """Return a compatible, fresh disk fit for this exact live profile, with no device work."""
+    from ...learn_math import Design
+    from ...runtime.learn_calibration import load_calibration
+    from ...runtime.learn_contracts import LiveIdentity
+    from ...runtime.learn_fit import physical_priors
+    from .learn import cuda_identity_from_profile, roof_probe_source_digest
+
+    try:
+        identity = profile if isinstance(profile, LiveIdentity) else cuda_identity_from_profile(profile)
+        if identity.profile.key.backend != "cuda_cute":
+            return None
+        design = Design(key_digest=identity.key.digest, physical_priors=physical_priors(identity.profile))
+        return load_calibration(identity, root=root, design_digest=design.design_digest,
+                                implementation_digest=roof_probe_source_digest())
+    except (OSError, ValueError):
+        return None
+
+
 class _CudaEngine(LogitsEngine):
     def __init__(self, tokenizer, model_path, driver, decoder, weights, resources,
-                 *, attn_splits_override=None, **options):
+                 *, attn_splits_override=None, calibrated_profile=None, calibration_fit=None, **options):
         super().__init__(tokenizer, model_path, backend="cuda_cute", **options)
+        self.calibrated_profile = calibrated_profile
+        self.calibration_fit = calibration_fit
         self._driver = driver
         self._decoder = decoder
         self._weights = weights
@@ -295,7 +316,8 @@ class _CudaEngine(LogitsEngine):
 
 
 def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
-                        served_model_name=None, tokenizer=None, kernel_profile=None, attn_splits_override=None):
+                        served_model_name=None, tokenizer=None, kernel_profile=None, attn_splits_override=None,
+                        calibrated_profile=None, calibration_fit=None):
     if kernel_profile is not None:
         pure_decode.profile_config(kernel_profile)
     checks = BackendChecks("cuda_cute", "CUDA")
@@ -352,5 +374,6 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
                             "Check CUDA_HOME, toolkit headers and GPU architecture support."):
             driver.prepare(decoder, bf16)
         return _CudaEngine(tokenizer, model_path, driver, decoder, weights, resources, quant=quant,
+                           calibrated_profile=calibrated_profile, calibration_fit=calibration_fit,
                            attn_splits_override=attn_splits_override,
                            max_model_len=max_model_len, served_model_name=served_model_name)

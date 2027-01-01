@@ -1,4 +1,5 @@
-// Single NVRTC translation unit. Launch with 256 threads per block.
+// wave67b.cuda.v2.1. Post-warmup verification of the first warp's reduction.
+// Single NVRTC translation unit. Streaming blocks have 256 threads.
 extern "C" __global__ void selkie_roof_launch_noop(unsigned int *checksum, unsigned int iters) {
     if (threadIdx.x == 0) atomicXor(checksum, iters ^ blockIdx.x ^ threadIdx.x);
 }
@@ -55,4 +56,83 @@ extern "C" __global__ void selkie_roof_flush(
         acc ^= v.x ^ v.y ^ v.z ^ v.w;
     }
     fold_block(acc, sink);
+}
+
+extern "C" {
+using Word = unsigned long long;
+
+__global__ void selkie_roof_chain_noop(const Word *in_slot, Word *out_slot, Word tag) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) *out_slot = *in_slot + tag;
+}
+
+__device__ __forceinline__ Word fold_vec(uint4 v) {
+    return (Word(v.x) | (Word(v.y) << 32)) + v.z + v.w;
+}
+
+// Keep four independent transactions in flight. The tail also covers non-grid multiples.
+__device__ __forceinline__ void stream_read(const uint4 *src, Word *sink, Word n) {
+    Word i = blockIdx.x * blockDim.x + threadIdx.x;
+    Word stride = gridDim.x * blockDim.x;
+    Word acc = 0;
+    for (; i + 3 * stride < n; i += 4 * stride) {
+        uint4 a = src[i], b = src[i + stride], c = src[i + 2 * stride], d = src[i + 3 * stride];
+        acc ^= fold_vec(a) ^ fold_vec(b) ^ fold_vec(c) ^ fold_vec(d);
+    }
+    for (; i < n; i += stride) acc ^= fold_vec(src[i]);
+    for (int delta = 16; delta; delta >>= 1)
+        acc ^= __shfl_down_sync(0xffffffffu, acc, delta);
+    if (!(threadIdx.x & 31)) sink[(blockIdx.x * blockDim.x + threadIdx.x) / 32] = acc;
+}
+
+__device__ __forceinline__ void stream_write(uint4 *dst, unsigned seed, Word n) {
+    Word i = blockIdx.x * blockDim.x + threadIdx.x;
+    Word stride = gridDim.x * blockDim.x;
+    unsigned s = seed ^ unsigned(i);
+    uint4 value = make_uint4(s, s + 1, s + 2, s + 3);
+    for (; i + 3 * stride < n; i += 4 * stride) {
+        dst[i] = value;
+        dst[i + stride] = value;
+        dst[i + 2 * stride] = value;
+        dst[i + 3 * stride] = value;
+    }
+    for (; i < n; i += stride) dst[i] = value;
+}
+
+__device__ __forceinline__ void stream_copy(const uint4 *src, uint4 *dst, Word n) {
+    Word i = blockIdx.x * blockDim.x + threadIdx.x;
+    Word stride = gridDim.x * blockDim.x;
+    for (; i + 3 * stride < n; i += 4 * stride) {
+        uint4 a = src[i], b = src[i + stride], c = src[i + 2 * stride], d = src[i + 3 * stride];
+        dst[i] = a;
+        dst[i + stride] = b;
+        dst[i + 2 * stride] = c;
+        dst[i + 3 * stride] = d;
+    }
+    for (; i < n; i += stride) dst[i] = src[i];
+}
+
+__global__ void selkie_roof_stream_read(const uint4 *src, Word *sink, Word n_vec4) {
+    stream_read(src, sink, n_vec4);
+}
+__global__ void selkie_roof_stream_write(uint4 *dst, unsigned seed, Word n_vec4) {
+    stream_write(dst, seed, n_vec4);
+}
+__global__ void selkie_roof_stream_copy(const uint4 *src, uint4 *dst, Word n_vec4) {
+    stream_copy(src, dst, n_vec4);
+}
+__global__ void selkie_roof_stream_mixed(const uint4 *src, uint4 *dst, Word *sink,
+                                                    Word nr, Word nw, unsigned seed) {
+    Word common = nr < nw ? nr : nw;
+    stream_copy(src, dst, common);
+    if (nr > common) stream_read(src + common, sink, nr - common);
+    if (nw > common) stream_write(dst + common, seed, nw - common);
+}
+
+__global__ void selkie_roof_init_pattern(uint4 *dst, Word n_vec4, unsigned seed) {
+    Word stride = gridDim.x * blockDim.x;
+    for (Word i = blockIdx.x * blockDim.x + threadIdx.x; i < n_vec4; i += stride) {
+        unsigned v = seed ^ unsigned(i * 2654435761u);
+        dst[i] = make_uint4(v, v ^ 0x9e3779b9u, v + 0x85ebca6bu, v ^ 0xc2b2ae35u);
+    }
+}
 }
