@@ -120,6 +120,7 @@ class _CudaEngine(LogitsEngine):
         self._attn_splits_override = dict(attn_splits_override or {})
         self._resources = resources.pop_all()
         self._episodes: set[native.Episode] = set()
+        self._prefix_arenas = set()
         self._closed = False
         self._resources_closed = False
 
@@ -136,8 +137,19 @@ class _CudaEngine(LogitsEngine):
                 yield first
                 yield from events
 
+    def prefix_arena(self, **options):
+        from .pure_prefix import PrefixArena
+        with self._driver.lock:
+            if self._closed:
+                raise RuntimeError("CUDA engine is closed")
+            options.setdefault("max_prefix_len", self.info.max_model_len)
+            arena = PrefixArena(self._driver, self._decoder, self._weights, self.info.vocab_size, **options)
+            self._prefix_arenas.add(arena)
+            return arena
+
     @contextmanager
-    def episode(self, prompt_len: int, capacity: int, *, batch_size=None, **options):
+    def episode(self, prompt_len: int, capacity: int, *, batch_size=None, prefix_spec=None,
+                prefix_arena=None, **options):
         with self._driver.lock:
             if self._closed:
                 raise RuntimeError("CUDA engine is closed")
@@ -146,8 +158,15 @@ class _CudaEngine(LogitsEngine):
             self._driver.bind()
             args = (self._driver, self._decoder, self._weights, capacity, prompt_len, self.info.vocab_size)
             options.setdefault("attn_splits_override", self._attn_splits_override)
-            session = (native.Episode(*args, **options) if batch_size is None else
-                       native.BatchEpisode(*args, batch_size, **options))
+            if prefix_spec is not None:
+                from .pure_prefix import PrefixEpisode
+                if prefix_arena is None:
+                    raise ValueError("prefix_spec requires prefix_arena")
+                session = PrefixEpisode(self._driver, self._decoder, self._weights, self.info.vocab_size,
+                                        prefix_arena, prefix_spec, **options)
+            else:
+                session = (native.Episode(*args, **options) if batch_size is None else
+                           native.BatchEpisode(*args, batch_size, **options))
             self._episodes.add(session)
         try:
             yield session
@@ -198,6 +217,9 @@ class _CudaEngine(LogitsEngine):
                 raise errors[0]
             if self._episodes:
                 raise RuntimeError("CUDA episodes still open")
+            for arena in tuple(self._prefix_arenas):
+                arena.close()
+                self._prefix_arenas.discard(arena)
 
             self._driver.bind()
             try:

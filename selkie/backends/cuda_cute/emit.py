@@ -5,6 +5,7 @@ toolkit. Matrix operands are output-major [M,K], [N,K]. Grid comments specify
 blocks, not threads.
 """
 from dataclasses import dataclass
+import math
 
 import numpy as np
 
@@ -1061,9 +1062,18 @@ def lower_grouped_prefix_decode(ir: GQAFlashDecodeIR, schedule: SplitKVSchedule,
     if not {"abi", "input_dtype"} <= signature(lower_prefix_tree_plan).parameters.keys():
         raise NotImplementedError("installed CUDA cascade backend lacks ABI v3 support")
     desc = lower_prefix_tree_plan(plan, arch=arch, abi=3, input_dtype=codec.dtype)
+    # ABI v3 may pad each FP32 record to a float4 boundary.
+    stride = desc.get("partial_stride", plan.head_dim + 2)
+    shape = desc.get("partial_shape")
+    expected = 0
+    if not plan.pass0_skipped:
+        if stride not in (plan.head_dim + 2, plan.head_dim + 4):
+            raise ValueError("inconsistent CUDA cascade v3 partial stride")
+        expected = plan.prefix_partial_bytes // (plan.head_dim + 2) * stride
     if (desc.get("abi") != 3 or desc.get("route") != plan.mode or not desc.get("source")
             or len(desc.get("kernels", ())) != (1 if plan.pass0_skipped else 2)
-            or desc.get("partial_bytes") != plan.prefix_partial_bytes):
+            or desc.get("partial_bytes") != expected
+            or (shape is not None and not plan.pass0_skipped and 4 * math.prod(shape) != expected)):
         raise ValueError("inconsistent CUDA cascade v3 descriptor")
     return desc
 
