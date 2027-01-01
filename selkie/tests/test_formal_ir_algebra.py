@@ -668,7 +668,8 @@ def test_static_safety_rejections_and_zero_false_positives():
     assert assert_formal_ir_valid(StochasticTransitionDAG((bad_kv, repair_ok)), alpha, None).ok
     bp = BitPlaneRefineWitness(s_coh.slot_id, 99, "nested_lattice", True, True)
     bp_ok = StochasticNode("bp", parents=("e8",), fidelity=Fidelity.exact(),
-                           state_reads=(s_coh, SlotSlice(99, "scratch_temp")), bit_plane_witness=bp)
+                           state_reads=(s_coh, SlotSlice(99, "scratch_temp")), state_writes=(s_coh,),
+                           bit_plane_witness=bp)
     assert assert_formal_ir_valid(StochasticTransitionDAG((bad_kv, bp_ok)), alpha, None).ok
 
     # Pass-3 loop skip & non-idempotent cursor rollback.

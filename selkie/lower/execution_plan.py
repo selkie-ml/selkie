@@ -72,8 +72,11 @@ def compute_plan_digest(plan: ExecutionPlan) -> str:
         if isinstance(value, Enum):
             return value.name
         if type(value) is WorkWindow:
-            return {f.name: hex(getattr(value, f.name)) if f.name in ("mask", "expert_mask")
-                    else getattr(value, f.name) for f in fields(value)}
+            window = {f.name: getattr(value, f.name) for f in fields(value)}
+            for name in ("mask", "expert_mask"):
+                if window[name] is not None:
+                    window[name] = hex(window[name])
+            return window
         return {f.name: getattr(value, f.name) for f in fields(value)
                 if (f.name not in ("work_window", "classify_cutoff", "run_owner", "cuda", "conditional")
                     or getattr(value, f.name) is not None)

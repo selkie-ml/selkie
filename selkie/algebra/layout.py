@@ -284,6 +284,11 @@ class Swizzle:
         if not _pow2(atom_bits) or self.b and atom_bits > 1 << self.m_bits:
             raise ValueError("swizzle fractures aligned vector atom")
 
+    def _preserves_cut(self, edge):
+        # Within a destination block the XOR is constant. The prefix ends
+        # on a boundary of every bit toggled in the last partial block.
+        return not edge or (self(edge) ^ edge) < (edge & -edge)
+
     def __call__(self, a):
         if type(a) is not int or a < 0:
             raise ValueError("invalid bit address")
@@ -313,12 +318,7 @@ class ComposedLayout:
                     or any(s % k for s in c.stride.steps[:-1])):
                 raise ValueError("noncontiguous atom")
 
-        # XOR is constant within each destination field block. A cut at
-        # an aligned boundary is preserved if only lower bits are toggled.
-        def closed(edge):
-            return not edge or (self.swizzle(edge) ^ edge) < (edge & -edge)
-
-        if self.swizzle.b and not (closed(lo) and closed(hi)):
+        if self.swizzle.b and not (self.swizzle._preserves_cut(lo) and self.swizzle._preserves_cut(hi)):
             if layout.size // k > 4096 or any(
                     not lo <= self.bit_offset(i) <= hi - atom for i in range(0, layout.size, k)):
                 raise ValueError("swizzled atom out of bounds")
@@ -441,9 +441,18 @@ class TiledCopy:
             raise ValueError("invalid atom")
         if self.swizzle:
             self.swizzle.validate_atom_bits(self.atom_bits)
-        nt, nv = self.thr_layout.size, self.val_layout.size
-        offsets = {self.bit_offset(t, v) for t in range(nt) for v in range(nv)}
-        if offsets != set(range(0, nt * nv * self.atom_bits, self.atom_bits)):
+        # Each successive mode must tile the dense prefix exactly once.
+        # Compare strides in bits because the two address units can differ.
+        layouts = self.thr_layout, self.val_layout
+        modes = sorted((s * layout.unit_bits, n) for layout in layouts
+                       for n, s in zip(layout.shape.dims, layout.stride.steps) if n > 1)
+        extent = self.atom_bits
+        for stride, count in modes:
+            if stride != extent:
+                raise ValueError("aliased, misaligned or out-of-bounds copy")
+            extent *= count
+        if (any(layout.offset for layout in layouts)
+                or self.swizzle and not self.swizzle._preserves_cut(extent)):
             raise ValueError("aliased, misaligned or out-of-bounds copy")
 
     def bit_offset(self, tid, vid):

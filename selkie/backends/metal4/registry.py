@@ -1231,6 +1231,7 @@ def _g_reduce(ctx, node, p, *, panels=1):
                 if (!finite_bits(x)) bad=true;
                 else if (x>peak) { peak=x; idx=int(i); }
             }
+            if (as_type<uint>(peak)==0x80000000u) peak=0.f;
         """ + writes
     else:
         body = """

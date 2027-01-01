@@ -301,7 +301,7 @@ def test_invalid_layouts():
      3.5, 20.459451502683663, 20.40842964100996),
     (ODD, "int8_mma", FidelityTier.BOUNDED_METRIC, 0, 128, 4 + 3 / 16 + 16 / 576,
      1.5625, 21.842, 21.893),
-    (MAP, "int8_mma", FidelityTier.EXACT_0ULP, 1296, 16, 4.5, None, None, None),
+    (MAP, "int8_mma", FidelityTier.BOUNDED_METRIC, 1296, 16, 4.5, None, None, None),
     (NAX, "bf16_mma", FidelityTier.REAL_EXACT_BOUNDED_FP, 0, 64, 4.5, None, None, None),
 ])
 def test_catalog(name, dtype, tier, lut, k, bpw, ops, gaussian, tail):
@@ -311,8 +311,8 @@ def test_catalog(name, dtype, tier, lut, k, bpw, ops, gaussian, tail):
         lower.CODEC_CATALOG[name] = entry
     with pytest.raises(FrozenInstanceError):
         entry.name = "other"
-    lossless = name in (MAP, NAX)
-    history = NVFP4 if lossless else BF16
+    lossless = name == NAX
+    history = {MAP: CALIBRATED, NAX: NVFP4}.get(name, BF16)
     assert entry.name == name and entry.target_family == "expert"
     assert entry.requires_prior_codec == history.prior_codec
     assert entry.payload_bits_per_weight == 4 and entry.int_ops_per_weight == ops
@@ -323,7 +323,7 @@ def test_catalog(name, dtype, tier, lut, k, bpw, ops, gaussian, tail):
     with pytest.raises(VerificationError):
         lower.build_provenance_guarded_overlay(None, name, history)
     with pytest.raises(VerificationError):
-        lower.build_provenance_guarded_overlay(None, name, BF16 if lossless else NVFP4, allow_model_free=True)
+        lower.build_provenance_guarded_overlay(None, name, BF16 if history != BF16 else NVFP4, allow_model_free=True)
 
 
 def test_map_table_size_from_legal_scale_pairs():
@@ -372,7 +372,8 @@ def test_first_quantization_requires_budget(bf16_model, name):
 @pytest.mark.parametrize("name", [MAP, NAX])
 def test_nvfp4_repack_requires_nvfp4_weights(bf16_model, name):
     with pytest.raises(VerificationError):
-        lower.build_provenance_guarded_overlay(bf16_model, name, NVFP4, precision=GATED)
+        lower.build_provenance_guarded_overlay(bf16_model, name, CALIBRATED if name == MAP else NVFP4,
+                                               precision=GATED)
 
 
 @pytest.mark.parametrize("name", [U9, ODD])
@@ -397,7 +398,10 @@ def test_double_quantization_and_catalog_origin_guard(quantized, name):
 
 def test_exact_precision(quantized):
     build = lower.build_provenance_guarded_overlay
-    verify(build(quantized, MAP, NVFP4, precision=EXACT), model=quantized)
+    for history, precision in ((NVFP4, GATED), (CALIBRATED, EXACT)):
+        with pytest.raises(VerificationError):
+            build(quantized, MAP, history, precision=precision)
+    verify(build(quantized, MAP, CALIBRATED), model=quantized)
     overlay = build(quantized, NAX, NVFP4)
     assert overlay.precision.inherit_model_codecs
     verify(overlay, model=quantized)
@@ -405,7 +409,7 @@ def test_exact_precision(quantized):
         build(quantized, NAX, NVFP4, precision=EXACT)
 
 
-@pytest.mark.parametrize("name,history", [(U9, BF16), (ODD, BF16), (MAP, NVFP4), (NAX, NVFP4)])
+@pytest.mark.parametrize("name,history", [(U9, BF16), (ODD, BF16), (MAP, CALIBRATED), (NAX, NVFP4)])
 def test_draft_has_no_eligible_experts(name, history):
     draft = shortlist_decoder(tiny=True, max_len=128, max_verify_m=4)
     assert not lower.model_moe_weight_codecs(draft)
@@ -421,8 +425,9 @@ def test_mixed_model_visits_and_prefix_binding(name):
     assert lower.model_moe_weight_codecs(model, visit_span=first) == {"nvfp4"}
     assert lower.model_moe_weight_codecs(model, visit_span=last) == {"mxfp8"}
     build = lower.build_provenance_guarded_overlay
-    verify(build(model, name, NVFP4), model=model)
-    overlay = build(model, name, NVFP4, visit_span=first,
+    history = CALIBRATED if name == MAP else NVFP4
+    verify(build(model, name, history), model=model)
+    overlay = build(model, name, history, visit_span=first,
                     prefix_class="private_stream", role="early")
     verify(overlay, model=model)
     (binding,) = overlay.visit_bindings
@@ -430,11 +435,11 @@ def test_mixed_model_visits_and_prefix_binding(name):
     assert binding.prefix_class == "private_stream" and binding.role == "early"
     for span in (last, (2, 4), (0, 5), (True, 1), (0, 0)):
         with pytest.raises(VerificationError):
-            build(model, name, NVFP4, visit_span=span)
+            build(model, name, history, visit_span=span)
     with pytest.raises(VerificationError):
-        build(model, name, NVFP4, prefix_class="private_stream")
+        build(model, name, history, prefix_class="private_stream")
     with pytest.raises(VerificationError):
-        build(model, name, NVFP4, role="early")
+        build(model, name, history, role="early")
 
 
 def test_provenance_history_aliases_and_deserialized_ops(quantized):
@@ -444,9 +449,9 @@ def test_provenance_history_aliases_and_deserialized_ops(quantized):
     with pytest.raises(VerificationError):
         build(bf16, U9, replace(BF16, repack_chain=("nvfp4_e2m1_e4m3",)))
     with pytest.raises(VerificationError):
-        build(quantized, MAP, dsl.ProvenanceTag("invalid", prior_codec="nvfp4_e2m1_e4m3"))
+        build(quantized, MAP, replace(CALIBRATED, origin_dtype="invalid"))
     # NVFP4 origin_dtype is accepted alongside BF16 origin_dtype for NVFP4 repacks.
-    verify(build(quantized, MAP, dsl.ProvenanceTag("nvfp4_e2m1_e4m3", prior_codec="nvfp4_e2m1_e4m3")),
+    verify(build(quantized, MAP, replace(CALIBRATED, origin_dtype="nvfp4_e2m1_e4m3")),
            model=quantized)
     # Deserialized string op kind must not slip past GroupedMoE weight inspection.
     bad_visits = tuple(

@@ -46,7 +46,7 @@ def lower_cuda_work_window(window: WorkWindow, *, arch: str, bucket_m: int, row_
             and type(row_bytes) is int and row_bytes > 0 and type(base_ptr) is int and base_ptr > 0,
             "invalid CUDA bucket or pointer")
     if expert_mask is None:
-        expert_mask = window.expert_mask or None
+        expert_mask = window.expert_mask
     require(expert_mask is None or type(expert_mask) is int and expert_mask >= 0,
             "invalid CUDA expert mask")
     # Tensor maps are admitted only for a single contiguous range. Holes need

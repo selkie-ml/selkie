@@ -309,12 +309,35 @@ def q048_sample_verify(
     tokens: Sequence[int], target_q048: Sequence[int] | np.ndarray,
     offer_laws_q048: Sequence[tuple[Sequence[int], Sequence[int]]], raw_words: Iterable[int],
 ) -> tuple[int, int]:
-    """Sample the emitted token in vocabulary order, consuming supplied words only."""
+    """Draw exact acceptance and positive-excess masses in vocabulary order.
+
+    Each conditional Bernoulli compares a uniform binary fraction to a rational
+    endpoint. Refine it only when a boundary falls inside the current word
+    interval. This preserves the single-word mapping for grid-aligned laws.
+    """
     canon_tokens, masses_exact, miss_exact, residual_exact = _q048_exact_offer_state(
         tokens, target_q048, offer_laws_q048)
-    emitted = [miss_exact * x for x in residual_exact]
-    for tok, mass in zip(canon_tokens, masses_exact):
-        emitted[tok] += mass
-    counts = _apportion_fractions(emitted, Q048_SCALE)
-    ordinal, used = q048_ordinal_below(raw_words, Q048_SCALE)
-    return q048_select(counts, ordinal), used
+    accepts = dict(zip(canon_tokens, masses_exact))
+    words = iter(raw_words)
+    prefix = used = 0
+    endpoint = Fraction(0)
+    for token, excess in enumerate(residual_exact):
+        # On a miss every rejected token has zero positive excess.
+        mass = accepts.get(token, miss_exact * excess)
+        if not mass:
+            continue
+        endpoint += mass
+        while True:
+            # The draw lies in [prefix, prefix+1) / 2**(64*used).
+            if used:
+                boundary = endpoint.numerator << (64 * used)
+                if (prefix + 1) * endpoint.denominator <= boundary:
+                    return token, used
+                if prefix * endpoint.denominator >= boundary:
+                    break
+            try:
+                prefix = (prefix << 64) | _uint(next(words))
+            except StopIteration:
+                raise ValueError("Exhausted raw words") from None
+            used += 1
+    raise AssertionError("incomplete offer law")

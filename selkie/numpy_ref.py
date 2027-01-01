@@ -359,7 +359,9 @@ def _reduce(x, monoid):
             good = np.isfinite(x)
             clean = np.where(good, x, -np.inf)
             ids = np.where(good.any(-1), clean.argmax(-1), -1).astype(np.int32)
-            return ids, clean.max(-1), ~good.all(-1)
+            peak = clean.max(-1)
+            # Preserve the first finite winner's index and canonicalize zero ties.
+            return ids, np.where(peak == 0, 0., peak), ~good.all(-1)
         case "lse":
             return np.logaddexp.reduce(x, axis=-1)
         case "softmax":
