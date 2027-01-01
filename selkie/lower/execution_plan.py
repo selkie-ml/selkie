@@ -352,6 +352,20 @@ def _check_epoch(plan, epoch, op_ids):
     return compute
 
 
+def _conditional_target(profile, predicate):
+    # Conditional execution grants no extended register or shared-memory limits.
+    from ..target import TargetProfile
+    if type(profile) is not TargetProfile or getattr(profile, "supports_conditional_graph", None) is False:
+        return False
+    # Existing compact device-counter tapes require a classifier receipt on
+    # newly eligible architectures. A WHILE capability alone cannot certify it.
+    if predicate == "device_counter" and getattr(profile, "supports_conditional_graph", None) is not True:
+        return bool(_cuda_arch(profile))
+    return bool(_cuda_arch(profile) or (
+        profile.key.backend in ("cuda_cute", "synthetic") and profile.warp_size == 32
+        and profile.key.arch == profile.schedule_arch and profile.key.arch in ("sm89", "sm90")))
+
+
 def _conditional_counters(plan, profile, backing):
     counters = set()
     for epoch in plan.epochs:
@@ -359,7 +373,7 @@ def _conditional_counters(plan, profile, backing):
             if type(op) is not LaunchNode or op.conditional is None:
                 continue
             c = op.conditional
-            require(_cuda_arch(profile) and type(c) is BoundedConditional
+            require(type(c) is BoundedConditional and _conditional_target(profile, c.predicate)
                     and type(c.kind) is str and c.kind in ("IF", "WHILE")
                     and type(c.first_row) is int and c.first_row >= 0
                     and _positive(c.max_iters) and c.first_row + c.max_iters <= plan.bucket_m <= 8

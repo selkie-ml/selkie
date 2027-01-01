@@ -147,6 +147,56 @@ def emit_hip_subgraph(program, target=None, *, wave_size=None):
     return emit_hip(program, target, wave_size=wave_size)
 
 
+@dataclass(slots=True)
+class GuardedLoop:
+    graph: object
+    k: int
+    guarded: bool
+    max_steps: int | None = None
+    _steps_used: int = 0
+
+    def replay(self):
+        replay_guarded_loop(self)
+
+    def close(self):
+        self.graph.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def capture_guarded_loop(driver, forward, advance=None, *, k, enabled=False, supported=True,
+                         fallback=None, max_steps=None):
+    """Capture one fixed graph, using a normal one-step capture on fallback."""
+    if type(k) is not int or not 1 <= k <= 16:
+        raise ValueError("expected 1..16 repetitions")
+    if max_steps is not None and (type(max_steps) is not int or max_steps < 0):
+        raise ValueError("expected nonnegative integer max_steps")
+    if not enabled or not supported or advance is None:
+        return GuardedLoop(driver.capture(fallback or forward), k, False, max_steps=max_steps)
+
+    def record():
+        for _ in range(k):
+            forward()
+            advance()
+
+    return GuardedLoop(driver.capture(record), k, True, max_steps=max_steps)
+
+
+def replay_guarded_loop(loop):
+    if loop.guarded:
+        loop.graph.replay()
+    else:
+        if loop.max_steps is not None:
+            if loop._steps_used + loop.k > loop.max_steps:
+                raise RuntimeError("fallback replay would exceed max_steps or capacity")
+            loop._steps_used += loop.k
+        loop.graph.replay(loop.k)
+
+
 class LiveHipGraphDriver:
     """Own the main stream, optional worker streams and captured resources."""
 
@@ -337,6 +387,11 @@ class LiveHipGraphDriver:
             return int(self.download(flag, 1, np.uint32)[0])
         finally:
             self.free(flag)
+
+    def capture_guarded_loop(self, forward, advance=None, **options):
+        return capture_guarded_loop(self, forward, advance, **options)
+
+    replay_guarded_loop = staticmethod(replay_guarded_loop)
 
     def capture(self, callback) -> _Graph:
         if self._capturing:

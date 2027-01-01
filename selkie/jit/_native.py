@@ -63,6 +63,13 @@ def bind(lib):
         "sjb_toggle": [Handle, U32, P(U64)], "sjb_drained": [Handle, U64],
         "sjb_counts": [Handle, P(U64), P(U64)], "sjb_destroy": [Handle],
     }
+    # Wave 59 mock and externally supplied v1 libraries predate this extension.
+    if hasattr(lib, "sjg_create"):
+        create = [U32, P(U32), Size, Size, U32]
+        signatures.update(sjg_create=[*create, Size, P(Handle)],
+                          sjg_create_aot=[*create, P(Handle)],
+                          sjg_run=[Handle, P(SjArgs), P(U64), P(U64)],
+                          sjg_info=[Handle, P(Size), P(U32)], sjg_destroy=[Handle])
     for name, args in signatures.items():
         fn = getattr(lib, name)
         fn.argtypes = args
@@ -201,11 +208,14 @@ class Plan:
             self.cond.wait_for(lambda: self.active == 0)
             try:
                 if handle is not None:
-                    check(self.lib.sjb_destroy(handle))
+                    self._destroy(handle)
             finally:
                 self.handle = None
                 self.destroyed = True
                 self.cond.notify_all()
+
+    def _destroy(self, handle):
+        check(self.lib.sjb_destroy(handle))
 
     def __del__(self):
         if self.handle is not None:

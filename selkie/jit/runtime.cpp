@@ -1,4 +1,5 @@
 #include "slot.hpp"
+#include <algorithm>
 #include <bit>
 #include <memory>
 #include <mutex>
@@ -17,26 +18,33 @@ namespace {
 struct Pool {
     sj::Arena arena;
     std::mutex mutex;
-    unsigned stack[sj::Arena::count];
+    bool occupied[sj::Arena::count]{};
     unsigned available = 0;
 
     Pool() {
         SjProbe p;
-        if (arena.create(p)) {
-            for (unsigned i = 0; i < sj::Arena::count; ++i) stack[available++] = i;
-        }
+        if (arena.create(p)) available = sj::Arena::count;
     }
     int reserve(SjSlot &s, unsigned count) {
         if (!arena.rw) return s.fixed ? SJ_UNAVAILABLE : SJ_OK;
         std::lock_guard lock(mutex);
-        if (available < count) return SJ_CAPACITY;
+        if (count <= s.reserved) return SJ_OK;
+        if (available < count - s.reserved) return SJ_CAPACITY;
         s.arena = &arena;
-        while (s.reserved < count) s.slices[s.reserved++] = stack[--available];
+        for (unsigned i = sj::Arena::count; s.reserved < count;) {
+            if (occupied[--i]) continue;
+            occupied[i] = true;
+            --available;
+            s.slices[s.reserved++] = i;
+        }
         return SJ_OK;
     }
     void release(SjSlot &s) {
         std::lock_guard lock(mutex);
-        while (s.reserved) stack[available++] = s.slices[--s.reserved];
+        while (s.reserved) {
+            occupied[s.slices[--s.reserved]] = false;
+            ++available;
+        }
     }
 };
 Pool &pool() {
@@ -57,6 +65,51 @@ int32_t boundary(F fn) noexcept {
     catch (...) { return SJ_INTERNAL; }
 }
 } // namespace
+
+namespace sj {
+// Immutable images share the fixed-slot allocator. No executable alias is
+// exposed until all writes and instruction cache maintenance have completed.
+SjKernel publish_extent(const uint32_t *words, size_t used, size_t &offset) {
+    auto &p = pool();
+    std::lock_guard lock(p.mutex);
+    if (!used || used > Arena::bytes || !p.arena.rw) return nullptr;
+    unsigned n = (used + SJ_MAX_CODE_BYTES - 1) / SJ_MAX_CODE_BYTES;
+    unsigned run = 0;
+    for (unsigned i = 0; i < Arena::count; ++i) {
+        run = p.occupied[i] ? 0 : run + 1;
+        if (run != n) continue;
+        unsigned first = i + 1 - n;
+        offset = size_t(first) * SJ_MAX_CODE_BYTES;
+        if (!p.arena.write(offset, words, used)) return nullptr;
+        p.arena.synchronize(offset, used);
+#if defined(__linux__) && defined(__aarch64__)
+        // The RW/RX alias maintenance above must precede the compiler hook.
+        auto *entry = reinterpret_cast<char *>(p.arena.rx + offset);
+        __builtin___clear_cache(entry, entry + used);
+#endif
+        std::fill_n(p.occupied + first, n, true);
+        p.available -= n;
+        return reinterpret_cast<SjKernel>(p.arena.rx + offset);
+    }
+    return nullptr;
+}
+
+bool release_extent(size_t offset, size_t used) {
+    auto &p = pool();
+    std::lock_guard lock(p.mutex);
+    static constexpr uint8_t zero[SJ_MAX_CODE_BYTES]{};
+    if (!used || used > Arena::bytes || offset % sizeof zero != 0) return false;
+    unsigned first = unsigned(offset / sizeof zero);
+    unsigned n = unsigned((used + sizeof zero - 1) / sizeof zero);
+    if (!n || first > Arena::count || n > Arena::count - first) return false;
+    for (unsigned i = 0; i < n; ++i)
+        if (!p.arena.write(offset + i * sizeof zero, zero, sizeof zero)) return false;
+    p.arena.synchronize(offset, n * sizeof zero);
+    std::fill_n(p.occupied + first, n, false);
+    p.available += n;
+    return true;
+}
+} // namespace sj
 
 uint32_t sj_abi_version() {
     return sj_check_process_valid() == SJ_OK ? SJ_ABI_VERSION : uint32_t(SJ_STALE);
