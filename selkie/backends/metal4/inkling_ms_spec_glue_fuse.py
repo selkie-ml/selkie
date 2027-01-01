@@ -622,9 +622,8 @@ kernel void ms_glue_router_split_e(BASE,BF(w,2),GRID) {
 
 template<uint Tile>
 inline void glue_top8(device SpecCtrl &ctl,device Arena &a,device const float *bias,uint tid,
-                      threadgroup uint *chosen,threadgroup uint *starts,threadgroup atomic_uint *counts) {
+                      threadgroup uint *chosen,threadgroup uint *starts,threadgroup uint *counts) {
     LANES;
-    if(tid<128) atomic_store_explicit(&counts[tid],0u,memory_order_relaxed);
     uint r=warp;
     if(r<ctl.live) {
         float unbiased[4], scores[4], prob=0;
@@ -664,14 +663,14 @@ inline void glue_top8(device SpecCtrl &ctl,device Arena &a,device const float *b
 }
 kernel void ms_glue_router_top8_t@TILE@(LAYER,FP(bias,3),GRID) {
     threadgroup uint chosen[128], starts[128];
-    threadgroup atomic_uint counts[128];
+    threadgroup uint counts[128];
     glue_top8<@TILE@>(ctl,a,bias,tid,chosen,starts,counts);
 }
 kernel void ms_glue_router_gemv_top8_1tg(LAYER,BF(w,3),FP(bias,4),GRID) {
     LANES;
     threadgroup bfloat4 feat_sm[D/4];
     threadgroup uint chosen[128], starts[128];
-    threadgroup atomic_uint counts[128];
+    threadgroup uint counts[128];
     for(uint r=0;r<ctl.live;r++) {
         for(uint j=tid;j<D/4;j+=512) feat_sm[j]=bfloat4(load4(a.features+r*D+j*4));
         threadgroup_barrier(mem_flags::mem_threadgroup);

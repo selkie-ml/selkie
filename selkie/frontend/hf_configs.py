@@ -387,6 +387,15 @@ _DEFAULTS = {
     ),
 }
 FAMILIES: tuple[str, ...] = tuple(_DEFAULTS)
+_DEEPSEEK_V2_DEFAULTS = dict(
+    _DEFAULTS["deepseek_v3"], hidden_size=2048, intermediate_size=10944,
+    moe_intermediate_size=1408, num_hidden_layers=27, num_attention_heads=16,
+    num_key_value_heads=16, q_lora_rank=None, n_routed_experts=64,
+    n_shared_experts=2, num_experts_per_tok=6, first_k_dense_replace=1,
+    n_group=1, topk_group=1, norm_topk_prob=False, routed_scaling_factor=1.,
+    scoring_func="softmax", topk_method="greedy", vocab_size=102400,
+    rope_scaling=dict(_DEFAULTS["deepseek_v3"]["rope_scaling"], mscale=.707, mscale_all_dim=.707),
+)
 _Q4 = "qwen4_35b_a3b"
 _INK = "inkling_2_mini"
 
@@ -443,7 +452,7 @@ def _validate(f, p):
               "num_experts_per_tok", "decoder_sparse_step", "moe_layer_freq", "n_group",
               "topk_group", "moe_intermediate_size", "kv_lora_rank", "q_lora_rank",
               "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim", "max_position_embeddings"):
-        if k in p:
+        if k in p and not (k == "q_lora_rank" and p[k] is None):
             _positive(p[k], k)
     for k in ("max_window_layers", "first_k_dense_replace", "num_experts", "n_routed_experts",
               "num_local_experts", "n_shared_experts", "shared_expert_intermediate_size"):
@@ -455,7 +464,7 @@ def _validate(f, p):
               "embedding_multiplier", "attention_multiplier"):
         if k in p:
             _positive(p[k], k, integer=False, minimum=0)
-    for k in ("attention_bias", "mlp_bias", "tie_word_embeddings", "mxfp4", "use_sliding_window",
+    for k in ("attention_bias", "mlp_bias", "tie_word_embeddings", "mxfp4", "nvfp4", "use_sliding_window",
               "use_qk_norm", "norm_topk_prob", "norm_before_gate", "use_conv_bias", "use_bias"):
         if k in p and type(p[k]) is not bool:
             raise ValueError(f"invalid {k}")
@@ -506,10 +515,13 @@ def _validate(f, p):
     if p.get("num_experts_per_tok", 0) > e and not (f == "qwen3_next" and not e):
         raise ValueError("invalid expert count")
     if f == "deepseek_v3":
-        g = p["n_group"]
-        if (e % g or e // g < 2 or p["topk_group"] > g
-                or p["topk_group"] * (e // g) < p["num_experts_per_tok"]
-                or p["topk_method"] != "noaux_tc" or p["scoring_func"] != "sigmoid"):
+        g, take, method = p["n_group"], p["topk_group"], p["topk_method"]
+        if (method not in ("greedy", "group_limited_greedy", "noaux_tc")
+                or p["scoring_func"] not in ("sigmoid", "softmax")):
+            raise ValueError("invalid DeepSeek routing")
+        if method == "noaux_tc" and (p["scoring_func"] != "sigmoid" or e // g < 2):
+            raise ValueError("invalid noaux_tc routing")
+        if method != "greedy" and (e % g or take > g or take * (e // g) < p["num_experts_per_tok"]):
             raise ValueError("invalid grouped routing")
     d = p.get("qk_rope_head_dim", p.get("rope_dim", p["head_dim"] * p.get("partial_rotary_factor", 1)))
     if type(d) not in (int, float) or d <= 0 or d % 2 or (f != "deepseek_v3" and d > p["head_dim"]):
@@ -557,7 +569,9 @@ def _tiny(f, p):
         p.update(hidden_size=32, intermediate_size=32)
     if f == "deepseek_v3":
         p.update(qk_nope_head_dim=4, qk_rope_head_dim=8, v_head_dim=3,
-                 q_lora_rank=6, kv_lora_rank=5, n_group=3, topk_group=2)
+                 q_lora_rank=6 if p["q_lora_rank"] is not None else None, kv_lora_rank=5)
+        if p["topk_method"] != "greedy":
+            p.update(n_group=3, topk_group=2)
     if f in ("qwen3_next", _Q4):
         p.update(linear_num_key_heads=2, linear_num_value_heads=4,
                  linear_key_head_dim=4, linear_value_head_dim=3)
@@ -579,6 +593,9 @@ def parse_hf_config(raw: Mapping[str, object] | str | Path, *, max_layers: int |
         raise ValueError("expected a text configuration")
     data = dict(raw.get("text_config", raw))
     f = data.pop("model_type", None)
+    v2 = f == "deepseek_v2"
+    if v2:
+        f = "deepseek_v3"
     if f == "qwen4":
         f = _Q4
     if f not in FAMILIES:
@@ -605,7 +622,8 @@ def parse_hf_config(raw: Mapping[str, object] | str | Path, *, max_layers: int |
             for k, v in zip(("loop_start", "loop_end", "loop_passes"), ("core_start", "core_end", "num_passes")):
                 if v in loop:
                     data[k] = loop[v]
-    p = {**_DEFAULTS[f], **data}
+    defaults = _DEEPSEEK_V2_DEFAULTS if v2 else _DEFAULTS[f]
+    p = {**defaults, **data}
     p["tie_word_embeddings"] = data.get("tie_word_embeddings", raw.get("tie_word_embeddings",
                                                                       p.get("tie_word_embeddings", False)))
     p.setdefault("attention_bias", f == "qwen2")
@@ -769,13 +787,17 @@ def _layer_shapes(c, i):
     elif f == "deepseek_v3":
         q, r = p["q_lora_rank"], p["kv_lora_rank"]
         nr, ro, v = p["qk_nope_head_dim"], p["qk_rope_head_dim"], p["v_head_dim"]
-        weight(a+"q_a_proj", q, h)
-        weight(a+"q_a_layernorm", q)
-        weight(a+"q_b_proj", heads*(nr+ro), q)
-        weight(a+"kv_a_proj_with_mqa", r+ro, h)
+        bias = p["attention_bias"]
+        if q is None:
+            weight(a+"q_proj", heads*(nr+ro), h, bias=bias)
+        else:
+            weight(a+"q_a_proj", q, h, bias=bias)
+            weight(a+"q_a_layernorm", q)
+            weight(a+"q_b_proj", heads*(nr+ro), q)
+        weight(a+"kv_a_proj_with_mqa", r+ro, h, bias=bias)
         weight(a+"kv_a_layernorm", r)
         weight(a+"kv_b_proj", heads*(nr+v), r)
-        weight(a+"o_proj", h, heads*v)
+        weight(a+"o_proj", h, heads*v, bias=bias)
     else:
         bias = p["attention_bias"]
         if f == "phi3":
@@ -824,7 +846,7 @@ def _layer_shapes(c, i):
                 ff(name, p["moe_intermediate_size"])
         if f == "deepseek_v3" and p["n_shared_experts"]:
             ff("mlp.shared_experts.", p["n_shared_experts"]*p["moe_intermediate_size"])
-        if f == "deepseek_v3":
+        if f == "deepseek_v3" and p["topk_method"] == "noaux_tc":
             keys["mlp.gate.e_score_correction_bias"] = (e,)
         if f in ("qwen3_next", _Q4) and p.get("shared_expert_intermediate_size"):
             ff("mlp.shared_expert.", p["shared_expert_intermediate_size"])

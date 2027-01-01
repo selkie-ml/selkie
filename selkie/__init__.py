@@ -117,20 +117,27 @@ def _resolve_serve_engine(model, *, backend="auto", quant="auto", max_model_len=
     options = dict(max_model_len=max_model_len, served_model_name=served_model_name)
     if backend == "echo":
         return EchoServeEngine(model, **options, **kwargs)
-    if backend not in ("auto", "metal4", "rocm_hip", "cuda_cute"):
+    backend = {"cpu": "cpu_sme", "tpu": "tpu_pallas"}.get(backend, backend)
+    if backend not in ("auto", "metal4", "rocm_hip", "cuda_cute", "cpu_sme", "tpu_pallas"):
         raise BackendUnavailableError(
             f"Unknown serving backend {backend!r}", backend=backend,
-            requirement="supported backend name (auto, metal4, cuda_cute, rocm_hip, or echo)",
-            hint="Use --backend auto, --backend metal4, --backend cuda_cute, --backend rocm_hip, "
-                 "or --backend echo for CPU smoke testing.")
+            requirement="supported backend name (auto, metal4, cuda_cute, rocm_hip, cpu_sme, tpu_pallas, or echo)",
+            hint="Use --backend cpu_sme for local CPU inference or --backend echo for smoke testing.")
     if not trust_model_dir:
         raise BackendUnavailableError(
             "Only trusted local model directories are supported", backend=backend,
             requirement="a trusted local model directory",
             hint="Select a checkpoint you trust or use --backend echo without weights.")
     detected = f"{platform.system()} {platform.machine()}"
+    if isinstance(model, str):
+        from .serve.hf_hub import is_hf_repo_id, resolve_or_download_hf_repo
+
+        if is_hf_repo_id(model):
+            options["served_model_name"] = served_model_name or model
+            model = resolve_or_download_hf_repo(model)
     directory = Path(model)
-    if not directory.is_dir():
+    standalone_gguf = directory.is_file() and directory.suffix.lower() == ".gguf"
+    if not directory.is_dir() and not standalone_gguf:
         reason = "is not a directory" if directory.exists() else "does not exist"
         raise BackendUnavailableError(
             f"Model path {model} {reason}. Use --backend echo for testing.", backend=backend,
@@ -138,6 +145,11 @@ def _resolve_serve_engine(model, *, backend="auto", quant="auto", max_model_len=
             hint="Pass a local Hugging Face checkpoint directory containing config.json, tokenizer.json, "
                  "and safetensors weights, or run `selkie serve demo --backend echo` to smoke-test "
                  "the OpenAI endpoint without weights.")
+    if backend == "auto" and standalone_gguf:
+        # The CPU adapter currently owns standalone GGUF execution.
+        from .backends import cpu_sme
+        if cpu_sme.available():
+            backend = "cpu_sme"
     if backend == "auto":
         from .hw_detect import detect_hardware
 
@@ -148,10 +160,11 @@ def _resolve_serve_engine(model, *, backend="auto", quant="auto", max_model_len=
         if device.platform:
             detected += f", {device.platform}"
         backend = {"apple_silicon": "metal4", "amd_rocm": "rocm_hip",
-                   "nvidia_cuda": "cuda_cute"}.get(device.platform)
+                   "nvidia_cuda": "cuda_cute", "google_tpu": "tpu_pallas"}.get(device.platform)
         if backend is None or device.detection_failed:
             raise BackendUnavailableError(
-                "No supported accelerator detected. Use --backend echo for CPU smoke testing.",
+                "No supported accelerator detected. Use --backend cpu_sme for CPU inference "
+                "or --backend echo for smoke testing.",
                 backend="auto", detected=detected,
                 requirement="a supported local serving accelerator (metal4, cuda_cute, or rocm_hip)",
                 details=[f"{name}: {_probe_backend_blocker(name, device)}"
