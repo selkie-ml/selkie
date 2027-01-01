@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from selkie.counters import validate_counter_batch
+from selkie.learn_math import canonical_row_sort_key, continuous_shrinkage_lambda
 from selkie.sim import SelkieSim
 from selkie.target import (CalibrationCoeffs, CusumDriftState, PhysicalCalibrationOverlay,
                            PhysicsGapAlert, RegimeCalibration, SkuFingerprint,
@@ -570,13 +571,32 @@ def predict_regime_us(regime: RegimeCalibration, static_attrs, tier_b_params,
     return float(model.predict(theta)[0])
 
 
-def _map_search(model, log_y, weights, active):
+def learning_stream_design(attrs, profile):
+    """Return log-time sensitivities, lower and upper log-ratio bounds."""
+    model = _stream_model(attrs, profile)
+    return model.predict(model.prior, jacobian=True)[1], model.lo, model.hi
+
+
+def learning_stream_prior_precision():
+    return 1. / np.square([.15, .15, .45, .45])
+
+
+def learning_regime_design(kind, attrs, profile):
+    """Return family-local log-time sensitivities and prior durations in us."""
+    model = _regime_model(kind, attrs, _tier_b_priors(profile), profile)
+    baseline, jac = model.predict(model.prior, jacobian=True)
+    return jac, baseline
+
+
+def _map_search(model, log_y, weights, active, *, continuous=False):
     """Multi-start projected Huber MAP in log coordinates."""
     dim = len(model.names)
-    if not active:
+    if not active or np.array_equal(np.log(model.predict(model.prior)), log_y):
         return np.zeros(dim)
     lo, hi = model.lo[list(active)], model.hi[list(active)]
     precision = model.precision[list(active)]
+    if continuous:
+        precision = continuous_shrinkage_lambda(precision, len(log_y))
     basis = np.eye(dim)[list(active)]
 
     def theta(u):
@@ -589,8 +609,13 @@ def _map_search(model, log_y, weights, active):
                 + .5 * np.sum(precision * u**2, axis=-1))
 
     # Keep a start per rate slice so each side of a roofline can compete.
-    axes = [np.unique(np.r_[np.linspace(a, b, n), 0.])
-            for a, b, n in zip(lo, hi, (7, 14, 10))]
+    grid_ns = (7, 14, 10) if len(active) <= 3 else (5,) * len(active)
+    axes = []
+    for a, b, n in zip(lo, hi, grid_ns):
+        axis = np.linspace(a, b, n)
+        if len(active) > 3:
+            axis[1 + np.argmin(abs(axis[1:-1]))] = 0.
+        axes.append(np.unique(np.r_[axis, 0.]))
     grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(len(axes[0]), -1, len(active))
     starts = np.arange(len(grid))
     u = grid[starts, objective(grid).argmin(axis=1)]
@@ -610,7 +635,7 @@ def _map_search(model, log_y, weights, active):
             u = updated
 
     scales = np.array([1., .5, .25, .125, .03125, 0.])[None, :, None]
-    for _ in range(12):
+    for _ in range(20 if continuous else 12):
         pred, jac = model.predict(theta(u), jacobian=True)
         jac = jac[..., list(active)]
         residual = np.log(pred) - log_y
@@ -622,12 +647,14 @@ def _map_search(model, log_y, weights, active):
         updated = choose(u[:, None, :] - scales * step[:, None, :])
         change = np.max(np.abs(updated - u))
         u = updated
-        if change < 1e-8:
+        if change < (1e-10 if continuous else 1e-8):
             break
-    return u[objective(u).argmin()] @ basis
+    scores = objective(u)
+    best = min(range(len(u)), key=lambda i: (round(float(scores[i]), 13), tuple(u[i].tolist()), i))
+    return u[best] @ basis
 
 
-def _fit_physical(model, rows, pinned=()):
+def _fit_physical(model, rows, pinned=(), *, continuous=False):
     log_y = np.log([row.duration_us for row in rows])
     weights = _weights(rows)
     n = len(rows)
@@ -640,13 +667,17 @@ def _fit_physical(model, rows, pinned=()):
         return effective @ (jac**2)
 
     active = [i for i, name in enumerate(model.names) if name not in pinned]
-    if len(active) > cap:
+    if continuous:
+        active = [i for i in active if np.any(model.work[:, i])]
+    elif len(active) > cap:
         fisher = information(model.prior)
         active = sorted(sorted(active, key=lambda i: -fisher[i])[:cap])
     clamped = set()
     while True:
-        u = _map_search(model, log_y, weights, active)
+        u = _map_search(model, log_y, weights, active, continuous=continuous)
         theta = model.prior * np.exp(u)
+        if continuous:
+            break
         weak = np.flatnonzero(information(theta) < .25 * model.precision)
         clamped.update(weak)
         remaining = [i for i in active if i not in clamped]
@@ -658,20 +689,21 @@ def _fit_physical(model, rows, pinned=()):
             tuple(k for i, k in enumerate(model.names) if i in clamped))
 
 
-def _fit_stream(rows, profile):
+def _fit_stream(rows, profile, *, continuous=False):
     if not rows:
         return _tier_b_priors(profile), None
     model = _stream_model([r.static_attrs for r in rows], profile)
     read, write, launches, barriers = model.work.T
     pinned = set()
     ratios = np.divide(write, read, out=np.full_like(read, np.inf), where=read > 0)
-    if not np.any(write) or not np.any(read) or ratios.max() <= ratios.min() or ratios.max() < 3*ratios.min():
+    if not continuous and (not np.any(write) or not np.any(read) or ratios.max() <= ratios.min()
+                           or ratios.max() < 3*ratios.min()):
         pinned.add("bw_write_gbs")
     if not np.ptp(launches):
         pinned.add("tau_launch_us")
     if not np.ptp(barriers):
         pinned.add("raw_barrier_us")
-    params, _, _ = _fit_physical(model, rows, pinned)
+    params, _, _ = _fit_physical(model, rows, pinned, continuous=continuous)
     pred = model.predict(np.array(list(params.values())))
     return params, float(np.mean(np.abs(pred / [r.duration_us for r in rows] - 1)))
 
@@ -702,7 +734,35 @@ def _logo_metrics(obs, stock, cv, groups):
                 rejection_reasons=("LOGO_CV_REJECTED",) if decision == "diagnostic" else ())
 
 
-def _fit_regime(kind, rows, tier_b, stream_rows, profile):
+def learning_logo_decision(observed_us, stock_us, heldout_us, groups):
+    """Score a complete partition of independent held-out workloads."""
+    arrays = [np.asarray(x, float) for x in (observed_us, stock_us, heldout_us)]
+    n = len(arrays[0])
+    if (any(x.shape != (n,) or not np.all(np.isfinite(x) & (x > 0)) for x in arrays)
+            or any(not len(g) for g in groups) or sorted(i for g in groups for i in g) != list(range(n))):
+        raise ValueError("invalid held-out groups or timings")
+    if len(groups) < 4:
+        return dict(decision="diagnostic", rejection_reasons=("INSUFFICIENT_GROUPS",))
+    return _logo_metrics(*arrays, [list(g) for g in groups])
+
+
+def _uncertainty(model, rows, params, pinned, continuous):
+    theta = np.array([params[k] for k in model.names])
+    pred, jac = model.predict(theta, jacobian=True)
+    jac[:, [k in pinned for k in model.names]] = 0.
+    r = np.log(pred) - np.log([row.duration_us for row in rows])
+    effective = _weights(rows) * _HUBER_DELTA / np.maximum(np.abs(r), _HUBER_DELTA)
+    precision = continuous_shrinkage_lambda(model.precision, len(rows)) if continuous else model.precision
+    information = (jac.T * effective) @ jac
+    cov = np.linalg.inv(information + np.diag(precision))
+    dof = min(len(params), max(0, int(round(np.trace(information @ cov)))))
+    widths = np.exp(1.6448536269514722 * np.sqrt(np.diag(cov)))
+    ci = tuple(sorted((k, (float(v/w), float(v*w))) for k, v, w in zip(model.names, theta, widths)))
+    return dof, ci
+
+
+def _fit_regime(kind, rows, tier_b, stream_rows, profile, *, continuous=False,
+                include_ci90=False, decouple_regimes=False):
     groups = defaultdict(list)
     for index, row in enumerate(rows):
         groups[row.group_id].append(index)
@@ -711,7 +771,12 @@ def _fit_regime(kind, rows, tier_b, stream_rows, profile):
         return _regime_model(kind, [row.static_attrs for row in subset], rates, profile)
 
     model = build(rows, tier_b)
-    params, pinned, clamped = _fit_physical(model, rows)
+    params, pinned, clamped = _fit_physical(model, rows, continuous=continuous)
+    dof, ci = len(params) - len(pinned), ()
+    if continuous or include_ci90:
+        effective, ci = _uncertainty(model, rows, params, pinned, continuous)
+        if continuous:
+            dof = effective
     result = dict(decision="diagnostic", rejection_reasons=("INSUFFICIENT_GROUPS",))
     if len(groups) >= 4:
         cv = np.empty(len(rows))
@@ -721,24 +786,35 @@ def _fit_regime(kind, rows, tier_b, stream_rows, profile):
             # selection, search and polish. Never tune a fold on its answers.
             train = [row for row in rows if row.group_id != group]
             streams = [row for row in stream_rows if row.group_id != group]
-            rates = tier_b if len(streams) == len(stream_rows) else _fit_stream(streams, profile)[0]
-            fitted, _, _ = _fit_physical(build(train, rates), train)
+            rates = tier_b
+            if len(streams) != len(stream_rows):
+                rates, error = _fit_stream(streams, profile, continuous=continuous)
+                if decouple_regimes and error is not None and error > .03:
+                    rates = _tier_b_priors(profile)
+            fitted, _, _ = _fit_physical(build(train, rates), train, continuous=continuous)
             held = build([rows[i] for i in indices], rates)
             cv[indices] = held.predict(np.array([fitted[k] for k in held.names]))
             stock[indices] = held.baseline
         obs = np.array([row.duration_us for row in rows])
         result = _logo_metrics(obs, stock, cv, list(groups.values()))
     return RegimeCalibration(kernel_class=kind, params=params, n_groups=len(groups),
-                             n_samples=len(rows), n_fitted_dof=len(params) - len(pinned),
+                             n_samples=len(rows), n_fitted_dof=dof, ci90=ci,
                              pinned_params=pinned, fisher_clamped=clamped, **result)
 
 
 class PhysicalCalibrator:
     """Fit one SKU from training evidence only. Keep unseen holdouts outside fit."""
 
+    def fit_learning(self, samples, sku, base_profile, *, cusum_state=None,
+                     require_measured_perturbation=True):
+        return self.fit(samples, sku, base_profile, cusum_state=cusum_state,
+                        require_measured_perturbation=require_measured_perturbation,
+                        continuous=True, decouple_regimes=True, include_ci90=True)
+
     def fit(self, samples, sku: SkuFingerprint, base_profile: TargetProfile, *, cusum_state=None,
-            require_measured_perturbation=True) -> PhysicalCalibrationOverlay:
-        samples = tuple(samples)
+            require_measured_perturbation=True, continuous=False, decouple_regimes=False,
+            include_ci90=False) -> PhysicalCalibrationOverlay:
+        samples = tuple(sorted(samples, key=canonical_row_sort_key)) if continuous else tuple(samples)
         if any(not sku.matches(row.sku) for row in samples):
             raise SkuFingerprintMismatch("counter sample SKU mismatch")
         validation = validate_counter_batch(samples, expected_sku=sku,
@@ -760,12 +836,17 @@ class PhysicalCalibrator:
             else:
                 by_class[row.kernel_class].append(row)
         # Fused timings include independent wave costs and cannot set global rates.
-        tier_b, stream_mape = _fit_stream(streams, base_profile)
-        regimes = tuple(_fit_regime(kind, rows, tier_b, streams, base_profile)
-                        for kind, rows in sorted(by_class.items()))
+        tier_b, stream_mape = _fit_stream(streams, base_profile, continuous=continuous)
         reasons = []
         if stream_mape is not None and stream_mape > .03:
-            reasons.append("DENSE_STREAM_MAPE")
-        if any(r.decision == "diagnostic" for r in regimes):
+            if decouple_regimes:
+                tier_b = _tier_b_priors(base_profile)
+            else:
+                reasons.append("DENSE_STREAM_MAPE")
+        regimes = tuple(_fit_regime(kind, rows, tier_b, streams, base_profile,
+                                    continuous=continuous, include_ci90=include_ci90,
+                                    decouple_regimes=decouple_regimes)
+                        for kind, rows in sorted(by_class.items()))
+        if not decouple_regimes and any(r.decision == "diagnostic" for r in regimes):
             reasons.append("LOGO_CV_REJECTED")
         return PhysicalCalibrationOverlay(sku, tier_b, regimes, not reasons, tuple(reasons), state)
