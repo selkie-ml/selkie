@@ -8,7 +8,7 @@ import numpy as np
 from selkie.contracts import OrderPolicy, VerificationError, require
 from .ir import (
     CoreGraph, CoreNode, CoreOp, CoreTensor, EffectToken, Guard, SyncMemAnnotation,
-    SyncScope, TrapCode, Uniformity, _check_params, can_reorder_across, graph_digest,
+    SyncScope, TrapCode, Uniformity, _check_params, _graph_digest_impl, can_reorder_across,
     is_rounding_fence, param_dict,
 )
 from .sym import (
@@ -318,10 +318,19 @@ def _bind_guards(g):
     return bound
 
 
+_INDEX_LIMITS: dict[str, tuple[int, int]] = {}
+
+
 def _representable(dtype, x, assumptions):
-    info = np.iinfo(_INDEX_DTYPES[dtype])
+    bounds = _INDEX_LIMITS.get(dtype)
+    if bounds is None:
+        info = np.iinfo(_INDEX_DTYPES[dtype])
+        bounds = (int(info.min), int(info.max))
+        _INDEX_LIMITS[dtype] = bounds
+    if type(x) is int and not assumptions:
+        return bounds[0] <= x <= bounds[1]
     lo, hi = sym_bounds(x, assumptions)
-    return lo is not None and hi is not None and info.min <= lo <= hi <= info.max
+    return lo is not None and hi is not None and bounds[0] <= lo <= hi <= bounds[1]
 
 
 def _guard_obligations(node, p, inputs, outputs, producers, assumptions):
@@ -556,6 +565,7 @@ def verify_graph(graph: CoreGraph, *, assumptions: SymAssumptions | None = None,
     missing = []
     boundaries = guards = template_nodes = 0
     checked = {}
+    graph_cache = {}
 
     def visit(g, inherited_slots, pure=False):
         nonlocal boundaries, guards, template_nodes
@@ -583,6 +593,11 @@ def verify_graph(graph: CoreGraph, *, assumptions: SymAssumptions | None = None,
             slots[slot.name] = slot
         abis = {abi.name: abi for abi in g.boundary_abis}
         require(len(abis) == len(g.boundary_abis), "duplicate boundary ABI")
+        require(type(g.inputs) is tuple and type(g.outputs) is tuple
+                and type(g.values) is tuple and type(g.nodes) is tuple
+                and type(g.guards) is tuple and type(g.tokens_in) is tuple
+                and type(g.tokens_out) is tuple and type(g.state_slots) is tuple
+                and type(g.boundary_abis) is tuple, "graph collections must be immutable tuples")
         defined = set(g.inputs)
         require(len(defined) == len(g.inputs) and defined <= values.keys()
                 and all(map(_valid_id, g.inputs)), "invalid graph inputs")
@@ -611,7 +626,8 @@ def verify_graph(graph: CoreGraph, *, assumptions: SymAssumptions | None = None,
                 require(isinstance(node.meta.order_policy, OrderPolicy), "invalid order policy")
                 if check_order_fences:
                     require(type(node.meta.rounding_fence) is bool, "invalid rounding fence")
-                require(all(_valid_id(k) and k in defined for k in node.inputs), "SSA use before definition")
+                for k in node.inputs:
+                    require(type(k) is int and k >= 0 and k in defined, "SSA use before definition")
                 for k in node.outputs:
                     require(_valid_id(k) and k in values and k not in defined, "invalid or duplicate SSA definition")
                     defined.add(k)
@@ -721,7 +737,7 @@ def verify_graph(graph: CoreGraph, *, assumptions: SymAssumptions | None = None,
             key = (id(t.body), pure)
             if key not in checked:
                 visit(t.body, {}, pure)
-                checked[key] = graph_digest(t.body)
+                checked[key] = _graph_digest_impl(t.body, graph_cache).hex()
                 template_nodes += len(t.body.nodes)
             require(t.digest == checked[key], "template digest mismatch")
             for names in (t.param_slots, t.state_slot_params):
@@ -767,7 +783,7 @@ def verify_graph(graph: CoreGraph, *, assumptions: SymAssumptions | None = None,
 
     try:
         visit(graph, {})
-        return VerificationReport(True, graph_digest(graph), len(graph.nodes), template_nodes,
+        return VerificationReport(True, _graph_digest_impl(graph, graph_cache).hex(), len(graph.nodes), template_nodes,
                                   boundaries, guards, tuple(missing), graph.tokens_out, ())
     except VerificationError:
         raise

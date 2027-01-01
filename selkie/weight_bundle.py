@@ -618,6 +618,7 @@ def _group_entries(tensors):
         if name.rpartition(".")[2] in _ROLES or name.endswith("_scales"):
             raise ValueError(f"orphan weight metadata {name}")
         if c.dtype in _FLOATS:
+            _check(name not in entries, f"duplicate logical weight {name}")
             entries[name] = _safetensor_entry(name, "", {"codes": c})
     return entries
 

@@ -21,9 +21,9 @@ from selkie.contracts import OrderPolicy, VerificationError, require
 from selkie.ir import DTYPE_BYTES
 
 from . import ir, sym
-from .ir import CoreGraph, VisitTemplate, VisitTemplateTable, param_dict
+from .ir import CoreGraph, VisitTemplate, VisitTemplateTable, graph_digest, param_dict
 from .ir import CoreOp as O
-from .lower_from_spec import _broadcast, _Builder, _digest
+from .lower_from_spec import _broadcast, _Builder
 from .sym import D, sym_mul, sym_prod, sym_sub
 from .verify import VerificationReport, verify_graph
 
@@ -873,7 +873,7 @@ def build_vjp(
         require(fwd_report.graph is graph, "forward report graph mismatch")
         digest = fwd_report.report.digest
     else:
-        digest = verify_graph(graph).digest if verify else _digest(graph)
+        digest = verify_graph(graph).digest if verify else graph_digest(graph)
         if fwd_report is not None:
             require(fwd_report.ok and fwd_report.digest == digest, "forward report digest mismatch")
     attrs = dict(graph.annotations)
@@ -908,7 +908,7 @@ def build_vjp(
             columns = dict(t.body.annotations).get("ports")
             if columns is not None:
                 body = replace(body, annotations=body.annotations + (("ports", columns),))
-            templates.append(VisitTemplate(t.template_id, _digest(body), body, t.param_slots))
+            templates.append(VisitTemplate(t.template_id, graph_digest(body), body, t.param_slots))
             scope = f"t{t.template_id}."
             required = set(body.inputs)
             calls = bindings[t.template_id]
@@ -1030,11 +1030,13 @@ def _decode(x):
 
 
 def vjp_to_canonical_obj(vjp: VJP) -> dict:
-    return {"version": 1, **_encode(vjp)}
+    return {"version": 2, **_encode(vjp)}
 
 
 def vjp_from_canonical_obj(data: Mapping) -> VJP:
-    require(data.get("version") == 1 and data.get("type") == "VJP", "unsupported VJP format")
+    if data.get("version") == 1:
+        raise VerificationError("unsupported legacy VJP format version 1 (incompatible with core_ir.v2 digests)")
+    require(data.get("version") == 2 and data.get("type") == "VJP", "unsupported VJP format")
     try:
         result = _decode(data)
     except (KeyError, TypeError, ValueError) as exc:

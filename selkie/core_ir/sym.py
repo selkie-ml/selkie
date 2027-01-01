@@ -302,6 +302,8 @@ def _polynomial(x, find, multiples):
 
 
 def prove_equal(a: D, b: D, assumptions: SymAssumptions | None = None) -> bool:
+    if type(a) is int and type(b) is int:
+        return a == b
     a, b = dim(a), dim(b)
     if a == b:
         return True
@@ -343,6 +345,8 @@ def prove_divisible(expr: D, divisor: int, assumptions: SymAssumptions | None = 
 
 def sym_bounds(expr: D, assumptions: SymAssumptions | None = None
                ) -> tuple[int | None, int | None]:
+    if type(expr) is int and not assumptions:
+        return expr, expr
     find = _classes(assumptions)
     bounds = {}
     for term, low, high in assumptions.bounds if assumptions else ():
@@ -401,11 +405,15 @@ def sym_bounds(expr: D, assumptions: SymAssumptions | None = None
 
 
 def prove_nonnegative(expr: D, assumptions: SymAssumptions | None = None) -> bool:
+    if type(expr) is int and not assumptions:
+        return expr >= 0
     lo, _ = sym_bounds(expr, assumptions)
     return lo is not None and lo >= 0
 
 
 def prove_in_bounds(idx: D, extent: D, assumptions: SymAssumptions | None = None) -> bool:
+    if type(idx) is int and type(extent) is int and not assumptions:
+        return 0 <= idx < extent
     if not prove_nonnegative(idx, assumptions):
         return False
     gap, _ = sym_bounds(Sub(extent, idx), assumptions)

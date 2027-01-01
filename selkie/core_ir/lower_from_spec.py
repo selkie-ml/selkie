@@ -9,9 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import replace
-from enum import Enum
-from hashlib import sha256
-from json import dumps
+from marshal import dumps as _marshal_dumps
 from math import prod, sqrt
 
 import numpy as np
@@ -56,77 +54,6 @@ _CODECS = {
     "int8_sym": "int8_sym",
     "fp8_e4m3fn": "fp8_e4m3fn",
 }
-
-
-def _digest(graph):
-    """Encode the v1 canonical wire with fast paths for the hot SSA records.
-
-    Fall through to the spine for symbolic or extended records. The memo is local to
-    one encoding, with the same lifetime as in graph_to_canonical_obj.
-    """
-    memo, shapes, params = {}, {}, {}
-
-    def enc(x):
-        cls = type(x)
-        if cls is int or cls is str or x is None or cls is bool:
-            return x
-        if cls is tuple:
-            return ("tuple", *map(enc, x)) if x else ()
-        if cls is float:
-            return ("float", x.hex())
-        if cls is CoreTensor:
-            shape = shapes.get(x.shape)
-            if shape is None:
-                shapes[x.shape] = shape = enc(x.shape)
-            return (
-                "CoreTensor",
-                x.id,
-                x.name,
-                shape,
-                x.dtype,
-                x.detached,
-                enc(x.uniformity),
-                enc(x.sync_mem) if x.sync_mem else None,
-            )
-        if cls is CoreNode:
-            # Most instructions have one primitive tag or a fixed axis.
-            # Only intern nonnumeric tags here: 1, True and 1.0 share a hash.
-            p = x.params
-            if len(p) == 1 and type(p[0][1]) is str:
-                encoded = params.get(p)
-                if encoded is None:
-                    params[p] = encoded = ("tuple", ("tuple", *p[0]))
-            else:
-                encoded = enc(p) if p else ()
-            return (
-                "CoreNode",
-                enc(x.op),
-                ("tuple", *x.inputs) if x.inputs else (),
-                ("tuple", *x.outputs) if x.outputs else (),
-                encoded,
-                enc(x.regions) if x.regions else (),
-                enc(x.effects) if x.effects else (),
-                enc(x.meta),
-            )
-        key = id(x)
-        if key in memo:
-            return memo[key]
-        if isinstance(x, Enum):
-            result = ("enum", cls.__name__, x.name)
-        elif cls.__module__ == CoreGraph.__module__ and hasattr(cls, "__dataclass_fields__"):
-            result = (cls.__name__, *(enc(getattr(x, k)) for k in cls.__dataclass_fields__))
-        else:
-            raise TypeError
-        memo[key] = result
-        return result
-
-    try:
-        wire = dumps(("core_ir", 1, enc(graph)), separators=(",", ":"))
-        return sha256(wire.encode()).hexdigest()
-    except TypeError:
-        return graph_digest(graph)
-    finally:
-        enc = None
 
 
 def compute_spec_physical_bytes(spec: ModelSpec) -> tuple[int, dict[str, int]]:
@@ -1680,14 +1607,36 @@ def lower_from_spec(
     layout_ids = {}
     layout_index = {k: layout_ids.setdefault(layout, len(layout_ids)) for k, layout in layouts.items()}
     slot_keys = {name: (s.shape, s.dtype, s.alias_group, s.lifetime, s.ring_cap) for name, s in slots.items()}
+    def _typed_key(attrs):
+        try:
+            return _marshal_dumps(attrs, 2)
+        except (ValueError, TypeError, OverflowError):
+            def _tag(v):
+                if type(v) is float:
+                    return ("f", v.hex())
+                if type(v) is tuple:
+                    return ("t", *map(_tag, v))
+                return (type(v), v)
+            return _tag(attrs)
+
     span_attrs = {}
+    span_attr_list = []
+
+    def _intern_attr(attr):
+        key = _typed_key(attr)
+        idx = span_attrs.get(key)
+        if idx is None:
+            idx = len(span_attr_list)
+            span_attrs[key] = idx
+            span_attr_list.append(attr)
+        return idx
 
     def compact(spans):
         return tuple(
             (
                 *row[:5],
-                span_attrs.setdefault(row[5], len(span_attrs)),
-                span_attrs.setdefault(row[6], len(span_attrs)),
+                _intern_attr(row[5]),
+                _intern_attr(row[6]),
                 *row[7:],
             )
             for row in spans
@@ -1700,28 +1649,34 @@ def lower_from_spec(
         # names are relocated by each instance, including shared parameters.
         ports, signature, params = {}, [], []
         add = ports.setdefault
+        sig_append = signature.append
+        sig_extend = signature.extend
         for o in operations:
-            signature.extend((o.op, o.order, o.attrs, len(o.inputs)))
+            sig_extend((id(o.op), id(o.order), _typed_key(o.attrs), len(o.inputs)))
             for k in o.inputs:
                 if k not in ports:
                     if k in types:
                         src = types[k]
-                        signature.append((src.shape, src.dtype))
+                        sig_append((src.shape, src.dtype))
                     else:
-                        signature.append(k)
-                signature.append(add(k, len(ports)))
-            signature.append(len(o.outputs))
+                        sig_append(k)
+                sig_append(add(k, len(ports)))
+            sig_append(len(o.outputs))
             for t in o.outputs:
-                signature.extend((add(t.name, len(ports)), t.shape, t.dtype, t.layout, t.strides, t.space))
-            signature.append(add(o.op_id, len(ports)))
-            params.extend(o.weights)
-            signature.append(len(o.weights))
-            for k in o.weights:
-                signature.extend((add(k, len(ports)), layout_index[k]))
+                sig_extend((add(t.name, len(ports)), t.shape, t.dtype, t.layout, t.strides, t.space))
+            sig_append(add(o.op_id, len(ports)))
+            if o.weights:
+                params.extend(o.weights)
+                sig_append(len(o.weights))
+                for k in o.weights:
+                    sig_extend((add(k, len(ports)), layout_index[k]))
+            else:
+                sig_append(0)
             if o.state_reads or o.state_writes:
                 reads = keys or borrowed
-                signature.extend(
-                    (tuple(map(reads.index, o.state_reads)), tuple(map(keys.index, o.state_writes)))
+                sig_extend(
+                    (tuple(reads.index(r) for r in o.state_reads),
+                     tuple(keys.index(w) for w in o.state_writes))
                 )
         for name in borrowed:
             signature.extend((add(name, len(ports)), slots[name].shape, slots[name].dtype))
@@ -1776,7 +1731,7 @@ def lower_from_spec(
             templates.append(
                 VisitTemplate(
                     tid,
-                    _digest(g),
+                    graph_digest(g),
                     g,
                     formals,
                     keys,
@@ -1904,7 +1859,7 @@ def lower_from_spec(
         "weight_ties": tuple((k, w.tied_to) for k, w in weights.items() if w.tied_to is not None),
         "state_slot_names": tuple(slots),
         "op_spans": (compact(pre), tuple(scopes), compact(root.spans)),
-        "op_attributes": tuple(span_attrs),
+        "op_attributes": tuple(span_attr_list),
         "codec_summary": tuple(sorted(Counter(w.codec for w in weights.values()).items())),
         "prefix_invariant": tuple(vars(spec.contract).items()),
         "weight_ids": tuple(root.weight_ids),

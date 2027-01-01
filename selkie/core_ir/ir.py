@@ -7,6 +7,8 @@ from enum import Enum, IntEnum
 from functools import cache
 from hashlib import sha256
 from json import dumps
+from operator import attrgetter
+from struct import Struct
 from typing import Any, Literal
 
 import numpy as np
@@ -389,6 +391,374 @@ def graph_to_canonical_obj(graph: CoreGraph) -> tuple:
         del encode
 
 
+_PACK_Q = Struct("<Q").pack
+_PACK_I64 = Struct("<q").pack
+_PACK_D = Struct("<d").pack
+_LEN_BYTES = tuple(_PACK_Q(i) for i in range(4096))
+_SMALL_INTS = tuple(b"I" + _PACK_I64(i) for i in range(-16, 4096))
+_DIGEST_PREFIX = b"selkie.core_ir.v2\x00"
+_ENUM_BYTES: dict[tuple[type, str], bytes] = {}
+
+
+@cache
+def _dc_info(cls):
+    if not (hasattr(cls, "__dataclass_fields__") and cls.__module__ == __name__):
+        return None
+    names = tuple(f.name for f in fields(cls))
+    raw = cls.__name__.encode("utf-8")
+    header = b"O" + _PACK_Q(len(raw)) + raw + _PACK_Q(len(names))
+    if not names:
+        return header, ()
+    if len(names) == 1:
+        g = attrgetter(names[0])
+        return header, lambda obj, _g=g: (_g(obj),)
+    return header, attrgetter(*names)
+
+
+_CORE_ENUMS = frozenset((CoreOp, Uniformity, SyncScope, TrapCode, OrderPolicy))
+
+
+def _enum_token(cls, value) -> bytes:
+    require(cls in _CORE_ENUMS, f"unsupported enum type {cls.__name__}")
+    key = (cls, value.name)
+    tok = _ENUM_BYTES.get(key)
+    if tok is None:
+        c = cls.__name__.encode("utf-8")
+        n = value.name.encode("utf-8")
+        tok = b"E" + _PACK_Q(len(c)) + c + _PACK_Q(len(n)) + n
+        _ENUM_BYTES[key] = tok
+    return tok
+
+
+_CORE_TENSOR_HDR = _dc_info(CoreTensor)[0]
+_CORE_NODE_HDR = _dc_info(CoreNode)[0]
+_CORE_META_HDR = _dc_info(CoreMeta)[0]
+_CORE_GRAPH_HDR = _dc_info(CoreGraph)[0]
+
+
+def _graph_digest_impl(graph: CoreGraph, graph_cache: dict[int, bytes] | None = None) -> bytes:
+    """Return raw 32-byte SHA-256 digest of a CoreGraph with zero per-node hashing.
+
+    Only CoreGraph nodes are Merkle-hashed (content-addressed by their 32-byte
+    digest), eliminating duplicate hashing of shared VisitTemplate bodies while
+    emitting all leaf/record fields directly into a single flat byte list.
+    """
+    if graph_cache is None:
+        graph_cache = {}
+    str_memo: dict[str, bytes] = {}
+    enum_memo: dict[int, bytes] = {}
+    sym_memo: dict[int, bytes] = {}
+    small_ints = _SMALL_INTS
+    len_bytes = _LEN_BYTES
+    pack_q = _PACK_Q
+    pack_i64 = _PACK_I64
+    pack_d = _PACK_D
+    dc_info = _dc_info
+    enum_token = _enum_token
+    ct_hdr = _CORE_TENSOR_HDR
+    cn_hdr = _CORE_NODE_HDR
+    cm_hdr = _CORE_META_HDR
+    cg_hdr = _CORE_GRAPH_HDR
+
+    def enc_str(s: str, out: list[bytes]) -> None:
+        tok = str_memo.get(s)
+        if tok is None:
+            raw = s.encode("utf-8", "surrogatepass")
+            n = len(raw)
+            tok = b"S" + (len_bytes[n] if n < 4096 else pack_q(n)) + raw
+            str_memo[s] = tok
+        out.append(tok)
+
+    def enc_int_tuple(t: tuple, out: list[bytes]) -> None:
+        require(type(t) is tuple, f"expected immutable tuple, got {type(t).__name__}")
+        n = len(t)
+        if not n:
+            out.append(b"Z")
+            return
+        out.append(b"P" + (len_bytes[n] if n < 4096 else pack_q(n)))
+        for item in t:
+            if type(item) is int and -16 <= item < 4096:
+                out.append(small_ints[item + 16])
+            else:
+                encode_into(item, out)
+
+    def enc_enum(val, cls, out: list[bytes]) -> None:
+        eid = id(val)
+        tok = enum_memo.get(eid)
+        if tok is None:
+            tok = enum_token(cls, val)
+            enum_memo[eid] = tok
+        out.append(tok)
+
+    def encode_graph_digest(g: CoreGraph) -> bytes:
+        gid = id(g)
+        dg = graph_cache.get(gid)
+        if dg is not None:
+            return dg
+        sub: list[bytes] = [cg_hdr]
+        encode_into(g.values, sub)
+        enc_int_tuple(g.inputs, sub)
+        encode_into(g.nodes, sub)
+        enc_int_tuple(g.outputs, sub)
+        encode_into(g.guards, sub)
+        encode_into(g.annotations, sub)
+        encode_into(g.tokens_in, sub)
+        encode_into(g.tokens_out, sub)
+        encode_into(g.state_slots, sub)
+        encode_into(g.visit_templates, sub)
+        encode_into(g.boundary_abis, sub)
+        dg = b"G" + sha256(b"".join(sub)).digest()
+        graph_cache[gid] = dg
+        return dg
+
+    def encode_into(value, out: list[bytes]) -> None:
+        append = out.append
+        cls = type(value)
+        if cls is str:
+            tok = str_memo.get(value)
+            if tok is None:
+                raw = value.encode("utf-8", "surrogatepass")
+                n = len(raw)
+                tok = b"S" + (len_bytes[n] if n < 4096 else pack_q(n)) + raw
+                str_memo[value] = tok
+            append(tok)
+            return
+        if cls is int:
+            if -16 <= value < 4096:
+                append(small_ints[value + 16])
+            elif -9223372036854775808 <= value <= 9223372036854775807:
+                append(b"I" + pack_i64(value))
+            else:
+                raw = value.to_bytes((value.bit_length() + 8) // 8, "little", signed=True)
+                n = len(raw)
+                append(b"J" + (len_bytes[n] if n < 4096 else pack_q(n)) + raw)
+            return
+        if cls is tuple:
+            n = len(value)
+            if not n:
+                append(b"Z")
+                return
+            append(b"P" + (len_bytes[n] if n < 4096 else pack_q(n)))
+            for item in value:
+                it = type(item)
+                if it is str:
+                    tok = str_memo.get(item)
+                    if tok is None:
+                        raw = item.encode("utf-8", "surrogatepass")
+                        ln = len(raw)
+                        tok = b"S" + (len_bytes[ln] if ln < 4096 else pack_q(ln)) + raw
+                        str_memo[item] = tok
+                    append(tok)
+                elif it is int:
+                    if -16 <= item < 4096:
+                        append(small_ints[item + 16])
+                    elif -9223372036854775808 <= item <= 9223372036854775807:
+                        append(b"I" + pack_i64(item))
+                    else:
+                        raw = item.to_bytes((item.bit_length() + 8) // 8, "little", signed=True)
+                        ln = len(raw)
+                        append(b"J" + (len_bytes[ln] if ln < 4096 else pack_q(ln)) + raw)
+                elif it is tuple and not item:
+                    append(b"Z")
+                elif item is None:
+                    append(b"N")
+                else:
+                    encode_into(item, out)
+            return
+        if cls is CoreTensor:
+            append(ct_hdr)
+            vid = value.id
+            if type(vid) is int and -16 <= vid < 4096:
+                append(small_ints[vid + 16])
+            else:
+                encode_into(vid, out)
+            vname = value.name
+            if type(vname) is str:
+                tok = str_memo.get(vname)
+                if tok is None:
+                    raw = vname.encode("utf-8", "surrogatepass")
+                    ln = len(raw)
+                    tok = b"S" + (len_bytes[ln] if ln < 4096 else pack_q(ln)) + raw
+                    str_memo[vname] = tok
+                append(tok)
+            else:
+                encode_into(vname, out)
+            vsh = value.shape
+            if type(vsh) is tuple:
+                ln = len(vsh)
+                if not ln:
+                    append(b"Z")
+                else:
+                    append(b"P" + (len_bytes[ln] if ln < 4096 else pack_q(ln)))
+                    for s in vsh:
+                        if type(s) is int and -16 <= s < 4096:
+                            append(small_ints[s + 16])
+                        else:
+                            encode_into(s, out)
+            else:
+                encode_into(vsh, out)
+            vdtype = value.dtype
+            if type(vdtype) is str:
+                tok = str_memo.get(vdtype)
+                if tok is None:
+                    raw = vdtype.encode("utf-8", "surrogatepass")
+                    ln = len(raw)
+                    tok = b"S" + (len_bytes[ln] if ln < 4096 else pack_q(ln)) + raw
+                    str_memo[vdtype] = tok
+                append(tok)
+            else:
+                encode_into(vdtype, out)
+            vdet = value.detached
+            if type(vdet) is str:
+                tok = str_memo.get(vdet)
+                if tok is None:
+                    raw = vdet.encode("utf-8", "surrogatepass")
+                    ln = len(raw)
+                    tok = b"S" + (len_bytes[ln] if ln < 4096 else pack_q(ln)) + raw
+                    str_memo[vdet] = tok
+                append(tok)
+            else:
+                encode_into(vdet, out)
+            vu = value.uniformity
+            tok = enum_memo.get(id(vu))
+            if tok is not None:
+                append(tok)
+            elif isinstance(vu, Enum):
+                tok = enum_token(type(vu), vu)
+                enum_memo[id(vu)] = tok
+                append(tok)
+            else:
+                encode_into(vu, out)
+            vs = value.sync_mem
+            append(b"N") if vs is None else encode_into(vs, out)
+            return
+        if cls is CoreNode:
+            append(cn_hdr)
+            op = value.op
+            tok = enum_memo.get(id(op))
+            if tok is not None:
+                append(tok)
+            elif isinstance(op, Enum):
+                tok = enum_token(type(op), op)
+                enum_memo[id(op)] = tok
+                append(tok)
+            else:
+                encode_into(op, out)
+            for idxs in (value.inputs, value.outputs):
+                if type(idxs) is tuple:
+                    ln = len(idxs)
+                    if not ln:
+                        append(b"Z")
+                    else:
+                        append(b"P" + (len_bytes[ln] if ln < 4096 else pack_q(ln)))
+                        for idx in idxs:
+                            if type(idx) is int and -16 <= idx < 4096:
+                                append(small_ints[idx + 16])
+                            else:
+                                encode_into(idx, out)
+                else:
+                    encode_into(idxs, out)
+            p = value.params
+            append(b"Z") if not p and type(p) is tuple else encode_into(p, out)
+            r = value.regions
+            append(b"Z") if not r and type(r) is tuple else encode_into(r, out)
+            ef = value.effects
+            append(b"Z") if not ef and type(ef) is tuple else encode_into(ef, out)
+            m = value.meta
+            if type(m) is CoreMeta:
+                append(cm_hdr)
+                for ms_val in (m.source_op_id, m.source_op_kind):
+                    if type(ms_val) is str:
+                        tok = str_memo.get(ms_val)
+                        if tok is None:
+                            raw = ms_val.encode("utf-8", "surrogatepass")
+                            ln = len(raw)
+                            tok = b"S" + (len_bytes[ln] if ln < 4096 else pack_q(ln)) + raw
+                            str_memo[ms_val] = tok
+                        append(tok)
+                    else:
+                        encode_into(ms_val, out)
+                mv = m.visit_id
+                if mv is None:
+                    append(b"N")
+                elif type(mv) is int and -16 <= mv < 4096:
+                    append(small_ints[mv + 16])
+                else:
+                    encode_into(mv, out)
+                mop = m.order_policy
+                tok = enum_memo.get(id(mop))
+                if tok is not None:
+                    append(tok)
+                elif isinstance(mop, Enum):
+                    tok = enum_token(type(mop), mop)
+                    enum_memo[id(mop)] = tok
+                    append(tok)
+                else:
+                    encode_into(mop, out)
+                for mt_val in (m.attrs, m.weight_ids, m.tree_spec):
+                    append(b"Z") if not mt_val and type(mt_val) is tuple else encode_into(mt_val, out)
+                mu = m.uniformity
+                tok = enum_memo.get(id(mu))
+                if tok is not None:
+                    append(tok)
+                elif isinstance(mu, Enum):
+                    tok = enum_token(type(mu), mu)
+                    enum_memo[id(mu)] = tok
+                    append(tok)
+                else:
+                    encode_into(mu, out)
+                ms = m.sync_mem
+                append(b"N") if ms is None else encode_into(ms, out)
+                mr = m.rounding_fence
+                append(b"T" if mr else b"F") if type(mr) is bool else encode_into(mr, out)
+                mra = m.raw_attrs
+                append(b"Z") if not mra and type(mra) is tuple else encode_into(mra, out)
+            else:
+                encode_into(m, out)
+            return
+        if cls is CoreGraph:
+            append(encode_graph_digest(value))
+            return
+        if value is None:
+            append(b"N")
+            return
+        if cls is bool:
+            append(b"T" if value else b"F")
+            return
+        if cls is float:
+            append(b"D" + pack_d(value) if value == value else b"X")
+            return
+        if isinstance(value, Enum):
+            tok = enum_memo.get(id(value))
+            if tok is None:
+                tok = enum_token(cls, value)
+                enum_memo[id(value)] = tok
+            append(tok)
+            return
+        if isinstance(value, SymExpr):
+            sid = id(value)
+            enc = sym_memo.get(sid)
+            if enc is None:
+                sub: list[bytes] = [b"Y"]
+                encode_into(canonical_key(value), sub)
+                enc = b"".join(sub)
+                sym_memo[sid] = enc
+            append(enc)
+            return
+        info = dc_info(cls)
+        require(info is not None, f"unsupported or mutable IR attribute {cls.__name__}")
+        header, getter = info
+        append(header)
+        if getter:
+            for field_val in getter(value):
+                encode_into(field_val, out)
+
+    try:
+        return sha256(_DIGEST_PREFIX + encode_graph_digest(graph)).digest()
+    finally:
+        del encode_into, encode_graph_digest, enc_str, enc_int_tuple, enc_enum
+
+
 def graph_digest(graph: CoreGraph) -> str:
-    wire = dumps(graph_to_canonical_obj(graph), separators=(",", ":"))
-    return sha256(wire.encode()).hexdigest()
+    """Fast, deterministic, collision-free length-prefixed binary SHA-256."""
+    return _graph_digest_impl(graph).hex()
