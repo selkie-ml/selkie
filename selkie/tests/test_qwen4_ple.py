@@ -332,7 +332,7 @@ sys.meta_path.insert(0, Guard())
 from selkie.serve import load_hf_model
 for quant in ('auto', 'bf16'):
     with load_hf_model(sys.argv[1], 'metal4', quant=quant, strict_backend=False) as model:
-        assert model.backend == 'metal4' and model.quant_format == 'bf16'
+        assert model.backend == 'metal4' and model.quant_format == ('q4_g64' if quant == 'auto' else quant)
         assert all('.ple.' not in key for key in model.bundle.entries)
 assert not {'torch', 'mlx'}.intersection(sys.modules)
 """, str(tmp_path)], check=True)
@@ -387,7 +387,7 @@ def test_ple_rejected_before_binding(tmp_path):
         with np.testing.assert_raises_regex(BackendUnavailableError, "PLE"):
             load_hf_model(tmp_path, "metal4", quant="bf16", strict_backend=False)
     (tmp_path/"config.json").write_text(json.dumps(raw))
-    for backend, codec in (("metal", "q4_g64"), ("cpu", "bf16")):
+    for backend, codec in (("metal", "q8"), ("cpu", "bf16")):
         with np.testing.assert_raises_regex(BackendUnavailableError, "PLE"):
             load_hf_model(tmp_path, backend, quant=codec, strict_backend=False)
     legacy = PREFIX+"ngram_embeddings.0.weight"
@@ -487,7 +487,7 @@ class _StagingOracle(_HostOracle):
     def write_slot_range(self, ep, slot, offset, data):
         name = next(iter(ep["program"].values()))["slots"][slot]["name"]
         if name == "ple_embed_in":
-            self.staging.append(data)
+            self.staging.append(bytes(data))
         elif name == "qwen4_ctrl":
             super().write_slot_range(ep, slot, offset, data)
         else:
@@ -495,9 +495,12 @@ class _StagingOracle(_HostOracle):
 
     def submit(self, ep, width, data, *, sync, plan_kind, **kwargs):
         if plan_kind.startswith(("decode", "prefill", "reset")):
-            assert (plan_kind, width) in ep["program"] and sync
+            assert (plan_kind, width) in ep["program"] and not ep["busy"]
             self.submissions.append((plan_kind, width))
-            return {"hw_gpu_ms": .1}
+            ep["ticket"] += 1
+            ep["busy"] = not sync
+            ep["receipt"] = dict(hw_gpu_ms=.1, ticket_id=ep["ticket"], completed=sync)
+            return ep["receipt"]
         return super().submit(ep, width, data, sync=sync, plan_kind=plan_kind, **kwargs)
 
 
@@ -631,7 +634,7 @@ def test_serve_adapter_shares_and_closes_table(tmp_path, monkeypatch):
         assert weights.generation_eos_ids == (125,)
         assert engine.info.eos_token_ids == (2, 125)
         maps = list(weights.ple_table._maps.values())
-        assert len(maps) == 1 and weights.config.codec == "bf16"
+        assert len(maps) == 1 and weights.config.codec == ("bf16" if route == "instantiate" else "q4_g64")
         single = engine._native
         with single.open_episode() as ar, engine.open_batched_episode(max_batch=4) as ep:
             assert ep.engine.weights is weights

@@ -108,13 +108,14 @@ def capability(backend: str, family: str, quant: str, formats: set[str] | None,
         ple_names = tuple(n for n in tensor_names if _ple_tensor(n))
         if ple_layer_ids or ple_names:
             detail = f"ple_layer_ids={ple_layer_ids!r}" if ple_layer_ids else f"tensor {ple_names[0]}"
-            valid = (backend == "metal4" and quant in ("bf16", "auto")
+            valid = (backend == "metal4" and quant in ("bf16", "q4_g64", "auto")
                      and isinstance(ple_layer_ids, (list, tuple)) and len(ple_layer_ids) == 1
                      and type(ple_layer_ids[0]) is int and 1 <= ple_layer_ids[0] <= 40
                      and ple_layer_ids[0] % 4 != 0)
             if not valid or set(ple_names) - _ple_names(ple_layer_ids[0]-1, 128):
                 return _ple_error(backend, quant, detail)
-            quant = "bf16"
+            if quant == "auto":
+                quant = "q4_g64"
     if family not in FAMILIES or formats is None:
         missing = _MISSING.get(family, f"{family} decoder")
     elif quant not in formats:
@@ -195,24 +196,40 @@ def _ple_names(layer, parts):
                                  ("key_proj", "value_proj", "conv1d", "norm_query", "norm_key", "norm_conv")}
 
 
-def validate_qwen4_ple_config(raw, *, directory=None, names=()):
-    """Validate the text layout and all indexed PLE headers before binding weights."""
+def _qwen4_fp32_source(name):
+    # Match the Metal plan's FP32 bindings in both HF and native spelling.
+    base = name.removesuffix(".weight")
+    return (("norm" in base and not base.endswith((".linear_attn.norm", ".delta_norm")))
+            or name.endswith((".A_log", ".dt_bias", ".mlp.gate.weight"))
+            or base.endswith((".router", ".shared_expert_gate")))
+
+
+def validate_qwen4_ple_config(raw, *, directory=None, names=(), quant="auto", source=None,
+                              use_mtp: bool = True):
+    """Validate the BF16 source independently of the requested runtime codec."""
     from selkie.models.qwen4 import ple_table_layout, qwen4_ple_weight_shapes, qwen4_weight_config
     from selkie.weight_stream import WeightStream
 
     text = raw.get("text_config", raw)
     try:
+        if source is not None and normalize_quant(source) != "bf16":
+            raise ValueError(f"expected BF16 source weights, got {source}")
+        for config in (raw, text, text.get("mtp") if use_mtp else None):
+            if isinstance(config, dict) and (config.get("quantization") is not None
+                                             or config.get("quantization_config") is not None):
+                raise ValueError("expected a BF16 source without checkpoint quantization")
         required = ("ngram_size", "heads_per_ngram", "ple_conv_kernel_size", "split_ngram_parts")
         if (any(type(text.get(k)) is not int or text[k] < 1 for k in required)
                 or type(text.get("num_hidden_layers", text.get("layers"))) is not int
                 or type(text.get("hidden_size", text.get("d_model"))) is not int
                 or "eos_token_id" not in text and "eos" not in text
-                or text.get("dtype", "bfloat16") not in ("bf16", "bfloat16")
+                or text.get("dtype", raw.get("dtype", "bfloat16")) not in ("bf16", "bfloat16")
                 or any(k not in ("linear_attention", "full_attention") for k in text.get("layer_types", ()))):
             raise ValueError("missing or invalid PLE dimensions, layer types, dtype or EOS")
-        c, _, layer = qwen4_weight_config(text, "bf16", None, ...)
+        quant = normalize_quant(quant)
+        c, _, layer = qwen4_weight_config(text, "q4_g64" if quant == "auto" else quant, None, ...)
         if (layer is None or type(c.eos) is not int or type(c.ple_dim) is not int or c.d_model <= 0
-                or c.streams < 1 or c.expert_codec not in (None, "bf16")):
+                or c.streams < 1 or c.expert_codec not in (None, "bf16", "q4_g64")):
             raise ValueError("invalid PLE layer, EOS or embedding dimensions")
         if directory is not None:
             root = Path(directory)
@@ -222,14 +239,26 @@ def validate_qwen4_ple_config(raw, *, directory=None, names=()):
         if directory is None and not names:
             return layer
         expected = _ple_names(layer, c.split_ngram_parts)
-        unknown = {n for n in names if _ple_tensor(n)} - expected
-        if unknown:
-            raise ValueError(f"unknown PLE tensor {min(unknown)}")
+        packed = (".scales", ".biases", ".qweight", ".qzeros")
+        for name in names:
+            if _ple_tensor(name) and name not in expected:
+                raise ValueError(f"unknown PLE tensor {name}")
+            if name.endswith(packed) and _text_tensor(name, include_mtp=use_mtp):
+                raise ValueError(f"unexpected packed source plane {name}")
         if directory is not None:
             mismatch = expected ^ {n for n in index if _ple_tensor(n)}
             if mismatch:
                 raise ValueError(f"missing or unexpected PLE tensor {min(mismatch)}")
             entries = WeightStream(root).entries
+            # Inspect physical headers before WeightBundle combines affine planes
+            # or filters out the draft. PLE hash metadata is separately checked as I64.
+            for name, entry in entries.items():
+                if name in expected or not _text_tensor(name, include_mtp=use_mtp):
+                    continue
+                if name.endswith(packed):
+                    raise ValueError(f"unexpected packed source plane {name}")
+                if entry.dtype != "BF16" and not (entry.dtype == "F32" and _qwen4_fp32_source(name)):
+                    raise ValueError(f"expected BF16 source tensor {name}, got {entry.dtype}")
             for key, shape in qwen4_ple_weight_shapes(c, layer).items():
                 entry = entries[key.replace(f"l{layer}.", f"model.language_model.layers.{layer}.")]
                 if entry.dtype != "BF16" or entry.shape != shape:
@@ -240,10 +269,10 @@ def validate_qwen4_ple_config(raw, *, directory=None, names=()):
                 raise ValueError("PLE multiplier exceeds the signed 64-bit token product bound")
         return layer
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, OverflowError) as exc:
-        _ple_error("metal4", "bf16", str(exc)).require()
+        _ple_error("metal4", quant, f"ple_layer_ids={text.get('ple_layer_ids')!r}: {exc}").require()
 
 
-def check_qwen4_ple(raw, backend, quant, *, directory=None, names=()):
+def check_qwen4_ple(raw, backend, quant, *, directory=None, names=(), source=None, use_mtp: bool = True):
     """Reject unsupported PLE evidence before any device or weight binding."""
     text = raw.get("text_config", raw)
     declared = next((v for config in (text, raw)
@@ -256,13 +285,16 @@ def check_qwen4_ple(raw, backend, quant, *, directory=None, names=()):
         else:
             from selkie.weight_stream import WeightStream
             names = [name for file in Path(directory).glob("*.safetensors") for name in WeightStream(file).entries]
-    names = tuple(n for n in names if _ple_tensor(n))
-    if declared is None and not names:
-        return None
-    if declared is None or backend not in ("auto", "metal4") or normalize_quant(quant) not in ("auto", "bf16"):
+    if declared is None:
+        names = tuple(n for n in names if _ple_tensor(n))
+        if not names:
+            return None
+    if (declared is None or backend not in ("auto", "metal4")
+            or normalize_quant(quant) not in ("auto", "bf16", "q4_g64")):
         detail = f"ple_layer_ids={declared!r}" if declared is not None else f"tensor {names[0]}"
         _ple_error(backend, quant, detail).require()
-    return validate_qwen4_ple_config(raw, directory=directory, names=names)
+    return validate_qwen4_ple_config(raw, directory=directory, names=names, quant=quant, source=source,
+                                     use_mtp=use_mtp)
 
 
 def backend_family_matrix(quant_format: str = "bf16") -> dict[str, dict[str, BackendCapability]]:
@@ -321,7 +353,8 @@ def adapter_options(loaded, backend, overrides):
                                   loaded.raw_config, loaded.bundle.list_logical_tensors())
     if loaded.family == "qwen4_35b_a3b":
         check_qwen4_ple(loaded.raw_config, verdict.backend, options["quant"],
-                        names=loaded.bundle.list_logical_tensors())
+                        names=loaded.bundle.list_logical_tensors(), source=loaded.source_format,
+                        use_mtp=options.get("use_mtp", True))
     verdict.require()
     _check_codec(verdict.backend, loaded.family, loaded.source_format, options["quant"])
     BackendChecks(verdict.backend, verdict.backend).model_len(options["max_model_len"], loaded.max_model_len)
@@ -419,10 +452,11 @@ def _qwen4_key(key, kinds):
     return key
 
 
-def _text_tensor(name):
-    return not (name.endswith("rotary_emb.inv_freq") or any(
-        part in name.split(".") for part in ("vision", "vision_tower", "visual", "vision_model", "mtp",
-                                             "multi_modal_projector")))
+def _text_tensor(name, *, include_mtp=False):
+    parts = name.split(".")
+    return not (name.endswith("rotary_emb.inv_freq") or (not include_mtp and "mtp" in parts)
+                or any(part in parts for part in ("vision", "vision_tower", "visual", "vision_model",
+                                                   "multi_modal_projector")))
 
 
 def _inventory(bundle, config):
@@ -669,12 +703,16 @@ def load_hf_model(model_dir: str | Path, backend: str = "auto", dtype: str = "au
         raise ValueError("expected a text configuration")
     text = normalized_text_config(raw)
     ple = None
+    use_mtp = engine_kwargs.get("use_mtp", True)
     if is_qwen4_config(raw):
-        ple = check_qwen4_ple(raw, backend, quant, directory=directory if path.is_dir() else None)
+        ple = check_qwen4_ple(raw, backend, quant, directory=directory if path.is_dir() else None,
+                              use_mtp=use_mtp)
         if ple is not None:
             if not path.is_dir():
                 _ple_error(backend, quant, "expected an indexed PLE directory").require()
-            backend, quant = "metal4", "bf16"
+            backend = "metal4"
+            q = normalize_quant(quant)
+            quant = "q4_g64" if q == "auto" else q
             from selkie.models.qwen4 import qwen4_weight_config
             c, _, _ = qwen4_weight_config(text, quant, None, ...)
             text.update(streams=c.streams, hc_rank=c.hc_rank, index_heads=c.index_heads,
@@ -702,9 +740,10 @@ def load_hf_model(model_dir: str | Path, backend: str = "auto", dtype: str = "au
         return _text_tensor(name)
 
     bundle = WeightBundle(path, include=include)
-    if family == "qwen4_35b_a3b":
-        check_qwen4_ple(raw, backend, quant, names=bundle.list_logical_tensors())
     shapes, sources, source = _inventory(bundle, config)
+    if family == "qwen4_35b_a3b":
+        check_qwen4_ple(raw, backend, quant, names=bundle.list_logical_tensors(), source=source,
+                        use_mtp=use_mtp)
     quant = normalize_quant(quant)
     dtype = (source if source in _DENSE else "f32") if dtype == "auto" else normalize_quant(dtype)
     if dtype not in _DENSE:

@@ -7,6 +7,7 @@ import struct
 import sys
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
+from functools import wraps
 from math import ceil, isfinite, prod
 from operator import index
 from pathlib import Path
@@ -187,7 +188,7 @@ def is_quantized(c, name, shape, quantize_lm_head):
     codec = (c.expert_codec or c.codec) if ".experts." in name else c.codec
     return (codec == "q4_g64" and len(shape) >= 2 and shape[-1] % 64 == 0
             and name != "embed_tokens" and (name != "lm_head" or quantize_lm_head)
-            and not is_fp32(name)
+            and ".ple." not in name and not is_fp32(name)
             and not name.endswith((".a.weight", ".b.weight", ".ab", ".block_inject", "_conv.weight")))
 
 
@@ -200,12 +201,41 @@ def _bf16_bits(value):
     return np.where(np.isnan(floats), 0x7fc0, rounded).astype(np.uint16)
 
 
-def _encode_tensor(c, name, value, xp, quantize_lm_head):
+def _pack_bf16(value, pack=None):
+    """Encode raw BF16 directly into sealed storage, or bound the portable FP32 scratch."""
+    if value.dtype != np.uint16 or not value.ndim or not value.size or value.shape[-1] % 64:
+        raise ValueError("expected BF16 weights with a multiple of 64 channels")
+    value = np.ascontiguousarray(value)
+    if pack is not None:
+        parts = pack(value)
+        if (not isinstance(parts, tuple) or len(parts) != 3
+                or any(not getattr(a, "sealed", False) or _nbytes(a) != value.size // 64 * size
+                       for a, size in zip(parts, (32, 2, 2)))):
+            raise ValueError("invalid native Q4 weight buffers")
+        return parts
+
+    from ...pack import pack_q4_g64
+    groups = value.reshape(-1, 64)
+    words = np.empty((len(groups), 8), np.uint32)
+    scales = np.empty((len(groups), 1), np.float16)
+    biases = np.empty_like(scales)
+    for start in range(0, len(groups), 16384):
+        part = slice(start, start + 16384)
+        floats = np.left_shift(groups[part], 16, dtype=np.uint32).view(np.float32)
+        words[part], scales[part], biases[part] = pack_q4_g64(floats, scale_dtype=np.float16)
+        del floats
+    return tuple(a.reshape(*value.shape[:-1], value.shape[-1] // divisor)
+                 for a, divisor in zip((words, scales, biases), (8, 64, 64)))
+
+
+def _encode_tensor(c, name, value, xp, quantize_lm_head, *, pack=None):
     """Fold gain offsets only on the raw checkpoint path."""
     _flags(quantize_lm_head=quantize_lm_head)
     if xp is np:
         if value.dtype == np.uint16:
-            if not is_fp32(name) and not is_quantized(c, name, value.shape, quantize_lm_head):
+            if is_quantized(c, name, value.shape, quantize_lm_head):
+                return _pack_bf16(value, pack)
+            if not is_fp32(name):
                 return value
             value = np.left_shift(value, 16, dtype=np.uint32).view(np.float32)
         value = value.astype(np.float32, copy=False)
@@ -251,13 +281,17 @@ def _finish_weights(c, kinds, ple, target, draft, table, shards, loaded, exclude
     return Qwen4NativeWeights(c, target, draft or None, table, kinds, ple, stats, generation_eos_ids)
 
 
-def _weight_allocator(ext):
+def _weight_extension(ext):
     if ext is None and sys.platform == "darwin":
         from .build_ext import load_metal4_ext
         ext = load_metal4_ext()
         if not ext.device_info()["supports_metal4"]:
             return None  # Offline packing uses the existing size-guarded NumPy path.
-    return getattr(ext, "alloc_weight_buffer", None)
+    return ext
+
+
+def _weight_allocator(ext):
+    return getattr(_weight_extension(ext), "alloc_weight_buffer", None)
 
 
 def _upload(value, alloc):
@@ -484,7 +518,7 @@ def _select_shards(directory, index, shapes, kinds, *, use_mtp=True):
     return files, excluded
 
 
-def _read_weight_shard(path, entries, shapes, dest, c, quantize_lm_head, groups, alloc):
+def _read_weight_shard(path, entries, shapes, dest, c, quantize_lm_head, groups, alloc, pack=None):
     """Read selected text weight ranges only."""
     _flags(quantize_lm_head=quantize_lm_head)
     dtypes = {"BF16": "<u2", "F16": "<f2", "F32": "<f4", "F64": "<f8",
@@ -517,29 +551,39 @@ def _read_weight_shard(path, entries, shapes, dest, c, quantize_lm_head, groups,
                 raise ValueError(f"{key} expected {expected}, got {shape}")
             if dtype.kind != "f" and entry["dtype"] != "BF16":
                 raise ValueError(f"expected floating-point weights for {key}")
+            if ".ple." in name and entry["dtype"] != "BF16":
+                raise ValueError(f"expected BF16 PLE weights for {key}")
             stream.seek(base + start)
             value = np.fromfile(stream, dtype, prod(shape)).reshape(expected)
             weights = dest[side]
-            weights[name] = _encode_tensor(c, name, value, np, quantize_lm_head)
-            del value
-            # Keep incomplete groups across shards, in each model's own dictionary.
+            # Each output row is independent. Fuse raw rows once, even across shards.
             if group := groups[side].get(name):
+                weights[name] = value
                 name, members = group
                 if not all(member in weights for member in members):
                     continue
-                weights[name] = _fuse_projection(weights, members, np)
-            if alloc is not None:
-                weights[name] = _upload(weights[name], alloc)
+                if any(weights[k].dtype != np.uint16 for k in members):
+                    # Never promote BF16 bit patterns as numeric unsigned integers.
+                    for k in members:
+                        if weights[k].dtype == np.uint16:
+                            weights[k] = np.left_shift(weights[k], 16, dtype=np.uint32).view(np.float32)
+                value = _fuse_projection(weights, members, np)
+            encoded = _encode_tensor(c, name, value, np, quantize_lm_head, pack=pack)
+            del value
+            weights[name] = _upload(encoded, alloc)
+            del encoded
 
 
-def _stream_weights(files, shapes, c, kinds, quantize_lm_head, alloc):
+def _stream_weights(files, shapes, c, kinds, quantize_lm_head, ext):
+    alloc = getattr(ext, "alloc_weight_buffer", None)
+    pack = getattr(ext, "pack_q4_g64_bf16_weights", None)
     groups = tuple(
         {name: (key, members) for key, members in _projection_groups(layout) for name in members}
         for layout in (kinds, ("full_attention",))
     )
     target, draft = {}, {}
     for path, entries in files.items():
-        _read_weight_shard(path, entries, shapes, (target, draft), c, quantize_lm_head, groups, alloc)
+        _read_weight_shard(path, entries, shapes, (target, draft), c, quantize_lm_head, groups, alloc, pack)
         gc.collect()
     return target, draft
 
@@ -557,10 +601,10 @@ def _load_qwen4_draft_weights(directory, raw, index, c, kinds, ple, *, ext, code
     # checks, even if target and draft tensors share a physical shard.
     shapes = ({}, _source_shapes(c, kinds, ple)[1])
     files, _ = _select_shards(directory, index, shapes, kinds)
-    alloc = _weight_allocator(ext)
-    if alloc is None:
+    ext = _weight_extension(ext)
+    if getattr(ext, "alloc_weight_buffer", None) is None:
         _guard_numpy(c, shapes, quantize_lm_head, allow_numpy_fallback)
-    _, draft = _stream_weights(files, shapes, c, kinds, quantize_lm_head, alloc)
+    _, draft = _stream_weights(files, shapes, c, kinds, quantize_lm_head, ext)
     return draft, sum(map(len, files.values()))
 
 
@@ -580,11 +624,11 @@ def load_qwen4_native_weights(model_dir, *, ext=None, codec="q4_g64", quantize_l
     c, kinds, ple = _weight_config(raw, codec, layer_types, ple_layer_idx)
     generation_eos_ids = load_generation_eos_ids(directory / "generation_config.json", c.vocab)
     shapes = _source_shapes(c, kinds, ple)
-    alloc = _weight_allocator(ext)
-    if alloc is None:
+    ext = _weight_extension(ext)
+    if getattr(ext, "alloc_weight_buffer", None) is None:
         _guard_numpy(c, shapes if use_mtp and has_mtp else shapes[:1], quantize_lm_head, allow_numpy_fallback)
     files, excluded = _select_shards(directory, index, shapes, kinds, use_mtp=use_mtp)
-    target, draft = _stream_weights(files, shapes, c, kinds, quantize_lm_head, alloc)
+    target, draft = _stream_weights(files, shapes, c, kinds, quantize_lm_head, ext)
     table = ShardedPLETable.load(c, ple, index, directory)
     return _finish_weights(c, kinds, ple, target, draft, table, len(files),
                            sum(map(len, files.values())), excluded, generation_eos_ids)
@@ -952,6 +996,7 @@ class Qwen4NativeEpisode:
 
     def __init__(self, engine, bundle, lease):
         self.engine, self.bundle, self._lease = engine, bundle, lease
+        self._operation = RLock()
         self.max_len = bundle.max_len
         self.valid_vocab_size = getattr(bundle, "valid_vocab_size", engine.config.vocab)
         self.pos = self.draft_pos = self.wave_rows = 0
@@ -967,6 +1012,8 @@ class Qwen4NativeEpisode:
                                 if "ple_embed_in" in bundle.slot_ids else None)
         # Generic compiled Metal models share this lease without a PLE binding.
         self._ple_table = engine.weights.ple_table if self._ple_token_hist is not None else None
+        self._ple_staging = bytearray(8 * c.ple_dim * 2 if self._ple_table is not None else 0)
+        self._ple_staging_mv = memoryview(self._ple_staging)
         self.session = _open_with_ple(self._ple_table, lease.__enter__)
 
     @property
@@ -989,19 +1036,23 @@ class Qwen4NativeEpisode:
                 self.close()
 
     def close(self):
-        if not self._invalid:
-            self._invalid = True
-            self.ctrl = Qwen4Ctrl()
-            self.seed = self.expected_root = self.pending = self.prepared = None
-            self.wave_rows = self.draft_pos = self.pos = 0
-            if self._ple_token_hist is not None:
-                self._ple_token_hist.fill(0)
-            try:
-                self._lease.__exit__(None, None, None)
-            finally:
-                if self._ple_table is not None:
-                    self._ple_table.release()
-        return self.wipe_receipt
+        # Wait for staging and host publication before the final wipe. A failed
+        # submission can also close its own lease while holding this lock.
+        with self._operation:
+            if not self._invalid:
+                self._invalid = True
+                self.ctrl = Qwen4Ctrl()
+                self.seed = self.expected_root = self.pending = self.prepared = None
+                self.wave_rows = self.draft_pos = self.pos = 0
+                if self._ple_token_hist is not None:
+                    self._ple_token_hist.fill(0)
+                    self._ple_staging[:] = b"\x00" * len(self._ple_staging)
+                try:
+                    self._lease.__exit__(None, None, None)
+                finally:
+                    if self._ple_table is not None:
+                        self._ple_table.release()
+            return self.wipe_receipt
 
     @contextmanager
     def _submitted(self):
@@ -1015,8 +1066,10 @@ class Qwen4NativeEpisode:
                 self.close()
             raise
 
+    @_exclusive
     def read(self, name):
         """Read a physical slot or a single logical view for parity audits."""
+        self.engine._check(self)
         # Private-buffer transfers use the runner's maintenance command buffer
         # on ring slot zero, invalidating any outstanding preparation there.
         if self.ring == 0:
@@ -1077,6 +1130,7 @@ class Qwen4NativeEpisode:
                 or rcb.kv_span != max(positions)+1 or rcb.tree_depth != max(positions)-self.pos):
             raise ValueError("Inconsistent Qwen4 row positions or ancestry")
 
+    @_exclusive
     def dispatch(self, kind, rcb, ctrl, profile, anticipate=None):
         """Only encode tape geometry ahead. Publish both controls after the preceding wait."""
         self.engine._check(self)
@@ -1105,9 +1159,9 @@ class Qwen4NativeEpisode:
         if hist is not None and kind in ("target_ar", "target_verify", "target_vacr"):
             table = self._ple_table
             m = rcb.active_M
-            ids, _ = table.hash([rcb.tokens[:m]], hist, rcb.anc[:m])
-            staging = table.lookup_bf16_bits(ids)
-            self.session.write_slot_range(self.bundle.slot_ids["ple_embed_in"], 0, staging.tobytes())
+            mv = self._ple_staging_mv[:m * table.ple_embed_dim * 2]
+            table.hash_and_lookup_bf16_into(rcb.tokens[:m], hist[0], mv, rcb.anc[:m])
+            self.session.write_slot_range(self.bundle.slot_ids["ple_embed_in"], 0, mv)
         self.session.write_slot_range(1, 0, ctrl.pack())
         if self.pipelined and self.prepared != spec:
             self.exposed_prepare_us += prepare(spec)
@@ -1222,6 +1276,16 @@ def _control(ep, tokens, parents=None, *, ar=False, wave=None, capture=False, pr
                     flags=RCB_FLAG_LOGITS if capture else 0)
 
 
+def _episode_operation(method):
+    """Keep validation, dispatch, readback and publication in one lease operation."""
+    @wraps(method)
+    def guarded(self, ep, *args, **kwargs):
+        with ep._operation:
+            self._check(ep)
+            return method(self, ep, *args, **kwargs)
+    return guarded
+
+
 class Qwen4NativeMetal4Engine:
     """Single-sequence greedy inference with resident target and optional one-layer draft."""
 
@@ -1257,9 +1321,9 @@ class Qwen4NativeMetal4Engine:
         if ep.engine is not self or ep.closed:
             raise RuntimeError("Foreign or closed Qwen4 episode")
 
+    @_episode_operation
     def _target(self, ep, kind, tokens, *, parents=None, capture=False, profile=False,
                 prompt=False, lookahead=-1, repair=False, shortlist=False, anticipate=None):
-        self._check(ep)
         _flags(capture_logits=capture, prompt=prompt, repair=repair, use_shortlist=shortlist)
         rcb = _control(ep, tokens, parents, ar=kind=="target_ar", capture=capture, prefill=prompt)
         flags = ((_LOGITS if capture else 0) | (_PREFILL if prompt else 0)
@@ -1297,8 +1361,8 @@ class Qwen4NativeMetal4Engine:
     def prefill(self, ep, prompt_ids, *, init_mtp=True, capture_logits=False):
         return self._prefill(ep, prompt_ids, init_mtp, capture_logits, False)
 
+    @_episode_operation
     def _prefill(self, ep, prompt_ids, init_mtp, capture, shortlist, *, cancel_event=None):
-        self._check(ep)
         _flags(init_mtp=init_mtp, capture_logits=capture, use_shortlist=shortlist)
         ids = _ids(prompt_ids, self.config.vocab)
         repair = init_mtp and self.weights.draft is not None
@@ -1335,8 +1399,8 @@ class Qwen4NativeMetal4Engine:
         return self._target(ep, "target_verify", _ids(tokens, self.config.vocab), parents=parents,
                             capture=capture_logits)
 
+    @_episode_operation
     def commit_candidates(self, ep, accepted_path):
-        self._check(ep)
         rcb = ep.pending
         if rcb is None:
             raise RuntimeError("No pending verification")
@@ -1355,8 +1419,8 @@ class Qwen4NativeMetal4Engine:
                        use_shortlist=False, profile=False):
         return self._wave(ep, branch_tokens, depth, src_idx, use_shortlist, profile, None)
 
+    @_episode_operation
     def _wave(self, ep, branch_tokens, depth, src_idx, use_shortlist, profile, anticipate):
-        self._check(ep)
         _flags(use_shortlist=use_shortlist)
         ids = _ids(branch_tokens, self.config.vocab)
         src = tuple(map(index, src_idx))
@@ -1377,6 +1441,7 @@ class Qwen4NativeMetal4Engine:
         return self._target(ep, "target_vacr", ids, parents=parents, shortlist=use_shortlist,
                             repair=self.weights.draft is not None, profile=profile)
 
+    @_episode_operation
     def _propose(self, ep, root, width, tree, adaptive, shortlist, profile):
         _flags(tree=tree, adaptive=adaptive, use_shortlist=shortlist)
         _profile(profile)
@@ -1389,6 +1454,17 @@ class Qwen4NativeMetal4Engine:
         verify = ("target_vacr", 4 if width <= 4 else 8)
 
         def wave(ids, depth, anticipate, sources=(0, 0, 0, 0)):
+            table = ep._ple_table
+            if table is not None:
+                if tree:
+                    known = [root, first[0][0], first[1][0]]
+                    ancestry = [-1, 0, 0]
+                    if depth:
+                        known.extend(ids)
+                        ancestry.extend(branch+1 for branch in sources)
+                    table.prefetch_tokens(known, ep._ple_token_hist[0], ancestry)
+                else:
+                    table.prefetch_tokens(tokens, ep._ple_token_hist[0])
             return self._wave(ep, ids, depth, sources, shortlist, profile, anticipate).top2
 
         if not tree or width == 2:
@@ -1432,10 +1508,10 @@ class Qwen4NativeMetal4Engine:
             raise ValueError("Invalid generation length or missing draft weights")
 
         def next_tape(left):
-            # Only anticipate when every possible accepted length gives the
-            # same next dispatch, including the truncated last round.
+            # Adaptive trees usually need a wave. Dispatch checks the actual
+            # spec again if the next seed narrows the tree to three nodes.
             size = min(width, left)
-            if size <= 0 or (tree and adaptive and size >= 4):
+            if size <= 0:
                 return None
             if size == 1:
                 return "target_ar", 1
@@ -1701,6 +1777,12 @@ class Qwen4BatchedEpisode:
         c = engine.config
         self._ple_token_hist = (np.full((self.max_batch, c.ngram_size-1), c.eos, np.int64)
                                 if layout.ple is not None else None)
+        self._ple_staging = bytearray(max(8, self.max_batch) * c.ple_dim * 2 if layout.ple is not None else 0)
+        self._ple_staging_mv = memoryview(self._ple_staging)
+        self._pipelined = all(callable(getattr(self._ext, method, None))
+                              for method in ("prepare_round", "commit_prepared", "wait"))
+        self._ring = 0
+        self._prepared = None
         # A failed transaction closes the lease while still holding the operation lock.
         self._operation = RLock()
         self.wipe_receipt = None
@@ -1722,8 +1804,10 @@ class Qwen4BatchedEpisode:
     def close(self):
         if self._episode is not None:
             episode, self._episode = self._episode, None
+            self._prepared = None
             if self._ple_token_hist is not None:
                 self._ple_token_hist.fill(0)
+                self._ple_staging[:] = b"\x00" * len(self._ple_staging)
             self._positions.clear()
             try:
                 self.wipe_receipt = self._ext.close_episode(episode)
@@ -1749,7 +1833,12 @@ class Qwen4BatchedEpisode:
                 self.close()
             raise
 
-    def _submit(self, kind, ctrl):
+    def _prepare(self, ep, kind):
+        self._prepared = None
+        self._ext.prepare_round(ep, self._ring, 1, plan_kind=kind, profile="hw")
+        self._prepared = kind
+
+    def _submit(self, kind, ctrl, *, anticipate=None):
         ep = self._live()
         ext = self._ext
         ext.write_slot_range(ep, self._slots["ctrl"], 0, ctrl.pack())
@@ -1760,12 +1849,45 @@ class Qwen4BatchedEpisode:
         if hist is not None and kind != "reset_batch":
             table = self.engine.weights.ple_table
             rows = slice(ctrl.batch_idx, ctrl.batch_idx+ctrl.active_batch)
-            tokens = np.asarray(ctrl.tokens, np.int64).reshape(ctrl.active_batch, ctrl.seq_len)
-            ids, updated = table.hash(tokens, hist[rows])
-            ext.write_slot_range(ep, self._slots["ple_embed_in"], 0, table.lookup_bf16_bits(ids).tobytes())
-        receipt = ext.submit(ep, 1, self._rcb, sync=True, plan_kind=kind, profile="hw")
+            # A prefill is one chain. Decode has one independent token per slot.
+            # Keep small batches scalar and issue a single batch of page requests.
+            if ctrl.active_batch == 1:
+                ids = table.hash_rows_fast(ctrl.tokens, hist[ctrl.batch_idx])
+            elif ctrl.active_batch <= 8:
+                ids = []
+                for token, previous in zip(ctrl.tokens, hist[rows], strict=True):
+                    ids.extend(table.hash_rows_fast((token,), previous))
+            else:
+                ids, _ = table.hash(np.asarray(ctrl.tokens, np.int64)[:, None], hist[rows])
+            mv = self._ple_staging_mv[:len(ctrl.tokens) * table.ple_embed_dim * 2]
+            table.lookup_bf16_into(ids, mv)
+            ext.write_slot_range(ep, self._slots["ple_embed_in"], 0, mv)
+        if self._pipelined:
+            if self._prepared != kind:
+                self._prepare(ep, kind)
+            self._prepared = None
+            ticket = ext.commit_prepared(ep, self._ring, self._rcb, sync=False)["ticket_id"]
+            self._ring = (self._ring+1) % 3
+            # Encode only geometry while shared controls and staging are in use.
+            if anticipate is not None:
+                try:
+                    self._prepare(ep, anticipate)
+                except BaseException:
+                    with suppress(BaseException):
+                        ext.wait(ep, ticket)
+                    raise
+            receipt = ext.wait(ep, ticket)
+            if (receipt["ticket_id"] != ticket or receipt["completed"] is not True
+                    or receipt.get("bucket_m", 1) != 1):
+                raise RuntimeError("Invalid Qwen4 batch completion receipt")
+        else:
+            receipt = ext.submit(ep, 1, self._rcb, sync=True, plan_kind=kind, profile="hw")
         if hist is not None and kind != "reset_batch":
-            hist[rows] = updated
+            if ctrl.seq_len == 1:
+                hist[rows, 0] = hist[rows, 1]
+                hist[rows, 1] = ctrl.tokens
+            else:
+                hist[ctrl.batch_idx] = ctrl.tokens[-2:]
         if receipt:
             return receipt.get("hw_gpu_ms") or receipt.get("agx_gpu_ms")
 
@@ -1822,7 +1944,8 @@ class Qwen4BatchedEpisode:
                 n = len(chunk)
                 ctrl = Qwen4BatchCtrl(1, 1, row, pos, n, self.max_len, _LOGITS if capture_logits else 0,
                                       chunk, tuple(range(pos, pos+n)))
-                gpu.append(self._submit("prefill_c8", ctrl))
+                gpu.append(self._submit("prefill_c8", ctrl,
+                                        anticipate="prefill_c8" if i+n < len(values) else None))
                 pos += n
             self._positions[row] = pos
             return self._read(n-1, 1, capture_logits, started, None if None in gpu else sum(gpu), batch_idx=row)
@@ -1843,6 +1966,7 @@ class Qwen4BatchedEpisode:
             raise ValueError("Decode requires the current position of each live slot")
         ctrl = Qwen4BatchCtrl(n, width, 0, 0, 1, self.max_len, _LOGITS if capture_logits else 0, values, pos)
         with self._transaction():
-            gpu = self._submit(f"decode_b{width}", ctrl)
+            kind = f"decode_b{width}"
+            gpu = self._submit(kind, ctrl, anticipate=kind)
             self._positions[:n] = [p+1 for p in pos]
             return self._read(0, n, capture_logits, started, gpu)

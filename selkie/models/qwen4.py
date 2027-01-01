@@ -1,7 +1,9 @@
 """Text-only Qwen4. Target and MTP share immutable tables and own separate state."""
 
 import mmap
+from bisect import bisect_right
 from dataclasses import dataclass, fields, replace
+from operator import index
 from pathlib import Path
 from threading import RLock
 
@@ -385,6 +387,8 @@ class ShardedPLETable:
         self._borrowers = 0
         self._closing = self._closed = False
         self._maps = {}
+        self._direct = ()
+        self._willneed = None
         self.shards = []
 
     @classmethod
@@ -396,7 +400,9 @@ class ShardedPLETable:
         table.heads_per_ngram = heads_per_ngram or len(head_vocab_sizes)//(ngram_size-1)
         heads = table.heads_per_ngram*(ngram_size-1)
         table.layer_multipliers, table.head_vocab_sizes, table.head_offsets = (
-            np.asarray(a, np.int64) for a in (layer_multipliers, head_vocab_sizes, head_offsets))
+            np.array(a, np.int64, copy=True) for a in (layer_multipliers, head_vocab_sizes, head_offsets))
+        for metadata in (table.layer_multipliers, table.head_vocab_sizes, table.head_offsets):
+            metadata.flags.writeable = False
         if (not heads or table.layer_multipliers.shape != (ngram_size,)
                 or table.head_vocab_sizes.shape != (heads,) or table.head_offsets.shape != (heads,)
                 or np.any(table.head_vocab_sizes <= 0) or np.any(table.head_offsets < 0)):
@@ -417,6 +423,14 @@ class ShardedPLETable:
             raise ValueError("PLE head exceeds table extent")
         table.ple_embed_dim = ple_embed_dim
         table._ends = np.array([base+n for _, base, n in table.shards])
+        table._total_rows = start
+        table._row_bytes = table.shards[0][0].shape[1]*2
+        rows = table.shards[0][2]
+        table._uniform_rows = (rows if table.shards[-1][2] <= rows
+                               and all(n == rows for _, _, n in table.shards[:-1]) else 0)
+        table._mult_py = tuple(map(int, table.layer_multipliers))
+        table._sizes_py = tuple(map(int, table.head_vocab_sizes))
+        table._offsets_py = tuple(map(int, table.head_offsets))
         table.nbytes = sum(a.nbytes for a, _, _ in table.shards)
         return table
 
@@ -435,15 +449,26 @@ class ShardedPLETable:
                     entries[key] = entry
         metadata, shards = ple_table_layout(entries, ple_layer_idx, ngram_size, heads_per_ngram,
                                             ple_embed_dim, split_ngram_parts)
-        maps, arrays = {}, []
+        maps, arrays, direct = {}, [], []
         try:
             for entry in shards:
                 if entry.path not in maps:
                     with entry.path.open("rb") as stream:
-                        maps[entry.path] = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
-                arrays.append(np.ndarray(entry.shape, "<u2", maps[entry.path], tensor_data_offset(entry)))
+                        mapping = maps[entry.path] = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+                    if hasattr(mapping, "madvise") and hasattr(mmap, "MADV_RANDOM"):
+                        try:
+                            mapping.madvise(mmap.MADV_RANDOM)
+                        except OSError:
+                            pass
+                mapping = maps[entry.path]
+                offset = tensor_data_offset(entry)
+                direct.append((mapping, offset, entry.shape[0], len(mapping)))
+                arrays.append(np.ndarray(entry.shape, "<u2", mapping, offset))
             table = cls.from_arrays(arrays, *metadata, eos_token_id, ngram_size, heads_per_ngram, ple_embed_dim)
             table._maps = maps
+            table._direct = tuple(direct)
+            if hasattr(mapping, "madvise"):
+                table._willneed = getattr(mmap, "MADV_WILLNEED", None)
             return table
         except BaseException:
             arrays.clear()
@@ -477,6 +502,122 @@ class ShardedPLETable:
                                      self.head_vocab_sizes, self.head_offsets, self.ngram_size,
                                      self.heads_per_ngram, parents, conv_mask)
 
+    def hash_rows_fast(self, tokens, prev_hist, parents=None):
+        """Return flat, token-major head IDs without constructing a NumPy ancestry matrix."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Closed PLE table")
+            if self.ngram_size != 3:
+                return self.hash(tokens, prev_hist, parents)[0].ravel().tolist()
+            if not len(tokens) or (prev_hist is not None and len(prev_hist) != 2):
+                raise ValueError("Invalid PLE token history")
+            if parents is not None and len(parents) != len(tokens):
+                raise ValueError("Expected parent-first PLE ancestry")
+            eos = int(self.eos_token_id)
+            older, recent = (eos, eos) if prev_hist is None else map(int, prev_hist)
+            m0, m1, m2 = self._mult_py
+            sizes, offsets, heads = self._sizes_py, self._offsets_py, self.heads_per_ngram
+            ids = []
+            for i, token in enumerate(tokens):
+                parent = i-1 if parents is None else parents[i]
+                if type(parent) is not int:
+                    if not isinstance(parent, np.integer):
+                        raise ValueError("Expected parent-first PLE ancestry")
+                    parent = int(parent)
+                if not -1 <= parent < i:
+                    raise ValueError("Expected parent-first PLE ancestry")
+                if parent < 0:
+                    prev, prior = recent, older
+                else:
+                    prev = int(tokens[parent])
+                    grand = parent-1 if parents is None else index(parents[parent])
+                    prior = recent if grand < 0 else int(tokens[grand])
+                bigram = int(token)*m0 ^ prev*m1
+                trigram = bigram ^ (eos if prev == eos else prior)*m2
+                # Match signed int64 wrap even for unbounded from_arrays metadata.
+                if not -(1 << 63) <= bigram < 1 << 63:
+                    bigram = (bigram + (1 << 63)) % (1 << 64) - (1 << 63)
+                if not -(1 << 63) <= trigram < 1 << 63:
+                    trigram = (trigram + (1 << 63)) % (1 << 64) - (1 << 63)
+                for j in range(2*heads):
+                    ids.append((bigram if j < heads else trigram) % sizes[j] + offsets[j])
+            return ids
+
+    def _advise(self, flat):
+        """Validate the complete batch and start all reads before touching a row."""
+        direct, rows, stride = self._direct, self._uniform_rows, self._row_bytes
+        advice = self._willneed
+        mask = ~(mmap.PAGESIZE-1)
+        for raw in flat:
+            if type(raw) is not int and not isinstance(raw, np.integer):
+                raise ValueError("Expected integer PLE head ids")
+            row = index(raw)
+            if not 0 <= row < self._total_rows:
+                raise ValueError("PLE row outside table")
+            if advice is None:
+                continue
+            shard = row // rows if rows else bisect_right(self._ends, row)
+            mapping, base, _, size = direct[shard]
+            off = base + (row - self.shards[shard][1])*stride
+            aligned = off & mask
+            try:
+                mapping.madvise(advice, aligned, min(size-aligned, off+stride-aligned))
+            except OSError:
+                pass  # Advisory only. The subsequent read remains authoritative.
+
+    def prefetch_ids(self, flat_ids):
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Closed PLE table")
+            if self._willneed is not None:
+                self._advise(flat_ids)
+
+    def prefetch_tokens(self, tokens, prev_hist, parents=None):
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Closed PLE table")
+            if self._willneed is not None:
+                self._advise(self.hash_rows_fast(tokens, prev_hist, parents))
+
+    def _copy_bf16(self, flat, out_mv):
+        stride = self._row_bytes
+        if not isinstance(out_mv, memoryview) or out_mv.format != "B" or out_mv.ndim != 1:
+            out_mv = memoryview(out_mv).cast("B")
+        if out_mv.readonly or not out_mv.c_contiguous or len(out_mv) != len(flat)*stride:
+            raise ValueError("Expected a writable contiguous PLE output of matching size")
+        if not self._direct:
+            ids = np.asarray(flat).reshape(-1, len(self._sizes_py))
+            out_mv[:] = memoryview(self._lookup(ids, np.uint16)).cast("B")
+            return
+        self._advise(flat)
+        direct, rows = self._direct, self._uniform_rows
+        dest = 0
+        for raw in flat:
+            row = index(raw)
+            shard = row // rows if rows else bisect_right(self._ends, row)
+            mapping, base, _, _ = direct[shard]
+            off = base + (row - self.shards[shard][1])*stride
+            out_mv[dest:dest+stride] = mapping[off:off+stride]
+            dest += stride
+
+    def lookup_bf16_into(self, ngram_ids, out_mv):
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Closed PLE table")
+            if (isinstance(ngram_ids, list) and ngram_ids and type(ngram_ids[0]) is int
+                    and len(ngram_ids) % len(self._sizes_py) == 0):
+                self._copy_bf16(ngram_ids, out_mv)
+                return
+            ids = np.asarray(ngram_ids)
+            if (ids.dtype.kind not in "iu" or not ids.ndim or ids.size % len(self._sizes_py)
+                    or ids.ndim > 1 and ids.shape[-1] != len(self._sizes_py)):
+                raise ValueError("Expected integer PLE head ids")
+            self._copy_bf16(ids.ravel(), out_mv)
+
+    def hash_and_lookup_bf16_into(self, tokens, prev_hist, out_mv, parents=None):
+        with self._lock:
+            self._copy_bf16(self.hash_rows_fast(tokens, prev_hist, parents), out_mv)
+
     def _lookup(self, ngram_ids, dtype):
         ids = np.asarray(ngram_ids)
         if self._closed:
@@ -506,7 +647,14 @@ class ShardedPLETable:
 
     def lookup_bf16_bits(self, ngram_ids):
         with self._lock:
-            return self._lookup(ngram_ids, np.uint16)
+            if not self._direct:
+                return self._lookup(ngram_ids, np.uint16)
+            ids = np.asarray(ngram_ids)
+            if not ids.ndim or ids.dtype.kind not in "iu" or ids.shape[-1] != len(self._sizes_py):
+                raise ValueError("Expected integer PLE head ids")
+            result = np.empty((*ids.shape[:-1], self.ple_embed_dim), np.uint16)
+            self._copy_bf16(ids.ravel(), result)
+            return result
 
     def lookup_f32(self, ngram_ids):
         with self._lock:
@@ -534,6 +682,7 @@ class ShardedPLETable:
                 self._unmap()
 
     def _unmap(self):
+        self._direct = ()
         self.shards.clear()
         for mapping in self._maps.values():
             mapping.close()

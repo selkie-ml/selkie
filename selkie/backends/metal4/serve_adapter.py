@@ -30,12 +30,12 @@ def default_quant(family, source):
     return _DEFAULT_CODEC if family == "qwen4_35b_a3b" else source
 
 
-def validate_checkpoint(raw, names, source, quant):
+def validate_checkpoint(raw, names, source, quant, *, use_mtp: bool = True):
     from selkie.serve.hf_loader import check_qwen4_ple, is_qwen4_config, normalized_text_config
 
     if not is_qwen4_config(raw):
         return
-    check_qwen4_ple(raw, "metal4", quant, names=names)
+    check_qwen4_ple(raw, "metal4", quant, names=names, source=source, use_mtp=use_mtp)
     text = normalized_text_config(raw)
     head_dim = text.get("head_dim", 256)
     rope_dim = text.get("rope_dim", head_dim * text["partial_rotary_factor"]
@@ -74,14 +74,14 @@ def validate_checkpoint(raw, names, source, quant):
         raise ValueError("Metal Qwen4 requires equal shared and routed expert widths")
 
 
-def accepts_checkpoint(directory, raw, source, quant):
+def accepts_checkpoint(directory, raw, source, quant, *, use_mtp: bool = True):
     from selkie.serve.hf_loader import is_qwen4_config
     from . import hf_q4_engine as affine
     try:
         if is_qwen4_config(raw):
             from selkie.serve.hf_loader import check_qwen4_ple
-            check_qwen4_ple(raw, "metal4", quant, directory=directory)
-            validate_checkpoint(raw, (), source, quant)
+            check_qwen4_ple(raw, "metal4", quant, directory=directory, source=source, use_mtp=use_mtp)
+            validate_checkpoint(raw, (), source, quant, use_mtp=use_mtp)
             return (directory / "model.safetensors.index.json").is_file()
         if source != "q4_g64" or not affine.is_hf_q4_checkpoint(raw):
             return False
@@ -374,10 +374,9 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
                         "Check config.json and model.safetensors.index.json."):
         qwen4 = is_qwen4_config(raw)
         if qwen4:
-            ple = check_qwen4_ple(raw, "metal4", quant, directory=directory)
-            if ple is not None:
-                codec = "bf16"
-            validate_checkpoint(raw, (), None, codec)
+            source = loaded.source_format if loaded is not None else None
+            ple = check_qwen4_ple(raw, "metal4", quant, directory=directory, source=source, use_mtp=use_mtp)
+            validate_checkpoint(raw, (), source, codec, use_mtp=use_mtp)
     if sys.platform != "darwin" or platform.machine() != "arm64":
         raise checks.error(
             "requires Apple Silicon", "macOS 26+ on Apple Silicon (darwin/arm64) with Xcode",
