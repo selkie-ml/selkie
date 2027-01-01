@@ -24,6 +24,7 @@ class ExitCode(IntEnum):
     INVALID_CLI = 2
     INCOMPLETE_BUDGET = 3
     INFRA_ERROR = 4
+    UNRESOLVED_ENV = 5
 
 
 TimingQuality = Literal["exact", "estimated", "cold", "warm"]
@@ -190,7 +191,7 @@ class BackendAdapter(Protocol):
 class NumcheckReport:
     schema_version: int
     ok: bool
-    status: Literal["pass", "fail", "skipped_due_to_budget", "infra_error"]
+    status: Literal["pass", "fail", "skipped_due_to_budget", "infra_error", "UNRESOLVED_ENV"]
     exit_code: ExitCode
     tier: Tier
     backend: str

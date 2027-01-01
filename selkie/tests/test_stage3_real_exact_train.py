@@ -1,5 +1,6 @@
 """Portable checks for compact weight gradients and the training contracts."""
 from dataclasses import replace
+from fractions import Fraction
 import math
 
 import numpy as np
@@ -29,15 +30,17 @@ REAL = Tier.REAL_EXACT_BOUNDED_FP
 POLICY = Policy(2, REAL, "gradients", 0.02, finite_vjp=True)
 
 
-def test_leaf_error_certificates_round_outward_and_compose_by_maximum():
+def test_leaf_error_certificates_round_outward_and_compose():
     small = make_dot_error_certificate(32768, 16384)
     large = make_dot_error_certificate(65536, 32768)
     assert isinstance(small, RealExactErrorCertificate)
     assert (small.input_dtype, small.accum_dtype, small.mantissa_bits) == ("bf16", "fp32", 24)
     exact = gamma_rational(65536) + gamma_rational(32768)
     assert small.bound == math.nextafter(float(exact), math.inf)
-    assert compose_real_exact_bounds([large.bound, small.bound]) == large.bound
-    assert compose_real_exact_bounds((small.bound, small.bound)) == small.bound
+    sequential = (1 + Fraction(large.bound)) * (1 + Fraction(small.bound)) - 1
+    assert compose_real_exact_bounds([large.bound, small.bound]) == math.nextafter(float(sequential), math.inf)
+    assert compose_real_exact_bounds([large.bound, small.bound], mode="parallel_linf") == large.bound
+    assert compose_real_exact_bounds((small.bound, small.bound), mode="parallel_linf") == small.bound
     narrow = make_dot_error_certificate(32768, 16384, mantissa_bits=53,
                                         input_dtype="fp64", accum_dtype="fp64")
     assert narrow.bound == dot_error_bound(32768, 16384, 53) < small.bound

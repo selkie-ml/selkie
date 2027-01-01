@@ -6,6 +6,7 @@ import numpy as np
 
 from ..contracts import require
 from ..ir import AccessMode
+from ..numcheck.oracle import ulp_distance
 from .execution_ir import BarrierKind, StorageClass
 
 
@@ -55,10 +56,10 @@ def is_zero_ulp_equal_f32(a, b) -> bool:
 
 
 def max_ulp_diff_f32(a, b) -> int:
-    """Maximum raw encoding distance, retaining zero signs and NaN payloads."""
-    left, right = _bits(a), _bits(b)
+    """Numerical ULP distance. Raw equality separately preserves zero signs."""
+    left, right = np.asarray(a, np.float32), np.asarray(b, np.float32)
     require(left.shape == right.shape, "shape mismatch in ULP comparison")
-    return int(np.abs(left.astype(np.int64) - right.astype(np.int64)).max(initial=0))
+    return ulp_distance(left, right)
 
 
 @dataclass(frozen=True, slots=True)

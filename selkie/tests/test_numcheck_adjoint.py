@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from selkie.algebra.fidelity import chain_error_bound, dot_error_bound
+from selkie.algebra.fidelity import gamma_rational
 from selkie.numcheck.adjoint import (
     check_anchored_adjoint, check_surrogate_fd, recommended_fd_step,
 )
@@ -139,8 +139,9 @@ def test_split_dot_bound_includes_longest_partition_and_reduction():
     b = np.stack([np.ones(7), np.arange(7.)])
     ordinary = condition_bound(a, b, bits=53, e_fence=1.e-16)
     split = condition_bound(a, b, bits=53, e_fence=1.e-16, split_k=4)
-    factor = dot_error_bound(7, 0, 53) + chain_error_bound(2, 4, 53)
-    np.testing.assert_allclose(split, ordinary + factor * (abs(a) @ abs(b).T), atol=0.)
+    factor = gamma_rational((7 + 4 - 1) // 4 + 4 - 1, 53)
+    assert split[0, 0] == 1.60872115546023e-14
+    np.testing.assert_allclose(split, ordinary + float(factor) * (abs(a) @ abs(b).T), rtol=1.e-14, atol=0.)
     with pytest.raises(ValueError):
         condition_bound(a, b, split_k=0)
 

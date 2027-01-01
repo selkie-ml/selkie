@@ -18,13 +18,13 @@ from selkie.lower.execution_plan import (
     verify_execution_plan,
 )
 from selkie.numeric import (
-    FPEnv, IEEE_F32, swar_e4m3fn_pack, swar_e4m3fn_unpack,
+    EnvResolution, FPEnv, IEEE_F32, UNRESOLVED_ENV_STATUS, swar_e4m3fn_pack, swar_e4m3fn_unpack,
     swar_e4m3fnuz_pack, swar_e4m3fnuz_unpack, validate_env,
 )
 from selkie.verifier import verify_model_spec
 from selkie.verifier_core import numeric_storage
 
-from .bank import numeric_env_cliff_basis, select_traps
+from .bank import CliffTrap, numeric_env_cliff_basis, select_traps, synthesize_witnesses
 from .budget import TIER_BUDGETS
 from .invariants import wipe_succeeded
 from .registry import CPUAdapter, NumcheckRegistry
@@ -154,7 +154,29 @@ def _trap_inputs(spec, trap, env, seed, shape, lanes):
     fp8 = env.storage in ("e4m3fn", "e4m3fnuz")
     if fp8:
         keys = [key for key, x in inputs.items() if np.asarray(x).dtype == np.uint8] + keys
-    key = dict(spec.metadata).get("trap_input", next(iter(keys), None))
+    meta = dict(spec.metadata)
+    key = meta.get("trap_input", next(iter(keys), None))
+    if "joint" in trap.classes:
+        # Interleave live coordinates across operands. Controls and masked
+        # tails are never part of the witness vector.
+        selected = meta.get("trap_inputs", (key,) if "trap_input" in meta else tuple(keys))
+        if trap.id.startswith("fast_scale") and "scale_input" in meta:
+            selected = (meta["scale_input"],)
+        updated = dict(inputs)
+        live = []
+        for name in selected:
+            x = updated[name] = np.copy(inputs[name])
+            mask = np.broadcast_to(np.asarray(inactive.get(name, False), bool), x.shape)
+            live.append((x, np.flatnonzero(~mask)))
+        if not any(len(ids) for _, ids in live):
+            raise _MissingEvidence("no live joint trap input")
+        slots = ((x, ids[i]) for i in range(len(trap.values)) for x, ids in live if i < len(ids))
+        for (x, i), value in zip(slots, trap.values):
+            if x.dtype == np.uint8 and not trap.id.startswith("fast_scale"):
+                pack = swar_e4m3fnuz_pack if env.storage == "e4m3fnuz" else swar_e4m3fn_pack
+                value = pack(value)
+            x.flat[i] = value
+        return updated, inactive
     if key not in keys:
         raise _MissingEvidence("no numeric trap input")
     x = np.array(inputs[key], copy=True)
@@ -214,6 +236,7 @@ def _case(spec, contract, env, trap=None):
             yield from spec.probes(op, inputs, got, ref, tier, checks)
 
     kinds = tuple(dict.fromkeys((*spec.check_kinds, "poison")))
+    spec = replace(spec, metadata=tuple({**dict(spec.metadata), "env": env}.items()))
     if trap is None:
         return replace(spec, check_kinds=kinds, probes=probes, make_reference=reference)
     # The finite-difference anchor requires a smooth interior point. At
@@ -299,6 +322,8 @@ def validate_translation(source, emitted, *, contract, reconstruct=None, env=IEE
             tier = tiers[name] = {"status": "unverified"}
             with _time_limit(deadline):
                 if name == "structural":
+                    if env.resolution is EnvResolution.UNRESOLVED_ENV:
+                        raise _MissingEvidence(UNRESOLVED_ENV_STATUS)
                     _structure(source, emitted, contract, reconstruct, env)
                     cases = tuple(cases)
                     for case in cases:
@@ -310,8 +335,25 @@ def validate_translation(source, emitted, *, contract, reconstruct=None, env=IEE
                         specs = tuple(_case(case, contract, env) for case in cases)
                     else:
                         traps = select_traps(numeric_env_cliff_basis(env), k=12)
+                        cancellation = synthesize_witnesses(None, [(-1., 1.)]*4, env, 0,
+                                                            max_witnesses=1)[0]
+                        traps += (
+                            CliffTrap("joint_cancel", tuple(cancellation), ("joint",)),
+                            CliffTrap("half_ulp", (1.,) + (2.**(-env.mbits-1),)*255, ("joint",)),
+                            CliffTrap("q4_hoist", (1039., 1038., 1024., 1025.), ("joint",)),
+                            CliffTrap("fast_scale", (8, 126, 7, 127, *range(256)), ("joint",)),
+                            CliffTrap("top1", (1., 1., 1.+2.**-env.mbits), ("joint",)),
+                        )
                         tier["traps"] = tuple(t.id for t in traps)
-                        specs = tuple(_case(case, contract, env, trap) for case in cases for trap in traps)
+                        specs = [_case(case, contract, env, trap) for case in cases for trap in traps]
+                        # A scalar scale operand cannot carry a vector sweep.
+                        # Replay each code independently at its first live lane.
+                        for case in cases:
+                            if "scale_input" in dict(case.metadata):
+                                for code in range(256):
+                                    trap = CliffTrap(f"fast_scale_{code}", (code,), ("joint",))
+                                    specs.append(_case(case, contract, env, trap))
+                        specs = tuple(specs)
                     tier["checks"] = _measure(specs, contract, deadline, adversarial=name == "adversarial")
             tier.update(status="pass", elapsed_s=time.monotonic() - before)
         status = "pass"
@@ -327,3 +369,8 @@ def validate_translation(source, emitted, *, contract, reconstruct=None, env=IEE
     if tiers and status != "pass":
         tier["elapsed_s"] = time.monotonic() - before
     return TranslationResult(status, tiers, reasons, time.monotonic() - start, env)
+
+
+def refine_cegar(fn_or_pair, spec_or_domain, env=IEEE_F32, **limits):
+    from .cegar import run_cegar
+    return run_cegar(fn_or_pair, spec_or_domain, env, **limits)

@@ -46,15 +46,17 @@ def test_integrity_and_selection():
                   replace(chain, max_ulp=3, numcheck_digest=digest_payload((3, 0.), ())),
                   replace(chain, max_kl_mbpb=.11, numcheck_digest=digest_payload((0, .11), ())))
     assert select_elimination(candidates) == (inverse, EXACT)
-    assert select_elimination(candidates, allow_bounded=True) == (inverse, EXACT, chain, masked)
+    # Digest-free F.masked_dot without validated static_dot evidence is rejected (P0 #4).
+    assert select_elimination(candidates, allow_bounded=True) == (inverse, EXACT, chain)
     assert DEFAULT_ON_EXACT_ELIM_RULES == ("E.diagonal", "E.inverse_pair")
     assert verify_exact_elimination_policy() == EliminationPolicy()
     with pytest.raises(VerificationError):
         verify_exact_elimination_policy(EliminationPolicy(default_on_exact_rules=("A.chain",)))
     with pytest.raises(VerificationError):
         verify_rewrite_certificate(masked)
-    verify_rewrite_certificate(masked, policy=BOUNDED)
-    with pytest.raises(VerificationError, match="numerical receipt"):
+    with pytest.raises(VerificationError, match="static dot"):
+        verify_rewrite_certificate(masked, policy=BOUNDED)
+    with pytest.raises(VerificationError, match="numerical receipt mismatch"):
         verify_certificate_integrity(replace(masked, max_ulp=0))
     with pytest.raises(VerificationError):
         verify_certificate_integrity(replace(chain, tier="exact"))

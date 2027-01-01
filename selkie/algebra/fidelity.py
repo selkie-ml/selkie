@@ -88,15 +88,19 @@ class Fidelity:
     tv: float = 0.0
     reason: str = ""
     policy_ceiling_mbpb: float = DEFAULT_APPROX_BUDGET_MBPB
+    abs_err: float = 0.0
+    d_inf_mbpb: float = 0.0
 
     def __post_init__(self) -> None:
         if self.kind not in ("Z", "P", "A", "BOTTOM"):
             raise ValueError("unknown fidelity kind")
         _nonnegative("kl_mbpb", self.kl_mbpb)
         _nonnegative("tv", self.tv)
+        _nonnegative("abs_err", self.abs_err)
+        _nonnegative("d_inf_mbpb", self.d_inf_mbpb)
         if self.tv > 1 or self.kl_mbpb >= _budget(self.policy_ceiling_mbpb):
             raise ValueError("fidelity outside the KL or TV bound")
-        if self.kind != "A" and (self.kl_mbpb or self.tv):
+        if self.kind != "A" and (self.kl_mbpb or self.tv or self.abs_err or self.d_inf_mbpb):
             raise ValueError("only approximate fidelity carries error bounds")
 
     @classmethod
@@ -112,6 +116,7 @@ class Fidelity:
     @classmethod
     def approx(cls, kl_mbpb: float, tv: float = 0.0,
                max_mbpb: float | None = None, *,
+               abs_err: float = 0.0, d_inf_mbpb: float = 0.0,
                policy_ceiling_mbpb: float = DEFAULT_APPROX_BUDGET_MBPB) -> Fidelity:
         """Require KL strictly below the policy and any local limit."""
         budget = _budget(policy_ceiling_mbpb, max_mbpb)
@@ -121,7 +126,8 @@ class Fidelity:
             raise ValueError("TV must be at most one")
         if kl_mbpb >= budget:
             return cls.bottom("approx_budget_exceeded")
-        return cls("A", kl_mbpb, tv, policy_ceiling_mbpb=policy_ceiling_mbpb)
+        return cls("A", kl_mbpb, tv, policy_ceiling_mbpb=policy_ceiling_mbpb,
+                   abs_err=abs_err, d_inf_mbpb=d_inf_mbpb)
 
     @classmethod
     def bottom(cls, reason: str = "") -> Fidelity:
@@ -210,32 +216,47 @@ def fidelity_rank(fidelity: Fidelity) -> int:
 
 
 def join_parallel(a: Fidelity, b: Fidelity, max_mbpb: float | None = None, *,
+                  independent: bool = True,
                   policy_ceiling_mbpb: float = DEFAULT_APPROX_BUDGET_MBPB) -> Fidelity:
-    """Add independent KL budgets and cap total variation at one."""
+    """Marginal absolute or D_inf bounds alone cannot certify a dependent joint law."""
     budget = _budget(policy_ceiling_mbpb, max_mbpb)
     weaker = max(a, b, key=fidelity_rank)
     if weaker.kind != "A":
         return weaker
+    if independent is not True:
+        return Fidelity.bottom("dependent_parallel_kl")
     kl = a.kl_mbpb + b.kl_mbpb
     if kl >= budget:
         return Fidelity.bottom("approx_budget_exceeded")
-    return Fidelity.approx(kl, min(1.0, a.tv + b.tv), policy_ceiling_mbpb=policy_ceiling_mbpb)
+    return Fidelity.approx(kl, min(1.0, a.tv + b.tv), policy_ceiling_mbpb=policy_ceiling_mbpb,
+                           abs_err=max(a.abs_err, b.abs_err), d_inf_mbpb=a.d_inf_mbpb + b.d_inf_mbpb)
 
 
 def compose_sequential(
     upstream: Fidelity, downstream: Fidelity, *,
     sensitivity_l: float | None = None, tv_sensitivity_l: float | None = None,
+    abs_sensitivity_l: float | None = None,
     joint_override: Fidelity | None = None, max_mbpb: float | None = None,
+    downstream_is_markov: bool = True, same_channel: bool = False,
     policy_ceiling_mbpb: float = DEFAULT_APPROX_BUDGET_MBPB,
 ) -> Fidelity:
-    """Propagate KL with a certified sensitivity. TV defaults to nonexpansion."""
+    """Propagate KL and absolute error with separate certified sensitivities."""
     budget = _budget(policy_ceiling_mbpb, max_mbpb)
+    if abs_sensitivity_l is not None:
+        _nonnegative("abs_sensitivity_l", abs_sensitivity_l)
+    elif upstream.abs_err:
+        return Fidelity.bottom("missing_abs_sensitivity")
     if joint_override is not None and "BOTTOM" not in (upstream.kind, downstream.kind):
         upstream, downstream = Fidelity.exact(), joint_override
     if upstream.kind != "A" or downstream.kind == "BOTTOM":
         return join_parallel(upstream, downstream, budget, policy_ceiling_mbpb=policy_ceiling_mbpb)
-    if downstream.kind == "A" and sensitivity_l is None:
-        return Fidelity.bottom("uncertified_approx_composition")
+    if downstream.kind == "A":
+        if same_channel:
+            return Fidelity.bottom("same_channel_kl_nonadditive")
+        if downstream_is_markov is not True or sensitivity_l is None:
+            return Fidelity.bottom("uncertified_approx_composition")
+    elif downstream_is_markov is not True and sensitivity_l is None:
+        return Fidelity.bottom("non_markov_requires_sensitivity")
     kl_scale = 1.0 if sensitivity_l is None else sensitivity_l
     tv_scale = 1.0 if tv_sensitivity_l is None else tv_sensitivity_l
     _nonnegative("sensitivity_l", kl_scale)
@@ -244,6 +265,8 @@ def compose_sequential(
     if not isfinite(kl):
         return Fidelity.bottom("approx_budget_exceeded")
     return Fidelity.approx(kl, min(1.0, tv_scale * upstream.tv + downstream.tv), budget,
+                           abs_err=(abs_sensitivity_l or 0.) * upstream.abs_err + downstream.abs_err,
+                           d_inf_mbpb=upstream.d_inf_mbpb + downstream.d_inf_mbpb,
                            policy_ceiling_mbpb=policy_ceiling_mbpb)
 
 
@@ -1037,14 +1060,24 @@ def dot_error_bound(old: int, new: int, bits: int = 24) -> float:
 
 
 def compose_real_exact_bounds(bounds: tuple[float, ...] | list[float], *,
-                              max_allowed_bound: float = 0.02) -> float:
-    """Take the product-norm envelope of independent leaves only."""
+                              max_allowed_bound: float = 0.02,
+                              mode: Literal["sequential_rel", "parallel_linf"] = "sequential_rel") -> float:
+    """Compose relative errors in sequence or independent leaves in the sup norm."""
     require(type(max_allowed_bound) is float and isfinite(max_allowed_bound)
             and 0 < max_allowed_bound < 1, "invalid real-exact limit")
     require(type(bounds) in (tuple, list) and bounds
             and all(type(b) is float and isfinite(b) and 0 < b <= max_allowed_bound for b in bounds),
             "invalid or excessive real-exact bound")
-    return max(bounds)
+    require(mode in ("sequential_rel", "parallel_linf"), "unknown bound composition")
+    if mode == "parallel_linf" or len(bounds) == 1:
+        return max(bounds)
+    acc = Fraction(1)
+    for b in bounds:
+        acc *= 1 + Fraction(b)
+        require(acc - 1 <= max_allowed_bound, "excessive composite real-exact bound")
+    out = nextafter(float(acc - 1), inf)
+    require(out <= max_allowed_bound < 1, "excessive composite real-exact bound")
+    return out
 
 
 def _compact_dot_bound(old_len, new_len, mantissa_bits):

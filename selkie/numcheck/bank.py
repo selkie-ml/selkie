@@ -1,11 +1,12 @@
 """Reproducible regimes and inactive-storage perturbations."""
 from collections.abc import Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 from math import fsum, isfinite
 
 import numpy as np
 
-from selkie.numeric import FPEnv, validate_env
+from selkie.numeric import FPEnv, exact_fraction, project_env, validate_env
 
 
 LANES = (
@@ -184,3 +185,223 @@ def project_interior(x, *, scale=None, margin=1e-2, levels=None):
             y = np.where(abs(y - kink) < gap, kink + np.where(y < kink, -gap, gap), y)
     center = np.rint(y)
     return np.clip(y, center - .5 + gap, center + .5 - gap) * scale_arr
+
+
+def check_top1_margin(scores, uniform_error):
+    """A tie or overlapping score intervals require a separate order proof."""
+    if not isfinite(uniform_error) or uniform_error < 0:
+        return "UNKNOWN"
+    err = exact_fraction(uniform_error)
+    # Preserve exact Python integers and Fractions before NumPy infers float64.
+    if isinstance(scores, (list, tuple)):
+        if not scores or (isinstance(scores[0], (list, tuple))):
+            raw = np.asarray(scores, dtype=object) if scores else np.asarray([], dtype=object)
+        else:
+            if len(scores) < 2:
+                return "UNKNOWN"
+            try:
+                vals = [Fraction(v) if type(v) in (int, Fraction) else exact_fraction(v)
+                        for v in scores]
+            except (TypeError, ValueError, OverflowError):
+                return "UNKNOWN"
+            top0, top1 = sorted(vals)[-2:]
+            return "PROVED" if top1 - top0 > 2 * err else "UNKNOWN"
+    else:
+        raw = np.asarray(scores)
+    if not raw.ndim or raw.shape[-1] < 2 or not raw.size:
+        return "UNKNOWN"
+    if raw.dtype.kind == "O":
+        rows = raw.reshape(-1, raw.shape[-1])
+        try:
+            for row in rows:
+                vals = [Fraction(v) if type(v) in (int, Fraction) else exact_fraction(v) for v in row]
+                top0, top1 = sorted(vals)[-2:]
+                if top1 - top0 <= 2 * err:
+                    return "UNKNOWN"
+        except (TypeError, ValueError, OverflowError):
+            return "UNKNOWN"
+        return "PROVED"
+    if raw.dtype.kind in "iu":
+        rows = raw.reshape(-1, raw.shape[-1])
+        for row in rows:
+            top0, top1 = sorted(int(v) for v in row)[-2:]
+            if Fraction(top1 - top0) <= 2 * err:
+                return "UNKNOWN"
+        return "PROVED"
+    if raw.dtype.kind != "f" or raw.dtype.itemsize > 8:
+        return "UNKNOWN"
+    x = np.asarray(raw, np.float64)
+    if not np.isfinite(x).all():
+        return "UNKNOWN"
+    top = np.partition(x, -2, axis=-1)[..., -2:]
+    return "PROVED" if np.all(top[..., 1] - top[..., 0] > 2*uniform_error) else "UNKNOWN"
+
+
+def _box(box):
+    bounds = np.asarray(box, np.float64)
+    if bounds.shape == (2,):
+        bounds = bounds[None]
+    if (bounds.ndim != 2 or bounds.shape[1] != 2 or not len(bounds)
+            or not np.isfinite(bounds).all() or (bounds[:, 0] > bounds[:, 1]).any()):
+        raise ValueError("expected finite (lower, upper) pairs")
+    return bounds.T
+
+
+def _neighbors(x, env):
+    """Adjacent storage values, including the asymmetric spacing at a binade."""
+    y = float(project_env(x, env, flush_mode="round"))
+    if not isfinite(y):
+        return ()
+    step = max(env.subnormal_quantum, 2.**(np.frexp(abs(y))[1]-1-env.mbits) if y else 0.)
+    return (y, *(float(project_env(y + d*step, env, flush_mode="round"))
+                 for d in (-.5, .5, -1, 1)), np.nextafter(x, -np.inf), np.nextafter(x, np.inf))
+
+
+def _sign_corner(a, b, lo, hi, signs):
+    """Maximize cancelling mass in one orthant for an affine residual.
+
+    Both positive and negative masses start at their maxima. To enforce
+    sum(a*x) = -b, reduce only the excess side until a pivot hits equality.
+    """
+    x = np.where(signs > 0, hi, lo)
+    nearest = np.clip(0., lo, hi)
+    residual = fsum([b, *(a*x)])
+    for j in np.flatnonzero(a*x*np.sign(residual) > 0):
+        if not residual:
+            break
+        change = a[j]*(x[j]-nearest[j])
+        if abs(change) >= abs(residual):
+            x[j] -= residual/a[j]
+            break
+        x[j] = nearest[j]
+        residual -= change
+    return x
+
+
+def _cancellations(graph, lo, hi, env, rng):
+    """Freeze all but one multilinear factor. Rank legal repairs by residual
+    fraction, breaking ties in favor of larger cancelling mass.
+    """
+    n = len(lo)
+    linear = isinstance(graph, Mapping)
+    if linear:
+        a = np.broadcast_to(np.asarray(graph.get("coefficients", 1.), float), lo.shape)
+        b = float(graph.get("bias", 0.))
+    elif not callable(graph):
+        a, b = np.ones(n), 0.
+        linear = True
+    sign = np.where(np.arange(n) % 2, -1., 1.)
+    candidates = []
+    # Enumerate small sign partitions. Large reductions use alternating and
+    # seeded partitions with a bounded rotation of the repaired coordinates.
+    signs = [sign, -sign, rng.choice([-1., 1.], n)]
+    if n <= 5:
+        signs.extend(np.where((i >> np.arange(n)) & 1, 1., -1.) for i in range(1 << n))
+    for signs_i in signs:
+        x = _sign_corner(a, b, lo, hi, signs_i) if linear else np.where(signs_i > 0, hi, lo)
+        x = np.clip(project_env(x, env).astype(float), lo, hi)
+        for _ in range(1 if linear else 2):
+            if linear:
+                residual = fsum([b, *(a*x)])
+            else:
+                residual = float(graph(x.copy()))
+                a = np.zeros(n)
+                for j in range(min(n, 16)):
+                    alt = x.copy()
+                    alt[j] = lo[j] if x[j] != lo[j] else hi[j]
+                    if alt[j] != x[j]:
+                        a[j] = (float(graph(alt)) - residual)/(alt[j]-x[j])
+            repairs = []
+            for j in np.flatnonzero(a)[:16]:
+                pivot = np.clip(x[j] - residual/a[j], lo[j], hi[j])
+                for value in _neighbors(pivot, env):
+                    if not lo[j] <= value <= hi[j]:
+                        continue
+                    trial = x.copy()
+                    trial[j] = value
+                    mass = fsum(abs(a*trial))
+                    if mass and isfinite(mass):
+                        r = fsum([b, *(a*trial)]) if linear else float(graph(trial.copy()))
+                        repairs.append((abs(r)/mass, -mass, trial))
+                # Search two adjacent storage bins jointly, repairing the
+                # second coordinate after snapping the first.
+                if linear and 1 < n <= 5:
+                    k = (j+1) % n
+                    if not a[k]:
+                        continue
+                    for value in _neighbors(pivot, env)[:5]:
+                        if not lo[j] <= value <= hi[j]:
+                            continue
+                        trial = x.copy()
+                        trial[j] = value
+                        other = x[k] - fsum([b, *(a*trial)])/a[k]
+                        for neighbor in _neighbors(np.clip(other, lo[k], hi[k]), env)[:5]:
+                            if lo[k] <= neighbor <= hi[k]:
+                                trial[k] = neighbor
+                                mass = fsum(abs(a*trial))
+                                if mass:
+                                    repairs.append((abs(fsum([b, *(a*trial)]))/mass, -mass, trial.copy()))
+            if repairs:
+                x = min(repairs, key=lambda item: item[:2])[2]
+                candidates.extend(repairs)
+    for _, _, trial in sorted(candidates, key=lambda item: item[:2]):
+        yield trial
+
+
+def synthesize_witnesses(graph_or_fn, box, env, seed, *, max_witnesses=384):
+    """Return deterministic vectors in a box of (lo, hi) pairs.
+
+    A scalar multilinear callback accepts a vector. An affine descriptor
+    supplies coefficients and bias. With neither, target a plain sum.
+    """
+    validate_env(env)
+    lo, hi = _box(box)
+    if max_witnesses < 0:
+        raise ValueError("negative witness budget")
+    rng = np.random.default_rng(seed)
+    n = len(lo)
+    q, tiny = env.subnormal_quantum, 2.**env.emin
+    half = 2.**(-env.mbits-1)
+    seen = {}
+
+    def add(values):
+        x = np.clip(np.resize(np.asarray(values, float), n), lo, hi)
+        if len(seen) < max_witnesses and np.isfinite(x).all():
+            seen.setdefault(x.tobytes(), x)
+
+    if not max_witnesses:
+        return ()
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        for x in _cancellations(graph_or_fn, lo, hi, env, rng):
+            add(x)
+            if len(seen) >= min(8, max_witnesses):
+                break
+    add(np.r_[1., np.full(n-1, half)])
+    add([2.**24, 1., 1., -2.**24])
+    add([1., -1.])
+    add([1., 1.])
+    add([1., 1. + 2*half])
+    add([1., np.nextafter(1., 2.)])
+    add([1024.+15, 1024.+14, 137*2.**-24])
+    add([4096., 4096., -4096., -4096.])
+    add([500., 2.**-4, -500., 0.])
+    add([7, 8, 126, 127])
+    add(lo)
+    add(hi)
+    add(lo/2 + hi/2)
+    for value in (0., -0., q, tiny, tiny-q, .75*q, 2.**(env.emin-env.mbits),
+                  1.+half, 1.e-8, 1.e-8/127, 448., 65504., 65520., env.max_finite,
+                  np.nextafter(env.max_finite, np.inf), 2.**23, 1.5*2.**23):
+        add([value, -value])
+        add([-value, value])
+    for base in (q, tiny, 2.**-7, 2.**-10, 1.):
+        for i in (1, 2, 3):
+            for j in (-2, -1, 1):
+                add([i*base, j*base])
+    for code in range(16):
+        add([1024.+code, 1024.+(code ^ 1)])
+    for code in (8, 126, 7, 127, *range(256)):
+        add([code, 255-code])
+    alpha = rng.uniform(size=n)
+    add(alpha*hi + (1-alpha)*lo)
+    return tuple(seen.values())

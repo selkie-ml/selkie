@@ -1237,7 +1237,8 @@ def run_tpu_numcheck(*, tier=Tier.QUICK, backend="tpu", arch="auto", interpret=N
                        compile_count=prepared[c["name"]].compile_count if c["name"] in prepared else 0)
                   for r in reports for c in r.cases)
     exports = {}
-    errors = [error for r in reports for error in r.checks_summary["errors"]]
+    errors = [error for r in reports for error in r.checks_summary["errors"]
+              if not (r.exit_code == ExitCode.UNRESOLVED_ENV and "UNRESOLVED_ENV" in error)]
     skipped = list(dict.fromkeys([*governor.skipped, *(s for r in reports for s in r.skipped)]))
     export_ms = 0.
     if not skip_mlir and not errors and not skipped:
@@ -1258,11 +1259,16 @@ def run_tpu_numcheck(*, tier=Tier.QUICK, backend="tpu", arch="auto", interpret=N
         skipped.append("wall deadline")
     evidence = {key: tuple(x for r in reports for x in getattr(r, key))
                 for key in ("failures", "autopsies", "repros")}
+    unresolved = any(r.exit_code == ExitCode.UNRESOLVED_ENV for r in reports)
     code = resolve_exit_code(evidence["failures"], errors, skipped)
+    if unresolved and not evidence["failures"] and not errors:
+        code = ExitCode.UNRESOLVED_ENV
     status = {ExitCode.PASS: "pass", ExitCode.NUMERICAL_FAIL: "fail",
-              ExitCode.INFRA_ERROR: "infra_error", ExitCode.INCOMPLETE_BUDGET: "skipped_due_to_budget"}[code]
+              ExitCode.INFRA_ERROR: "infra_error", ExitCode.INCOMPLETE_BUDGET: "skipped_due_to_budget",
+              ExitCode.UNRESOLVED_ENV: "UNRESOLVED_ENV"}[code]
     verdict = "✓" if code == ExitCode.PASS else "⊘" if code == ExitCode.INCOMPLETE_BUDGET else "✗"
-    totals = {key: sum(r.checks_summary[key] for r in reports) for key in ("total", "passed")}
+    totals = {key: sum(r.checks_summary.get(key, 0) for r in reports)
+              for key in ("total", "passed", "tier_a_bypasses", "numerical_calls")}
     report = replace(reports[0], cost=_receipt(reports, adapter.prepared, start, cold), cases=cases, **evidence,
                      ok=code == ExitCode.PASS, status=status, exit_code=code, skipped=tuple(skipped),
                      checks_summary=dict(reports[0].checks_summary, **totals, errors=tuple(errors), verdict=verdict))

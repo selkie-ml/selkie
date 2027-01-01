@@ -27,12 +27,15 @@ CORE = (
     "_schedule",
     "algebraic_proof",
     "contracts",
+    "epsilon",
     "ops",
     "ir",
     "numeric",
+    "proof_kernel",
     "regions",
     "scan_accounting",
     "verifier_core",
+    "w53_api",
     "weight_residency",
     "algebra/fidelity",
     *_OPTIONAL_LEAVES,
@@ -54,7 +57,7 @@ GENERIC = (
     "sm103_kernels",
 )
 NUMCHECK = (
-    "__init__", "adjoint", "bank", "budget", "cases", "command", "diagnose",
+    "__init__", "adjoint", "bank", "budget", "cases", "cegar", "command", "diagnose",
     "invariants", "oracle", "registry", "report", "runner", "shrink", "translation", "types",
 )
 MODELS = """from .llama import llama3_8b
@@ -325,7 +328,7 @@ def base_manifest():
             ["git", "show", f"{BASE_REVISION}:selkie/{path}"], cwd=ROOT
         ).decode()
 
-    # Layout and RoPE landed separately. A frozen snapshot may predate either.
+    # A frozen snapshot may predate layout or RoPE. Wave 53 leaves are mandatory.
     paths = ["selkie/" + name + ".py" for name in _OPTIONAL_LEAVES]
     present = subprocess.check_output(
         ["git", "ls-tree", "--full-tree", "--name-only", BASE_REVISION, "--", *paths], cwd=ROOT, text=True

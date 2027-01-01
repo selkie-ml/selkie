@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import numpy as np
 
+from selkie.numeric import EnvResolution, FPEnv, IEEE_F32, UNRESOLVED_ENV_STATUS, env_resolution_status
 from selkie.numcheck.bank import make_two_pass_inputs
-from selkie.numcheck.oracle import compare_tensors
+from selkie.numcheck.oracle import compare_tensors, condition_bound, storage_error
 from selkie.numcheck.types import CheckRecord
 
 
@@ -70,12 +71,38 @@ def check_batch_independence(fn, x) -> CheckRecord:
     return _exact("batch_independence", changed[1:], baseline[1:])
 
 
-def check_split_k(fn, x, *, atol=1e-6, rtol=1e-5) -> CheckRecord:
-    """Compare a four-way reduction with one partition under calibrated error."""
-    ref = np.copy(fn(x, split_k=1))
-    result = compare_tensors(fn(x, split_k=4), ref, atol=atol, rtol=rtol)
-    return CheckRecord("split_k", result["ratio"], 1., result["passed"],
-                       result["max_abs"], "atol_rtol")
+def _unresolved(name):
+    return CheckRecord(name, np.inf, 0., False, tol_class=UNRESOLVED_ENV_STATUS,
+                       details=(("status", "UNKNOWN"), ("reason", UNRESOLVED_ENV_STATUS)))
+
+
+def check_split_k(fn, x, *, atol=None, rtol=0., env: FPEnv | None = None) -> CheckRecord:
+    """Check scalar reductions against the independent sum at every split.
+
+    For general contractions the caller can supply the two-schedule dot bound.
+    """
+    env = env or IEEE_F32
+    if env_resolution_status(env) is EnvResolution.UNRESOLVED_ENV:
+        return _unresolved("split_k")
+    values = np.asarray(x, np.float64)
+    k = values.shape[-1]
+    original = np.copy(fn(x, split_k=1))
+    reduction = atol is None and original.shape == values.shape[:-1]
+    ref = values.sum(axis=-1) if reduction else original
+    results = []
+    for split in (1, 2, 4):
+        got = original if split == 1 else fn(x, split_k=split)
+        limit = atol
+        if limit is None:
+            operands = values if reduction else np.abs(ref[..., None])
+            limit = condition_bound(operands, np.ones(operands.shape[-1]), bits=env.accumulator_bits,
+                                    split_k=split if split > 1 else None,
+                                    e_fence=storage_error(ref, env),
+                                    eta_subnormal=(k + split)*env.subnormal_quantum)
+        results.append(compare_tensors(got, ref, atol=limit, rtol=rtol))
+    return CheckRecord("split_k", max(r["ratio"] for r in results), 1.,
+                       all(r["passed"] for r in results), max(r["max_abs"] for r in results),
+                       "condition_bound" if atol is None else "atol_rtol")
 
 
 def execution_counts(fn):
@@ -146,24 +173,39 @@ def check_replay(fn, a, b, c, d, *, recaptures=None, compiles=None) -> CheckReco
                   fresh_recovered=compare_tensors(fresh, initial, bit_exact=True)["passed"])
 
 
-def check_multistep_drift(step, ref_step, state, g, *, steps=4, atol=1e-6,
-                          rtol=1e-5) -> CheckRecord:
+def check_multistep_drift(step, ref_step, state, g, *, steps=4, atol=None,
+                          rtol=0., env: FPEnv | None = None) -> CheckRecord:
     """Compare every prefix of the alternating update schedule, including cancellations."""
     if steps not in (2, 4, 16):
         raise ValueError("use 2, 4 or 16 steps")
     actual, ref = np.copy(state), np.array(state, np.float64, copy=True)
+    env = env or IEEE_F32
+    if env_resolution_status(env) is EnvResolution.UNRESOLVED_ENV:
+        return _unresolved("multistep_drift")
+    magnitudes = [abs(ref)]
     peak = error = 0.
     worst = 1
+    first_failure = None
     for i in range(steps):
         direction = np.asarray(g) * (1., -1., 0., .125)[i % 4]
         actual = step(actual, direction.copy())
         ref = ref_step(ref, direction.astype(np.float64))
-        result = compare_tensors(actual, ref, atol=atol, rtol=rtol)
+        limit = atol
+        if limit is None:
+            magnitudes.append(np.abs(ref))
+            limit = condition_bound(np.stack(magnitudes, axis=-1), np.ones(len(magnitudes)),
+                                    bits=env.accumulator_bits,
+                                    e_fence=storage_error(ref, env),
+                                    eta_subnormal=(i+1)*env.subnormal_quantum)
+        result = compare_tensors(actual, ref, atol=limit, rtol=rtol)
+        if not result["passed"] and first_failure is None:
+            first_failure = i + 1
         error = max(error, result["max_abs"])
         if result["ratio"] > peak:
             peak, worst = result["ratio"], i + 1
-    return CheckRecord("multistep_drift", peak, 1., peak <= 1., error, "atol_rtol",
-                       (("steps", steps), ("worst_step", worst)))
+    return CheckRecord("multistep_drift", peak, 1., peak <= 1., error,
+                       "condition_bound" if atol is None else "atol_rtol",
+                       (("steps", steps), ("worst_step", worst), ("first_failure", first_failure)))
 
 
 def check_delta_stability(step, state, k, beta, *, steps=16, atol=1e-6) -> CheckRecord:
