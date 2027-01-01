@@ -1015,8 +1015,15 @@ class BoundedEGraph:
                 for uf, group in groups:
                     if group:
                         for key, candidate in self._matches(delta, group, uf):
-                            if key not in seen:
-                                proposals[key] = candidate
+                            if key not in seen and key not in proposals:
+                                if len(proposals) >= self.max_proposals:
+                                    self.stop_reason = "proposal_cap"
+                                    worst = max(proposals)
+                                    if key < worst:
+                                        del proposals[worst]
+                                        proposals[key] = candidate
+                                else:
+                                    proposals[key] = candidate
             except _Cap as exc:
                 self.stop_reason = str(exc)
             self.rounds += 1

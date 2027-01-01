@@ -1,11 +1,12 @@
 """Reproducible regimes and inactive-storage perturbations."""
 from collections.abc import Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 from math import fsum, isfinite
 
 import numpy as np
 
-from selkie.numeric import FPEnv, project_env, validate_env
+from selkie.numeric import FPEnv, exact_fraction, project_env, validate_env
 
 
 LANES = (
@@ -188,9 +189,49 @@ def project_interior(x, *, scale=None, margin=1e-2, levels=None):
 
 def check_top1_margin(scores, uniform_error):
     """A tie or overlapping score intervals require a separate order proof."""
-    x = np.asarray(scores, np.float64)
-    if (not x.ndim or x.shape[-1] < 2 or not x.size or not np.isfinite(x).all()
-            or not isfinite(uniform_error) or uniform_error < 0):
+    if not isfinite(uniform_error) or uniform_error < 0:
+        return "UNKNOWN"
+    err = exact_fraction(uniform_error)
+    # Preserve exact Python integers and Fractions before NumPy infers float64.
+    if isinstance(scores, (list, tuple)):
+        if not scores or (isinstance(scores[0], (list, tuple))):
+            raw = np.asarray(scores, dtype=object) if scores else np.asarray([], dtype=object)
+        else:
+            if len(scores) < 2:
+                return "UNKNOWN"
+            try:
+                vals = [Fraction(v) if type(v) in (int, Fraction) else exact_fraction(v)
+                        for v in scores]
+            except (TypeError, ValueError, OverflowError):
+                return "UNKNOWN"
+            top0, top1 = sorted(vals)[-2:]
+            return "PROVED" if top1 - top0 > 2 * err else "UNKNOWN"
+    else:
+        raw = np.asarray(scores)
+    if not raw.ndim or raw.shape[-1] < 2 or not raw.size:
+        return "UNKNOWN"
+    if raw.dtype.kind == "O":
+        rows = raw.reshape(-1, raw.shape[-1])
+        try:
+            for row in rows:
+                vals = [Fraction(v) if type(v) in (int, Fraction) else exact_fraction(v) for v in row]
+                top0, top1 = sorted(vals)[-2:]
+                if top1 - top0 <= 2 * err:
+                    return "UNKNOWN"
+        except (TypeError, ValueError, OverflowError):
+            return "UNKNOWN"
+        return "PROVED"
+    if raw.dtype.kind in "iu":
+        rows = raw.reshape(-1, raw.shape[-1])
+        for row in rows:
+            top0, top1 = sorted(int(v) for v in row)[-2:]
+            if Fraction(top1 - top0) <= 2 * err:
+                return "UNKNOWN"
+        return "PROVED"
+    if raw.dtype.kind != "f" or raw.dtype.itemsize > 8:
+        return "UNKNOWN"
+    x = np.asarray(raw, np.float64)
+    if not np.isfinite(x).all():
         return "UNKNOWN"
     top = np.partition(x, -2, axis=-1)[..., -2:]
     return "PROVED" if np.all(top[..., 1] - top[..., 0] > 2*uniform_error) else "UNKNOWN"

@@ -101,9 +101,11 @@ def test_manifests(tmp_path):
     assert required <= set(stage_open.manifest())
     subprocess.run([sys.executable, "-B", "-c", """
 from selkie.backends.cuda_cute import numcheck
-from selkie.numcheck import translation
+from selkie import epsilon, proof_kernel, w53_api
+from selkie.numcheck import cegar, translation
 import sys
-assert 'torch' not in sys.modules
+assert cegar.Cert is epsilon.Cert is w53_api.Cert
+assert not {'torch', 'mlx'}.intersection(sys.modules)
 assert numcheck.default_cuda_registry().get_case('adamw_step')
 assert 'nc_eager' in numcheck.cuda_source('sm103')
 assert 'torch' not in sys.modules

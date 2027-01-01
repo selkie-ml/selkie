@@ -136,27 +136,37 @@ class Verification:
 
 
 def _replay(goal, proof, kernel):
+    try:
+        from selkie.epsilon import valid_bound
+        from selkie.proof_kernel import ProofKernel
+        from selkie.w53_api import ALL_SAFETY_MASK
+    except ImportError:
+        return None
     if kernel is None:
-        kernel = getattr(_api(), "Kernel", None)
-        if isinstance(kernel, type):
-            kernel = kernel()
+        api = _api()
+        factory = getattr(api, "Kernel", None)
+        if not callable(factory) or getattr(factory, "_is_protocol", False):
+            factory = ProofKernel
+        kernel = factory()
     if (kernel is None or not isinstance(goal, Goal) or not goal.contract or not goal.env
             or not goal.src or not goal.dst or not goal.dag or not proof):
         return None
     steps = getattr(proof, "steps", proof)
-    if (not isinstance(steps, tuple) or not steps or any(
-            not isinstance(step, Step) or step.rule.strip().upper().startswith("RESTRICT")
-            or not 0 <= step.lhs < len(goal.dag) or not 0 <= step.rhs < len(goal.dag)
-            or any(d < 0 or d >= i for d in step.deps) for i, step in enumerate(steps))):
+    if (type(steps) is not tuple or not steps or any(
+            type(step) is not Step or type(step.rule) is not str
+            or step.rule.strip().upper().startswith("RESTRICT")
+            or type(step.lhs) is not int or not 0 <= step.lhs < len(goal.dag)
+            or type(step.rhs) is not int or not 0 <= step.rhs < len(goal.dag)
+            or type(step.deps) is not tuple or any(type(d) is not int or not 0 <= d < i
+                                                  for d in step.deps)
+            for i, step in enumerate(steps))):
         return None
     if hasattr(proof, "digest") and proof.digest != digest_payload(goal, steps):
         return None
     # The kernel is the authority on semantic witnesses, premise digests,
     # effects, root coverage and the live goal. A truthy flag is insufficient.
     bound = kernel.replay(goal, proof)
-    if (not isinstance(bound, Bound) or type(bound.ulp) is not int
-            or not all(isinstance(v, (int, Fraction)) and v >= 0
-                       for v in (bound.rel, bound.kl_mbpb, bound.ulp))):
+    if not valid_bound(bound) or bound.safety != ALL_SAFETY_MASK:
         return None
     return bound
 
@@ -167,8 +177,13 @@ def _resolved(goal, env):
         return False
     if env is None:
         return True
-    return (env_resolution_status(env) is not EnvResolution.UNRESOLVED_ENV
-            and encoded == (precision_env_key(env) if isinstance(env, FPEnv) else env))
+    # The portable kernel names the IEEE format. A machine-specific contract
+    # must still match its full precision key, even at the same bit width.
+    if env_resolution_status(env) is EnvResolution.UNRESOLVED_ENV:
+        return False
+    if isinstance(env, FPEnv) and encoded in (b"f32", b"fp32"):
+        return env == IEEE_F32
+    return encoded == (precision_env_key(env) if isinstance(env, FPEnv) else env)
 
 
 def verify_tier_a(goal, proof, *, kernel=None, env=None) -> Verification:
@@ -203,7 +218,7 @@ def check_goal_two_tier(goal, proof, seed=0, trials=8, *, kernel=None, lower=Non
                 return Result(CheckStatus.PROVED, key)
             if lower is not None and bound.mode == "BOUND" and trials > 0:
                 pair, domain, env = lower(goal, bound)
-                if precision_env_key(env) == goal.env:
+                if isinstance(env, FPEnv) and _resolved(goal, env):
                     spec = dict(domain, goal_digest=digest_payload(goal), proof_digest=key,
                                 contract=goal.contract)
                     result = run_cegar(pair, spec, env, seed=seed, max_rounds=trials)

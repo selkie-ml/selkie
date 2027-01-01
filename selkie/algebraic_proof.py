@@ -10,8 +10,8 @@ import numpy as np
 from .algebra.fidelity import FidelityTier, dot_error_bound, gamma_rational
 from .contracts import require
 from .dsl import AlgebraicRewriteWitness, ObservableContract
-from .epsilon import admits_plan, valid_bound
-from .proof_kernel import live_ir_digest, make_proof_digest, replay_proof
+from .epsilon import admits_plan, logit_err_to_kl_mbpb, valid_bound
+from .proof_kernel import compute_live_env_digest, live_ir_digest, make_proof_digest, replay_proof
 from .w53_api import ALL_SAFETY_MASK, Bound, Cert, ErrorMode, Proof
 
 
@@ -208,22 +208,43 @@ class EliminationPolicy:
         return cert.max_kl_mbpb <= self.max_kl_mbpb and cert.max_ulp <= self.max_ulp
 
     def admits_plan(self, proof_or_cert, sink_cert=None, *, required_safety=ALL_SAFETY_MASK,
-                    max_kl_mbpb=None) -> bool:
+                    max_kl_mbpb=None, expected_source_digest=None, expected_replacement_digest=None,
+                    expected_contract_digest=None, expected_env_digest=None, max_logit_mag=None) -> bool:
         limit = Fraction(self.max_kl_mbpb)
         if max_kl_mbpb is not None:
             limit = min(limit, Fraction(max_kl_mbpb))
         item = proof_or_cert
         if isinstance(item, Proof):
-            if sink_cert is not None and (not isinstance(sink_cert, Cert)
-                                          or sink_cert.contract != item.contract_digest):
+            if not item.roots or any(type(r) is not tuple or len(r) != 2 for r in item.roots):
                 return False
-            item = replay_proof(item, require_safety=required_safety)
-        if isinstance(item, Bound):
+            try:
+                src, dst = zip(*item.roots, strict=True)
+                exp_src = expected_source_digest if expected_source_digest is not None else live_ir_digest(item.terms, src, item.facts)
+                exp_dst = expected_replacement_digest if expected_replacement_digest is not None else live_ir_digest(item.terms, dst, item.facts)
+                env_name = item.terms[0].env if item.terms else ""
+                exp_env = expected_env_digest if expected_env_digest is not None else (
+                    compute_live_env_digest(env_name.encode()) if env_name else item.env_digest)
+                exp_contract = expected_contract_digest if expected_contract_digest is not None else item.contract_digest
+            except (ValueError, TypeError, AttributeError, LookupError, ArithmeticError):
+                return False
+            if sink_cert is not None and (not isinstance(sink_cert, Cert)
+                                          or sink_cert.contract != exp_contract):
+                return False
+            item = replay_proof(item, expected_source_digest=exp_src,
+                                expected_replacement_digest=exp_dst,
+                                expected_contract_digest=exp_contract,
+                                expected_env_digest=exp_env,
+                                require_safety=required_safety)
             if (not valid_bound(item) or item.safety & required_safety != required_safety
                     or item.ulp > self.max_ulp or item.kl_mbpb > limit):
                 return False
-            if item.mode == "BOUND" and (not self.allow_bounded or sink_cert is None):
-                return False
+            if item.mode == "BOUND":
+                if not self.allow_bounded or sink_cert is None or max_logit_mag is None:
+                    return False
+                if type(max_logit_mag) not in (int, Fraction) or max_logit_mag < 0:
+                    return False
+                if sink_cert.b < logit_err_to_kl_mbpb(item.rel * max_logit_mag):
+                    return False
         elif isinstance(item, Cert):
             if item.domain != "TOP" or not admits_plan(item, max_b=item.b, required_safety=required_safety):
                 return False
@@ -234,6 +255,14 @@ class EliminationPolicy:
                 return False
             if sink_cert is None and not item.exact:
                 sink_cert = item
+            elif sink_cert is not None and not item.exact:
+                if item.mode is ErrorMode.ABS and sink_cert.b < logit_err_to_kl_mbpb(item.b):
+                    return False
+                if item.mode is ErrorMode.REL:
+                    if max_logit_mag is None or type(max_logit_mag) not in (int, Fraction) or max_logit_mag < 0:
+                        return False
+                    if sink_cert.b < logit_err_to_kl_mbpb(item.b * max_logit_mag):
+                        return False
         else:
             return False
         return sink_cert is None or (isinstance(sink_cert, Cert) and sink_cert.mode is ErrorMode.K
@@ -263,8 +292,7 @@ def verify_certificate_integrity(cert, *, strict=False, fp_env_digest=b"") -> No
     elif strict:
         require(cert.tier == "exact", "missing bounded numerical receipt")
     evidence = dict(cert.witnesses).get("static_dot")
-    if evidence is not None or (cert.rule == "F.masked_dot" and
-                                (any(digests) or cert.max_ulp == cert.max_kl_mbpb == 0)):
+    if evidence is not None or cert.rule == "F.masked_dot":
         require(cert.numcheck_digest and all(digests) and type(evidence) is tuple and len(evidence) == 2,
                 "missing or invalid static dot receipt")
         _verify_masked_dot(cert, *evidence)

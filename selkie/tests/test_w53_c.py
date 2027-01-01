@@ -1,5 +1,5 @@
 """Wave 53 CPU regressions for arithmetic, proof replay and bounded refinement."""
-from dataclasses import fields, replace
+from dataclasses import replace
 from fractions import Fraction
 import subprocess
 import sys
@@ -44,7 +44,7 @@ def test_static_machine_and_precision_interval():
     stage = Stage("mul", local_error=.5)
     result = propagate(stage, box, errors, interval)
     assert result.status == "PROVED" and result.interval == (3., 8.)
-    assert result.error == propagate(stage, box, errors, machine((2, 2))).error
+    assert result.error >= propagate(stage, box, errors, machine((2, 2))).error
     assert result.error > propagate(stage, box, errors, machine((6, 6))).error
     assert propagate(replace(stage, rounded=False), box, errors).error == 4.25*.125+2.125*.25+.5
     assert propagate(Stage("div"), [(1., 1.), (1., 2.)], [0., 1.]).status == "UNKNOWN"
@@ -196,11 +196,11 @@ class Kernel:
     def replay(self, goal, proof):
         if (goal.src == goal.dst == (0,) and proof == (
                 cegar.Step("REFL", 0, 0, (), digest_payload(goal)),)):
-            return cegar.Bound("BIT", Fraction(0), Fraction(0), 0)
+            return cegar.Bound("BIT", Fraction(0), Fraction(0), 0, cegar.SafetyMask(511))
 
 
 def test_exact_replay_bypass_and_negatives(monkeypatch):
-    assert len(fields(cegar.SafetyMask)) == 9
+    assert len(cegar.SafetyMask) == 9
     kernel = Kernel()
     cases, receipts = [], set()
 
@@ -228,20 +228,29 @@ def test_exact_replay_bypass_and_negatives(monkeypatch):
         assert not cegar.verify_tier_a_bypass(goal, bad, kernel=kernel)
     flag = SimpleNamespace(replay=lambda *_: True)
     assert not cegar.verify_tier_a_bypass(goal, proof, kernel=flag)
+    wrapped = SimpleNamespace(replay=lambda g, p: kernel.replay(g, p.steps))
+    envelope = SimpleNamespace(steps=proof, digest=digest_payload(goal, proof))
+    assert cegar.verify_tier_a_bypass(goal, envelope, kernel=wrapped)
+    envelope.digest = b"forged"
+    assert not cegar.verify_tier_a_bypass(goal, envelope, kernel=wrapped)
     assert not suite(case("flag", (("verified", True),), 1.)).ok
     monkeypatch.setitem(sys.modules, "selkie.w53_api", None)
     assert not cegar.verify_tier_a_bypass(goal, proof)
+    from selkie import w53_api as real_api
     api = ModuleType("selkie.w53_api")
+    api.__dict__.update(vars(real_api))
     api.Kernel = Kernel
     monkeypatch.setitem(sys.modules, api.__name__, api)
     assert cegar.verify_tier_a_bypass(goal, proof)
+    zero_safety = SimpleNamespace(replay=lambda *_: cegar.Bound("BIT", Fraction(0), Fraction(0), 0))
+    assert not cegar.verify_tier_a_bypass(goal, proof, kernel=zero_safety)
 
 
 def test_bounded_checker_requires_replay_and_domain_coverage():
     class Bounded:
         def replay(self, goal, proof):
             if Kernel().replay(goal, proof):
-                return cegar.Bound("BOUND", Fraction(0), Fraction(0), 0)
+                return cegar.Bound("BOUND", Fraction(0), Fraction(0), 0, cegar.SafetyMask(511))
 
     def lower(goal, bound):
         return (lambda x: x, lambda x: x.copy()), {"points": [[1.], [2.]]}, IEEE_F32
@@ -340,10 +349,9 @@ def test_cegar_coverage_replay_and_limits():
 
 def test_cpu_only_imports_and_optional_api():
     code = """
-import sys, types
-api = types.ModuleType('selkie.w53_api')
+import sys
+from selkie import w53_api as api
 api.Cert = type('InjectedCert', (), {})
-sys.modules[api.__name__] = api
 from selkie import numeric, pack, numpy_ref
 from selkie.lower import deterministic_reduce
 from selkie.numcheck import adjoint, bank, cegar, invariants, oracle, runner, shrink, translation

@@ -100,9 +100,10 @@ def test_mask_bits_and_general_tree():
     masked = mask_inactive_rows([[-0., np.nan, np.inf]], 1, axis=-1)
     assert masked.view(np.uint32).tolist() == [[0x80000000, 0, 0]]
     assert not canonicalize_signed_zero_f32(masked).view(np.uint32).any()
-    for pair in ((0, 0x80000000), (0x7fc00000, 0x7fc00001)):
-        a, b = np.array(pair, np.uint32).view(np.float32)
-        assert not is_zero_ulp_equal_f32(a, b) and max_ulp_diff_f32(a, b) > 0
+    a, b = np.array((0, 0x80000000), np.uint32).view(np.float32)
+    assert not is_zero_ulp_equal_f32(a, b) and max_ulp_diff_f32(a, b) == 0
+    a, b = np.array((0x7fc00000, 0x7fc00001), np.uint32).view(np.float32)
+    assert not is_zero_ulp_equal_f32(a, b) and max_ulp_diff_f32(a, b) > 0
     spec = CanonicalMTreeSpec(leaf_m=1, arity=4)
     scalar, schedule = canonical_m_tree_sum([1, 2, 3, 4, 5, 6, np.inf], active_m=6, spec=spec,
                                              split_factor=3, leaf_order=(5, 0, 1, 4, 2, 3, 6))

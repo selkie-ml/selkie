@@ -9,7 +9,7 @@ import numpy as np
 from selkie.algebra.fidelity import gamma_rational
 from selkie.contracts import CanonicalTarget
 from selkie.numeric import (
-    EnvResolution, IEEE_F32, UNRESOLVED_ENV_EXIT_CODE, UNRESOLVED_ENV_STATUS,
+    EnvResolution, IEEE_F32, UNRESOLVED_ENV_STATUS,
     precision_env_key, propagate, validate_env,
 )
 
@@ -81,31 +81,37 @@ def case_digest(spec, *, backend="cpu", arch=None):
                           tuple((id(f), _program(f)) for f in factories if f is not None))
 
 
-def _matches_case(spec, goal, kernel, backend, arch):
+def _matches_case(spec, goal, build, backend, arch):
     """The trusted lowering must independently reconstruct the entire goal."""
+    from .cegar import _resolved
+
     env = dict(spec.metadata).get("env", IEEE_F32)
-    build = getattr(kernel, "goal_for_case", None)
-    return (env.resolution is not EnvResolution.UNRESOLVED_ENV and callable(build)
-            and getattr(goal, "env", None) == precision_env_key(env)
-            and getattr(goal, "facts", None) == case_digest(spec, backend=backend, arch=arch)
+    if not callable(build) or not _resolved(goal, env):
+        return False
+    # Tier-0 facts are JSON. Bind the full case (including the precision key)
+    # in the opaque contract instead of putting binary data in those facts.
+    commitment = goal.contract if goal.env in (b"f32", b"fp32") else goal.facts
+    return (commitment == case_digest(spec, backend=backend, arch=arch)
             and goal == build(spec, backend=backend, arch=arch))
 
 
-def bind_tier_a_case(spec, goal, proof, *, kernel=None, backend="cpu", arch=None):
-    """Leave unmatched cases on the ordinary numerical path."""
-    if not _matches_case(spec, goal, kernel, backend, arch):
+def bind_tier_a_case(spec, goal, proof, *, kernel=None, goal_for_case=None, backend="cpu", arch=None):
+    """Supply a trusted case lowering separately when using a replay-only kernel."""
+    if goal_for_case is None:
+        goal_for_case = getattr(kernel, "goal_for_case", None)
+    if not _matches_case(spec, goal, goal_for_case, backend, arch):
         return spec
-    binding = (backend, arch, goal, proof, kernel)
+    binding = (backend, arch, goal, proof, kernel, goal_for_case)
     return replace(spec, metadata=(*spec.metadata, ("tier_a", binding)))
 
 
 def _exact_case(spec, env, backend, arch):
     from .cegar import verify_tier_a_bypass
 
-    target, revision, goal, proof, kernel = dict(spec.metadata)["tier_a"]
+    target, revision, goal, proof, kernel, build = dict(spec.metadata)["tier_a"]
     return ((backend, arch) == (target, revision)
             and spec.metadata[-1][0] == "tier_a"
-            and _matches_case(replace(spec, metadata=spec.metadata[:-1]), goal, kernel, backend, arch)
+            and _matches_case(replace(spec, metadata=spec.metadata[:-1]), goal, build, backend, arch)
             and verify_tier_a_bypass(goal, proof, kernel=kernel, env=env))
 
 
@@ -455,6 +461,11 @@ def run_suite(*, tier=Tier.QUICK, backend="cpu", ops=None, checks=None, seed=300
                 unresolved = True
                 raise ValueError(UNRESOLVED_ENV_STATUS)
             if (not mutation and not repro and "tier_a" in meta
+                    and tuple(kinds) == ("forward",) and spec.probes is None
+                    and spec.atomic_inputs is None and not spec.output_policies
+                    and not meta.get("stateful") and not meta.get("requires_wipe")
+                    and not meta.get("teardown")
+                    and spec.atomic_policy is AtomicPolicy.DETERMINISTIC
                     and _exact_case(spec, env, backend, arch)):
                 bypasses += 1
                 record = CheckRecord("tier_a", 0., 0., True, tol_class="BIT")
@@ -530,7 +541,7 @@ def run_suite(*, tier=Tier.QUICK, backend="cpu", ops=None, checks=None, seed=300
                        ExitCode.INCOMPLETE_BUDGET: ("skipped_due_to_budget", "⊘"),
                        ExitCode.INFRA_ERROR: ("infra_error", "✗")}[code]
     if unresolved and not autopsies:
-        status, code = UNRESOLVED_ENV_STATUS, UNRESOLVED_ENV_EXIT_CODE
+        status, code = UNRESOLVED_ENV_STATUS, ExitCode.UNRESOLVED_ENV
     records = [r for case in cases for r in case["checks"]]
     kl = max((r.metric for r in records if r.name == "kl_mbpb"), default=0.)
     summary = dict(verdict=verdict, total=len(records), passed=sum(bool(c.passed) for c in records),

@@ -62,7 +62,8 @@ def test_portable_abi():
                 assert all(n.name.split(".")[0] in sys.stdlib_module_names for n in node.names)
             if isinstance(node, ast.ImportFrom):
                 assert (not node.level and node.module.split(".")[0] in sys.stdlib_module_names
-                        or module is not api and node.level == 1 and node.module == "w53_api")
+                        or module is not api and node.level == 1 and node.module == "w53_api"
+                        or module is eps and node.level == 1 and node.module == "proof_kernel")
 
 
 def term(op, args=(), *, projection="", **attrs):
@@ -196,7 +197,7 @@ def arithmetic():
              term("reduce", (0, 1), size=2, padding="-0.0", assoc="tree"))
     return proof(terms, [step("ROUND", 2, 3, bits=24, rounds=1, bound="1/16777216"),
                          step("REDUCE", 2, 4, assoc="tree", padding="-0.0", rounds=1, bound="1/16777215"),
-                         step("BOUND", 3, 4, (0, 1), bound="1/8000000", ulp=2)],
+                         step("BOUND", 3, 4, (0, 1), bound="1/8000000", ulp=5)],
                  CONDITIONED + (("normal", True),))
 
 
@@ -235,8 +236,10 @@ def test_cancellation_requires_condition_and_ulp_budget():
         assert check((), bound="1/1000000", ulp=1) is None
         assert check((("cond", cond),), bound="1/1000000") is None
         assert check((("cond", 1),), bound="1/1000000", ulp=1) is None
-        assert check((("cond", 1),), bound="1/1000000").ulp == 9
-        assert check((("cond", cond),), bound=20).ulp == 20 * 2**23
+        assert check((("cond", 1),), bound="1/1000000").ulp == 34
+        # Without a certified positive lower bound on |fl(lhs)|, cancellation defeats rel bounds.
+        assert check((("cond", cond),), bound=20) is None
+        assert check((("cond", cond), ("min_abs", Q(1, 2))), bound=20).ulp == 255 << 24
 
 
 def test_directed_ideal_bound():
@@ -364,7 +367,10 @@ def test_scan_recurrence_and_fanout():
         assert eps.lift_context(c, scale, scan_steps=3).b == expected
         assert eps.lift_context(c, scale, scan_steps=3, fanout=2, cross_term=SMALL).b == 2*expected + SMALL
         rel = eps.lift_context(replace(c, mode=Mode.REL), scale, scan_steps=3, fanout=2)
-        assert rel.b == (1 + expected)**2 - 1
+        e = Q(0)
+        for _ in range(3):
+            e = (1 + Q(1)) * (1 + scale * e) - 1
+        assert rel.b == (1 + e)**2 - 1
 
 
 def test_independence_and_sink():
@@ -467,10 +473,17 @@ def test_plan_requires_well_formed_bound_and_matching_sink():
                      dict(contract=b"other"), dict(src="other"), dict(dst="other")):
         assert not policy.admits_plan(item, replace(sink, **mismatch))
     bounded = api.Bound("BOUND", SMALL, ZERO, 1, ALL)
-    assert policy.admits_plan(bounded, sink)
+    assert not policy.admits_plan(bounded, sink)
     for invalid in (dict(rel=0.), dict(rel=-SMALL), dict(kl_mbpb=0), dict(kl_mbpb=-SMALL),
                     dict(ulp=True), dict(ulp=-1), dict(safety=511), dict(safety=SafetyMask(1023))):
         assert not policy.admits_plan(replace(bounded, **invalid), sink)
+    # Live proof with valid digest bindings and matched sink passes; unrelated tiny sink fails.
+    p = inverse()
+    p = replace(p, source_digest=kernel.live_ir_digest(p.terms, (2,), p.facts),
+                replacement_digest=kernel.live_ir_digest(p.terms, (0,), p.facts),
+                env_digest=kernel.compute_live_env_digest(b"f32"))
+    assert policy.admits_plan(p, replace(sink, contract=p.contract_digest))
+    assert not policy.admits_plan(replace(p, source_digest=b"z" * 32), replace(sink, contract=p.contract_digest))
 
 
 def test_recomputed_commitment_cannot_replace_live_ports():
@@ -674,14 +687,23 @@ def test_eps_dag():
     node = eps.EpsNode
     params = (("src", "z"), ("dst", "w"))
     assert eps.replay_eps_dag((node("exact", (), params),), (0,)) is None
-    bit = kernel.replay_proof(inverse())
-    for bad in (True, replace(bit, mode="BOUND"), replace(bit, domain="subset"), replace(bit, ulp=1)):
+    p_inv = inverse()
+    p_inv = replace(p_inv, source_digest=kernel.live_ir_digest(p_inv.terms, (2,), p_inv.facts),
+                    replacement_digest=kernel.live_ir_digest(p_inv.terms, (0,), p_inv.facts),
+                    env_digest=kernel.compute_live_env_digest(b"f32"))
+    bit = kernel.replay_proof(p_inv)
+    params = (("src", "permute"), ("dst", "x"))
+    for bad in (True, replace(bit, mode="BOUND"), replace(bit, domain="subset"), replace(bit, ulp=1), bit):
         assert eps.replay_eps_dag((node("exact", (), params + (("proof_bound", bad),)),), (0,)) is None
-    weak = replace(bit, safety=SafetyMask.NO_OVERFLOW)
-    assert eps.replay_eps_dag((node("exact", (), params + (("proof_bound", weak),)),), (0,))[0].safety == weak.safety
+    assert eps.replay_eps_dag((node("exact", (), (("src", "foo"), ("dst", "bar"), ("proof", p_inv))),), (0,)) is None
+    weak_facts = (("safety", int(SafetyMask.NO_OVERFLOW)),)
+    weak_p = replace(p_inv, facts=weak_facts,
+                     source_digest=kernel.live_ir_digest(p_inv.terms, (2,), weak_facts),
+                     replacement_digest=kernel.live_ir_digest(p_inv.terms, (0,), weak_facts))
+    assert eps.replay_eps_dag((node("exact", (), params + (("proof", weak_p),)),), (0,))[0].safety == SafetyMask.NO_OVERFLOW
     nodes = (node("leaf", (), (("cert", BASE),)), node("lift", (0,), (("L", 2),)),
              node("join", (0, 1)), node("meet", (2, 1)), node("par", (0, 1)),
-             node("sink", (0,)), node("exact", (), params + (("proof_bound", bit),)))
+             node("sink", (0,)), node("exact", (), params + (("proof", p_inv),)))
     values, digest = eps.replay_eps_dag(nodes, (3, 4, 5, 6), compute_digest=True)
     assert values[0][0].b == values[1].b == 2*SMALL
     assert values[2] == eps.sink_kl_cert(BASE) and values[3].exact

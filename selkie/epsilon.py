@@ -249,6 +249,15 @@ def lift_context(c, L, *, fanout=1, cross_term=_ZERO, context_reads_input=False,
     # A scan injects b at each step. An ordinary context applies L once.
     if scan_steps == 1:
         per_use = L * b
+    elif mode is ErrorMode.REL:
+        if L == 0:
+            per_use = b
+        elif L == 1:
+            per_use = (1 + b)**scan_steps - 1
+        else:
+            per_use = _ZERO
+            for _ in range(scan_steps):
+                per_use = (1 + b) * (1 + L * per_use) - 1
     elif L == 1:
         per_use = scan_steps * b
     else:
@@ -329,12 +338,35 @@ def valid_bound(bound):
             and (bound.mode != "BIT" or bound.rel == bound.kl_mbpb == bound.ulp == 0))
 
 
-def _exact_node(src, dst, *, proof_bound=None, safety=ALL_SAFETY_MASK, **options):
-    """Only reflexivity is intrinsic. A supplied proof can only narrow safety."""
-    if proof_bound is not None:
-        if not valid_bound(proof_bound) or proof_bound.mode != "BIT":
+def _exact_node(src, dst, *, proof=None, goal=None, proof_bound=None, safety=ALL_SAFETY_MASK, **options):
+    """Only reflexivity is intrinsic. Non-reflexive nodes require live proof replay."""
+    if proof_bound is not None or proof is not None:
+        if proof is None:
             return None
-        safety &= proof_bound.safety
+        from .proof_kernel import ProofKernel, compute_live_env_digest, live_ir_digest, replay_proof
+        if goal is not None:
+            bound = ProofKernel().replay(goal, proof)
+            if not valid_bound(bound) or bound.mode != "BIT":
+                return None
+            r0 = proof.roots[0]
+            if len(proof.roots) != 1 or (src, dst) != (proof.terms[r0[0]].op, proof.terms[r0[1]].op):
+                return None
+        else:
+            if not getattr(proof, "roots", None) or len(proof.roots) != 1:
+                return None
+            r0 = proof.roots[0]
+            s_i, d_i = zip(*proof.roots, strict=True)
+            env_name = proof.terms[0].env if proof.terms else ""
+            bound = replay_proof(proof,
+                                 expected_source_digest=live_ir_digest(proof.terms, s_i, proof.facts),
+                                 expected_replacement_digest=live_ir_digest(proof.terms, d_i, proof.facts),
+                                 expected_contract_digest=proof.contract_digest,
+                                 expected_env_digest=compute_live_env_digest(env_name.encode()) if env_name else None)
+            if not valid_bound(bound) or bound.mode != "BIT":
+                return None
+            if (src, dst) != (proof.terms[r0[0]].op, proof.terms[r0[1]].op):
+                return None
+        safety &= bound.safety
     elif src != dst:
         return None
     return lift_exact(src, dst, safety=safety, **options)

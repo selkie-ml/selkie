@@ -469,8 +469,7 @@ def propagate(stages, box, errors=None, env: FPEnv = IEEE_F32) -> Envelope:
                 size = max(abs(lo), abs(hi)) + error
         if stage.rounded:
             p = env.accumulator_bits
-            if index == len(stages)-1 or (m and index in m.A.spills):
-                p = min(p, env.mbits + 1)
+            spill = index == len(stages)-1 or (m and index in m.A.spills)
             if op == "sum":
                 size = sum(mag) + error
             depth = max(1, len(args)-1) if op == "sum" else 1
@@ -481,6 +480,14 @@ def propagate(stages, box, errors=None, env: FPEnv = IEEE_F32) -> Envelope:
             if size + local > env.max_finite:
                 return Envelope("UNKNOWN", reason="possible overflow")
             error += local
+            size += local
+            ps = env.mbits + 1
+            p_max = (env.machine.A.p + env.machine.Theta[1]) if (env.machine and env.machine.Theta) else p
+            if spill and ps < p_max:
+                store = (size + (1 << ps)*eta) * Fraction(1, (1 << ps)-1)
+                if size + store > env.max_finite:
+                    return Envelope("UNKNOWN", reason="possible overflow")
+                error += store
         nodes.append((lo, hi, error))
     return Envelope("PROVED", _up(error), (-_up(-lo), _up(hi)))
 

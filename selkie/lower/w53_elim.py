@@ -193,7 +193,8 @@ def admits_plan(proof, safety_mask, *, max_eps=Fraction(0)):
 
 
 def _admit(proof, mask, max_eps, *, external):
-    if not isinstance(mask, SafetyMask) or mask != SafetyMask.ALL:
+    api = load_w53_api()
+    if not isinstance(mask, (SafetyMask, api.SafetyMask)) or int(mask) != int(api.ALL_SAFETY_MASK):
         return False
     try:
         return _replay(proof, Fraction(max_eps), external)
@@ -562,8 +563,8 @@ DEFAULT_EPS_BUDGET = Fraction(1, 100)
 
 
 def build_w53_rules():
-    def rule(name, ops, fn):
-        bounded = name.startswith("B")
+    def rule(name, ops, fn, *, bounded=False):
+        bounded = bounded or name.startswith("B")
 
         def match(t):
             if t.op not in ops or not _pure(t):
@@ -586,6 +587,14 @@ def build_w53_rules():
         if 0 < a.get("rotary_dim", 0) < a.get("n", 0) and a["rotary_dim"] % 2 == 0:
             return replace(t, op="rope_partial")
 
+    def rope_zero(t):
+        a = dict(t.attrs)
+        if (a.get("position") == 0 and a.get("q_scale", 1) == 1 and a.get("mscale", 1) == 1
+                and a.get("attention_factor", 1) == 1 and a.get("yarn_factor", 1) == 1
+                and a.get("scale", 1) == 1 and a.get("scaling", "none") in ("none", None)
+                and not a.get("rope_scaling") and a.get("signed_zero_safe") is True):
+            return _identity(t)
+
     def hoist(t):
         a = dict(t.attrs)
         if _q4_metadata(a) and a.get("acc_dtype") == "fp32" and a.get("factored") is True:
@@ -605,10 +614,9 @@ def build_w53_rules():
         rule("A6_CONST_FOLD_IDENTITY", ("scale",), lambda t:
              _identity(t) if dict(t.attrs).get("value") == 1 else None),
         rule("A7_CONST_FOLD_SCALAR", ("add", "mul"), _constant),
-        rule("A8_ROPE_IDENTITY_ZERO_POS", ("rope",), lambda t:
-             _identity(t) if dict(t.attrs).get("position") == 0 else None),
+        rule("A8_ROPE_IDENTITY_ZERO_POS", ("rope",), rope_zero),
         rule("A9_ROPE_PARTIAL_DIM_SPLIT", ("rope",), rope),
-        rule("A10_Q4_ZERO_HOIST_FP32", ("q4_affine",), hoist),
+        rule("A10_Q4_ZERO_HOIST_FP32", ("q4_affine",), hoist, bounded=True),
         rule("A11_RESHAPE_IDENTITY", ("reshape",), lambda t:
              _identity(t) if dict(t.attrs).get("same_shape") is True else None),
         rule("A12_BROADCAST_VIEW", ("broadcast",), lambda t:
@@ -712,6 +720,41 @@ def _wire(value):
     # JSON numbers preserve signed float zero and distinguish int/float/bool.
     # Arrays in the ABI represent tuples. Mutable containers are invalid Term attrs.
     return json.dumps(value, default=encode, separators=(",", ":"), allow_nan=False).encode()
+
+
+def build_tier0_proof(terms, steps, roots, *, contract, facts):
+    """Encode a typed derivation with explicit trusted premises and ordered ports.
+
+    Only emit a receipt after live replay. Search-specific approximate edges
+    cannot be converted to relative bounds by relabeling their witnesses.
+    """
+    from ..epsilon import valid_bound
+    from ..proof_kernel import ProofKernel, compute_live_env_digest, live_ir_digest
+
+    def encode(t):
+        attrs = dict(t.attrs)
+        if t.projection:
+            attrs["projection"] = t.projection
+        return api.Op(t.op, t.args, _wire(attrs), t.typ.encode(), t.effect.encode())
+
+    api = load_w53_api()
+    try:
+        facts = tuple((k, int(v) if isinstance(v, (SafetyMask, api.SafetyMask)) else v)
+                      for k, v in facts)
+        if not contract or dict(facts).get("safety") != int(api.ALL_SAFETY_MASK):
+            return None
+        src, dst = zip(*roots, strict=True)
+        goal = api.Goal(tuple(map(encode, terms)), src, dst, contract, terms[0].env.encode(),
+                        _wire(dict(facts)))
+        proof = api.Proof(1, terms, steps, roots, live_ir_digest(terms, src, facts),
+                          live_ir_digest(terms, dst, facts), sha256(contract).digest(),
+                          compute_live_env_digest(goal.env), facts)
+        bound = ProofKernel().replay(goal, proof)
+        if valid_bound(bound) and bound.safety == api.ALL_SAFETY_MASK:
+            return goal, proof
+    except (TypeError, ValueError, ArithmeticError, LookupError, AttributeError, RecursionError):
+        pass
+    return None
 
 
 def _proof(result, mask, budget, *, tree=False):
@@ -820,7 +863,8 @@ def optimize_region(root_term, *, rules=None, cost_model: CostModel | None = Non
         if str(exc) not in ("enode_cap", "eclass_cap", "proposal_cap", "approx_edge_cap"):
             raise
         graph.stop_reason = reason = str(exc)
-    if not isinstance(safety_mask, SafetyMask) or safety_mask != SafetyMask.ALL:
+    api = load_w53_api()
+    if not isinstance(safety_mask, (SafetyMask, api.SafetyMask)) or int(safety_mask) != int(api.ALL_SAFETY_MASK):
         reason = "invalid or incomplete safety mask"
     mid = perf_counter_ns()
     if not reason:
@@ -830,11 +874,13 @@ def optimize_region(root_term, *, rules=None, cost_model: CostModel | None = Non
         if not _admit(proof, safety_mask, budget, external=kernel is not None):
             reason = "proof replay or error budget failed"
         if not reason and kernel is not None:
+            from ..epsilon import valid_bound
             bound = kernel.replay(goal, proof)
-            if (bound is None or getattr(bound, "safety", None) != SafetyMask.ALL
+            if (type(bound) is not api.Bound or not valid_bound(bound)
+                    or bound.safety != api.ALL_SAFETY_MASK
                     or bound.domain != TOP_DOMAIN or not 0 <= bound.rel <= budget
-                    or bound.mode not in ("BIT", "BOUND")
-                    or bound.mode == "BIT" and (bound.rel or bound.kl_mbpb or bound.ulp)):
+                    or bound.kl_mbpb != 0
+                    or (not allow_approx or result.eps_bound == 0) and bound.mode != "BIT"):
                 reason = "kernel replay failed"
         if not reason and checker is not None:
             check = checker.check(goal, proof, seed, 32)

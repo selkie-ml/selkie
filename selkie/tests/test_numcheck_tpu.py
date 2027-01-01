@@ -276,7 +276,9 @@ def test_archive_quick_from_standalone_package(jax):
     paths, data = stage_remote.pack_selkie_tarball_bytes(stage_remote._ROOT)
     assert "selkie/backends/tpu_pallas/numcheck.py" in paths
     assert paths == sorted(set(paths)) == list(stage_remote._EXPLICIT_ALLOWLIST)
-    assert len([p for p in paths if p.startswith("selkie/numcheck/")]) == 14
+    assert {p for p in paths if p.startswith("selkie/numcheck/")} == {
+        "selkie/numcheck/" + p.name for p in (stage_remote._ROOT / "selkie/numcheck").glob("*.py")
+    }
     with tempfile.TemporaryDirectory(dir="/dev/shm") as root:
         with tarfile.open(fileobj=io.BytesIO(data)) as archive:
             archive.extractall(root, filter="data")

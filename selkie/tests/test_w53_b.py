@@ -60,7 +60,8 @@ def test_injected_verifiers(verdict):
             assert proof.roots == tuple(zip(goal.src, goal.dst))
             assert goal.dag[goal.src[0]].tag == "cast"
             if verdict is not None:
-                return w.Bound("BIT", Fraction(0), Fraction(0), 0, MASK.ALL)
+                api = w.load_w53_api()
+                return api.Bound("BIT", Fraction(0), Fraction(0), 0, api.ALL_SAFETY_MASK)
 
     class Checker:
         def check(self, goal, proof, seed, trials):
@@ -393,13 +394,21 @@ def test_all_bit_rules_and_replay():
         term("scale", X, value=1),
         term("mul", term("constant", typ="i32", value=3),
              term("constant", typ="i32", value=7), typ="i32"),
-        term("rope", X, position=0),
+        term("rope", X, position=0, signed_zero_safe=True),
         term("rope", X, n=192, rotary_dim=64, position=3),
         term("q4_affine", X, bits=4, group_size=64, factored=True, acc_dtype="fp32", k=1024, n=128),
         term("reshape", X, same_shape=True),
         term("broadcast", X, viewable=True),
     ]
     for i, root in enumerate(cases, 1):
+        if i == 10:
+            # A10_Q4_ZERO_HOIST_FP32 is approximate under FP32 serial accumulation (P0 #6).
+            r_bit = w.optimize_region(root, allow_approx=False)
+            assert r_bit.admitted and not any(k.startswith("A10_") for k in r_bit.applied_rules)
+            r = w.optimize_region(replace(root, attrs=root.attrs + (("error_contract", "abs_2^-16"),)),
+                                  allow_approx=True)
+            assert r.admitted and any(k.startswith("A10_") for k in r.applied_rules)
+            continue
         r = w.optimize_region(root, allow_approx=False)
         assert r.admitted and r.stop_reason == "saturated"
         assert any(k.startswith(f"A{i}_") for k in r.applied_rules), r
@@ -427,7 +436,8 @@ def test_case_a_and_unsafe_variants():
               term("rmsnorm", X, subtract_mean=True, **gamma),
               *(term("rmsnorm", X, **(gamma | {key: False})) for key in gamma)]:
         bad = term("q4_affine", x, **attrs)
-        assert w.optimize_region(bad).approx_edges == 0
+        r_bad = w.optimize_region(bad)
+        assert not any(k.startswith("B") for k in r_bad.applied_rules)
     for kw in (dict(static=False), dict(bounded=False), dict(error_contract=None)):
         bad = term("linear", norm, **(STATIC | kw))
         assert w.optimize_region(bad).approx_edges == 0
@@ -603,8 +613,9 @@ def test_unverified_rules_need_kernel_and_known_names_must_match():
     for rule in (bad, custom):
         r = w.optimize_region(root, rules=[rule])
         assert not r.admitted and r.extracted is root
-    kernel = SimpleNamespace(replay=lambda goal, proof: w.Bound("BIT", Fraction(0), Fraction(0),
-                                                               0, MASK.ALL))
+    api = w.load_w53_api()
+    kernel = SimpleNamespace(replay=lambda goal, proof: api.Bound("BIT", Fraction(0), Fraction(0),
+                                                                  0, api.ALL_SAFETY_MASK))
     assert w.optimize_region(root, rules=[custom], kernel=kernel).admitted
     assert not w.optimize_region(root, rules=[custom], kernel=SimpleNamespace(
         replay=lambda *args: None)).admitted

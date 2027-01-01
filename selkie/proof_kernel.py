@@ -34,7 +34,7 @@ class _Judgment:
     domain: str = "TOP"
     bound: Fraction = _ZERO
     ulp: int = 0
-    safety: SafetyMask = ALL_SAFETY_MASK
+    safety: SafetyMask = SafetyMask(0)
 
 
 def _check(ok):
@@ -121,6 +121,9 @@ def _gamma(n, bits):
     return Fraction(n, (1 << bits) - n)
 
 
+_EXP = {8: (-126, 127), 11: (-14, 15), 24: (-126, 127), 53: (-1022, 1023)}
+
+
 def _approx(j, w, lower, safety, bits, facts=None):
     # A gamma envelope is relative to absolute products. The trusted
     # condition factor bounds their sum divided by the result magnitude.
@@ -129,7 +132,9 @@ def _approx(j, w, lower, safety, bits, facts=None):
         _check(type(cond) in (int, Fraction) and _q(cond) >= 1)
         lower = _q(cond * lower)
     b = _q(w.pop("bound"))
-    minimum = max(j.ulp, ceil(b * (1 << (bits - 1))))
+    _check(lower < Fraction(1, 2) or "min_abs" in (facts or ()) and _q(facts["min_abs"]) > 0)
+    emin, emax = _EXP[bits]
+    minimum = max(j.ulp, ceil(b * (1 << (bits + 1))) if b < Fraction(1, 2) else (emax - emin + 2) << bits)
     ulp = _nat(w.pop("ulp", minimum))
     _check(b >= lower > 0 and ulp >= minimum)
     return replace(j, relation=_APPROX, bound=b, ulp=ulp, safety=safety)
@@ -223,7 +228,7 @@ def _signature(t):
 def _derive(s, refs, w, terms, attrs, facts, safety):
     a, b = terms[s.lhs], terms[s.rhs]
     _check(_signature(a) == _signature(b))
-    j = _Judgment(s.lhs, s.rhs, a.env)
+    j = _Judgment(s.lhs, s.rhs, a.env, safety=safety)
     bits = _BITS[a.env or a.typ]
     tag = s.rule
     if tag == "REFL":
