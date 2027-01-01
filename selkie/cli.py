@@ -763,7 +763,7 @@ def _layer(name):
         return 1 if len(parts) == 2 else _ALGEBRA_LAYERS.get(parts[2], 3)
     if family in {"tests", "backends"}:
         return 4
-    if family in {"lower", "codegen", "optimize", "runtime", "cli", "__main__", "numcheck", "serve"}:
+    if family in {"lower", "codegen", "optimize", "runtime", "cli", "__main__", "numcheck", "serve", "jit"}:
         return 3
     return 2 if family in _L2 else 1
 

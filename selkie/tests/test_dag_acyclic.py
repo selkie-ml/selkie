@@ -26,7 +26,7 @@ def _layer(name):
         return 1 if len(parts) == 2 else ALGEBRA_LAYERS.get(parts[2], 3)
     if family in {"tests", "backends"}:
         return 4
-    if family in {"lower", "codegen", "optimize", "runtime", "cli", "__main__", "numcheck", "serve"}:
+    if family in {"lower", "codegen", "optimize", "runtime", "cli", "__main__", "numcheck", "serve", "jit"}:
         return 3
     return 2 if family in L2 else 1
 
@@ -107,7 +107,9 @@ def test_doctor_checks_layer_and_backend_boundaries(tmp_path):
     assert cli._L2 == L2
     assert cli._layer("selkie.codegen") == _layer("selkie.codegen") == 3
     assert cli._layer("selkie.serve.engine") == _layer("selkie.serve.engine") == 3
-    for family in {*L2, "lower", "codegen", "optimize", "runtime", "cli", "__main__", "serve",
+    for name in ("selkie.jit", "selkie.jit.build_ext", "selkie.jit.dfa_filter"):
+        assert cli._layer(name) == _layer(name) == 3
+    for family in {*L2, "lower", "codegen", "optimize", "runtime", "cli", "__main__", "serve", "jit",
                    "backends", "tests", "ir", "speculate"}:
         module = "selkie." + family
         assert cli._layer(module) == _layer(module)
