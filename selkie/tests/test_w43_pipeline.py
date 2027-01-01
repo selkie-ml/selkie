@@ -161,7 +161,7 @@ def test_rhs_accounting(codec, dtype, size):
 def test_schedule_identity_and_residency():
     s = ContractionSchedule("REG_VEC", 4, 64, 32, 1, 4)
     base = cs.ScheduleCandidate(s)
-    assert base.schedule_id == "21e1d0ddbf8d453a36e097ed3986e1a52a0b0cca2c9f26513354ff70e8df2372"
+    assert base.schedule_id == "bf4dce96674d11481b1447992b273a63dd676be86114b629b0f45ffe26b49285"
     atom = build_atom_spec("sm89_lop3_col4", 512, 4096)
     plans = [plan_pipeline(SPEC, (4, 64, 32), L4, stages=i, atom=atom) for i in (1, 2)]
     assert plans[0].atom_digest == atom_digest(atom)

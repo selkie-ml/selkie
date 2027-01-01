@@ -157,7 +157,8 @@ class _CudaEngine(LogitsEngine):
                 raise ValueError("invalid KV cache range")
             self._driver.bind()
             args = (self._driver, self._decoder, self._weights, capacity, prompt_len, self.info.vocab_size)
-            options.setdefault("attn_splits_override", self._attn_splits_override)
+            if self._attn_splits_override:
+                options.setdefault("attn_splits_override", self._attn_splits_override)
             if prefix_spec is not None:
                 from .pure_prefix import PrefixEpisode
                 if prefix_arena is None:

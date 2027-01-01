@@ -296,7 +296,7 @@ def test_fusion_cliff_and_noise():
 
 
 @pytest.mark.parametrize("name,attention,gemm", [
-    ("h100_sm90", 6.824, 3.003), ("b200_sm100", 3.723, 1.460)])
+    ("h100_sm90", 6.824, 4.472), ("b200_sm100", 3.723, 2.540)])
 def test_joint_split_and_tile(name, attention, gemm):
     profile = P[name]
     model = sk.llama3_8b(layers=1, max_len=4095)
@@ -310,7 +310,7 @@ def test_joint_split_and_tile(name, attention, gemm):
     assert joint.select_joint((replace(r, state_writes=("state",)),), profile, pressure).split == 1
     query = hw_solver.WorkloadQuery(M=8, N=1024, K=4096, allowed_dtypes=("bf16",))
     best = hw_solver.solve_hardware_plan(profile, query)
-    assert (best.tile_n, best.split_k) == (8, 1)
+    assert (best.tile_n, best.split_k) == (64, 8)
     assert best.estimated_op_us == pytest.approx(gemm, abs=.001)
     assert all(ok for _, ok in hw_solver.check_hardware_guardrails(profile.knowledge, best, query))
 

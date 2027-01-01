@@ -85,6 +85,7 @@ class _BoundKernel:
     keywords: MappingProxyType
     routing: MoeRoutingContract | None
     resident: tuple[int, int, int] | None = None
+    arch: str = "v6e"
 
     @property
     def func(self):
@@ -100,7 +101,8 @@ class _BoundKernel:
             if self.resident is not None:
                 bn, bk, budget = self.resident
                 require(isinstance(weights, PackedTpuMoeWeights) and weights.fused_panels is not None
-                        and weights.arch == kwargs["arch"] and (weights.tile_n, weights.tile_k) == (bn, bk),
+                        and weights.arch == kwargs.get("arch", self.arch)
+                        and (weights.tile_n, weights.tile_k) == (bn, bk),
                         "resident MoE requires the verified fused panel layout")
                 e, _, k = weights.gu_shape
                 blocks = resident_moe_buffers(operands["x"].shape[0], e, k, bn, bk, weights.codec)
@@ -179,4 +181,4 @@ def emit(launch: TpuKernelLaunch | str, *, arch="v6e", interpret=False, **option
     if "arch" in signature(kernels[family]).parameters:
         options.update(arch=arch)
     options.update(interpret=interpret)
-    return _BoundKernel(kernels[family], MappingProxyType(options), routing, resident)
+    return _BoundKernel(kernels[family], MappingProxyType(options), routing, resident, arch)

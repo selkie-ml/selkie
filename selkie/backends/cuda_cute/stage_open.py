@@ -155,7 +155,11 @@ def _add_numcheck(files, source, extract):
     files["schedule.py"] += extract("schedule", "O_PROJ_SPLITS PROJ6_SPLITS")
     files[CUDA + "numcheck.py"] = source(CUDA + "numcheck.py")
     # Only the device sources, without training plans or model registries.
-    files[CUDA + "train_emit.py"] = extract(CUDA + "train_emit", "_GEMM _BACKWARD _OPTIMIZER")
+    files[CUDA + "train_emit.py"] = extract(
+        CUDA + "train_emit",
+        "_ASYNC_MMA _SCALAR_FALLBACK _SCALAR_MMA _STORE_TILE _TILE _TILE_STATE "
+        "_GEMM _BACKWARD_PREFIX _REMAT_KERNELS _BACKWARD _OPTIMIZER",
+    )
 
     # The portable registry also supplies the CPU references for standalone checks.
     imports = "import numpy as np\nfrom .contracts import require\n"

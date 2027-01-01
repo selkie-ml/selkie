@@ -348,7 +348,8 @@ def schedule_program(program, target, block_m=None):
         elif block_m is not None:
             candidates = (block_m,)
         else:
-            candidates = (n for n in (128, 64, 32, 16, 8) if n <= batch)
+            padded = ceil(d["m"] / 8) * 8
+            candidates = (n for n in (128, 64, 32, 16, 8) if n <= padded)
         for block_m in candidates:
             size = _vmem(d, bindings.values(), values, live, block_m, program.outputs)
             size += scatter * block_m

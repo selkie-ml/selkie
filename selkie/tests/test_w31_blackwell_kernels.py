@@ -335,8 +335,9 @@ def _live():
     return torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)
 
 
-@pytest.mark.skipif(not _live(), reason="requires sm_103a")
 def test_live_probes():
+    if not _live():
+        pytest.skip("requires sm_103a")
     import torch
 
     with tempfile.TemporaryDirectory(dir="/dev/shm") as directory:

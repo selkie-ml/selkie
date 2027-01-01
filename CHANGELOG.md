@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.3.1] - Unreleased
+
+### Inference, Serving & Decode Optimization
+
+- **Continuous decode Pareto scheduling & unified envelope IR:** Added barrier-aware split-K scheduling, concave kink detection, serial K-loop latency modeling, and exact-centered transposed `m16n8k16` CUDA decode kernels with double-buffered GQA FlashDecoding and accurate MoE byte accounting.
+- **Apple M5 Ultra cold-DRAM decode:** Tuned cold-DRAM decode across batch sizes (`B=2` SIMT `M4`, `B=3..16` `W=32` `SK=4`) to smooth throughput transitions without batch-boundary kinks.
+- **Shared-prefix & speculative-tree serving (CUDA Tensor-Core Cascade):** Added native shared-prefix and speculative-tree verification (`K=4..32`, `uint64` tree mask) with FP16+BF16 `mma.sync`, striped key layout, occupancy-tuned attention, exact prefix/tree I/O floor modeling, and algebraic factoring.
+- **Opt-in self-optimizing compiler (`default=OFF`):** Added `--learn` / `--tune` CLI support, `LearningSession`, stratified fixed-point coreset storage, non-poisoning fitting, anytime-valid ABBA e-process testing, Page-Hinkley rollback, group-lookahead value-of-information scheduling, artifact caching, and lightweight backend probes for CUDA, Metal 4, and TPU Pallas. All online tuning remains strictly disabled by default.
+
+### Google Cloud TPU v6e (Trillium)
+
+- **Default-ON factored BF16 & multi-step decode bursts:** Enabled byte-factored BF16 Q4 decode by default for `B<=16`, added multi-step `make_decode_burst` execution to eliminate host dispatch gaps, and added opt-in `q4_g128`, `factored_i8`, and pipelined native KV variants alongside exact `K=24` resident MoE execution (up to 8,493 tok/s on Llama-3-8B `g128`, 7,964 tok/s on Qwen3-8B `g128`, and 3,448 tok/s on Qwen3-30B-A3B `g128` in synthetic benchmarks).
+- **Fused decode ops & wider panels:** Added `tk=2048/4096` panels with 3-slot DMA pipelining, fused `post_qkv_rope_kv_write`, dual-accumulator factored BF16 dots, `vmem_resident` MoE execution, and vectorized `block_m=128` Pallas codegen with exact 3-pass BF16 MXU RoPE and split `gdn_prefill`/`gdn_decode` XProf LOGO-CV calibration.
+
+### Training Rematerialization
+
+- **Red-Blue 4-action rematerialization solver:** Added residual-accounting Red-Blue rematerialization planning with legality verification, `REMAT_ONCE_TRANSIENT` bijective in-place CUDA L4 execution, and TPU v6e training emitter integration (dropping redundant RMS inputs and fixing BF16 MoE widening).
+
+### Formal Verification, E-Graphs & Numerical Checking
+
+- **Bounded e-graph saturation & DAG-CSE:** Added bounded equality saturation, deterministic DAG-CSE extraction, a compact proof kernel, compositional `ε`-budget tracking, and exact Revolve I/O floor modeling.
+- **Two-tier `numcheck` & CEGAR:** Added cross-ISA floating-point environment modeling, two-tier numerical checking with CEGAR, FP counterexample shrinking, `ExitCode.UNRESOLVED_ENV` reporting, and deterministic reduction checks.
+
+### Portable Microsecond Zero-LLVM JIT
+
+- **W^X stencil JIT runtime:** Added a zero-LLVM W^X copy-and-patch microsecond JIT runtime with frozen ABI, tri-target generated stencil headers (`linux_x86_64`, `linux_aarch64`, `macos_arm64`), DFA sampling filter integration, gated micro-ops, telemetry toggle, and certification harness.
+
+### Safety, Codegen & Soundness Fixes
+
+- **Codegen safety invariants:** Fixed fault-flag propagation, 64-bit offset arithmetic, and `OrderPolicy.EXACT` enforcement (rejecting nondeterministic `atomicAdd` paths when exact ordering is required).
+- **Soundness & proof fixes:** Fixed fidelity, symbolic layout, sentinel handling, Q0.48 verification, codec catalog, execution plan, and `numpy_ref` soundness defects with targeted regression tests.
+
+### Documentation
+
+- Updated `docs/HARDWARE_NOTES.md` with verified findings across Apple M5 Ultra SME2, Intel Xeon 6 (Granite Rapids) AMX, NVIDIA Ada/Blackwell, AMD MI300X `E4M3FNUZ`/`E4M3FN`, and Google Cloud TPU v6e multi-step decode bursts.
+- Added `docs/RELEASE_CHECKLIST.md` with the 8-step release runbook.
+
 ## [0.3.0]
 
 ### NVIDIA CUDA

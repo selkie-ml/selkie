@@ -2085,7 +2085,7 @@ def _project_coarse_vmem_resident_tpu(x, safe, probabilities, weights, interpret
         kernel, grid_spec=grid, name="coarse_moe_swiglu_vmem", interpret=interpret,
         out_shape=jax.ShapeDtypeStruct((rows, d), jnp.float32),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",),
-                                             vmem_limit_bytes=(16 if weights.arch == "v5e" else 32) << 20),
+                                             vmem_limit_bytes=_weights_vmem_limit(weights)),
     )(count, experts + offset, experts, *chunks, src, table, gu, dn)
     return out[:m]
 

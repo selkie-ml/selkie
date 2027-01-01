@@ -36,11 +36,15 @@ PROFILE = TPU_HARDWARE_PROFILES["tpu_v6e_1"]
 
 def declarations(module, *names, **bindings):
     """Execute selected production definitions without importing an unavailable SDK."""
+    import math
     path = ROOT / (module + ".py")
     tree = ast.parse(path.read_text())
-    tree.body = [n for n in tree.body if getattr(n, "name", None) in names]
-    assert len(tree.body) == len(names)
-    env = dict(np=np, jnp=np, resolve_vmem_limit=resolve_vmem_limit,
+    wanted = set(names)
+    if module == "kernels/ragged_gmm_moe":
+        wanted.add("q4_packed_panel_rows")
+    tree.body = [n for n in tree.body if getattr(n, "name", None) in wanted]
+    assert len(tree.body) == len(wanted)
+    env = dict(np=np, jnp=np, math=math, resolve_vmem_limit=resolve_vmem_limit,
                _checked_f16_bits=_checked_f16_bits, **bindings)
     exec(compile(tree, str(path), "exec"), env)
     return NS(**{name: env[name] for name in names})

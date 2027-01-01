@@ -23,13 +23,30 @@ SPARSE = "sparse_indexer_attn"
 
 
 def definitions(module, *names, **bindings):
+    import math
     path = ROOT / "kernels" / (module + ".py")
     if module == MOE:
-        names = (*names, "_weights_vmem_limit")
+        extra = ["_weights_vmem_limit", "q4_packed_panel_rows", "_integer_activations"]
+        if "_project_fused_multitile_tpu" in names:
+            extra.append("_coarse_swiglu")
+        names = tuple(dict.fromkeys((*names, *extra)))
+        bindings = {
+            "_BYTE_EPI": ("w4a8_byte_factored_epi_bf16", "w4a8_split_u8_factored_epi_bf16"),
+            "_BYTE_FACTORED": ("w4a8_byte_factored_bf16", "w4a8_split_u8_factored_bf16",
+                               "w4a8_byte_factored_epi_bf16", "w4a8_split_u8_factored_epi_bf16"),
+            "_BYTE_MXU_S": ("w4a8_byte_mxu_s_bf16", "w4a8_split_u8_mxu_s_bf16"),
+            "_BYTE_FACTORED_I8": ("w4a8_byte_factored_i8", "w4a8_split_u8_factored_i8"),
+            "_BYTE_FACTORED_I8_C": ("w4a8_byte_factored_i8_c", "w4a8_split_u8_factored_i8_c"),
+            "_FACTORED_BYTES": ("w4a8_byte_factored_bf16", "w4a8_split_u8_factored_bf16",
+                                "w4a8_byte_factored_epi_bf16", "w4a8_split_u8_factored_epi_bf16",
+                                "w4a8_byte_factored_i8", "w4a8_split_u8_factored_i8",
+                                "w4a8_byte_factored_i8_c", "w4a8_split_u8_factored_i8_c"),
+            **bindings,
+        }
     tree = ast.parse(path.read_text())
     tree.body = [n for n in tree.body if getattr(n, "name", None) in names]
     assert len(tree.body) == len(names)
-    env = dict(np=np, capacity_tiles=capacity_tiles, packed_panel_rows=packed_panel_rows,
+    env = dict(np=np, math=math, capacity_tiles=capacity_tiles, packed_panel_rows=packed_panel_rows,
                resolve_vmem_limit=resolve_vmem_limit, _checked_f16_bits=_checked_f16_bits, **bindings)
     exec(compile(tree, str(path), "exec"), env)
     return NS(**{name: env[name] for name in names})
@@ -250,7 +267,8 @@ def test_persistent_panel_reuse(sdk):
     assert cost("q4_g64", 1024, 1024, 1024, 128, False) == 2752512
     assert cost("bf16", 1024, 1024, 32768, 64, True) < 16 << 20
     assert 16 << 20 < cost("bf16", 1024, 1024, 32768, 128, True) < 32 << 20
-    w = NS(codec="bf16", tile_k=128, tile_n=128, arch="v6e", dn_shape=None, vmem_limit_bytes=None)
+    w = NS(codec="bf16", tile_k=128, tile_n=128, arch="v6e", dn_shape=None,
+           vmem_limit_bytes=None, group_size=64)
     ids = np.repeat(np.arange(5), [128, 8, 65, 0, 129])
     panels = np.ones((5, 1, 2, 128, 128), np.float16)
     panels *= np.arange(1, 6)[:, None, None, None, None]
@@ -269,7 +287,8 @@ def test_fused_packed_tail(sdk):
     moe = definitions(MOE, "_packed_routes", "_round_up", "_packed_vmem_bytes",
                       "_project_packed_tpu", "_decode_rhs", "_decode_panel_meta",
                       _bf16_dot=sdk.env["jnp"].dot, **sdk.env)
-    w = NS(codec="bf16", tile_k=128, tile_n=256, arch="v6e", dn_shape=(1, 128, 128), vmem_limit_bytes=None)
+    w = NS(codec="bf16", tile_k=128, tile_n=256, arch="v6e", dn_shape=(1, 128, 128),
+           vmem_limit_bytes=None, group_size=64)
     routes = moe._packed_routes(np.zeros(113, dtype=np.int32), 1, 128)
     panels = np.zeros((1, 2, 128, 256), np.float16)
     panels[0, 0, :, :128] = panels[0, 0, :, 128:] = panels[0, 1, :, :128] = np.eye(128)

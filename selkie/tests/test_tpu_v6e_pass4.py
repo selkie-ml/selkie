@@ -245,9 +245,9 @@ def test_auto_decode_and_coarse_probes(sdk):
     seen = []
     original = moe._q4_panel_dot
 
-    def record(*args):
+    def record(*args, **kwargs):
         seen.append(args[5])
-        return original(*args)
+        return original(*args, **kwargs)
 
     env["_q4_panel_dot"] = record
     for arch, coarse in (("v5e", True), ("v6e", False), ("v6e", True)):

@@ -183,7 +183,7 @@ def test_qwen4_buckets():
     config = Qwen4Config()
     original = build_qwen4_execution_plans(config)
     plan, = original.named_plans["target_ar"]
-    assert plan.plan_digest == "e7ff3802a89a3459db5f559f8c07bfc5718ec3b511a03fcda31029637cb6498c"
+    assert plan.plan_digest == "3d08ab374d2ade37c154efcad9cfdf29f3189f209df401aa967d7193843a1631"
     compiled = build_qwen4_execution_plans(config, schedule_dag_opt=True)
     scheduled, = compiled.named_plans["target_ar"]
     _counts(scheduled, epochs=616, raw=615)

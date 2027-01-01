@@ -22,7 +22,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from selkie import autodiff as ad
+import selkie.autodiff as ad
 from selkie.backends.cuda_cute import train_emit as train
 from selkie.backends.cuda_cute.counter_driver import _CUDA, _NVRTC, _call, _library
 from selkie.backends.cuda_cute.emit import _mma

@@ -122,7 +122,8 @@ def _host_functions(module, names):
 
     jax = SimpleNamespace(tree_util=SimpleNamespace(register_pytree_node_class=lambda cls: cls),
                           ShapeDtypeStruct=Shape, core=SimpleNamespace(Tracer=type))
-    env = dict(np=np, jax=jax, dataclass=dataclass, _checked_f16_bits=q4._checked_f16_bits,
+    import math
+    env = dict(np=np, math=math, jax=jax, dataclass=dataclass, _checked_f16_bits=q4._checked_f16_bits,
                resolve_vmem_limit=resolve_vmem_limit, load_tpu_v1=load_tpu_v1,
                moe_panel_tiles=moe_panel_tiles, packed_panel_rows=packed_panel_rows,
                resident_moe_buffers=resident_moe_buffers, resident_moe_bytes=resident_moe_bytes,
@@ -136,7 +137,7 @@ def _host_functions(module, names):
 def moe():
     return _host_functions("ragged_gmm_moe", {
         "PackedTpuMoeWeights", "_round_up", "_weights_vmem_limit", "_weight_shape",
-        "_fill_panels", "_packed_vmem_bytes", "pack_moe_weights_tpu",
+        "q4_packed_panel_rows", "_fill_panels", "_packed_vmem_bytes", "pack_moe_weights_tpu",
     })
 
 
@@ -181,7 +182,7 @@ def test_moe_limit_and_pytree(moe):
         moe.pack_moe_weights_tpu(args, arch="v5e", vmem_limit_bytes=32 << 20)
     packed = moe.pack_moe_weights_tpu(args, arch="v6e", vmem_limit_bytes=32 << 20)
     leaves, metadata = packed.tree_flatten()
-    for aux, limit in ((metadata, 32 << 20), (metadata[:-1], 16 << 20)):
+    for aux, limit in ((metadata, 32 << 20), (metadata[:10] + (None, metadata[11]), 16 << 20)):
         restored = packed.tree_unflatten(aux, leaves)
         assert restored.gu_panels is packed.gu_panels
         assert moe._weights_vmem_limit(restored) == limit
@@ -208,7 +209,7 @@ def test_dense_reservation_and_compiler_limits():
     limits = [kw.value for call in ast.walk(tree) if isinstance(call, ast.Call)
               and getattr(call.func, "attr", None) == "CompilerParams"
               for kw in call.keywords if kw.arg == "vmem_limit_bytes"]
-    assert len(limits) == 5 and all(node.func.id == "_weights_vmem_limit" for node in limits)
+    assert len(limits) == 6 and all(node.func.id == "_weights_vmem_limit" for node in limits)
     compiler = {}
     dense._resolve_tiles(8, 128, 128, False, "v6e", 8, 128, 128, 1, size,
                          scaled=False, compiler_options=compiler)

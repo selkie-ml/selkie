@@ -107,3 +107,28 @@ These reports do not establish execution of any `SME2p1`-only opcode or FP8 arit
 Default to FP32 or INT32 accumulators. Use `ZA16` only after verifying that draining partial sums into FP32 in chunks meets the workload’s numerical requirements.
 
 **Measurement scope.** These CPU microbenchmarks used no hard core pinning. They did not isolate system-level cache (SLC) capacity, compare GPU Q4 and VQ kernels directly, or measure power draw (watts) or die area.
+
+### 7. Additional Apple M5 Ultra SME2 Execution & Scheduling Findings
+
+- **Peak outer-product throughput.** Sustained SME2 outer-product kernels reached **171 TOP/s** on M5 Ultra.
+- **Streaming-mode scalar penalty (`SM=1`).** Executing scalar control or integer bookkeeping inside `smstart`/`smstop` incurs a **72.7×** slowdown relative to non-streaming mode. Keep scalar loops, index arithmetic, and control flow outside streaming regions and enter streaming mode strictly around vectorized tile kernels.
+- **Callee-saved FP register zeroing.** Entering or exiting streaming mode (`smstart`/`smstop`) zeroes the AAPCS64 callee-saved vector low-64 lanes **`d8–d15`**. Preserve any live `d8–d15` state across streaming transitions (or isolate streaming code behind a boundary compiled with SME ABI awareness).
+- **Heterogeneous core stragglers.** Across the 12 Super + 24 Performance cores, static work partitioning suffered a **612–890 µs** straggler spread. Switching to dynamic work stealing collapsed the tail spread to **18–29 µs**.
+- **Cold DRAM 16-entry BF16 palette streaming.** Cold 1 GiB streaming with a 16-entry BF16 palette lookup sustained **588 GB/s** from unified memory.
+
+## Intel Xeon 6 (Granite Rapids) — AMX Tile Transitions
+
+On Intel Xeon 6 (Granite Rapids), interleaving AMX tile instructions with AVX-512 vector work measured a **1.003×** transition overhead. On this microarchitecture, AMX tiles can be freely interleaved with AVX-512 epilogues and elementwise passes without material transition penalty.
+
+## NVIDIA Ada (`sm_89`) & Blackwell (`sm_103a`) — Subnormals & Bit-Plane MMA
+
+- **Subnormal MMA precision.** Both Ada (`sm_89`) and Blackwell (`sm_103a`) exhibit zero-FTZ (gradual underflow) behavior in MMA paths tested without flush-to-zero enabled. Quantized and low-bit scaling checks should account for subnormal preservation rather than assuming FTZ truncation.
+- **1-bit bit-plane MMA.** Both architectures provide high-throughput 1-bit `mma.b1` bit-plane operations suitable for binary/bit-packed dot-product paths.
+
+## AMD Instinct MI300X (`gfx942`) — FP8 Format Conversion Invariant
+
+MI300X hardware FP8 uses **`E4M3FNUZ`** (exponent bias **8**, `0x80` encodes `NaN`, no negative zero `-0.0`), whereas Hugging Face checkpoints commonly store **`E4M3FN`** (exponent bias **7**). Always apply the explicit format and scale conversion invariant when loading or exporting FP8 tensors between `E4M3FN` checkpoints and native `gfx942` `E4M3FNUZ` kernels (bias adjustment and `0x80` / `-0.0` handling).
+
+## Google Cloud TPU v6e (Trillium) — Multi-Step Decode Burst & Q4 Streaming Wall
+
+Dispatching single-step decode kernels from the host hides the memory roof behind host launch overhead. Grouping **`k=16`** consecutive decode steps into a multi-step decode burst eliminates the host dispatch gap down to **0.001 ms**, exposing the true **`1,085 GB/s`** Q4 DRAM streaming wall (**3.68 ms** per step for an 8B model with `g64` group quantization).
