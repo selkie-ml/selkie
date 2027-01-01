@@ -308,7 +308,10 @@ class ContractionSpec:
         self.__init__(*state)  # Older serialized specs end at approx_firewall.
 
     def validate_schedule(self, schedule: ContractionSchedule, *, order: OrderPolicy | None = None,
-                          arch: str | None = None, atom_mnk: tuple[int, int, int] | None = None) -> None:
+                          arch: str | None = None, atom_mnk: tuple[int, int, int] | None = None,
+                          functor_verified: bool = False) -> None:
+        if (self.prologue_digest or self.epilogue_digest) and not functor_verified:
+            raise ValueError("unregistered_functor")
         self._validate_arithmetic(schedule, order, arch, atom_mnk)
         if schedule.dispatch_rejection:
             raise ValueError(schedule.dispatch_rejection)
@@ -610,6 +613,8 @@ def reference_contract(spec: ContractionSpec, x, w, *, schedule: ContractionSche
     for the output fence. All epilogues run once after the split merge, including
     stage1 argmax, which returns FP32 maxima and global int32 indices per tile.
     """
+    if spec.prologue_digest or spec.epilogue_digest:
+        raise ValueError("unsupported_functor_reference")
     spec._validate_arithmetic(schedule)
     x = _operand("x", x, (spec.m, spec.k))
     w = _operand("w", w, (spec.n, spec.k))

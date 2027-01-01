@@ -59,7 +59,8 @@ def test_split_k_and_numeric_firewall():
         unfenced = replace(SPEC, epilogue_op=op, pre_quant_fence=False)
         assert check(unfenced, TILE, order=OrderPolicy.BOUNDED) == "numeric_fence"
         assert check(unfenced, TILE, approx_firewall=False, order=OrderPolicy.EXACT) == "numeric_fence"
-        assert check(unfenced, TILE, approx_firewall=False, order=OrderPolicy.ORDERED) is None
+        assert check(unfenced, TILE, approx_firewall=False, order=OrderPolicy.ORDERED) == "numeric_fence"
+        assert check(unfenced, TILE, approx_firewall=False, order=OrderPolicy.BOUNDED) is None
         with pytest.raises(ValueError, match="numeric_fence"):
             w.build_wave50_program_spec(unfenced, TILE)
 
@@ -229,39 +230,17 @@ def test_coissue_cost(fp16, phi):
     assert cost.net_savings_us == pytest.approx(14 + 3 - (1 - phi)*10 - .25)
 
 
-def test_package_a_duck_typed_nodes(monkeypatch):
-    def node(op, args=(), **attrs):
-        return SimpleNamespace(op=SimpleNamespace(value=op), args=args, **attrs)
-
-    pro = SimpleNamespace(nodes=(node("gather", coord="row", top_k=4),))
-    quant = node("warp_quant", (0,), dtype="fp8_e4m3fn", group_size=64, pre_quant_fence=True)
-    epi = SimpleNamespace(nodes=(node("acc", coord="col"), quant))
-    spec = w.spec_from_functor(pro, epi, m=16, n=256, k=128)
-    assert spec.quant_format == "fp8_e4m3fn" and spec.group_size == 64 and spec.pre_quant_fence
-    assert spec.prologue[0].coord == "row" and spec.epilogue[0].coord == "col"
-    assert spec.epilogue[1].args == (0,) and spec.epilogue[1].dtype == "fp8_e4m3fn"
-    assert spec.top_k == 4 and (spec.m, spec.n, spec.k) == (16, 256, 128)
-    assert w.check_wave50_metal4_legality(spec, TILE) is None
-    epi = SimpleNamespace(nodes=(node("bias"), node("dual_swiglu", (1, 0)), node("residual", (0,)),
-                                 node("rmsnorm", (0,), dtype="fp32"), node("scatter", (0,),
-                                 scatter_mode="atomic_f32_twopass")))
-    spec = w.spec_from_functor(pro, epi)
-    assert spec.has_bias and spec.has_residual and spec.epilogue_op == 5 and spec.out_dtype == "f32"
-    assert spec.epilogue[1].args == (1, 0)
-    assert w.check_wave50_metal4_legality(spec, TILE) == "atomic_scatter_forbidden"
+def test_package_a_requires_validated_dags(monkeypatch):
+    fake = SimpleNamespace(nodes=(SimpleNamespace(op="gather"),))
+    with pytest.raises(ValueError, match="invalid_functor_dag"):
+        w.spec_from_functor(fake, None)
+    with pytest.raises(ValueError, match="bad_functor"):
+        w.build_wave50_program_spec(replace(QUANT, prologue=fake.nodes), TILE)
     name = "selkie.lower.contraction_functor"
     monkeypatch.setitem(sys.modules, name, None)
     assert w.load_contraction_functor() is None
-    monkeypatch.setitem(sys.modules, name, epi)
-    assert w.load_contraction_functor() is epi
-    # Negative regression test: reject composed SwiGLU/RMS/bias/residual + quant instead of dropping ops.
-    for composed_op in ("dual_swiglu", "rmsnorm", "bias", "residual_add", "linear_comb"):
-        composed = SimpleNamespace(nodes=(node(composed_op), quant))
-        with pytest.raises(ValueError, match="unsupported_composed_epilogue"):
-            w.spec_from_functor(pro, composed, m=16, n=256, k=128)
-    bad_spec = replace(QUANT, epilogue=(w._FunctorNode("dual_swiglu", (), "mn", "f32"),))
-    with pytest.raises(ValueError, match="unsupported_composed_epilogue"):
-        w.build_wave50_program_spec(bad_spec, TILE)
+    monkeypatch.setitem(sys.modules, name, fake)
+    assert w.load_contraction_functor() is fake
 
 
 @pytest.mark.parametrize("op", range(6))

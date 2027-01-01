@@ -9,6 +9,7 @@ import re
 import struct
 import subprocess
 import tempfile
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -33,13 +34,8 @@ _QUANT_OPS = (EPILOGUE_WARP_QUANT_INT8, EPILOGUE_WARP_QUANT_FP8)
 _SCOPE_ERROR = "G4c_MPP_EXECUTION_SCOPE"
 
 
-@dataclass(frozen=True, slots=True)
-class _FunctorNode:
-    """Retain Package A operand numbering and coordinates across the lazy boundary."""
-    op: str
-    args: tuple[int, ...]
-    coord: str
-    dtype: str
+if TYPE_CHECKING:
+    from ...lower.contraction_functor import FunctorNode
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,8 +58,10 @@ class Wave50CoissueSpec:
     split_tiles: int = 1
     alpha: float = 1.0
     eps: float = 1e-6
-    prologue: tuple[_FunctorNode, ...] = ()
-    epilogue: tuple[_FunctorNode, ...] = ()
+    prologue: tuple[FunctorNode, ...] = ()
+    epilogue: tuple[FunctorNode, ...] = ()
+    prologue_digest: str = ""
+    epilogue_digest: str = ""
 
     @property
     def quant_format(self) -> str | None:
@@ -123,47 +121,89 @@ def _tag(value):
     return str(getattr(value, "value", value)).lower()
 
 
-def spec_from_functor(pro_dag, epi_dag, **overrides) -> Wave50CoissueSpec:
-    """Recognize the supported functors without rewriting their relative operand indices."""
-    def mirror(node):
-        return _FunctorNode(_tag(node.op), tuple(getattr(node, "args", ())),
-                            _tag(getattr(node, "coord", "")), _tag(getattr(node, "dtype", "")))
+def _scatter_error(pkg, mode, top_k, m, n):
+    reason = pkg.check_scatter_legality(mode, target_arch="apple10", t=m, n=n, top_k=top_k,
+                                        b_atomic=2 if mode == "atomic_bf162" else 4, l2_bytes=0)
+    # Even fixed-rank gather requires dispatch buffers absent from this dense kernel.
+    return "atomic_scatter_forbidden" if reason and "atomic" in mode else "scatter"
 
-    pro = tuple(getattr(pro_dag, "nodes", ()))
-    epi = tuple(getattr(epi_dag, "nodes", ()))
-    epilogue = tuple(map(mirror, epi))
-    quant = next((node for node in reversed(epi) if "quant" in _tag(node.op)
-                  and "dequant" not in _tag(node.op)), None)
-    ops = [node.op for node in epilogue]
-    residual = any("residual" in node.op or node.coord == "residual" for node in epilogue)
-    has_bias = any("bias" in node.op or node.coord == "bias" for node in epilogue)
-    has_swiglu = any("swiglu" in op or "silu" in op for op in ops)
-    has_rms = any("rms" in op for op in ops)
-    if quant is not None:
-        if has_swiglu or has_rms or has_bias or residual or any("linear_comb" in op for op in ops):
+
+def _functor_fields(pkg, pro_dag, epi_dag, m, n):
+    """Match the dense kernel's operand order, including bias before SwiGLU."""
+    pro = pro_dag.nodes if pro_dag else ()
+    epi = epi_dag.nodes if epi_dag else ()
+    if any(node.op == "FULL_K_REDUCE" for node in pro):
+        raise ValueError("full_k")
+    if pro and (len(pro) != 1 or pro[0].op != "INPUT" or pro[0].coord != "MK"
+                or pro[0].role not in ("x", "lhs") or pro[0].dtype != "bf16"):
+        raise ValueError("unsupported_prologue")
+    if epi and epi[-1].op == "SCATTER_ADD":
+        raise ValueError(_scatter_error(pkg, epi[-1].scatter_mode, epi[-1].top_k, m, n))
+    values = []
+    op = EPILOGUE_LINEAR_COMB
+    bias = residual = False
+    quant = None
+    for node in epi:
+        args = tuple(values[-1 - d] for d in node.args)
+        if node.op == "INPUT":
+            role = "acc" if node.role == "gate" else node.role
+            if role == "residual":
+                valid = node.coord == "MN" and node.dtype == "bf16"
+            else:
+                valid = (role in ("acc", "up", "bias") and node.dtype in ("f32", "fp32")
+                         and node.coord == ("N" if role == "bias" else "MN"))
+            if not valid:
+                raise ValueError("unsupported_operand")
+            values.append(role)
+        elif node.op == "DUAL_SWIGLU" and args in (("acc", "up"), ("biased", "up")):
+            if node.fence not in ("", "expf", "strict_expf", "fp32_expf"):
+                raise ValueError("numeric_fence")
+            op = EPILOGUE_DUAL_SWIGLU
+            values.append("dual")
+        elif node.op == "LINEAR_COMB":
+            if node.fence:
+                raise ValueError("numeric_fence")
+            if args == ("dual", "residual") and node.act in ("", "rmsnorm"):
+                residual = True
+                op = EPILOGUE_SWIGLU_RESIDUAL_RMSNORM if node.act else EPILOGUE_SWIGLU_RESIDUAL
+                values.append("result")
+            elif not node.act and args in (("acc",), ("acc", "bias"), ("acc", "residual"),
+                                           ("acc", "bias", "residual")):
+                bias, residual = "bias" in args, "residual" in args
+                values.append("biased" if bias and not residual else "result")
+            else:
+                raise ValueError("unsupported_composed_epilogue")
+        elif node.op == "QUANT_INT8_TILE" and args == ("acc",):
+            if node.dtype == "e4m3fnuz":
+                raise ValueError("unsupported_quant_format")
+            if node.fence not in ("", "rne", "fdiv.rn.f32", "pre_quant_rne_fdiv_rn", "fdiv_rn"):
+                raise ValueError("numeric_fence")
+            quant = node
+            op = EPILOGUE_WARP_QUANT_FP8 if node.dtype in ("fp8", "e4m3fn") else EPILOGUE_WARP_QUANT_INT8
+            values.append("result")
+        else:
             raise ValueError("unsupported_composed_epilogue")
-        fmt = _tag(quant.op) + _tag(getattr(quant, "dtype", ""))
-        op = EPILOGUE_WARP_QUANT_FP8 if "fp8" in fmt or "e4m3" in fmt else EPILOGUE_WARP_QUANT_INT8
-    elif has_rms:
-        op = EPILOGUE_SWIGLU_RESIDUAL_RMSNORM
-    elif has_swiglu:
-        op = EPILOGUE_SWIGLU_RESIDUAL if residual else EPILOGUE_DUAL_SWIGLU
-    else:
-        op = EPILOGUE_LINEAR_COMB
-    metadata = (*pro, *epi, pro_dag, epi_dag)
-    modes = [_tag(getattr(node, "scatter_mode", "none")) for node in metadata]
-    modes = [mode for mode in modes if mode != "none"]
-    scatter = next((mode for mode in modes if "atomic" in mode), modes[-1] if modes else "none")
-    dtype = next((node.dtype for node in reversed(epilogue) if node.dtype not in ("", "none")), "")
-    group = getattr(quant, "group_size", None)
-    spec = Wave50CoissueSpec(
-        prologue=tuple(map(mirror, pro)), epilogue=epilogue, epilogue_op=op, has_residual=residual,
-        has_bias=has_bias,
-        scatter_mode=scatter, top_k=max(getattr(node, "top_k", None) or 1 for node in metadata),
-        group_size=getattr(epi_dag, "group_size", 32) if group is None else group,
-        pre_quant_fence=getattr(quant, "pre_quant_fence", getattr(epi_dag, "pre_quant_fence", False)),
-        out_dtype="f32" if dtype in ("float32", "fp32", "f32") else "bf16")
-    return replace(spec, **overrides)
+    if values and values[-1] in ("bias", "residual", "up"):
+        raise ValueError("unsupported_operand")
+    return dict(prologue=pro, epilogue=epi, epilogue_op=op, has_bias=bias, has_residual=residual,
+                residual_pre_fence=False,
+                prologue_digest=pkg.functor_digest(pro_dag), epilogue_digest=pkg.functor_digest(epi_dag),
+                group_size=quant.group_size if quant else 32, scatter_mode="none", top_k=1,
+                pre_quant_fence=quant.pre_quant_fence if quant else True,
+                out_dtype="f32" if epi and not quant else "bf16")
+
+
+def spec_from_functor(pro_dag, epi_dag, **overrides) -> Wave50CoissueSpec:
+    """Bind immutable Package A nodes so legality can recheck the complete DAG."""
+    pkg = load_contraction_functor()
+    if (pkg is None or (pro_dag is not None and not isinstance(pro_dag, pkg.PrologueDAG))
+            or (epi_dag is not None and not isinstance(epi_dag, pkg.EpilogueDAG))):
+        raise ValueError("invalid_functor_dag")
+    spec = Wave50CoissueSpec(**overrides)
+    bound = _functor_fields(pkg, pro_dag, epi_dag, spec.m, spec.n)
+    if any(key in overrides and overrides[key] != value for key, value in bound.items()):
+        raise ValueError("functor DAG digest mismatch")
+    return replace(spec, **bound)
 
 
 def check_pso_reflection(pso_info: dict, *, launched_threads: int, dynamic_tg_bytes: int = 0,
@@ -191,13 +231,28 @@ def check_wave50_metal4_legality(spec: Wave50CoissueSpec, tile: Wave50TileConfig
                                  report: Metal4ResourceReport | None = None,
                                  order: OrderPolicy | None = None, approx_firewall: bool = True,
                                  split_k: int = 1, require_resource_evidence: bool = False) -> str | None:
-    if "atomic" in _tag(spec.scatter_mode):
-        return "atomic_scatter_forbidden"
-    for scope in (spec.execution_scope, tile.execution_scope):
-        if _tag(scope) not in ("uniform", "execution_simdgroup"):
+    pkg = load_contraction_functor()
+    if pkg is None:
+        return "missing_contraction_functor"
+    loose = not approx_firewall and order == OrderPolicy.BOUNDED
+    if not spec.strict_math and not loose:
+        return "numeric_fence"
+    if spec.prologue or spec.epilogue or spec.prologue_digest or spec.epilogue_digest:
+        try:
+            pro = pkg.PrologueDAG(spec.prologue) if spec.prologue else None
+            epi = pkg.EpilogueDAG(spec.epilogue) if spec.epilogue else None
+            bound = _functor_fields(pkg, pro, epi, spec.m, spec.n)
+        except ValueError as exc:
+            return str(exc)
+        if any(getattr(spec, key) != value for key, value in bound.items()):
+            return "digest_mismatch"
+    if spec.epilogue_op in _QUANT_OPS and (spec.has_bias or spec.has_residual):
+        return "unsupported_composed_epilogue"
+    if _tag(spec.scatter_mode) != "none":
+        return _scatter_error(pkg, _tag(spec.scatter_mode), spec.top_k, spec.m, spec.n)
+    for scope, m, n in ((spec.execution_scope, spec.m, spec.n), (tile.execution_scope, tile.bm, tile.bn)):
+        if pkg.check_mpp_execution_scope("apple10", scope, m, n):
             return _SCOPE_ERROR
-    if (tile.bm % 16 and tile.bn % 16) or (spec.m % 16 and spec.n % 16):
-        return _SCOPE_ERROR
     if (min(tile.static_tg_bytes, tile.dynamic_tg_bytes, tile.tg_mem_bytes) < 0 or
             max(tile.tg_mem_bytes, tile.static_tg_bytes + tile.dynamic_tg_bytes) > APPLE10_MAX_TG_BYTES):
         return "threadgroup_cap_exceeded"
@@ -205,11 +260,12 @@ def check_wave50_metal4_legality(spec: Wave50CoissueSpec, tile: Wave50TileConfig
         return "split_k_terminal_fusion"
     if spec.epilogue_op in _QUANT_OPS:
         g = spec.group_size
-        if (type(g) is not int or g not in SUPPORTED_QUANT_GROUPS or tile.bn % g
-                or spec.n % g or g > tile.bn_per_simdgroup):
+        reason = pkg.check_quant_legality(g, bn=tile.bn, n=spec.n, pre_quant_fence=spec.pre_quant_fence,
+                                          loose=loose)
+        if reason:
+            return reason
+        if tile.bn_per_simdgroup <= 0 or tile.bn_per_simdgroup % g:
             return "quant_group"
-        if (approx_firewall or _tag(order) == OrderPolicy.EXACT.value) and not spec.pre_quant_fence:
-            return "numeric_fence"
     if report is None:
         return "missing_resource_evidence" if require_resource_evidence else None
     return check_pso_reflection(asdict(report), launched_threads=tile.threads,
@@ -222,16 +278,34 @@ def validate_msl_legality(source: str) -> None:
     code = re.sub(r"//[^\n]*", "", source)
     if re.search(r"\bexecution_simdgroups\s*<", code):
         raise ValueError(_SCOPE_ERROR)
-    # Retain the predicate through nested blocks, including an unbraced first statement.
-    for branch in re.finditer(r"\bif\s*\(\s*(?:sg|simdgroup)\w*[^)]*\)\s*", code):
+    def _scan_stmt(pos):
         depth = 0
-        for match in re.finditer(r"[{};]|\bmatmul2d\s*<|\bgemm_tile\s*\(", code[branch.end():]):
+        for match in re.finditer(r"[{};]|\bmatmul2d\s*<|\bgemm_tile\s*\(", code[pos:]):
             token = match.group()
             if token.startswith(("matmul2d", "gemm_tile")):
                 raise ValueError(_SCOPE_ERROR)
             depth += (token == "{") - (token == "}")
             if depth <= 0:
+                return pos + match.end()
+        return len(code)
+
+    # Retain the predicate through nested blocks, unbraced statements, and else branches.
+    for branch in re.finditer(r"\bif\s*\(", code):
+        depth = 1
+        for end in range(branch.end(), len(code)):
+            depth += (code[end] == "(") - (code[end] == ")")
+            if not depth:
                 break
+        else:
+            raise ValueError(_SCOPE_ERROR)
+        if not re.search(r"\b(?:sg|simdgroup)\w*\b", code[branch.end():end]):
+            continue
+        pos = _scan_stmt(end + 1)
+        while True:
+            else_match = re.match(r"\s*else\b", code[pos:])
+            if not else_match:
+                break
+            pos = _scan_stmt(pos + else_match.end())
     parts = re.split(r"//\s*(BEGIN|END)_SIMD_XOR_QUANT\b", source)
     inside = False
     for marker, block in zip(parts[1::2], parts[2::2]):
@@ -721,10 +795,6 @@ def build_wave50_program_spec(config_or_params, tile: Wave50TileConfig | None = 
     if spec.epilogue_op not in range(6) or spec.out_dtype not in ("bf16", "f32", "fp32"):
         raise ValueError("unsupported epilogue or output dtype")
     quant = spec.epilogue_op in _QUANT_OPS
-    if quant and (spec.has_bias or spec.has_residual or any(
-            any(tok in node.op for tok in ("swiglu", "silu", "rms", "bias", "residual", "linear_comb"))
-            for node in spec.epilogue)):
-        raise ValueError("unsupported_composed_epilogue")
     dual = not quant and spec.epilogue_op != EPILOGUE_LINEAR_COMB
     norm = spec.epilogue_op == EPILOGUE_SWIGLU_RESIDUAL_RMSNORM
     out_f32 = spec.out_dtype != "bf16"

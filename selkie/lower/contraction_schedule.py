@@ -342,6 +342,8 @@ class RegisteredImplementation:
     atom_tag: str
     atom_mnk: tuple[int, int, int] | None = None
     coissue_overlap_frac: float = 0.
+    pro: PrologueDAG | None = None
+    epi: EpilogueDAG | None = None
 
     def __post_init__(self):
         if (not isinstance(self.candidate, ScheduleCandidate) or not _valid_id(self.spec_digest)
@@ -535,7 +537,7 @@ _SLOT_OPS = {
 
 
 def _check_slots(spec, s, pro, epi, *, registered=False):
-    """Envelope registration has spec hashes but need not retain the DAG objects."""
+    """Check slot indices and operations against the actual hashed phase."""
     if ((pro is not None and not isinstance(pro, PrologueDAG))
             or (epi is not None and not isinstance(epi, EpilogueDAG))):
         return "digest_mismatch"
@@ -547,12 +549,11 @@ def _check_slots(spec, s, pro, epi, *, registered=False):
         (spec.epilogue_digest, s.epilogue_ops, epi, EpilogueSlot),
     ):
         digest = functor_digest(dag)
-        if registered and dag is None:
-            digest = expected
         if expected and not entries:
             return "digest_mismatch"
         if (registered or expected) and digest != expected:
             return "digest_mismatch"
+        seen_terminal = False
         for entry in entries:
             if not digest and not entry.lstrip().startswith("["):
                 continue  # Legacy registered operation name.
@@ -563,12 +564,14 @@ def _check_slots(spec, s, pro, epi, *, registered=False):
                 return "digest_mismatch"
             if actual != digest or (dag is not None and index >= len(dag.nodes)):
                 return "digest_mismatch"
+            if dag is not None and index == len(dag.nodes) - 1:
+                seen_terminal = True
             if split and slots is EpilogueSlot and slot != EpilogueSlot.PartialF32Store:
                 return "split_k_epilogue"
             if (skeleton == MainloopSkeleton.SplitK_Stage1) != split:
                 return "digest_mismatch"
             if slot == EpilogueSlot.PartialF32Store:
-                if not split:
+                if not split or index != len(dag.nodes) - 1:
                     return "digest_mismatch"
                 continue  # The referenced terminal operation runs in the reducer.
             if dag is not None:
@@ -578,14 +581,19 @@ def _check_slots(spec, s, pro, epi, *, registered=False):
                 if op == FunctorOpKind.DUAL_SWIGLU and skeleton not in (
                         MainloopSkeleton.DualAcc_PairedRHS, MainloopSkeleton.AsyncCoissue):
                     return "digest_mismatch"
+        if (registered or expected) and expected and dag is not None and not seen_terminal:
+            return "digest_mismatch"
     return None
 
 
 def verify_registered_functor_digests(spec: ContractionSpec, reg: RegisteredImplementation,
                                       pro=None, epi=None) -> str | None:
-    if reg.spec_digest != spec.digest():
+    if (reg.spec_digest != spec.digest()
+            or pro is not None and reg.pro is not None and pro != reg.pro
+            or epi is not None and reg.epi is not None and epi != reg.epi):
         return "digest_mismatch"
-    return _check_slots(spec, reg.candidate.schedule, pro, epi, registered=True)
+    return _check_slots(spec, reg.candidate.schedule, reg.pro if pro is None else pro,
+                        reg.epi if epi is None else epi, registered=True)
 
 
 def _dual_count(spec, epi):
@@ -674,7 +682,7 @@ def check_functor_admissibility(
     if s.dispatch_family not in target.eligible_families:
         return "ineligible_family"
     try:
-        spec.validate_schedule(s, order=order, arch=target.arch)
+        spec.validate_schedule(s, order=order, arch=target.arch, functor_verified=True)
     except ValueError as exc:
         return str(exc)
     warps_m = s.waves_tg if warps_m is None else warps_m
@@ -682,6 +690,8 @@ def check_functor_admissibility(
     if not _valid_warp_count(s, warps_m, warps_n):
         return "warp_split"
     dual = _dual_count(spec, epi)
+    if dual == 2 and epi and any(node.op == FunctorOpKind.QUANT_INT8_TILE for node in epi.nodes):
+        return "unsupported_composed_epilogue"
     res, reason = _functor_resources(spec, s, target, dual, report)
     if reason:
         return reason
@@ -995,6 +1005,11 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
             reason = "digest_mismatch"
         else:
             reason = verify_registered_functor_digests(spec, registered) or reason
+            if fused and not reason:
+                reason = check_functor_admissibility(
+                    spec, s, target, pro=registered.pro, epi=registered.epi,
+                    order=OrderPolicy.EXACT if strict else OrderPolicy.BOUNDED,
+                    report=report) or reason
     plan = candidate.pipeline_plan
     if plan is not None:
         numerics_id = numerics_id or spec.digest()
@@ -1272,6 +1287,9 @@ def _cache_payload(obj):
         data = dict(items)
         if data.get("tmem_cols") == 0:
             del data["tmem_cols"]
+        for phase in ("pro", "epi"):
+            if data.get(phase) is None:
+                data.pop(phase, None)
         return data
 
     return asdict(obj, dict_factory=fields)
@@ -1748,7 +1766,8 @@ def _envelope_point(spec, target, roofline, candidates, receipts, split_overlay,
         if reports:
             c = replace(c, compiler_report=reports.pop())
         try:
-            spec.validate_schedule(c.schedule, arch=target.arch,
+            # _estimate checks registration and slot identity before accepting a candidate.
+            spec.validate_schedule(c.schedule, arch=target.arch, functor_verified=registration is not None,
                                    atom_mnk=registration.atom_mnk if registration else None)
         except ValueError as exc:
             rejected[key] = str(exc)

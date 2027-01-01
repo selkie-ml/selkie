@@ -563,7 +563,7 @@ def test_split_k_and_registered_digests():
     assert check(spec, wrong, L4, epi=epi) == "digest_mismatch"
     for s, reason in ((wrong, "digest_mismatch"), (good, None)):
         candidate = cs.ScheduleCandidate(s, implementation_id="kernel")
-        reg = cs.RegisteredImplementation(L4.name, spec.digest(), candidate, "m16n8")
+        reg = cs.RegisteredImplementation(L4.name, spec.digest(), candidate, "m16n8", epi=epi)
         assert cs.verify_registered_functor_digests(spec, reg) == reason
         assert cs.verify_registered_functor_digests(spec, reg, epi=quant(64)) == "digest_mismatch"
         assert cs.verify_registered_functor_digests(SPEC, reg) == "digest_mismatch"
@@ -574,6 +574,7 @@ def test_registered_cache_identity_and_envelope():
     candidate = cs.ScheduleCandidate(BASE, implementation_id="legacy", compiler_report=report)
     legacy = cs.RegisteredImplementation(L4.name, SPEC.digest(), candidate, "m16n8")
     old = asdict(legacy)
+    del old["pro"], old["epi"]
     del old["candidate"]["compiler_report"]["tmem_cols"]
     target = replace(L4, registered_implementations=(legacy,))
     key, payload = cs.build_cache_key(SPEC, target)
@@ -587,7 +588,7 @@ def test_registered_cache_identity_and_envelope():
         ops = (f.encode_fused_slot(SINGLE, WARP, 1, quant(group).digest()),)
         choices.append(replace(candidate, schedule=replace(BASE, epilogue_ops=ops),
                                implementation_id=f"quant{group}"))
-    regs = tuple(cs.RegisteredImplementation(L4.name, spec.digest(), c, "m16n8") for c in choices)
+    regs = tuple(cs.RegisteredImplementation(L4.name, spec.digest(), c, "m16n8", epi=quant()) for c in choices)
     target = replace(L4, registered_implementations=regs)
     plain = cs.ScheduleCandidate(BASE)
     point = cs._envelope_point(spec, target, cs.RooflineParams(270., 108., 1e6), [*choices, plain], (),

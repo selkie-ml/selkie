@@ -272,7 +272,7 @@ def check_scatter_legality(mode: ScatterMode | str, *, target_arch: str, is_tpu:
     if (not loose or is_tpu or any(tag in arch for tag in ("apple", "metal", "tpu"))
             or l2_bytes <= 0 or t * n * b_atomic > .65 * l2_bytes):
         return "scatter"
-    if mode == ScatterMode.ATOMIC_BF162 and arch in ("sm90", "sm90a", "sm103", "sm103a", "gfx942"):
+    if mode == ScatterMode.ATOMIC_BF162 and n % 2 == 0 and arch in ("sm90", "sm90a", "sm103", "sm103a", "gfx942"):
         return None
     if mode == ScatterMode.ATOMIC_F32_TWOPASS and top_k >= 4:
         return None

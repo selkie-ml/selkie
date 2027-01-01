@@ -64,7 +64,7 @@ def _spec():
 def test_lazy_package_and_registrations():
     name = "selkie.lower.contraction_functor"
     pkg = wave.try_load_contraction_functor()
-    assert pkg is None or pkg.__name__ == name
+    assert pkg.__name__ == name
     spec = _spec()
     with patch.dict(sys.modules, {name: None}):
         assert wave.try_load_contraction_functor() is None
@@ -76,14 +76,14 @@ def test_lazy_package_and_registrations():
     for report in (_report(num_regs=129), _report(spill_bytes=8), _report(local_size_bytes=4),
                    _report(symbol="tc_plain_128x64"), _report(active_blocks_per_sm=1)):
         assert not wave.build_wave50_registrations(spec, arch="sm_89", resources=[report])
-    fake = SimpleNamespace(dag_digest=lambda d: d["digest"])
-    with patch.dict(sys.modules, {name: fake}):
-        assert wave.try_load_contraction_functor() is fake
-        args = dict(arch="sm_89", resources={"pair": _report()}, dag={"digest": "a"*64})
-        with pytest.raises(ValueError, match="digest"):
-            wave.build_wave50_registrations(spec, dag_digest="b"*64, **args)
-        reg, = wave.build_wave50_registrations(spec, dag_digest="a"*64, **args)
-        assert reg.candidate.atom_digest == "a"*64
+    acc = pkg.FunctorNode("INPUT", (), "MN", "f32", role="acc")
+    dag = pkg.EpilogueDAG((acc, replace(acc, role="up"), pkg.FunctorNode("DUAL_SWIGLU", (1, 0), "MN", "f32")))
+    spec = replace(spec, epilogue_digest=pkg.functor_digest(dag))
+    args = dict(arch="sm_89", resources={"pair": _report()}, dag=dag)
+    with pytest.raises(ValueError, match="digest"):
+        wave.build_wave50_registrations(spec, dag_digest="b"*64, **args)
+    reg, = wave.build_wave50_registrations(spec, dag_digest=dag.digest(), **args)
+    assert reg.candidate.atom_digest == dag.digest()
 
 
 def test_pair_gates():
@@ -137,8 +137,8 @@ def test_scatter(arch):
     else:
         assert mode(out_dtype="fp16") == "atomic_f32_twopass"
         assert mode(k=3, out_dtype="fp16") == exact
-        assert mode() == (exact if arch == "sm_89" else "atomic_bf162")
-        assert mode(t=4096) == (exact if arch == "sm_89" else "atomic_bf162")
+        assert mode() == (exact if arch in ("sm_89", "sm_100") else "atomic_bf162")
+        assert mode(t=4096) == (exact if arch in ("sm_89", "sm_100") else "atomic_bf162")
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -379,7 +379,8 @@ def test_review_fixes_odd_n_and_nonfinite_quant():
     assert wave.select_moe_scatter_mode(
         16, 128, 8, arch="sm_89", l2_bytes=48 << 20, order="BOUNDED",
         approx_firewall=False, out_dtype="fp16") == "atomic_f32_twopass"
-    assert int(wave.int8_quant_rne(np.float32(np.inf), np.float32(np.inf))) == 0
+    with np.errstate(invalid="raise"):
+        assert int(wave.int8_quant_rne(np.float32(np.inf), np.float32(np.inf))) == 0
 
 
 def test_episode_opt_in():

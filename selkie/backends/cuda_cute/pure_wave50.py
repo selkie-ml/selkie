@@ -111,11 +111,14 @@ def check_pair_tile_admissible(bm, bn, *, arch, dyn_smem_bytes, num_regs=0,
 
 
 def check_warp_quant_admissible(bn, n, group_size):
-    if group_size not in QUANT_GROUP_SIZES:
+    if type(group_size) is not int or group_size not in QUANT_GROUP_SIZES:
         return False, "unsupported_group_size"
     if bn != 128:
         return False, "requires_bn128"
-    if n <= 0 or bn % group_size or n % group_size:
+    pkg = try_load_contraction_functor()
+    if pkg is None:
+        return False, "missing_contraction_functor"
+    if pkg.check_quant_legality(group_size, bn=bn, n=n, warps_m=4, warps_n=1):
         return False, "partial_group"
     return True, ""
 
@@ -136,19 +139,19 @@ def select_scale_affine_mode(m, *, fanout=1, approx_firewall=True, n_ctas_n=1,
     return "hoisted_rms_apply"
 
 
-_BF162_ARCHES = ("sm_90", "sm_90a", "sm_100", "sm_103", "sm_103a")
+_BF162_ARCHES = ("sm_90", "sm_90a", "sm_103", "sm_103a")
 
 
 def select_moe_scatter_mode(t, n, k_top, *, arch="sm_89", l2_bytes=0, order="EXACT",
                             approx_firewall=True, out_dtype="bf16"):
-    if n % 2 == 0 and getattr(order, "name", order) == "BOUNDED" and not approx_firewall and l2_bytes > 0:
-        budget = SCATTER_L2_FRACTION * l2_bytes
-        if arch in _BF162_ARCHES and out_dtype == "bf16" and t * n * 2 <= budget:
-            return "atomic_bf162"
-        if (k_top >= 4 and out_dtype in ("fp16", "f16")
-                and arch not in ("apple10", "tpu_v6e", "tpu_v6e_1")
-                and t * n * 4 <= budget):
-            return "atomic_f32_twopass"
+    pkg = try_load_contraction_functor()
+    if pkg and n % 2 == 0 and arch.startswith("sm") and out_dtype in ("bf16", "fp16", "f16"):
+        bf = out_dtype == "bf16"
+        mode = pkg.ScatterMode.ATOMIC_BF162 if bf else pkg.ScatterMode.ATOMIC_F32_TWOPASS
+        loose = getattr(order, "name", order) == "BOUNDED" and not approx_firewall
+        if pkg.check_scatter_legality(mode, target_arch=arch, loose=loose, t=t, n=n,
+                                      b_atomic=2 if bf else 4, l2_bytes=l2_bytes, top_k=k_top) is None:
+            return mode.value
     return "exclusive_gather"
 
 
@@ -174,55 +177,115 @@ def _eligible(report, arch, bm, bn):
 
 
 def build_wave50_registrations(spec, *, arch, resources, target_name=None,
-                               dag=None, dag_digest=None):
+                               dag=None, dag_digest=None, pro_dag=None):
     """Bind measured dense implementations only to compatible IR contracts.
 
-    Optional Package A DAGs must carry their independently supplied digest.
-    Quantization, affine and scatter require an extended spec to distinguish
-    them from plain GEMM and are never registered as plain contractions.
+    Bind a single phase via dag, or supply pro_dag alongside an epilogue.
+    Quantization and scatter are never registered as plain contractions.
     """
     from selkie.lower.contraction_ir import ContractionSchedule
     from selkie.lower.contraction_schedule import (
         CompilerResourceReport, RegisteredImplementation, ScheduleCandidate,
     )
     pkg = try_load_contraction_functor()
-    if dag is not None or dag_digest is not None:
+    pro_ops = epi_ops = ()
+    epi = None
+    affine = bias = False
+    kind = spec.epilogue.kind.value
+    if (dag is not None or dag_digest is not None or pro_dag is not None
+            or spec.prologue_digest or spec.epilogue_digest):
         if pkg is None or dag is None or not dag_digest:
             raise ValueError("missing functor DAG or digest")
-        digest = pkg.dag_digest(dag) if hasattr(pkg, "dag_digest") else dag.digest()
-        if digest != dag_digest:
+        if isinstance(dag, pkg.PrologueDAG) and pro_dag is None:
+            pro_dag, epi = dag, None
+        else:
+            epi = dag
+        if ((pro_dag is not None and not isinstance(pro_dag, pkg.PrologueDAG))
+                or (epi is not None and not isinstance(epi, pkg.EpilogueDAG))
+                or pkg.functor_digest(pro_dag) != spec.prologue_digest
+                or pkg.functor_digest(epi) != spec.epilogue_digest
+                or dag_digest != (spec.epilogue_digest if epi else spec.prologue_digest)):
             raise ValueError("functor DAG digest mismatch")
+        skeleton, _ = pkg.resolve_slot_skeleton(pkg.MainloopSkeleton.SingleAcc_Unsplit,
+                                                dual=kind == "dual_swiglu")
+        op = pkg.FunctorOpKind
+        fp32 = ("f32", "fp32")
+        storage = ("fp16", "f16") if spec.lhs_dtype in ("fp16", "f16") else ("bf16",)
+        if pro_dag:
+            terminal = pro_dag.nodes[-1]
+            affine = terminal.op == op.SCALE_AFFINE
+            x = pro_dag.nodes[0]
+            if (x.coord != "MK" or x.role not in ("x", "lhs") or x.dtype not in storage
+                    or terminal.op not in (op.INPUT, op.SCALE_AFFINE)):
+                return []
+            if affine:
+                if (kind != "none" or terminal.fence != "fp16_rne" or terminal.args != (2, 1, 0)
+                        or len(pro_dag.nodes) != 4 or "fp16" not in storage):
+                    return []
+                _, rstd, gamma, _ = pro_dag.nodes
+                if (rstd.role != "rstd" or rstd.dtype not in fp32
+                        or gamma.role != "gamma" or gamma.dtype not in storage):
+                    return []
+            slot = pkg.PrologueSlot.ScaleAffineReg if affine else pkg.PrologueSlot.Identity
+            pro_ops = (pkg.encode_fused_slot(skeleton, slot, len(pro_dag.nodes) - 1, spec.prologue_digest),)
+        if epi:
+            terminal = epi.nodes[-1]
+            inputs = epi.nodes[:-1]
+            if (not inputs or any(node.op != op.INPUT for node in inputs)
+                    or terminal.args != tuple(reversed(range(len(inputs))))
+                    or inputs[0].dtype not in fp32
+                    or terminal.op != {"dual_swiglu": op.DUAL_SWIGLU, "residual": op.LINEAR_COMB}.get(kind)
+                    or terminal.act):
+                return []
+            if kind == "dual_swiglu":
+                if (inputs[0].role not in ("gate", "acc") or inputs[1].role != "up"
+                        or inputs[1].dtype not in fp32 or terminal.fence not in ("", "expf", "strict_expf", "fp32_expf")):
+                    return []
+            else:
+                bias = len(inputs) == 3
+                if (terminal.fence or inputs[0].role != "acc" or inputs[-1].role != "residual"
+                        or inputs[-1].coord != "MN" or inputs[-1].dtype not in storage
+                        or bias and (inputs[1].role != "bias" or inputs[1].dtype not in fp32)):
+                    return []
+            epi_ops = (pkg.encode_fused_slot(skeleton, pkg.EpilogueSlot.LinearComb,
+                                              len(epi.nodes) - 1, spec.epilogue_digest),)
+    expected = {"none": "rf_affine" if affine else "plain", "dual_swiglu": "pair",
+                "residual": "res_acc_bias" if bias else "res_acc"}.get(kind)
+    if not expected:
+        return []
     target = target_name or {"sm_89": "l4_sm89", "sm_103": "b300_full_sm103",
                              "sm_103a": "b300_full_sm103"}.get(arch, arch)
     result = []
     for entry in resources.values() if hasattr(resources, "values") else resources:
         r = Wave50ResourceReport(**entry) if isinstance(entry, dict) else entry
-        match = re.fullmatch(r"(tc103|tc)_(plain|pair|res_acc)_(\d+)x(\d+)", r.symbol)
+        match = re.fullmatch(rf"(tc103|tc)_{expected}_(\d+)x(\d+)", r.symbol)
         if not match:
             continue
         native = match[1] == "tc103"
-        bm, bn = int(match[3]), int(match[4])
+        bm, bn = int(match[2]), int(match[3])
         dtype = "bf16" if native else "fp16"
         supported = ("bf16",) if native else ("fp16", "f16")
-        kind = {"plain": "none", "pair": "dual_swiglu", "res_acc": "residual"}[match[2]]
         if (not _eligible(r, arch, bm, bn) or spec.k % 32
-                or spec.epilogue.kind.value != kind or spec.rhs_layout.codec.value != dtype
+                or spec.rhs_layout.codec.value != dtype
                 or spec.lhs_dtype not in supported or spec.epilogue.out_dtype not in supported
                 or spec.rhs_up_layout and spec.rhs_up_layout != spec.rhs_layout
-                or native and (arch not in ("sm_103", "sm_103a") or spec.m % bm or spec.n % bn)):
+                or native and (expected not in ("plain", "pair") or arch not in ("sm_103", "sm_103a")
+                               or spec.m % bm or spec.n % bn)):
             continue
         atom = (128, bn, 16) if native else (16, 8, 16)
         schedule = ContractionSchedule("NAX_TCGEN05" if native else "MMA_MFMA",
-                                       bm, bn, 32, 1, r.threads // 32)
-        spec.validate_schedule(schedule, arch=arch, atom_mnk=atom)
+                                       bm, bn, 32, 1, r.threads // 32,
+                                       prologue_ops=pro_ops, epilogue_ops=epi_ops)
+        spec.validate_schedule(schedule, arch=arch, atom_mnk=atom, functor_verified=True)
         report = CompilerResourceReport(r.num_regs, r.spill_bytes,
-                                        r.shared_size_bytes + r.dynamic_shared_bytes)
+                                        r.shared_size_bytes + r.dynamic_shared_bytes, tmem_cols=r.tmem_cols)
         # Hardware MMA does not implement the IR's strict CTZ reduction tree.
         candidate = ScheduleCandidate(schedule, implementation_id=r.symbol, is_approximate=True,
                                       variant_tag="wave50", compiler_report=report,
                                       atom_digest=dag_digest or "")
         result.append(RegisteredImplementation(target, spec.digest(), candidate,
-                                               "tcgen05" if native else "m16n8k16", atom))
+                                               "tcgen05" if native else "m16n8k16", atom,
+                                               pro=pro_dag, epi=epi))
     return result
 
 
@@ -309,8 +372,8 @@ def e8m0_to_f32(code):
 
 def int8_quant_rne(v, scale):
     x, s = np.broadcast_arrays(np.asarray(v, np.float32), np.asarray(scale, np.float32))
-    q = np.divide(x, s, out=np.zeros_like(x), where=s != 0)
-    q = np.where(np.isnan(q), np.float32(0), q)
+    valid = (s != 0) & ~np.isnan(x) & ~np.isnan(s) & ~(np.isinf(x) & np.isinf(s))
+    q = np.divide(x, s, out=np.zeros_like(x), where=valid)
     return np.rint(np.clip(q, -127, 127)).astype(np.int8)
 
 
@@ -518,7 +581,7 @@ struct Tile {
     }
 
     template<bool RES, bool FENCE_ACC_BEFORE_RES>
-    DEV void store(H *out, const H *res, int M, int N) {
+    DEV void store(H *out, const H *res, int M, int N, const float *bias=nullptr) {
         #pragma unroll
         for (int r=0; r<R; ++r) {
             #pragma unroll
@@ -532,6 +595,7 @@ struct Tile {
                         if constexpr (P==2) v = strict_silu_mul(v, acc[1][r][j][i]);
                         if constexpr (RES) {
                             if (FENCE_ACC_BEFORE_RES) v = fp<BF>(hp<BF>(v));
+                            if (bias) v += bias[col];
                             v += fp<BF>(res[idx]);
                         }
                         out[idx] = hp<BF>(v);
@@ -662,21 +726,21 @@ DEV void down(const H *x, const H *w, const int *block_expert, const int *block_
             #pragma unroll
             for (int j=0; j<8; ++j) {
                 int col = tile.n + j*8;
-                if (col+1 >= N) continue;
+                if (col >= N) continue;
                 float *v = &tile.acc[0][r][j][2*t];
                 H a = hp<BF>(v[0]), b = hp<BF>(v[1]);
                 float u0 = fp<BF>(a)*rw, u1 = fp<BF>(b)*rw;
                 size_t idx = (size_t)(MODE==0 || MODE==3 ? row : tok)*N + col;
                 if constexpr (MODE==3) {
                     ((H*)out)[idx] = a;
-                    ((H*)out)[idx+1] = b;
+                    if (col+1 < N) ((H*)out)[idx+1] = b;
                 } else if constexpr (MODE==0) {
                     ((float*)out)[idx] = u0;
-                    ((float*)out)[idx+1] = u1;
+                    if (col+1 < N) ((float*)out)[idx+1] = u1;
                 } else if constexpr (MODE==1) {
                     atomicAdd((float*)out+idx, u0);
-                    atomicAdd((float*)out+idx+1, u1);
-                } else {
+                    if (col+1 < N) atomicAdd((float*)out+idx+1, u1);
+                } else if (col+1 < N) {
                     // BF162_ATOMIC
                 }
             }
@@ -882,13 +946,16 @@ def build_cuda_source(*, arch="sm_89", include_sm103_tcgen05=False, include_bf16
     ab, dims = "const H *x, const H *w, ", "int M, int N, int K"
     for bm, bn, threads, ops in (
             (16, 128, 64, ("plain", "rf_affine")),
-            (64, 128, 128, ("plain", "res", "res_acc", "rf_affine", "plain_4x1")),
-            (128, 64, 256, ("plain", "res", "res_acc", "pair"))):
+            (64, 128, 128, ("plain", "res", "res_acc", "res_acc_bias", "rf_affine", "plain_4x1")),
+            (128, 64, 256, ("plain", "res", "res_acc", "res_acc_bias", "pair"))):
         for op in ops:
             pair, rf = op == "pair", op == "rf_affine"
             res = op.startswith("res")
             aux = ("const H *up, " if pair else "const H *res, " if res else
                    "const H *gamma, const float *rs, " if rf else "")
+            bias_arg = ",bias" if op == "res_acc_bias" else ""
+            if bias_arg:
+                aux += "const float *bias, "
             args = ",up" if pair else ",nullptr,gamma,rs" if rf else ""
             sm = ("extern __shared__ H sm[];" if pair else
                   f"__shared__ H sm[{2*(bm+bn)*40}];")
@@ -897,7 +964,7 @@ def build_cuda_source(*, arch="sm_89", include_sm103_tcgen05=False, include_bf16
     {sm}
     Tile<{bm},{bn},{threads},{wn},{1+pair},{int(rf)}> tile{{}};
     tile.run(sm,x,w,blockIdx.y*{bm},M,N,K{args});
-    tile.store<{int(res)},{int(op == 'res')}>(out,{'res' if res else 'nullptr'},M,N);""",
+    tile.store<{int(res)},{int(op == 'res')}>(out,{'res' if res else 'nullptr'},M,N{bias_arg});""",
                  op, threads, 40960 if pair else 0, blocks=2 if pair else None)
 
     quant_args = ab + "U8 *out, void *scales, " + dims
@@ -1273,9 +1340,9 @@ def _moe_ops(gpu, stack, t, top, n, k, layout, x, w, rw, bf=False):
 
     paths = dict(unfused=[down("unfused_incumbent"+suffix, disp), gather("unfused")],
                  exclusive_gather=[down("write_disp"+suffix, disp), gather("combine")])
-    if bf:
+    if bf and n % 2 == 0:
         paths["atomic_bf162"] = [gpu.zero(out, 2*t*n), down("atomic_bf162", out)]
-    else:
+    elif not bf:
         paths["atomic_f32_twopass"] = [
             gpu.zero(disp, 4*t*n), down("atomic_f32", disp),
             gpu.call("cast_f32_to_fp16", _ceil(t*n, 256), disp, out, t*n)]
@@ -1366,6 +1433,11 @@ def _parity(gpu, rows):
                         gpu.poison(out, m*n*2)
                         gpu.call(name, grid, x, w, residual, out, *dims)()
                         check(name, read(), cast(projection+res))
+                    name = f"tc_res_acc_bias_{tile}"
+                    bias = data(n)
+                    gpu.poison(out, m*n*2)
+                    gpu.call(name, grid, x, w, residual, gpu.upload(stack, bias), out, *dims)()
+                    check(name, read(), cast(acc+bias+res))
             if native:
                 continue
             grid = _ceil(n, 128), 1
@@ -1426,7 +1498,7 @@ def _parity(gpu, rows):
     for t in (2, 67):
         for bf in range(1 + gpu.bf162_atomic):
             with ExitStack() as stack:
-                n, k, top, experts = 128, 96, 4, 4
+                n, k, top, experts = 128 if t == 2 else 129, 96, 4, 4
                 layout = _moe_layout(t, top, experts, padded=True)
                 tokens, slots, expert, _ = layout
                 a, w = data(t*top, k), data(experts, n, k)
