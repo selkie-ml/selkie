@@ -739,7 +739,7 @@ void attn_reduce_coop(const float4 *tmp, u64 *y, int splits) {
 // splits>1 (writing natural-log partial records compatible with attn_reduce /
 // attn_reduce_coop).
 template<int Heads, int Waves = 4, int CompensatedTerms = 3, bool Swizzle = false>
-__global__ __launch_bounds__(Waves * 64, 2)
+__global__ __launch_bounds__(Waves * 64)
 void gqa_decode_mfma_bf16(const uint4 *q, const uint4 *kc, const uint4 *vc, u64 *y,
                           float4 *tmp, Context ctx, int splits) {
     static_assert(Heads == 4 || Heads == 8);
