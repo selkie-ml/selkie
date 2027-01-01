@@ -14,6 +14,7 @@ import tempfile
 from types import MappingProxyType
 from typing import Any, Literal
 
+from .learn_math import check_digest, check_version, digest_json
 from .hw_knowledge import (CalibrationPoint, ChainLaw, EngineBinding, EngineLink, EngineSpec,
                            FabricSpec, GatherLaw, HardwareKnowledge, HardwareProfile,
                            M5U_REALIZED_BW_GBS, PlatformKnowledge, PoolLaw, RateEntry,
@@ -1058,6 +1059,44 @@ class SkuFingerprint(_Record):
             norm_device_name = " ".join(key.sku.lower().split())
         return cls(vendor, key.arch.lower(), norm_device_name, key.cores,
                    profile.cache_bytes or 0, driver_major)
+
+
+@dataclass(frozen=True, slots=True)
+class LearnKey(_Record):
+    """Local learning namespace, independent of the v1 overlay SKU ABI."""
+    selkie_version: str
+    sku_fingerprint: str
+    driver_version: str
+    compiler_hash: str
+
+    def __post_init__(self):
+        check_version(self.selkie_version)
+        check_version(self.driver_version)
+        check_digest(self.sku_fingerprint)
+        check_digest(self.compiler_hash)
+
+    @property
+    def digest(self) -> str:
+        return digest_json(self.to_dict())
+
+    @classmethod
+    def from_live(cls, sku: SkuFingerprint, device: DeviceKey, *, selkie_version: str,
+                  driver_version: str, toolchain_digest: str, ram_bytes: int,
+                  topology_digest: str, probe_source_digest: str = "",
+                  estimator_revision: str = "wave49.v1") -> "LearnKey":
+        _positive_int(ram_bytes)
+        check_digest(toolchain_digest)
+        check_digest(topology_digest)
+        if probe_source_digest != "":
+            check_digest(probe_source_digest)
+        check_version(estimator_revision)
+        if device.backend == "synthetic" or device.cores != sku.n_cores:
+            raise ValueError("live device required for learning")
+        geometry = (sku.device_key_sha256, device.backend, device.dies, device.partition,
+                    ram_bytes, topology_digest)
+        compiler = (device.compiler, device.runtime, device.sdk, device.flags, device.abi,
+                    device.probe_rev, toolchain_digest, probe_source_digest, estimator_revision)
+        return cls(selkie_version, digest_json(geometry), driver_version, digest_json(compiler))
 
 
 @dataclass(frozen=True, slots=True)

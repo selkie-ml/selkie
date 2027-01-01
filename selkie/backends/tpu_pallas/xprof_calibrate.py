@@ -11,6 +11,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ...learn_math import check_digest, fit_affine
+
 
 STOCK = dict(bw_read_gbs=1440., peak_mxu_tflops=852.4, tau_launch_us=200.)
 _INT8_RATIO = 1478. / STOCK["peak_mxu_tflops"]
@@ -151,7 +153,12 @@ def predict_us(row, overlay):
     else:
         params = [family[k] for k in ("effective_hbm_gbs", "effective_mxu_tflops", "launch_overhead_us")]
         factor = family["variant_time_factors"].get(row["variant"], 1.)
-    return float(_predict(_work([row]), params)[0] * factor)
+    prediction = float(_predict(_work([row]), params)[0] * factor)
+    if family is not None and "gdn_state_ns" in family:
+        center = [overlay["global_rates"][k] for k in STOCK]
+        state = _predict(_work([row]), center)[0] + family["gdn_state_ns"] * _state_work(row)
+        prediction = max(prediction, float(state))
+    return prediction
 
 
 def _logo_metrics(obs, stock, cv, groups):
@@ -186,6 +193,10 @@ def fit_and_evaluate_logo_cv(records, *, ridge=.05, delta=_DELTA):
     Predictions are in input order. The deployable all-data fit is computed
     last. Undefined ratios are None for strict JSON serialization.
     """
+    return _evaluate(records, ridge, delta, _overlay)
+
+
+def _evaluate(records, ridge, delta, build):
     rows = list(records)
     groups = defaultdict(list)
     for i, row in enumerate(rows):
@@ -208,11 +219,14 @@ def fit_and_evaluate_logo_cv(records, *, ridge=.05, delta=_DELTA):
     folds = {}
     for key, ids in groups.items():
         train = [r for r in rows if r["group_id"] != key]
-        folds[key] = _overlay(train, stock, ridge, delta)
+        folds[key] = build(train, stock, ridge, delta)
         cv[ids] = [predict_us(rows[i], folds[key]) for i in ids]
-    overlay = _overlay(rows, stock, ridge, delta)
+    overlay = build(rows, stock, ridge, delta)
     for name, family in overlay["families"].items():
         subset = [ids for ids in groups.values() if rows[ids[0]]["family"] == name]
+        if not subset:
+            family.update(n_groups=0, n_samples=0, decision="diagnostic")
+            continue
         indices = np.concatenate(subset)
         local = np.split(np.arange(len(indices)), np.cumsum(list(map(len, subset)))[:-1])
         m = _logo_metrics(obs[indices], baseline[indices], cv[indices], local)
@@ -223,3 +237,105 @@ def fit_and_evaluate_logo_cv(records, *, ridge=.05, delta=_DELTA):
                 ridge=ridge, huber_delta=delta,
                 n_groups=len(groups), n_samples=len(rows), folds=folds, stock=STOCK.copy(),
                 baseline_us=baseline.tolist(), cv_us=cv.tolist())
+
+
+_PURE_ROOF_FAMILIES = ("dense_stream", "stream", "pure_mxu_roof")
+_ORGAN_FAMILIES = {"gdn": ("gdn_prefill", "gdn_decode")}
+
+
+def _local_family(rows, center, ridge, delta):
+    work = _work(rows)
+    mem, dot = (work/center[:2]).T
+    pred = _predict(work, center)
+    jac = np.stack((-mem*(mem >= dot), -dot*(dot > mem), np.full_like(dot, center[2])), axis=1)
+    variants = sorted({r["variant"] for r in rows})
+    effects = np.array([[r["variant"] == v for v in variants] for r in rows], float)
+    A = np.column_stack((jac/pred[:, None], effects))
+    y = np.log([1000*r["dev_ms"] for r in rows]/pred)
+    prior = np.r_[np.full(3, max(ridge, 1e-10)), np.ones(len(variants))]
+    hi = np.full(len(prior), 8.)
+    hi[:2] = np.log(1.05)
+    fit = fit_affine(A, y, np.ones(len(rows)), prior, np.full_like(hi, -8.), hi, delta=delta)
+    p = center*np.exp(fit.u[:3])
+    return dict(effective_hbm_gbs=float(p[0]), effective_mxu_tflops=float(p[1]),
+                launch_overhead_us=float(p[2]), variant_time_factors=dict(zip(
+                    variants, np.exp(fit.u[3:]).tolist())), certified=fit.certified)
+
+
+def _state_work(row):
+    # Counts in thousands, so ns per state element gives us. A byte is
+    # the fallback work unit for receipts without an explicit state count.
+    return row.get("state_elements", row["bytes_accessed"])/1000.
+
+
+def _state_cost(rows, center):
+    predictions = _predict(_work(rows), center)
+    costs = [(1000*r["dev_ms"]-p)/_state_work(r) for r, p in zip(rows, predictions) if _state_work(r)]
+    return max(0., float(np.median(costs))) if costs else 0.
+
+
+def _share_gdn(rows, center, families, ridge, delta):
+    """Nested LOGO on the training split only. Transfer one additive VPU cost."""
+    organ = _ORGAN_FAMILIES["gdn"]
+    members = [r for r in rows if r["family"] in organ]
+    groups = sorted({r["group_id"] for r in members})
+    if len(groups) < 2:
+        return
+    changes = defaultdict(list)
+    for g in groups:
+        held = [r for r in members if r["group_id"] == g]
+        train = [r for r in members if r["group_id"] != g]
+        name = held[0]["family"]
+        local = [r for r in train if r["family"] == name]
+        cost = _state_cost(train, center)
+        solo = dict(global_rates=dict(zip(STOCK, center)),
+                    families={name: _local_family(local, center, ridge, delta)} if local else {})
+        before = np.array([predict_us(r, solo) for r in held])
+        # Estimate the remaining state cost after the independent local fit.
+        shared = np.maximum(before, _predict(_work(held), center) +
+                            cost*np.array([_state_work(r) for r in held]))
+        times = np.array([r["dev_ms"] for r in held])
+        changes[name].append((times[shared.argmin()]-times[before.argmin()])/times.min())
+    if any(np.mean(ds) > .002 for ds in changes.values()):
+        return
+    cost = _state_cost(members, center)
+    if cost <= 0:
+        return
+    for name in organ:
+        family = families.setdefault(name, dict(effective_hbm_gbs=float(center[0]),
+                                                effective_mxu_tflops=float(center[1]),
+                                                launch_overhead_us=float(center[2]),
+                                                variant_time_factors={}))
+        family["gdn_state_ns"] = cost
+
+
+def fit_local_logo_cv(records, *, physical_rates=None, physical_digest=None,
+                      ridge=.05, delta=_DELTA, allow_organ_sharing=False):
+    """Offline diagnostic LOGO. Only pure roofs may change the common center."""
+    if physical_digest is not None:
+        check_digest(physical_digest)
+    if physical_rates is not None:
+        physical_rates = np.asarray(physical_rates, float)
+        if (physical_rates.shape != (3,) or not np.isfinite(physical_rates).all()
+                or min(physical_rates) <= 0):
+            raise ValueError("invalid physical center")
+
+    def build(rows, stock, ridge, delta):
+        roofs, partitions = [], defaultdict(list)
+        for row in rows:
+            if row["family"] in _PURE_ROOF_FAMILIES:
+                roofs.append(row)
+            else:
+                partitions[row["family"]].append(row)
+        center = stock if physical_rates is None else physical_rates
+        if roofs and physical_rates is None:
+            center = _fit(roofs, stock, ridge, delta)
+        families = {f: _local_family(subset, center, ridge, delta)
+                    for f, subset in sorted(partitions.items())}
+        if allow_organ_sharing:
+            _share_gdn(rows, center, families, ridge, delta)
+        rates = dict(zip(STOCK, center.tolist()))
+        return dict(global_rates=rates, tier_b_rates=rates, physical_digest=physical_digest,
+                    families=families)
+
+    return _evaluate(records, ridge, delta, build)
