@@ -15,7 +15,7 @@ from threading import Lock
 from time import time_ns
 from weakref import WeakValueDictionary
 
-from .weight_stream import WeightStream
+from .weight_bundle import WeightBundle, read_bundle_header_manifest
 
 try:
     import fcntl
@@ -23,7 +23,7 @@ except ImportError:
     fcntl = None
 
 
-_DOMAIN = b"selkie.repack_cache.v1\0"
+_DOMAIN = b"selkie.repack_cache.v2\0"
 _LOCKS = WeakValueDictionary()
 _PINS = Counter()
 _GUARD = Lock()
@@ -37,18 +37,28 @@ def cache_key(manifest):
     return sha256(_DOMAIN + _canonical(manifest)).hexdigest()
 
 
-def build_manifest(path, *, arch_atom_id, codec, atom_digest, schema_version=1,
-                   packer_version=1, **metadata):
+def build_manifest(path, *, arch_atom_id, codec, atom_digest, schema_version=2,
+                   packer_version=1, gain_norm_version=1, source_format_tag=None,
+                   source_quant_scheme_digest=None, route_kind=None, zero_mode=None,
+                   scale_dtype=None, bias_dtype=None, bundle=None, **metadata):
+    if isinstance(path, WeightBundle):
+        bundle, path = path, path.path
     path = Path(path).resolve()
-    stream = WeightStream(path)
-    stats = stream.shard_stats
-    if path.is_dir():
-        metadata["shards"] = stats
-    return dict(schema_version=schema_version, packer_version=packer_version,
-                realpath=str(path), file_size=sum(size for _, size, _ in stats),
-                mtime_ns=max(mtime for _, _, mtime in stats),
-                safetensors_header_sha256=stream.header_sha256,
-                arch_atom_id=arch_atom_id, codec=codec, atom_digest=atom_digest, **metadata)
+    if bundle is not None and bundle.path != path:
+        raise ValueError("bundle path mismatch")
+    source = bundle.source_manifest() if bundle is not None else read_bundle_header_manifest(path)
+    if not path.is_dir():
+        source.pop("shards")
+        source.pop("shard_headers")
+    if source_format_tag is not None:
+        source["source_format_tag"] = source_format_tag
+    if source_quant_scheme_digest is not None:
+        source["source_quant_scheme_digest"] = source_quant_scheme_digest
+    source.update(schema_version=schema_version, packer_version=packer_version,
+                  gain_norm_version=gain_norm_version, arch_atom_id=arch_atom_id,
+                  codec=codec, atom_digest=atom_digest, route_kind=route_kind,
+                  zero_mode=zero_mode, scale_dtype=scale_dtype, bias_dtype=bias_dtype)
+    return dict(source, **metadata)
 
 
 def _signature(path):

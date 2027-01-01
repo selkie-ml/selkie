@@ -346,6 +346,64 @@ def _q4_float(a):
     return a.astype(np.float32, copy=False)
 
 
+def _affine_inputs(scales, zeros, limit):
+    s, z = np.asarray(scales), np.asarray(zeros)
+    if (s.shape != z.shape or z.dtype.kind not in "iu"
+            or np.any(z < 0) or np.any(z > limit)):
+        raise ValueError(f"expected same-shape integer zeros in 0..{limit}")
+    if s.dtype == np.uint16:
+        s = _q4_float(s)
+    if s.dtype.kind != "f" or not np.isfinite(s).all():
+        raise ValueError("expected finite floating scales")
+    return s.astype(np.float64), z
+
+
+def prove_exact_affine_f16_bias(scales, zeros) -> tuple[bool, np.ndarray | None]:
+    """Prove both casts against the exact product of a u4 and a source float."""
+    try:
+        s, z = _affine_inputs(scales, zeros, 15)
+    except ValueError:
+        return False, None
+    bias = -z.astype(np.float64) * s
+    with np.errstate(over="ignore"):
+        b = bias.astype(np.float16)
+        if np.array_equal(b, bias) and np.array_equal(s.astype(np.float16), s):
+            return True, b
+    return False, None
+
+
+def pack_asym_int_u4_meta(scales_f16: np.ndarray, zeros_u8: np.ndarray) -> np.ndarray:
+    """Two 16-bit lanes per group, the second holding an exact integer."""
+    s, z = _affine_inputs(scales_f16, zeros_u8, 15)
+    with np.errstate(over="ignore"):
+        half = s.astype(np.float16)
+    if not np.array_equal(half, s):
+        raise ValueError("scale not exactly representable in FP16")
+    return np.stack((half.view(np.uint16), z.astype(np.uint16)), axis=-1)
+
+
+def unpack_asym_int_u4_meta(meta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    if meta.dtype != np.uint16 or meta.shape[-1:] != (2,) or np.any(meta[..., 1] > 15):
+        raise ValueError("invalid u4 metadata, expected uint16 pairs with zeros in 0..15")
+    s = meta[..., 0].view(np.float16)
+    if not np.isfinite(s).all():
+        raise ValueError("nonfinite FP16 scale")
+    return s, meta[..., 1].astype(np.uint8)
+
+
+def pack_affine_f32_meta(scales, zeros, *, require_exact=False) -> tuple[np.ndarray, np.ndarray]:
+    """Round the product once. GPTQ's largest decoded zero is 16."""
+    s, z = _affine_inputs(scales, zeros, 16)
+    with np.errstate(over="ignore"):
+        bias = -z.astype(np.float64) * s
+        a, b = s.astype(np.float32), bias.astype(np.float32)
+    if not np.isfinite(a).all() or not np.isfinite(b).all():
+        raise ValueError("nonfinite FP32 metadata")
+    if require_exact and not (np.array_equal(a, s) and np.array_equal(b, bias)):
+        raise ValueError("inexact FP32 affine metadata")
+    return a, b
+
+
 def unpack_q4_g64(words, scales, biases=None) -> np.ndarray:
     """Decode either affine Q4 or the original unsigned scale-only format."""
     require(words.ndim and words.dtype == np.uint32 and words.shape[-1] % 8 == 0
