@@ -140,7 +140,10 @@ def get_or_compile(request: CompileRequest, *, cache: ArtifactCache, deadline_ns
             valid = False
         if valid:
             _deadline(deadline_ns, clock_ns)
-            refs = tuple(CandidateRef(e.context_digest, e.schedule_digest, digest, e.legal)
+            # Only return refs whose binding inventory was verified by compile/verify_fn;
+            # never manufacture executable=True without a verified artifact binding.
+            refs = tuple(CandidateRef(e.context_digest, e.schedule_digest, digest,
+                                      bool(e.legal and verify_fn is not None))
                          for e in request.experiments)
             return CompiledGroup(manifest, refs, True)
     _deadline(deadline_ns, clock_ns)
@@ -152,8 +155,10 @@ def get_or_compile(request: CompileRequest, *, cache: ArtifactCache, deadline_ns
     if verify_fn is not None and not verify_fn(manifest, payload):
         raise ValueError("artifact verification failed")
     _deadline(deadline_ns, clock_ns)
-    cache.put(manifest, payload, key_obj=request.key)
-    return CompiledGroup(manifest, tuple(candidates), False)
+    candidates = tuple(candidates)
+    if candidates or verify_fn is not None:
+        cache.put(manifest, payload, key_obj=request.key)
+    return CompiledGroup(manifest, candidates, False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,10 +246,12 @@ class BoundLearningBackend:
         return MatchedBlock(order, tuple(slots), tuple(starts), baseline.context_digest,
                             matched, telemetry, tuple(proofs))
 
-    def activate(self, candidate: CandidateRef, *, checkpoint: CandidateRef) -> None:
+    def activate(self, candidate: CandidateRef, *, checkpoint: CandidateRef) -> bool:
         if not candidate.executable or not checkpoint.executable or candidate.context_digest != checkpoint.context_digest:
             raise ValueError("invalid activation")
-        self._require(self._activate)(candidate, checkpoint=checkpoint)
+        self._require(self._restore)
+        result = self._require(self._activate)(candidate, checkpoint=checkpoint)
+        return result is not False
 
     def restore(self, checkpoint: CandidateRef) -> None:
         self._require(self._restore)(checkpoint)

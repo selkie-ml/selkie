@@ -109,7 +109,9 @@ class TpuPallasLearningBackend(BoundLearningBackend):
             raise RuntimeError("live TPU probes require a TPU device")
 
         def probe(src, dst, probe_selector, repeat_count, active_vec_len):
-            # Runtime loop bounds keep the buffer shapes and executable fixed.
+            # Diagnostic parameterized probe: runtime loop bounds keep buffer shapes
+            # and the single compiled executable fixed. P2 substitutes arithmetic for
+            # cross-core synchronization and MUST be treated as diagnostic_only.
             read = jnp.array([0, 0, 0, 3, 1, 2, 4], jnp.int32)[probe_selector] * active_vec_len // 4
             write = jnp.array([0, 0, 0, 1, 3, 2, 4], jnp.int32)[probe_selector] * active_vec_len // 4
 
@@ -155,3 +157,8 @@ class TpuPallasLearningBackend(BoundLearningBackend):
     def close(self) -> None:
         self._executable = None
         super().close()
+
+
+def open_learning_backend(target="auto", **bindings) -> TpuPallasLearningBackend | None:
+    """Return None without eagerly importing JAX or touching TPU runtime."""
+    return None

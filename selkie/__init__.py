@@ -5,6 +5,29 @@ import sys
 from types import ModuleType
 
 __version__ = "0.3.0"
+__all__ = (
+    "__version__", "Schedule", "InterconnectSpec", "LossSpec", "OptimizerSpec",
+    "RematPlan", "ShardingPlan", "TrainingGraph", "build_training_graph",
+    "verify_training_graph", "StaticIsolationProof", "StaticIsolationPolicy",
+    "CanonicalTarget", "DraftKLNeutral", "OrderPolicy", "PrefixInvariant",
+    "StructuralCertificate", "VerificationError", "Allocation", "CheckedPlan",
+    "CommitBinding", "DeltaJournalLayout", "EpisodeStoragePlan", "KernelSpec",
+    "LayerVisit", "ModelSpec", "OpNode", "SpeculativePair", "StateSlot",
+    "TensorSpec", "TypedKernel", "WeightPack", "WeightSpec", "WipeSpan",
+    "OpKind", "Qwen4Config", "build_model_spec", "llama3_8b", "qwen3_30b_a3b",
+    "qwen4_35b_a3b", "qwen4_mtp", "qwen4_speculative_pair",
+    "DEFAULT_MODEL_REGISTRY", "CustomOpCost", "CustomOpExtension",
+    "ModelRegistry", "dispatch_custom_op_emitter", "emit_custom_op",
+    "load_entry_point_plugins", "pack_q4_g64", "repack_weights", "unpack_q4_g64",
+    "build_episode_storage_plan", "verify_static_isolation",
+    "verify_execution_plan_static_isolation", "verify_episode_storage_plan",
+    "verify_model_spec", "verify_speculative_pair", "eval_numpy",
+    "eval_numpy_outputs", "lower_model", "verify_plan", "PhysicalPlan",
+    "TrainingConfig", "TrainingSimReport", "auto_tune_training",
+    "simulate_training", "default_interconnect", "solve_sharding", "solve_remat",
+    "probe", "resolve_profile", "optimize", "open_learning", "tune",
+    "simulate_model", "sensitivity", "load_counter_trace",
+)
 
 from ._schedule import Schedule
 from .autodiff import (

@@ -4,11 +4,13 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields, replace
 from itertools import product
 import math
+import random
 import time
 from typing import Callable, Literal
 
 from ..counters import validate_counter_batch
 from ..learn_math import Design, FAMILIES, canonical_json, check_digest, digest_json, summarize
+from ..lower.learn_verify import block_log_contrast, draw_block_order
 from ..model_sim import backend_for_profile, resolve_profile, simulate_model
 from ..models import Qwen4Config, build_model_spec, qwen4_speculative_pair
 from ..optimize import _plan_for_learning
@@ -20,6 +22,7 @@ from .learn_contracts import (AcquisitionRequest, CandidateRef, ComparisonReques
                               Posterior, PromotionService, RoofRequest, SafetyProof, SchedulerService,
                               StaticDesignRow, Wave56Snapshot)
 from .learn_fit import admit_roof_packet, apply_physical, fit_posterior, physical_priors, predict_local_us
+from .learn_monitor import PromotionRollbackSentinel, start_monitor
 from .learn_store import LearnStore
 
 
@@ -222,11 +225,11 @@ def _safe_block(block, context, max_kl, require_exact=False):
                for arm, p in zip(arms, block.proofs, strict=True))
 
 
-def _reference(key: LearnKey, context, schedule):
+def _reference(key: LearnKey, context, schedule, *, executable: bool = True):
     # Address a prebound schedule by content. Only the backend can attest
     # that it has a real binding for this reference.
     digest = digest_json((context, schedule))
-    return CandidateRef(context, digest, digest_json((key.compiler_hash, digest)), True)
+    return CandidateRef(context, digest, digest_json((key.compiler_hash, digest)), executable)
 
 
 def _schedule(plan):
@@ -259,6 +262,11 @@ class LearningSession:
         self._store: LearnStore | None = None
         self._posterior: Posterior | None = None
         self._monitor: Monitor | None = None
+        self._sentinel: PromotionRollbackSentinel | None = None
+        self._campaigns: dict[str, EState] = {}
+        self._completed_experiments: set[str] = set()
+        self._quarantined: set[tuple[str, str]] = set()
+        self._rng = random.Random(4904)
         self._checkpoint: CandidateRef | None = None
         self._max_kl = None
         self._require_exact = False
@@ -321,13 +329,18 @@ class LearningSession:
         if self.backend is None or self._physical:
             return
         design = self._design()
-        request = RoofRequest(design.key_digest, design.design_digest, self._identity.key.compiler_hash)
+        probe_digest = getattr(self.backend, "probe_source_digest", None) or self._identity.key.compiler_hash
+        request = RoofRequest(design.key_digest, design.design_digest, probe_digest)
         self._check(deadline)
         try:
             packet = self.backend.roof_packet(request, deadline_ns=deadline)
         except TimeoutError:
             raise
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError) as exc:
+            # Never swallow failed wipe/teardown attestation — terminate the session immediately.
+            if type(exc).__name__ == "TeardownWipeError" or "wipe" in str(exc).lower():
+                self.close()
+                raise
             return
         self._check(deadline)
         if packet is None:
@@ -336,6 +349,7 @@ class LearningSession:
             self.evidence.ingest_roof(packet)
         else:
             admission = admit_roof_packet(packet, design=design, expected_sku=self._identity.sku,
+                                          expected_context_digest=request.key_digest,
                                           allowlisted_probe_digests=frozenset({request.implementation_digest}))
             if not admission.accepted:
                 return
@@ -425,8 +439,13 @@ class LearningSession:
         if compile_group is None:
             return ref, None
         key = self._identity.key
-        request = CompileRequest(key, ref.schedule_digest, ref.context_digest, key.compiler_hash,
-                                 backend_for_profile(self._identity.profile), (experiment,))
+        source_digest = ref.context_digest
+        digest_fn = getattr(self.backend, "source_digest_for", None)
+        if callable(digest_fn):
+            source_digest = digest_fn(ref, experiment)
+        backend_name = getattr(self.backend, "backend", None) or backend_for_profile(self._identity.profile)
+        request = CompileRequest(key, ref.schedule_digest, source_digest, key.compiler_hash,
+                                 backend_name, (experiment,))
         self._check(deadline)
         try:
             group = compile_group(request, deadline_ns=deadline)
@@ -439,32 +458,48 @@ class LearningSession:
                 or manifest.source_digest != request.source_digest or manifest.abi_digest != request.abi_digest
                 or manifest.backend != request.backend):
             return None, None
+        from .learn_artifacts import artifact_key
+
+        cache_key = artifact_key(key, schedule_digest=request.schedule_digest, source_digest=request.source_digest,
+                                 abi_digest=request.abi_digest, backend=request.backend)
         candidate = next((c for c in group.candidates if c.executable is True
                           and c.context_digest == ref.context_digest and c.schedule_digest == ref.schedule_digest
-                          and c.artifact_digest == manifest.executable_digest), None)
+                          and c.artifact_digest in (manifest.executable_digest, cache_key)), None)
         return candidate, group.cached
 
     def _compare(self, baseline, candidate, deadline, max_kl, require_exact=False):
-        """Reserve once per comparison and take one matched block per opportunity."""
+        """Retain campaign state across opportunities and randomize block order."""
+        if (candidate.context_digest, candidate.schedule_digest) in self._quarantined:
+            return None, None, "quarantined"
         contract = digest_json(("matched.v1", baseline.context_digest, max_kl))
         comparison = digest_json((contract, baseline.schedule_digest, candidate.schedule_digest))
+        state = self._campaigns.get(comparison)
+        if state is None or state.status != "pending":
+            self._check(deadline)
+            index = self._store.reserve_comparison(comparison)
+            request = ComparisonRequest(baseline, candidate, contract, .01, .25, index)
+            self._check(deadline)
+            state = self.promotion.begin(request)
+            if not isinstance(state, EState) or state.status != "pending" or state.comparison_index != index:
+                return None, None, "comparison_unavailable"
+            self._campaigns[comparison] = state
+        index = state.comparison_index
+        order = "ABBA" if state.n_blocks == 0 else draw_block_order(self._rng)
         self._check(deadline)
-        index = self._store.reserve_comparison(comparison)
-        request = ComparisonRequest(baseline, candidate, contract, .01, .25, index)
-        self._check(deadline)
-        state = self.promotion.begin(request)
-        if type(state) is not EState or state.status != "pending" or state.comparison_index != index:
-            return None, None, "comparison_unavailable"
-        self._check(deadline)
-        block = self.backend.measure_block(baseline, candidate, order="ABBA", deadline_ns=deadline)
-        if not _safe_block(block, candidate.context_digest, max_kl, require_exact) or block.order != "ABBA":
+        block = self.backend.measure_block(baseline, candidate, order=order, deadline_ns=deadline)
+        if not _safe_block(block, candidate.context_digest, max_kl, require_exact) or block.order != order:
+            self._campaigns[comparison] = replace(state, status="aborted")
             return None, None, "unsafe_block"
         self._check(deadline)
         updated = self.promotion.observe(state, block)
-        if (type(updated) is not EState or updated.comparison_index != index
-                or updated.comparison_digest != state.comparison_digest or updated.n_blocks <= state.n_blocks
-                or any(not math.isfinite(v) for v in updated.log_wealth)):
+        if not isinstance(updated, EState) or updated.comparison_index != index or updated.comparison_digest != state.comparison_digest:
             return None, None, "invalid_comparison"
+        if updated.status == "aborted":
+            self._campaigns[comparison] = updated
+            return None, None, "comparison_aborted"
+        if updated.n_blocks <= state.n_blocks or any(not math.isfinite(v) for v in updated.log_wealth):
+            return None, None, "invalid_comparison"
+        self._campaigns[comparison] = updated
         slots = [ns for label, ns in zip(block.order, block.slot_ns) if label == "B"]
         return updated, sum(slots) / 2e6, None
 
@@ -483,9 +518,15 @@ class LearningSession:
                 raise _BudgetExhausted
             return False
         self._checkpoint, self._max_kl, self._require_exact = baseline, max_kl, require_exact
-        # Safety-only monitor. Statistical promotion remains with the service.
-        self._monitor = Monitor(candidate.context_digest, baseline.schedule_digest,
-                                candidate.schedule_digest, 0., 0., 0., 0., 0., 0, "active")
+        # Wire real Page-Hinkley post-promotion rollback sentinel.
+        monitor = start_monitor(
+            context_digest=candidate.context_digest,
+            checkpoint_digest=baseline.schedule_digest,
+            selected_digest=candidate.schedule_digest,
+            mu0=-0.02, sigma=0.05, nu=0.01, arl0=10_000,
+        )
+        self._sentinel = PromotionRollbackSentinel(monitor)
+        self._monitor = monitor
         return True
 
     def _recommend(self, plan, spec, m, ctx, deadline):
@@ -494,9 +535,12 @@ class LearningSession:
         baseline = _reference(key, context, ("incumbent", _schedule(plan.incumbent)))
         proposals = {}
         for item in (plan.best, *plan.candidates):
-            if item == plan.incumbent:
+            if item == plan.incumbent or item.gpu_ms_per_round <= 0:
                 continue
-            candidate = _reference(key, context, _schedule(item))
+            # Require matching workload semantics (verify width / speculative_m) before competing.
+            if item.speculative_m != plan.incumbent.speculative_m:
+                continue
+            candidate = _reference(key, context, _schedule(item), executable=False)
             us = item.gpu_ms_per_round * 1000
             for family, ms in item.breakdown:
                 if ms > 0 and any(f.family == family and len(f.posterior.mean) == 1
@@ -516,7 +560,7 @@ class LearningSession:
         if remaining <= 0:
             raise _BudgetExhausted
         bundle = self.scheduler.select(AcquisitionRequest(experiments, groups, self._posterior, remaining,
-                                                         frozenset(), self.kink_record))
+                                                         frozenset(self._completed_experiments), self.kink_record))
         if bundle is None or not 0 <= bundle.predicted_cost_s <= remaining:
             return None
         for experiment_id in bundle.experiments:
@@ -544,6 +588,8 @@ class LearningSession:
         state, _, error = self._compare(baseline, candidate, deadline, None)
         if error:
             return (error,)
+        if state.status != "pending":
+            self._completed_experiments.add(experiment.experiment_id)
         values.update(comparison_index=state.comparison_index, blocks=state.n_blocks, log_e=_log_e(state))
         if state.status == "crossed":
             if not self._activate(candidate, baseline, deadline):
@@ -585,12 +631,35 @@ class LearningSession:
         if self._closed:
             raise RuntimeError("closed learning session")
         monitor = self._monitor
-        if monitor is not None and monitor.status == "active":
-            if not _safe_block(block, monitor.context_digest, self._max_kl, self._require_exact):
-                self._monitor = replace(monitor, status="rollback")
+        if monitor is None or monitor.status != "active":
+            return monitor
+        if not _safe_block(block, monitor.context_digest, self._max_kl, self._require_exact):
+            self._quarantined.add((monitor.context_digest, monitor.selected_digest))
+            self._monitor = replace(monitor, status="rollback")
+            if self._sentinel is not None:
+                self._sentinel.force_fallback(("safety_or_block_breach",))
+            self.backend.restore(self._checkpoint)
+            return self._monitor
+        if self._sentinel is not None:
+            try:
+                z = block_log_contrast(block)
+            except ValueError as exc:
+                # Ignore timestamp-asymmetric timing samples instead of falsely quarantining.
+                if "asymmetric" in str(exc):
+                    return replace(monitor, n=monitor.n + 1)
+                z = math.nan
+            except (TypeError, ArithmeticError):
+                z = math.nan
+            decision = self._sentinel.observe_timing(z)
+            if decision.action == "confirm_needed":
+                decision = self._sentinel.disambiguate_with_abba(block)
+            self._monitor = decision.monitor
+            if decision.action == "rollback" or decision.quarantined:
+                self._quarantined |= self._sentinel.quarantined_candidates
+                self._monitor = replace(self._monitor, status="rollback")
                 self.backend.restore(self._checkpoint)
-            else:
-                self._monitor = replace(monitor, n=monitor.n + 1)
+            return self._monitor
+        self._monitor = replace(monitor, n=monitor.n + 1)
         return self._monitor
 
     def export_snapshot(self) -> Wave56Snapshot:

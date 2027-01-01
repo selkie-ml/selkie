@@ -145,10 +145,10 @@ def test_spike_trap_and_predictable_kelly():
         assert bad.status == "aborted" and bad.log_wealth == s.log_wealth
     assert compute_pilot_envelope([0., 0., 1.]) == (.01, .12)
     s = run(EmpiricalKellyAbbaGate())
-    assert s.status == "crossed" and s.n_blocks == 17 and s.to_estate().log_wealth == s.log_wealth
+    assert s.status == "crossed" and s.n_blocks == 20 and s.to_estate().log_wealth == s.log_wealth
     assert run(EmpiricalKellyAbbaGate(), 1.05).status == "expired"
-    slow = run(EmpiricalKellyAbbaGate(max_blocks=50), 1.05)
-    assert slow.status == "crossed" and slow.n_blocks == 49
+    slow = run(EmpiricalKellyAbbaGate(max_blocks=100), 1.05, count=100)
+    assert slow.status == "crossed" and slow.n_blocks == 91
     assert run(EmpiricalKellyAbbaGate(), 1.).log_wealth == run(EmpiricalKellyAbbaGate(), 1., 1).log_wealth
 
 

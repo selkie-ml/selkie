@@ -694,7 +694,10 @@ def _profile(args):
             profile = _offline_profile(args.target)
     records = _profile_records(args, profile)
     if profile is None:
-        profile = resolve_profile(args.target, probe_fn=_probe_fn())
+        if learn:
+            profile = _offline_profile("m5u" if args.target == "auto" else args.target)
+        else:
+            profile = resolve_profile(args.target, probe_fn=_probe_fn())
 
     try:
         validate_runtime_overlay(profile)

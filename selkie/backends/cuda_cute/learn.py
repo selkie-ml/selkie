@@ -26,6 +26,10 @@ _THREADS = 256
 _MARKER = 0x13579BDF
 
 
+class TeardownWipeError(RuntimeError):
+    """Raised when device scratch buffers fail byte-exact wipe verification."""
+
+
 def build_cuda_roof_plan(l2_bytes: int) -> tuple[RoofProbeRow, ...]:
     return physical_roof_plan(l2_bytes)
 
@@ -175,12 +179,26 @@ def _run_roof(device_ordinal, repeats, warmups, deadline_ns, clock_ns):
             return dict(**asdict(row), checksum=expected, raw_us=tuple(raw), median_us=median(raw),
                         **timing_quality(raw))
 
+        def warmup_gpu():
+            # Stabilize SM clocks, allocator backing, and command launch path before P0.
+            c.memset_d8_async(checksum, 0, 4)
+            c.memset_d8_async(sink, 0, 4)
+            flush()
+            noop = launch("launch_noop", 1, checksum, ct.c_uint(1))
+            for _ in range(max(16, warmups * 4)):
+                noop()
+            c.memset_d8_async(checksum, 0, 4)
+            c.memset_d8_async(sink, 0, 4)
+            # Synchronize stream without polluting the measured P0 timer.
+            c.memcpy_dtoh(checksum, 4)
+
         roof_start = clock_ns()
         try:
             for ptr, nbytes in zip(buffers, sizes):
                 c.memset_d8_async(ptr, 0, nbytes)
             for ptr in (src, flush_buf):
                 c.memcpy_htod(ptr, struct.pack("<I", _MARKER))
+            warmup_gpu()
             rows = [measure(row) for row in plan]
             anchor = measure(plan[0])
             drift = 100 * (anchor["median_us"] / rows[0]["median_us"] - 1)
@@ -190,17 +208,16 @@ def _run_roof(device_ordinal, repeats, warmups, deadline_ns, clock_ns):
                                   flush_bytes=q//4 if row.read_bytes else 0),
                 anchor_drift_pct=drift, parity_ok=True) for row, timing in zip(plan, rows))
         finally:
+            roof_ms = (clock_ns() - roof_start) / 1e6
             for ptr, nbytes in zip(buffers, sizes):
                 c.memset_d8_async(ptr, 0, nbytes)
-        roof_ms = (clock_ns() - roof_start) / 1e6
-        # Attest teardown before emitting a safety proof. Keep readback off the timer.
-        zeros = bytes(min(q, 4 << 20))
-        for ptr, nbytes in zip(buffers, sizes):
-            for offset in range(0, nbytes, len(zeros)):
-                _deadline(deadline_ns, clock_ns)
-                size = min(nbytes - offset, len(zeros))
-                if c.memcpy_dtoh(ptr + offset, size) != zeros[:size]:
-                    raise RuntimeError("roof wipe failed")
+            # Always attest wipe readback and raise immediately so prior errors never mask a breach.
+            zeros = bytes(min(q, 4 << 20))
+            for ptr, nbytes in zip(buffers, sizes):
+                for offset in range(0, nbytes, len(zeros)):
+                    size = min(nbytes - offset, len(zeros))
+                    if c.memcpy_dtoh(ptr + offset, size) != zeros[:size]:
+                        raise TeardownWipeError("roof wipe failed")
     _deadline(deadline_ns, clock_ns)
     return samples, dict(arch=arch, l2_bytes=l2, nvrtc_version=version, compile_ms=compile_ms,
                          roof_ms=roof_ms, total_ms=(clock_ns() - start)/1e6, max_local_bytes=max_local,
@@ -215,6 +232,10 @@ def run_live_roof_smoke(device_ordinal: int = 0, *, repeats: int = 5, warmups: i
 class CudaLearningBackend(BoundLearningBackend):
     backend = "cuda_cute"
     format_name = "cubin"
+
+    @property
+    def probe_source_digest(self) -> str:
+        return roof_probe_source_digest()
 
     def __init__(self, device_ordinal: int = 0, *, source_fn=None, options=(), **bindings):
         self.device_ordinal = device_ordinal
@@ -252,3 +273,13 @@ class CudaLearningBackend(BoundLearningBackend):
         proof = SafetyProof(True, True, 0, None, True, 0, True, True, True, True, request.key_digest)
         return RoofPacket(request.key_digest, request.design_digest, request.implementation_digest,
                           samples[:5], samples[5:], proof)
+
+
+def open_learning_backend(target="auto", **bindings) -> CudaLearningBackend | None:
+    """Return a live CUDA learning backend without importing torch, or None if unavailable."""
+    try:
+        if not driver.cuda_driver_available():
+            return None
+        return CudaLearningBackend(**bindings)
+    except (ImportError, OSError, RuntimeError):
+        return None

@@ -73,6 +73,9 @@ def _roof_matrix(rows, priors):
             stats = timing_quality(sample.raw_us)
             if stats["iqr_over_median"] > .03 or stats["p95_over_median"] > 1.06:
                 raise ValueError("unstable raw measurements")
+            med = float(np.median(sample.raw_us))
+            if not math.isclose(sample.duration_us, med, rel_tol=1e-6, abs_tol=1e-6):
+                raise ValueError("duration_us inconsistent with raw_us median")
         work = tuple(attrs[k] for k in ("read_bytes", "write_bytes", "launches", "barriers"))
         if any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in work):
             raise ValueError("invalid static counts")
@@ -100,6 +103,7 @@ def _roof_id(design, j):
 def admit_roof_packet(packet: RoofPacket, *, design: Design,
                       allowlisted_probe_digests: frozenset[str] | None = None,
                       expected_sku: SkuFingerprint | None = None,
+                      expected_context_digest: str | None = None,
                       require_measured_perturbation: bool = True) -> Admission:
     """Validate a complete packet before emitting its four direct log contrasts."""
     info = bound = None
@@ -109,6 +113,8 @@ def admit_roof_packet(packet: RoofPacket, *, design: Design,
 
     if type(packet) is not RoofPacket or not _safe(packet.safety):
         return reject("SAFETY_FAILED")
+    if expected_context_digest is not None and packet.safety.context_digest != expected_context_digest:
+        return reject("IDENTITY_MISMATCH")
     if (not design.key_digest or packet.key_digest != design.key_digest
             or packet.design_digest != design.design_digest or not design.physical_priors):
         return reject("IDENTITY_MISMATCH")

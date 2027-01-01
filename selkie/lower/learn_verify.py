@@ -237,8 +237,9 @@ class EmpiricalKellyAbbaGate:
 
     def begin(self, request: ComparisonRequest, *, pilot_contrasts=None) -> EmpiricalKellyState:
         pilot = self.pilot_contrasts if pilot_contrasts is None else pilot_contrasts
-        sigma, cap = compute_pilot_envelope(pilot)
-        base = _initial(replace(request, envelope=cap), cap, len(KELLY_FRACTIONS))
+        sigma, _ = compute_pilot_envelope(pilot)
+        # Preserve the caller's certified envelope; a pilot cap cannot repair Ville validity.
+        base = _initial(request, request.envelope, len(KELLY_FRACTIONS))
         return EmpiricalKellyState(**asdict(base), context_digest=request.candidate.context_digest, sigma_0=sigma)
 
     def observe(self, state: EmpiricalKellyState, block: MatchedBlock) -> EmpiricalKellyState:
@@ -274,6 +275,9 @@ class EmpiricalKellyAbbaGate:
 def verify_learning_rewrite(before_report, after_report, proposal, hw_or_profile, *,
                             proof: SafetyProof, evidence: EState | None = None,
                             checkpoint_digest: str | None = None,
+                            expected_comparison_digest: str | None = None,
+                            expected_context_digest: str | None = None,
+                            dvfs_ok: bool | None = None,
                             alpha_lifetime: float = ALPHA_LIFETIME_DEFAULT,
                             require_zero_ulp: bool = True, max_kl_mbpb: float | None = None,
                             allow_neutral_timing_for_spill_cleanup: bool = False,
@@ -288,6 +292,10 @@ def verify_learning_rewrite(before_report, after_report, proposal, hw_or_profile
         reasons.append("whole_graph_speedup")
     if not evaluate_safety_proof(proof, require_zero_ulp=require_zero_ulp, max_kl_mbpb=max_kl_mbpb)[0]:
         reasons.append("hard_gate_failed")
+    if expected_context_digest is not None and getattr(proof, "context_digest", None) != expected_context_digest:
+        reasons.append("proof_context_mismatch")
+    if dvfs_ok is False:
+        reasons.append("dvfs_order_asymmetry")
     try:
         check_digest(checkpoint_digest)
     except ValueError:
@@ -297,7 +305,9 @@ def verify_learning_rewrite(before_report, after_report, proposal, hw_or_profile
     else:
         try:
             check_digest(evidence.comparison_digest)
-            valid = (evidence.status == "crossed" and evidence.n_blocks > 0
+            digest_ok = (expected_comparison_digest is None
+                         or evidence.comparison_digest == expected_comparison_digest)
+            valid = (digest_ok and evidence.status == "crossed" and evidence.n_blocks > 0
                      and math.isfinite(evidence.envelope) and evidence.envelope > evidence.tau > 0
                      and len(evidence.log_wealth) in (len(MIXTURE_FRACTIONS), len(KELLY_FRACTIONS))
                      and _crossed(evidence, alpha_lifetime))
