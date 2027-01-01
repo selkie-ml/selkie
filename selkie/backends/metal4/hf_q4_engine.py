@@ -288,11 +288,13 @@ class HFQ4Metal4Engine:
 
     def __init__(self, weights, *, ext=None, max_batch=16, max_seq_len=2048, prefill_chunk=None,
                  use_nax: bool | None = None, shared_kv=False,
-                 moe_dispatch="auto", grouped_min_rows=DEFAULT_GROUPED_MIN_ROWS):
+                 moe_dispatch="auto", grouped_min_rows=DEFAULT_GROUPED_MIN_ROWS,
+                 wave50_coissue: bool = False):
         if ext is None:
             from .build_ext import load_metal4_ext
             ext = load_metal4_ext()
         self.ext = ext
+        self.wave50_coissue = bool(wave50_coissue)
         self.use_nax = use_nax is not False and supports_nax(ext.device_info())
         self.config = weights.config
         select_dispatch(moe_dispatch, 0, grouped_min_rows)
@@ -317,6 +319,13 @@ class HFQ4Metal4Engine:
             self._buffers[family] = value
         self._programs = {}
         self._lock = Lock()
+
+    def build_wave50_coissue_plan(self, spec, tile, **kwargs):
+        """Build an independent dense BF16 probe without touching the Q4 cache."""
+        if not self.wave50_coissue:
+            raise ValueError("enable wave50_coissue to build a Wave 50 plan")
+        from .wave50_coissue import build_wave50_program_spec
+        return build_wave50_program_spec(spec, tile, **kwargs)
 
     def _compile(self, batch, length):
         kernels, buckets, slots = build_hf_q4_program_spec(
