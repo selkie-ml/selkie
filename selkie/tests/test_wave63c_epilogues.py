@@ -10,7 +10,7 @@ from selkie.codegen.quality_emit import (
     emit_chunked_fp32_residual, emit_k_pack_epilogue, emit_q_rope_dyadic_scale,
     emit_quality_epilogues, emit_r1_topk_lmhead_q8, ref_chunked_fp32_residual,
     ref_k_pack_dyadic_div_bf16, ref_k_pack_kv_fwht_b64, ref_q_rope_dyadic_scale_bf16,
-    ref_r1_topk_lmhead_q8,
+    ref_q_fwht_b64, ref_r1_topk_lmhead_q8,
 )
 from selkie.core_ir import (
     CoreGraph, CoreMeta, CoreNode, CoreOp, CoreTensor, Effect, EffectToken, StateSlotDesc,
@@ -157,6 +157,11 @@ def test_manifest_and_malformed_contracts():
 @pytest.mark.parametrize("leaf,match", [
     (_graph("rstd", {"precision": "bf16"}), "rstd"),
     (_graph("q_rope", output_dtype="f16"), "rope"),
+    (_graph("RoPE", compute_dtype="bf16"), "rope"),
+    (_graph("PositionalEncode", mode="rope", compute_dtype="bf16"), "rope"),
+    (_graph("GQAAttention", flash_attn_vgpr_delta=8), "vgpr_delta"),
+    (_graph("gqa_attention", flash_attn_vgpr_delta=8), "vgpr_delta"),
+    (_graph("k_pack", quant_regime="W8A8"), "quant_regime"),
     (_graph("", {"kind": "lse"}, compute_dtype="fp16"), "lse"),
     (_graph("", tag="gamma_fold", dtype="bf16"), "gamma_fold"),
     (_graph("", rope_compute_dtype="fp16"), "rope"),
@@ -232,6 +237,7 @@ def test_translation_units(alias, manifest, r1):
     assert kernel.entry_points == meta["epilogue_ops"]
     assert all(f"{name}(" in source for name in kernel.entry_points)
     assert ("q_rope_dyadic_scale" in source) == attrs.q_rope_mul_s
+    assert ("q_fwht_b64" in kernel.entry_points) == (manifest.kv_mode == "fwht_b64")
     assert ("r1_topk_lmhead_q8" in source) == bool(r1)
     assert all(name not in source.lower() and name not in sys.modules for name in ("torch", "mlx"))
     if r1:
@@ -471,6 +477,43 @@ def test_regression_manifest_and_verifier_emitter_agreement():
     assert verify_quality_epilogue(graph, manifest=PAIRED).manifest_authenticated
 
 
+def test_r1_conditional_region_inherits_mutable_ssa_arguments():
+    token = EffectToken(0, "history", 0)
+    read = CoreNode(CoreOp.StateRead, (), (7,),
+                    effects=(Effect("history", 0, token_in=0, token_out=1),))
+    cond = CoreNode(CoreOp.StructuredCond, (2, 7), (1,), regions=(_graph("R1_topK"), _graph()))
+    g = CoreGraph((replace(X, id=7), Y, CoreTensor(2, "test", (), "bool")), (2,), (read, cond), (1,),
+                  tokens_in=(token,), tokens_out=(replace(token, id=1),),
+                  state_slots=(StateSlotDesc("history", (4,), "f32"),))
+    graph = attach_quality_epilogue(g, MANIFEST, r1_topk=R1)
+    assert verify_graph(graph).ok
+    _reject(graph, "mutable state dataflow")
+
+
+def test_fwht_qk_preserves_scores_and_prescales_before_overflow():
+    basis = np.eye(64)[0]
+    assert ref_q_fwht_b64(basis) @ ref_k_pack_kv_fwht_b64(basis) == 1.
+    q, k = np.random.default_rng(63).normal(size=(2, 4, 128))
+    np.testing.assert_allclose(ref_q_fwht_b64(q) @ ref_k_pack_kv_fwht_b64(k).T,
+                               q @ k.T, atol=1e-13)
+    attrs = epilogue_attrs_from_manifest(MANIFEST)
+    for target in ("cuda", "hip", "metal4", "tpu_pallas"):
+        kernel = emit_quality_epilogues(target, attrs)
+        assert {"q_fwht_b64", "k_pack_fwht_b64"} <= set(kernel.entry_points)
+        if kernel.backend != "pallas":
+            assert kernel.source.count("stride == 1 || stride == 4 || stride == 16") == 2
+            assert kernel.source.count("a = scale * v[j], b = scale * v[j + stride]") == 2
+    # Execute the actual Pallas butterfly with NumPy arrays as tile references.
+    namespace = {"jnp": np}
+    exec(emit_k_pack_epilogue("tpu_pallas", op="fwht_b64"), namespace)
+    x = np.full(64, 3e37, dtype=np.float32)
+    result = np.empty_like(x)
+    with np.errstate(over="raise", invalid="raise"):
+        namespace["k_pack_fwht_b64"](x, result)
+    assert np.isfinite(result).all() and np.isclose(result[0], 2.4e38)
+    np.testing.assert_array_equal(result, ref_k_pack_kv_fwht_b64(x))
+
+
 def test_regression_emit_nvrtc_u64_pallas_and_fwht_overflow():
     attrs = epilogue_attrs_from_manifest(PAIRED)
     cuda_k = emit_quality_epilogues("cuda", attrs, r1_topk=replace(R1, vocab_size=32000))
@@ -479,9 +522,9 @@ def test_regression_emit_nvrtc_u64_pallas_and_fwht_overflow():
     assert "uint " not in cuda_k.source.replace("unsigned int ", "")
     assert "unsigned long long" in cuda_k.source
     assert "__bfloat162float" in cuda_k.source and "__float2bfloat16_rn" in cuda_k.source
-    # Overflow-safe FWHT scaling every 2 stages.
+    # Scale both operands before addition on alternate stages.
     fwht_cuda = emit_k_pack_epilogue("cuda", op="fwht_b64")
-    assert "stride == 2 || stride == 8 || stride == 32" in fwht_cuda
+    assert "stride == 1 || stride == 4 || stride == 16" in fwht_cuda
     assert "0.5f" in fwht_cuda
     # MSL uses ulong 64-bit offsets too.
     msl_r1 = emit_r1_topk_lmhead_q8("metal4", top_k=8, hidden_dim=32768, vocab_size=151936)
@@ -494,5 +537,5 @@ def test_regression_emit_nvrtc_u64_pallas_and_fwht_overflow():
     compile(pallas_big.source, "<pallas_big>", "exec")
     # Pallas fwht_b64 overflow-safe 0.5 scaling.
     fwht_pallas = emit_k_pack_epilogue("v6e", op="fwht_b64")
-    assert "stride in (2, 8, 32)" in fwht_pallas
+    assert "stride in (1, 4, 16)" in fwht_pallas
     compile(fwht_pallas, "<fwht_pallas>", "exec")

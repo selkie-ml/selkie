@@ -332,6 +332,8 @@ class SupernodeTable:
     excluded_variants: tuple[tuple[str, str, str], ...] = ()
     table_digest: bytes = field(init=False)
     _compiled: _Compiled = field(init=False, repr=False, compare=False)
+    # Retain the original immutable tuple by identity for O(1) warm-solve checks.
+    _compiled_origin: _Compiled = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _name(self.table_id)
@@ -369,6 +371,7 @@ class SupernodeTable:
         digest = _digest(self)
         object.__setattr__(self, "table_digest", digest)
         object.__setattr__(self, "_compiled", _compile_table(self, digest))
+        object.__setattr__(self, "_compiled_origin", self._compiled)
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,10 +396,14 @@ def _validate_table_integrity(table: SupernodeTable, *, full_digest: bool = Fals
     _public(table.L_user)
     table.tier0_state.__post_init__()
     if (type(table._compiled) is not _Compiled
+            or table._compiled is not table._compiled_origin
             or table._compiled.source_digest != table.table_digest):
         raise ValueError("stale or mismatched compiled table cache")
-    if full_digest and _digest(table) != table.table_digest:
-        raise ValueError("table digest mismatch")
+    if full_digest:
+        if _digest(table) != table.table_digest:
+            raise ValueError("table digest mismatch")
+        if table._compiled != _compile_table(table, table.table_digest):
+            raise ValueError("compiled table content mismatch")
 
 
 def _validate_panel(panel: tuple[MicroPanelSlice, ...]) -> None:

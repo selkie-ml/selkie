@@ -189,48 +189,47 @@ def emit_k_pack_epilogue(target, *, op="paired_dyadic_div", head_dim=128, rotary
         return _dyadic(backend, RoPESpec(layout, head_dim, rotary_dim), False)
     if op != "fwht_b64":
         raise ValueError(f"invalid K-pack op {op!r}")
+    return _fwht_b64(backend, "k_pack_fwht_b64", head_dim)
+
+
+def _fwht_b64(backend, name, head_dim):
     if type(head_dim) is not int or head_dim <= 0 or head_dim % 64:
         raise ValueError("fwht_b64 requires head_dim divisible by 64")
-    # Apply 0.5 after every 2 stages (0.5^3 == 0.125 exact) to prevent intermediate FP32 overflow.
     if backend == "pallas":
-        return """# Register-local K-pack FWHT, outside the FlashAttention inner loop.
-# Stages (1,2,4,8,16,32) with exact 0.5 scaling every 2 stages (0.125 total, overflow-safe).
-def k_pack_fwht_b64(k_ref, result_ref):
-    v = k_ref[...].astype(jnp.float32)
+        return f"""# Register-local FWHT outside FlashAttention. Pre-scale alternate stages (0.125 total).
+def {name}(head_ref, result_ref):
+    v = head_ref[...].astype(jnp.float32)
     for stride in (1, 2, 4, 8, 16, 32):
         blocks = v.reshape((-1, 2, stride))
         a, b = blocks[:, 0, :], blocks[:, 1, :]
+        if stride in (1, 4, 16):
+            a, b = a * jnp.float32(0.5), b * jnp.float32(0.5)
         v = jnp.stack((a + b, a - b), axis=1).reshape(v.shape)
-        if stride in (2, 8, 32):
-            v = v * jnp.float32(0.5)
     result_ref[...] = v.astype(result_ref.dtype)
 """
     u64 = _U64[backend]
-    return _kernel(backend, "k_pack_fwht_b64", ("float* k", "unsigned int rows"),
-                   f"""// Register-local K-pack, outside the FlashAttention inner loop.
+    return _kernel(backend, name, ("float* heads", "unsigned int rows"),
+                   f"""// Register-local FWHT, outside the FlashAttention inner loop.
 const {u64} base = static_cast<{u64}>(i) * 64ull;
 if (static_cast<{u64}>(i) >= static_cast<{u64}>(rows) * {head_dim // 64}ull) return;
 float v[64];
 #pragma unroll
-for (int j = 0; j < 64; ++j) v[j] = k[base + j];
-// Butterfly strides 1, 2, 4, 8, 16, 32 with exact 0.5f scaling every 2 stages (0.125f total).
+for (int j = 0; j < 64; ++j) v[j] = heads[base + j];
+// Butterfly strides 1, 2, 4, 8, 16, 32 with pre-scaling on alternate stages (0.125f total).
 #pragma unroll
 for (int stride = 1; stride <= 32; stride *= 2) {{
+    const float scale = (stride == 1 || stride == 4 || stride == 16) ? 0.5f : 1.0f;
     #pragma unroll
     for (int j = 0; j < 64; ++j) {{
         if ((j & stride) == 0) {{
-            const float a = v[j], b = v[j + stride];
+            const float a = scale * v[j], b = scale * v[j + stride];
             v[j] = a + b;
             v[j + stride] = a - b;
         }}
     }}
-    if (stride == 2 || stride == 8 || stride == 32) {{
-        #pragma unroll
-        for (int j = 0; j < 64; ++j) v[j] *= 0.5f;
-    }}
 }}
 #pragma unroll
-for (int j = 0; j < 64; ++j) k[base + j] = v[j];""")
+for (int j = 0; j < 64; ++j) heads[base + j] = v[j];""")
 
 
 def _r1_pallas_vmem_bytes(top_k: int, hidden_dim: int, group_size: int) -> tuple[int, int]:
@@ -326,6 +325,8 @@ def emit_quality_epilogues(target, attrs: EpilogueAttrs, *, hidden_dim=4096, hea
     rope = dict(head_dim=head_dim, rotary_dim=rotary_dim, layout=layout)
     if attrs.q_rope_mul_s:
         snippets["q_rope_dyadic_scale"] = emit_q_rope_dyadic_scale(target, **rope)
+    elif attrs.k_pack_op == "fwht_b64":
+        snippets["q_fwht_b64"] = _fwht_b64(target.backend, "q_fwht_b64", head_dim)
     if attrs.k_pack_op != "none":
         snippets["k_pack_" + attrs.k_pack_op] = emit_k_pack_epilogue(target, op=attrs.k_pack_op, **rope)
     vmem_bytes = 0
@@ -425,6 +426,10 @@ def ref_q_rope_dyadic_scale_bf16(q_bf16_u16, s_pair_fp16, rope_spec: RoPESpec
 def ref_k_pack_dyadic_div_bf16(k_bf16_u16, s_pair_fp16, rope_spec: RoPESpec
                                 ) -> tuple[np.ndarray, np.ndarray]:
     return _scale_bf16(k_bf16_u16, s_pair_fp16, rope_spec, False)
+
+
+def ref_q_fwht_b64(q: np.ndarray) -> np.ndarray:
+    return kv_fwht_b64(q)
 
 
 def ref_k_pack_kv_fwht_b64(k: np.ndarray) -> np.ndarray:

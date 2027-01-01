@@ -248,7 +248,8 @@ class QualityEpilogueReport:
     manifest_authenticated: bool = False
 
 
-_FLASH = ("flash_attn", "flash_attention", "attn_inner", "wgmma_attn", "fa_inner")
+_FLASH = ("flash_attn", "flash_attention", "attn_inner", "wgmma_attn", "fa_inner",
+          "gqa_attention", "gqaattention")
 _PACK_BOOL_FLAGS = ("kv_k_smooth", "paired_dyadic_div", "q_rope_mul_s", "kv_fwht_b64")
 _FORBIDDEN_FLASH_OPS = frozenset({
     "paired_dyadic_div", "paired_smooth", "fwht_b64", "kv_fwht_b64",
@@ -258,7 +259,7 @@ _R1 = ("r1_topk", "r1_top_k", "lmhead_q8", "lm_head_q8")
 _R1_BOOL_STATE = ("rolling_quantile", "episode_quantile", "stateful", "mutable_state")
 _FP32_TAGS = ("rstd", "rope", "lse", "gamma_fold")
 _FP32_RE = re.compile(r"(?<![a-z0-9])(rstd|rope|lse|gamma_fold)(?![a-z0-9])")
-_ID_KEYS = frozenset({"op", "kind", "stage", "tag", "name", "source_op_kind"})
+_ID_KEYS = frozenset({"op", "kind", "stage", "tag", "name", "mode", "source_op_kind"})
 _DTYPE_KEY_RE = re.compile(
     r"^(?:(?:compute|out|output|accum|accumulator|acc)_)?(?:dtype|precision)$"
 )
@@ -267,7 +268,7 @@ _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 
 
 def _norm_token(text: str) -> str:
-    return _CAMEL_RE.sub(r"\1_\2", text).lower()
+    return _CAMEL_RE.sub(r"\1_\2", text.replace("RoPE", "Rope")).lower()
 
 
 def _is_mapping_tuple(value: Any) -> bool:
@@ -312,12 +313,35 @@ def _mutable_slot_names(graph: CoreGraph, inherited: frozenset[str] = frozenset(
     return frozenset(names)
 
 
-def _walk_graphs(graph: CoreGraph, inherited: frozenset[str] = frozenset()):
+def _walk_graphs(graph: CoreGraph, inherited: frozenset[str] = frozenset(),
+                 inherited_tainted: frozenset[int] = frozenset()):
     mutable = _mutable_slot_names(graph, inherited)
-    yield graph, mutable
+    tainted = _mutable_value_taint(graph, mutable, inherited_tainted)
+    children = []
     for node in graph.nodes:
-        for region in node.regions:
-            yield from _walk_graphs(region, mutable)
+        if not node.regions:
+            continue
+        # SSA IDs are local. Cond consumes the predicate before the carried values.
+        carried = node.inputs[1:] if node.op is CoreOp.StructuredCond else node.inputs
+        dirty = {i for i, value in enumerate(carried) if value in tainted}
+        while True:
+            nested = []
+            results = set()
+            for region in node.regions:
+                args = frozenset(v for i, v in enumerate(region.inputs) if i in dirty)
+                walk = list(_walk_graphs(region, mutable, args))
+                nested.extend(walk)
+                results.update(i for i, v in enumerate(region.outputs) if v in walk[0][2])
+            # A while result can taint another argument on the next iteration.
+            if node.op is not CoreOp.StructuredWhile or results <= dirty:
+                break
+            dirty.update(results)
+        children.extend(nested)
+        if results:
+            tainted.update(v for i, v in enumerate(node.outputs) if i in results)
+            tainted = _mutable_value_taint(graph, mutable, frozenset(tainted))
+    yield graph, mutable, tainted
+    yield from children
     if graph.visit_templates:
         # Resolve VisitInstance.slot_bindings so a read-only template formal bound
         # to a writable caller slot is tracked as mutable.
@@ -341,12 +365,15 @@ def _node_fp32_tags(kind_norm: str, items: tuple[tuple[str, Any], ...]) -> tuple
 
 
 def _is_flash_node(kind_norm: str, items: tuple[tuple[str, Any], ...]) -> bool:
-    if any(tag in kind_norm for tag in _FLASH):
+    def attention(name):
+        return name in ("attention", "core_op.attention") or any(tag in name for tag in _FLASH)
+
+    if attention(kind_norm):
         return True
     for k, v in items:
         if k in _ID_KEYS and isinstance(v, str):
             vn = _norm_token(v)
-            if any(tag in vn for tag in _FLASH):
+            if attention(vn):
                 return True
     return False
 
@@ -362,10 +389,11 @@ def _is_r1_node(kind_norm: str, items: tuple[tuple[str, Any], ...]) -> bool:
     return False
 
 
-def _mutable_value_taint(body: CoreGraph, mutable: frozenset[str]) -> set[int]:
+def _mutable_value_taint(body: CoreGraph, mutable: frozenset[str],
+                         inherited_tainted: frozenset[int]) -> set[int]:
     """Fixed-point SSA taint tracking outputs reachable from mutable StateRead/effects."""
     mutable_aliases = {s.alias_key for s in body.state_slots if s.name in mutable}
-    tainted: set[int] = set()
+    tainted = set(inherited_tainted)
     for node in body.nodes:
         reads_mut = (
             node.op is CoreOp.StateRead
@@ -390,10 +418,9 @@ def _mutable_value_taint(body: CoreGraph, mutable: frozenset[str]) -> set[int]:
 
 
 def _node_violations(graph: CoreGraph, regime: str):
-    for body, mutable in _walk_graphs(graph):
+    for body, mutable, tainted in _walk_graphs(graph):
         mutable_aliases = {s.alias_key for s in body.state_slots if s.name in mutable}
         values_by_id = {v.id: v for v in body.values}
-        tainted = _mutable_value_taint(body, mutable)
         for slot in sorted(mutable):
             if any(tag in _norm_token(slot) for tag in _R1):
                 yield f"R1_topK mutable state slot {slot}"
@@ -462,6 +489,8 @@ def _node_violations(graph: CoreGraph, regime: str):
             # 4) Tier-0 quality policy checks across all nested mappings & sequences.
             regimes = [regime, *(v for k, v in items if k == "quant_regime" and isinstance(v, str) and v != regime)]
             for key, value in items:
+                if key == "quant_regime" and value != regime:
+                    yield f"{where} quant_regime {value!r} conflicts with {regime}"
                 if key == "a8_all_rfwht128" and _is_active_flag(value):
                     key, value = "transform_op", "rfwht_b128"
                 if key in _POLICY:
@@ -528,11 +557,10 @@ def verify_quality_epilogue(graph: CoreGraph, *, manifest: TransformManifest | N
             validate_quality_policy(quant_regime=attrs.quant_regime, transform_op="rfwht_b128")
         if require_r1_topk:
             check(r1 is not None and r1.enabled, "R1_topK required and enabled")
-        if r1 is not None:
+        if r1 is not None and r1.enabled:
             check(r1.stateless and r1.prefix_deterministic, "R1_topK stateless and prefix_deterministic")
-            if r1.enabled:
-                check(r1.hidden_dim == precision.hidden_dim,
-                      f"R1_topK hidden_dim {r1.hidden_dim} must match precision.hidden_dim {precision.hidden_dim}")
+            check(r1.hidden_dim == precision.hidden_dim,
+                  f"R1_topK hidden_dim {r1.hidden_dim} must match precision.hidden_dim {precision.hidden_dim}")
         errors = tuple(_node_violations(graph, attrs.quant_regime))
         violations.extend(errors)
         if not errors:
