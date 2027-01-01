@@ -300,9 +300,93 @@ def attention_splits(batch, kv_heads, capacity):
     return max(1, min(16, (capacity+63)//64, 128//(batch*kv_heads)))
 
 
+def _tc_gqa_plan(ep, batch):
+    from . import pure_decode
+    driver = getattr(ep, "driver", None)
+    if driver is None:
+        return None
+    kernel_profile = getattr(ep, "kernel_profile", "p4")
+    if kernel_profile == "p3":
+        return None
+    c = ep.cfg
+    if c.head_dim != 128 or c.heads % c.kv_heads:
+        return None
+    g = c.heads // c.kv_heads
+    if not (1 <= g <= 16) or getattr(driver, "compute_major", 0) < 8:
+        return None
+    fns = getattr(driver, "functions", {})
+    if "merge_log2_fast" not in fns:
+        return None
+    sm_count = getattr(driver, "sm_count", 0)
+    if not sm_count:
+        return None
+    max_blk_smem = getattr(driver, "max_smem_per_block_optin",
+                           getattr(driver, "max_smem_per_block", pure_decode.TC_GQA_STATIC_SMEM_LIMIT))
+    max_sm_smem = getattr(driver, "max_smem_per_sm", max(max_blk_smem, pure_decode.TC_GQA_STATIC_SMEM_LIMIT))
+    regs_per_sm = getattr(driver, "regs_per_sm", 65536)
+    max_warps_per_sm = getattr(driver, "max_threads_per_sm", 1024) // 32
+    g_rows = pure_decode.tc_gqa_g_tier(g)
+    live_bps = {}
+    kattr = getattr(driver, "kernel_attributes", None)
+    can_grid = hasattr(driver, "launch_grid")
+    for w in pure_decode.TC_GQA_WARPS:
+        nm = pure_decode.tc_gqa_kernel_name(w, g_rows)
+        if nm not in fns:
+            continue
+        smem = pure_decode.tc_gqa_smem_bytes(w)
+        dyn = smem if smem > pure_decode.TC_GQA_STATIC_SMEM_LIMIT else 0
+        if dyn > 0 and not can_grid:
+            live_bps[w] = 0
+            continue
+        if kattr is not None:
+            info = kattr(nm, w * 32, dyn)
+            bps = info.get("active_blocks_per_sm")
+            if isinstance(bps, int):
+                live_bps[w] = bps
+    hbm_gbs = None
+    tel = getattr(driver, "device_telemetry", None)
+    if tel is not None:
+        try:
+            hbm_gbs = tel().get("theoretical_dram_gbs")
+        except Exception:
+            hbm_gbs = None
+    plan = pure_decode.select_tc_gqa_plan(
+        compute_major=getattr(driver, "compute_major", 0),
+        sm_count=sm_count,
+        max_smem_per_block=max_blk_smem,
+        max_smem_per_sm=max_sm_smem,
+        batch=batch,
+        h_kv=c.kv_heads,
+        group_size=g,
+        head_dim=c.head_dim,
+        seq_len=ep.capacity,
+        regs_per_sm=regs_per_sm,
+        max_warps_per_sm=max_warps_per_sm,
+        live_blk_per_sm=live_bps or None,
+        hbm_gbs=hbm_gbs,
+    )
+    if plan is None or plan["kernel"] not in fns:
+        return None
+    return plan
+
+
 def attention(ep, batch, keys, values, slot):
     b, c, launch = ep.buf, ep.cfg, ep.driver.launch
     h, kv = c.heads, c.kv_heads
+    cached = getattr(ep, "moe_tc_gqa_plans", None)
+    tc_plan = cached.get(batch) if isinstance(cached, dict) else _tc_gqa_plan(ep, batch)
+    if tc_plan is not None:
+        splits = tc_plan["splits"]
+        ptrs = (b["q"], keys, values, slot, b["context"], b["parts"])
+        dims = (h, kv, ep.capacity, splits)
+        if tc_plan["dynamic_smem"] > 0:
+            ep.driver.launch_grid(tc_plan["kernel"], (batch * kv * splits,), (tc_plan["threads"],),
+                                  ptrs, dims, dynamic_smem=tc_plan["dynamic_smem"])
+        else:
+            launch(tc_plan["kernel"], batch * kv * splits, tc_plan["threads"], ptrs, dims)
+        if splits > 1:
+            launch("merge_log2_fast", batch * h, 16, (b["parts"], slot, b["context"]), (h, splits))
+        return
     splits = attention_splits(batch, kv, ep.capacity)
     groups = (h//kv+7)//8
     launch("moe_attention_decode_gqa", batch*kv*groups*splits, 128,
@@ -325,9 +409,14 @@ def workspace(ep, sizes, b4_mode):
     # Single-token prefill also calls the B=1 specialization in batch episodes.
     # Serial reference splits use [head, split, D+2] and reuse the same space.
     parts = 0 if ep.fast_path else ep.splits*(c.head_dim+2)
+    ep.moe_tc_gqa_plans = {}
     if ep.fast_path:
         for batch in (1, ep.batch_size):
             splits = attention_splits(batch, c.kv_heads, ep.capacity)
+            tc_plan = _tc_gqa_plan(ep, batch)
+            ep.moe_tc_gqa_plans[batch] = tc_plan
+            if tc_plan is not None:
+                splits = max(splits, tc_plan["splits"])
             if splits > 1:
                 parts = max(parts, batch*splits*132)
     sizes.update(parts=4*c.heads*parts, topk_ids=pairs*4, topk_weights=pairs*4,

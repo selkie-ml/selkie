@@ -9,6 +9,179 @@ AWQ_MODES = ("baseline", "fp32_hoist", "h2_w", "h2", "h2_row", "mma")
 EPILOGUES = ("qkv", "gate_up_swiglu", "residual")
 DEFAULT_PROFILE = "p4"
 GROUPED_THREADS = 128
+TC_GQA_WARPS = (1, 2, 4)
+TC_GQA_G_TIERS = (4, 8, 16)
+TC_GQA_TOKS_PER_WARP = 16
+TC_GQA_SMEM_PER_WARP = 16384  # 2 buffers * (K+V) * 16 toks * 16 uint4 * 16B
+TC_GQA_PART_FLOATS = 132
+TC_GQA_STATIC_SMEM_LIMIT = 49152
+TC_GQA_MIN_TOKS_PER_SPLIT = 64
+TC_GQA_MAX_SPLITS = 32
+TC_GQA_SPLIT_CANDIDATES = (1, 2, 4, 8, 16, 32)
+TC_GQA_KERNELS = tuple(
+    f"attention_decode_gqa_tc_swz_w{w}_g{g}"
+    for w in TC_GQA_WARPS
+    for g in TC_GQA_G_TIERS
+) + ("merge_log2_fast",)
+BF16_FUSION_KERNELS = ("qknorm_rope_kv_append_qkv", "swiglu_concat_vec8", "swiglu_concat")
+
+
+def tc_gqa_smem_bytes(warps):
+    if warps not in TC_GQA_WARPS:
+        raise ValueError(f"unsupported TC GQA warp count {warps!r}")
+    return TC_GQA_SMEM_PER_WARP * warps
+
+
+def tc_gqa_kernel_name(warps, g_rows):
+    if warps not in TC_GQA_WARPS or g_rows not in TC_GQA_G_TIERS:
+        raise ValueError(f"unsupported TC GQA kernel specialization w={warps}, g={g_rows}")
+    return f"attention_decode_gqa_tc_swz_w{warps}_g{g_rows}"
+
+
+def tc_gqa_g_tier(group_size):
+    if group_size <= 4:
+        return 4
+    if group_size <= 8:
+        return 8
+    return 16
+
+
+def tc_gqa_active_splits(seq_len, splits):
+    """Exact mirror of device tc_active_splits(len, splits)."""
+    if seq_len <= 0 or splits <= 0:
+        return 0
+    return min(seq_len, min(splits, max(1, (seq_len + TC_GQA_MIN_TOKS_PER_SPLIT - 1) // TC_GQA_MIN_TOKS_PER_SPLIT)))
+
+
+def select_tc_gqa_plan(
+    *,
+    compute_major,
+    sm_count,
+    max_smem_per_block,
+    max_smem_per_sm,
+    batch,
+    h_kv,
+    group_size,
+    head_dim,
+    seq_len,
+    regs_per_sm=65536,
+    max_warps_per_sm=32,
+    live_blk_per_sm=None,
+    splits_override=None,
+    hbm_gbs=None,
+):
+    """Analytically select (warps, g_rows, splits) for attention_decode_gqa_tc_swz.
+
+    Uses only hardware limits and tensor geometry (zero per-GPU lookup tables).
+    Returns None when the GPU or geometry must fall back to a generic kernel.
+    """
+    if (compute_major < 8 or head_dim != 128 or not (1 <= group_size <= 16)
+            or sm_count <= 0 or batch <= 0 or h_kv <= 0 or seq_len <= 0
+            or max_smem_per_block < TC_GQA_SMEM_PER_WARP or max_smem_per_sm < TC_GQA_SMEM_PER_WARP):
+        return None
+    import math
+    g_rows = tc_gqa_g_tier(group_size)
+    # Conservative register estimates for occupancy when live driver query is absent.
+    est_regs = 152 if g_rows <= 8 else 196
+    regs_alloc = ((est_regs + 7) // 8) * 8
+
+    warps_info = {}
+    for w in TC_GQA_WARPS:
+        smem = tc_gqa_smem_bytes(w)
+        if smem > max_smem_per_block:
+            continue
+        dyn = smem if smem > TC_GQA_STATIC_SMEM_LIMIT else 0
+        if live_blk_per_sm is not None and w in live_blk_per_sm:
+            bps = int(live_blk_per_sm[w])
+            if bps <= 0:
+                continue
+        else:
+            by_smem = max_smem_per_sm // smem
+            by_reg = regs_per_sm // (w * 32 * regs_alloc) if regs_per_sm > 0 else 1
+            by_thr = max_warps_per_sm // w if max_warps_per_sm > 0 else 1
+            bps = max(1, min(by_smem, by_reg, by_thr))
+        warps_info[w] = (bps, smem, dyn)
+    if not warps_info:
+        return None
+
+    n0 = batch * h_kv
+    max_warps_avail = max(bps * w for w, (bps, _, _) in warps_info.items())
+    # HBM latency saturates around ~7-8 active warps/SM on modern GPUs.
+    target_warps_per_sm = min(max_warps_avail, 8)
+    s_cap = min(TC_GQA_MAX_SPLITS, max(1, (seq_len + TC_GQA_MIN_TOKS_PER_SPLIT - 1) // TC_GQA_MIN_TOKS_PER_SPLIT))
+    if splits_override is not None:
+        if splits_override < 1:
+            raise ValueError("splits_override must be positive")
+        candidates = (int(splits_override),)
+    else:
+        candidates = tuple(s for s in TC_GQA_SPLIT_CANDIDATES if s <= s_cap) or (1,)
+
+    # Dimensionless transfer model (normalized to DRAM time = 1 when hbm_gbs is None).
+    bw_gbs = float(hbm_gbs) if (hbm_gbs is not None and hbm_gbs > 0) else 900.0
+    kv_bytes = batch * h_kv * seq_len * head_dim * 2 * 2
+    dram_us = kv_bytes / (bw_gbs * 1e9) * 1e6
+    partial_bytes = batch * h_kv * group_size * TC_GQA_PART_FLOATS * 4
+    w_sat = 2.2
+
+    best = None
+    for w, (bps, smem, dyn) in warps_info.items():
+        c_wave = sm_count * bps
+        toks_per_iter = TC_GQA_TOKS_PER_WARP * w
+        for s in candidates:
+            if splits_override is None and s > 1:
+                toks_per_split = (seq_len + s - 1) // s
+                if toks_per_split < max(32, toks_per_iter):
+                    continue
+                # Avoid splitting when single-CTA-per-KV already hits target warp saturation.
+                if n0 * w >= sm_count * target_warps_per_sm:
+                    continue
+            n_cta = n0 * s
+            waves = math.ceil(n_cta / c_wave)
+            avg_blk_per_sm = n_cta / (waves * sm_count)
+            warps_per_sm = min(bps * w, avg_blk_per_sm * w)
+            bw_eff = 1.0 - math.exp(-warps_per_sm / w_sat)
+            wave_eff = n_cta / (n_cta + 0.5 * (waves * c_wave - n_cta)) if waves > 1 else 1.0
+            read_us = dram_us / (max(0.05, bw_eff) * wave_eff)
+            # Launch + partial round-trip cost for split-K merge.
+            merge_us = (4.5 + 2.0 * (s * partial_bytes) / (bw_gbs * 1e9) * 1e6) if s > 1 else 0.0
+            # Small multi-warp barrier / smem reduction cost.
+            cta_us = (2.5 + 0.12 * w + (0.6 if w > 1 else 0.0)) * waves
+            toks_per_split = (seq_len + s - 1) // s
+            sync_us = (0.0 if w == 1 else (0.08 * (w - 1))) * math.ceil(toks_per_split / toks_per_iter) * (waves / max(1, bps))
+            cost = read_us + merge_us + cta_us + sync_us
+            # Tie-break toward fewer splits (zero merge), then lower dynamic smem.
+            rank = (cost, s, dyn > 0, w)
+            if best is None or rank < best[0]:
+                best = (rank, dict(
+                    kernel=tc_gqa_kernel_name(w, g_rows),
+                    merge_kernel="merge_log2_fast",
+                    warps=w,
+                    threads=w * 32,
+                    g_rows=g_rows,
+                    splits=s,
+                    smem_bytes=smem,
+                    dynamic_smem=dyn,
+                    blk_per_sm=bps,
+                    grid=n_cta,
+                    estimated_us=cost,
+                ))
+    if best is None:
+        w, (bps, smem, dyn) = next(iter(warps_info.items()))
+        s = int(splits_override) if splits_override is not None else 1
+        return dict(
+            kernel=tc_gqa_kernel_name(w, g_rows),
+            merge_kernel="merge_log2_fast",
+            warps=w,
+            threads=w * 32,
+            g_rows=g_rows,
+            splits=s,
+            smem_bytes=smem,
+            dynamic_smem=dyn,
+            blk_per_sm=bps,
+            grid=n0 * s,
+            estimated_us=0.0,
+        )
+    return best[1]
 
 
 @dataclass(frozen=True)
@@ -102,7 +275,8 @@ def kernel_names(profile):
         extra += ("rmsnorm", *pure_wave48.kernel_names(profile))
     return ("embed_lookup_batch", "angles_batch", "rmsnorm_fast", "qknorm_rope_kv_append", "attention_decode_fast",
             "merge_fast", "argmax_fast", "argmax_finish", "gemv_batch_b4", "gemv_batch_b16",
-            "gemv_batch_tail", *extra, *(name for name, *_ in _variants(profile)))
+            "gemv_batch_tail", *TC_GQA_KERNELS, *BF16_FUSION_KERNELS,
+            *extra, *(name for name, *_ in _variants(profile)))
 
 
 KERNELS = kernel_names("p3")
@@ -174,9 +348,21 @@ def source(bf16, pair_packed=False, profile=DEFAULT_PROFILE):
              f"#define WIDE_B64 {int(bool(config.wide_b64 or config.b64_geo))}\n"
              f"#define GROUPED_THREADS {GROUPED_THREADS}\n")
     return (flags + _LOAD + _DOT + _PROJECTION + _MMA_PTX + _MMA +
-            "\n".join(kernels) + _POINTWISE + _ATTENTION + (_GROUPED if config.grouped_attn else "")
+            "\n".join(kernels) + _POINTWISE + _BF16_FUSION + _ATTENTION + _TC_GQA
+            + (_GROUPED if config.grouped_attn else "")
             + (_REPACK_DIRECT_MMA if config.direct_mma else "")
             + (pure_wave48.source(profile) if profile in pure_wave48.DEVICES.values() else ""))
+
+
+def tc_gqa_source(bf16):
+    """Standalone NVRTC source for attention_decode_gqa_tc_swz_* and merge_log2_fast."""
+    header = (
+        "#include <cuda_fp16.h>\n#include <cuda_bf16.h>\n"
+        f"#define IS_BF16 {int(bf16)}\n"
+        f"using B = {'__nv_bfloat16' if bf16 else '__half'};\n"
+        "struct SoftmaxPart { float num[128], peak, mass, pad[2]; };\n"
+    )
+    return header + _TC_GQA
 
 
 _LOAD = r"""
@@ -1102,5 +1288,496 @@ extern "C" __global__ void repack_pair_to_mma(const uint4* src, uint4* dst, int 
         }
     }
     dst[tid_i]=make_uint4(out[0],out[1],out[2],out[3]);
+}
+"""
+
+_BF16_FUSION = r"""
+// Fused QKNorm + RoPE + KV cache append reading packed [Q, K, V] rows directly.
+extern "C" __global__ void qknorm_rope_kv_append_qkv(const uint4* qkv, uint4* q,
+        uint4* keys, uint4* values, const float2* table, const int* slot,
+        const uint4* qw, const uint4* kw, int H, int KV, int cap, float eps) {
+    int b=blockIdx.x/(H+KV), h=blockIdx.x%(H+KV), lane=threadIdx.x;
+    bool key=h>=H;
+    int row_u4=(H+2*KV)*16;
+    int qkv_src=b*row_u4+(key ? H+(h-H) : h)*16+lane;
+    size_t dst=key ? ((size_t(b)*KV+h-H)*cap+slot[2*b+1])*16+lane : size_t(b*H+h)*16+lane;
+    uint4 a=qkv[qkv_src];
+    if(key) values[dst]=qkv[b*row_u4+(H+KV+(h-H))*16+lane];
+    const uint4* weight=key ? kw : qw;
+    if(weight) {
+        uint4 g=weight[lane];
+        float ss=0.f;
+        #pragma unroll
+        for(int j=0;j<8;++j) {
+            float f=float(((B*)&a)[j]);
+            ss=fmaf(f,f,ss);
+        }
+        float scale=rsqrtf(sum16(ss)/128.f+eps);
+        #pragma unroll
+        for(int j=0;j<8;++j)
+            ((B*)&a)[j]=B(float(((B*)&a)[j])*scale*float(((B*)&g)[j]));
+    }
+    #pragma unroll
+    for(int j=0;j<8;++j) {
+        float2 cs=table[b*64+(lane&7)*8+j];
+        float a0=float(((B*)&a)[j]), a1=__shfl_xor_sync(0xffff,a0,8,16);
+        float x=__fmul_rn(a0,cs.x), y=__fmul_rn(a1,cs.y);
+        ((B*)&a)[j]=B(lane<8 ? __fsub_rn(x,y) : __fadd_rn(y,x));
+    }
+    (key ? keys : q)[dst]=a;
+}
+
+extern "C" __global__ void swiglu_concat_vec8(const B* gu, B* out, int B_dim, int I_vec8) {
+    int idx=tid();
+    int total=B_dim*I_vec8;
+    if(idx>=total) return;
+    int b=idx/I_vec8, j=idx-b*I_vec8;
+    const uint4* g_ptr=reinterpret_cast<const uint4*>(gu)+size_t(b)*(2*I_vec8)+j;
+    uint4 gv=*g_ptr, uv=*(g_ptr+I_vec8), ov;
+    #pragma unroll
+    for(int k=0;k<8;++k) {
+        float g=float(reinterpret_cast<const B*>(&gv)[k]);
+        float u=float(reinterpret_cast<const B*>(&uv)[k]);
+        reinterpret_cast<B*>(&ov)[k]=B((g/(1.f+expf(-g)))*u);
+    }
+    reinterpret_cast<uint4*>(out)[idx]=ov;
+}
+
+extern "C" __global__ void swiglu_concat(const B* gu, B* out, int B_dim, int I_dim) {
+    int idx=tid();
+    int total=B_dim*I_dim;
+    if(idx>=total) return;
+    int b=idx/I_dim, j=idx-b*I_dim;
+    size_t off=size_t(b)*(2*size_t(I_dim))+j;
+    float g=float(gu[off]), u=float(gu[off+I_dim]);
+    out[idx]=B((g/(1.f+expf(-g)))*u);
+}
+"""
+
+_TC_GQA = r"""
+constexpr float TC_SCALE_LOG2 = 0.08838834764831845f * 1.4426950408889634f;
+constexpr float TC_NEG_INF = -3.402823466e38f;
+
+__device__ __forceinline__ int tc_active_splits(int len, int splits) {
+    if (len <= 0 || splits <= 0) return 0;
+    int by_len = max(1, (len + 63) / 64);
+    return min(len, min(splits, by_len));
+}
+
+__device__ __forceinline__ float tc_fast_exp2(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+__device__ __forceinline__ unsigned tc_pack2(float a, float b) {
+    unsigned res;
+#if IS_BF16
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(res) : "f"(a), "f"(b));
+#else
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(res) : "f"(a), "f"(b));
+#endif
+    return res;
+}
+
+__device__ __forceinline__ void tc_mma_m16n8k16(
+    float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+    unsigned b0, unsigned b1
+) {
+#if __CUDA_ARCH__ >= 800
+#if IS_BF16
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+#else
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+#endif
+#else
+    asm volatile("trap;");
+#endif
+}
+
+__device__ __forceinline__ void tc_ldmatrix_x4(unsigned (&r)[4], unsigned addr) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+        : "r"(addr)
+    );
+#else
+    asm volatile("trap;");
+#endif
+}
+
+__device__ __forceinline__ void tc_ldmatrix_x4_trans(unsigned (&r)[4], unsigned addr) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+        : "r"(addr)
+    );
+#else
+    asm volatile("trap;");
+#endif
+}
+
+// XOR-swizzled double-buffered cp.async.cg + ldmatrix.x4 / ldmatrix.x4.trans
+// + mma.m16n8k16.{bf16,f16} GQA Flash-Decode (D=128, G <= 16, local_bytes = 0).
+// For WARPS > 1, s_out/s_m/s_l reuse dead smem_k/smem_v after loop exit so total
+// shared memory is strictly 16 KiB (w1), 32 KiB (w2), 64 KiB dynamic (w4).
+template<int WARPS, int G_ROWS, bool USE_DYN_SMEM>
+__device__ __forceinline__ void gqa_tc_swz_impl(
+    const uint4* q, const uint4* keys, const uint4* values,
+    const int* slot, uint4* out, SoftmaxPart* parts,
+    int H, int KV, int cap, int splits
+) {
+#if __CUDA_ARCH__ >= 800
+    static_assert(WARPS == 1 || WARPS == 2 || WARPS == 4);
+    static_assert(G_ROWS == 4 || G_ROWS == 8 || G_ROWS == 16);
+    constexpr int BLOCK_T = WARPS * 16;
+    constexpr int THREADS = WARPS * 32;
+    constexpr int BUF_U4 = BLOCK_T * 16;
+    constexpr bool HAS_HI = (G_ROWS > 8);
+
+    uint4* smem_k;
+    uint4* smem_v;
+    if constexpr (USE_DYN_SMEM) {
+        extern __shared__ uint4 tc_dyn_smem[];
+        smem_k = tc_dyn_smem;
+        smem_v = tc_dyn_smem + 2 * BUF_U4;
+    } else {
+        __shared__ uint4 tc_static_smem[4 * BUF_U4];
+        smem_k = tc_static_smem;
+        smem_v = tc_static_smem + 2 * BUF_U4;
+    }
+
+    int kv = blockIdx.x / splits, s = blockIdx.x % splits, b = kv / KV;
+    int raw_len = slot[2 * b + 1];
+    int len = (raw_len < 0) ? 0 : min(cap, raw_len + 1);
+    int active = tc_active_splits(len, splits);
+    if (len <= 0) {
+        if (splits == 1) {
+            int G = H / KV;
+            int lane = threadIdx.x & 31;
+            if (lane < 16) {
+                for (int g = threadIdx.x >> 5; g < G; g += WARPS) {
+                    out[(size_t(kv) * size_t(G) + g) * 16 + lane] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        }
+        return;
+    }
+    if (s >= active) return;
+    int span = len / active, extra = len % active;
+    int start = s * span + min(s, extra), end = start + span + (s < extra);
+
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int gid = lane >> 2, tid_q = lane & 3;
+    int mat = lane >> 3, r_ld = (mat & 1) * 8 + (lane & 7), c_mat = mat >> 1;
+    int G = H / KV;
+    size_t head0 = size_t(kv) * size_t(G);
+
+    unsigned q_a0[8], q_a2[8];
+    if (gid < G) {
+        const unsigned* qp = reinterpret_cast<const unsigned*>(q + (head0 + gid) * 16);
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) { q_a0[ks] = qp[ks * 8 + tid_q]; q_a2[ks] = qp[ks * 8 + tid_q + 4]; }
+    } else {
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) { q_a0[ks] = 0u; q_a2[ks] = 0u; }
+    }
+    unsigned q_a1[HAS_HI ? 8 : 1], q_a3[HAS_HI ? 8 : 1];
+    if constexpr (HAS_HI) {
+        if (gid + 8 < G) {
+            const unsigned* qp = reinterpret_cast<const unsigned*>(q + (head0 + gid + 8) * 16);
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) { q_a1[ks] = qp[ks * 8 + tid_q]; q_a3[ks] = qp[ks * 8 + tid_q + 4]; }
+        } else {
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) { q_a1[ks] = 0u; q_a3[ks] = 0u; }
+        }
+    }
+
+    float O0[16][2] = {};
+    float row_m0 = TC_NEG_INF, row_l0 = 0.f;
+    float O1[HAS_HI ? 16 : 1][2] = {};
+    float row_m1 = TC_NEG_INF, row_l1 = 0.f;
+    size_t base = size_t(kv) * size_t(cap) * 16;
+
+    auto stage = [&](int buf, int pos, int rem) {
+        uint4* dk = smem_k + buf * BUF_U4;
+        uint4* dv = smem_v + buf * BUF_U4;
+        #pragma unroll
+        for (int i = threadIdx.x; i < BUF_U4; i += THREADS) {
+            int tok = i >> 4, col = i & 15;
+            int bytes = tok < rem ? 16 : 0;
+            size_t src = base + size_t(pos) * 16 + (bytes ? size_t(i) : 0);
+            int dst_idx = (tok << 4) | (col ^ (tok & 7));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                         :: "r"((unsigned)__cvta_generic_to_shared(dk + dst_idx)),
+                            "l"(keys + src), "r"(bytes) : "memory");
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                         :: "r"((unsigned)__cvta_generic_to_shared(dv + dst_idx)),
+                            "l"(values + src), "r"(bytes) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    stage(0, start, end - start);
+    int buf = 0;
+    const unsigned gm = 0xfu << (lane & 28);
+    for (int t = start; t < end; t += BLOCK_T, buf ^= 1) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if constexpr (WARPS > 1) __syncthreads();
+        else __syncwarp();
+        if (t + BLOCK_T < end) stage(buf ^ 1, t + BLOCK_T, end - t - BLOCK_T);
+
+        int w_t = t + warp * 16;
+        int valid = end - w_t;
+        if (valid > 0) {
+            if (valid > 16) valid = 16;
+            int row_off = (warp * 16 + r_ld) << 4;
+            int xor_k = r_ld & 7;
+            const uint4* tk = smem_k + buf * BUF_U4 + row_off;
+            const uint4* tv = smem_v + buf * BUF_U4 + row_off;
+
+            float S0[4] = {}, S1[4] = {};
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                int col = (ks * 2 + c_mat) ^ xor_k;
+                unsigned kr[4];
+                tc_ldmatrix_x4(kr, (unsigned)__cvta_generic_to_shared(tk + col));
+                unsigned a1 = HAS_HI ? q_a1[ks] : 0u;
+                unsigned a3 = HAS_HI ? q_a3[ks] : 0u;
+                tc_mma_m16n8k16(S0, q_a0[ks], a1, q_a2[ks], a3, kr[0], kr[2]);
+                tc_mma_m16n8k16(S1, q_a0[ks], a1, q_a2[ks], a3, kr[1], kr[3]);
+            }
+
+            float sc0 = (2 * tid_q + 0 < valid) ? (S0[0] * TC_SCALE_LOG2) : TC_NEG_INF;
+            float sc1 = (2 * tid_q + 1 < valid) ? (S0[1] * TC_SCALE_LOG2) : TC_NEG_INF;
+            float sc2 = (8 + 2 * tid_q + 0 < valid) ? (S1[0] * TC_SCALE_LOG2) : TC_NEG_INF;
+            float sc3 = (8 + 2 * tid_q + 1 < valid) ? (S1[1] * TC_SCALE_LOG2) : TC_NEG_INF;
+            float tm0 = fmaxf(fmaxf(sc0, sc1), fmaxf(sc2, sc3));
+            tm0 = fmaxf(tm0, __shfl_xor_sync(gm, tm0, 2, 4));
+            tm0 = fmaxf(tm0, __shfl_xor_sync(gm, tm0, 1, 4));
+            float next_m0 = fmaxf(row_m0, tm0);
+            float alpha0 = (row_l0 > 0.f) ? tc_fast_exp2(row_m0 - next_m0) : 0.f;
+            float p0 = (2 * tid_q + 0 < valid) ? tc_fast_exp2(sc0 - next_m0) : 0.f;
+            float p1 = (2 * tid_q + 1 < valid) ? tc_fast_exp2(sc1 - next_m0) : 0.f;
+            float p2 = (8 + 2 * tid_q + 0 < valid) ? tc_fast_exp2(sc2 - next_m0) : 0.f;
+            float p3 = (8 + 2 * tid_q + 1 < valid) ? tc_fast_exp2(sc3 - next_m0) : 0.f;
+            float tl0 = (p0 + p1) + (p2 + p3);
+            tl0 += __shfl_xor_sync(gm, tl0, 2, 4);
+            tl0 += __shfl_xor_sync(gm, tl0, 1, 4);
+            row_l0 = fmaf(row_l0, alpha0, tl0);
+            row_m0 = next_m0;
+            #pragma unroll
+            for (int nt = 0; nt < 16; ++nt) { O0[nt][0] *= alpha0; O0[nt][1] *= alpha0; }
+            unsigned p_a0 = tc_pack2(p0, p1), p_a2 = tc_pack2(p2, p3);
+
+            unsigned p_a1 = 0u, p_a3 = 0u;
+            if constexpr (HAS_HI) {
+                float hc0 = (2 * tid_q + 0 < valid) ? (S0[2] * TC_SCALE_LOG2) : TC_NEG_INF;
+                float hc1 = (2 * tid_q + 1 < valid) ? (S0[3] * TC_SCALE_LOG2) : TC_NEG_INF;
+                float hc2 = (8 + 2 * tid_q + 0 < valid) ? (S1[2] * TC_SCALE_LOG2) : TC_NEG_INF;
+                float hc3 = (8 + 2 * tid_q + 1 < valid) ? (S1[3] * TC_SCALE_LOG2) : TC_NEG_INF;
+                float tm1 = fmaxf(fmaxf(hc0, hc1), fmaxf(hc2, hc3));
+                tm1 = fmaxf(tm1, __shfl_xor_sync(gm, tm1, 2, 4));
+                tm1 = fmaxf(tm1, __shfl_xor_sync(gm, tm1, 1, 4));
+                float next_m1 = fmaxf(row_m1, tm1);
+                float alpha1 = (row_l1 > 0.f) ? tc_fast_exp2(row_m1 - next_m1) : 0.f;
+                float q0 = (2 * tid_q + 0 < valid) ? tc_fast_exp2(hc0 - next_m1) : 0.f;
+                float q1 = (2 * tid_q + 1 < valid) ? tc_fast_exp2(hc1 - next_m1) : 0.f;
+                float q2 = (8 + 2 * tid_q + 0 < valid) ? tc_fast_exp2(hc2 - next_m1) : 0.f;
+                float q3 = (8 + 2 * tid_q + 1 < valid) ? tc_fast_exp2(hc3 - next_m1) : 0.f;
+                float tl1 = (q0 + q1) + (q2 + q3);
+                tl1 += __shfl_xor_sync(gm, tl1, 2, 4);
+                tl1 += __shfl_xor_sync(gm, tl1, 1, 4);
+                row_l1 = fmaf(row_l1, alpha1, tl1);
+                row_m1 = next_m1;
+                #pragma unroll
+                for (int nt = 0; nt < 16; ++nt) { O1[nt][0] *= alpha1; O1[nt][1] *= alpha1; }
+                p_a1 = tc_pack2(q0, q1);
+                p_a3 = tc_pack2(q2, q3);
+            }
+
+            #pragma unroll
+            for (int np = 0; np < 8; ++np) {
+                int col = (np * 2 + c_mat) ^ xor_k;
+                unsigned vr[4];
+                tc_ldmatrix_x4_trans(vr, (unsigned)__cvta_generic_to_shared(tv + col));
+                float d0[4] = {O0[2 * np][0], O0[2 * np][1], HAS_HI ? O1[2 * np][0] : 0.f, HAS_HI ? O1[2 * np][1] : 0.f};
+                float d1[4] = {O0[2 * np + 1][0], O0[2 * np + 1][1], HAS_HI ? O1[2 * np + 1][0] : 0.f, HAS_HI ? O1[2 * np + 1][1] : 0.f};
+                tc_mma_m16n8k16(d0, p_a0, p_a1, p_a2, p_a3, vr[0], vr[1]);
+                tc_mma_m16n8k16(d1, p_a0, p_a1, p_a2, p_a3, vr[2], vr[3]);
+                O0[2 * np][0] = d0[0]; O0[2 * np][1] = d0[1];
+                O0[2 * np + 1][0] = d1[0]; O0[2 * np + 1][1] = d1[1];
+                if constexpr (HAS_HI) {
+                    O1[2 * np][0] = d0[2]; O1[2 * np][1] = d0[3];
+                    O1[2 * np + 1][0] = d1[2]; O1[2 * np + 1][1] = d1[3];
+                }
+            }
+        }
+        if constexpr (WARPS > 1) __syncthreads();
+        else __syncwarp();
+    }
+
+    if constexpr (WARPS == 1) {
+        if (gid < G) {
+            size_t h = head0 + gid;
+            if (splits > 1) {
+                SoftmaxPart* pt = parts + h * size_t(splits) + s;
+                if (tid_q == 0) { pt->peak = row_m0; pt->mass = row_l0; }
+                #pragma unroll
+                for (int nt = 0; nt < 16; ++nt) {
+                    pt->num[nt * 8 + 2 * tid_q + 0] = O0[nt][0];
+                    pt->num[nt * 8 + 2 * tid_q + 1] = O0[nt][1];
+                }
+            } else {
+                float inv = (row_l0 > 0.f) ? (1.f / row_l0) : 0.f;
+                B* dst = reinterpret_cast<B*>(out + h * 16);
+                #pragma unroll
+                for (int nt = 0; nt < 16; ++nt) {
+                    dst[nt * 8 + 2 * tid_q + 0] = B(O0[nt][0] * inv);
+                    dst[nt * 8 + 2 * tid_q + 1] = B(O0[nt][1] * inv);
+                }
+            }
+        }
+        if constexpr (HAS_HI) {
+            if (gid + 8 < G) {
+                size_t h = head0 + gid + 8;
+                if (splits > 1) {
+                    SoftmaxPart* pt = parts + h * size_t(splits) + s;
+                    if (tid_q == 0) { pt->peak = row_m1; pt->mass = row_l1; }
+                    #pragma unroll
+                    for (int nt = 0; nt < 16; ++nt) {
+                        pt->num[nt * 8 + 2 * tid_q + 0] = O1[nt][0];
+                        pt->num[nt * 8 + 2 * tid_q + 1] = O1[nt][1];
+                    }
+                } else {
+                    float inv = (row_l1 > 0.f) ? (1.f / row_l1) : 0.f;
+                    B* dst = reinterpret_cast<B*>(out + h * 16);
+                    #pragma unroll
+                    for (int nt = 0; nt < 16; ++nt) {
+                        dst[nt * 8 + 2 * tid_q + 0] = B(O1[nt][0] * inv);
+                        dst[nt * 8 + 2 * tid_q + 1] = B(O1[nt][1] * inv);
+                    }
+                }
+            }
+        }
+    } else {
+        // Reuse smem_k/smem_v after the trailing loop barrier (all cp.async ops finished).
+        float* s_out = reinterpret_cast<float*>(smem_k);
+        float* s_m = s_out + WARPS * G_ROWS * 128;
+        float* s_l = s_m + WARPS * G_ROWS;
+        if (gid < G) {
+            if (tid_q == 0) { s_m[warp * G_ROWS + gid] = row_m0; s_l[warp * G_ROWS + gid] = row_l0; }
+            float* so = s_out + (warp * G_ROWS + gid) * 128;
+            #pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                so[nt * 8 + 2 * tid_q + 0] = O0[nt][0];
+                so[nt * 8 + 2 * tid_q + 1] = O0[nt][1];
+            }
+        }
+        if constexpr (HAS_HI) {
+            if (gid + 8 < G) {
+                int rg = gid + 8;
+                if (tid_q == 0) { s_m[warp * G_ROWS + rg] = row_m1; s_l[warp * G_ROWS + rg] = row_l1; }
+                float* so = s_out + (warp * G_ROWS + rg) * 128;
+                #pragma unroll
+                for (int nt = 0; nt < 16; ++nt) {
+                    so[nt * 8 + 2 * tid_q + 0] = O1[nt][0];
+                    so[nt * 8 + 2 * tid_q + 1] = O1[nt][1];
+                }
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            int active_w = min(WARPS, (end - start + 15) / 16);
+            for (int g = 0; g < G; ++g) {
+                float m = TC_NEG_INF;
+                for (int w = 0; w < active_w; ++w) m = fmaxf(m, s_m[w * G_ROWS + g]);
+                float l = 0.f, acc[4] = {};
+                for (int w = 0; w < active_w; ++w) {
+                    float wl = s_l[w * G_ROWS + g];
+                    float wt = (wl > 0.f) ? tc_fast_exp2(s_m[w * G_ROWS + g] - m) : 0.f;
+                    l = fmaf(wt, wl, l);
+                    const float* so = s_out + (w * G_ROWS + g) * 128;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) acc[j] = fmaf(so[lane * 4 + j], wt, acc[j]);
+                }
+                size_t h = head0 + g;
+                if (splits > 1) {
+                    SoftmaxPart* pt = parts + h * size_t(splits) + s;
+                    if (!lane) { pt->peak = m; pt->mass = l; }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) pt->num[lane * 4 + j] = acc[j];
+                } else {
+                    float inv = (l > 0.f) ? (1.f / l) : 0.f;
+                    B* dst = reinterpret_cast<B*>(out + h * 16);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) dst[lane * 4 + j] = B(acc[j] * inv);
+                }
+            }
+        }
+    }
+#else
+    asm volatile("trap;");
+#endif
+}
+
+#define DEFINE_TC_GQA(W, G, DYN) \
+extern "C" __global__ \
+void attention_decode_gqa_tc_swz_w##W##_g##G( \
+    const uint4* q, const uint4* k, const uint4* v, const int* sl, uint4* o, SoftmaxPart* p, \
+    int H, int KV, int cap, int sp) { \
+    gqa_tc_swz_impl<W, G, DYN>(q, k, v, sl, o, p, H, KV, cap, sp); \
+}
+
+DEFINE_TC_GQA(1, 4, false)
+DEFINE_TC_GQA(1, 8, false)
+DEFINE_TC_GQA(1, 16, false)
+DEFINE_TC_GQA(2, 4, false)
+DEFINE_TC_GQA(2, 8, false)
+DEFINE_TC_GQA(2, 16, false)
+DEFINE_TC_GQA(4, 4, true)
+DEFINE_TC_GQA(4, 8, true)
+DEFINE_TC_GQA(4, 16, true)
+
+extern "C" __global__ void merge_log2_fast(const SoftmaxPart* parts, const int* slot, uint4* out, int H, int splits) {
+    int h = blockIdx.x, lane = threadIdx.x;
+    int len = slot[2 * (h / H) + 1] + 1;
+    int count = tc_active_splits(len, splits);
+    if (count <= 0) {
+        out[size_t(h) * 16 + lane] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+    const SoftmaxPart* in = parts + size_t(h) * size_t(splits);
+    const unsigned mask = 0xffffu << (threadIdx.x & 16);
+    float peak = TC_NEG_INF;
+    for (int s = lane; s < count; s += 16) peak = fmaxf(peak, in[s].peak);
+    #pragma unroll
+    for (int i = 8; i; i >>= 1) peak = fmaxf(peak, __shfl_xor_sync(mask, peak, i, 16));
+    float mass = 0.f, num[8] = {};
+    for (int s = 0; s < count; ++s) {
+        float sm = in[s].mass;
+        float w = (sm > 0.f) ? tc_fast_exp2(in[s].peak - peak) : 0.f;
+        mass = fmaf(w, sm, mass);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) num[j] = fmaf(in[s].num[lane * 8 + j], w, num[j]);
+    }
+    float inv_m = (mass > 0.f) ? (1.f / mass) : 0.f;
+    uint4 y;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) ((B*)&y)[j] = B(num[j] * inv_m);
+    out[size_t(h) * 16 + lane] = y;
 }
 """
