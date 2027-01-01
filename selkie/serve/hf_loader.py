@@ -23,12 +23,13 @@ from selkie.frontend import (
 from selkie.weight_bundle import (
     PackedPlanes, WeightBundle, convert_e4m3fn_to_e4m3fnuz, decode_bf16, decode_packed,
 )
+from . import jinja_mini
 from .engine import BackendChecks, BackendUnavailableError, ServeEngine
 from .tokenizer import Tokenizer
 
 __all__ = [
     "BackendCapability", "LoadedHFModel", "backend_family_matrix", "load_hf_model",
-    "normalize_backend_name", "resolve_backend_adapter",
+    "normalize_backend_name", "resolve_backend_adapter", "validate_qwen4_ple_config", "load_checkpoint_tokenizer",
 ]
 
 _BACKENDS = ("cuda_cute", "metal4", "rocm_hip", "tpu_pallas", "cpu_sme")
@@ -104,11 +105,16 @@ def capability(backend: str, family: str, quant: str, formats: set[str] | None,
                notes: str = "", *, ple_layer_ids=(), tensor_names=()) -> BackendCapability:
     quant = normalize_quant(quant)
     if family == "qwen4_35b_a3b":
-        notes += " PLE layers are unsupported."
-        tensor = next((name for name in tensor_names if "ple" in name.split(".")), None)
-        if ple_layer_ids or tensor:
-            detail = f"ple_layer_ids={ple_layer_ids!r}" if ple_layer_ids else f"tensor {tensor}"
-            return _ple_error(backend, quant, detail)
+        ple_names = tuple(n for n in tensor_names if _ple_tensor(n))
+        if ple_layer_ids or ple_names:
+            detail = f"ple_layer_ids={ple_layer_ids!r}" if ple_layer_ids else f"tensor {ple_names[0]}"
+            valid = (backend == "metal4" and quant in ("bf16", "auto")
+                     and isinstance(ple_layer_ids, (list, tuple)) and len(ple_layer_ids) == 1
+                     and type(ple_layer_ids[0]) is int and 1 <= ple_layer_ids[0] <= 40
+                     and ple_layer_ids[0] % 4 != 0)
+            if not valid or set(ple_names) - _ple_names(ple_layer_ids[0]-1, 128):
+                return _ple_error(backend, quant, detail)
+            quant = "bf16"
     if family not in FAMILIES or formats is None:
         missing = _MISSING.get(family, f"{family} decoder")
     elif quant not in formats:
@@ -176,24 +182,87 @@ def normalized_text_config(raw: dict) -> dict:
     return text
 
 
+def _ple_tensor(name):
+    return any(part == "ple" or part.startswith(("ngram_", "ple_")) for part in name.split("."))
+
+
+def _ple_names(layer, parts):
+    from selkie.models.qwen4 import ple_embedding_keys
+
+    meta, shards = ple_embedding_keys(layer, parts)
+    prefix = f"model.language_model.layers.{layer}.ple."
+    return set(meta + shards) | {prefix + key + ".weight" for key in
+                                 ("key_proj", "value_proj", "conv1d", "norm_query", "norm_key", "norm_conv")}
+
+
+def validate_qwen4_ple_config(raw, *, directory=None, names=()):
+    """Validate the text layout and all indexed PLE headers before binding weights."""
+    from selkie.models.qwen4 import ple_table_layout, qwen4_ple_weight_shapes, qwen4_weight_config
+    from selkie.weight_stream import WeightStream
+
+    text = raw.get("text_config", raw)
+    try:
+        required = ("ngram_size", "heads_per_ngram", "ple_conv_kernel_size", "split_ngram_parts")
+        if (any(type(text.get(k)) is not int or text[k] < 1 for k in required)
+                or type(text.get("num_hidden_layers", text.get("layers"))) is not int
+                or type(text.get("hidden_size", text.get("d_model"))) is not int
+                or "eos_token_id" not in text and "eos" not in text
+                or text.get("dtype", "bfloat16") not in ("bf16", "bfloat16")
+                or any(k not in ("linear_attention", "full_attention") for k in text.get("layer_types", ()))):
+            raise ValueError("missing or invalid PLE dimensions, layer types, dtype or EOS")
+        c, _, layer = qwen4_weight_config(text, "bf16", None, ...)
+        if (layer is None or type(c.eos) is not int or type(c.ple_dim) is not int or c.d_model <= 0
+                or c.streams < 1 or c.expert_codec not in (None, "bf16")):
+            raise ValueError("invalid PLE layer, EOS or embedding dimensions")
+        if directory is not None:
+            root = Path(directory)
+            index = json.loads((root/"model.safetensors.index.json").read_bytes())["weight_map"]
+            if c.split_ngram_parts > len(index):
+                raise ValueError("missing PLE shards")
+        if directory is None and not names:
+            return layer
+        expected = _ple_names(layer, c.split_ngram_parts)
+        unknown = {n for n in names if _ple_tensor(n)} - expected
+        if unknown:
+            raise ValueError(f"unknown PLE tensor {min(unknown)}")
+        if directory is not None:
+            mismatch = expected ^ {n for n in index if _ple_tensor(n)}
+            if mismatch:
+                raise ValueError(f"missing or unexpected PLE tensor {min(mismatch)}")
+            entries = WeightStream(root).entries
+            for key, shape in qwen4_ple_weight_shapes(c, layer).items():
+                entry = entries[key.replace(f"l{layer}.", f"model.language_model.layers.{layer}.")]
+                if entry.dtype != "BF16" or entry.shape != shape:
+                    raise ValueError(f"invalid PLE projection or gain {key}")
+            metadata, _ = ple_table_layout(entries, layer, c.ngram_size, c.heads_per_ngram,
+                                           c.ple_dim, c.split_ngram_parts)
+            if int(max(metadata[0]))*(c.vocab-1) >= 1 << 63:
+                raise ValueError("PLE multiplier exceeds the signed 64-bit token product bound")
+        return layer
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, OverflowError) as exc:
+        _ple_error("metal4", "bf16", str(exc)).require()
+
+
 def check_qwen4_ple(raw, backend, quant, *, directory=None, names=()):
-    """Fail before reading payloads, even if a PLE checkpoint omits the layer list."""
-    for config in (raw, raw.get("text_config", {})):
-        ids = config.get("ple_layer_ids")
-        if config.get("ple_layer_idx") is not None:
-            ids = [config["ple_layer_idx"]]
-        if ids is not None and ids != [] and ids != ():
-            _ple_error(backend, quant, f"ple_layer_ids={ids!r}").require()
-    if directory is not None:
-        index = directory / "model.safetensors.index.json"
+    """Reject unsupported PLE evidence before any device or weight binding."""
+    text = raw.get("text_config", raw)
+    declared = next((v for config in (text, raw)
+                     for v in (config.get("ple_layer_ids"), config.get("ple_layer_idx"))
+                     if v is not None and v != [] and v != ()), None)
+    if directory is not None and declared is None:
+        index = Path(directory) / "model.safetensors.index.json"
         if index.is_file():
             names = json.loads(index.read_bytes())["weight_map"]
-        elif any(directory.glob("*.safetensors")):
+        else:
             from selkie.weight_stream import WeightStream
-            names = WeightStream(directory).entries
-    for name in names:
-        if "ple" in name.split("."):
-            _ple_error(backend, quant, f"tensor {name}").require()
+            names = [name for file in Path(directory).glob("*.safetensors") for name in WeightStream(file).entries]
+    names = tuple(n for n in names if _ple_tensor(n))
+    if declared is None and not names:
+        return None
+    if declared is None or backend not in ("auto", "metal4") or normalize_quant(quant) not in ("auto", "bf16"):
+        detail = f"ple_layer_ids={declared!r}" if declared is not None else f"tensor {names[0]}"
+        _ple_error(backend, quant, detail).require()
+    return validate_qwen4_ple_config(raw, directory=directory, names=names)
 
 
 def backend_family_matrix(quant_format: str = "bf16") -> dict[str, dict[str, BackendCapability]]:
@@ -425,7 +494,7 @@ class LoadedHFModel:
     hf_config: HFTextConfig
     family: str
     quant_format: str
-    lowered: LoweredHFModel
+    _lowered: LoweredHFModel | None
     bundle: WeightBundle
     tokenizer: Tokenizer
     backend: str
@@ -435,7 +504,17 @@ class LoadedHFModel:
     source_format: str
     served_model_name: str | None
     _sources: dict[str, _Source] = field(repr=False)
+    has_ple: bool = False
     _closed: bool = field(default=False, init=False)
+
+    @property
+    def lowered(self) -> LoweredHFModel:
+        if self.has_ple:
+            raise BackendUnavailableError(
+                "Generic CoreIR cannot represent PLE. Use the native metal4 adapter with "
+                "instantiate_engine=True or from_hf_bundle.", backend="metal4", requirement="PLE")
+        assert self._lowered is not None
+        return self._lowered
 
     def _decode(self, name, scheme, planes):
         if self.backend == "rocm_hip" and scheme.packing_order == "e4m3fn":
@@ -456,6 +535,10 @@ class LoadedHFModel:
 
     def bind_weights(self, *, dtype=np.float32) -> dict[str, np.ndarray]:
         """Materialize owned canonical arrays, including tied aliases."""
+        if self.has_ple:
+            raise BackendUnavailableError(
+                "Generic weight binding omits PLE. Use the native metal4 adapter with "
+                "instantiate_engine=True or from_hf_bundle.", backend="metal4", requirement="PLE")
         return self._bind(dtype)
 
     def _bind(self, dtype, retain_packed=None, consume=None):
@@ -531,6 +614,40 @@ class LoadedHFModel:
         self.close()
 
 
+def load_generation_eos_ids(path: Path, vocab_size: int) -> tuple[int, ...]:
+    """Read generation stops without changing the model's EOS boundary."""
+    if not path.is_file():
+        return ()
+    eos = json.loads(path.read_bytes()).get("eos_token_id", [])
+    ids = eos if isinstance(eos, list) else [eos]
+    return tuple(dict.fromkeys(i for i in ids if type(i) is int and 0 <= i < vocab_size))
+
+
+def load_checkpoint_tokenizer(directory, checks):
+    """Resolve local tokenizer assets and merge generation stops without changing model EOS."""
+    root = Path(directory)
+    compat = root / "tokenizer-compat"
+    use_compat = (not (root / "tokenizer.json").is_file() and not (root / "tokenizer.model").is_file()
+                  and (compat / "tokenizer.json").is_file())
+    tokenizer = checks.tokenizer(compat if use_compat else root)
+    if tokenizer.chat_template and {"<|im_start|>", "<|im_end|>"} <= tokenizer.vocab.keys():
+        try:
+            tokenizer.apply_chat_template([{"role": "user", "content": ""}], add_generation_prompt=True)
+        except jinja_mini.UnsupportedChatTemplateError:
+            thinking = "<think>" in tokenizer.chat_template and {"<think>", "</think>"} <= tokenizer.vocab.keys()
+            tokenizer.chat_template = (
+                "{% for message in messages %}<|im_start|>{{ message['role'] }}\n"
+                "{{ message['content'] }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}"
+                "<|im_start|>assistant\n<think></think>{% endif %}" if thinking else "chatml")
+    generation = root / "generation_config.json"
+    with checks.require(f"cannot load {generation}", "valid generation_config.json",
+                        "Check the checkpoint's generation settings."):
+        stops = load_generation_eos_ids(generation, tokenizer.vocab_size)
+        if stops:
+            tokenizer.eos_token_ids = tuple(dict.fromkeys((*tokenizer.eos_token_ids, *stops)))
+    return tokenizer
+
+
 def load_hf_model(model_dir: str | Path, backend: str = "auto", dtype: str = "auto", *,
                   quant: str = "auto", max_model_len: int | None = None,
                   served_model_name: str | None = None, tokenizer: Tokenizer | None = None,
@@ -551,8 +668,17 @@ def load_hf_model(model_dir: str | Path, backend: str = "auto", dtype: str = "au
     if not isinstance(text, dict):
         raise ValueError("expected a text configuration")
     text = normalized_text_config(raw)
+    ple = None
     if is_qwen4_config(raw):
-        check_qwen4_ple(raw, backend, quant, directory=directory if path.is_dir() else None)
+        ple = check_qwen4_ple(raw, backend, quant, directory=directory if path.is_dir() else None)
+        if ple is not None:
+            if not path.is_dir():
+                _ple_error(backend, quant, "expected an indexed PLE directory").require()
+            backend, quant = "metal4", "bf16"
+            from selkie.models.qwen4 import qwen4_weight_config
+            c, _, _ = qwen4_weight_config(text, quant, None, ...)
+            text.update(streams=c.streams, hc_rank=c.hc_rank, index_heads=c.index_heads,
+                        index_dim=c.index_dim, budget=c.budget, rope_dim=c.rope_dim)
         text = dict(text, model_type="qwen4_35b_a3b")
         if text.get("layer_types") is not None:
             aliases = {"delta": "linear_attention", "linear": "linear_attention",
@@ -569,8 +695,10 @@ def load_hf_model(model_dir: str | Path, backend: str = "auto", dtype: str = "au
             path = files[0]
 
     def include(name):
-        if family == "qwen4_35b_a3b" and "ple" in name.split("."):
-            check_qwen4_ple(raw, backend, quant, names=(name,))
+        if family == "qwen4_35b_a3b" and _ple_tensor(name):
+            if ple is None:
+                _ple_error(backend, quant, f"tensor {name}").require()
+            return False
         return _text_tensor(name)
 
     bundle = WeightBundle(path, include=include)
@@ -589,12 +717,19 @@ def load_hf_model(model_dir: str | Path, backend: str = "auto", dtype: str = "au
     length = min(4096, limit or 4096) if max_model_len is None else max_model_len
     checks.model_len(length, limit)
     weights = canonicalize_weight_keys(config, shapes)
-    lowered = lower_hf_config_to_coreir(config, weights, ring_cap=length, verify=True)
+    has_ple = ple is not None
+    if has_ple:
+        lowered = None
+        mechanics = frozenset({"qwen4_ple"})
+    else:
+        lowered = lower_hf_config_to_coreir(config, weights, ring_cap=length, verify=True)
+        config, mechanics = lowered.config, lowered.mechanics
     if tokenizer is None:
-        tokenizer = checks.tokenizer(directory)
+        tokenizer = load_checkpoint_tokenizer(directory, checks)
     checks.vocabulary(tokenizer, config.params.get("unpadded_vocab_size") or config.params["vocab_size"])
-    loaded = LoadedHFModel(path, raw, lowered.config, family, quant, lowered, bundle, tokenizer,
-                           backend, dtype, length, lowered.mechanics, source, served_model_name, sources)
+    loaded = LoadedHFModel(path, raw, config, family, quant, lowered, bundle, tokenizer,
+                           backend, dtype, length, mechanics, source, served_model_name, sources,
+                           has_ple=has_ple)
     if not instantiate_engine:
         return loaded
     with loaded:

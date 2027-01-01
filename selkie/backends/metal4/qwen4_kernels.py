@@ -51,6 +51,8 @@ class Tape:
     def __init__(self, layout, bucket, mode):
         self.c, self.bucket, self.mode = layout.c, bucket, mode
         self.nd, self.nq = layout.nd, layout.nq
+        self.ple = getattr(layout, "ple", None)
+        self.batched = False
         self.has_draft = layout.draft
         self.max_len = layout.max_len
         self.shortlist_size, self.fifo_cap = layout.shortlist_size, layout.fifo_cap
@@ -58,6 +60,13 @@ class Tape:
         self.ops, self.artifacts, self.sizes = [], {}, {}
         self.concurrent = {}
         self.aliases = {}
+
+    @property
+    def tile(self):
+        return min(self.bucket, 8 if self.batched else 2)
+
+    def state_op(self, function, *args):
+        function(self, *args)
 
     def q4(self, key):
         return key + ".words" in self.ids
@@ -73,6 +82,8 @@ class Tape:
 
     def emit(self, name, grid, threads, args, body, helpers="", writable_ctrl=False):
         signature, bindings = [], []
+        if self.batched:
+            args = [*args, ("batch", "Qwen4BatchCtrl", "ctrl")]
         for i, arg in enumerate([*args, ("ctrl", "Qwen4Ctrl", "qwen4_ctrl", writable_ctrl)]):
             var, dtype, key, *write = arg
             access = AccessMode.WRITE if write and write[0] else AccessMode.READ
@@ -90,13 +101,20 @@ class Tape:
         # prefix. Neither may execute even partially on a rejected count.
         guard = (f"if (!fits_context(rcb, M, {self.max_len}u)) return;"
                  if self.mode in ("ar", "repair") else "")
-        source = _HEADER + helpers + f"""
+        header, prologue, control, group = _HEADER, "", "rcb", "tg"
+        if self.batched:
+            grid, prologue, rows = self.batch_launch(grid, args)
+            prologue += "\n    "
+            header = _BATCH_HEADER
+            helpers = helpers.replace("constant RoundControlBlock &", "thread const RoundControlBlock &")
+            control, group, guard = "runner_rcb", "group_id", ""
+        source = header + helpers + f"""
 kernel void {name}({', '.join(signature)},
-    constant RoundControlBlock &rcb [[buffer(30)]],
-    uint3 tg [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
+    constant RoundControlBlock &{control} [[buffer(30)]],
+    uint3 {group} [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint li [[thread_index_in_threadgroup]]) {{
-    const uint M = {rows};
+    {prologue}const uint M = {rows};
     if (M == 0u || M > {self.bucket}u) return;
     {guard}
     {body}
@@ -182,7 +200,7 @@ def _q4_unpack(word, scale, bias, q0="q0", q1="q1"):
 
 def _matrix(t, key, tag, k, *, dense="bfloat", input_type="bfloat",
             lane_start="lane", lane_stride="32", count_expr="count", row_expr="r",
-            cap=None, paired=False, scalar=False):
+            cap=None, paired=False, scalar=False, cached=False):
     """One SIMD dot per row, optionally sharing inputs with a second dot at wr+N."""
     cap = "CAP" if cap is None else cap
     index = "" if scalar else "[r]"
@@ -242,12 +260,14 @@ def _matrix(t, key, tag, k, *, dense="bfloat", input_type="bfloat",
         if k % 4 == 0:
             width = 4
             ptr = f"reinterpret_cast<device const {dense}4 *>({tag})"
-            weights = f"float4 w = float4({ptr}[ulong(wr)*{k//4}+j]);"
+            row = "row_cache[sg][j]" if cached else f"{ptr}[ulong(wr)*{k//4}+j]"
+            weights = f"float4 w = float4({row});"
             mac = f"""
                 float4 a = float4(reinterpret_cast<device const {input_type}4 *>(src)[({row_expr})*{k//4}+j]);
                 {acc} += dot(a,w);"""
             if paired:
-                weights += f"\n        float4 up_w = float4({ptr}[ulong(wr+N)*{k//4}+j]);"
+                up_row = f"row_cache[sg][{k//4}+j]" if cached else f"{ptr}[ulong(wr+N)*{k//4}+j]"
+                weights += f"\n        float4 up_w = float4({up_row});"
                 mac += f"\n                {up} += dot(a,up_w);"
         else:
             width = 1
@@ -271,7 +291,7 @@ def _matrix(t, key, tag, k, *, dense="bfloat", input_type="bfloat",
 
 def _dense(t, name, n, args, body, rows=1):
     groups = 4 if n >= 512 or name == "q4_moe_router_shared_gate" else 2
-    tile = min(t.bucket, 2)
+    tile = t.tile
     t.emit(name, ((n+groups-1)//groups, (t.bucket+tile-1)//tile, rows), (32, groups, 1), args, f"""
     constexpr uint CAP = {tile};
     uint col = tg.x*{groups} + sg, r0 = tg.y*CAP;
@@ -284,7 +304,7 @@ def _dense(t, name, n, args, body, rows=1):
 
 def linear(t, key, src, dst, n, k, *, name="q4_linear", rows=1):
     row = "r0+r" if rows == 1 else f"(r0+r)*{rows}+tg.z"
-    weights, dot = _matrix(t, key, "wgt", k, row_expr=row, cap=min(t.bucket, 2))
+    weights, dot = _matrix(t, key, "wgt", k, row_expr=row, cap=t.tile)
     _dense(t, name, n, [("src", "bfloat", src), *weights, ("out", "bfloat", dst, True)],
            dot + f"""
     if (!lane) for (uint r=0; r<count; ++r) out[({row})*{n}+col] = bfloat(acc[r]);
@@ -295,7 +315,7 @@ def qkvz_ab(t, p):
     c = t.c
     v = c.H_v*c.D_v
     qkv = 2*c.H_k*c.D_k + v
-    tile = min(t.bucket, 2)
+    tile = t.tile
     qz, qdot = _matrix(t, p+"qkvz", "qz", c.d_model, row_expr="r0+r", cap=tile)
     ab, adot = _matrix(t, p+"ab", "ab", c.d_model, row_expr="r0+r", cap=tile)
     _dense(t, "q4_qkvz_ab", qkv+v+2*c.H_v, [
@@ -398,7 +418,7 @@ def hc(t, p, *, inject=False, normalize=False, mixer=False):
     down_result = "acc[r]" if t.q4(p+"down") else "float(bfloat(acc[r]))"
     up_result = "acc[r]" if t.q4(p+"up") else "float(bfloat(acc[r]))"
     t.temp("hc.low", t.bucket*rank*2)
-    tile = min(t.bucket, 2)
+    tile = t.tile
     split = wide >= 1024
     lanes = dict(lane_start="sg*32u + lane", lane_stride="128u") if split else {}
     down, ddot = _matrix(t, p+"down", "down", wide, row_expr="r0+r", cap=tile, **lanes)
@@ -448,11 +468,11 @@ def hc(t, p, *, inject=False, normalize=False, mixer=False):
         _dense(t, "q4_hc_down_silu_alpha", n, args, body)
     up, udot = _matrix(t, p+"up", "up", rank, input_type=low_type, row_expr="r0+r", cap=tile)
     args = [("src", low_type, "hc.low"), *up, ("norm", "bfloat", "norm"), ("x", "bfloat", "x", True)]
-    if rank == 256 and t.q4(p+"up"):
+    if rank == 256 and t.q4(p+"up") and not t.batched:
         # One Q4 word per lane. Reuse the two FP16 vectors across streams.
         args[0] = ("src", "half4", "hc.low")
         t.emit("q4_hc_up_sigmoid_mean", ((d+3)//4, (t.bucket+1)//2, 1), (32, 4, 1), args, f"""
-    constexpr uint TILE = {min(t.bucket, 2)};
+    constexpr uint TILE = {t.tile};
     uint col = tg.x*4 + sg, r0 = tg.y*TILE;
     if (col >= {d} || r0 >= M) return;
     uint tile_n = min(TILE, M-r0);
@@ -506,7 +526,25 @@ def _moe_projection(t, p, gu):
         src, dst = "moe.active", "moe.values"
         common, routed = "down_proj.weight", "experts.down_proj"
         name = "q4_moe_down_combined"
-    tile = 2 if gu else 4
+    tile = t.tile if t.batched else (2 if gu else 4)
+
+    # Multiple eight-row tiles of a hot expert reuse a single BF16 load per
+    # column. Each SIMD lane owns its K coordinates throughout the launch.
+    plane = k*(2 if gu else 1)
+    cached = (t.batched and t.bucket > tile and k % 4 == 0 and plane <= 4096
+              and not t.q4(p+common) and not t.q4(p+routed))
+    columns = min(4, 8192//plane) if cached else 4
+    preload = ""
+    if cached:
+        up_load = f"row_cache[sg][{k//4}+j] = matrix[ulong(wr+N)*{k//4}+j];" if gu else ""
+        preload = f"""
+    threadgroup bfloat4 row_cache[{columns}][{plane//4}];
+    auto matrix = reinterpret_cast<device const bfloat4 *>(tg.y ? expert_w : shared_w);
+    for (uint j=lane; j<{k//4}; j+=32) {{
+        row_cache[sg][j] = matrix[ulong(wr)*{k//4}+j];
+        {up_load}
+    }}
+    """
 
     def fence(value):
         # Shared projections return BF16. Quantized routed projections
@@ -515,7 +553,7 @@ def _moe_projection(t, p, gu):
         return f"tg.y ? float(half({value})) : {bf}" if t.q4(p+routed) else bf
 
     def project(single):
-        options = dict(paired=gu, scalar=single, cap=tile, count_expr="active",
+        options = dict(paired=gu, scalar=single, cap=tile, count_expr="active", cached=cached,
                        row_expr="tg_row[0]" if single else "tg_row[r0+r]")
         shared, sdot = _matrix(t, p+common, "shared_w", k, **options)
         experts, edot = _matrix(t, p+routed, "expert_w", k, **options)
@@ -536,18 +574,23 @@ def _moe_projection(t, p, gu):
             for (uint r=0; r<{tile}; ++r) if (r<active) {{
                 {write}
             }}"""
+        dot = sdot if cached else f"if (!tg.y) {{ {sdot} }} else {{ {edot} }}"
         body = f"""
         float acc{init};
         {"float up_acc"+init+";" if gu else ""}
-        if (!tg.y) {{ {sdot} }} else {{ {edot} }}
+        {dot}
         if (!lane) {{
             {write}
         }}"""
         return shared, experts, body
 
-    shared, experts, single = project(True)
-    _, _, multi = project(False)
-    t.emit(name, ((n+3)//4, t.bucket*c.top_k+1, 1), (32, 4, 1), [
+    shared, experts, multi = project(False)
+    singleton = ""
+    if not t.batched:
+        _, _, single = project(True)
+        singleton = f"if (count==1) {{ {single} return; }}"
+    routes = min(t.bucket*c.top_k, c.experts) if t.batched else t.bucket*c.top_k
+    t.emit(name, ((n+columns-1)//columns, routes+1, 1), (32, columns, 1), [
         ("src", "bfloat", src), ("groups", "uint", "moe.groups"), *shared, *experts,
         ("dst", "bfloat" if gu else "float", dst, True)], f"""
     constexpr uint CAP = {t.bucket}, K = {c.top_k}, N = {n};
@@ -563,13 +606,11 @@ def _moe_projection(t, p, gu):
         tg_outrow[li] = outrow;
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint col = tg.x*4+sg;
+    uint col = tg.x*{columns}+sg;
     if (col>=N) return;
     uint wr = expert*{2 if gu else 1}*N+col;
-    if (count==1) {{
-        {single}
-        return;
-    }}
+    {preload}
+    {singleton}
     for (uint r0=0; r0<count; r0+={tile}) {{
         uint active = min({tile}u, count-r0);
         {multi}
@@ -580,13 +621,14 @@ def _moe_projection(t, p, gu):
 def moe(t, p, next_hc):
     c = t.c
     e, k, d = c.experts, c.top_k, c.d_model
-    t.temp("moe.scores", 8*e*4)
-    t.temp("moe.gate", 8*4)
-    t.temp("moe.prob", 8*k*4)
-    t.temp("moe.groups", (1+8*k*10)*4)
-    t.temp("moe.active", 8*(k+1)*c.expert_dim*2)
+    cap = max(8, t.bucket)
+    t.temp("moe.scores", cap*e*4)
+    t.temp("moe.gate", cap*4)
+    t.temp("moe.prob", cap*k*4)
+    t.temp("moe.groups", (1+cap*k*(cap+2))*4)
+    t.temp("moe.active", cap*(k+1)*c.expert_dim*2)
     t.temp("moe.values", t.bucket*(k+1)*d*4)
-    tile = min(t.bucket, 2)
+    tile = t.tile
     router, rdot = _matrix(t, p+"router.weight", "router", d, dense="float", row_expr="r0+r", cap=tile)
     gate, gdot = _matrix(t, p+"shared_expert_gate.weight", "shared_w", d, dense="float", row_expr="r0+r", cap=tile)
     _dense(t, "q4_moe_router_shared_gate", e+1, [
@@ -602,19 +644,19 @@ def moe(t, p, next_hc):
     }}
     """)
     # Keep probability slots in top-k order. Only the dispatch table is sorted.
-    threads = 32*t.bucket*max(1, (k+31)//32)
+    threads = 32*min(t.bucket, 16)
     t.emit("q4_moe_topk8_compact", (1, 1, 1), (threads, 1, 1), [
         ("scores", "float", "moe.scores"), ("prob", "float", "moe.prob", True),
         ("groups", "uint", "moe.groups", True), ("gate", "float", "moe.gate", True)], f"""
     constexpr uint CAP = {t.bucket}, K = {k}, E = {e}, L = (E+31)/32;
     threadgroup uint ids[CAP*K], seen[L], prefix[L], counts[E], rank[CAP*K];
-    if (sg<M) {{
-        if (!lane) gate[sg] = 1.f/(1.f+exp(-gate[sg]));
+    for (uint row=sg; row<M; row+={threads//32}) {{
+        if (!lane) gate[row] = 1.f/(1.f+exp(-gate[row]));
         float scores_local[L], mass[K], peak = 0.f, total = 0.f;
         bool bad = false;
         for (uint j=0; j<L; ++j) {{
             uint i = lane+j*32;
-            float v = i<E ? scores[sg*E+i] : -INFINITY;
+            float v = i<E ? scores[row*E+i] : -INFINITY;
             if (i<E && !isfinite(v)) {{ bad = true; v = 0.f; }}
             scores_local[j] = v;
         }}
@@ -629,17 +671,17 @@ def moe(t, p, next_hc):
             float v = simd_max(best);
             uint chosen = simd_min(best==v ? id : E);
             if (id==chosen) scores_local[id/32] = -INFINITY;
-            if (!lane) ids[sg*K+a] = chosen;
+            if (!lane) ids[row*K+a] = chosen;
             if (a==0) peak = v;
             mass[a] = exp(v-peak);
             total += mass[a];
         }}
         for (uint a=lane; a<K; a+=32)
-            prob[sg*K+a] = bad ? NAN : mass[a]/(total+1.e-20f);
+            prob[row*K+a] = bad ? NAN : mass[a]/(total+1.e-20f);
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint pairs = M*K;
-    // At most 64 pairs. A single ordered pass avoids atomic races and
+    // At most 512 pairs. A single ordered pass avoids atomic races and
     // assigns stable per-expert ranks without scanning preceding pairs.
     if (!li) {{
         for (uint w=0; w<L; ++w) seen[w] = 0;
@@ -829,6 +871,89 @@ inline int previous(constant RoundControlBlock &rcb, int node) {
     return node < 0 ? node - 1 : rcb.anc[node];
 }
 """
+
+
+def ple_block(t, p):
+    """Compute the two independent projections, then one gate per residual stream."""
+    c = t.c
+    d, wide = c.d_model, c.d_model*c.streams
+    p += "ple."
+    for key, width in (("ple.k", wide), ("ple.v", d), ("ple.gated_v", wide), ("ple.gated_v_norm", wide)):
+        t.temp(key, t.bucket*width*2)
+    t.concurrent[len(t.ops)] = len(t.ops)+2
+    linear(t, p+"key_proj.weight", "ple_embed_in", "ple.k", wide, c.ple_dim, name="q4_ple_key_proj")
+    linear(t, p+"value_proj.weight", "ple_embed_in", "ple.v", d, c.ple_dim, name="q4_ple_value_proj")
+    # Each SIMD group owns a full stream. All gains were folded in FP32 at load.
+    t.emit("q4_ple_gate_norm", (c.streams, t.bucket, 1), (32, 1, 1), [
+        ("key", "bfloat", "ple.k"), ("value", "bfloat", "ple.v"), ("h", "bfloat", "h"),
+        ("kg", "float", p+"norm_key.weight"), ("qg", "float", p+"norm_query.weight"),
+        ("cg", "float", p+"norm_conv.weight"), ("skip", "bfloat", "ple.gated_v", True),
+        ("rows", "bfloat", "ple.gated_v_norm", True)], f"""
+    constexpr uint D = {d}, W = {wide};
+    """ + """
+    uint m = tg.y, s = tg.x*D, base = m*W+s;
+    if (m >= M) return;
+    float kk = 0.f, qq = 0.f;
+    for (uint j=lane; j<D; j+=32) {
+        float k = float(key[base+j]), q = float(h[base+j]);
+        kk = fma(k,k,kk);
+        qq = fma(q,q,qq);
+    }
+    float ik = rsqrt(simd_sum(kk)/float(D)+1.e-6f);
+    float iq = rsqrt(simd_sum(qq)/float(D)+1.e-6f);
+    float g = 0.f;
+    for (uint j=lane; j<D; j+=32) {
+        float k = float(bfloat(float(key[base+j])*ik*kg[s+j]));
+        float q = float(bfloat(float(h[base+j])*iq*qg[s+j]));
+        g += float(bfloat(k*q));
+    }
+    g = float(bfloat(simd_sum(g)));
+    g = float(bfloat(g/sqrt(float(D))));
+    g = float(bfloat(sign(g)*sqrt(max(abs(g),1.e-6f))));
+    float gate = float(bfloat(1.f/(1.f+exp(-g)))), vv = 0.f;
+    for (uint j=lane; j<D; j+=32) {
+        bfloat v = bfloat(gate*float(value[m*D+j]));
+        skip[base+j] = v;
+        vv = fma(float(v),float(v),vv);
+    }
+    float iv = rsqrt(simd_sum(vv)/float(D)+1.e-6f);
+    for (uint j=lane; j<D; j+=32)
+        rows[base+j] = bfloat(float(skip[base+j])*iv*cg[s+j]);
+    """)
+    t.state_op(_ple_conv, p, wide)
+
+
+def _ple_conv(t, p, wide):
+    ar = t.mode == "ar"
+    args = [("x", "bfloat", "ple.gated_v_norm"), ("skip", "bfloat", "ple.gated_v"),
+            ("w", "bfloat", p+"conv1d.weight"), ("hist", "bfloat", "ple_conv_hist", ar),
+            ("h", "bfloat", "h", True)]
+    if not ar:
+        args.append(("rows", "bfloat", "ple_conv_pending", True))
+    t.emit("q4_ple_conv_silu_add", ((wide+127)//128, t.bucket, 1), (128, 1, 1), args, f"""
+    constexpr uint W = {wide};
+    """ + """
+    uint j = tg.x*128+li, m = tg.y, i = m*W+j;
+    if (m>=M || j>=W) return;
+    int node = int(m), taps[4];
+    for (int k=3; k>=0; --k) {
+        taps[k] = node;
+        for (uint a=0; a<3; ++a) node = previous(rcb,node);
+    }
+    float acc = 0.f;
+    for (uint k=0; k<4; ++k) {
+        int at = taps[k];
+        float sample = at < 0 ? float(hist[(9+at)*W+j]) : float(x[at*W+j]);
+        acc = fma(sample,float(w[j*4+k]),acc);
+    }
+    float conv_acc = float(bfloat(acc));
+    bfloat conv = bfloat(conv_acc/(1.f+exp(-conv_acc)));
+    bfloat branch = bfloat(float(skip[i])+float(conv));
+    h[i] = bfloat(float(h[i])+float(branch));
+    """ + ("""
+    for (uint k=1; k<9; ++k) hist[(k-1)*W+j] = hist[k*W+j];
+    hist[8*W+j] = x[i];
+    """ if ar else "rows[i] = x[i];"), helpers=_HISTORY)
 
 
 def _causal_conv(t, p, kind, width, dilation, source, history, pending, output):
@@ -1453,6 +1578,18 @@ def _qsa_commit(t, scope, i, layers, accepted):
 
 def commits(t):
     c = t.c
+    if t.ple is not None:
+        wide = c.streams*c.d_model
+        t.emit("q4_ple_conv_commit", ((wide+127)//128, 1, 1), (128, 1, 1), [
+            ("hist", "bfloat", "ple_conv_hist", True), ("rows", "bfloat", "ple_conv_pending")], f"""
+        constexpr uint W = {wide};
+        uint j = tg.x*128+li, count = ctrl->accepted_len;
+        if (j>=W || !fits_context(rcb, count, {t.max_len}u)) return;
+        for (uint k=0; k<9; ++k) {{
+            uint src = count+k;
+            hist[k*W+j] = src<9 ? hist[src*W+j] : rows[uint(ctrl->accept_path[src-9])*W+j];
+        }}
+        """)
     if t.nd:
         vector = c.D_k == 128
         dtype = "float4" if vector else "float"
@@ -1665,26 +1802,30 @@ def _decoder(t, kinds):
     else:
         t.aliases["h"] = "target_wide_hidden" if t.mode == "ar" else "target_pending_hidden"
         args = [("table", "bfloat", "embed_tokens"), ("h", "bfloat", "h", True)]
-        ar = t.mode == "ar"
+        ar = t.mode == "ar" and not t.batched
+        token = "batch->tokens[m]" if t.batched else "rcb.tokens[m]"
         if ar:
             args.append(("lengths", "int", "target_lengths", True))
         t.emit("q4_embed_init_h", ((wide+127)//128, t.bucket, 1), (128, 1, 1), args, f"""
             uint m=tg.y, i=tg.x*128+li;
             if (m>=M || i>={wide}) return;
-            h[m*{wide}+i]=table[ulong(rcb.tokens[m])*{d}+i%{d}];
+            h[m*{wide}+i]=table[ulong({token})*{d}+i%{d}];
         """ + ("if (!i) lengths[0]=int(rcb.pos)+1;" if ar else ""))
     di = qi = 0
     for j, kind in enumerate(kinds):
         p = scope + f"l{j}."
-        hc(t, p+"attn_hc.", normalize=j == 0)
+        inject_ple = not draft and j == t.ple
+        if inject_ple:
+            ple_block(t, p)
+        hc(t, p+"attn_hc.", normalize=j == 0 or inject_ple)
         if kind == "linear_attention":
             qkvz_ab(t, p)
-            delta(t, p, di)
+            t.state_op(delta, p, di)
             di += 1
             width = v
         else:
             linear(t, p+"qkv_idx", "x", "qkv_idx", qrows, d, name="q4_qkv_idx")
-            qsa(t, p, qi)
+            t.state_op(qsa, p, qi)
             qi += 1
             width = c.n_heads*c.head_dim
         if draft:
@@ -1693,7 +1834,7 @@ def _decoder(t, kinds):
         linear(t, p+"o_proj.weight", "attn", "y", d, width, name="q4_o_proj")
         hc(t, p+"mlp_hc.", inject=True)
         nxt = scope+"mixer." if j+1 == len(kinds) else f"l{j+1}.attn_hc."
-        moe(t, p, nxt)
+        moe(t, p, None if not draft and j+1 == t.ple else nxt)
     if draft:
         wave = t.mode == "wave"
         args = [("h", "bfloat", "h"), ("dest", "bfloat",
@@ -1713,7 +1854,10 @@ def _decoder(t, kinds):
             if (!i) lengths[1]=int(rcb.pos)+int(M);
         """))
     hc(t, scope+"mixer.", mixer=True)
-    lm_head(t)
+    if t.batched:
+        _batch_head(t)
+    else:
+        lm_head(t)
 
 
 def make_tape(layout, kind, bucket):
@@ -1734,4 +1878,143 @@ def make_tape(layout, kind, bucket):
     if kind == "mtp_wave" or (layout.draft and kind == "target_vacr"):
         t.mode = "wave" if kind == "mtp_wave" else "repair"
         _decoder(t, ("full_attention",))
+    return t
+
+
+_BATCH_HEADER = _HEADER.replace("constant RoundControlBlock &", "thread const RoundControlBlock &") + """
+struct Qwen4BatchCtrl {
+    uint active_batch, batch_size, batch_idx, start_pos, seq_len, max_len, flags, _pad;
+    int tokens[64];
+    uint pos[64];
+};
+static_assert(sizeof(Qwen4BatchCtrl)==544, "Qwen4BatchCtrl ABI");
+"""
+
+
+class BatchTape(Tape):
+    """Run dense work across rows. Lift recurrent kernels over slots on grid Z."""
+
+    def __init__(self, layout, width, prefill):
+        super().__init__(layout, width, "verify" if prefill else "ar")
+        self.batched = True
+        self.prefill = prefill
+        self.width = width
+        self.max_batch = layout.max_batch
+        self.state_strides = layout.state_strides
+        self.row_bytes = {}
+        self.per_row = False
+
+    def temp(self, name, nbytes):
+        if self.per_row:
+            nbytes *= self.width
+        self.row_bytes[name] = nbytes//self.width
+        super().temp(name, nbytes)
+
+    def state_op(self, function, *args):
+        if not self.prefill:
+            self.per_row = True
+            self.bucket = 1
+            c = self.c
+            # The two projections read packed rows of different widths.
+            if function is delta:
+                self.row_bytes["attn"] = 2*c.H_v*c.D_v
+            elif function is qsa:
+                self.row_bytes["attn"] = 2*c.n_heads*c.head_dim
+        function(self, *args)
+        self.bucket = self.width
+        self.per_row = False
+
+    def batch_launch(self, grid, args):
+        """Use byte strides for state and tightly packed scratch strides for activations."""
+        rows = "batch->seq_len" if self.prefill else "batch->active_batch"
+        setup = ["uint3 tg = group_id;"]
+        if self.per_row:
+            if grid[2] != 1:
+                raise ValueError("Expected a single decode row before batch expansion")
+            grid = (*grid[:2], self.width)
+            setup += ["uint slot = group_id.z;", "tg.z = 0;",
+                      "if (slot >= batch->active_batch) return;"]
+            rows = "1u"
+        else:
+            setup.append("uint slot = batch->batch_idx;")
+        setup.append(f"if (slot >= {self.max_batch}u) return;")
+        if self.per_row or self.prefill:
+            pos = "batch->start_pos" if self.prefill else "batch->pos[slot]"
+            setup += ["RoundControlBlock rcb = {};", f"rcb.pos = {pos};",
+                      f"rcb.active_M = {rows};", "rcb.max_ctx = batch->max_len;",
+                      f"if (rcb.pos + rcb.active_M > {self.max_len}u) return;",
+                      "for (uint a=0; a<8; ++a) { rcb.anc[a]=int(a)-1; rcb.row_pos[a]=uint(rcb.pos)+a; }"]
+            for var, dtype, key, *_ in args:
+                name = key[0] if isinstance(key, tuple) else key
+                if name in self.state_strides:
+                    stride = self.state_strides[name]
+                elif self.per_row and name in self.row_bytes:
+                    stride = self.row_bytes[name]
+                elif self.per_row and name == "h":
+                    stride = 2*self.c.d_model*self.c.streams
+                else:
+                    continue
+                setup.append(f"{var} += ulong(slot)*{stride}ul/sizeof({dtype});")
+        return grid, "\n    ".join(setup), rows
+
+
+def _batch_head(t):
+    """Use the same SIMD reduction for every batch width, including a single row."""
+    c = t.c
+    linear(t, "lm_head", "x", "logits", c.vocab, c.d_model, name="q4_batch_lm_head")
+    t.emit("q4_batch_argmax", (t.bucket, 1, 1), (256, 1, 1), [
+        ("scores", "bfloat", "logits"), ("out", "int", "out", True)], f"""
+    constexpr uint V = {c.vocab};
+    """ + """
+    if (tg.x >= M) return;
+    float best = -INFINITY;
+    uint id = V;
+    bool has_nonfinite = false;
+    for (uint j=li; j<V; j+=256) {
+        float v = float(scores[tg.x*V+j]);
+        // Check the exponent bits even under Metal fast math.
+        has_nonfinite |= (as_type<uint>(v) & 0x7f800000u) == 0x7f800000u;
+        if (v > best) { best = v; id = j; }
+    }
+    threadgroup float peaks[8];
+    threadgroup uint ids[8], invalid[8];
+    float peak = simd_max(best);
+    uint winner = simd_min(best==peak ? id : V);
+    has_nonfinite = simd_any(has_nonfinite);
+    if (!lane) { peaks[sg] = peak; ids[sg] = winner; invalid[sg] = uint(has_nonfinite); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg) return;
+    best = lane<8 ? peaks[lane] : -INFINITY;
+    id = lane<8 ? ids[lane] : V;
+    peak = simd_max(best);
+    winner = simd_min(best==peak ? id : V);
+    has_nonfinite = simd_any(lane<8 && invalid[lane]!=0u);
+    if (!lane) out[tg.x] = has_nonfinite ? -1 : int(winner);
+    """)
+
+
+def make_batch_tape(layout, width, prefill=False):
+    t = BatchTape(layout, width, prefill)
+    _decoder(t, layout.kinds)
+    if prefill:
+        commits(t)
+        wide = t.c.streams*t.c.d_model
+        t.emit("q4_batch_publish_hidden", ((wide+127)//128, 1, 1), (128, 1, 1), [
+            ("rows", "bfloat", "target_pending_hidden"),
+            ("last", "bfloat", "target_wide_hidden", True)], f"""
+        uint j = tg.x*128+li;
+        if (j < {wide}) last[j] = rows[(M-1)*{wide}+j];
+        """)
+    return t
+
+
+def make_batch_reset(layout):
+    t = BatchTape(layout, 1, False)
+    for key, stride in t.state_strides.items():
+        t.emit("q4_reset_"+key, ((stride+1023)//1024, 1, 1), (256, 1, 1),
+               [("state", "uchar", key, True)], f"""
+        ulong at = ulong(tg.x*256+li)*4;
+        for (uint k=0; k<4 && at+k<{stride}ul; ++k)
+            state[ulong(slot)*{stride}ul+at+k] = 0;
+        """)
     return t

@@ -1,4 +1,4 @@
-"""Single-sequence serving with a fresh native Metal 4 lease per request."""
+"""Native Metal 4 serving with isolated episode state and shared sealed weights."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import platform
 import sys
 from contextlib import ExitStack
 from pathlib import Path
+from threading import RLock
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -29,13 +30,15 @@ def default_quant(family, source):
 
 
 def validate_checkpoint(raw, names, source, quant):
-    from selkie.serve.hf_loader import is_qwen4_config, normalized_text_config
+    from selkie.serve.hf_loader import check_qwen4_ple, is_qwen4_config, normalized_text_config
 
     if not is_qwen4_config(raw):
         return
+    check_qwen4_ple(raw, "metal4", quant, names=names)
     text = normalized_text_config(raw)
     head_dim = text.get("head_dim", 256)
-    rope_dim = text.get("rope_dim", 64)
+    rope_dim = text.get("rope_dim", head_dim * text["partial_rotary_factor"]
+                        if "partial_rotary_factor" in text else 64)
     # These are constants in qwen4_kernels and the native graph, not
     # arguments supplied by the weight encoder.
     fixed = dict(rope_theta=1e7, rms_norm_eps=1e-6, linear_conv_kernel_dim=4,
@@ -57,7 +60,7 @@ def validate_checkpoint(raw, names, source, quant):
         raise ValueError("Metal Qwen4 does not support sliding attention or softcaps")
     if "partial_rotary_factor" in text and text["partial_rotary_factor"] * head_dim != rope_dim:
         raise ValueError("Metal Qwen4 partial_rotary_factor must match rope_dim")
-    if rope_dim % 2 or not 0 < rope_dim <= min(text.get("index_dim", 128), head_dim):
+    if rope_dim % 2 or not 0 < rope_dim <= min(text.get("index_dim", text.get("indexer_head_dim", 128)), head_dim):
         raise ValueError("Metal Qwen4 requires an even rope_dim within both index and attention heads")
     if not 1 <= text.get("num_experts_per_tok", text.get("top_k", 8)) <= min(
             8, text.get("num_experts", text.get("experts", 256))):
@@ -172,12 +175,19 @@ class _MetalEngine(LogitsEngine):
     def __init__(self, tokenizer, model_path, native, **options):
         super().__init__(tokenizer, model_path, backend="metal4", **options)
         self._native = native
+        self._lifecycle = RLock()
+
+    def _live_native(self):
+        if self._native is None:
+            raise RuntimeError("Closed Metal engine")
+        return self._native
 
     def _logits(self, prompt_ids, cancel_event):
         if cancel_event.is_set():
             return
-        native = self._native
-        episode = native.open_episode(max_len=self.info.max_model_len)
+        with self._lifecycle:
+            native = self._live_native()
+            episode = native.open_episode(max_len=self.info.max_model_len)
         try:
             # Native prefill concatenates every captured row. Only the final
             # eight-token bucket needs to cross to the host for sampling.
@@ -194,14 +204,33 @@ class _MetalEngine(LogitsEngine):
         finally:
             episode.close()
 
+    def open_batched_episode(self, *, max_batch=64):
+        from .qwen4_plan import Qwen4BatchedMetal4Engine
+
+        with self._lifecycle:
+            native = self._live_native()
+            if not hasattr(self, "_batched"):
+                self._batched = Qwen4BatchedMetal4Engine(native.weights, ext=native.runner.ext,
+                                                         max_len=self.info.max_model_len)
+            return self._batched.open_episode(max_batch=max_batch)
+
     def close(self):
-        # The native engine owns immutable weights and compiled programs.
-        self._native = None
+        with self._lifecycle:
+            native, self._native = self._native, None
+            if hasattr(self, "_batched"):
+                del self._batched
+            table = getattr(getattr(native, "weights", None), "ple_table", None)
+            if table is not None:
+                table.close()
 
 
 class _HFQ4MetalEngine(_MetalEngine):
+    def open_batched_episode(self, *, max_batch=1):
+        with self._lifecycle:
+            return self._live_native().open_episode(max_batch=max_batch, max_len=self.info.max_model_len)
+
     def _greedy_stream(self, prompt_ids, *, max_tokens, stop_token_ids, cancel_event):
-        with self._native.open_episode(max_batch=1, max_len=self.info.max_model_len) as episode:
+        with self.open_batched_episode() as episode:
             first = episode.prefill(prompt_ids, valid_vocab_size=self.info.vocab_size, cancel_event=cancel_event)
             if first is None or cancel_event.is_set():
                 return
@@ -228,8 +257,7 @@ class _HFQ4MetalEngine(_MetalEngine):
     def _logits(self, prompt_ids, cancel_event):
         if cancel_event.is_set():
             return
-        native = self._native
-        episode = native.open_episode(max_batch=1, max_len=self.info.max_model_len)
+        episode = self.open_batched_episode()
         try:
             result = episode.prefill(prompt_ids, capture_logits=True, cancel_event=cancel_event)
             if result is None:
@@ -251,10 +279,13 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
 
 
 def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, loaded=None):
-    from selkie.serve.hf_loader import check_qwen4_ple, is_qwen4_config, load_hf_model
+    from selkie.serve.hf_loader import (
+        check_qwen4_ple, is_qwen4_config, load_checkpoint_tokenizer, load_hf_model, normalize_quant,
+    )
 
     checks = BackendChecks("metal4", "Metal 4", _host())
-    codec = {"auto": _DEFAULT_CODEC, "q4": "q4_g64"}.get(quant, quant)
+    quant = normalize_quant(quant)
+    codec = _DEFAULT_CODEC if quant == "auto" else quant
     if codec not in ("bf16", "q4_g64"):
         raise checks.error(f"does not support --quant {quant}", "--quant auto, bf16, q4 or q4_g64",
                            "Use --quant auto for Q4 or --quant bf16.")
@@ -266,7 +297,9 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
                         "Check config.json and model.safetensors.index.json."):
         qwen4 = is_qwen4_config(raw)
         if qwen4:
-            check_qwen4_ple(raw, "metal4", codec, directory=directory)
+            ple = check_qwen4_ple(raw, "metal4", quant, directory=directory)
+            if ple is not None:
+                codec = "bf16"
             validate_checkpoint(raw, (), None, codec)
     if sys.platform != "darwin" or platform.machine() != "arm64":
         raise checks.error(
@@ -311,7 +344,7 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
         if ext.is_quarantined():
             raise RuntimeError("Metal 4 device is quarantined")
     if tokenizer is None:
-        tokenizer = checks.tokenizer(directory)
+        tokenizer = load_checkpoint_tokenizer(directory, checks)
     if hf_q4:
         with checks.require(f"cannot load affine Q4 weights from {directory}",
                             "safetensors weights matching config.json",
@@ -328,14 +361,22 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
                         "Check that all Qwen4 text shards listed in the index are present and intact."):
         from .qwen4_plan import Qwen4NativeMetal4Engine
 
-        if loaded is None:
+        if ple is not None:
+            from .qwen4_plan import load_qwen4_native_weights
+            weights = load_qwen4_native_weights(directory, ext=ext, codec=codec)
+        elif loaded is None:
             with load_hf_model(directory, backend="metal4", quant=codec, max_model_len=max_model_len,
                                tokenizer=tokenizer, strict_backend=False) as checkpoint:
                 weights = _qwen4_weights(checkpoint, ext, codec)
         else:
             weights = _qwen4_weights(loaded, ext, codec)
-        checks.model_len(max_model_len, weights.config.max_len)
-        checks.vocabulary(tokenizer, weights.config.vocab)
-        native = Qwen4NativeMetal4Engine(weights, ext=ext)
-        return _MetalEngine(tokenizer, model_path, native, quant=codec,
-                            max_model_len=max_model_len, served_model_name=served_model_name)
+        with ExitStack() as cleanup:
+            if weights.ple_table is not None:
+                cleanup.callback(weights.ple_table.close)
+            checks.model_len(max_model_len, weights.config.max_len)
+            checks.vocabulary(tokenizer, weights.config.vocab)
+            native = Qwen4NativeMetal4Engine(weights, ext=ext)
+            engine = _MetalEngine(tokenizer, model_path, native, quant=codec,
+                                  max_model_len=max_model_len, served_model_name=served_model_name)
+            cleanup.pop_all()
+            return engine

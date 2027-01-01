@@ -14,7 +14,9 @@ from selkie.backends.base import WipeReceipt as BaseWipeReceipt, wipe_buffers
 from selkie.backends.metal4_nax.emit_generalized import run_softmax_topk_router
 from selkie.backends.metal_common.headers import _HEADER
 from selkie.lower.execution_plan import resolve_index_budget_window
-from selkie.models.qwen4 import Qwen4Config
+from selkie.models.qwen4 import (
+    Qwen4Config, ShardedPLETable, _ancestors, qwen4_ple_weight_shapes, qwen4_weight_config, ple_forward_numpy,
+)
 from selkie.numeric import bf16_fence_np
 from selkie.pack import unpack_q4_g64
 from selkie.sim import OpSpec, SelkieSim
@@ -987,8 +989,7 @@ def qwen4_slot_specs(config=None, *, max_len=None, batch_size=1, layer_types=Non
                    for i in range(c.layers)) if layer_types is None else tuple(layer_types))
     if len(types) != c.layers or set(types) - {"linear_attention", "full_attention"}:
         raise ValueError("Invalid layer schedule")
-    if ple_layer_idx is ...:
-        ple_layer_idx = None
+    _, _, ple_layer_idx = qwen4_weight_config(c, None, types, ple_layer_idx)
     slots = {}
 
     def add(key, *shape, dtype="bf16"):
@@ -1001,6 +1002,9 @@ def qwen4_slot_specs(config=None, *, max_len=None, batch_size=1, layer_types=Non
 
     for i, kind in enumerate(types):
         p = f"l{i}."
+        if i == ple_layer_idx:
+            add(p+"ple_conv_hist", 9, c.streams*c.d_model)
+            add(p+"ple_token_hist", c.ngram_size-1, dtype="int64")
         if kind == "linear_attention":
             add(p+"delta_state", c.H_v, c.D_v, c.D_k, dtype="float32")
             add(p+"delta_conv_hist", 3, 2*c.H_k*c.D_k + c.H_v*c.D_v)
@@ -1148,6 +1152,8 @@ class Qwen4Weights:
     ple_shards: tuple[Any, ...]
     layer_types: tuple[str, ...]
     ple_layer_idx: int | None
+    ple_table: ShardedPLETable | None = None
+    generation_eos_ids: tuple[int, ...] = ()
 
 
 _HF_SUFFIXES = {
@@ -1188,57 +1194,18 @@ def _weight_shapes(config, layer_types, ple_layer_idx):
     """Reuse the graph's two block layouts even for non-periodic checkpoints."""
     from selkie.models.qwen4 import qwen4_35b_a3b, qwen4_mtp
 
-    cycle = qwen4_35b_a3b(config, layers=4)
+    cycle = qwen4_35b_a3b(config, layers=4, ple_layer_ids=())
     shapes = {w.name: w.shape for w in cycle.weight_packs[-1].weights}
     for i, kind in enumerate(layer_types):
         block = cycle.weight_packs[0 if kind == "linear_attention" else 3]
         shapes.update({f"l{i}." + w.name[3:]: w.shape for w in block.weights})
+    shapes.update(qwen4_ple_weight_shapes(config, ple_layer_idx))
     draft = {w.name: w.shape for p in qwen4_mtp(config).weight_packs for w in p.weights}
     return shapes, draft
 
 
 def _loader_config(config, codec, layer_types, ple_layer_idx):
-    from dataclasses import fields
-
-    if not isinstance(config, Qwen4Config):
-        raw = config.get("text_config", config)
-        aliases = {"num_hidden_layers": "layers", "hidden_size": "d_model", "vocab_size": "vocab",
-                   "num_attention_heads": "n_heads", "num_key_value_heads": "kv_heads",
-                   "num_experts": "experts", "num_experts_per_tok": "top_k", "eos_token_id": "eos",
-                   "moe_intermediate_size": "expert_dim", "linear_num_key_heads": "H_k",
-                   "linear_num_value_heads": "H_v", "linear_key_head_dim": "D_k",
-                   "linear_value_head_dim": "D_v"}
-        names = {f.name for f in fields(Qwen4Config)}
-        values = {aliases.get(k, k): v for k, v in raw.items() if aliases.get(k, k) in names}
-        if isinstance(values.get("eos"), list):
-            values["eos"] = values["eos"][0]
-        config = Qwen4Config(**values)
-        if layer_types is None:
-            layer_types = raw.get("layer_types")
-        if ple_layer_idx is ...:
-            if "ple_layer_idx" in raw:
-                ple_layer_idx = raw["ple_layer_idx"]
-            elif "ple_layer_ids" in raw:
-                ple_ids = raw["ple_layer_ids"]
-                ple_layer_idx = (ple_ids[0] - 1) if ple_ids else None
-    if codec is not None:
-        config = replace(config, codec=codec)
-    if config.codec not in ("bf16", "q4_g64") or config.expert_codec not in (None, "bf16", "q4_g64"):
-        raise ValueError("Qwen4 supports bf16 and q4_g64")
-    if layer_types is None:
-        layer_types = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(config.layers)]
-    kinds = {"delta": "linear_attention", "linear": "linear_attention", "qsa": "full_attention",
-             "full": "full_attention", "sparse_attention": "full_attention", "deltanet": "linear_attention"}
-    layer_types = tuple(kinds.get(t.lower(), t.lower()) for t in layer_types)
-    if len(layer_types) != config.layers or set(layer_types) - {"linear_attention", "full_attention"}:
-        raise ValueError("expected one DeltaNet or QSA layer type per target layer")
-    if ple_layer_idx is ...:
-        ple_layer_idx = None
-    if isinstance(ple_layer_idx, (list, tuple)):
-        ple_layer_idx, = ple_layer_idx
-    if ple_layer_idx is not None:
-        raise ValueError("Unsupported extra embedding layer")
-    return config, layer_types, ple_layer_idx
+    return qwen4_weight_config(config, codec, layer_types, ple_layer_idx)
 
 
 def _use_q4(name, shape, codec, quantize_lm_head, expert_codec=None):
@@ -1325,6 +1292,10 @@ def _load_weights(config, sources, xp, codec, quantize_lm_head, layer_types, ple
     if xp is None:
         xp = np
     c, kinds, ple = _loader_config(config, codec, layer_types, ple_layer_idx)
+    generation_eos_ids = ()
+    if directory is not None:
+        from selkie.serve.hf_loader import load_generation_eos_ids
+        generation_eos_ids = load_generation_eos_ids(directory / "generation_config.json", c.vocab)
     shapes = _weight_shapes(c, kinds, ple)
     aliases = []
     for names, types in zip(shapes, (kinds, ("full_attention",))):
@@ -1428,10 +1399,11 @@ def _load_weights(config, sources, xp, codec, quantize_lm_head, layer_types, ple
                 dense_bytes += int(value.nbytes)
         for name in shared:
             dest[name] = target[name]
-    stats = WeightStats(c.codec, dense_bytes + packed_bytes, 0,
+    table = ShardedPLETable.load(c, ple, sources[0], directory)
+    stats = WeightStats(c.codec, dense_bytes + packed_bytes, table.nbytes if table else 0,
                         packed_bytes, dense_bytes, shards, loaded, excluded,
                         packed_bytes / packed_count if packed_count else 0.0)
-    return Qwen4Weights(c, xp, stats, target, draft or None, (), kinds, ple)
+    return Qwen4Weights(c, xp, stats, target, draft or None, (), kinds, ple, table, generation_eos_ids)
 
 
 def load_qwen4_weights_from_mapping(config, target_weights, draft_weights=None, *, codec=None,
@@ -1813,7 +1785,10 @@ class Qwen4Engine:
         for name, (shape, dtype) in specs.items():
             if dtype == "bf16":
                 dtype = "float32" if xp is np else "bfloat16"
-            slots[name] = xp.zeros(shape, dtype=getattr(xp, dtype))
+            if name.endswith(".ple_token_hist"):
+                slots[name] = np.full(shape, self.config.eos, np.int64)
+            else:
+                slots[name] = xp.zeros(shape, dtype=getattr(xp, dtype))
         return Qwen4Episode(self, slots, length, batch_size)
 
     def _check(self, ep):
@@ -1926,6 +1901,52 @@ class Qwen4Engine:
         z = self._dot(x, w[p+"shared_expert_gate.weight"])
         sg = _bf(xp, _sigmoid(xp, _bf(xp, z)))
         return _bf(xp, routed + _bf(xp, sg * shared))
+
+    def _ple(self, h, p, slots, pending):
+        table, xp = self.weights.ple_table, self.xp
+        tokens, parents = pending.tokens, pending.parents
+        history, context = p+"ple_conv_hist", p+"ple_token_hist"
+        w = self.weights.target
+        pending.histories[context] = tokens
+        if xp is np:
+            rows = []
+            out, _, _, _ = ple_forward_numpy(
+                h, tokens, w, table, slots[history], slots[context], parents=parents,
+                bf16_fence=True, folded_norms=True, prefix=p+"ple.", pending=rows, linear=self._linear)
+            pending.histories[history] = rows[0]
+            return out
+
+        ids, _ = table.hash(tokens, slots[context], parents)
+        emb = xp.array(table.lookup_bf16_bits(ids)).view(xp.bfloat16)
+        prefix, d = p+"ple.", self.config.d_model
+
+        def norm(x, key):
+            flat = x.reshape((*tokens.shape, -1))
+            return _rms(xp, flat, w[prefix+key+".weight"], d).reshape(h.shape)
+
+        key = norm(self._linear(emb, w[prefix+"key_proj.weight"]), "norm_key")
+        value = self._linear(emb, w[prefix+"value_proj.weight"])
+        def rounded(x):
+            return _fp(xp, _bf(xp, x))
+
+        products = rounded(_fp(xp, key)*_fp(xp, norm(h, "norm_query")))
+        gate = rounded(products.sum(-1, keepdims=True))
+        gate = rounded(gate / d**.5)
+        gate = rounded(xp.sign(gate)*xp.sqrt(xp.maximum(xp.abs(gate), 1e-6)))
+        skip = _bf(xp, rounded(_sigmoid(xp, gate))*_fp(xp, value)[:, :, None, :])
+        rows = norm(skip, "norm_conv").reshape((*tokens.shape, -1))
+        pending.histories[history] = rows
+        # PLE rounds the convolution before activation. DeltaNet keeps its fused SiLU.
+        history_rows = xp.concatenate((slots[history], rows), axis=1)
+        taps = _fp(xp, w[prefix+"conv1d.weight"][:, 0, :])
+        indices = 9 + _ancestors(tokens.shape[1], 9, parents)[::-3]
+        acc = xp.zeros(rows.shape, dtype=xp.float32)
+        for tap, at in enumerate(indices):
+            sample = xp.take(history_rows, xp.array(at, dtype=xp.int32), axis=1)
+            acc = acc + _fp(xp, sample)*taps[:, tap]
+        conv = rounded(acc)
+        conv = _bf(xp, conv * _sigmoid(xp, conv))
+        return _bf(xp, h + _bf(xp, skip + conv.reshape(h.shape)))
 
     def _delta(self, x, p, slots, pending, verify, *, final_state_only: bool = False):
         parents = _scan_parents(final_state_only, pending.parents, pending.tokens.shape[1], verify)
@@ -2046,6 +2067,8 @@ class Qwen4Engine:
             norm = None
             for i, layer in enumerate(layers):
                 p = f"l{i}."
+                if not draft and i == self.ple_layer_idx:
+                    h, norm = self._ple(h, p, slots, pending), None
                 x, alpha = self._read(h, w, p+"attn_hc.", norm)
                 if layer == "linear_attention":
                     y = self._delta(x, p, slots, pending, verify, final_state_only=final_state_only)
@@ -2055,6 +2078,8 @@ class Qwen4Engine:
                 h, norm = self._inject_next(h, alpha, y, w, p+"mlp_hc.")
                 x, alpha = self._read(h, w, p+"mlp_hc.", norm)
                 next_hc = "mixer." if i+1 == len(layers) else f"l{i+1}.attn_hc."
+                if not draft and i+1 == self.ple_layer_idx:
+                    next_hc = None
                 h, norm = self._inject_next(h, alpha, self._moe(x, w, p), w, next_hc)
             pending.wide_hidden = h
             if last_only and norm is not None:
@@ -2561,7 +2586,7 @@ class Qwen4Engine:
         """Greedy lossless generation using Level-Batched Sibling Tree-MTP + p_top1 gating."""
         if max_new_tokens < 0 or self.weights.draft is None or not 2 <= max_m <= self.max_verify_m:
             raise ValueError("Invalid tree MTP generation configuration")
-        stop = {self.config.eos} if eos_ids is None else set(eos_ids)
+        stop = set(self.weights.generation_eos_ids or (self.config.eos,)) if eos_ids is None else set(eos_ids)
         generated = []
         accepted = proposed = rounds = mtp_calls = 0
         start = perf_counter()
@@ -2601,7 +2626,7 @@ class Qwen4Engine:
     def _generate(self, prompt, count, num_draft, eos_ids, max_len):
         if count < 0:
             raise ValueError("Negative generation length")
-        stop = {self.config.eos} if eos_ids is None else set(eos_ids)
+        stop = set(self.weights.generation_eos_ids or (self.config.eos,)) if eos_ids is None else set(eos_ids)
         generated = []
         accepted = proposed = rounds = 0
         start = perf_counter()
