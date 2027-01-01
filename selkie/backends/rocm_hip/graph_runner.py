@@ -150,6 +150,87 @@ def emit_hip_subgraph(program, target=None, *, wave_size=None):
     return emit_hip(program, target, wave_size=wave_size)
 
 
+@dataclass(slots=True)
+class GuardedLoop:
+    graph: object
+    k: int
+    guarded: bool
+    max_steps: int | None = None
+    _steps_used: int = 0
+
+    def replay(self):
+        replay_guarded_loop(self)
+
+    def close(self):
+        self.graph.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def capture_guarded_loop(driver, forward, advance=None, *, k, enabled=False, supported=True,
+                         fallback=None, max_steps=None):
+    """Capture one fixed graph, using a normal one-step capture on fallback."""
+    if type(k) is not int or not 1 <= k <= 16:
+        raise ValueError("expected 1..16 repetitions")
+    if max_steps is not None and (type(max_steps) is not int or max_steps < 0):
+        raise ValueError("expected nonnegative integer max_steps")
+    if not enabled or not supported or advance is None:
+        return GuardedLoop(driver.capture(fallback or forward), k, False, max_steps=max_steps)
+
+    def record():
+        for _ in range(k):
+            forward()
+            advance()
+
+    return GuardedLoop(driver.capture(record), k, True, max_steps=max_steps)
+
+
+def replay_guarded_loop(loop):
+    if loop.guarded:
+        loop.graph.replay()
+    else:
+        if loop.max_steps is not None:
+            if loop._steps_used + loop.k > loop.max_steps:
+                raise RuntimeError("fallback replay would exceed max_steps or capacity")
+            loop._steps_used += loop.k
+        loop.graph.replay(loop.k)
+
+
+def validate_q4_arguments(launch, pointers, dims, *, workspace_bytes=0,
+                          op=None, variant=2, batch=None, top=None):
+    """Validate the HIP argument arrays before handing them to the native ABI."""
+    from ...representation_contracts import canonical_q4_launch, q4_binding_digest, q4_default_hint
+    q = launch
+    expected = canonical_q4_launch(m=q.m, n=q.n, k=q.k, bindings_digest=q.bindings_digest,
+                                   tile_hint=q.tile_hint, split_k=q.split_k, expert_count=q.expert_count,
+                                   grouped=q.grouped)
+    if (q != expected or type(workspace_bytes) is not int or workspace_bytes < q.workspace_bytes
+            or any(type(d) is not int or not 0 <= d < 2**31 for d in dims)):
+        raise ValueError("inconsistent Q4 manifest or workspace")
+    if q.grouped:
+        valid = (len(pointers) == 14 and all(pointers) and len(dims) == 7
+                 and 1 <= dims[2] <= min(8, q.expert_count) and dims[0]*dims[2] == q.m
+                 and (batch is None or dims[0] == batch)
+                 and (top is None or dims[2] == top)
+                 and (op is None or q.bindings_digest == q4_binding_digest(op, variant=variant, top=dims[2]))
+                 and dims[1] == q.expert_count and tuple(dims[3:6]) == (q.k, q.n, 2)
+                 and dims[6] >= q.workspace_bytes and dims[6] == workspace_bytes)
+    else:
+        split = q.split_k > 1
+        valid = (not q.expert_count and len(pointers) == 6 + split and len(dims) == 7 + split
+                 and tuple(dims[:4]) == (q.m, q.n, q.k, 2) and dims[4] in (0, 1)
+                 and dims[5] == int(bool(pointers[5]))
+                 and (dims[6] or q4_default_hint(q.m, q.n)) == q.tile_hint
+                 and all(pointers[i] for i in (0, 1, 2, 4)) and not pointers[3]
+                 and (not split or dims[7] == q.split_k and pointers[6]))
+    if not valid:
+        raise ValueError("native arguments disagree with Q4 manifest")
+
+
 class LiveHipGraphDriver:
     """Own the main stream, optional worker streams and captured resources."""
 
@@ -341,6 +422,11 @@ class LiveHipGraphDriver:
             return int(self.download(flag, 1, np.uint32)[0])
         finally:
             self.free(flag)
+
+    def capture_guarded_loop(self, forward, advance=None, **options):
+        return capture_guarded_loop(self, forward, advance, **options)
+
+    replay_guarded_loop = staticmethod(replay_guarded_loop)
 
     def capture(self, callback) -> _Graph:
         if self._capturing:

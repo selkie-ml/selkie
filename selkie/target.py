@@ -16,6 +16,7 @@ from typing import Any, Literal
 
 from ._platform import atomic_replace, fsync_dir
 from .learn_math import check_digest, check_version, digest_json
+from .hw_knowledge import graph_runtime_supported, parse_runtime_version
 from .hw_knowledge import (CalibrationPoint, ChainLaw, EngineBinding, EngineLink, EngineSpec,
                            FabricSpec, GatherLaw, HardwareKnowledge, HardwareProfile,
                            M5U_REALIZED_BW_GBS, PlatformKnowledge, PoolLaw, RateEntry,
@@ -810,6 +811,48 @@ NVIDIA_SKU_ALIASES = MappingProxyType({
     "b300_sm100": "b300_288gb_sm100",
     **SM103_SKU_ALIASES,
 })
+
+
+CUDA_CONDITIONAL_MINIMUM = {"sm89": (12, 4), "sm90": (12, 4), "sm100": (12, 8), "sm103": (12, 9)}
+
+
+def normalize_cuda_version(version):
+    if type(version) is str and not re.fullmatch(r"(?:CUDA-)?[0-9]+(?:\.[0-9]+)*", version):
+        return None
+    return parse_runtime_version(version)
+
+
+def cuda_conditional_arch(arch):
+    return arch.replace("sm_", "sm").removesuffix("a") if isinstance(arch, str) else ""
+
+
+def cuda_conditional_graph_supported(profile, *, driver_cuda_version=None, arch=None) -> bool:
+    """Static eligibility. A toolkit-only check still requires a known version."""
+    arch = cuda_conditional_arch(arch if arch is not None else getattr(profile, "schedule_arch", None))
+    if arch not in CUDA_CONDITIONAL_MINIMUM:
+        return False
+    if profile is None:
+        version = normalize_cuda_version(driver_cuda_version)
+        return version is not None and version >= CUDA_CONDITIONAL_MINIMUM[arch]
+    if (not isinstance(profile, TargetProfile) or profile.key.backend not in ("cuda_cute", "synthetic")
+            or profile.key.arch != profile.schedule_arch or profile.has_graph is False
+            or profile.schedule_arch != arch):
+        return False
+    version = profile.key.driver if driver_cuda_version is None else driver_cuda_version
+    return normalize_cuda_version(version) is not None and graph_runtime_supported(profile.knowledge, version, arch=arch)
+
+
+cuda_conditional_graph_capability = cuda_conditional_graph_supported
+
+
+def representation_capability_digest(profile, *, translation=None,
+                                     driver_cuda_version=None) -> str:
+    if translation is not None:
+        from .representation_contracts import validate_translation_hierarchy
+        validate_translation_hierarchy(translation)
+    return digest_json(("representation.capabilities.v1", profile.to_dict(), normalize_cuda_version(driver_cuda_version),
+                        cuda_conditional_graph_supported(profile, driver_cuda_version=driver_cuda_version),
+                        translation.canonical_digest() if translation else None))
 
 
 def cuda_resource_arch(profile) -> str | None:

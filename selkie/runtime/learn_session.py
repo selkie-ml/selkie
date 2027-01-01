@@ -6,6 +6,7 @@ from functools import wraps
 from itertools import product
 import math
 import random
+import secrets
 from statistics import median
 import time
 from typing import Callable, Literal
@@ -13,12 +14,14 @@ from typing import Callable, Literal
 from ..counters import KernelCounterRecord, ResidualCalibrator, validate_counter_batch
 from ..learn_math import Design, FAMILIES, canonical_json, check_digest, digest_json, summarize
 from ..lower.counter_guided import RewriteProposal, RewriteRuleId
-from ..lower.learn_verify import (ALPHA_LIFETIME_DEFAULT, EmpiricalKellyState, block_log_contrast,
+from ..lower.learn_verify import (ALPHA_LIFETIME_DEFAULT, EmpiricalKellyState, PairedPromotionService,
+                                  block_log_contrast,
                                   compare_digest_for, draw_block_order, dvfs_order_consistent,
                                   verify_learning_rewrite)
 from ..model_sim import backend_for_profile, resolve_profile, simulate_model
 from ..models import Qwen4Config, build_model_spec, qwen4_speculative_pair
 from ..optimize import _plan_for_learning
+from ..representation_contracts import PROBE_MAX_BUDGET_MS, RepresentationRegime
 from ..target import CounterSample, LearnKey, SYNTHETIC_M5U_PROFILE, TargetProfile
 from ..verifier import verify_speculative_pair, verify_static_isolation
 from .learn_artifacts import artifact_key
@@ -37,7 +40,7 @@ from .learn_calibration import (active_fit, active_overlay, admit_roof_channels,
                                 merge_channels, next_cache, update_channel_drift)
 from .learn_contracts import (CHANNELS, CalibrationBackend, CalibrationDegradedError,
                               CalibrationProvenance, Channel, PhysicalFit)
-from .learn_registry import inspect_capabilities, packet_method
+from .learn_registry import inspect_capabilities, packet_method, post_admission_translation
 
 
 PASSIVE_DEADLINE_S = 4.8
@@ -70,8 +73,17 @@ class TuneConfig:
     max_ram_bytes: int | None = None
     baseline_kv_dtype: str = "bf16"
     max_ram_fraction: float = MAX_VRAM_FRACTION
+    phase: Literal["decode", "prefill", "verify"] = "decode"
+    representation_regime: RepresentationRegime | None = None
+    blocks_per_call: int | None = None
 
     def __post_init__(self):
+        if self.blocks_per_call is not None and (type(self.blocks_per_call) is not int or self.blocks_per_call < 1):
+            raise ValueError("invalid block budget")
+        if self.phase not in ("decode", "prefill", "verify"):
+            raise ValueError("invalid tuning phase")
+        if self.representation_regime is not None:
+            self.representation_regime.to_dict()
         if type(self.tune_batch) is not bool or type(self.allow_kv_quant) is not bool:
             raise ValueError("tune_batch and allow_kv_quant require booleans")
         for name, minimum in (("batch_sizes", 1), ("draft_ms", 0), ("burst_ks", 1)):
@@ -330,6 +342,10 @@ class LearningSession:
         if learning_mode == "prediction_only":
             backend = evidence = scheduler = promotion = None
         self._fit: PhysicalFit | None = None
+        self.translation = None
+        self._translation_generation = None
+        self._reservation_owner = secrets.token_hex(16)
+        self._legacy_aliases = {}
         self._generation = None
         self._effective = self._effective_key = None
         self._calibration_reasons = ()
@@ -353,6 +369,8 @@ class LearningSession:
         self._posterior: Posterior | None = None
         self._monitor: MonitorRecord | None = None
         self._monitors: dict[str, MonitorRecord] = {}
+        self.incumbent_by_context: dict[str, CandidateRef] = {}
+        self._control_generation = 0
         self._pending_confirm = False
         self._trigger_block = None
         self._trigger_end_ns: dict[str, int] = {}
@@ -422,12 +440,60 @@ class LearningSession:
                                                 profile=self._identity.profile, key=key, design=design)
         return self._posterior
 
-    def _hydrate(self, control):
+    def _durable_ref(self, ctx, m, blocked, fallback=None):
+        """Resolve a checkpoint by direct lookup in one durable control snapshot."""
+        if m:
+            if (m.status == "active" or m.trigger_digest) and (ctx, m.selected_digest) not in blocked:
+                return self._monitor_ref(m, checkpoint=False)
+            if (ctx, m.checkpoint_digest) not in blocked:
+                return self._monitor_ref(m, checkpoint=True)
+            if m.initial_digest and (ctx, m.initial_digest) not in blocked:
+                return self._stored_ref(ctx, m.initial_digest, m.initial_artifact)
+        if fallback and (ctx, fallback.schedule_digest) not in blocked:
+            return fallback
+        raise RuntimeError("no safe durable checkpoint")
+
+    def _recover_reservations(self, control):
+        for c in control.campaigns:
+            if not c.activation_reserved or (c.reservation_expires_ns or 0) > self._now():
+                continue
+            ctx = c.context_digest
+            with self._store.deployment_lock(ctx, recovery=True):
+                control = self._store.read_control()
+                if c not in control.campaigns:
+                    continue
+                base = self._stored_ref(ctx, c.baseline_digest, c.baseline_artifact)
+                monitor = next((m for m in control.monitors if m.context_digest == ctx), None)
+                self.backend.restore(self._durable_ref(ctx, monitor, {q[:2] for q in control.quarantine}, base))
+                released = replace(c, activation_reserved=False, reservation_owner=None, reservation_expires_ns=None)
+                def release(current):
+                    return replace(current, generation=current.generation + 1,
+                                   campaigns=tuple(released if item == c else item for item in current.campaigns))
+                control = self._store.update_control(release)
+        return control
+
+    def _hydrate(self, control, *, recover=True):
+        if recover:
+            control = self._recover_reservations(control)
+        self._control_generation = control.generation
         self._campaigns = {c.candidate_digest: c for c in control.campaigns}
-        self._completed_experiments.update(c.candidate_digest for c in control.campaigns if c.status != "pending")
+        for c in self._campaigns.values():
+            if c.status in ("pending", "superseded"):
+                self._completed_experiments.discard(c.candidate_digest)
+            else:
+                self._completed_experiments.add(c.candidate_digest)
         self._quarantined.update((ctx, ref) for ctx, ref, _, _ in control.quarantine)
+        for m in control.monitors:
+            if self._monitors.get(m.context_digest) != m:
+                self._sentinels.pop(m.context_digest, None)
         self._monitors = {m.context_digest: m for m in control.monitors}
-        active = [m for m in control.monitors if m.status == "active" or m.trigger_digest]
+        self._trigger_end_ns = {m.context_digest: m.trigger_end_ns for m in control.monitors
+                                if m.trigger_end_ns is not None}
+        self._seen_blocks = {m.context_digest: set(m.recent_block_digests) for m in control.monitors}
+        self.incumbent_by_context = {ctx: self._durable_ref(ctx, m, self._quarantined)
+                                     for ctx, m in self._monitors.items()}
+        active = [m for m in control.monitors if (m.status == "active" or m.trigger_digest)
+                  and self.incumbent_by_context[m.context_digest].schedule_digest == m.selected_digest]
         if active:
             monitor = max(active, key=lambda m: (m.trigger_digest is not None, m.comparison_index or 0))
             if monitor != self._monitor:
@@ -436,18 +502,32 @@ class LearningSession:
             self._monitor = next((m for m in control.monitors if m.context_digest == self._monitor.context_digest), None)
             self._pending_confirm = False
 
+    def _monitor_ref(self, m, *, checkpoint):
+        digest = m.checkpoint_digest if checkpoint else m.selected_digest
+        artifact = m.checkpoint_artifact if checkpoint else m.selected_artifact
+        return self._stored_ref(m.context_digest, digest, artifact)
+
+    def _stored_ref(self, ctx, digest, artifact):
+        # Legacy v1 monitors predate compiled artifact identity.
+        return CandidateRef(ctx, digest, artifact or digest_json(
+            (self._identity.key.compiler_hash, digest)), True)
+
+    def _confirming(self, context):
+        monitor = self._monitors.get(context)
+        return monitor is not None and monitor.trigger_digest is not None
+
     def _set_monitor(self, monitor):
         ctx = monitor.context_digest
         self._monitor = monitor
         self._monitors[ctx] = monitor
-        sentinel = PromotionRollbackSentinel(replace(monitor, trigger_digest=None))
+        sentinel = PromotionRollbackSentinel(replace(monitor, trigger_digest=None), tau=monitor.tau)
         self._sentinels[ctx] = sentinel
         self._sentinel = sentinel
         self._pending_confirm = monitor.trigger_digest is not None
         self._trigger_block = None
         self._max_kl, self._require_exact = monitor.max_kl, monitor.require_exact
-        digest = monitor.checkpoint_digest
-        self._checkpoint = CandidateRef(ctx, digest, digest_json((self._identity.key.compiler_hash, digest)), True)
+        self._checkpoint = self._monitor_ref(monitor, checkpoint=True)
+        self.incumbent_by_context[ctx] = self._monitor_ref(monitor, checkpoint=False)
 
     def _design(self):
         if self._design_cache is None:
@@ -508,6 +588,8 @@ class LearningSession:
             if not self._fit:
                 self._generation = self._effective_key = self._effective = None
                 self._cache_hit = False
+        if not self._fit or self._generation != self._translation_generation:
+            self.translation = self._translation_generation = None
 
     def _collect_packet(self, request, deadline):
         acquire = packet_method(self.backend)
@@ -549,12 +631,12 @@ class LearningSession:
         if self.strict_calibration and not self._physical:
             raise CalibrationDegradedError(", ".join(self.calibration_provenance.reasons))
 
-    def _ensure_physical(self, deadline_ns: int) -> None:
+    def _ensure_physical(self, deadline_ns: int, *, cache_only=False) -> None:
         if self._closed:
             raise RuntimeError("closed learning session")
         self._calibration_reasons = ()
         try:
-            self._acquire_physical(deadline_ns)
+            self._acquire_physical(deadline_ns, cache_only=cache_only)
         except IncompatibleSchema:
             self._calibration_reasons = ("INCOMPATIBLE_SCHEMA",)
         except (OSError, ValueError, RuntimeError) as exc:
@@ -562,6 +644,41 @@ class LearningSession:
                 raise
             self._calibration_reasons = (str(exc) or type(exc).__name__,)
         self._require_calibration()
+        if self._fit and self._fit.channels and self._generation is not None:
+            self._attach_translation(deadline_ns, cache_only=cache_only)
+
+    def _attach_translation(self, deadline, *, cache_only):
+        self.translation = self._translation_generation = None
+        # Revalidate even on a generation hit. Telemetry expires independently.
+        end = self._io_deadline(deadline)
+        if time.monotonic_ns() >= end:
+            return
+        try:
+            with LearnStore.open(self._identity.key, root=self.root, readonly=cache_only, deadline_ns=end) as store:
+                self.translation = post_admission_translation(
+                    self.backend, store, deadline_ns=min(end, time.monotonic_ns() + int(PROBE_MAX_BUDGET_MS * 1e6)),
+                    expected_generation=self._generation, cache_only=cache_only)
+        except Exception:
+            # Optional telemetry cannot invalidate an already admitted fit.
+            return
+        if self.translation is not None:
+            self._translation_generation = self._generation
+
+    def acquire_physical(self, *, cache_only=False):
+        self._ensure_physical(self._start() + round(self.passive_deadline_s * 1e9), cache_only=cache_only)
+        return self._fit
+
+    def solve_hardware_plan(self, *args, use_coupled_pricing=False, **kwargs):
+        from ..lower.hw_solver import solve_hardware_plan
+        self.acquire_physical(cache_only=True)
+        return solve_hardware_plan(self._profile(), *args, translation=self.translation,
+                                   use_coupled_pricing=use_coupled_pricing, **kwargs)
+
+    def whole_chip_fabric(self, *, translation_enabled=False, **kwargs):
+        from .whole_chip_conc import fabric_from_hardware_knowledge
+        self.acquire_physical(cache_only=True)
+        return fabric_from_hardware_knowledge(self._profile().knowledge, translation=self.translation,
+                                               translation_enabled=translation_enabled, **kwargs)
 
     def _acquire_physical(self, deadline, *, cache_only=False):
         self._expire()
@@ -788,7 +905,7 @@ class LearningSession:
             if self._closed:
                 raise RuntimeError("closed learning session")
             try:
-                self._acquire_physical(start + round(self.passive_deadline_s * 1e9), cache_only=True)
+                self._ensure_physical(start + round(self.passive_deadline_s * 1e9), cache_only=True)
             except (OSError, ValueError, _BudgetExhausted):
                 self._calibration_reasons = ("CACHE_UNAVAILABLE",)
         else:
@@ -865,6 +982,8 @@ class LearningSession:
                 return False
         self._fit = active_fit(updated, now_ns=self._now(), **self._clocks())
         self._generation = updated.generation if self._fit else None
+        if not self._fit:
+            self.translation = self._translation_generation = None
         return True
 
     def _valid_row(self, row):
@@ -940,7 +1059,8 @@ class LearningSession:
                           and c.artifact_digest in (manifest.executable_digest, cache_key)), None)
         return candidate, group.cached
 
-    def _persist(self, *, campaign=None, monitor=None, outcome=None, times=None, quarantine=None):
+    def _persist(self, *, campaign=None, monitor=None, outcome=None, times=None, quarantine=None,
+                 reservation=None):
         """Merge independent transitions, refusing to overwrite a concurrent observation."""
         prior = self._campaigns.get(campaign.candidate_digest) if campaign else None
 
@@ -966,12 +1086,12 @@ class LearningSession:
                 elif previous != prior:
                     raise RuntimeError("stale learning campaign")
                 else:
-                    if prior is not None:
+                    if prior is not None and prior.comparison_index == campaign.comparison_index:
                         campaigns.remove(prior)
                     campaigns.append(campaign)
                     campaigns.sort(key=lambda c: c.comparison_index)
                 # Retain pending comparisons and a bounded history of terminal ones.
-                terminal = [c for c in campaigns if c.status != "pending"]
+                terminal = [c for c in campaigns if c.status != "pending" and not c.activation_reserved]
                 for old in terminal[:-64]:
                     campaigns.remove(old)
             effective_monitor = monitor
@@ -984,9 +1104,8 @@ class LearningSession:
                     monitors[monitor.context_digest] = monitor
                 elif quarantine:
                     # Never lose a safety/drift rollback & quarantine under CAS contention.
-                    if previous is not None and previous.status == "quarantined":
-                        effective_monitor = previous
-                    else:
+                    if previous and (previous.selected_digest, previous.comparison_index) == (
+                            monitor.selected_digest, monitor.comparison_index):
                         monitors[monitor.context_digest] = monitor
                     blocked.add((monitor.context_digest, monitor.selected_digest, quarantine,
                                  monitor.comparison_index or 0))
@@ -1003,25 +1122,44 @@ class LearningSession:
                            monitors=tuple(monitors[k] for k in sorted(monitors)),
                            quarantine=tuple(sorted(blocked)), decisions=decisions)
 
-        final_control = self._store.update_control(transition)
+        if reservation is None:
+            final_control = self._store.update_control(transition)
+        else:
+            final_control = transition(reservation)
+            if not self._store.compare_exchange_control(reservation.generation, final_control):
+                raise RuntimeError("stale activation reservation")
+        self._control_generation = final_control.generation
         if campaign is not None:
-            persisted = next((c for c in final_control.campaigns
+            persisted = next((c for c in reversed(final_control.campaigns)
                               if c.candidate_digest == campaign.candidate_digest), campaign)
             self._campaigns[campaign.candidate_digest] = persisted
-            if persisted.status != "pending":
+            if persisted.status == "superseded":
+                self._completed_experiments.discard(persisted.candidate_digest)
+                self._states.pop(persisted.comparison_digest, None)
+            elif persisted.status != "pending":
                 self._completed_experiments.add(persisted.candidate_digest)
                 self._states.pop(persisted.comparison_digest, None)
-        if monitor is not None:
-            persisted_m = next((m for m in final_control.monitors
-                                if m.context_digest == monitor.context_digest), monitor)
-            self._monitors[monitor.context_digest] = persisted_m
+        # Leave the prior monitor intact until _hydrate can invalidate its
+        # sentinel, or _set_monitor installs a newly published winner.
+        return final_control
 
     def _compare(self, baseline, candidate, deadline, proof, max_kl=None, require_exact=False):
         """Advance exactly one matched block, including across passive opportunities."""
-        if (candidate.context_digest, candidate.schedule_digest) in self._quarantined:
+        if self._blocked(candidate.context_digest, candidate.schedule_digest, self._quarantined):
             return None, "quarantined"
-        contract = digest_json(("matched.v1", baseline.context_digest, max_kl, require_exact))
+        paired = isinstance(self.promotion, PairedPromotionService)
+        tau, envelope = (self.promotion.tau, self.promotion.envelope) if paired else (.01, MATCHED_ENVELOPE)
+        policy = self.promotion.measurement_policy if paired else ("matched.v2", tau, envelope)
+        contract = digest_json((policy, baseline.context_digest, baseline.artifact_digest,
+                                candidate.artifact_digest, max_kl, require_exact))
         campaign = self._campaigns.get(candidate.schedule_digest)
+        if campaign and campaign.status == "pending" and (
+                campaign.measurement_contract_digest != contract or campaign.arm_timing_blocks != campaign.n_blocks
+                or campaign.baseline_digest != baseline.schedule_digest):
+            self._persist(campaign=replace(campaign, status="superseded"), outcome="unavailable")
+            campaign = None
+        if campaign and campaign.status == "superseded":
+            campaign = None
         if campaign is None:
             if sum(c.status == "pending" for c in self._campaigns.values()) >= 32:
                 return None, "campaign_capacity"
@@ -1032,7 +1170,7 @@ class LearningSession:
             return None, "comparison_completed"
         else:
             index = campaign.comparison_index
-        request = ComparisonRequest(baseline, candidate, contract, .01, MATCHED_ENVELOPE, index)
+        request = ComparisonRequest(baseline, candidate, contract, tau, envelope, index)
         comparison = compare_digest_for(request)
         self._check(deadline)
         state = self._states.get(comparison)
@@ -1047,7 +1185,7 @@ class LearningSession:
             if campaign is None:
                 campaign = Campaign(index, comparison, candidate.context_digest, baseline.schedule_digest,
                                     candidate.schedule_digest, contract, state.tau, state.envelope,
-                                    0, state.log_wealth, "pending")
+                                    0, state.log_wealth, "pending", baseline_artifact=baseline.artifact_digest)
                 self._persist(campaign=campaign)
             else:
                 a, b = campaign.abba_contrasts, campaign.baab_contrasts
@@ -1074,12 +1212,13 @@ class LearningSession:
 
         def abort(reason):
             self._persist(campaign=replace(campaign, status="aborted"), outcome="aborted")
+            self._fail_candidate(candidate, index)
             return None, reason
 
         if not _safe_block(block, candidate.context_digest, max_kl, require_exact) or block.order != order:
             return abort("unsafe_block")
         try:
-            x = block_log_contrast(block)
+            x = block_log_contrast(block, timer_domain_us=self.promotion.timer_domain_us if paired else None)
         except (ArithmeticError, ValueError, TypeError):
             return abort("unsafe_block")
         if not math.isfinite(x) or abs(x) > request.envelope:
@@ -1093,13 +1232,18 @@ class LearningSession:
                 or type(updated.log_wealth) is not tuple or len(updated.log_wealth) != len(state.log_wealth)
                 or any(type(v) not in (float, int) or not math.isfinite(v) for v in updated.log_wealth)):
             return abort("comparison_aborted")
-        if updated.status == "pending" and updated.n_blocks >= MAX_CAMPAIGN_BLOCKS:
+        limit = self.promotion.max_blocks if paired else MAX_CAMPAIGN_BLOCKS
+        if updated.status == "pending" and updated.n_blocks >= limit:
             updated = replace(updated, status="expired")
+        log_a = math.fsum(math.log(t / 1000) for arm, t in zip(order, block.slot_ns) if arm == "A") / 2
         campaign = replace(campaign, status=updated.status, n_blocks=updated.n_blocks, log_wealth=updated.log_wealth,
+                           arm_timing_blocks=updated.n_blocks,
+                           baseline_log_us=campaign.baseline_log_us + log_a,
+                           candidate_log_us=campaign.candidate_log_us + log_a + x,
                            abba_contrasts=a + ((x,) if order == "ABBA" else ()),
                            baab_contrasts=b + ((x,) if order == "BAAB" else ()),
                            u_mean=getattr(updated, "u_mean", 0.), u_m2=getattr(updated, "u_m2", 0.))
-        times = _arm_times(block)
+        times = campaign.arm_times_us
         self._persist(campaign=campaign, outcome="rejected" if updated.status == "expired" else None, times=times)
         if updated.status == "pending":
             self._states[comparison] = updated
@@ -1109,6 +1253,10 @@ class LearningSession:
         request, state = trial.request, trial.state
         candidate = request.candidate
         campaign = self._campaigns[candidate.schedule_digest]
+        if (campaign.arm_times_us is None or campaign.comparison_digest != state.comparison_digest or campaign.status != "crossed"
+                or campaign.n_blocks != state.n_blocks or campaign.log_wealth != state.log_wealth):
+            return False
+        baseline_us, candidate_us = campaign.arm_times_us
         guard = getattr(self.promotion, "dvfs_ok", None)
         dvfs_ok = dvfs_order_consistent(campaign.abba_contrasts, campaign.baab_contrasts, tau=state.tau)
         if callable(guard):
@@ -1122,68 +1270,130 @@ class LearningSession:
             return calibrator.attribute([row], total_obs_us=us)
 
         proposal = RewriteProposal(RewriteRuleId.MATCHED_GRAPH_TIMING, 1., "graph", "graph",
-                                   "Matched whole-graph schedule latency", {"gpu_us": trial.times[0]},
+                                   "Matched whole-graph schedule latency", {"gpu_us": baseline_us},
                                    {"schedule_digest": candidate.schedule_digest}, "gpu_us", ())
         return verify_learning_rewrite(
-            report(trial.times[0]), report(trial.times[1]), proposal, profile, proof=trial.proof,
+            report(baseline_us), report(candidate_us), proposal, profile, proof=trial.proof,
             evidence=state, checkpoint_digest=request.baseline.schedule_digest,
             expected_comparison_digest=compare_digest_for(request), expected_context_digest=candidate.context_digest,
             dvfs_ok=dvfs_ok, alpha_lifetime=getattr(self.promotion, "alpha_lifetime", ALPHA_LIFETIME_DEFAULT),
             require_zero_ulp=trial.require_exact or trial.max_kl is None, max_kl_mbpb=trial.max_kl,
             min_counter_drop_pct=100 * (1 - math.exp(-state.tau))).accepted
 
+    def _blocked(self, context, digest, blocked):
+        return (context, digest) in blocked or self._legacy_aliases.get((context, digest)) in blocked
+
+    def _fail_candidate(self, candidate, index=0, reason="SAFETY_FAILED", prior_monitor=None, restore=None):
+        ctx = candidate.context_digest
+        with self._store.deployment_lock(ctx, recovery=True):
+            control = self._store.fail_candidate(candidate, comparison_index=index, reason=reason,
+                                                   prior_monitor=prior_monitor)
+            self._hydrate(control, recover=False)
+            if restore is not None:
+                live = self._durable_ref(ctx, self._monitors.get(ctx), self._quarantined, restore)
+                self.backend.restore(live)
+                self.incumbent_by_context[ctx] = live
+
+    def _reserve_activation(self, campaign, baseline, deadline):
+        current = self._store.read_control()
+        recovered = self._recover_reservations(current)
+        if recovered != current:
+            self._hydrate(recovered, recover=False)
+        with self._store.deployment_lock(baseline.context_digest):
+            return self._reserve_locked(campaign, baseline, deadline)
+
+    def _reserve_locked(self, campaign, baseline, deadline):
+        current = self._store.read_control()
+        ctx = baseline.context_digest
+        blocked = {q[:2] for q in current.quarantine}
+        previous = next((m for m in current.monitors if m.context_digest == ctx), None)
+        if (current.generation != self._control_generation or campaign not in current.campaigns
+                or previous != self._monitors.get(ctx) or self._confirming(ctx)
+                or self.incumbent_by_context.get(ctx, baseline) != baseline
+                or campaign.baseline_digest != baseline.schedule_digest
+                or any(c.activation_reserved and c.context_digest == ctx for c in current.campaigns)
+                or self._blocked(ctx, campaign.candidate_digest, blocked)
+                or self._blocked(ctx, baseline.schedule_digest, blocked)):
+            return None
+        self._check(deadline)
+        expires = self._now() + min(30_000_000_000, max(0, deadline - self._clock_ns()))
+        reserved = replace(campaign, activation_reserved=True, reservation_owner=self._reservation_owner,
+                           reservation_expires_ns=expires, baseline_artifact=baseline.artifact_digest)
+        new = replace(current, generation=current.generation + 1,
+                      campaigns=tuple(reserved if c == campaign else c for c in current.campaigns))
+        if not self._store.compare_exchange_control(current.generation, new):
+            return None
+        self._campaigns[campaign.candidate_digest] = reserved
+        return new
+
     def _finish_trials(self, trials, deadline):
-        """Resolve all crossings, activating at most one certified schedule."""
-        eligible = []
-        for trial in trials:
-            if self._certified(trial):
-                eligible.append(trial)
-        winner = min(eligible, key=lambda t: t.times[1], default=None)
+        """Certify against one incumbent, reserve its generation, then publish once."""
+        if len({t.request.baseline for t in trials}) > 1:
+            raise ValueError("mixed comparison contexts or checkpoints")
+        eligible = [t for t in trials if self._certified(t)]
+        def times(t):
+            return self._campaigns[t.request.candidate.schedule_digest].arm_times_us
+
+        winner = min(eligible, key=lambda t: times(t)[1], default=None)
         for trial in trials:
             if trial is not winner:
                 self._persist(campaign=self._campaigns[trial.request.candidate.schedule_digest],
-                              outcome="rejected", times=trial.times)
+                              outcome="rejected", times=times(trial))
         if winner is None:
             return None
         candidate, baseline = winner.request.candidate, winner.request.baseline
         campaign = self._campaigns[candidate.schedule_digest]
-        if self._clock_ns() >= deadline:
-            self._persist(campaign=campaign, outcome="unavailable", times=winner.times)
-            raise _BudgetExhausted
-        try:
-            activated = self.backend.activate(candidate, checkpoint=baseline) is not False
-        except (ValueError, RuntimeError, OSError):
-            activated = False
-        late = self._clock_ns() >= deadline
-        if late or not activated:
-            self.backend.restore(baseline)
-            if self._monitor is not None and self._monitor.status == "active":
-                rolled = replace(self._monitor, status="rollback")
-                self._persist(monitor=rolled, outcome="rolled_back")
-                self._monitor = rolled
-            self._persist(campaign=campaign, outcome="unavailable", times=winner.times)
-            if late:
-                raise _BudgetExhausted
-            return None
+        prior_monitor = self._monitors.get(candidate.context_digest)
         monitor = start_monitor(context_digest=candidate.context_digest, checkpoint_digest=baseline.schedule_digest,
                                 selected_digest=candidate.schedule_digest, mu0=-.02, sigma=.05, nu=.01)
-        monitor = replace(monitor, comparison_index=campaign.comparison_index,
+        monitor = replace(monitor, comparison_index=campaign.comparison_index, tau=campaign.tau,
+                          checkpoint_artifact=baseline.artifact_digest, selected_artifact=candidate.artifact_digest,
+                          initial_digest=(prior_monitor.initial_digest or prior_monitor.checkpoint_digest
+                                          if prior_monitor else baseline.schedule_digest),
+                          initial_artifact=(prior_monitor.initial_artifact or prior_monitor.checkpoint_artifact
+                                            if prior_monitor else baseline.artifact_digest),
                           max_kl=winner.max_kl, require_exact=winner.require_exact)
+        attempted = published = False
+        reservation = None
         try:
-            self._persist(monitor=monitor, outcome="promoted", times=winner.times)
-        except Exception:
-            self.backend.restore(baseline)
-            raise
-        self._set_monitor(monitor)
-        self._checkpoint = baseline
+            self._check(deadline)
+            reservation = self._reserve_activation(campaign, baseline, deadline)
+            if reservation is None:
+                return None
+            self._check(deadline)
+            attempted = True
+            if self.backend.activate(candidate, checkpoint=baseline) is False:
+                return None
+            self._check(deadline)
+            with self._store.deployment_lock(candidate.context_digest):
+                lease = self._campaigns[candidate.schedule_digest]
+                if (lease.reservation_owner != self._reservation_owner
+                        or lease.reservation_expires_ns <= self._now()):
+                    return None
+                self._persist(campaign=campaign, monitor=monitor, outcome="promoted",
+                              times=times(winner), reservation=reservation)
+                self._check(deadline)
+                self._set_monitor(monitor)
+                published = True
+        except (ValueError, RuntimeError, OSError):
+            if self._clock_ns() >= deadline:
+                raise _BudgetExhausted
+            return None
+        finally:
+            if reservation is not None and not published:
+                self._fail_candidate(candidate, campaign.comparison_index, "ROLLBACK", prior_monitor,
+                                     restore=baseline if attempted else None)
         return winner
 
     def _recommend(self, plan, spec, m, ctx, deadline):
         key = self._identity.key
-        if plan.incumbent.executable is not True or self._pending_confirm:
+        if plan.incumbent.executable is not True:
             return None
         context = digest_json((key.digest, repr(spec), m or spec.max_verify_m, ctx or spec.max_len))
-        baseline = _reference(key, context, ("incumbent", _schedule(plan.incumbent)))
+        if self._confirming(context):
+            return None
+        baseline = self.incumbent_by_context.get(context) or _reference(
+            key, context, ("incumbent", _schedule(plan.incumbent)))
         proposals = {}
         for item in (plan.best, *plan.candidates):
             if item == plan.incumbent or item.executable is not True or not _positive(item.gpu_ms_per_round):
@@ -1192,7 +1402,8 @@ class LearningSession:
             if item.speculative_m != plan.incumbent.speculative_m:
                 continue
             candidate = _reference(key, context, _schedule(item), executable=item.executable)
-            if (context, candidate.schedule_digest) in self._quarantined:
+            if (candidate.schedule_digest == baseline.schedule_digest
+                    or (context, candidate.schedule_digest) in self._quarantined):
                 continue
             us = item.gpu_ms_per_round * 1000
             for family, ms in item.breakdown:
@@ -1255,6 +1466,7 @@ class LearningSession:
                     continue
                 error = _safety_error(proof, candidate.context_digest)
                 if error:
+                    self._fail_candidate(candidate)
                     errors.append(error)
                     continue
                 trial, error = self._compare(baseline, candidate, deadline, proof)
@@ -1310,6 +1522,37 @@ class LearningSession:
             reasons += ("budget_exhausted",)
         return self._result(start, reasons=reasons, **values)
 
+    def _rollback(self, monitor, *, reason, times=None):
+        ctx = monitor.context_digest
+        rolled = replace(monitor, status="quarantined" if reason == "DRIFT" else "rollback",
+                         trigger_digest=None, trigger_end_ns=None)
+        with self._store.deployment_lock(ctx, recovery=True):
+            control = self._persist(monitor=rolled, outcome="rolled_back", times=times, quarantine=reason)
+            self._hydrate(control, recover=False)
+            self.backend.restore(self.incumbent_by_context[ctx])
+        return self._monitors[ctx]
+
+    def _fresh_relative_confirmation(self, monitor, order):
+        """Legacy relative timers cannot attest cross-block ordering.
+
+        Discard the offered timing and bracket a new complementary measurement
+        with the host clock. Only its own four proofs and timings can confirm.
+        """
+        start = self._clock_ns()
+        if start < monitor.trigger_end_ns:
+            return None
+        try:
+            measured = self.backend.measure_block(
+                self._monitor_ref(monitor, checkpoint=True), self._monitor_ref(monitor, checkpoint=False),
+                order="ABBA" if order == "BAAB" else "BAAB",
+                deadline_ns=start + round(self.passive_deadline_s * 1e9))
+        except (AttributeError, RuntimeError, ValueError, OSError):
+            return None
+        if (not _safe_block(measured, monitor.context_digest, monitor.max_kl, monitor.require_exact)
+                or measured.order == order or measured.start_ns[0] != 0):
+            return None
+        return replace(measured, start_ns=tuple(start + offset for offset in measured.start_ns))
+
     def observe(self, block: MatchedBlock) -> Monitor | None:
         if self._closed:
             raise RuntimeError("closed learning session")
@@ -1322,7 +1565,7 @@ class LearningSession:
             return monitor
         sentinel = self._sentinels.get(ctx)
         if sentinel is None:
-            sentinel = PromotionRollbackSentinel(replace(monitor, trigger_digest=None))
+            sentinel = PromotionRollbackSentinel(replace(monitor, trigger_digest=None), tau=monitor.tau)
             self._sentinels[ctx] = sentinel
         safe = _safe_block(block, monitor.context_digest, monitor.max_kl, monitor.require_exact)
         seen = self._seen_blocks.setdefault(ctx, set())
@@ -1334,10 +1577,15 @@ class LearningSession:
             fingerprint = digest_json((block.order, block.start_ns, block.slot_ns))
             if pending:
                 trigger_end = self._trigger_end_ns.get(ctx)
-                if (block is self._trigger_block or fingerprint == monitor.trigger_digest
-                        or fingerprint in seen
-                        or (trigger_end is not None and block.start_ns[0] < trigger_end)):
+                if fingerprint == monitor.trigger_digest or fingerprint in seen or trigger_end is None:
                     return monitor
+                if block.start_ns[0] < trigger_end:
+                    if not monitor.relative_clock or block.start_ns[0] != 0:
+                        return monitor
+                    block = self._fresh_relative_confirmation(monitor, block.order)
+                    if block is None:
+                        return monitor
+                    fingerprint = digest_json((block.order, block.start_ns, block.slot_ns))
                 decision = sentinel.disambiguate_with_abba(block)
                 if decision.reasons in (("regression",), ("ambiguous_confirm",)):
                     times = _arm_times(block)
@@ -1348,38 +1596,25 @@ class LearningSession:
                     # A malformed timing cannot count towards a drift decision.
                     return monitor
                 decision = sentinel.observe_timing(z)
-            seen.add(fingerprint)
         updated = decision.monitor
-        checkpoint = CandidateRef(ctx, monitor.checkpoint_digest,
-                                  digest_json((self._identity.key.compiler_hash, monitor.checkpoint_digest)), True)
+        if fingerprint is not None:
+            recent = (*monitor.recent_block_digests[-63:], fingerprint)
+            updated = replace(updated, recent_block_digests=recent)
         if decision.quarantined:
-            self._quarantined.add((ctx, monitor.selected_digest))
-            self._trigger_end_ns.pop(ctx, None)
-            if self._monitor is not None and self._monitor.context_digest == ctx:
-                self._pending_confirm = False
-                self._trigger_block = None
-            if not safe:
-                updated = replace(updated, status="rollback")
-            try:
-                self._persist(monitor=updated, outcome="rolled_back", times=times,
-                              quarantine="DRIFT" if times else "SAFETY_FAILED")
-            finally:
-                self._monitors[ctx] = updated
-                if self._monitor is None or self._monitor.context_digest == ctx:
-                    self._monitor = updated
-                self.backend.restore(checkpoint)
-        else:
-            if decision.action == "confirm_needed":
-                updated = replace(updated, trigger_digest=fingerprint)
-                self._trigger_end_ns[ctx] = block.start_ns[3] + block.slot_ns[3]
-            elif pending:
-                self._trigger_end_ns.pop(ctx, None)
-            self._persist(monitor=updated)
-            self._monitors[ctx] = updated
-            if self._monitor is None or self._monitor.context_digest == ctx:
-                self._pending_confirm = decision.action == "confirm_needed"
-                self._trigger_block = block if self._pending_confirm else None
-                self._monitor = updated
+            return self._rollback(updated, times=times, reason="DRIFT" if times else "SAFETY_FAILED")
+        if decision.action == "confirm_needed":
+            # Some legacy fixed-grid adapters report zero-origin offsets with
+            # slot durations longer than the interval between starts.
+            campaign = self._campaigns.get(monitor.selected_digest)
+            relative = bool(campaign and campaign.envelope == MATCHED_ENVELOPE
+                            and block.start_ns[0] == 0 and any(
+                                block.start_ns[i] + block.slot_ns[i] > block.start_ns[i + 1] for i in range(3)))
+            updated = replace(updated, trigger_digest=fingerprint,
+                              relative_clock=relative,
+                              trigger_end_ns=block.start_ns[3] + block.slot_ns[3])
+        elif pending:
+            updated = replace(updated, trigger_end_ns=None, relative_clock=False)
+        self._hydrate(self._persist(monitor=updated), recover=False)
         return self._monitors[ctx]
 
     def export_snapshot(self) -> Wave56Snapshot:
@@ -1451,16 +1686,57 @@ class LearningSession:
             return replace(cell, reasons=("calibration_only",))
         return cell
 
-    def _run_cell(self, cell, config, workload, deadline, cache, best):
+    def _run_cell(self, cell, config, workload, deadline, cache):
         if not self._executable or not self.promotion:
             return replace(cell, reasons=("calibration_only",))
-        if self._pending_confirm:
-            return replace(cell, reasons=("confirmation_pending",))
         key = self._identity.key
-        context = digest_json((key.digest, workload, config.ctx, cell.batch_size))
-        baseline = _reference(key, context, ("incumbent", config.baseline_kv_dtype))
-        ref = _reference(key, context, (cell.draft_m, cell.verify_m, cell.kv_dtype, cell.burst_k))
+        regime = config.representation_regime
+        if regime and (regime.learn_key_digest, regime.seq_len, regime.batch, regime.phase,
+                       regime.draft_m, regime.burst_k, regime.kv_codec) != (
+                key.digest, config.ctx, cell.batch_size, config.phase, cell.draft_m, cell.burst_k, cell.kv_dtype):
+            return replace(cell, status="rejected", reasons=("regime_mismatch",))
+        context = digest_json((key.digest, workload, config.ctx, cell.batch_size, config.phase,
+                               cell.draft_m, cell.burst_k, cell.kv_dtype, config.baseline_kv_dtype,
+                               regime.canonical_digest() if regime else None))
+        baseline = self.incumbent_by_context.get(context) or _reference(
+            key, context, ("incumbent", config.baseline_kv_dtype))
+        schedule = (cell.draft_m, cell.verify_m, cell.kv_dtype, cell.burst_k)
+        ref = _reference(key, context, schedule)
+        if config.phase == "decode":
+            legacy = digest_json((key.digest, workload, config.ctx, cell.batch_size))
+            self._legacy_aliases[context, ref.schedule_digest] = legacy, _reference(key, legacy, schedule).schedule_digest
+        active = self._monitors.get(context)
+        if self._blocked(context, ref.schedule_digest, self._quarantined):
+            if active and active.selected_digest == ref.schedule_digest and (active.status == "active" or active.trigger_digest):
+                self._rollback(active, reason="SAFETY_FAILED")
+            return replace(cell, status="rejected", reasons=("quarantined",))
         max_kl = None if cell.lossless else config.max_kl
+        require_exact = cell.draft_m > 0 or cell.burst_k > 1
+        if ref.schedule_digest == baseline.schedule_digest:
+            if not active or active.selected_digest != ref.schedule_digest:
+                return replace(cell, status="rejected", reasons=("unverified_checkpoint",))
+            require_exact |= active.require_exact
+            if active.max_kl is not None and max_kl is not None:
+                max_kl = min(active.max_kl, max_kl)
+            else:
+                max_kl = None
+            try:
+                proof = self.backend.verify(baseline)
+                error = _safety_error(proof, context, max_kl, require_exact)
+            except (RuntimeError, OSError, ValueError):
+                error = "safety_failed"
+            if error:
+                self._rollback(active, reason="SAFETY_FAILED")
+                return replace(cell, status="rejected", reasons=(error,))
+            if (active.max_kl, active.require_exact) != (max_kl, require_exact):
+                tighter = replace(active, max_kl=max_kl, require_exact=require_exact)
+                self._hydrate(self._persist(monitor=tighter), recover=False)
+            if self._confirming(context):
+                return replace(cell, reasons=("confirmation_pending",))
+            return replace(cell, status="measured", executable=True, candidate_digest=ref.schedule_digest,
+                           reasons=("already_active",))
+        if self._confirming(context):
+            return replace(cell, reasons=("confirmation_pending",))
         experiment = self._experiment(ref, cell.batch_size, cell.predicted_ms * 1000, "dense")
         start = self._clock_ns()
         candidate, cached = self._compile(ref, experiment, deadline)
@@ -1476,20 +1752,21 @@ class LearningSession:
             proof = self.backend.verify(candidate)
         except NotImplementedError:
             return replace(cell, reasons=("not_executable" if cell.lossless else "kv_simulation_only",))
-        require_exact = cell.draft_m > 0 or cell.burst_k > 1
         error = _safety_error(proof, context, max_kl, require_exact)
         if type(proof) is SafetyProof:
             kl = proof.kl_mbpb
             cell = replace(cell, max_ulp=proof.max_ulp if type(proof.max_ulp) is int else None,
                            kl_mbpb=kl if type(kl) in (int, float) and math.isfinite(kl) else None)
         if error:
+            self._fail_candidate(candidate)
             return replace(cell, status="rejected", reasons=(error,), exec_cost_s=self._elapsed(start))
         cell = replace(cell, executable=True)
         if self.promotion is None:
             return replace(cell, exec_cost_s=self._elapsed(start), reasons=("no_promotion_service",))
         # An explicit sweep can spend up to one Kelly campaign per cell. Longer
         # sequential comparisons remain resumable on the next opportunity.
-        for _ in range(24):
+        limit = self.promotion.max_blocks if isinstance(self.promotion, PairedPromotionService) else 24
+        for _ in range(min(config.blocks_per_call or limit, limit)):
             trial, error = self._compare(baseline, candidate, deadline, proof, max_kl, require_exact)
             if error:
                 return replace(cell, status="rejected", reasons=(error,), exec_cost_s=self._elapsed(start))
@@ -1501,12 +1778,11 @@ class LearningSession:
         cell = replace(cell, status="measured", comparison_index=state.comparison_index, log_e=_log_e(state),
                        measured_ms=measured_ms, ms_per_accepted_tok=per_token, exec_cost_s=self._elapsed(start))
         over_sla = config.sla_ms is not None and measured_ms > config.sla_ms
-        better = best is None or measured_ms / cell.batch_size < best.measured_ms / best.batch_size
-        if state.status == "crossed" and (over_sla or not better):
+        if state.status == "crossed" and over_sla:
             self._persist(campaign=self._campaigns[candidate.schedule_digest], outcome="rejected", times=trial.times)
         if over_sla:
             return replace(cell, status="rejected", reasons=("sla_exceeded",))
-        if state.status == "crossed" and better:
+        if state.status == "crossed":
             if self._finish_trials([trial], deadline) is not None:
                 return replace(cell, status="promoted")
             return replace(cell, reasons=("activation_failed",))
@@ -1519,8 +1795,11 @@ class LearningSession:
         exhausted = False
         try:
             self._ensure_physical(deadline)
-            if self._executable and self.promotion and self._store is None:
-                self._snapshot(deadline)
+            if self._executable and self.promotion:
+                if self._store is None:
+                    self._snapshot(deadline)
+                else:
+                    self._hydrate(self._store.read_control(deadline_ns=self._io_deadline(deadline)))
             profile = self._profile()
             cap = 0 if profile is None else min(config.max_ram_bytes or profile.ram_bytes,
                                                 int(profile.ram_bytes * config.max_ram_fraction))
@@ -1539,9 +1818,11 @@ class LearningSession:
                     cell = self._price(spec, profile, config, cell, cap, deadline)
                     self._check(deadline)
                     if not cell.reasons:
-                        cell = self._run_cell(cell, config, workload, deadline, cache, best)
+                        cell = self._run_cell(cell, config, workload, deadline, cache)
                     if cell.status == "promoted":
-                        best = cell
+                        # Global throughput is only a report summary. It never gates another context.
+                        if best is None or cell.measured_ms / cell.batch_size < best.measured_ms / best.batch_size:
+                            best = cell
                     else:
                         self._check(deadline)
                 except (_BudgetExhausted, TimeoutError):
@@ -1549,8 +1830,10 @@ class LearningSession:
             if exhausted:
                 cell = replace(cell, status="budget_exhausted", executable=False, reasons=("budget_exhausted",))
             cells.append(cell)
-            if best is not None and self._monitor.status == "rollback":
-                # Restoring the safe checkpoint supersedes an earlier win.
+            if (best is not None and cell.reasons == ("activation_failed",)
+                    and not isinstance(self.promotion, PairedPromotionService)):
+                # Preserve the legacy sweep's conservative report on partial failure.
+                # Other contexts retain their active monitors and deployed artifacts.
                 cells[cells.index(best)] = replace(best, status="measured", reasons=("rollback",))
                 best = None
         incumbent = next((c for c in cells if c.lossless and not c.draft_m and c.burst_k == 1

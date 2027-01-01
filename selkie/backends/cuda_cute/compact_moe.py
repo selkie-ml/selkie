@@ -19,8 +19,7 @@ from selkie.lower.execution_plan import (
     ExecutionPlan, FillNode, GridPolicy, KernelArtifactRef, LaunchNode, StorageClass,
     WipeContract, build_execution_plan, compute_plan_digest,
 )
-from selkie.target import cuda_resource_arch
-from .graph_runner import CudaGraphPlan, CudaKernelBinding, build_cuda_graph_plan
+from .graph_runner import CudaGraphPlan, CudaKernelBinding, build_cuda_graph_plan, supports_cuda_conditional_graph
 from .kernel_utils import BF16_MMA
 
 __all__ = ["CompactMoePlan", "build_compact_moe_plan", "emit_compact_moe_source",
@@ -129,7 +128,7 @@ def build_compact_moe_plan(plan: CompactedTilePlan | None, *, D: int, I_DIM: int
         return None
     arch = arch.replace("sm_", "sm")
     require(type(device_conditionals) is bool and (not device_conditionals or
-            arch in ("sm100", "sm103") and cuda_resource_arch(profile) == arch),
+            profile is not None and supports_cuda_conditional_graph(arch, profile)),
             "device conditionals require an admitted CUDA target")
     source = emit_compact_moe_source(plan, D=D, I_DIM=I_DIM, profile=profile)
     key = source_key(plan, source)

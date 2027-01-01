@@ -408,6 +408,40 @@ class DvfsLaw(_Record):
         _numbers(self.warmup_lock_ms, self.tdp_onset_compute_ms)
 
 
+_GRAPH_ARCH_MINIMUM = {89: (12, 4), 90: (12, 4), 100: (12, 8), 103: (12, 9)}
+
+
+def _arch_min_runtime(arch):
+    if not isinstance(arch, str):
+        return None
+    m = re.fullmatch(r"[a-z]{2}_?(\d+)a?", arch)
+    return _GRAPH_ARCH_MINIMUM.get(int(m.group(1))) if m else None
+
+
+def parse_runtime_version(version):
+    if type(version) is str:
+        m = re.fullmatch(r"(?:[A-Za-z]+-)?([0-9]{1,2})\.([0-9]{1,2})(?:\.[0-9]+)?", version)
+        if m:
+            major, minor = int(m.group(1)), int(m.group(2))
+            return (major, minor) if major >= 1 else None
+        if not re.fullmatch(r"[0-9]{4,5}", version):
+            return None
+        version = int(version)
+    if type(version) is int and 1000 <= version < 100000:
+        return version // 1000, version % 1000 // 10
+    if (type(version) is tuple and len(version) in (2, 3)
+            and all(type(x) is int and 0 <= x < 100 for x in version)):
+        return (version[0], version[1]) if version[0] >= 1 else None
+    return None
+
+
+def graph_runtime_supported(hw, version, *, minimum=(12, 4), arch=None) -> bool:
+    """The profile can supply the architecture when legacy hardware omits it."""
+    req = _arch_min_runtime(arch or hw.schedule_arch)
+    v = parse_runtime_version(version)
+    return req is not None and hw.sync.has_graph is True and v is not None and v >= max(minimum, req)
+
+
 @dataclass(frozen=True, slots=True)
 class HardwareKnowledge(_Record):
     memory: MemoryHierarchy

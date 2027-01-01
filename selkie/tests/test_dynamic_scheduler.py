@@ -700,9 +700,10 @@ def test_runtime_purity():
     assert selkie.DynamicHeterogeneousScheduler is DynamicHeterogeneousScheduler
     root = Path(__file__).resolve().parents[1] / "runtime"
     allowed = ("_platform", "runtime", "lower.stagger", "lower.learn_verify", "lower.counter_guided",
+               "lower.hw_solver",
                "learn_math", "calibrate", "counters", "optimize", "verifier",
                "model_sim", "sim", "hw_knowledge", "dsl", "models", "contracts", "target",
-               "speculative_contracts")
+               "speculative_contracts", "representation_contracts")
     names = re.compile(r"apple|nvidia|h100|b200|m[1-9]|tpu|v6e|sm90|sm100", re.I)
     for path in root.glob("*.py"):
         tree = ast.parse(path.read_text())
