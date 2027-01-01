@@ -13,6 +13,7 @@ import re
 from types import MappingProxyType
 
 from ..algebra.layout import check_memory_bounds, prove_vector
+from ..contracts import OrderPolicy
 from ..rope import compute_inv_freq_f32, compute_rope_mscale_f32
 
 
@@ -338,7 +339,6 @@ def schedule_program(program, target):
         vmem += ranking_bytes
     stages, dispatches, workspace = [], [], {}
     external, partials, exported = set(), {}, {}
-    has_scatter = any(ops[j].index for j in stores)
 
     def closure(keys):
         pending, seen = list(keys), set()
@@ -381,8 +381,9 @@ def schedule_program(program, target):
         if heads and not pallas and not dispatch.validation:
             grid_y = ceil((d["h"] + 2 * d["k"]) / 4)
         grid_x = 1 if dispatch.histogram or dispatch.validation else d["m"]
-        if has_scatter and not pallas and dispatch.partial is not None and _has_indexed_load(ops, ids):
-            flag = _aux(values.keys() | workspace.keys(), ops[dispatch.partial].out, "invalid_rows")
+        if not pallas and _has_indexed_load(ops, ids):
+            key = ops[dispatch.partial].out if dispatch.partial is not None else f"stage_{sid}"
+            flag = _aux(values.keys() | workspace.keys(), key, "invalid_rows")
             workspace[flag] = ("i32", d["m"])
             dispatch = replace(dispatch, invalid_rows=flag)
         stage = program.stage_type(stage_id=sid, name=f"stage_{sid}", kind=kind,
@@ -524,8 +525,21 @@ def _literal(x):
     return f"{float(x)!r}f"
 
 
-def _helpers(t):
-    """Emit typed functions, including full-wave butterflies with constant offsets."""
+def _check_order_policy(order_policy):
+    if order_policy is not None and not isinstance(order_policy, OrderPolicy):
+        raise ValueError("expected an OrderPolicy")
+
+
+def _with_order_policy(kernel, order_policy):
+    if order_policy is None:
+        return kernel
+    key = sha256(f"{kernel.cache_key}:{order_policy.value}".encode()).hexdigest()
+    return replace(kernel, cache_key=key, metadata=dict(kernel.metadata, order_policy=order_policy.value))
+
+
+def _helpers(t, *, order_policy: OrderPolicy | None = None):
+    """Emit typed functions for the target's wave geometry and reduction order."""
+    _check_order_policy(order_policy)
     metal, hip = t.backend == "msl", t.backend == "hip"
     prefix = "inline" if metal else "__device__ inline"
     bf = "hip_bfloat16" if hip else "__nv_bfloat16"
@@ -560,6 +574,19 @@ using wave_mask = uint{w}_t;
     for op, typ in (("sum", "float"), ("max", "float"), ("min", "float"),
                     ("first", "int"), ("peak", "float")):
         code.append(f"{prefix} {typ} wave_{op}({typ} v) {{")
+        if op == "sum" and order_policy is OrderPolicy.EXACT:
+            if metal:
+                shuffle = "simd_shuffle(v, ushort({}))"
+            elif hip:
+                shuffle = f"__shfl(v, {{}}, {w})"
+            else:
+                shuffle = "__shfl_sync(0xffffffffu, v, {})"
+            code.append(f"""    float acc = 0.0f;
+    for (int src = 0; src < {w}; ++src) acc += {shuffle.format("src")};
+    return acc;
+}}
+{prefix} float wave_bcast0(float v) {{ return {shuffle.format(0)}; }}""")
+            continue
         step = w // 2
         while step:
             if metal:
@@ -645,8 +672,9 @@ def _xor_address(addr, sw, unit_shift=0):
 class _CEmitter:
     """Fuse pointwise expressions at consumers. Only reductions need row scratch."""
 
-    def __init__(self, schedule):
+    def __init__(self, schedule, *, order_policy=None):
         self.s = schedule
+        self.order_policy = order_policy
         self.ops = schedule.program.ops
         self.nodes = {k: n for n in self.ops for k in _defs(n)}
         self.v, self.d = schedule.values, schedule.dims
@@ -699,8 +727,8 @@ class _CEmitter:
 
     def offset(self, axes, ctx, st=(), off=0):
         st = st or strides(shape_of(axes, self.d))
-        terms = [f"({ctx[a]})*{s}" for a, s in zip(axes, st) if s]
-        return " + ".join(terms + [str(off)])
+        terms = [f"({ctx[a]})*{self.wide}({s})" for a, s in zip(axes, st) if s]
+        return " + ".join(terms + [str(off) if off <= 2**31 - 1 else f"{self.wide}({off})"])
 
     def local(self, key, index, prefix="s"):
         j = f"lds_padded_stride({index})" if self.hip else index
@@ -915,7 +943,7 @@ class _CEmitter:
         """Each wave owns a selection. The previous pair bounds the next search."""
         k, extent = self.d[n.k_axis], self.d[n.axis]
         axes = self.v[n.out].axes[:-1]
-        self.begin(f"for (int r = wave; r < {self.size(axes)}; r += {self.waves})")
+        self.begin(f"for ({self.wide} r = wave; r < {self.size(axes)}; r += {self.waves})")
         self.put("float upper = INFINITY;")
         self.put("int previous = -1;")
         self.begin(f"for (int rank = 0; rank < {k}; ++rank)")
@@ -955,10 +983,10 @@ class _CEmitter:
         self.put(f"{storage} int totals[{bins}];")
         self.begin(f"for (int e = tid; e < {bins}; e += {self.threads})")
         self.put("int count = 0;")
-        self.begin(f"for (int t = 0; t < {plan.tiles}; ++t)")
+        self.begin(f"for ({self.wide} t = 0; t < {plan.tiles}; ++t)")
         self.put(f"{buf}[t * {bins} + e] = count;")
-        self.begin(f"for (int i = t * {_ROUTE_TILE}; i < (t + 1) * {_ROUTE_TILE} "
-                   f"&& i < int(active_M) * {width}; ++i)")
+        self.begin(f"for ({self.wide} i = t * {_ROUTE_TILE}; i < (t + 1) * {_ROUTE_TILE} "
+                   f"&& i < {self.wide}(active_M) * {width}; ++i)")
         self.put(f"count += ({keys}[i] == e);")
         self.end()
         self.end()
@@ -979,7 +1007,7 @@ class _CEmitter:
         width = self.d[n.axis]
         if n.op == "expert_runs":
             self.begin(f"for (int j = tid; j < {width}; j += {self.threads})")
-            self.put(f"int pos = row * {width} + j;")
+            self.put(f"{self.wide} pos = {self.wide}(row) * {width} + j;")
             buf = self.s.exported_buffers[n.src]
             self.put(f"int key = work_{buf}[pos];")
             plan = self.s.rankings.get(n.src)
@@ -991,16 +1019,16 @@ class _CEmitter:
                 if n.run_start in self.slots or n.out in self.slots:
                     self.put(f"int start = {hist}[{(plan.tiles + 1) * bins} + key];")
                 if n.out in self.slots:
-                    self.put(f"int tile = pos / {_ROUTE_TILE};")
+                    self.put(f"{self.wide} tile = pos / {_ROUTE_TILE};")
                     self.put(f"int rank = start + {hist}[tile * {bins} + key];")
-                    self.begin(f"for (int i = tile * {_ROUTE_TILE}; i < pos; ++i)")
+                    self.begin(f"for ({self.wide} i = tile * {_ROUTE_TILE}; i < pos; ++i)")
                     self.put(f"rank += (work_{buf}[i] == key);")
                     self.end()
             else:
                 for key, var in ((n.out, "rank"), (n.run_start, "start"), (n.run_length, "count")):
                     if key in self.slots:
                         self.put(f"int {var} = 0;")
-                self.begin(f"for (int i = 0; i < int(active_M) * {width}; ++i)")
+                self.begin(f"for ({self.wide} i = 0; i < {self.wide}(active_M) * {width}; ++i)")
                 self.put(f"int other = work_{buf}[i];")
                 if n.out in self.slots:
                     self.put("rank += (other < key || (other == key && i < pos));")
@@ -1025,7 +1053,7 @@ class _CEmitter:
             ctx = {**self.coords(rest, "r"), n.axis: "j"}
             self.put(f"total += {self.expr(n.src, ctx)};")
             if partial:
-                self.put(f"work_{n.out}[(row * {self.size(rest)} + r) * {width} + j] = total;")
+                self.put(f"work_{n.out}[({self.wide}(row) * {self.size(rest)} + r) * {width} + j] = total;")
             else:
                 idx = self.offset(axes.removeprefix("m"), ctx)
                 self.put(f"{self.local(n.out, idx)} = total;")
@@ -1035,14 +1063,14 @@ class _CEmitter:
     def quantize(self, i, n):
         a, group, f = self.v[n.src].axes, n.layout.group_size, self.f
         scale_axes = self.v[n.scale].axes
-        self.begin(f"for (int r = wave; r < {self.size(scale_axes)}; r += {self.waves})")
+        self.begin(f"for ({self.wide} r = wave; r < {self.size(scale_axes)}; r += {self.waves})")
         self.put("float peak = 0.0f;")
         partial = self.dispatch.partial == i
         merge = i in self.dispatch.merge
         if merge:
             factor = self.s.workspace[n.scale][1] // self.d["m"]
             self.begin(f"for ({self.wide} j = lane; j < {factor}; j += {self.w})")
-            self.put(f"peak = peak_max(peak, work_{n.scale}[row * {factor} + j]);")
+            self.put(f"peak = peak_max(peak, work_{n.scale}[{self.wide}(row) * {factor} + j]);")
             self.end()
             self.put("peak = wave_peak(peak);")
             self.put(f"if (lane == 0) {self.local(n.scale, 'r')} = peak / 127.0f;")
@@ -1071,7 +1099,7 @@ class _CEmitter:
         self.end()
         self.put("peak = wave_peak(peak);")
         if partial:
-            self.put(f"if (lane == 0) work_{n.scale}[row * {factor} + part] = peak;")
+            self.put(f"if (lane == 0) work_{n.scale}[{self.wide}(row) * {factor} + part] = peak;")
             self.end()
             return
         if n.codec == "i8":
@@ -1089,21 +1117,25 @@ class _CEmitter:
         self.end()
 
     def reduce(self, i, n):
+        partial = self.dispatch.partial == i
+        merge = i in self.dispatch.merge
+        exact = self.order_policy is OrderPolicy.EXACT and n.op in (
+            "sum", "sum_sq", "dot", "mean", "lse", "softmax", "prefix_scan")
+        if exact and (partial or merge):
+            raise ValueError("OrderPolicy.EXACT forbids split_2pass non-associative reduction")
         if n.op == "topk":
             self.topk(n)
             return
         if n.op in ("prefix_scan", "expert_runs"):
-            self.scan(n, self.dispatch.partial == i)
+            self.scan(n, partial)
             return
         axis, f = n.axis, self.f
         axes = self.v[n.out].axes.replace(axis, "")
         outer, size = self.size(axes), self.d[axis]
-        partial = self.dispatch.partial == i
-        merge = i in self.dispatch.merge
         factor = self.stage.reduction_stage.split_factor if partial else 1
         if merge:
             factor = self.s.workspace[n.out][1] // (self.d["m"] * outer)
-        offset = f"(row * {outer} + r) * {factor}"
+        offset = f"({self.wide}(row) * {outer} + r) * {factor}"
         self.begin(f"for ({self.wide} r = wave; r < {outer}; r += {self.waves})")
         ctx = self.coords(axes, "r")
         if n.out in self.dispatch.exports and self.dispatch.partial is not None:
@@ -1119,7 +1151,7 @@ class _CEmitter:
         self.put(f"float acc = {init};")
         if arg:
             self.put(f"int id = {size};")
-        vector = not merge and self.s.vector_width == 4 and n.op in ("sum_sq", "dot")
+        vector = not exact and not merge and self.s.vector_width == 4 and n.op in ("sum_sq", "dot")
         if vector:
             self.begin(f"for ({self.wide} j = {low} + 4 * lane; j + 3 < {high}; j += {4*self.w})")
             vctx = {**ctx, axis: "j"}
@@ -1134,7 +1166,21 @@ class _CEmitter:
                 return self.temp(f"work_{n.out}[{offset} + j]")
             return self.expr(n.src, {**ctx, axis: "j"})
 
-        self.begin(f"for ({self.wide} j = {low} + lane; j < {high}; j += {self.w})")
+        def begin_fold():
+            if exact:
+                self.begin("if (lane == 0)")
+                self.begin(f"for ({self.wide} j = {low}; j < {high}; ++j)")
+            else:
+                self.begin(f"for ({self.wide} j = {low} + lane; j < {high}; j += {self.w})")
+
+        def end_fold(name, operation):
+            self.end()
+            if exact:
+                self.end()
+                operation = "bcast0"
+            self.put(f"{name} = wave_{operation}({name});")
+
+        begin_fold()
         x = read()
         if arg:
             index = self.temp(f"work_{aux}[{offset} + j]", "int") if merge else "j"
@@ -1151,20 +1197,19 @@ class _CEmitter:
             self.put(f"acc += {x} * {y};")
         else:
             self.put(f"acc += {x};")
-        self.end()
         if arg:
+            self.end()
             self.put("float high = wave_max(acc);")
             self.put(f"id = wave_first(acc == high ? id : {size});")
             self.put("acc = high;")
         else:
-            self.put(f"acc = wave_{'peak' if lse else op}(acc);")
+            end_fold("acc", "peak" if lse else op)
         if lse:
             self.put("float mass = 0.0f;")
-            self.begin(f"for ({self.wide} j = {low} + lane; j < {high}; j += {self.w})")
+            begin_fold()
             scale = f"work_{aux}[{offset} + j] * " if merge else ""
             self.put(f"mass += {scale}exp{f}({read()} - (acc == -INFINITY ? 0.0f : acc));")
-            self.end()
-            self.put("mass = wave_sum(mass);")
+            end_fold("mass", "sum")
             if not partial and n.op == "lse":
                 self.put(f"acc = acc == -INFINITY ? -INFINITY : acc + log{f}(mass);")
         if n.op == "mean" and not partial:
@@ -1194,7 +1239,12 @@ class _CEmitter:
 
     def validate_scatter(self, checks, invalid_rows):
         """Write one status per domain. 0 is valid, 1 is out of bounds, 2 is a collision."""
-        self.put(f"if (tid != 0 || active_M > {self.d['m']}u) return;")
+        self.put("if (tid != 0) return;")
+        self.begin(f"if (active_M > {self.d['m']}u)")
+        for _, _, status in checks:
+            self.put(f"work_{status}[0] = 1;")
+        self.put("return;")
+        self.end()
         for key, capacity, status in checks:
             word = f"work_{status}[0]"
             self.put(f"{word} = 0;")
@@ -1247,13 +1297,13 @@ class _CEmitter:
         else:
             name = "work_" + self.s.exported_buffers[key]
         view = getattr(store, "view", None)
-        addr = self._view_elem_addr(view, axes, ctx) if view is not None else f"{row} * {size} + i"
+        addr = self._view_elem_addr(view, axes, ctx) if view is not None else f"{self.wide}({row}) * {size} + i"
         self.put(f"{name}[{addr}] = {x};")
         self.end()
 
     def head_local(self, group):
         """A logical warp owns one complete head, also on 64-lane hardware."""
-        self.put(f"int slot = int({group}.y) * 4 + tid / 32;")
+        self.put(f"{self.wide} slot = {self.wide}({group}.y) * 4 + tid / 32;")
         self.put("int l = tid % 32;")
         width = self.d["d"]
         start = 0
@@ -1276,11 +1326,20 @@ class _CEmitter:
                 if _kind(node) != "RowOrBlockReduce":
                     continue
                 total = self.temp("0.0f")
-                self.begin(f"for (int j = l; j < {width}; j += 32)")
+                exact = self.order_policy is OrderPolicy.EXACT
+                if exact:
+                    self.begin("if (l == 0)")
+                    self.begin(f"for ({self.wide} j = 0; j < {width}; ++j)")
+                else:
+                    self.begin(f"for (int j = l; j < {width}; j += 32)")
                 x = self.expr(node.src, ctx)
                 self.put(f"{total} += {x} * {x};")
                 self.end()
-                if self.w == 32:
+                if exact:
+                    self.end()
+                    broadcast = f"wave_bcast0({total})" if self.w == 32 else f"__shfl({total}, 0, 32)"
+                    self.put(f"{total} = {broadcast};")
+                elif self.w == 32:
                     self.put(f"{total} = wave_sum({total});")
                 else:
                     for delta in (16, 8, 4, 2, 1):
@@ -1291,10 +1350,12 @@ class _CEmitter:
                 status = self.s.scatter_status[store.tensor.name]
                 self.put(f"if (work_{status}[0] != 0) return;")
                 row = self.expr(store.index, ctx)
-                self.put(f"if ({row} < 0 || {row} >= {self.d['c']}) return;")
+                self.put(f"if ({row} == -1) return;")  # Masked direct append, as in validation.
+                self.put(f"if ({row} < 0 || {row} >= {self.d['c']}) "
+                         f"{{ if (l == 0) work_{status}[0] = 1; return; }}")
             self.begin(f"for (int j = l; j < {width}; j += 32)")
             x = self.expr(store.src, ctx)
-            addr = f"({row} * {self.d[axis]} + head) * {width} + j"
+            addr = f"(({self.wide}({row}) * {self.d[axis]} + {self.wide}(head)) * {width} + {self.wide}(j))"
             self.put(f"b_{store.tensor.name}[{addr}] = {self.types[store.tensor.dtype]}({x});")
             self.end()
             self.end()
@@ -1302,6 +1363,8 @@ class _CEmitter:
 
     def register_row(self):
         """Carry a BF16-fenced FP32 lane tile through both scalar reductions."""
+        if self.order_policy is OrderPolicy.EXACT:
+            raise ValueError("OrderPolicy.EXACT is not supported for register_row schedule")
         reduce, = (n for n in self.ops if _kind(n) == "RowOrBlockReduce")
         quant = next((n for n in self.ops if _kind(n) == "QuantDequant"), None)
         d = self.d["d"]
@@ -1373,7 +1436,7 @@ class _CEmitter:
             st = self.ops[i]
             if st.tensor.axes == "md" and (not quant or st.src != quant.out):
                 val = self.expr(st.src, ctx)
-                self.put(f"b_{st.tensor.name}[row * {d} + j] = {self.types[st.tensor.dtype]}({val});")
+                self.put(f"b_{st.tensor.name}[{self.wide}(row) * {d} + j] = {self.types[st.tensor.dtype]}({val});")
         if quant:
             val = self.expr(quant.src, ctx)
             self.put(f"tile[t] = {val};")
@@ -1391,7 +1454,7 @@ class _CEmitter:
                     loop()
                     self.cache[quant.src, ("row", "j")] = "tile[t]"
                     val = self.expr(st.src, ctx)
-                    self.put(f"b_{st.tensor.name}[row * {d} + j] = {self.types['i8']}({val});")
+                    self.put(f"b_{st.tensor.name}[{self.wide}(row) * {d} + j] = {self.types['i8']}({val});")
                     self.end()
 
     def kernel(self, name, stage, dispatch):
@@ -1429,7 +1492,8 @@ class _CEmitter:
         # Row indices are uniform across splits. One writer publishes failure
         # on early return, so later passes never consume stale partials.
         if dispatch.invalid_rows:
-            self.put(f"if (part == 0 && tid == 0) work_{dispatch.invalid_rows}[row] = 1;")
+            writer = "part == 0 && tid == 0" if dispatch.partial is not None else "tid == 0"
+            self.put(f"if ({writer}) work_{dispatch.invalid_rows}[row] = 1;")
         for flag in invalid_rows:
             self.put(f"if (work_{flag}[row]) return;")
         for j in ids:
@@ -1478,7 +1542,7 @@ class _CEmitter:
         for i in dispatch.stores:
             self.write(self.ops[i].src, self.ops[i])
         if dispatch.invalid_rows:
-            self.put(f"if (part == 0 && tid == 0) work_{dispatch.invalid_rows}[row] = 0;")
+            self.put(f"if ({writer}) work_{dispatch.invalid_rows}[row] = 0;")
         return self.function(name)
 
 
@@ -1530,19 +1594,23 @@ class _CEmitter:
                 storage = "constant" if self.metal else "static __device__ __constant__"
                 freq = ", ".join(map(_literal, compute_inv_freq_f32(n.rope_spec)))
                 tables.append(f"{storage} float inv_{n.out}[] = {{{freq}}};")
-        source = "\n\n".join([header, _helpers(self.t), *tables, *kernels]) + "\n"
+        helpers = _helpers(self.t, order_policy=self.order_policy)
+        source = "\n\n".join([header, helpers, *tables, *kernels]) + "\n"
         return make_kernel(self.s, source, entries, dict(
             bindings=tuple(self.signature), workspace=self.s.workspace,
             scatter_status=self.s.scatter_status,
+            fault_status=tuple(p.invalid_rows for p in self.s.dispatches if p.invalid_rows),
             exported_buffers=self.s.exported_buffers,
             vector_width=self.s.vector_width, wave_size=self.w,
             language=self.t.language, math_mode=self.t.math_mode,
             inactive_rows="preserve", workspace_layout="(dtype, elements)"))
 
 
-def emit_c(program, target, backend, header):
+def emit_c(program, target, backend, header, *, order_policy: OrderPolicy | None = None):
+    _check_order_policy(order_policy)
     target = _target(target)
     if target.backend != backend:
         raise ValueError(f"expected a {backend} target")
-    return _CEmitter(schedule_program(program, target)).emit(header)
+    emitter = _CEmitter(schedule_program(program, target), order_policy=order_policy)
+    return _with_order_policy(emitter.emit(header), order_policy)
 

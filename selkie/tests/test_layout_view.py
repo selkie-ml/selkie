@@ -119,7 +119,7 @@ def c_value(expr, **names):
         if isinstance(node, ast.Subscript):
             return visit(node.value)[visit(node.slice)]
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in ("uint64_t", "ulong"):
+            if node.func.id in ("uint64_t", "ulong", "int64_t", "long"):
                 return np.int64(visit(node.args[0]))
             if node.func.id == "unpack_pair":
                 byte, idx = map(visit, node.args)

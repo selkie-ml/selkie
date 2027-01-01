@@ -10,7 +10,7 @@ from typing import NamedTuple
 from ...autodiff import (
     OptimizerSpec, RematPlan, ShardingPlan, TrainingGraph, _PE6_COEFFS, verify_training_graph,
 )
-from ...contracts import require
+from ...contracts import OrderPolicy, require
 from ...lower.sharding import valid as valid_mesh
 from ...ops import OpKind
 from ...train_sim import _Ref, _graph_fingerprint, _layout
@@ -1005,8 +1005,12 @@ def _host_source(plan, pdl):
             .replace("@dependent", "".join(str(int(d.op_id in consumers)) for d in plan.descriptors)))
 
 
-def emit_cuda_training_source(plan: CuteTrainingPlan) -> str:
+def emit_cuda_training_source(plan: CuteTrainingPlan, *, order_policy: OrderPolicy = OrderPolicy.ORDERED) -> str:
     """Emit one CUDA translation unit. Bind data and collective callbacks at launch."""
+    require(isinstance(order_policy, OrderPolicy), "expected an OrderPolicy")
+    require(order_policy is not OrderPolicy.EXACT,
+            "OrderPolicy.EXACT forbids nondeterministic atomicAdd in CUDA training backward kernels "
+            "(selkie_train_rmsnorm_bwd, selkie_train_ce_bwd)")
     pdl = bool(plan.pdl_edges)
     _check_target(plan.arch, plan.codec, pdl)
     native = emit_cute_dsl_descriptor("Linear", plan.arch, (1,), plan.codec, pdl_overlap=pdl)
