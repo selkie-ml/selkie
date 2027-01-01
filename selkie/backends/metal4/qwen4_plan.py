@@ -419,19 +419,55 @@ def _weight_aliases(shapes, kinds):
     return aliases
 
 
-def _select_shards(directory, index, shapes, kinds):
+def _has_mtp(index):
+    return any(key.removeprefix("model.").removeprefix("language_model.").startswith("mtp.")
+               for key in index)
+
+
+def _validate_mtp_config(raw):
+    text = raw.get("text_config", raw)
+    layers = text.get("mtp_num_hidden_layers")
+    if layers is not None and (type(layers) is not int or layers != 1):
+        raise ValueError("Qwen4 requires mtp_num_hidden_layers=1")
+    mtp = text.get("mtp", {})
+    if not isinstance(mtp, dict):
+        raise ValueError("Qwen4 mtp must be a dictionary")
+    depth = mtp.get("num_hidden_layers")
+    if depth is not None and (type(depth) is not int or depth != 1):
+        raise ValueError("Qwen4 requires mtp.num_hidden_layers=1")
+    if text.get("mtp_use_dedicated_embeddings", False):
+        raise ValueError("Qwen4 MTP requires shared embeddings")
+    if mtp.get("mtp_use_hidden_state_from_layer") is not None:
+        raise ValueError("Qwen4 MTP requires the final pre-mixer hidden state")
+    if "layer_types" in mtp:
+        try:
+            kinds = list(mtp["layer_types"])
+        except TypeError as exc:
+            raise ValueError("Invalid Qwen4 MTP layer_types") from exc
+        if kinds != ["full_attention"]:
+            raise ValueError("Qwen4 MTP requires one full_attention layer")
+    theta = mtp.get("rope_theta", 1e7)
+    if type(theta) not in (int, float) or theta != 1e7:
+        raise ValueError("Qwen4 MTP requires rope_theta=10000000")
+
+
+def _select_shards(directory, index, shapes, kinds, *, use_mtp=True):
     aliases = (_weight_aliases(shapes[0], kinds), _weight_aliases(shapes[1], ("full_attention",)))
     files, seen = {}, (set(), set())
     excluded = 0
     for key, filename in index.items():
-        if "vision" in key or "visual" in key:
-            excluded += 1
-            continue
         short = key.removeprefix("model.").removeprefix("language_model.")
         side = int(short.startswith("mtp."))
+        if not side and ("vision" in key or "visual" in key):
+            excluded += 1
+            continue
         short = short.removeprefix("mtp.")
+        if side and (not use_mtp or short.endswith("rotary_emb.inv_freq")):
+            continue
         name = aliases[side].get(short)
-        if name is None or (side and name in _SHARED_WEIGHTS):
+        if side and (name is None or name in _SHARED_WEIGHTS):
+            raise ValueError(f"unexpected Qwen4 MTP tensor {key}")
+        if name is None:
             continue
         if name in seen[side]:
             raise ValueError(f"duplicate Qwen4 tensor {key}")
@@ -440,7 +476,7 @@ def _select_shards(directory, index, shapes, kinds):
             raise ValueError("expected a local checkpoint shard filename")
         files.setdefault(directory / filename, {})[key] = side, name
     for i, names in enumerate(seen):
-        if i and not names:
+        if i and not (use_mtp and _has_mtp(index)):
             continue
         missing = shapes[i].keys() - names - (set(_SHARED_WEIGHTS) if i else set())
         if missing:
@@ -477,7 +513,7 @@ def _read_weight_shard(path, entries, shapes, dest, c, quantize_lm_head, groups,
                 raise ValueError(f"invalid safetensors extent for {key}")
             previous = end
             expected = shapes[side][name]
-            if shape != expected and not ("norm" in name and prod(shape) == expected[0]):
+            if shape != expected and not (not side and "norm" in name and prod(shape) == expected[0]):
                 raise ValueError(f"{key} expected {expected}, got {shape}")
             if dtype.kind != "f" and entry["dtype"] != "BF16":
                 raise ValueError(f"expected floating-point weights for {key}")
@@ -496,25 +532,7 @@ def _read_weight_shard(path, entries, shapes, dest, c, quantize_lm_head, groups,
                 weights[name] = _upload(weights[name], alloc)
 
 
-def load_qwen4_native_weights(model_dir, *, ext=None, codec="q4_g64", quantize_lm_head=True,
-                              layer_types=None, ple_layer_idx=...,
-                              allow_numpy_fallback: bool = False) -> Qwen4NativeWeights:
-    """Stream an indexed local text checkpoint into native immutable weight bindings."""
-    from ...serve.hf_loader import load_generation_eos_ids
-
-    _flags(quantize_lm_head=quantize_lm_head, allow_numpy_fallback=allow_numpy_fallback)
-    directory = Path(model_dir)
-    raw = json.loads((directory / "config.json").read_text())
-    index = json.loads((directory / "model.safetensors.index.json").read_text())["weight_map"]
-    c, kinds, ple = _weight_config(raw, codec, layer_types, ple_layer_idx)
-    generation_eos_ids = load_generation_eos_ids(directory / "generation_config.json", c.vocab)
-    shapes = _source_shapes(c, kinds, ple)
-    alloc = _weight_allocator(ext)
-    if alloc is None:
-        has_draft = any(key.removeprefix("model.").removeprefix("language_model.").startswith("mtp.")
-                        for key in index)
-        _guard_numpy(c, shapes if has_draft else shapes[:1], quantize_lm_head, allow_numpy_fallback)
-    files, excluded = _select_shards(directory, index, shapes, kinds)
+def _stream_weights(files, shapes, c, kinds, quantize_lm_head, alloc):
     groups = tuple(
         {name: (key, members) for key, members in _projection_groups(layout) for name in members}
         for layout in (kinds, ("full_attention",))
@@ -523,6 +541,50 @@ def load_qwen4_native_weights(model_dir, *, ext=None, codec="q4_g64", quantize_l
     for path, entries in files.items():
         _read_weight_shard(path, entries, shapes, (target, draft), c, quantize_lm_head, groups, alloc)
         gc.collect()
+    return target, draft
+
+
+def _load_qwen4_draft_weights(directory, raw, index, c, kinds, ple, *, ext, codec,
+                               quantize_lm_head=True, allow_numpy_fallback=False):
+    """Load only the single MTP layer alongside an independently bound HF target."""
+    _flags(quantize_lm_head=quantize_lm_head, allow_numpy_fallback=allow_numpy_fallback)
+    _validate_mtp_config(raw)
+    if not _has_mtp(index):
+        raise ValueError("missing Qwen4 MTP tensors")
+    if codec != c.codec:
+        raise ValueError("Qwen4 draft and target codecs must match")
+    # An empty target layout excludes every target alias and its completeness
+    # checks, even if target and draft tensors share a physical shard.
+    shapes = ({}, _source_shapes(c, kinds, ple)[1])
+    files, _ = _select_shards(directory, index, shapes, kinds)
+    alloc = _weight_allocator(ext)
+    if alloc is None:
+        _guard_numpy(c, shapes, quantize_lm_head, allow_numpy_fallback)
+    _, draft = _stream_weights(files, shapes, c, kinds, quantize_lm_head, alloc)
+    return draft, sum(map(len, files.values()))
+
+
+def load_qwen4_native_weights(model_dir, *, ext=None, codec="q4_g64", quantize_lm_head=True,
+                              layer_types=None, ple_layer_idx=..., use_mtp: bool = True,
+                              allow_numpy_fallback: bool = False) -> Qwen4NativeWeights:
+    """Stream an indexed local text checkpoint into native immutable weight bindings."""
+    from ...serve.hf_loader import load_generation_eos_ids
+
+    _flags(quantize_lm_head=quantize_lm_head, allow_numpy_fallback=allow_numpy_fallback, use_mtp=use_mtp)
+    directory = Path(model_dir)
+    raw = json.loads((directory / "config.json").read_text())
+    index = json.loads((directory / "model.safetensors.index.json").read_text())["weight_map"]
+    has_mtp = _has_mtp(index)
+    if use_mtp and has_mtp:
+        _validate_mtp_config(raw)
+    c, kinds, ple = _weight_config(raw, codec, layer_types, ple_layer_idx)
+    generation_eos_ids = load_generation_eos_ids(directory / "generation_config.json", c.vocab)
+    shapes = _source_shapes(c, kinds, ple)
+    alloc = _weight_allocator(ext)
+    if alloc is None:
+        _guard_numpy(c, shapes if use_mtp and has_mtp else shapes[:1], quantize_lm_head, allow_numpy_fallback)
+    files, excluded = _select_shards(directory, index, shapes, kinds, use_mtp=use_mtp)
+    target, draft = _stream_weights(files, shapes, c, kinds, quantize_lm_head, alloc)
     table = ShardedPLETable.load(c, ple, index, directory)
     return _finish_weights(c, kinds, ple, target, draft, table, len(files),
                            sum(map(len, files.values())), excluded, generation_eos_ids)
@@ -540,6 +602,7 @@ class Qwen4PlanBundle:
     bindings: dict[int, Any]
     draft_shortlist_size: int
     draft_fifo_cap: int
+    valid_vocab_size: int
 
     @property
     def logical_slot_count(self):
@@ -549,8 +612,16 @@ class Qwen4PlanBundle:
         return sum(s.nbytes * m // 8 for s in self.slots if s.name.startswith("delta_journal_"))
 
 
+def _valid_vocab_size(c, size):
+    if size is None:
+        return c.vocab
+    if type(size) is not int or not 1 <= size <= c.vocab:
+        raise ValueError(f"valid_vocab_size must be an integer in 1..{c.vocab}")
+    return size
+
+
 class _Layout:
-    def __init__(self, c, weights, length, shortlist, cap):
+    def __init__(self, c, weights, length, shortlist, cap, valid_vocab_size: int | None = None):
         _, self.kinds, self.ple = _weight_config(
             c, None, getattr(weights, "layer_types", None), getattr(weights, "ple_layer_idx", ...))
         self.c, self.max_len = c, length
@@ -558,7 +629,8 @@ class _Layout:
         self.draft = weights is None or weights.draft is not None
         self.nd = self.kinds.count("linear_attention")
         self.nq = c.layers - self.nd
-        self.shortlist_size, self.fifo_cap = min(c.vocab, shortlist), cap
+        self.valid_vocab_size = _valid_vocab_size(c, valid_vocab_size)
+        self.shortlist_size, self.fifo_cap = min(self.valid_vocab_size, shortlist), cap
         self.ids, self.logical, self.bindings, self.slots = {}, {}, {}, []
         for name in ("rcb", "qwen4_ctrl"):
             self.add(name, (256,), "uint8", StorageClass.CTRL_IO)
@@ -673,7 +745,7 @@ class _Layout:
         if self.draft:
             s = self.shortlist_size
             ids = np.arange(s, dtype=np.int32)
-            tail = min(c.vocab-c.eos, 276) if c.eos >= s else 0
+            tail = min(self.valid_vocab_size-c.eos, 276) if s <= c.eos < self.valid_vocab_size else 0
             if 0 < tail < s:
                 ids[-tail:] = np.arange(c.eos, c.eos+tail)
             bitmap = np.zeros((c.vocab+31)//32, np.uint32)
@@ -684,6 +756,7 @@ class _Layout:
 
 def build_qwen4_execution_plans(config, weights=None, *, max_len=4096, mode="direct_m4",
                                 draft_shortlist_size=32768, draft_fifo_cap=2048,
+                                valid_vocab_size: int | None = None,
                                 schedule_dag_opt: bool = False, eliminate_war_aliases: bool = True):
     """Build all tapes without importing an accelerator SDK. None selects a shape-only pair."""
     c = config
@@ -699,7 +772,7 @@ def build_qwen4_execution_plans(config, weights=None, *, max_len=4096, mode="dir
             weights = pack_qwen4_native_weights(weights)
         if weights.config != c:
             raise ValueError("Model and weights disagree")
-    layout = _Layout(c, weights, max_len, draft_shortlist_size, draft_fifo_cap)
+    layout = _Layout(c, weights, max_len, draft_shortlist_size, draft_fifo_cap, valid_vocab_size)
     widths = dict(target_ar=(1,), target_vacr=(4, 8), target_verify=(4, 8), target_commit=(4, 8))
     if layout.draft:
         widths["mtp_wave"] = (4,)
@@ -718,7 +791,7 @@ def build_qwen4_execution_plans(config, weights=None, *, max_len=4096, mode="dir
         if short:
             # The runner checks LM panel geometry at compile time. Specialize
             # only that launch, preserving the global reducer's full row stride.
-            panels = ceil(min(c.vocab, layout.shortlist_size + draft_fifo_cap)/kernels.LM_PANEL_ROWS)
+            panels = ceil(min(layout.valid_vocab_size, layout.shortlist_size + draft_fifo_cap)/kernels.LM_PANEL_ROWS)
             epochs = tuple(replace(e, ops=tuple(
                 replace(op, grid=(panels, 1, 1)) if op.op_id.startswith("q4_draft_lm_head_shortlist_panel")
                 else op for op in e.ops)) for e in epochs)
@@ -728,11 +801,11 @@ def build_qwen4_execution_plans(config, weights=None, *, max_len=4096, mode="dir
                                     schedule_dag_opt=schedule_dag_opt, eliminate_war_aliases=eliminate_war_aliases)
 
     plans = {kind: tuple(build(tapes[kind, m]) for m in sizes) for kind, sizes in widths.items()}
-    if layout.draft and layout.shortlist_size + draft_fifo_cap < c.vocab:
+    if layout.draft and layout.shortlist_size + draft_fifo_cap < layout.valid_vocab_size:
         for kind in ("target_vacr", "mtp_wave"):
             plans[kind+"_shortlist"] = tuple(build(tapes[kind, m], True) for m in widths[kind])
     return Qwen4PlanBundle(c, max_len, plans, slots, layout.ids, layout.logical, layout.bindings,
-                           layout.shortlist_size, draft_fifo_cap)
+                           layout.shortlist_size, draft_fifo_cap, layout.valid_vocab_size)
 
 
 def predict_qwen4_native_selkie_sim(profile=None, config=None, *, bundle=None, m=1, ctx=None,
@@ -880,6 +953,7 @@ class Qwen4NativeEpisode:
     def __init__(self, engine, bundle, lease):
         self.engine, self.bundle, self._lease = engine, bundle, lease
         self.max_len = bundle.max_len
+        self.valid_vocab_size = getattr(bundle, "valid_vocab_size", engine.config.vocab)
         self.pos = self.draft_pos = self.wave_rows = 0
         self.ctrl = Qwen4Ctrl()
         self.seed = self.expected_root = self.pending = self.prepared = None
@@ -891,7 +965,9 @@ class Qwen4NativeEpisode:
         c = engine.config
         self._ple_token_hist = (np.full((1, c.ngram_size-1), c.eos, np.int64)
                                 if "ple_embed_in" in bundle.slot_ids else None)
-        self.session = _open_with_ple(engine.weights.ple_table, lease.__enter__)
+        # Generic compiled Metal models share this lease without a PLE binding.
+        self._ple_table = engine.weights.ple_table if self._ple_token_hist is not None else None
+        self.session = _open_with_ple(self._ple_table, lease.__enter__)
 
     @property
     def closed(self):
@@ -923,8 +999,8 @@ class Qwen4NativeEpisode:
             try:
                 self._lease.__exit__(None, None, None)
             finally:
-                if self.engine.weights.ple_table is not None:
-                    self.engine.weights.ple_table.release()
+                if self._ple_table is not None:
+                    self._ple_table.release()
         return self.wipe_receipt
 
     @contextmanager
@@ -952,7 +1028,7 @@ class Qwen4NativeEpisode:
     def _validate_controls(self, kind, rcb, ctrl):
         """Check both descriptors together before publishing either one."""
         m, flags = rcb.active_M, ctrl.ctrl_flags
-        vocab = self.engine.config.vocab
+        vocab = self.valid_vocab_size
         _deployment_parents(self, m, rcb.anc[:m], prefill=bool(flags & _PREFILL))
         if (rcb.pos != self.pos or rcb.max_ctx != self.max_len
                 or self.pos + m > self.max_len or rcb.kv_span > self.max_len
@@ -1027,7 +1103,7 @@ class Qwen4NativeEpisode:
         upcoming = key(*anticipate) if anticipate is not None else None
         hist = self._ple_token_hist
         if hist is not None and kind in ("target_ar", "target_verify", "target_vacr"):
-            table = self.engine.weights.ple_table
+            table = self._ple_table
             m = rcb.active_M
             ids, _ = table.hash([rcb.tokens[:m]], hist, rcb.anc[:m])
             staging = table.lookup_bf16_bits(ids)
@@ -1059,7 +1135,7 @@ class Qwen4NativeEpisode:
                 self.exposed_prepare_us += receipt.cpu_encode_us
             self.receipts.append(receipt)
             result = Qwen4Ctrl.unpack(self.session.read_output())
-            vocab = self.engine.config.vocab
+            vocab = self.valid_vocab_size
             if kind == "mtp_wave":
                 predictions = result.mtp_top2_id[:2*rcb.active_M]
             else:
@@ -1163,15 +1239,18 @@ class Qwen4NativeMetal4Engine:
                             draft_fifo_cap=draft_fifo_cap)
         self._programs = {}
 
-    def open_episode(self, max_len=None) -> Qwen4NativeEpisode:
+    def open_episode(self, max_len=None, *, valid_vocab_size: int | None = None) -> Qwen4NativeEpisode:
         length = self.config.max_len if max_len is None else index(max_len)
         if not 1 <= length <= min(self.config.max_len, 4096):
             raise ValueError("Episode must fit model capacity and 4096 positions")
-        if length not in self._programs:
-            bundle = build_qwen4_execution_plans(self.config, self.weights, max_len=length, **self.options)
+        valid_vocab = _valid_vocab_size(self.config, valid_vocab_size)
+        key = (length, valid_vocab)
+        if key not in self._programs:
+            bundle = build_qwen4_execution_plans(self.config, self.weights, max_len=length,
+                                                  valid_vocab_size=valid_vocab, **self.options)
             program = self.runner.compile_buckets((), mode=self.mode, named_plans=bundle.named_plans)
-            self._programs[length] = bundle, program
-        bundle, program = self._programs[length]
+            self._programs[key] = bundle, program
+        bundle, program = self._programs[key]
         return Qwen4NativeEpisode(self, bundle, self.runner.open_episode(program, bundle.bindings))
 
     def _check(self, ep):
@@ -1218,7 +1297,7 @@ class Qwen4NativeMetal4Engine:
     def prefill(self, ep, prompt_ids, *, init_mtp=True, capture_logits=False):
         return self._prefill(ep, prompt_ids, init_mtp, capture_logits, False)
 
-    def _prefill(self, ep, prompt_ids, init_mtp, capture, shortlist):
+    def _prefill(self, ep, prompt_ids, init_mtp, capture, shortlist, *, cancel_event=None):
         self._check(ep)
         _flags(init_mtp=init_mtp, capture_logits=capture, use_shortlist=shortlist)
         ids = _ids(prompt_ids, self.config.vocab)
@@ -1231,6 +1310,8 @@ class Qwen4NativeMetal4Engine:
         started = False
         try:
             for i in range(0, len(ids), 8):
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
                 more = i+8 < len(ids)
                 result = self._target(ep, "target_vacr", ids[i:i+8], capture=capture, prompt=True,
                                       lookahead=ids[i+8] if more else -1, repair=repair,
@@ -1365,6 +1446,7 @@ class Qwen4NativeMetal4Engine:
         stop = set(self.weights.generation_eos_ids or (self.config.eos,)) if eos is None else set(eos)
         tokens = []
         rounds = calls = verified = 0
+        draft_wall = draft_gpu = 0.
         with self.open_episode(length) as ep:
             if pipeline is not None:
                 ep.pipelined = pipeline
@@ -1383,8 +1465,12 @@ class Qwen4NativeMetal4Engine:
                     verified += 1
                 else:
                     prev = len(ep.receipts)
+                    wave_start = perf_counter()
                     ids, parents = self._propose(ep, tokens[-1], m, tree, adaptive, shortlist, profile)
-                    calls += len(ep.receipts)-prev
+                    if len(ep.receipts) > prev:
+                        draft_wall += (perf_counter()-wave_start)*1000
+                        draft_gpu += sum(r.gpu_ms or 0. for r in ep.receipts[prev:])
+                        calls += len(ep.receipts)-prev
                     verified += len(ids)
                     # Tree proposals contain at most a root and three generations.
                     max_accepted = min(4, len(ids)) if tree else len(ids)
@@ -1406,9 +1492,14 @@ class Qwen4NativeMetal4Engine:
         n = max(1, rounds)
         gpu = (sum(r.gpu_ms for r in ep.receipts) if ep.receipts and
                all(r.gpu_ms is not None for r in ep.receipts) else None)
+        # Shifted repair runs in the target submission. Only separate proposal
+        # waves are charged to draft, with all remaining decode time in verify.
         timing = dict(rounds=rounds, emitted=emitted, E_L=emitted/n,
                       avg_mtp_calls=calls/n, avg_verify_m=verified/n,
                       wall_ms_per_round=wall/n, gpu_ms_per_round=None if gpu is None else gpu/n,
+                      draft_wall_ms_per_round=draft_wall/n, verify_wall_ms_per_round=(wall-draft_wall)/n,
+                      draft_gpu_ms_per_round=None if gpu is None else draft_gpu/n,
+                      verify_gpu_ms_per_round=None if gpu is None else (gpu-draft_gpu)/n,
                       wall_tok_s=1000*emitted/max(wall, 1e-9),
                       gpu_tok_s=1000*emitted/gpu if gpu else None,
                       mean_prepare_encode_us=ep.prepare_us/n,
