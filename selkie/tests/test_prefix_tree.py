@@ -13,7 +13,7 @@ from selkie.dsl import SharedPrefixAttnTile
 from selkie.lower.fusion_cost import load_fusion_cost_profile_from_table
 from selkie.lower.prefix_tree import (
     B300_MIG1G, FLAT_FALLBACK, L4_SM89, M5U_80C, MI300X, SINGLE_CTA_TREE,
-    TWO_STAGE_CASCADE, CascadePlatformProfile, PrefixTreeControlIO, attach_control_io,
+    TWO_STAGE_CASCADE, CascadePlatformProfile, PrefixBand, PrefixTreeControlIO, attach_control_io,
     compute_amplified_p_star, compute_p_star, control_io_digest, dense_reference_attention,
     effective_prefix_len, merge_lse_states, oracle, plan_tree, query_tile_read_counts,
     select_splits, validate_tree_dag, verify,
@@ -151,13 +151,22 @@ def test_bad_dag(parents, streams, positions):
 
 
 @pytest.mark.parametrize("options", [
-    dict(cascade_levels=3), dict(P=-1), dict(suffix_len=-1), dict(canon_lo=-1),
-    dict(window=0), dict(bucket_m=17), dict(splits=0), dict(splits=33),
-    dict(D=48), dict(D=288), dict(KV=3), dict(M=17), dict(elem=True),
+    dict(cascade_levels=9), dict(P=-1), dict(suffix_len=-1), dict(canon_lo=-1),
+    dict(window=0), dict(bucket_m=33), dict(splits=0), dict(splits=65),
+    dict(D=48), dict(D=288), dict(KV=3), dict(M=33), dict(elem=True),
 ])
 def test_illegal_geometry(options):
     with pytest.raises(VerificationError):
         _plan(**options)
+
+
+@pytest.mark.parametrize("levels", [3, 8])
+def test_extended_geometry(levels):
+    bands = tuple(PrefixBand(0, 4, i, i + 1, i) for i in range(levels - 1))
+    plan = _plan(P=levels - 1, M=32, bucket_m=32, splits=64, cascade_levels=levels, bands=bands)
+    assert plan.abi_version == 3 and plan.physical_passes == 2
+    verify(plan)
+    verify(_plan(M=17, splits=33))
 
 
 def test_tiles_and_verify():
@@ -168,7 +177,8 @@ def test_tiles_and_verify():
     grouped = replace(tile, suffix_mode="stream_grouped_cascade", shared_only=False)
     plan = _plan(tile=grouped)
     assert plan.mode == TWO_STAGE_CASCADE
-    for changes in (dict(p_eff=1), dict(z_tiles=2), dict(mode="other"), dict(splits=33),
+    assert plan.abi_version == 2
+    for changes in (dict(p_eff=1), dict(z_tiles=2), dict(mode="other"), dict(splits=65), dict(splits=33),
                     dict(mode=SINGLE_CTA_TREE), dict(head_dim=257), dict(window=-1)):
         with pytest.raises(VerificationError):
             verify(replace(plan, **changes))
@@ -180,9 +190,9 @@ _CTRL = PrefixTreeControlIO(3, (2,), (1,), (3,), (1, 3, 5))
 
 
 @pytest.mark.parametrize("changes", [
-    dict(bucket_m=17), dict(bucket_m=True), dict(plen=(-1,)), dict(slen_committed=(-1,)),
+    dict(bucket_m=33), dict(bucket_m=True), dict(plen=(-1,)), dict(slen_committed=(-1,)),
     dict(active_m=(-1,)), dict(active_m=(4,)), dict(plen=[2]), dict(active_m=(False,)),
-    dict(plen=(2, 3)), dict(tree_mask=(1, 3)), dict(tree_mask=(1, 3, 2**32)),
+    dict(plen=(2, 3)), dict(tree_mask=(1, 3)), dict(tree_mask=(1, 3, 2**64)),
     dict(tree_mask=(1, 4, 5)), dict(tree_mask=(1, 3, -1)), dict(tree_mask=(1, True, 5)),
 ])
 def test_invalid_control(changes):
