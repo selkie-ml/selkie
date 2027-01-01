@@ -428,7 +428,11 @@ def load_tokenizer(model_dir: str | Path) -> Tokenizer:
         return doc
 
     try:
-        return Tokenizer(read("tokenizer.json"), read("tokenizer_config.json", True),
-                         read("config.json", True))
+        data = read("tokenizer.json")
+        tokenizer_config = read("tokenizer_config.json", True)
+        template = root / "chat_template.jinja"
+        if not tokenizer_config.get("chat_template") and template.is_file():
+            tokenizer_config = {**tokenizer_config, "chat_template": template.read_text(encoding="utf-8")}
+        return Tokenizer(data, tokenizer_config, read("config.json", True))
     except (KeyError, AttributeError, TypeError, IndexError, ValueError) as error:
         raise ValueError(f"Malformed tokenizer in {root}: {error}") from error

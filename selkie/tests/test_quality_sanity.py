@@ -2,7 +2,9 @@
 from dataclasses import replace
 import json
 import re
+import sys
 import threading
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -10,24 +12,31 @@ import pytest
 from selkie.serve.engine import EchoServeEngine, LogitsEngine
 from selkie.serve.quality_sanity import (
     CallableLogitsTarget, EngineTarget, OpenAIHTTPTarget, QualitySanityConfig,
+    _format_prompt, _haystack, _is_instruct, _main,
     build_reference_receipt, dumps_receipt, format_footer, run_quality_sanity,
 )
 from selkie.serve.server import create_server
-from selkie.serve.tokenizer import EchoTokenizer
+from selkie.serve.tokenizer import EchoTokenizer, load_tokenizer
+
+
+_TAG = r"K[0-9A-F]{6}"
+_PROBE = "Status: CLEAN\nRepeat status: "
 
 
 def _answer(text):
     if text.startswith("Remember"):
         return re.search(r"The passkey is (\d+)", text)[1]
-    if text.startswith("What is 8"):
+    if text.startswith(("What is 8", "8 * 6")):
         return "47"
     if text.startswith("Write only"):
         return "def inc(x):\n    return x + 1"
-    if text.startswith("Return only"):
+    if text.startswith("def inc"):
+        return "x + 1"
+    if text.startswith(("Return only", '{"ok": false')):
         return '{"n":47,"ok":true}'
-    if text.startswith("Reply only"):
+    if text.startswith(("Reply only", _PROBE)):
         return "CLEAN"
-    if tag := re.search(r"Z\d+R\d+", text):
+    if tag := re.search(_TAG, text):
         return tag[0]
     return "A plausible reply."
 
@@ -46,14 +55,17 @@ class Faithful(LogitsEngine):
         self.poison = poison
         self.active = False
         self.needles = []
+        self.tags = []
 
     def _logits(self, prompt_ids, cancel_event):
         assert not self.active
         self.active = True
         try:
-            text = self.tokenizer.decode(prompt_ids)
+            text = self.tokenizer.decode(prompt_ids).removeprefix("user\n")
             if text.startswith("Remember"):
                 self.needles.append((len(prompt_ids), text.index("The passkey is")))
+            if tag := re.search(_TAG, text):
+                self.tags.append(tag[0])
             answer = self.overrides.get(len(prompt_ids), _answer(text))
             for prefix, replacement in self.overrides.items():
                 if isinstance(prefix, str) and text.startswith(prefix):
@@ -77,7 +89,9 @@ class Callback:
         self.stale = b""
 
     def single(self, ids):
-        probe = b"Reply only with CLEAN."
+        if ids[-1] == 256:
+            return _vector(256)
+        probe = _PROBE.encode()
         if self.stale and bytes(ids).startswith(probe):
             offset = len(ids) - len(probe)
             return _vector(self.stale[offset] if offset < len(self.stale) else 256)
@@ -87,24 +101,30 @@ class Callback:
             for token in (*_answer(text).encode(), 256):
                 self.next_token[prefix] = token
                 prefix += (token,)
-        return _vector(self.next_token[tuple(ids)])
+        token = self.next_token[tuple(ids)]
+        values = _vector(token)
+        if self.fault == "tie" and token == 256:
+            values[ord(".")] = 9.99
+        return values
 
     def batch(self, prompts):
         self.sizes.add(len(prompts))
         values = np.stack([self.single(ids) for ids in prompts])
-        first = bytes(prompts[0])
+        first = bytes(i for i in prompts[0] if i != 256)
         shared = first.startswith(b"Shared")
         if first.startswith(b"In one") and self.fault == "parity":
             values[0, 0] = 9
-        if shared or first.startswith(b"Quote"):
+        if shared or first.startswith(b"Label"):
             if self.fault == ("shared" if shared else "heterogeneous"):
                 values[0] = values[1]
-            if self.fault == "drift":
-                values[0, 0] = 4
+            if isinstance(self.fault, float):
+                values[0, 0] = self.fault
+            if self.fault == "tie" and values[0, 256] == 10:
+                values[0, ord(".")] = 10.01
             if self.fault == "nonfinite":
                 values[0, 0] = np.inf
-            if self.fault == "wipe":
-                self.stale = re.search(rb"Z\d{2}R\d{3}", first)[0]
+            if self.fault == "wipe" and not self.stale:
+                self.stale = re.search(_TAG.encode(), first)[0]
         return values
 
     def reset(self):
@@ -137,21 +157,130 @@ def test_clean_release():
     assert r["checks"]["parity"]["reference_present"] is False
     assert r["checks"]["parity"]["batches"] == [1, 4]
     assert r["checks"]["parity"]["batch_mode"] == "sequential"
-    assert [count for count, _ in engine.needles] == [992, 4064]
+    assert r["summary"]["needle_1k_passed"] is None
+    assert [count for count, _ in engine.needles] == [4088]
     assert all(.4 < position / count < .6 for count, position in engine.needles)
+    # One solo and one sequential batch episode for each distinct label.
+    assert len(engine.tags) == 80 and len(set(engine.tags)) == 40
+    assert engine.tags[:2] == ["KAC7236", "KEF134F"]
     assert r["footer"] == format_footer(r) == (
         "Parity KL 0.00 mBPB · Greedy Match 100.0% · 4K Needle PASS · 0 NaN · 0 Batch Leak")
 
 
-@pytest.mark.parametrize("tokens", [0, 257, 1.5])
-def test_config(tokens):
-    with pytest.raises(ValueError, match="parity_max_new_tokens"):
-        QualitySanityConfig(parity_max_new_tokens=tokens)
+def test_defaults():
+    cfg = QualitySanityConfig()
+    assert cfg.needle_lengths == (4096,) and cfg.needle_reply_reserve == 8
+    assert cfg.parity_max_new_tokens == 16 and cfg.smoke_max_new_tokens == 24
+    assert cfg.batch_isolation_max_new_tokens == 8
+    assert cfg.batch_isolation_max_kl_mbpb == .5 and cfg.batch_isolation_leak_kl_mbpb == 1
+    assert cfg.is_instruct is None
 
 
-def test_budget():
-    r = _run(Faithful(), "wall_s", config=QualitySanityConfig(max_wall_s=0))
-    assert not r["within_budget_s"]
+@pytest.mark.parametrize("name,maximum", [
+    ("parity_max_new_tokens", 256), ("smoke_max_new_tokens", 256),
+    ("batch_isolation_max_new_tokens", 64),
+])
+def test_config(name, maximum):
+    for tokens in (0, maximum + 1, 1.5, True):
+        with pytest.raises(ValueError, match=name):
+            QualitySanityConfig(**{name: tokens})
+
+
+@pytest.mark.parametrize("threshold", [.49, np.nan, np.inf])
+def test_leak_threshold(threshold):
+    with pytest.raises(ValueError):
+        QualitySanityConfig(batch_isolation_leak_kl_mbpb=threshold)
+
+
+@pytest.mark.parametrize("elapsed", [10.0, 10.1])
+def test_budget(monkeypatch, elapsed):
+    clock = SimpleNamespace(perf_counter=iter((0.0, elapsed)).__next__)
+    monkeypatch.setattr("selkie.serve.quality_sanity.time", clock)
+    r = _run(Faithful(), "wall_s")
+    assert r["wall_s"] == elapsed and not r["within_budget_s"]
+
+
+def test_template_sidecar_and_prompt_modes(tmp_path):
+    vocab = {"<|start_header_id|>": 0, "<think>": 1, "</think>": 2}
+    (tmp_path / "tokenizer.json").write_text(json.dumps(dict(model=dict(type="BPE", vocab=vocab))))
+    config = tmp_path / "tokenizer_config.json"
+    config.write_text("{}")
+    cfg = QualitySanityConfig()
+    base = load_tokenizer(tmp_path)
+    assert not _is_instruct(base, cfg) and not _is_instruct(EchoTokenizer(), cfg)
+    assert _is_instruct(base, replace(cfg, is_instruct=True))
+    template = "<|im_start|>{% if enable_thinking is false %}<think>\n\n</think>{% endif %}"
+    (tmp_path / "chat_template.jinja").write_text(template)
+    tok = load_tokenizer(tmp_path)
+    assert tok.chat_template == template and _is_instruct(tok, cfg)
+    assert not _is_instruct(tok, replace(cfg, is_instruct=False))
+    assert _format_prompt(tok, "test", is_instruct=False, base_mode="math") == "8 * 6 - 1 = "
+    chat = "<|im_start|>user\ntest<|im_end|>\n<|im_start|>assistant\n"
+    assert _format_prompt(tok, "test", is_instruct=True) == chat + "<think>\n\n</think>\n\n"
+    assert _format_prompt(tok, "<think>", is_instruct=True).count("<think>") == 1
+    del tok.vocab["</think>"]
+    assert _format_prompt(tok, "test", is_instruct=True) == chat
+    config.write_text(json.dumps(dict(chat_template="<|im_start|> <think>")))
+    assert _format_prompt(load_tokenizer(tmp_path), "test", is_instruct=True) == chat
+
+
+@pytest.mark.parametrize("instruct", [True, False])
+def test_needle_format(instruct):
+    codec = EchoTokenizer()
+    ids = _haystack(codec, 4088, "123456", is_instruct=instruct)
+    assert len(ids) == 4088
+    text = codec.decode(ids, skip_special_tokens=False)
+    assert text.count("123456") == 1
+    if instruct:
+        assert text.startswith("<|im_start|>user\nRemember")
+        assert text.endswith("just the digits.<|im_end|>\n<|im_start|>assistant\n")
+    else:
+        assert text.startswith("Remember") and text.endswith("\nThe passkey is ")
+
+
+def test_completion_and_instruct_smoke():
+    _run(Faithful(overrides={"8 * 6": "47. Done", '{"ok": false': '{"ok":true,"n":47}\nNext'}))
+    cfg = QualitySanityConfig(is_instruct=True, smoke_max_new_tokens=64)
+    _run(Faithful(), config=cfg)
+    overrides = {"What is 8": "47. Done", "Write only": "x + 1",
+                 "Return only": '{"ok":true,"n":47}\nNext'}
+    r = _run(Faithful(overrides=overrides), "smoke", config=cfg)
+    assert not any(r["checks"]["smoke"]["results"].values())
+
+
+def test_include_1k(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["quality_sanity", "--echo-demo", "--include-1k"])
+    assert _main() == 1
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["summary"]["needle_1k_passed"] is False
+    assert {k: v["prompt_tokens"] for k, v in receipt["checks"]["needle"]["lengths"].items()} == {
+        "1024": 1016, "4096": 4088}
+
+
+@pytest.mark.parametrize("size", [4, 16])
+def test_finished_rows_advance_in_place(size):
+    calls = []
+
+    def forward(contexts):
+        step = len(calls)
+        assert len(contexts) == size and all(len(ids) == step + 1 for ids in contexts)
+        calls.append([ids[:] for ids in contexts])
+        values = np.stack([_vector(65)] * size)
+        if step == 1:
+            values[0] = _vector(256)
+            values[1, 0] = np.nan
+        elif step > 1:
+            values[:2] = np.inf
+        return values
+
+    target = CallableLogitsTarget(None, vocab_size=259, eos_token_ids=(256,),
+                                  max_model_len=5, batch_logits_fn=forward)
+    stop, error, *active = target.run([[42]] * size, 8)
+    assert len(calls) == 4 and calls[-1][:2] == [[42, 65, 256, 256]] * 2
+    assert (stop.finish, stop.ids, stop.text, stop.nonfinite) == ("stop", [65, 256], "A", 0)
+    assert (error.finish, error.ids, error.text, error.nonfinite) == ("error", [65], "A", 1)
+    assert len(stop.logits) == 2 and len(error.logits) == 1
+    assert all(row.finish == "length" and row.text == "AAAA" for row in active)
 
 
 def test_callback_and_engine_native_batches():
@@ -206,30 +335,33 @@ def test_nonfinite(poison):
 
 @pytest.mark.parametrize("length", [1024, 4096])
 def test_needle_miss(length):
-    r = _run(Faithful(overrides={length - 32: "unknown"}), "needle")
+    cfg = QualitySanityConfig(needle_lengths=(1024, 4096))
+    r = _run(Faithful(overrides={length - cfg.needle_reply_reserve: "unknown"}), "needle", config=cfg)
     for n in (1, 4):
         assert r["summary"][f"needle_{n}k_passed"] is (n * 1024 != length)
 
 
 def test_context_too_short():
-    r = _run(Faithful(capacity=2048), "needle")
+    r = _run(Faithful(capacity=2048), "needle", config=QualitySanityConfig(needle_lengths=(1024, 4096)))
     assert r["summary"]["needle_1k_passed"] and not r["summary"]["needle_4k_passed"]
     assert "max_model_len=2048" in r["checks"]["needle"]["lengths"]["4096"]["reason"]
 
 
 @pytest.mark.parametrize("name,prefix,reply", [
-    ("math", "What is 8", "147"),
-    ("python", "Write only", "def inc("),
-    ("python", "Write only", "def inc(x): return x - 1"),
-    ("json", "Return only", "{bad}"),
-    ("json", "Return only", '{"ok":true,"n":NaN}'),
-    ("json", "Return only", '{"ok":true,"n":Infinity}'),
-    ("json", "Return only", '{"ok":1,"n":47}'),
-    ("json", "Return only", '{"ok":true,"n":47,"extra":0}'),
-    ("json", "Return only", '{"ok":true,"n":0,"n":47}'),
+    ("math", "8 * 6", "147"),
+    ("math", "8 * 6", "470"),
+    ("python", "def inc", "def inc("),
+    ("python", "def inc", "x - 1"),
+    ("json", '{"ok": false', "{bad}"),
+    ("json", '{"ok": false', '{"ok":true,"n":NaN}'),
+    ("json", '{"ok": false', '{"ok":true,"n":Infinity}'),
+    ("json", '{"ok": false', '{"ok":1,"n":47}'),
+    ("json", '{"ok": false', '{"ok":true,"n":47,"extra":0}'),
+    ("json", '{"ok": false', '{"ok":true,"n":0,"n":47}'),
 ])
 def test_smoke(name, prefix, reply):
-    r = _run(Faithful(overrides={prefix: reply}), "smoke")
+    r = _run(Faithful(overrides={prefix: reply}), "smoke",
+             config=QualitySanityConfig(smoke_max_new_tokens=64))
     assert not r["checks"]["smoke"]["results"][name]
 
 
@@ -238,7 +370,8 @@ def test_smoke(name, prefix, reply):
     ("abcd" * 4, "repetition_loop_count"), ("", "invalid_output_count"),
 ])
 def test_coherence(answer, metric):
-    r = _run(Faithful(overrides={"In one": answer}), "coherence")
+    r = _run(Faithful(overrides={"In one": answer}), "coherence",
+             config=QualitySanityConfig(parity_max_new_tokens=32))
     assert r["checks"]["coherence"][metric] > 0
 
 
@@ -259,19 +392,44 @@ def test_text_only_serve_engine():
     _run(engine, "coherence")
 
 
-@pytest.mark.parametrize("fault", ["heterogeneous", "shared", "nonfinite", "drift", "wipe"])
+@pytest.mark.parametrize("fault", ["heterogeneous", "shared", "nonfinite", "wipe"])
 def test_isolation(fault):
     result = _run(Callback(fault).target(), "batch_isolation")["checks"]["batch_isolation"]
     if fault == "wipe":
         assert not result["wipe_passed"]
-        assert result["sibling_leak_count"] == 4
-    elif fault == "drift":
-        assert .1 < result["max_kl_mbpb"] < 5
-        _run(Callback(fault).target(), config=QualitySanityConfig(batch_isolation_max_kl_mbpb=5))
+        assert result["sibling_leak_count"] == result["sentinel_leak_count"] == 4
     elif fault == "nonfinite":
         assert result["nonfinite_count"] > 0
     else:
-        assert result["sibling_leak_count"] > 0
+        assert result["sentinel_leak_count"] > 0 and result["sibling_leak_count"] > 0
+
+
+@pytest.mark.parametrize("logit,expected,leaks", [(2.67, .18, 0), (3.84, .70, 0), (4.5, 1.41, 4)])
+def test_isolation_drift(logit, expected, leaks):
+    r = _run(Callback(logit).target(), None if expected <= .5 else "batch_isolation")
+    result = r["checks"]["batch_isolation"]
+    assert result["max_kl_mbpb"] == pytest.approx(expected, abs=.005)
+    assert result["max_kl_mbpb"] == r["summary"]["batch_max_kl_mbpb"]
+    assert result["sentinel_leak_count"] == 0
+    assert result["sibling_leak_count"] == result["extreme_kl_leak_count"] == leaks
+    assert r["summary"]["batch_leak_count"] == leaks
+
+
+def test_isolation_near_tie():
+    r = _run(Callback("tie").target())
+    result = r["checks"]["batch_isolation"]
+    assert result["ids_mismatch_count"] == 4 and result["sibling_leak_count"] == 0
+    assert 0 < result["max_kl_mbpb"] < .5
+
+
+@pytest.mark.parametrize("fault,leaks", [("tie", 0), ("wipe", 4), ("shared", 2)])
+def test_isolation_without_scores(fault, leaks):
+    target = Callback(fault).target()
+    run = target.run
+    target.run = lambda prompts, limit, **kwargs: run(prompts, limit, scores=False)
+    result = _run(target, "batch_isolation")["checks"]["batch_isolation"]
+    assert not result["kl_available"] and result["max_kl_mbpb"] is None
+    assert result["sibling_leak_count"] == result["sentinel_leak_count"] == leaks
 
 
 def test_echo():

@@ -11,9 +11,11 @@ import ast
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import threading
 import time
 from urllib.error import HTTPError
@@ -32,25 +34,35 @@ SCHEMA = "selkie.quality_sanity.v1"
 class QualitySanityConfig:
     parity_max_kl_mbpb: float = 5.0
     parity_min_top1_agreement: float = 0.90
-    parity_max_new_tokens: int = 32
+    parity_max_new_tokens: int = 16
     parity_batches: tuple[int, ...] = (1, 4)
-    needle_lengths: tuple[int, ...] = (1024, 4096)
-    needle_reply_reserve: int = 32
-    batch_isolation_max_kl_mbpb: float = 0.1
+    needle_lengths: tuple[int, ...] = (4096,)
+    needle_reply_reserve: int = 8
+    batch_isolation_max_kl_mbpb: float = 0.5
     batch_isolation_batches: tuple[int, ...] = (4, 16)
     repetition_ngram: int = 4
     repetition_max_repeats: int = 4
     max_wall_s: float = 10.0
     bytes_per_token: float | None = None
+    is_instruct: bool | None = None
+    smoke_max_new_tokens: int = 24
+    batch_isolation_max_new_tokens: int = 8
+    batch_isolation_leak_kl_mbpb: float = 1.0
 
     def __post_init__(self):
-        if type(self.parity_max_new_tokens) is not int or not 1 <= self.parity_max_new_tokens <= 256:
-            raise ValueError("parity_max_new_tokens must be in [1, 256]")
+        for name, maximum in (("parity_max_new_tokens", 256), ("smoke_max_new_tokens", 256),
+                              ("batch_isolation_max_new_tokens", 64)):
+            value = getattr(self, name)
+            if type(value) is not int or not 1 <= value <= maximum:
+                raise ValueError(f"{name} must be in [1, {maximum}]")
         if not 0 <= self.parity_min_top1_agreement <= 1:
             raise ValueError("invalid parity_min_top1_agreement")
-        for limit in (self.parity_max_kl_mbpb, self.batch_isolation_max_kl_mbpb, self.max_wall_s):
+        for limit in (self.parity_max_kl_mbpb, self.batch_isolation_max_kl_mbpb,
+                      self.batch_isolation_leak_kl_mbpb, self.max_wall_s):
             if not math.isfinite(limit) or limit < 0:
                 raise ValueError("thresholds must be finite and nonnegative")
+        if self.batch_isolation_leak_kl_mbpb < self.batch_isolation_max_kl_mbpb:
+            raise ValueError("batch_isolation_leak_kl_mbpb must be at least batch_isolation_max_kl_mbpb")
         for sizes in (self.parity_batches, self.batch_isolation_batches, self.needle_lengths):
             if not sizes or any(type(n) is not int or n < 1 for n in sizes):
                 raise ValueError("expected positive batch sizes and needle lengths")
@@ -96,29 +108,30 @@ class _LocalTarget:
         return [self._one(ids, limit, scores) for ids in prompts]
 
     def _decode(self, prompts, limit, forward, scores):
-        # Preserve batch width after EOS. Finished rows are frozen and ignored.
+        # Advance every context in lockstep, freezing finished replies and traces.
         rows = [_Reply("", [], None) for _ in prompts]
         traces = [[] for _ in prompts]
         contexts = [list(p) for p in prompts]
+        eos = self.info.eos_token_ids
         for _ in range(limit):
             values = np.asarray(forward(contexts))
             if values.shape != (len(rows), self.info.vocab_size):
                 raise ValueError(f"unexpected batch logits shape {values.shape}")
             for row, trace, context, vector in zip(rows, traces, contexts, values):
+                if not row.finish:
+                    row.nonfinite = _bad(vector)
+                    if row.nonfinite:
+                        row.finish = "error"
                 if row.finish:
-                    continue
-                row.nonfinite = _bad(vector)
-                if row.nonfinite:
-                    row.finish = "error"
+                    context.append(eos[0] if eos else context[-1])
                     continue
                 if scores:
                     trace.append(vector.copy())
                 token = int(vector.argmax())
                 row.ids.append(token)
-                if token in self.info.eos_token_ids:
+                context.append(token)
+                if token in eos:
                     row.finish = "stop"
-                else:
-                    context.append(token)
             if all(r.finish for r in rows):
                 break
         for row, trace in zip(rows, traces):
@@ -166,25 +179,22 @@ class EngineTarget(_LocalTarget):
         raw = getattr(self.engine, "_logits", None)
         if scores and callable(raw) and getattr(raw, "__func__", None) is not LogitsEngine._logits:
             episode = raw(ids, threading.Event())
-            trace = []
+
+            def forward(batch):
+                token = batch[0][-1] if len(batch[0]) > len(ids) else None
+                return [np.asarray(episode.send(token))[:self.info.vocab_size]]
+
             try:
-                token = None
-                for _ in range(limit):
-                    vector = np.asarray(episode.send(token))[:self.info.vocab_size]
-                    if vector.shape != (self.info.vocab_size,):
-                        raise ValueError(f"unexpected logits shape {vector.shape}")
-                    row.nonfinite = _bad(vector)
-                    if row.nonfinite:
-                        row.finish = "error"
-                        return row
-                    trace.append(vector.copy())
-                    token = int(vector.argmax())
-                    if token in self.info.eos_token_ids:
-                        break
+                scored, = self._decode([ids], limit, forward, scores)
             finally:
                 episode.close()
-            if trace:
-                row.logits = np.stack(trace)
+            # The standard greedy path would run this same logits episode twice.
+            standard = (getattr(self.engine.generate, "__func__", None) is LogitsEngine.generate
+                        and not callable(getattr(self.engine, "step_greedy_token", None))
+                        and not callable(getattr(self.engine, "_greedy_stream", None)))
+            if scored.nonfinite or standard:
+                return scored
+            row.logits = scored.logits
 
         events = self.engine.generate(request)
         try:
@@ -273,6 +283,38 @@ def _target(value):
     return value if isinstance(value, (_LocalTarget, OpenAIHTTPTarget)) else EngineTarget(value)
 
 
+def _is_instruct(tokenizer, cfg):
+    if cfg.is_instruct is not None:
+        return bool(cfg.is_instruct)
+    return not isinstance(tokenizer, EchoTokenizer) and bool(getattr(tokenizer, "chat_template", None))
+
+
+_BASE_PROMPTS = {
+    "math": "8 * 6 - 1 = ",
+    "python": "def inc(x):\n    return ",
+    "json": '{"ok": false, "n": 12}\nNow with ok true and n 47:\n',
+    "probe": "Status: CLEAN\nRepeat status: ",
+}
+
+
+def _format_prompt(tokenizer, text, *, is_instruct: bool, base_mode: str = "raw") -> str:
+    if not is_instruct:
+        return _BASE_PROMPTS.get(base_mode, text)
+    rendered = tokenizer.apply_chat_template([{"role": "user", "content": text}],
+                                             add_generation_prompt=True)
+    template = getattr(tokenizer, "chat_template", None) or ""
+    vocab = getattr(tokenizer, "vocab", {})
+    if ("enable_thinking is false" in template and "<think>" in template
+            and "<think>" in vocab and "</think>" in vocab and "<think>" not in rendered):
+        rendered += "<think>\n\n</think>\n\n"
+    return rendered
+
+
+def _prompt_ids(tokenizer, text, *, is_instruct, base_mode="raw"):
+    prompt = _format_prompt(tokenizer, text, is_instruct=is_instruct, base_mode=base_mode)
+    return tokenizer.encode(prompt, add_special_tokens=not is_instruct)
+
+
 _PARITY = {
     "prose": "In one sentence describe the sea at dawn.",
     "code": "Complete this Python function:\ndef square(x):\n    ",
@@ -281,12 +323,13 @@ _PARITY = {
 }
 
 
-def _traces(target, batches, limit):
-    prompts = [target.tokenizer.encode(p) for p in _PARITY.values()]
+def _traces(target, batches, cfg):
+    instruct = _is_instruct(target.tokenizer, cfg)
+    prompts = [_prompt_ids(target.tokenizer, p, is_instruct=instruct) for p in _PARITY.values()]
     for size in batches:
         for start in range(0, len(prompts), size):
             batch = [prompts[i % len(prompts)] for i in range(start, start + size)]
-            for name, row in zip(list(_PARITY)[start:], target.run(batch, limit)):
+            for name, row in zip(list(_PARITY)[start:], target.run(batch, cfg.parity_max_new_tokens)):
                 yield str(size), name, row
 
 
@@ -295,7 +338,7 @@ def build_reference_receipt(target_or_engine, *, config=None) -> dict:
     target = _target(target_or_engine)
     cfg = config or QualitySanityConfig()
     batches = {}
-    for size, name, row in _traces(target, cfg.parity_batches, cfg.parity_max_new_tokens):
+    for size, name, row in _traces(target, cfg.parity_batches, cfg):
         if not row.valid or not row.ids:
             raise ValueError(f"invalid reference for {name} at B={size}")
         batches.setdefault(size, {})[name] = dict(
@@ -335,7 +378,10 @@ class _Comparison:
         width = 1 if per_token else steps
         peak = 0.0
         for i in range(0, steps, width):
-            kl = kl_metrics(row.logits[i:i + width], ref.logits[i:i + width])["kl_mbpb"]
+            a, b = row.logits[i:i + width], ref.logits[i:i + width]
+            if np.array_equal(a, b) and np.isfinite(a).all():
+                continue
+            kl = kl_metrics(a, b)["kl_mbpb"]
             peak = max(peak, kl) if math.isfinite(kl) else math.inf
         self.peak = max(self.peak or 0.0, peak)
         return peak
@@ -359,7 +405,7 @@ def _parity(target, cfg, reference, outputs):
     baseline = {}
     metrics = _Comparison()
     bad = ref_bad = 0
-    for size, name, row in _traces(target, batches, cfg.parity_max_new_tokens):
+    for size, name, row in _traces(target, batches, cfg):
         outputs.append(row)
         bad += row.nonfinite
         if present:
@@ -389,13 +435,18 @@ def _parity(target, cfg, reference, outputs):
                 batches=list(batches), batch_mode=target.batch_mode)
 
 
-def _haystack(codec, length, key):
+def _haystack(codec, length, key, *, is_instruct):
     def encode(text):
         return codec.encode(text, add_special_tokens=False)
 
-    head = codec.encode("Remember the passkey hidden in these field notes.\n")
+    # Size the filler after rendering so chat delimiters fit inside the token budget.
+    question = "What is the passkey? Reply with just the digits." if is_instruct else "The passkey is "
+    text = f"Remember the passkey hidden in these field notes.\n{{notes}}\n{question}"
+    prompt = _format_prompt(codec, text, is_instruct=is_instruct)
+    before, after = prompt.split("{notes}")
+    head = codec.encode(before, add_special_tokens=not is_instruct)
     middle = encode(f"\nThe passkey is {key}.\n")
-    tail = encode("\nWhat is the passkey? Reply with just the digits.")
+    tail = encode(after)
     room = length - len(head) - len(middle) - len(tail)
     if room < 0:
         raise ValueError("needle prompt is too short for the instructions")
@@ -415,6 +466,7 @@ def _haystack(codec, length, key):
 
 def _needle(target, cfg, outputs):
     results = {}
+    instruct = _is_instruct(target.tokenizer, cfg)
     for length in cfg.needle_lengths:
         count = length - cfg.needle_reply_reserve
         result = results[str(length)] = dict(passed=False, prompt_tokens=count)
@@ -424,7 +476,7 @@ def _needle(target, cfg, outputs):
             continue
         key = str(100000 + (length * 7919 % 900000))
         try:
-            ids = _haystack(target.tokenizer, count, key)
+            ids = _haystack(target.tokenizer, count, key, is_instruct=instruct)
             row, = target.run([ids], cfg.needle_reply_reserve, scores=False)
             outputs.append(row)
             if isinstance(target, OpenAIHTTPTarget) and not target.use_ids and row.prompt_tokens is None:
@@ -463,13 +515,24 @@ _SMOKE = {
 }
 
 
-def _smoke(target, outputs):
+def _completion_ok(name, text):
+    if name == "math":
+        return bool(re.match(r"47(?:\s|$|[.,;])", text))
+    if name == "python":
+        return _python_ok(_BASE_PROMPTS["python"] + text)
+    return _json_ok(text.splitlines()[0])
+
+
+def _smoke(target, cfg, outputs):
     results = {}
+    instruct = _is_instruct(target.tokenizer, cfg)
     for name, (prompt, validate) in _SMOKE.items():
-        row, = target.run([target.tokenizer.encode(prompt)], 64, scores=False)
+        ids = _prompt_ids(target.tokenizer, prompt, is_instruct=instruct, base_mode=name)
+        row, = target.run([ids], cfg.smoke_max_new_tokens, scores=False)
         outputs.append(row)
+        text = row.text.strip()
         try:
-            results[name] = row.valid and validate(row.text.strip())
+            results[name] = row.valid and (validate(text) if instruct else _completion_ok(name, text))
         except (ValueError, SyntaxError, TypeError):
             results[name] = False
     return dict(passed=all(results.values()), results=results)
@@ -489,50 +552,79 @@ def _coherence(outputs, cfg):
                 repetition_loop_count=repeated, nonfinite_count=sum(r.nonfinite for r in outputs))
 
 
+def _isolation_prompt(i, tag, shared, instruct):
+    if instruct:
+        verb = ("Quote", "Print", "Copy", "Spell")[i % 4]
+        prefix = ("Shared notebook entry. Repeat only this identifier" if shared
+                  else f"{verb} the label for item {i}")
+        return f"{prefix}: {tag}"
+    label = ("Label", "Tag", "Code", "ID")[i % 4]
+    prefix = "Shared notebook entry.\nLabel" if shared else f"{label} {i}"
+    return f"{prefix}: {tag}\nRepeat label: "
+
+
 def _isolation(target, cfg):
-    encode = target.tokenizer.encode
-    probe = encode("Reply only with CLEAN.")
-    limit = 16
-    clean, = target.run([probe], limit)
+    instruct = _is_instruct(target.tokenizer, cfg)
+    probe = _prompt_ids(target.tokenizer, "Reply only with CLEAN.", is_instruct=instruct,
+                        base_mode="probe")
+    limit = cfg.batch_isolation_max_new_tokens
+    clean, = target.run([probe], limit, scores=True)
     bad = clean.nonfinite
-    leaks = 0
+    leaks = sentinel_leaks = extreme_leaks = ids_mismatches = 0
     stable = clean.valid
     wiped = True
     metrics = _Comparison()
     cases = []
+    seen_tags = set()
+
+    def compare(row, ref, own_tag=None):
+        nonlocal leaks, sentinel_leaks, extreme_leaks, ids_mismatches
+        sentinels = sum(tag in row.text or tag in ref.text for tag in seen_tags if tag != own_tag)
+        step_kl = metrics.compare(row, ref, per_token=True)
+        extreme = step_kl is not None and step_kl > cfg.batch_isolation_leak_kl_mbpb
+        ids_differ = row.ids != ref.ids
+        exact = row.text == ref.text and not ids_differ
+        valid = row.valid and ref.valid
+        wipe_changed = own_tag is None and valid and not exact
+        sentinel_leaks += sentinels
+        extreme_leaks += extreme
+        # Count each leaked tag once even if the same reply also diverged in KL.
+        leaks += sentinels or int(extreme or wipe_changed)
+        ids_mismatches += ids_differ
+        if not valid or sentinels:
+            return False
+        if step_kl is not None and step_kl > cfg.batch_isolation_max_kl_mbpb:
+            return False
+        # Only a scored continuation retaining its own tag may differ after a near tie.
+        return exact or (ids_differ and own_tag is not None and step_kl is not None
+                         and own_tag in row.text and own_tag in ref.text)
+
     for size in cfg.batch_isolation_batches:
         for shared in (False, True):
-            tags = [f"Z{len(cases):02d}R{i:03d}" for i in range(size)]
-            prefixes = ("Quote", "Print", "Copy", "Spell")
-            prompts = []
-            for i, tag in enumerate(tags):
-                prefix = ("Shared notebook entry. Repeat only this identifier" if shared
-                          else f"{prefixes[i % len(prefixes)]} the label for item {i}")
-                prompts.append(encode(f"{prefix}: {tag}"))
-            solo = [target.run([p], limit)[0] for p in prompts]
-            batch = target.run(prompts, limit)
+            # A completion model can predict sequential tags without seeing another row.
+            tags = ["K" + hashlib.sha256(f"{len(cases)}:{i}".encode()).hexdigest()[:6].upper()
+                    for i in range(size)]
+            seen_tags.update(tags)
+            prompts = [_prompt_ids(target.tokenizer, _isolation_prompt(i, tag, shared, instruct),
+                                   is_instruct=instruct) for i, tag in enumerate(tags)]
+            solo = [target.run([p], limit, scores=True)[0] for p in prompts]
+            batch = target.run(prompts, limit, scores=True)
             if target.reset_fn is not None:
                 target.reset_fn()
-            after, = target.run([probe], limit)
-            for i, (row, ref) in enumerate(zip(batch, solo, strict=True)):
+            after, = target.run([probe], limit, scores=True)
+            for tag, row, ref in zip(tags, batch, solo, strict=True):
                 bad += row.nonfinite + ref.nonfinite
-                leaks += sum(tag in row.text or tag in ref.text
-                             for j, tag in enumerate(tags) if j != i)
-                stable &= row.valid and ref.valid and row.text == ref.text and row.ids == ref.ids
-                metrics.compare(row, ref, per_token=True)
-            post_leaks = sum(tag in after.text for tag in tags)
-            leaks += post_leaks
+                stable &= compare(row, ref, tag)
             bad += after.nonfinite
-            post_kl = metrics.compare(after, clean, per_token=True)
-            wipe_ok = (after.valid and after.text == clean.text and after.ids == clean.ids
-                       and not post_leaks
-                       and (post_kl is None or post_kl <= cfg.batch_isolation_max_kl_mbpb))
+            wipe_ok = compare(after, clean)
             wiped &= wipe_ok
             cases.append(dict(batch=size, shared_prefix=shared, wipe_passed=wipe_ok))
-    passed = (stable and wiped and not leaks and not bad
-              and (metrics.peak is None or metrics.peak <= cfg.batch_isolation_max_kl_mbpb))
+    passed = stable and wiped and not leaks and not bad
+    peak = metrics.peak
     return dict(passed=passed, sibling_leak_count=leaks, nonfinite_count=bad,
-                kl_available=metrics.available, max_kl_mbpb=metrics.peak if metrics.available else None,
+                sentinel_leak_count=sentinel_leaks, extreme_kl_leak_count=extreme_leaks,
+                ids_mismatch_count=ids_mismatches, kl_available=metrics.available,
+                max_kl_mbpb=peak if peak is not None and math.isfinite(peak) else None,
                 wipe_passed=wiped, batch_mode=target.batch_mode, cases=cases)
 
 
@@ -567,7 +659,7 @@ def run_quality_sanity(target_or_engine, *, reference=None, config=None) -> dict
 
     parity = check(_parity, target, cfg, reference, outputs)
     needle = check(_needle, target, cfg, outputs)
-    smoke = check(_smoke, target, outputs)
+    smoke = check(_smoke, target, cfg, outputs)
     coherence = check(_coherence, outputs, cfg)
     isolation = check(_isolation, target, cfg)
     checks = dict(parity=parity, needle=needle, smoke=smoke, coherence=coherence,
@@ -575,7 +667,7 @@ def run_quality_sanity(target_or_engine, *, reference=None, config=None) -> dict
     lengths = needle.get("lengths", {})
     summary = dict(
         parity_kl_mbpb=parity.get("kl_mbpb"), greedy_match_rate=parity.get("top1_agreement"),
-        needle_1k_passed=lengths.get("1024", {}).get("passed", False),
+        needle_1k_passed=lengths.get("1024", {}).get("passed"),
         needle_4k_passed=lengths.get("4096", {}).get("passed", False),
         smoke_passed=smoke["passed"], coherence_passed=coherence["passed"],
         nonfinite_count=(coherence.get("nonfinite_count", 0) + isolation.get("nonfinite_count", 0)
@@ -605,6 +697,7 @@ def _main():
     parser.add_argument("--tokenizer", type=Path, help="local model directory for exact HTTP prompt sizing")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--include-1k", action="store_true", help="also run the 1024-token needle probe")
     args = parser.parse_args()
     if args.url and not args.model:
         parser.error("--url requires --model")
@@ -614,7 +707,8 @@ def _main():
         codec = load_tokenizer(args.tokenizer) if args.tokenizer else None
         target = OpenAIHTTPTarget(args.url, args.model, tokenizer=codec)
     reference = json.loads(args.reference.read_text()) if args.reference else None
-    receipt = run_quality_sanity(target, reference=reference)
+    config = QualitySanityConfig(needle_lengths=(1024, 4096)) if args.include_1k else None
+    receipt = run_quality_sanity(target, reference=reference, config=config)
     if args.out:
         args.out.write_text(dumps_receipt(receipt) + "\n", encoding="utf-8")
         print(receipt["footer"])

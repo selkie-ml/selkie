@@ -20,6 +20,21 @@ Keep tile invariants static and manage resource ownership at runtime. Use block 
 
 Selkie orders work by dependency. Graph semantics define what the compiler can lower, realization contracts define which schedules it can check, and verified tiles provide the basis for dynamic execution. Each move lands incrementally, preserving existing static isolation checks, explicit backend boundaries and current `v0.3.x` serving and planning workflows. Experimental learning (`--learn` / `selkie tune`) stays off by default.
 
+### Gauge-Rescaling Monoid & FlashAttention-Class Algebraic Synthesis (Post-Move 1 + Move 2)
+
+Once Move 1 (Compositional Semantic Core IR) and Move 2 (Executable Refinement) land, Selkie adds general **semidirect-product gauge-rescaling monoid lifting** to automatically derive $O(N^2) \to O(N)$ online streaming kernels from naive mathematical specifications — without handwritten attention-specific templates:
+
+- **Core primitives:** `GaugeMonoidReduce` lifts reductions over rescalable states into associative streaming operators, and `TileRecurrenceSpec` describes tiled state updates independent of target hardware.
+- **Differentiation & reuse:** Post-VJP Fubini reordering and forward-SSA common-subexpression elimination transform naive forward and backward graphs into fused streaming passes (including FlashAttention-1/2 forward and backward identities such as `D = rowsum(dO * O)`).
+- **Proof-carrying lowering:** Contractive `ProofKernel` induction verifies online-vs-naive numerical equivalence across tile steps, while declarative per-ISA tile skeletons emit backend kernels from the same verified recurrence.
+- **Target kernel families:** Automatically derives FlashAttention-1/2 (forward and backward), fused `lm_head` cross-entropy, Norm+GEMM, linear-attention/SSM scans, and attention sinks modeled cleanly as monoid seeds.
+
+**Anti-Mirage PoC Gate** (required before promotion beyond prototype):
+- Zero attention-specific names inside the lowering pass.
+- 128K-vocab fused cross-entropy + backward lowered into 1 kernel with `0` materialized `O(BV)` bytes.
+- GQA + logit softcap + attention sink + dual-value VJP lowered in `O(N)` intermediate memory.
+- At least `4/6` held-out non-attention operator families eliminate their major intermediate buffers automatically.
+
 ## Active Near-Term Capabilities Feeding the Spine (`v0.3.x` → `v0.4`)
 
 - **Unified optimal hardware utilization & kink-free Pareto compilation.** Implement barrier-drain-aware split-K, transposed-operand MMA and exact centered dequantization.
