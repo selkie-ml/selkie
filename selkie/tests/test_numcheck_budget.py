@@ -102,7 +102,7 @@ def test_compile_accounted_once_wipe_and_timeout(wipe):
     assert r.exit_code == (3 if wipe else 1)
 
 
-@pytest.mark.parametrize("count, seconds", [(2, .25), (1, 12.5)])
+@pytest.mark.parametrize("count, seconds", [(2, .25), (1, TIER_BUDGETS[Tier.QUICK].compile_s + 0.5)])
 def test_unannounced_setup_compiles_charge_count_and_time(count, seconds):
     clock = Clock()
 
@@ -137,7 +137,7 @@ def test_numeric_failure_survives_deadline_and_later_exception():
     base = default_registry().get_case("shortlist_dw_prefix")
 
     def faulty(x):
-        clock.now += 30.
+        clock.now += TIER_BUDGETS[Tier.QUICK].wall_s
         return {key: value + 1 for key, value in base.make_reference()(x).items()}
 
     spec = replace(base, make_candidate=lambda: faulty)
@@ -194,7 +194,7 @@ def test_intermediate_wipe_failure_latched_across_success_and_timeout(timeout):
         def wipe(self):
             resets.append(len(resets) > 0)
             if timeout:
-                clock.now = 31.
+                clock.now = TIER_BUDGETS[Tier.QUICK].wall_s + 1.
             return resets[-1]
 
     report = _run_operator("gated_deltanet", Candidate(), clock=clock)
@@ -215,7 +215,7 @@ def test_deadline_drains_later_outputs_before_stopping(overrun_on):
         output = base(inputs)
         calls.append(1)
         if len(calls) == overrun_on:
-            clock.now = 31.
+            clock.now = TIER_BUDGETS[Tier.QUICK].wall_s + 1.
             output["prefix"][:, -1] += 1
         return output
 

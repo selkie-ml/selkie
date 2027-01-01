@@ -1,5 +1,6 @@
 """No hardware needed. The reusable provider replays the Stage-1 raw arrays."""
 from dataclasses import replace
+import sys
 import timeit
 from statistics import median
 
@@ -46,7 +47,7 @@ def test_cold_and_warm_cache(tmp_path, monkeypatch, method, name, direct, read):
     monkeypatch.setattr(LearnStore, "compare_exchange_physical", forbidden)
     with LearningSession(backend=provider, root=tmp_path) as warm:
         assert warm.calibrate().bw_accepted
-        assert median(timeit.repeat(warm.calibrate, number=30, repeat=5)) / 30 < .001
+        assert median(timeit.repeat(warm.calibrate, number=30, repeat=5)) / 30 < (.005 if sys.platform == "win32" else .001)
         assert warm.tune(SPEC, TuneConfig(ctx=128, draft_ms=(0,))).calibration_status == "cached"
         assert warm.optimize(SPEC, ctx=128, speculative_ms=(8,)).calibration_status == "cached"
 

@@ -1,5 +1,6 @@
 """Admission control for checks, with separate compile and shape limits."""
 import math
+import os
 import time
 from types import MappingProxyType
 
@@ -7,7 +8,8 @@ from .types import Tier, TierBudget
 
 
 TIER_BUDGETS = MappingProxyType({
-    Tier.QUICK: TierBudget(30., 12., 3, 0, 0., 12, 1., 1.5, .5, 3),
+    Tier.QUICK: (TierBudget(45., 30., 3, 0, 0., 12, 1., 1.5, .5, 3) if os.name == "nt" else
+                 TierBudget(30., 12., 3, 0, 0., 12, 1., 1.5, .5, 3)),
     Tier.STANDARD: TierBudget(90., 40., 12, 2, 8., 64, 5., 5., 1., 8),
     Tier.EXHAUSTIVE: TierBudget(600., 270., 64, 8, 60., 512, 30., 30., 2., 32),
 })

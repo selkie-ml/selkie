@@ -252,7 +252,7 @@ def test_cached_library_and_cold_bypass(monkeypatch, tmp_path):
         assert adapter.compile_count == expected
         assert (adapter.compile_ms > 0) == bool(expected)
     assert compiler.call_count == 2 and loader.call_count == 3
-    assert len(list(tmp_path.glob("*.so"))) == 1
+    assert len(list(tmp_path.glob(f"*{nc.cuda_libs.dll_suffix()}"))) == 1
 
 
 @pytest.fixture
@@ -305,7 +305,7 @@ def test_parity_failure_survives_poison_interruption(monkeypatch, simulated_bf16
             raise RuntimeError("poison launch failed")
         simulated_bf16(self, *args)
         if timeout:
-            clock.return_value = 31.
+            clock.return_value = nc.TIER_BUDGETS[nc.Tier.QUICK].wall_s + 1.
 
     monkeypatch.setattr(nc._Operator, "launch", launch)
     report = nc.run_suite(ops=("gemm_bf16",), self_check_mutation=True)

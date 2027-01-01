@@ -105,8 +105,9 @@ def _pin_directory(stack, path):
     return _WindowsDirectory(path, identity)
 
 
-def _windows_file_id(parent, name, *, missing_ok=False):
-    parent.verify()
+def _windows_file_id(parent, name, *, missing_ok=False, verify_parent: bool = True):
+    if verify_parent:
+        parent.verify()
     try:
         st = (parent.path / name).lstat()
     except FileNotFoundError:
@@ -131,11 +132,12 @@ def _windows_fd_id(fd):
 
 def _open_file(parent, name, flags):
     if IS_WINDOWS:
-        before = _windows_file_id(parent, name, missing_ok=bool(flags & os.O_CREAT))
+        before = _windows_file_id(parent, name, missing_ok=bool(flags & os.O_CREAT), verify_parent=False)
         fd = os.open(parent.path / name, flags | getattr(os, "O_BINARY", 0), 0o600)
         try:
             opened = _windows_fd_id(fd)
-            if (before is not None and before != opened) or _windows_file_id(parent, name) != opened:
+            if ((before is not None and before != opened) or
+                    _windows_file_id(parent, name, verify_parent=False) != opened):
                 raise PermissionError("learning file replaced")
             return fd
         except BaseException:
@@ -161,9 +163,7 @@ def _replace(parent, src, destination, dst, *, source_id=None):
 
 def _private(fd, *, directory=False):
     if IS_WINDOWS:
-        if directory:
-            fd.verify()
-        # File descriptors are validated against their paths in _open_file.
+        # _pin_directory validates directories and _open_file validates files.
         return fd
     st = os.fstat(fd)
     if (st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != (0o700 if directory else 0o600)
@@ -193,18 +193,16 @@ def _root_path(root):
 
 def _directory(stack, parent, name, create):
     if IS_WINDOWS:
-        parent.verify()
+        # The transaction keeps every ancestor pinned against rename and deletion.
         path = parent.path / name
         if create:
             path.mkdir(exist_ok=True)
         try:
-            child = _pin_directory(stack, path)
+            return _pin_directory(stack, path)
         except FileNotFoundError:
             if not create:
                 return None
             raise
-        parent.verify()
-        return child
     if create:
         try:
             os.mkdir(name, mode=0o700, dir_fd=parent)

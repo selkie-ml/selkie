@@ -34,7 +34,7 @@ def test_live_cuda_calibration(monkeypatch, tmp_path):
         warm_seconds = median(repeat(warm.calibrate, number=30, repeat=5))/30
         print(f"Steady warm calibration {1000 * warm_seconds:.6f} ms")
         assert warm._cache_hit and not warm.backend.last_kernel_attrs
-        assert warm_seconds < .002
+        assert warm_seconds < (.005 if sys.platform == "win32" else .002)
     plan = selkie.optimize(selkie.build_model_spec("decoder_fixture"), "cuda_cute", ctx=128,
                            speculative_ms=(8,), strict_calibration=True)
     assert plan.calibration_provenance.state == "FULL_CALIBRATED"

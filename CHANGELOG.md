@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.2] - 2027-01-02
+
+### Windows fixes
+
+- Verified CUDA 12.8 on Windows Server 2022 with an NVIDIA L4. The NVRTC loader selected `nvrtc64_120_0.dll` over `.alt.dll` variants, and 151/151 live `numcheck --backend cuda` cases passed.
+- The `numcheck` quick tier allows 30 seconds for cold compilation with `nvcc` and MSVC and 45 seconds overall.
+- `LearnStore` avoids repeated directory checks while NTFS directories are pinned for reads. Calibration cache tests now collect on Windows.
+- In WDDM driver mode, display-scheduler jitter can cause calibration to reject the direct-launch and drain channels. CUDA graphs and memory bandwidth calibrated cleanly. TCC mode testing and WDDM calibration handling will follow.
+
 ## [0.4.1] - 2027-01-02
 
 ### Native Windows support

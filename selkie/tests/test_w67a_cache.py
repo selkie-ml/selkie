@@ -1,10 +1,13 @@
 """Physical publication is independent of campaign spending and v1 evidence."""
 from dataclasses import replace
-import fcntl
 import json
 import os
 import stat
+import sys
 import time
+
+if sys.platform != "win32":
+    import fcntl
 
 import pytest
 
@@ -30,8 +33,9 @@ def test_private_sealed_records_and_quarantine(cache, tmp_path):
     with LearnStore.open(identity.key, root=tmp_path) as store:
         assert store.compare_exchange_physical(0, value)
         path = tmp_path / identity.key.digest / "physical.v2.json"
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
-        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        if sys.platform != "win32":
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
         assert store.read_physical() == value
         wire = json.loads(path.read_bytes())
         checksum = wire.pop("payload_sha256")
@@ -109,6 +113,7 @@ def test_expiry_and_partial_refresh(cache):
     assert merge_channels(merged, bad) is merged
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fcntl.flock test")
 def test_store_deadline(cache, tmp_path):
     identity, _ = cache
     with LearnStore.open(identity.key, root=tmp_path) as store, (tmp_path/".lock").open() as lock:
@@ -369,10 +374,17 @@ def test_nested_schema_and_deadline_after_lock(cache, tmp_path, monkeypatch):
             store.read_physical()
         assert path.exists() and not (path.parent/"quarantine").exists()
         clock = [0]
-        def delayed_lock(*args):
+        lock = learn_store.lock_file if sys.platform == "win32" else learn_store.fcntl.flock
+
+        def delayed_lock(*args, **kwargs):
+            lock(*args, **kwargs)
             clock[0] = 10
+
         monkeypatch.setattr(learn_store.time, "monotonic_ns", lambda: clock[0])
-        monkeypatch.setattr(learn_store.fcntl, "flock", delayed_lock)
+        if sys.platform == "win32":
+            monkeypatch.setattr(learn_store, "lock_file", delayed_lock)
+        else:
+            monkeypatch.setattr(learn_store.fcntl, "flock", delayed_lock)
         with pytest.raises(TimeoutError):
             store.read_physical(deadline_ns=10)
 
@@ -401,7 +413,6 @@ def test_session_out_of_sample_cusum_and_generation(tmp_path):
 
 def test_cold_process_cache_read_without_probe(tmp_path):
     import subprocess
-    import sys
     packet, kw = durable_receipt()
     save_calibration(admit_roof_channels(packet, **kw), root=tmp_path)
     program = """

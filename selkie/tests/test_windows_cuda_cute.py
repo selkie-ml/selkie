@@ -95,6 +95,21 @@ def test_nvrtc_registration_and_fallback(windows, monkeypatch):
     load.assert_called_with(str(preferred))
 
 
+@pytest.mark.parametrize("preferred", [False, True])
+def test_nvrtc_prefers_standard_dll_and_excludes_alt(windows, monkeypatch, preferred):
+    directory = windows / "cuda/bin"
+    for name in ("nvrtc64_120_0.alt.dll", "nvrtc64_130_0.alt.dll", "nvrtc64_140_0.ALT.debug.dll",
+                 "nvrtc64_120_0_extra.dll", "nvrtc64_130_0_extra.dll"):
+        _file(directory, name)
+    standard = _file(directory, "nvrtc64_120_0.dll")
+    preferred_dir = directory if preferred else None
+    load = Mock(return_value=object())
+    monkeypatch.setattr(ct, "CDLL", load)
+    libs.load_nvrtc(preferred_dir=preferred_dir)
+    load.assert_called_once_with(str(standard))
+    assert all(".alt." not in Path(p).name.lower() for p in libs._nvrtc_paths(preferred_dir))
+
+
 def test_toolkits_wheels_and_nvcc(windows, monkeypatch):
     for version in ("12_9", "12_10"):
         monkeypatch.setenv("CUDA_PATH_V" + version, str(windows / version))

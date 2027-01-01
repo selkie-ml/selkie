@@ -147,18 +147,23 @@ def toolkit_root() -> Path:
     return next(_toolkits(), Path(sys.prefix))
 
 
-def _windows_candidates(pattern, names=(), *, preferred=None, extras=()):
+def _windows_candidates(pattern, names=(), *, preferred=None, extras=(), exact_re=None):
     register_cuda_dll_dirs()
     dirs = cuda_bin_dirs() + list(extras)
     # Modern ctypes does not search PATH for dependencies by default. Use
     # absolute paths so the loader also searches the selected DLL's directory.
     dirs.extend(_path_dirs())
     if preferred:
-        yield from sorted(preferred.glob(pattern), key=_version, reverse=True)
-    matches = (p for d in dict.fromkeys(dirs) if d != preferred and d.is_absolute() and d.is_dir()
-               for p in d.glob(pattern))
-    yield from sorted(matches, key=_version, reverse=True)
-    yield from names
+        dirs.insert(0, preferred)
+
+    def priority(path):
+        standard = exact_re is None or exact_re.fullmatch(path.name) is not None
+        return standard, path.parent == preferred, _version(path)
+
+    matches = (p for d in dict.fromkeys(dirs) if d == preferred or (d.is_absolute() and d.is_dir())
+               for p in d.glob(pattern) if ".alt." not in p.name.lower())
+    yield from sorted(matches, key=priority, reverse=True)
+    yield from (name for name in names if ".alt." not in name.lower())
 
 
 def _linux_candidates(names, pattern, preferred=None, extras=()):
@@ -172,8 +177,9 @@ def _linux_candidates(names, pattern, preferred=None, extras=()):
 
 def _nvrtc_paths(preferred_dir):
     if sys.platform == "win32":
-        return _windows_candidates("nvrtc64_*.dll", ("nvrtc64_130_0.dll", "nvrtc64_120_0.dll",
-                                                     "nvrtc64_112_0.dll"), preferred=preferred_dir)
+        return _windows_candidates(
+            "nvrtc64_*.dll", ("nvrtc64_130_0.dll", "nvrtc64_120_0.dll", "nvrtc64_112_0.dll"),
+            preferred=preferred_dir, exact_re=re.compile(r"nvrtc64_\d+_\d+\.dll", re.IGNORECASE))
     return _linux_candidates(("libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so",
                               "libnvrtc.so.11.2"), "libnvrtc.so*", preferred_dir)
 

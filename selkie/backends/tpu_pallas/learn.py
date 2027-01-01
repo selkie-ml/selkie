@@ -206,7 +206,7 @@ def _selkie_version() -> str:
     try:
         return version("selkie-ml")
     except PackageNotFoundError:
-        return "0.4.1"
+        return "0.4.2"
 
 
 def _identity_for(profile, digest):
