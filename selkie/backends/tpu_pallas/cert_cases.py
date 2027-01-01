@@ -237,6 +237,16 @@ def kernel_cases(arch: str, interpret: bool):
     yield from _moe_cases(bind, arch, interpret, rng)
     yield from _delta_cases(bind, rng)
 
+    name = "post_qkv_rope_kv_write"
+    token = _normal(rng, (1, 8, 128))
+    pos = np.int32(17)
+    angle = pos * 1e6 ** (-np.arange(64) / 64)
+    u, v = np.split(token[:, :6], 2, axis=-1)
+    rotated = np.concatenate((u*np.cos(angle) - v*np.sin(angle), u*np.sin(angle) + v*np.cos(angle)), -1)
+    pair = np.stack((rotated[:, 4:], token[:, 6:])).astype(bfloat16)
+    yield Case(name, "neox", bind(name, n_heads=4, kv_heads=2), (token.reshape(1, -1), pos),
+               (rotated[:, :4].reshape(1, 2, 2, 128), pair), 1e-4)
+
 
 def _rms_reference(x, norm, proj):
     normalized = x / jnp.sqrt(jnp.mean(x**2, axis=-1, keepdims=True) + 1e-6)

@@ -542,7 +542,8 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
 
 
 PIPELINED_DECODE = ("v6e_pipelined_bf16", "v6e_pipelined_xla_block", "v6e_batched_kv",
-                    "v6e_batched_kv_exp2", "v6e_fp8_mxu_batched", "v6e_int8_mxu_batched")
+                    "v6e_batched_kv_exp2", "v6e_fp8_mxu_batched", "v6e_int8_mxu_batched",
+                    "v6e_native_kv_pipelined")
 
 
 def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpret, complete):
@@ -557,9 +558,9 @@ def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpre
     b, h, g, d = q.shape
     n = b*h
     tiles, bk = arrays[0].shape[-3:-1]
-    manual = backend == "v6e_pipelined_bf16"
-    integer = backend == "v6e_int8_mxu_batched"
-    native = integer or backend == "v6e_fp8_mxu_batched"
+    manual = backend in ("v6e_pipelined_bf16", "v6e_native_kv_pipelined")
+    native = backend in ("v6e_native_kv_pipelined", "v6e_int8_mxu_batched", "v6e_fp8_mxu_batched")
+    integer = native and arrays[0].dtype == jnp.int8
     base2 = native or backend == "v6e_batched_kv_exp2"
     exp = jnp.exp2 if base2 else jnp.exp
     dtype = arrays[0].dtype if native else jnp.bfloat16
@@ -577,8 +578,15 @@ def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpre
     size = n if manual else group
     if manual:
         row_bytes = 2*8*d*(2+4) + (2*blocks*8*128*4 if blocks > 1 else 0)
+        if native:
+            row_bytes += 2*8*128*4
         while size > 1 and (n % size or size*row_bytes + 4*bk*d > 14 << 20):
             size -= 1
+        if size*row_bytes + 4*bk*d > 14 << 20:
+            raise ValueError(
+                f"native KV decode exceeds VMEM budget for single owner "
+                f"(need {size*row_bytes + 4*bk*d} B > {14 << 20} B; reduce tile_kv or increase block_size)"
+            )
     query = q.astype(jnp.float32) * (d**-.5 * (1.4426950408889634 if base2 else 1.))
     if blocks == 1:
         query *= ks
@@ -685,12 +693,13 @@ def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpre
 
                 key, val = copies(i, t, slot)
                 key.wait()
-                k = kb[slot].astype(jnp.bfloat16) if kb.dtype != jnp.uint8 else kb[slot]
+                k = kb[slot] if native or kb.dtype == jnp.uint8 else kb[slot].astype(jnp.bfloat16)
                 val.wait()
                 return k, vb[slot]
 
-            factors = src[-1].at[i] if blocks > 1 else None
-            out[i] = head(qr[i], load, factors, length)
+            factors = src[len(planes)].at[i] if blocks > 1 else None
+            unit_i = src[-1][i][:, :1] if native else None
+            out[i] = head(qr[i], load, factors, length, unit_i)
 
         lax.fori_loop(0, size-1, run, None)
         run(jnp.int32(size-1), None, last=True)

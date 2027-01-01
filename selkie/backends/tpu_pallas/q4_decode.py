@@ -10,15 +10,18 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from ...lower.tpu_schedule import packed_panel_rows
+from ...lower.tpu_schedule import packed_panel_rows as packed_panel_rows
 from .kernels.flash_attn_fp8_kv import (
     DEFAULT_FAST_KV_DTYPE as DEFAULT_FAST_KV_DTYPE, FAST_KV_DTYPES, PIPELINED_DECODE,
     _block_width, dequantize_kv, encode_kv, flash_attn_fp8_kv, flash_attn_fp8_kv_decode,
     probability_gain, quantize_query, resolve_kv_dtype,
 )
+from .kernels.post_qkv_rope import post_qkv_rope_kv_write
 from .kernels.primitives import swar_e4m3fn_decode_jax
-from .kernels.ragged_gmm_moe import PackedTpuMoeWeights, q4_fused_decode, ragged_gmm_moe
-from .train_emit import _rotary
+from .kernels.ragged_gmm_moe import (
+    PackedTpuMoeWeights, q4_fused_decode, q4_packed_panel_rows, ragged_gmm_moe,
+)
+from .train_emit import _rope_tables, _rotary
 
 
 @dataclass(frozen=True)
@@ -45,11 +48,21 @@ class DecodeSpec:
     def norm_widths(self):
         return (self.d_model,)*2 + (self.head_dim,)*(2 if self.qk_norm else 0)
 
-    def storage(self, batch, context, *, fp8=False, kv_dtype=None):
-        """Logical panel bytes including metadata padding, BF16 router and FP32 norms."""
+    def storage(self, batch, context, *, fp8=False, kv_dtype=None, group_size: int = 64,
+                tile_k: int | None = None):
+        """Logical panel bytes including metadata padding, BF16 router and FP32 norms.
+
+        Pass tile_k to account for per-tile metadata alignment padding (e.g. G128 at tile_k=512).
+        """
         d, f, e = self.d_model, self.intermediate, self.experts
-        expert = 4*(packed_panel_rows("q4_g64", d)*2*f + packed_panel_rows("q4_g64", f)*d)
-        dense = sum(4*n*packed_panel_rows("q4_g64", k) for n, k in self.projections)
+        def rows(k):
+            if tile_k is None:
+                return q4_packed_panel_rows(k, group_size)
+            if type(tile_k) is not int or tile_k <= 0 or tile_k % group_size or k % tile_k:
+                raise ValueError("tile_k must be a positive multiple of group_size dividing projection K")
+            return (k // tile_k) * q4_packed_panel_rows(tile_k, group_size)
+        expert = 4*(q4_packed_panel_rows(d, group_size)*2*f + q4_packed_panel_rows(f, group_size)*d)
+        dense = sum(4*n*rows(k) for n, k in self.projections)
         fixed = dense + 2*d*e + 4*sum(self.norm_widths)
         quantized = fp8 or (kv_dtype is not None and resolve_kv_dtype(kv_dtype) in FAST_KV_DTYPES)
         kv = 2*batch*self.kv_heads*context*self.head_dim*(1 if quantized else 2)
@@ -63,6 +76,21 @@ class DecodeSpec:
 LLAMA3_8B = DecodeSpec(32, 4096, 32, 8, 128, 14336, 500_000., 1e-5, False)
 QWEN3_8B = DecodeSpec(36, 4096, 32, 8, 128, 12288, 1_000_000., 1e-6, True)
 QWEN3_30B_A3B = DecodeSpec(48, 2048, 32, 4, 128, 768, 1_000_000., 1e-6, True, 128, 8)
+
+
+def recommended_dense_q4_mode(batch, *, layout=None):
+    """Recommend a dense mode for the existing layout.
+
+    Pass 12 measured 7–12% higher throughput and 4–5x lower Gaussian G64
+    error for factored BF16 byte pairs versus wide MXU at B <= 16 on v6e.
+    """
+    if type(batch) is not int or not 1 <= batch <= 64:
+        raise ValueError("expected 1..64 decode rows")
+    if layout == "byte_pair":
+        return "w4a8_byte_factored_bf16" if batch <= 16 else "w4a8_byte_mxu_bf16"
+    if layout not in (None, "bf16_pair"):
+        raise ValueError("expected bf16_pair or byte_pair")
+    return "w4a16_factored_pair" if batch <= 16 else "w4a16_centered_mxu_bf16"
 
 
 class DecodeWeights(NamedTuple):
@@ -86,7 +114,7 @@ def route_top_k(x, router, top_k, *, logits_first=False):
     return ids, scores / scores.sum(axis=-1, keepdims=True)
 
 
-def rope_token(x, pos, spec, qk):
+def rope_token(x, pos, spec, qk, *, interleaved=False):
     b, d, kv = len(x), spec.head_dim, spec.kv_heads
     q, k, v = jnp.split(x, (spec.n_heads*d, (spec.n_heads+kv)*d), axis=-1)
 
@@ -94,7 +122,7 @@ def rope_token(x, pos, spec, qk):
         a = a.reshape(b, -1, d)
         if spec.qk_norm:
             a = rms_norm(a, qk[j], spec.eps)
-        return _rotary(a, jnp.asarray(pos), d, theta=spec.theta)
+        return _rotary(a, jnp.asarray(pos), d, theta=spec.theta, interleaved=interleaved)
 
     return rotate(q, 0).reshape(b, kv, -1, d), jnp.stack((rotate(k, 1), v.reshape(b, kv, d)))
 
@@ -282,18 +310,36 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
 
 def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256, interpret=False,
                 trace=False, mxu_prefix=0, expert_mode=None, uniform_symmetric_scale=None,
-                compact_routes=False, expert_chunk=128, fuse_qkv_norm=False, block_size=None):
+                compact_routes=False, expert_chunk=128, fuse_qkv_norm=False, block_size=None,
+                fuse_post_qkv=False, dma_slots=2, interleaved_rope=False,
+                symmetric_zero_bias: bool = False, vmem_resident: bool = False,
+                fuse_o_residual_norm: bool = False, group_size: int = 64):
     """Build a stack over layer-major banks, with one carried [L,2,B,KV,S,D] cache.
 
     The optional trace returns per-layer residuals and selected expert IDs for
     accuracy and active-panel traffic accounting outside the timed execution.
     With trace="routes" only the final residual and route IDs are returned.
+    K and N tiles are inferred from each projection bank. Pack with
+    [L, N//tn, K//tile_k, packed_rows, tn], using a common tn within each
+    fused stream. QKV may use a different tn from O and the FFN.
+    fuse_post_qkv=True selects split KV writes. "inplace" instead updates
+    aligned cache tiles through a Pallas input/output alias.
+    For MoE, fuse_o_residual_norm returns both streams from the O kernel.
+    vmem_resident mixes routes in the coarse expert kernel. The optional
+    zero-bias certification applies to both dense and expert banks.
     """
+    if type(group_size) is not int or group_size not in (64, 128):
+        raise ValueError("group_size must be 64 or 128")
     layout = "byte_pair" if mode.startswith("w4a8") else "bf16_pair"
     if mode in ("w4a16_mxu_pipelined", "w4a8_int8_fast_pipelined"):
         layout = "legacy"
     if fusion not in (0, 2, 3) or mxu_prefix and layout != "bf16_pair":
         raise ValueError("invalid decode fusion or prefix")
+    if type(fuse_post_qkv) is not bool and fuse_post_qkv not in ("split", "inplace"):
+        raise ValueError("fuse_post_qkv must be False, True, split or inplace")
+    fuse_mode = "split" if fuse_post_qkv is True else fuse_post_qkv
+    # Pass 11's four-slot dense stream used two slots for its expert banks.
+    expert_slots = 2 if dma_slots == 4 and not vmem_resident else dma_slots
 
     def decode(x, weights, pos, scales, cache, *, first_layer=0):
         # For contexts larger than HBM, the caller may stage consecutive
@@ -302,13 +348,17 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
             raise ValueError("inconsistent layer count")
         if isinstance(first_layer, int) and not 0 <= first_layer <= spec.layers - cache.shape[0]:
             raise ValueError("invalid cache segment")
-        if spec.experts and (weights.experts is None or weights.experts.q4_layout != layout):
+        if spec.experts and (weights.experts is None or weights.experts.q4_layout != layout
+                             or weights.experts.group_size != group_size):
             raise ValueError("expert panels do not match decode layout")
         if (scales is None) != (cache.dtype == jnp.bfloat16):
             raise ValueError("expected BF16 cache or scaled one-byte cache")
         if scales is not None and (cache.dtype not in FAST_KV_DTYPES
                                    or scales.shape[:-2] != cache.shape[:-2] or scales.shape[-1] != 1):
             raise ValueError("invalid scaled one-byte cache")
+
+        if fuse_mode:
+            cos_sin = _rope_tables(jnp.asarray(pos), spec.head_dim, spec.theta, 1.)
 
         def layer(local, state, variant, fuse):
             i = first_layer + local
@@ -320,25 +370,39 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                 return q4_fused_decode(a, panels, i, mode=variant, q4_layout=layout,
                                        tile_k=a.shape[-1]//panels[0].shape[2], k_chunk=k_chunk,
                                        uniform_symmetric_scale=uniform_symmetric_scale,
-                                       rms_eps=spec.eps, interpret=interpret, **kwargs)
+                                       symmetric_zero_bias=symmetric_zero_bias, group_size=group_size,
+                                       rms_eps=spec.eps, dma_slots=dma_slots, interpret=interpret, **kwargs)
 
             qkv = (stream(x, banks[:1], input_norm=n1) if fuse_qkv_norm else
                    stream(rms_norm(x, n1, spec.eps), banks[:1]))
-            q, pair = rope_token(qkv, pos, spec, qk)
             scale = None if scales is None else scales[local]
-            cache = append_kv(cache, local, pos, pair, scale, block_size=block_size)
+            if fuse_mode:
+                q, cache = post_qkv_rope_kv_write(
+                    qkv, pos, n_heads=spec.n_heads, kv_heads=spec.kv_heads, head_dim=spec.head_dim,
+                    theta=spec.theta, eps=spec.eps, q_norm=qk[0] if spec.qk_norm else None,
+                    k_norm=qk[1] if spec.qk_norm else None, interleaved=interleaved_rope,
+                    cache=cache, layer_idx=local, scales=scale, block_size=block_size,
+                    fuse_kv_write=fuse_mode, cos_sin=cos_sin, interpret=interpret)
+            else:
+                q, pair = rope_token(qkv, pos, spec, qk, interleaved=interleaved_rope)
+                cache = append_kv(cache, local, pos, pair, scale, block_size=block_size)
             a = decode_attention(q, cache, pos, scale, backend=backend, interpret=interpret,
                                  tile_kv=tile_kv, layer_idx=local, block_size=block_size)
             ids = None
             if not spec.experts and fuse == 3:
                 x = stream(a, banks[1:], residual=x, norm=n2)
             else:
-                x = x + stream(a, banks[1:2])
-                y = rms_norm(x, n2, spec.eps)
+                if spec.experts and fuse_o_residual_norm:
+                    x, y = stream(a, banks[1:2], residual=x, norm=n2)
+                else:
+                    x = x + stream(a, banks[1:2])
+                    y = rms_norm(x, n2, spec.eps)
                 if spec.experts:
                     ids, probs = route_top_k(y, weights.router[i], spec.top_k, logits_first=compact_routes)
                     x = x + ragged_gmm_moe(y, weights.experts, ids, probs, layer_idx=i,
                                            compact_routes=compact_routes, k_chunk=expert_chunk,
+                                           vmem_resident=vmem_resident, dma_slots=expert_slots,
+                                           symmetric_zero_bias=symmetric_zero_bias,
                                            q4_decode=expert_mode or variant, interpret=interpret)
                 elif fuse == 2:
                     x = x + stream(y, banks[2:])
@@ -355,9 +419,48 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                                 lambda: layer(i, state, mode, fusion))
             return layer(i, state, mode, fusion)
 
-        result, history = lax.scan(step, (x, cache), jnp.arange(cache.shape[0], dtype=jnp.int32))
+        result, history = lax.scan(step, (x.astype(jnp.float32), cache),
+                                   jnp.arange(cache.shape[0], dtype=jnp.int32))
         if trace == "routes":
             return (result[0], history), result[1]
         return (history, result[1]) if trace else result
 
     return decode
+
+
+def make_decode_burst(spec, mode, *, burst_steps: int = 1, return_history: bool = False, **kwargs):
+    """Feed the residual stream through consecutive positions in one device loop.
+
+    Donate argument 4 of the jitted function to reuse the cache allocation.
+    Dynamic positions must be in bounds for the entire burst.
+    """
+    if type(burst_steps) is not int or burst_steps not in (1, 4, 8, 16):
+        raise ValueError("burst_steps must be 1, 4, 8 or 16")
+    if kwargs.get("trace") and (burst_steps > 1 or return_history):
+        raise ValueError("trace requires a single decode step without return_history")
+    decode = make_decode(spec, mode, **kwargs)
+
+    def burst(x, weights, pos, scales, cache, *, first_layer=0):
+        if cache.shape[-2] < burst_steps:
+            raise ValueError("cache shorter than burst_steps")
+        if isinstance(pos, int) and not 0 <= pos <= cache.shape[-2] - burst_steps:
+            raise ValueError("burst position outside cache")
+        if burst_steps == 1 and not return_history:
+            return decode(x, weights, pos, scales, cache, first_layer=first_layer)
+        x = x.astype(jnp.float32)
+
+        def body(t, state):
+            cur, kv, *history = state
+            pos_t = jnp.asarray(pos, jnp.int32) + jnp.int32(t)
+            nxt, kv = decode(cur, weights, pos_t, scales, kv, first_layer=first_layer)
+            if return_history:
+                return nxt, kv, history[0].at[t].set(nxt)
+            return nxt, kv
+
+        if return_history:
+            history = jnp.zeros((burst_steps, *x.shape), x.dtype)
+            _, cache, history = lax.fori_loop(0, burst_steps, body, (x, cache, history))
+            return history, cache
+        return lax.fori_loop(0, burst_steps, body, (x, cache))
+
+    return burst

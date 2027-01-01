@@ -189,6 +189,7 @@ class SubgraphSchedule:
     rankings: dict
     ranking_bytes: int
     scatter_status: dict
+    block_m: int | None = None
 
 
 def _vmem(d, bindings, values, live, batch, outputs):
@@ -241,7 +242,7 @@ def _target(target):
     return target
 
 
-def schedule_program(program, target):
+def schedule_program(program, target, block_m=None):
     """Plan the row DAG and its inter-dispatch buffers without compiling code.
 
     A dispatch consumes every preceding dispatch in sequence. Multiple partial
@@ -333,10 +334,30 @@ def schedule_program(program, target):
                 scratch = rank.scratch_bytes
         if pallas:
             ranking_bytes = max(ranking_bytes, scratch)
-    vmem = _vmem(d, bindings.values(), values, live, batch, program.outputs) if pallas else 0
+    vmem = 0
+    if block_m is not None and (not pallas or type(block_m) is not int
+                                or block_m not in (8, 16, 32, 64, 128, 256)):
+        raise ValueError("block_m requires a Pallas power-of-two block from 8 to 256")
     if pallas:
-        vmem += 4 * batch * 128 * sum(bool(ops[j].index) for j in stores)
-        vmem += ranking_bytes
+        scatter = 4 * 128 * sum(bool(ops[j].index) for j in stores)
+        requested_bytes = max((s.vmem_bytes for s in program.stages), default=0)
+        # Stable ranks compare every row. Other programs can double buffer
+        # independent row blocks, with a single native tile as the fallback.
+        if runs:
+            candidates = (batch,)
+        elif block_m is not None:
+            candidates = (block_m,)
+        else:
+            candidates = (n for n in (128, 64, 32, 16, 8) if n <= batch)
+        for block_m in candidates:
+            size = _vmem(d, bindings.values(), values, live, block_m, program.outputs)
+            size += scatter * block_m
+            size += ranking_bytes
+            vmem = max(size, requested_bytes)
+            if runs or block_m == 8 or 2 * vmem <= target.vmem_limit_bytes:
+                break
+        else:
+            raise ValueError(f"VMEM limit too small for double buffering block_m={block_m}")
     stages, dispatches, workspace = [], [], {}
     external, partials, exported = set(), {}, {}
 
@@ -504,12 +525,14 @@ def schedule_program(program, target):
         raise ValueError("kernel argument budget exceeded")
     digest = (program.canonical_digest(), asdict(target), vector,
               [asdict(s) for s in stages], asdict(program.numeric_contract))
+    if pallas:
+        digest += (block_m,)
     key = sha256(json.dumps(digest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return SubgraphSchedule(program, target, d, values, tuple(bindings.values()),
                             {k: (first[k], last[k]) for k in first}, tuple(levels), vector,
                             tuple(stages), max(s.shared_bytes for s in stages),
                             vmem, regs, key, tuple(dispatches), workspace, exported, rankings, ranking_bytes,
-                            scatter_status)
+                            scatter_status, block_m)
 
 
 def make_kernel(s, source, entry_points, metadata):

@@ -19,6 +19,7 @@ def _kernels():
     """Only the live dispatch table depends on JAX."""
     from .kernels.chunked_gated_deltanet import chunked_gated_deltanet, commit_delta, verify_delta
     from .kernels.flash_attn_fp8_kv import flash_attn_fp8_kv
+    from .kernels.post_qkv_rope import post_qkv_rope_kv_write
     from .kernels.ragged_gmm_moe import ragged_gmm_moe
     from .kernels.shortlist_w8a8 import shortlist_w8a8
     from .kernels.sparse_indexer_attn import sparse_indexer_attn, sparse_indexer_scores
@@ -27,6 +28,7 @@ def _kernels():
     return MappingProxyType({fn.__name__: fn for fn in (
         flash_attn_fp8_kv, w8a8_dense, shortlist_w8a8, hyper_connection_down_and_inject, ragged_gmm_moe,
         chunked_gated_deltanet, verify_delta, commit_delta, sparse_indexer_attn, sparse_indexer_scores,
+        post_qkv_rope_kv_write,
     )})
 
 
@@ -36,11 +38,11 @@ def __getattr__(name):
     raise AttributeError(name)
 
 
-def emit_pallas_subgraph(program, target=None):
+def emit_pallas_subgraph(program, target=None, block_m=None):
     """Emit offline source with the Pallas scheduler's mandatory VMEM check."""
     from ...codegen import emit_pallas
 
-    return emit_pallas(program, "pallas" if target is None else target)
+    return emit_pallas(program, "pallas" if target is None else target, block_m=block_m)
 
 
 def rms_rope_swiglu_quant_program(m, d):
@@ -174,5 +176,7 @@ def emit(launch: TpuKernelLaunch | str, *, arch="v6e", interpret=False, **option
     kernels = _kernels()
     if family not in kernels:
         raise ValueError(f"no Pallas kernel for {family!r}")
-    options.update(arch=arch, interpret=interpret)
+    if "arch" in signature(kernels[family]).parameters:
+        options.update(arch=arch)
+    options.update(interpret=interpret)
     return _BoundKernel(kernels[family], MappingProxyType(options), routing, resident)
