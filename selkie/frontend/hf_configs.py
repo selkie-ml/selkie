@@ -598,6 +598,8 @@ def parse_hf_config(raw: Mapping[str, object] | str | Path, *, max_layers: int |
         f = "deepseek_v3"
     if f == "qwen4":
         f = _Q4
+    if f == "inkling2_loop":
+        f = _INK
     if f not in FAMILIES:
         raise ValueError(f"unknown model_type {f!r}")
     if f in (_Q4, _INK, "gpt_oss"):

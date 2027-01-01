@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import platform
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING
@@ -74,10 +74,36 @@ def validate_checkpoint(raw, names, source, quant, *, use_mtp: bool = True):
         raise ValueError("Metal Qwen4 requires equal shared and routed expert widths")
 
 
+def _gguf_path(path):
+    path = Path(path)
+    if path.is_file() and path.suffix.lower() == ".gguf":
+        return path
+    if path.is_dir() and not (path/"config.json").exists():
+        files = [p for p in path.iterdir() if p.is_file() and p.suffix.lower() == ".gguf"]
+        if len(files) == 1:
+            return files[0]
+    return None
+
+
 def accepts_checkpoint(directory, raw, source, quant, *, use_mtp: bool = True):
     from selkie.serve.hf_loader import is_qwen4_config
     from . import hf_q4_engine as affine
+    from .inkling_ms_plan import is_inkling_checkpoint
+    directory = Path(directory)
     try:
+        if source == "gguf":
+            from selkie.weight_bundle import WeightBundle
+            path = _gguf_path(directory)
+            if path is None or quant not in ("gguf", "auto"):
+                return False
+            affine._gguf_layout(WeightBundle(path), False, True)
+            return True
+        if is_inkling_checkpoint(raw):
+            if source != "nvfp4_g16" or quant not in ("auto", source):
+                return False
+            with ExitStack() as files:
+                tensors, _ = affine._headers(directory, files)
+                return {"model.llm.embed.weight", "model.llm.unembed.weight"} <= tensors.keys()
         if is_qwen4_config(raw):
             from selkie.serve.hf_loader import check_qwen4_ple
             check_qwen4_ple(raw, "metal4", quant, directory=directory, source=source, use_mtp=use_mtp)
@@ -86,7 +112,7 @@ def accepts_checkpoint(directory, raw, source, quant, *, use_mtp: bool = True):
         if source != "q4_g64" or not affine.is_hf_q4_checkpoint(raw):
             return False
         with ExitStack() as files:
-            tensors, _ = affine._headers(directory, files)
+            tensors, _ = affine._text_headers(raw, directory, files)
             _, layout = affine.weight_layout(affine._config(raw, tensors))
             return all(tensors[name][1]["dtype"] == dtype and tensors[name][1]["shape"] == list(shape)
                        for name, (_, _, dtype, shape) in layout.items())
@@ -101,10 +127,14 @@ def supports_hf_family(family_name: str, quant_format: str = "bf16", *,
     formats = None
     if family_name == "qwen4_35b_a3b":
         formats = {"bf16", "q4_g64"}
-    elif family_name in ("llama", "qwen2", "qwen3", "qwen3_moe"):
+    elif family_name == "inkling_2_mini":
+        formats = {"nvfp4_g16"}
+    elif family_name in ("llama", "qwen2", "qwen3", "mistral"):
+        formats = {"q4_g64", "gguf"}
+    elif family_name == "qwen3_moe":
         formats = {"q4_g64"}
     return capability("metal4", family_name, quant_format, formats,
-                      "Indexed floating Qwen4 with optional Q4 packing, or bias-free affine G64 text checkpoints.",
+                      "Indexed Qwen4, Inkling NVFP4, affine G64 or bias-free dense GGUF text checkpoints.",
                       ple_layer_ids=ple_layer_ids, tensor_names=tensor_names)
 
 
@@ -298,6 +328,81 @@ class _MetalEngine(LogitsEngine):
                 table.close()
 
 
+class _InklingMetalEngine(_MetalEngine):
+    def open_batched_episode(self, *, max_batch=1):
+        if max_batch != 1:
+            raise ValueError("Inkling chunk prefill requires max_batch=1")
+        with self._lifecycle:
+            return self._live_native().open_episode()
+
+    def _head_logits(self, episode, row):
+        from .inkling_ms_hf import _rot128_quant
+        from .inkling_ms_spec_kernels import spec_arena_offsets
+
+        native = episode.engine
+        c = native.config
+        d = c.d_model
+        offsets, _ = spec_arena_offsets(c, max_batch=1, max_rows=native.max_rows,
+                                        chunk_prefill=True, include_commit_buf=True,
+                                        moe_mode="map162", nax_private_splitk=True)
+        data = episode.session.read_slot_range(6, offsets["features"]+row*d*2, d*2)
+        q, sx = _rot128_quant(np.frombuffer(data, "<u2").reshape(1, d))
+        tensors = native.weights.tensors
+        panels = np.frombuffer(tensors["head"], np.int8).reshape(-1, d, 64)
+        scales = np.frombuffer(tensors["head_scale"], "<f4")
+        # Widen before multiplication without expanding the full INT8 table.
+        dots = np.einsum("pkc,k->pc", panels, q[0], dtype=np.int32).ravel()[:c.vocab_size]
+        raw = dots.astype(np.float32) * (scales * sx[0])
+        cap = np.float32(c.final_logit_softcap)
+        return np.tanh(raw[:self.info.vocab_size] / cap) * cap
+
+    def _stream(self, prompt_ids, cancel_event, *, greedy):
+        from .inkling_ms_spec_plan import build_chunk_prefill_ctrl
+
+        if cancel_event.is_set():
+            return
+        with self.open_batched_episode() as ep:
+            ep.admit_slot(0)
+            width = ep.engine.max_rows
+            tokens = prompt_ids
+            seq = 0
+            while not cancel_event.is_set():
+                for start in range(0, len(tokens), width):
+                    if cancel_event.is_set():
+                        return
+                    seq += 1
+                    ctrl = build_chunk_prefill_ctrl(width, ep.positions[0], tokens[start:start+width],
+                                                    max_ctx=ep.engine.max_ctx, round_seq=seq)
+                    out = ep.verify_step(ctrl)
+                    if any(out.nonfinite[:ctrl.live_rows]):
+                        raise ValueError("nonfinite Inkling logits")
+                    ep.commit_accepted({0: range(ctrl.live_rows)})
+                if cancel_event.is_set():
+                    return
+                row = ctrl.live_rows - 1
+                if greedy:
+                    token = int(out.out_token[row])
+                    if not 0 <= token < self.info.vocab_size:
+                        raise ValueError("Inkling prediction outside tokenizer vocabulary")
+                    yield token
+                else:
+                    token = yield self._head_logits(ep, row)
+                tokens = (token,)
+
+    def _logits(self, prompt_ids, cancel_event):
+        return self._stream(prompt_ids, cancel_event, greedy=False)
+
+    def _greedy_stream(self, prompt_ids, *, max_tokens, stop_token_ids, cancel_event):
+        with closing(self._stream(prompt_ids, cancel_event, greedy=True)) as stream:
+            for _ in range(max_tokens):
+                token = next(stream, None)
+                if token is None or cancel_event.is_set():
+                    return
+                yield token
+                if token in stop_token_ids:
+                    return
+
+
 class _HFQ4MetalEngine(_MetalEngine):
     def open_batched_episode(self, *, max_batch=1):
         with self._lifecycle:
@@ -349,7 +454,7 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
                         served_model_name=None, tokenizer=None, calibration=None,
                         use_mtp: bool = True, mtp_num_draft: int = 3,
                         mtp_use_shortlist: bool = False):
-    """Serve native affine Q4 checkpoints or indexed Qwen4 weights."""
+    """Serve a local text checkpoint or standalone GGUF on Metal 4."""
     return _create(model_path, quant=quant, max_model_len=max_model_len,
                    calibration=calibration,
                    served_model_name=served_model_name, tokenizer=tokenizer, use_mtp=use_mtp,
@@ -367,13 +472,31 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
     checks = BackendChecks("metal4", "Metal 4", _host())
     quant = normalize_quant(quant)
     codec = _DEFAULT_CODEC if quant == "auto" else quant
-    if codec not in ("bf16", "q4_g64"):
+    if codec not in ("bf16", "q4_g64", "gguf", "nvfp4_g16"):
         raise checks.error(f"does not support --quant {quant}", "--quant auto, bf16, q4 or q4_g64",
                            "Use --quant auto for Q4 or --quant bf16.")
     directory = Path(model_path)
+    gguf = _gguf_path(directory)
     raw = loaded.raw_config if loaded else {}
-    if not raw and (directory / "config.json").is_file():
+    if gguf is not None:
+        from selkie.serve.hf_loader import gguf_metadata_to_hf_config
+        from selkie.weight_bundle import read_gguf_metadata
+        with checks.require("cannot read GGUF layout", "GGUF v3 metadata", "Check the GGUF file."):
+            meta = loaded.bundle.gguf_metadata if loaded else read_gguf_metadata(gguf)
+            raw = gguf_metadata_to_hf_config(meta)
+            directory = gguf.parent
+    elif not raw and (directory / "config.json").is_file():
         raw = checks.config(directory)
+    from .inkling_ms_plan import InklingMSWeights, is_inkling_checkpoint
+    inkling = is_inkling_checkpoint(raw)
+    special = "gguf" if gguf is not None else "nvfp4_g16" if inkling else None
+    if special and quant in ("auto", special):
+        codec = special
+    elif special:
+        raise checks.error(f"does not support --quant {quant}", special, "Use --quant auto for this checkpoint.")
+    elif codec in ("gguf", "nvfp4_g16"):
+        raise checks.error(f"does not support --quant {quant}", "--quant auto, bf16, q4 or q4_g64",
+                           "Use --quant auto for Q4 or --quant bf16.")
     with checks.require("cannot read Qwen4 layout", "valid text configuration and shard index",
                         "Check config.json and model.safetensors.index.json."):
         qwen4 = is_qwen4_config(raw)
@@ -394,21 +517,23 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
                         "Use a Qwen4 or affine 4-bit (group size 64) Qwen3/MoE/Qwen2/Llama checkpoint."):
         config = raw.get("text_config", raw)
         family = loaded.family if loaded else config.get("model_type", raw.get("model_type"))
-        hf_q4 = not qwen4 and is_hf_q4_checkpoint(raw)
+        hf_q4 = not qwen4 and not special and is_hf_q4_checkpoint(raw)
         if hf_q4 and codec != "q4_g64":
             raise checks.error(
                 f"does not support --quant {quant} for affine Q4 checkpoints",
                 "--quant auto, q4 or q4_g64",
                 "Use --quant auto or --quant q4 for affine 4-bit checkpoints.")
-        if not hf_q4 and not qwen4:
+        if not hf_q4 and not qwen4 and not special:
             raise checks.error(
                 f"found model_type={family!r} in config.json", "a qwen4* checkpoint",
                 "Select a Qwen4 model directory or an affine 4-bit (group size 64) Qwen3/Qwen2/Llama checkpoint.")
         limit = min(4096, config.get("max_position_embeddings", 4096))
-        if not hf_q4:
+        if gguf is not None and max_model_len == 4096:
+            max_model_len = limit
+        if qwen4 or inkling:
             limit = min(limit, config.get("max_len", 4096))
         checks.model_len(max_model_len, limit)
-    if not hf_q4:
+    if qwen4:
         index = directory / "model.safetensors.index.json"
         if not index.is_file():
             raise checks.error(f"cannot find {index}", index.name,
@@ -426,14 +551,52 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
     from .learn import serving_prefill_chunk, serving_profile
     profile = serving_profile(calibration, ext) if calibration is not None else None
     if tokenizer is None:
-        tokenizer = load_checkpoint_tokenizer(directory, checks)
-    if hf_q4:
-        with checks.require(f"cannot load affine Q4 weights from {directory}",
-                            "safetensors weights matching config.json",
-                            "Check that all checkpoint safetensors shards are present and intact."):
-            from .hf_q4_engine import HFQ4Metal4Engine, load_hf_q4_weights
+        if gguf is not None and not any((directory/name).is_file() for name in (
+                "tokenizer.json", "tokenizer.model", "tokenizer-compat/tokenizer.json")):
+            import re
+            from selkie.serve.hf_loader import _gg_tokenizer
+            pre = meta.get("tokenizer.ggml.pre")
+            tok_meta = {**meta, "tokenizer.ggml.pre": "qwen2"} if pre == "tekken" else meta
+            tokenizer = _gg_tokenizer(tok_meta, raw)
+            if pre == "tekken":
+                tokenizer._split = re.compile(
+                    r"(?:[^\r\n\w]|_)?[^\W\d_]+|\d| ?(?:[^\w\s]|_)+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+                )
+        else:
+            tokenizer = load_checkpoint_tokenizer(directory, checks)
+    if inkling:
+        from dataclasses import replace
+        from .inkling_ms_spec_plan import InklingMSpecEngine
+        from .runner import Metal4Runner
+        with checks.require(f"cannot load Inkling weights from {directory}", "Inkling-2-Mini text weights",
+                            "Check the Inkling configuration and safetensors shards."):
+            weights = InklingMSWeights.from_hf_dir(directory, ext=ext)
+            checks.vocabulary(tokenizer, weights.config.vocab_size)
+            # Chat prompts can contain end-of-turn markers. LogitsEngine owns
+            # EOS and ignore_eos decisions for the generated continuation.
+            if weights.config.terminal_tokens:
+                extra_eos = tuple(t for t in weights.config.terminal_tokens if t < tokenizer.vocab_size)
+                if extra_eos:
+                    tokenizer.eos_token_ids = tuple(dict.fromkeys((*tokenizer.eos_token_ids, *extra_eos)))
+                weights = replace(weights, config=replace(weights.config, terminal_tokens=()))
+            native = InklingMSpecEngine(
+                weights, max_ctx=max_model_len, chunk_prefill=True, max_batch=1, shared_prefix_cap=0,
+                include_commit_buf=True, nax_attn=True, moe_mode="map162",
+                unpadded_vocab_size=min(weights.config.vocab_size, tokenizer.vocab_size),
+                runner=Metal4Runner(ext=ext))
+            native.weights = weights
+            return _InklingMetalEngine(tokenizer, model_path, native, quant=codec, target_profile=profile,
+                                       max_model_len=max_model_len, served_model_name=served_model_name)
+    if hf_q4 or gguf is not None:
+        error = ((f"cannot load GGUF weights from {gguf}", "bias-free dense GGUF v3",
+                  "Check the GGUF tensor shapes and quantization types.") if gguf is not None else
+                 (f"cannot load affine Q4 weights from {directory}", "safetensors weights matching config.json",
+                  "Check that all checkpoint safetensors shards are present and intact."))
+        with checks.require(*error):
+            from .hf_q4_engine import HFQ4Metal4Engine, load_gguf_q4_weights, load_hf_q4_weights
 
-            weights = load_hf_q4_weights(directory, ext=ext)
+            weights = (load_gguf_q4_weights(gguf, ext=ext) if gguf is not None
+                       else load_hf_q4_weights(directory, ext=ext))
             checks.vocabulary(tokenizer, weights.config.vocab_size)
             chunk = serving_prefill_chunk(profile, weights.config, max_model_len)
             native = HFQ4Metal4Engine(weights, ext=ext, max_batch=1, max_seq_len=max_model_len, prefill_chunk=chunk)

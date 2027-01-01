@@ -49,6 +49,13 @@ def test_deepseek_alias():
     assert any("correction_bias" in k for k in expected_weight_shapes(v3))
 
 
+def test_inkling2_loop_alias():
+    c = parse_hf_config({"model_type": "inkling2_loop"})
+    assert c.model_type == "inkling_2_mini"
+    assert c.to_dict() == default_hf_config("inkling_2_mini")
+    assert default_hf_config("inkling2_loop") == default_hf_config("inkling_2_mini")
+
+
 @pytest.mark.parametrize("bad", [dict(q_lora_rank=0), dict(scoring_func="broken"),
                                  dict(topk_method="noaux_tc"), dict(topk_method="unknown"),
                                  dict(topk_method="group_limited_greedy", n_group=3),

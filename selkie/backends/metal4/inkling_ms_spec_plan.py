@@ -901,6 +901,13 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
             writes = (span("ns", 8, AccessMode.WRITE), span("small", runs*4, AccessMode.WRITE),
                       span("large", runs*4, AccessMode.WRITE),
                       span("is_nax", routes*4, AccessMode.WRITE))
+            if mapped:
+                outputs = (("bad", rows_cap), ("probs", routes), ("lhs", routes), ("inv", routes),
+                           ("n_runs", 1), ("run_start", runs), ("run_len", runs), ("run_expert", runs))
+                writes += tuple(span(key, count*4, AccessMode.WRITE) for key, count in outputs)
+                return launch(f"router_top8_t{tile}_classify_l{l_cut}", (1,), 512, *common, p+"bias",
+                              spans=(span("logits", rows_cap*c.n_experts*4), *writes),
+                              serial=True, classify_cutoff=l_cut)
             return launch(f"classify_runs_l{l_cut}", (1,), 256, 1, 6, serial=True,
                           spans=run_inputs()+writes, classify_cutoff=l_cut)
 
@@ -915,11 +922,13 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
             # Scalar runs use the sorted position directly on down. Only
             # gate dereferences lhs to recover the unsorted source row.
             spans = (span("ns", 4), span("small", runs*4), *run_inputs(), span("run_expert", runs*4))
-            if part == "gate":
-                spans += (span("lhs", routes*4), span("features", rows_cap*d*2),
-                          span("hidden", routes*f*2, AccessMode.WRITE))
-            else:
-                spans += (span("hidden", routes*f*2), span("projected", routes*d*2, AccessMode.WRITE))
+            gate = part == "gate"
+            rows, width = (rows_cap, d) if gate else (routes, f)
+            if gate:
+                spans += (span("lhs", routes*4),)
+            spans += ((span("moe_q", rows*width), span("moe_sx", rows*4)) if mapped else
+                      (span("features" if gate else "hidden", rows*width*2),))
+            spans += (span("hidden" if gate else "projected", routes*(f if gate else d)*2, AccessMode.WRITE),)
             launch("nvfp4_bucket_"+part, (n//16, runs), 128, *args, spans=spans,
                    run_owner=0 if part == "gate" else None)
 
@@ -1138,7 +1147,8 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
                               span("logits", rows_cap*c.n_experts*4, AccessMode.WRITE)))
                 if mapped:
                     quantize("gate", "features", rows_cap, d)
-                launch(f"router_top8_t{tile}", (1,), 512, *common, p+"bias")
+                if not (hybrid and mapped):
+                    launch(f"router_top8_t{tile}", (1,), 512, *common, p+"bias")
                 proof = None
                 if hybrid:
                     validate_moe_hybrid_launch(moe_mode, tile, hybrid=hybrid,
@@ -1154,15 +1164,14 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
                         width = 16 if nv else (8 if part == "gate" else 4)
                         launch(f"{codec}_{part}_t8", (n//width, runs), 128, *args)
                         continue
+                    if mapped:
+                        if part == "down":
+                            quantize(part, "hidden", routes, f)
+                        args = (*common, base+"_w", base+"_idx", base+"_beta")
                     delayed = proof is not None and part == "gate"
                     if hybrid and not delayed:
                         small_experts(part, n, args)
                     if nv:
-                        scalar_args = args
-                        if mapped:
-                            if part == "down":
-                                quantize(part, "hidden", routes, f)
-                            args = (*common, base+"_w", base+"_idx", base+"_beta")
                         launch(moe_hybrid_kernel_name(moe_mode, variant, part),
                                (n//64, runs), 256, *args, serial=True,
                                spans=large_gate_spans() if delayed else ())
@@ -1172,7 +1181,7 @@ def build_inkling_ms_spec_plans(config: InklingMSConfig, *, max_ctx=4096, shared
                         grid = ((f+255)//256, rows_cap*8)
                         if hybrid:
                             if delayed:
-                                small_experts(part, n, scalar_args)
+                                small_experts(part, n, args)
                             launch("activate_gu_masked", grid, 256, 1, 6, proof=proof, run_owner=1, spans=(
                                 span("is_nax", routes*4), span("gu", routes*2*f*2),
                                 span("hidden", routes*f*2, AccessMode.WRITE)))
@@ -1336,6 +1345,8 @@ class InklingMSpecEngine:
                 continue
             if slot.name.endswith("_row"):
                 panel = tensors[slot.name.removesuffix("_row")]
+                if not isinstance(panel, np.ndarray) and not hasattr(panel, "dtype"):
+                    panel = np.frombuffer(panel, dtype=np.int8)
                 x = repack_panel64_to_row_major(panel, *slot.shape)
             elif slot.name.startswith("oproj_sk"):
                 x = np.array([int(slot.name.removeprefix("oproj_sk")), 0, 0, 0], np.uint32)
