@@ -176,31 +176,40 @@ def _signed(value, bits):
     return value - (1 << bits) if value & (1 << (bits - 1)) else value
 
 
-def _mach_reloc(text, address, index, entries, start, stop):
+def _mach_reloc(text, address, index, entries, start, stop, sym_table=()):
     holes, pending = [], None
     for pos, info in entries:
         symbol = info & 0xffffff
         pcrel, width, external, typ = (info >> 24) & 1, (info >> 25) & 3, (info >> 27) & 1, info >> 28
-        _check(width == 2 and not external, "external or wrong-width Mach relocation")
+        _check(width == 2, "wrong-width Mach relocation")
         if typ == 10:
-            _check(pending is None and not pcrel, "bad addend pair")
+            _check(pending is None and not pcrel and not external, "bad addend pair")
             pending = pos, _signed(symbol, 24)
             continue
-        _check(typ in (2, 3, 4) and symbol == index and pcrel == (typ != 4),
-               "unsupported Mach relocation")
+        _check(typ in (2, 3, 4) and pcrel == (typ != 4), "unsupported Mach relocation")
         addend = 0
         if pending is not None:
             _check(pending[0] == pos, "unpaired addend")
             addend = pending[1]
             pending = None
-        w = _word(text, pos)
-        if typ == 2:
-            target = pos + 4 * _signed(w & 0x3ffffff, 26)
-        elif typ == 3:
-            pages = ((w >> 29) & 3) | ((w >> 5) & 0x7ffff) << 2
-            target = ((address + pos) & ~4095) + (_signed(pages, 21) << 12) - address
+        if not (start <= pos <= stop - 4):
+            _check(0 <= pos <= len(text) - 4 and not pos % 4, "bad relocation offset")
+            continue
+        if external:
+            _check(symbol < len(sym_table), "external Mach relocation")
+            owner, sym_offset = sym_table[symbol]
+            _check(owner == index and sym_offset is not None, "external Mach relocation")
+            target = sym_offset
         else:
-            target = (((w >> 10) & 4095) << _scale(w)) - (address & 4095)
+            _check(symbol == index, "unsupported Mach relocation")
+            w = _word(text, pos)
+            if typ == 2:
+                target = pos + 4 * _signed(w & 0x3ffffff, 26)
+            elif typ == 3:
+                pages = ((w >> 29) & 3) | ((w >> 5) & 0x7ffff) << 2
+                target = ((address + pos) & ~4095) + (_signed(pages, 21) << 12) - address
+            else:
+                target = (((w >> 10) & 4095) << _scale(w)) - (address & 4095)
         holes.append(_reloc(text, start, stop, pos, typ + 2, target + addend))
     _check(pending is None, "unpaired addend")
     return holes
@@ -241,19 +250,23 @@ def _mach(data, begin, end):
     index = indices[0]
     _, _, address, _, text, entries = sections[index - 1]
     _check(not address % 4, "unaligned Mach text")
-    symbols = []
+    symbols, sym_table = [], []
     if symtab is not None:
         for key, typ, owner, _, value in struct.iter_unpack("<IBBHQ", symtab[0]):
             name = _string(symtab[1], key).removeprefix("_")
             _check(owner <= len(sections), "invalid symbol section")
+            sym_offset = None
             if typ & 0xe == 0xe:
                 _check(owner > 0, "missing symbol section")
                 base, length = sections[owner - 1][2:4]
                 _check(base <= value <= base + length, "invalid symbol value")
                 if owner == index:
-                    symbols.append((name, value - address))
+                    sym_offset = value - address
+                    symbols.append((name, sym_offset))
+            sym_table.append((owner, sym_offset))
     start, stop = _bounds(text, symbols, begin, end, ARM)
-    holes = _mach_reloc(text, address, index, struct.iter_unpack("<iI", entries), start, stop)
+    holes = _mach_reloc(text, address, index, struct.iter_unpack("<iI", entries), start, stop,
+                        sym_table)
     return ARM, text[start:stop], holes
 
 

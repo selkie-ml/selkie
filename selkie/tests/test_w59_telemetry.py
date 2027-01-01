@@ -6,13 +6,12 @@ import pytest
 
 from selkie.jit import _native, telemetry
 from selkie.jit.telemetry import TelemetryKernel
-from tools.w59 import spec
 
 
 @pytest.fixture(params=[False, True])
-def kernel(request, monkeypatch):
+def kernel(request):
     if request.param:
-        monkeypatch.setattr(_native, "load_native", spec.build_standalone_mock)
+        assert _native.load_native() is not None
     with TelemetryKernel(use_native=request.param) as k:
         assert (k._plan is not None) == request.param
         yield k

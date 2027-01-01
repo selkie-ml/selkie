@@ -14,6 +14,7 @@ REGIMES = {"clustered": (64, 6144), "dense": (64, 16384), "sparse": (128, 128)}
 CASES = {**{("dfa", r): [12, 151936] for r in REGIMES},
          ("telemetry", "toggle"): [4096], ("fused", "fixed"): [4096],
          ("sparse_dot", "csr"): [4096], ("sparse_matvec", "csr"): [32, 1024]}
+REUSE = {"dfa": 2, "telemetry": 1, "fused": 1, "sparse_dot": 160, "sparse_matvec": 160}
 BASES = {"dfa": ("table", "bitmask", "ranges"), "telemetry": ("plain", "instrumented"),
          "fused": ("unrestricted", "restricted", "fixed"),
          "sparse_dot": ("dense", "list", "packed"), "sparse_matvec": ("dense", "list", "packed")}
@@ -96,7 +97,14 @@ def host_identity():
     if target not in TARGETS:
         raise ValueError("unsupported target")
     if target == "macos_arm64":
-        features = subprocess.check_output(["sysctl", "-n", "machdep.cpu.features"], text=True)
+        features = subprocess.check_output(["sysctl", "-n", "machdep.cpu.features"], text=True).strip()
+        if not features:
+            raw = subprocess.check_output(["sysctl", "hw.optional.arm"], text=True)
+            features = " ".join(
+                line.split(":", 1)[0].removeprefix("hw.optional.arm.")
+                for line in raw.splitlines()
+                if line.endswith(": 1")
+            )
         cpu = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
     else:
         first = Path("/proc/cpuinfo").read_text().split("\n\n", 1)[0]
@@ -166,13 +174,24 @@ def _valid_case(c, available):
     return op.startswith("sparse") or c["max_abs_err"] == 0
 
 
+def _valid_stress(data, mode, measurement):
+    return (isinstance(data, dict) and data["mode"] == mode
+            and all(_number(data[k]) for k in ("p50_us", "p95_us", "max_us"))
+            and 0 <= data["p50_us"] <= data["p95_us"] <= data["max_us"]
+            and all(type(data[k]) is int and data[k] == measurement["stress_" + k] > 0
+                    for k in ("calls", "swaps", "readers")) and data["readers"] <= 62
+            and not any(data[k] for k in ("torn", "uaf", "sanitizer_errors")))
+
+
 def validate_receipt(receipt, *, target, op, shape, regime=None, features=None, compiler=None,
                      source_sha256=None, stencil_sha256=None) -> bool:
     """Validate the full receipt before accepting an individual workload."""
     try:
         r = receipt
         if (target not in TARGETS or r["target"] != target or r["schema"] != "selkie.wave59.v1"
+                or r["runtime_mode"] != "real_runtime"
                 or not re.fullmatch("[0-9a-f]{40}", r["commit"]) or not _finite(r)
+                or not re.fullmatch("[0-9a-f]{64}", r["harness_sha256"])
                 or r["verdict"] != "PASS" or r["failures"] != []):
             return False
         if source_sha256 is None or stencil_sha256 is None:
@@ -189,43 +208,84 @@ def validate_receipt(receipt, *, target, op, shape, regime=None, features=None, 
                 return False
             compiler = version if compiler is None else compiler
             features = flags if features is None else features
+        method = "map_jit" if target == "macos_arm64" else "memfd"
+        measurement = r["measurement"]
         if (not all(isinstance(h[k], str) and h[k] for k in ("os", "python", "cpu", "compiler"))
                 or not isinstance(h["flags"], list) or not h["features"] or h["compiler"] != compiler
                 or not {"-fno-fast-math", "-ffp-contract=off", "-fno-lto"}.issubset(h["flags"])
                 or h["features"] != list(features) or not h["page_size"] > 0
-                or type(p["available"]) is not bool or p["method"] not in (
-                    "mock_memfd_bench", "mock_aot", "memfd", "map_jit")
+                or type(p["available"]) is not bool
+                or p["method"] != (method if p["available"] else "none")
+                or p["page_size"] != h["page_size"] or type(p["features"]) is not int or p["features"] < 0
                 or not isinstance(p["stage"], str) or not p["stage"]
                 or (p["available"] and (p["stage"] != "EXECUTE" or p["errno"] or p["signal"]
-                                        or p["kern_return"] or p["method"] == "mock_aot"))
+                                        or p["kern_return"]))
                 or not _metrics(p, ("errno", "kern_return", "signal"))
-                or not _metrics(r["build"], ("cold_ms", "library_bytes", "probe_ms"))
-                or not _metrics(r["stress"], ("calls", "swaps", "readers", "torn", "uaf", "sanitizer_errors"))
-                or any(r["stress"][k] for k in ("torn", "uaf", "sanitizer_errors"))):
+                or not all(_number(r["build"][k]) and r["build"][k] > 0
+                           for k in ("cold_ms", "library_bytes", "probe_ms"))
+                or measurement["suite"] not in ("bench", "negative", "all")
+                or not all(type(measurement[k]) is int and measurement[k] >= minimum
+                           for k, minimum in (("warmup", 0), ("seed", 0), ("rounds", 1), ("batch", 1)))
+                or type(r["checksum"]) is not int or not r["checksum"]
+                or not _valid_stress(r["stress"], "release", measurement)):
             return False
-        for name in ("jit", "mprotect"):
-            lat = r["latency_us"][name]
-            if not _metrics(lat, ("p50", "p95", "max")) or not lat["p50"] <= lat["p95"] <= lat["max"]:
+        if any(type(measurement[k]) is not bool or measurement[k] != (k in r)
+               for k in ("sanitizers", "hardened_runtime")):
+            return False
+        if measurement["sanitizers"]:
+            if set(r["sanitizers"]) != {"asan_ubsan", "tsan"} or not all(
+                    _valid_stress(data, mode, measurement) for mode, data in r["sanitizers"].items()):
                 return False
+        if measurement["hardened_runtime"]:
+            tests = r["hardened_runtime"]
+            if (target != "macos_arm64" or tests["with_entitlement"]["method"] != 2
+                    or tests["with_entitlement"]["status"] != 0 or tests["with_entitlement"]["supported"] != 1
+                    or tests["without_entitlement"]["status"] != 1 or tests["without_entitlement"]["supported"]):
+                return False
+        if measurement["suite"] != "bench" and r["negative"] != {"forced_aot": True, "rejected": 12}:
+            return False
+        for lat, keys in ((r["latency_us"]["jit"], ("p50", "p95", "max")),
+                          (r["latency_us"]["mprotect"], ("p50", "p95", "max"))):
+            if not _metrics(lat, keys) or not lat[keys[0]] <= lat[keys[1]] <= lat[keys[2]]:
+                return False
+        if bool(r["latency_us"]["jit"]["p50"]) != p["available"]:
+            return False
         t = r["telemetry"]
         if (not _metrics(t, ("injected_hits", "observed_hits", "post_switch_increments"))
-                or not _number(t["tax_pct"]) or not t["injected_hits"]
-                or t["observed_hits"] != t["injected_hits"] or t["post_switch_increments"]):
+                or not _number(t["tax_pct"]) or t["injected_hits"] != 3
+                or t["observed_hits"] != t["injected_hits"] or t["post_switch_increments"]
+                or not _number(t["stripped_ratio"]) or t["stripped_ratio"] > 1.03
+                or not 0 <= t["meter_bytes"] <= 2048 or bool(t["meter_bytes"]) != p["available"]):
             return False
         cases = r["cases"]
-        return (len(cases) == len(CASES) and {(c["op"], c["regime"]) for c in cases} == set(CASES)
-                and all(_valid_case(c, p["available"]) for c in cases)
-                and any(c["op"] == op and c["shape"] == list(shape)
-                        and (regime is None or c["regime"] == regime) for c in cases))
-    except (KeyError, TypeError, ValueError, OverflowError, OSError, subprocess.SubprocessError,
-            AttributeError, RecursionError):
+        if len(cases) != len(CASES) or {(c["op"], c["regime"]) for c in cases} != set(CASES):
+            return False
+        for c in cases:
+            if not _valid_case(c, p["available"]):
+                return False
+            cop = c["op"]
+            enabled = p["available"] and eligible(c, target, REUSE[cop])
+            if (c["selected"] != ("jit" if enabled else "aot")
+                    or c["expected_reuse"] != REUSE[cop]
+                    or not _number(c["fresh_ns"]) or c["fresh_ns"] < 0
+                    or bool(c["fresh_ns"]) != p["available"]):
+                return False
+            if cop == "telemetry":
+                b = c["baselines_ns"]
+                if (t["stripped_ratio"] != b["stripped"] / b["plain"]
+                        or t["tax_pct"] != 100 * (b["instrumented"] / b["stripped"] - 1)):
+                    return False
+        return any(c["op"] == op and c["shape"] == list(shape)
+                   and (regime is None or c["regime"] == regime) for c in cases)
+    except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError, OSError,
+            subprocess.SubprocessError, AttributeError, RecursionError):
         return False
 
 
 @lru_cache(maxsize=4)
 def _read(path, stamp, pid):
     receipt = json.loads(Path(path).read_text())
-    if not isinstance(receipt, dict) or receipt.get("runtime_mode") == "mock_runtime_standalone":
+    if not isinstance(receipt, dict):
         return None
     if validate_receipt(receipt, target=receipt.get("target"), op="dfa", shape=(12, 151936)):
         return receipt
@@ -240,6 +300,9 @@ def certified(op, shape, reuse, regime=None):
     try:
         r = _read(path, os.stat(path).st_mtime_ns, os.getpid())
         if not r or not r["probe"]["available"] or r["probe"]["method"] not in ("memfd", "map_jit"):
+            return False
+        from .build_ext import jit_probe_all
+        if not jit_probe_all().available:
             return False
         return any(c["op"] == op and c["shape"] == list(shape)
                    and (regime is None or c["regime"] == regime)

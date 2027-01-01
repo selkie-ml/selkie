@@ -79,7 +79,9 @@ def _load(pid, path):
             return bind(c.CDLL(path))
         from .build_ext import load_native
         lib = load_native()
-        return bind(lib) if lib else None
+        # CDLL caches function objects and their argtypes. Share the loaded
+        # handle, but keep consumer types separate from build_ext's probe frame.
+        return bind(c.CDLL(lib._name, handle=lib._handle)) if lib else None
     except (ImportError, AttributeError, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return None
 
@@ -135,12 +137,17 @@ class Plan:
         self.pid = os.getpid()
         self.cond = threading.Condition()
         self.active = 0
+        self.closing = False
+        self.destroyed = False
 
     @classmethod
     def create(cls, op, *, meta=None, weights=None, params=None, jit=False):
         lib = load_native()
         if lib is None:
             return None
+        if jit and not os.getenv("SELKIE_W59_NATIVE_LIB"):
+            from .build_ext import jit_probe_all
+            jit = bool(jit_probe_all().available)
         for a, dtype in ((meta, np.uint32), (weights, np.float32), (params, np.float32)):
             if a is not None:
                 array(a, dtype=dtype)
@@ -158,7 +165,7 @@ class Plan:
             raise RuntimeError("inherited native plan")
         with self.cond:
             handle = self.handle
-            if handle is None:
+            if self.closing or self.destroyed or handle is None:
                 raise RuntimeError("closed native plan")
             self.active += 1
         try:
@@ -184,10 +191,21 @@ class Plan:
         if self.pid != os.getpid():
             return
         with self.cond:
-            handle, self.handle = self.handle, None
-            if handle is not None:
-                self.cond.wait_for(lambda: self.active == 0)
-                check(self.lib.sjb_destroy(handle))
+            if self.destroyed:
+                return
+            if self.closing:
+                self.cond.wait_for(lambda: self.destroyed)
+                return
+            self.closing = True
+            handle = self.handle
+            self.cond.wait_for(lambda: self.active == 0)
+            try:
+                if handle is not None:
+                    check(self.lib.sjb_destroy(handle))
+            finally:
+                self.handle = None
+                self.destroyed = True
+                self.cond.notify_all()
 
     def __del__(self):
         if self.handle is not None:

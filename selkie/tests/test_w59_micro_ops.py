@@ -3,14 +3,26 @@ import pytest
 
 from selkie.jit import _native, policy
 from selkie.jit.micro_ops import SparsePlan, fused_f32
-from tools.w59 import spec
 
 
 @pytest.fixture(params=[False, True])
 def native(request, monkeypatch):
-    lib = spec.build_standalone_mock() if request.param else None
-    monkeypatch.setattr(_native, "load_native", lambda: lib)
+    if request.param:
+        assert _native.load_native() is not None
+    else:
+        monkeypatch.setattr(_native, "load_native", lambda: None)
     return request.param
+
+
+def test_native_bindings_preserve_probe_signature():
+    from selkie.jit import build_ext
+
+    runtime = build_ext.load_native()
+    probe_args = runtime.sj_probe_all.argtypes
+    consumers = _native.load_native()
+    assert consumers._handle == runtime._handle
+    assert consumers.sj_probe_all is not runtime.sj_probe_all
+    assert runtime.sj_probe_all.argtypes == probe_args
 
 
 def test_fused(native):
@@ -61,8 +73,8 @@ def test_sparse(native, shape):
         plan.run(x)
 
 
-def test_invalid_offsets(monkeypatch):
-    monkeypatch.setattr(_native, "load_native", spec.build_standalone_mock)
+def test_invalid_offsets():
+    assert _native.load_native() is not None
     for m in ([4, 1, 0, 1, 4], [4, 1, 0, 2, 0], [4, 1, 1, 1, 0]):
         with pytest.raises(ValueError):
             _native.Plan.create(_native.SPARSE_DOT, meta=np.array(m, np.uint32),

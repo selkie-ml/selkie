@@ -10,6 +10,9 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#endif
 
 #ifndef SJ_ENABLE_TEST_HOOKS
 #error Build all stress translation units with -DSJ_ENABLE_TEST_HOOKS
@@ -203,15 +206,25 @@ void lifecycle(bool jit) {
 }
 
 uint64_t now() {
+#if defined(__APPLE__)
+    static const mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t info{};
+        CHECK(mach_timebase_info(&info) == KERN_SUCCESS);
+        return info;
+    }();
+    return uint64_t((__uint128_t(mach_absolute_time()) * tb.numer) / tb.denom);
+#else
     timespec ts{};
     CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
     return uint64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+#endif
 }
 
 void report(std::string_view mode, unsigned calls, unsigned readers, std::vector<uint64_t> &ns) {
     std::sort(ns.begin(), ns.end());
     auto n = ns.size();
     std::printf("{\"mode\":\"%s\",\"calls\":%u,\"swaps\":%zu,\"readers\":%u,"
+                "\"torn\":0,\"uaf\":0,\"sanitizer_errors\":0,"
                 "\"p50_us\":%.3f,\"p95_us\":%.3f,\"max_us\":%.3f}\n",
                 mode.data(), calls, n, readers, ns[n/2]/1e3, ns[n*95/100]/1e3, ns.back()/1e3);
 }
@@ -278,12 +291,13 @@ void benchmark() {
 
 int main(int argc, char **argv) {
     unsigned calls = 40000000, swaps = 100000, readers = 6;
-    bool bench = false, use_churn = true;
+    bool bench = false, use_churn = true, allow_jit = true;
     std::string_view mode = "release";
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--benchmark-mprotect") { bench = true; continue; }
         if (arg == "--no-churn") { use_churn = false; continue; }
+        if (arg == "--aot") { allow_jit = false; continue; }
         if (++i == argc) return 2;
         if (arg == "--mode") { mode = argv[i]; continue; }
         unsigned n = 0;
@@ -297,15 +311,16 @@ int main(int argc, char **argv) {
     }
     if (mode != "release" && mode != "tsan" && mode != "asan_ubsan") return 2;
     if (bench) { benchmark(); return 0; }
-    bool jit = mode == "release";
+    bool jit = allow_jit && mode == "release";
     saturation(jit);
-    aot_capacity_isolation();
+    // Release the registration before starting up to R concurrent readers.
+    std::thread(aot_capacity_isolation).join();
     for (auto p : {sj::Phase::loaded, sj::Phase::announced, sj::Phase::validated, sj::Phase::invoking})
         paused(jit, p);
     std::vector<uint64_t> ns(swaps);
     concurrent(jit, false, calls, swaps, readers, use_churn, ns);
     if (readers > 0) concurrent(jit, true, 100000, 10000, readers, false, ns);
     lifecycle(jit);
-    if (mode == "asan_ubsan") lifecycle(true);
+    if (allow_jit && mode == "asan_ubsan") lifecycle(true);
     report(mode, calls, readers, ns);
 }

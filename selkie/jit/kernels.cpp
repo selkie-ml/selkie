@@ -1,11 +1,7 @@
-#if defined(__has_include) && __has_include("abi.h")
 #include "abi.h"
-#else
-#include "../../tools/w59/mock_abi.h"
-#endif
-#if defined(__linux__) && defined(__aarch64__)
 #include "generated/linux_aarch64_stencils_gen.hpp"
-#endif
+#include "generated/linux_x86_64_stencils_gen.hpp"
+#include "generated/macos_arm64_stencils_gen.hpp"
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -130,8 +126,11 @@ static bool buffer(const void* p, size_t n) {
     return !n || (addr && !(addr % 4) && n <= (UINTPTR_MAX - addr) / 4);
 }
 
+extern int sj_check_process_valid() noexcept;
+
 int32_t sjb_create(uint32_t op, uint32_t jit, const uint32_t* m, size_t nm, const float* w,
                    size_t nw, const float* params, size_t np, SjPlan** out) try {
+    if (sj_check_process_valid() != SJ_OK) return SJ_STALE;
     if (!out || jit > 1 || nw > UINT32_MAX || !buffer(m, nm) || !buffer(w, nw) ||
         !buffer(params, np)) return SJ_INVALID;
     *out = nullptr;
@@ -150,7 +149,7 @@ int32_t sjb_create(uint32_t op, uint32_t jit, const uint32_t* m, size_t nm, cons
     pair[1] = pair[0];
     pair[1].aot = aot_instrumented;
     pair[1].invoke = metered;
-#if defined(__linux__) && defined(__aarch64__)
+#if (defined(__linux__) && defined(__aarch64__)) || defined(SJ_HAS_GENERATED_STENCILS)
     if (jit) {
         using namespace sj_generated;
         const SjStencil* images[] = {nullptr, &dfa_ranges_loop, &fused_f32_loop, &fused_f32_loop,
@@ -188,6 +187,7 @@ int32_t sjb_run(SjPlan* p, const float* x, size_t nx, const float* r, size_t nr,
             if ((x != y && overlap(x, nx, y, ny)) || (r != y && overlap(r, nr, y, ny)) ||
                 (x != r && overlap(x, nx, r, nr))) return SJ_INVALID;
             if (p->op == SJ_FUSED) {
+                if (sj_check_process_valid() != SJ_OK) return SJ_STALE;
                 aot_stripped(&a);
                 *ticket = 0;
                 return SJ_OK;
@@ -196,22 +196,29 @@ int32_t sjb_run(SjPlan* p, const float* x, size_t nx, const float* r, size_t nr,
     } else {
         if (nx != p->nx || ny != p->ny || nr || overlap(x, nx, y, ny)) return SJ_INVALID;
         a.rhs = p->weights.data();
-        if (!ny) { *ticket = 0; return SJ_OK; }
+        if (!ny) {
+            if (sj_check_process_valid() != SJ_OK) return SJ_STALE;
+            *ticket = 0;
+            return SJ_OK;
+        }
     }
     uint64_t result;
     return sj_call(p->slot, &a, &result, ticket);
 }
 
 int32_t sjb_toggle(SjPlan* p, uint32_t enabled, uint64_t* ticket) {
+    if (sj_check_process_valid() != SJ_OK) return SJ_STALE;
     if (!p || p->op != SJ_TELEMETRY || enabled > 1 || !ticket) return SJ_INVALID;
     return sj_select(p->slot, enabled, ticket);
 }
 
 int32_t sjb_drained(SjPlan* p, uint64_t ticket) {
+    if (sj_check_process_valid() != SJ_OK) return SJ_STALE;
     return p ? sj_drained(p->slot, ticket) : SJ_INVALID;
 }
 
 int32_t sjb_counts(SjPlan* p, uint64_t* calls, uint64_t* hits) {
+    if (sj_check_process_valid() != SJ_OK) return SJ_STALE;
     if (!p || p->op != SJ_TELEMETRY || !calls || !hits) return SJ_INVALID;
     *calls = p->calls.load(std::memory_order_acquire);
     *hits = p->hits.load(std::memory_order_acquire);
@@ -219,6 +226,7 @@ int32_t sjb_counts(SjPlan* p, uint64_t* calls, uint64_t* hits) {
 }
 
 int32_t sjb_destroy(SjPlan* p) {
+    if (sj_check_process_valid() != SJ_OK) return SJ_STALE;
     if (!p) return SJ_INVALID;
     int status = sj_destroy(p->slot);
     if (status == SJ_OK) delete p;

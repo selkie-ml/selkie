@@ -1,6 +1,6 @@
-// Native standalone measurement. Only the local slab executes generated code.
-// The ABI mock always dispatches AOT. All timing is in ns unless labelled.
-#include "mock_abi.h"
+// Native runtime measurement. Timing is in ns unless labelled.
+#include "../../selkie/jit/abi.h"
+#include "../../selkie/jit/stitch.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -8,7 +8,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
-#include <fstream>
+#include <memory>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -20,9 +20,14 @@
 #include <time.h>
 #include <unistd.h>
 #include <vector>
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#endif
 
-#if defined(__linux__) && defined(__aarch64__)
 #include "../../selkie/jit/generated/linux_aarch64_stencils_gen.hpp"
+#include "../../selkie/jit/generated/linux_x86_64_stencils_gen.hpp"
+#include "../../selkie/jit/generated/macos_arm64_stencils_gen.hpp"
+#if (defined(__linux__) && defined(__aarch64__)) || defined(SJ_HAS_GENERATED_STENCILS)
 using namespace sj_generated;
 #else
 constexpr SjStencil dfa_ranges_loop{}, fused_f32_loop{}, fused_f32_nan_loop{},
@@ -62,9 +67,18 @@ static void require(bool ok) {
 }
 
 static uint64_t now() {
+#if defined(__APPLE__)
+    static const mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t info{};
+        require(mach_timebase_info(&info) == KERN_SUCCESS);
+        return info;
+    }();
+    return uint64_t((__uint128_t(mach_absolute_time()) * tb.numer) / tb.denom);
+#else
     timespec t{};
     require(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
     return uint64_t(t.tv_sec)*1000000000 + t.tv_nsec;
+#endif
 }
 
 static double percentile(Times samples, double q) {
@@ -84,90 +98,60 @@ static Floats random_input(size_t n) {
     return v;
 }
 
-struct Slab {
-    char* rw = nullptr;
-    char* rx = nullptr;
-    int error = 0;
+static uint64_t invoke(SjKernel fn, const SjArgs* args) { return fn(args); }
 
-    explicit Slab(bool disabled) {
-        if (disabled) { error = ENOTSUP; return; }
-#if defined(__linux__) && defined(__aarch64__)
-        int policy = 0;
-        ifstream("/proc/sys/vm/memfd_noexec") >> policy;
-        if (policy == 2) { error = EPERM; return; }
-        int fd = memfd_create("w59", MFD_CLOEXEC);
-        if (fd < 0) { error = errno; return; }
-        if (ftruncate(fd, page) == 0) {
-            rw = static_cast<char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
-            if (rw != MAP_FAILED)
-                rx = static_cast<char*>(mmap(nullptr, page, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
-        }
-        if (!rw || rw == MAP_FAILED || rx == MAP_FAILED) {
-            error = errno;
-            rx = nullptr;
-        }
-        close(fd);
-#else
-        error = ENOTSUP;
-#endif
-    }
+static SjVariant make_variant(const SjStencil& stencil, Values values) {
+    SjVariant v{};
+    v.stencil = &stencil;
+    v.invoke = invoke;
+    copy(values.begin(), values.end(), v.values);
+    return v;
+}
 
-    ~Slab() {
-        if (rw && rw != MAP_FAILED) munmap(rw, page);
-        if (rx) munmap(rx, page);
-    }
-
-    SjKernel stitch(const SjStencil& s, const Values& v, size_t base = 0) {
-        require(rx && s.bytes && s.size >= 8 && !(s.size % 4) && s.size <= SJ_MAX_CODE_BYTES &&
-                base <= page && s.size <= page-base && !(base % 4) && s.hole_count <= SJ_MAX_HOLES &&
-                (!s.hole_count || s.holes) && s.isa == 2);
-        auto word = [&](size_t i) {
-            uint32_t w;
-            memcpy(&w, s.bytes+i, 4);
-            return w;
-        };
-        require(word(0) == 0xd503245f && word(s.size-4) == 0xd65f03c0);
-        memcpy(rw+base, s.bytes, s.size);
-        uint32_t end = 4;
-        for (size_t i = 0; i < s.hole_count; ++i) {
-            const auto& h = s.holes[i];
-            require(h.kind == SJ_A64_MOV32 && h.value_index < v.size() && !h.addend &&
-                    h.offset >= end && !(h.offset % 4) && h.offset <= s.size-8);
-            uint32_t lo = word(h.offset), hi = word(h.offset+4), x = v[h.value_index];
-            require((lo & ~31u) == (0x528b2000u | (h.value_index << 5)) &&
-                    hi == (0x72b62b20u | (lo & 31)) && (lo & 31) != 31);
-            lo = (lo & ~0x1fffe0u) | ((x & 65535) << 5);
-            hi = (hi & ~0x1fffe0u) | ((x >> 16) << 5);
-            memcpy(rw+base+h.offset, &lo, 4);
-            memcpy(rw+base+h.offset+4, &hi, 4);
-            end = h.offset+8;
-        }
-        __builtin___clear_cache(rw+base, rw+base+s.size);
-        __builtin___clear_cache(rx+base, rx+base+s.size);
-#if defined(__aarch64__)
-        asm volatile("isb" ::: "memory");
-#endif
-        return reinterpret_cast<SjKernel>(rx+base);
+struct Release {
+    void operator()(SjSlot* slot) const {
+        if (sj_destroy(slot) != SJ_OK) terminate();
     }
 };
+using Slot = unique_ptr<SjSlot, Release>;
+
+static Slot create(const SjVariant* pair = nullptr) {
+    SjSlot* slot = nullptr;
+    int rc = sj_create(SJ_ABI_VERSION, sizeof(SjVariant), pair, pair ? 2 : 0, &slot);
+    if (rc == SJ_CAPACITY) throw runtime_error("JIT slot capacity exhausted");
+    require(rc == SJ_OK);
+    return Slot(slot);
+}
+
+static uint64_t call(const Slot& slot, const SjArgs* args) {
+    uint64_t result, ticket;
+    require(sj_call(slot.get(), args, &result, &ticket) == SJ_OK);
+    return result;
+}
+
+static double publish(const Slot& slot, const SjVariant& v) {
+    uint64_t ticket;
+    auto start = now();
+    int rc = sj_publish(slot.get(), &v, &ticket);
+    auto elapsed = now()-start;
+    if (rc == SJ_CAPACITY) throw runtime_error("JIT arena capacity exhausted");
+    require(rc == SJ_OK);
+    return elapsed;
+}
 
 struct Image {
-    SjKernel fn = nullptr;
+    Slot slot;
     unsigned bytes = 0;
     double emit = 0, fresh = 0;
 
-    Image(Slab& slab, const SjStencil& s, Values values, size_t offset = 0) {
-        if (!slab.rx) return;
+    Image(bool jit, const SjStencil& s, Values values) {
+        if (!jit) return;
+        slot = create();
+        auto v = make_variant(s, values);
         bytes = s.size;
-        auto start = now();
-        fn = slab.stitch(s, values, offset);
-        fresh = now()-start;
+        fresh = publish(slot, v);
         Times samples;
-        for (int i = 0; i < rounds; ++i) {
-            start = now();
-            fn = slab.stitch(s, values, offset);
-            samples.push_back(now()-start);
-        }
+        for (int i = 0; i < rounds; ++i) samples.push_back(publish(slot, v));
         emit = percentile(samples, .5);
     }
 };
@@ -233,7 +217,7 @@ struct Trial {
     void report(string op, string regime, string shape, const Image& image, double pack = 0) {
         if (!first_case) cout << ',';
         first_case = false;
-        double jit = image.fn ? get("jit").median() : 0;
+        double jit = image.slot ? get("jit").median() : 0;
         cout << "{\"op\":\"" << op << "\",\"regime\":\"" << regime << "\",\"shape\":" << shape
              << ",\"code_bytes\":" << image.bytes << ",\"emit_ns\":" << image.emit
              << ",\"fresh_ns\":" << image.fresh << ",\"setup_ns\":" << pack + image.emit
@@ -275,7 +259,7 @@ struct Trial {
     }
 };
 
-static void dfa(Slab& slab, string regime, unsigned count, unsigned span) {
+static void dfa(bool jit, string regime, unsigned count, unsigned span) {
     auto x = random_input(V);
     Floats y(count*span), ref;
     Words classes(V), meta, bits;
@@ -287,7 +271,7 @@ static void dfa(Slab& slab, string regime, unsigned count, unsigned span) {
             fill_n(table.begin()+lo, span, (state+1)%12);
         }
     }
-    Image image(slab, dfa_ranges_loop, {count, span});
+    Image image(jit, dfa_ranges_loop, {count, span});
     Trial trial{y};
     Times pack, mask;
     unsigned state = 0;
@@ -300,7 +284,7 @@ static void dfa(Slab& slab, string regime, unsigned count, unsigned span) {
     SjArgs b = a;
     trial.entries = {{"table", interpreter}, {"bitmask", [&]{ aot_dfa_bitmask(&b); }},
                      {"ranges", [&]{ aot_dfa_ranges(&a); }}};
-    if (image.fn) trial.entries.push_back({"jit", [&]{ image.fn(&a); }});
+    if (image.slot) trial.entries.push_back({"jit", [&]{ call(image.slot, &a); }});
     for (; state < 12; ++state) {
         auto start = now();
         meta = {V, count};
@@ -334,43 +318,56 @@ static Values constants() {
     return bit_cast<Values>(params);
 }
 
-static void check_patches(Slab& slab) {
-    if (!slab.rx) return;
+static void check_patches(bool jit) {
+    if (!jit) return;
     // Exercise the vector tail, distinct patched coefficients and unequal spans.
     float p[] = {-.625f, .75f, -.75f, .875f};
     float x[] = {1, 2, 3, 4, 5, 6, 7}, r[] = {0, -1, .3f, .5f, 1, 2, 3};
     float y[7]{}, ref[7]{};
     SjArgs a{x, r, y, nullptr, p, nullptr, 7, 0};
     aot_fused_restricted(x, r, ref, 7, p);
-    for (auto* s : {&fused_f32_loop, &fused_f32_nan_loop}) {
-        auto f = slab.stitch(*s, bit_cast<Values>(p));
+    SjVariant pair[] = {make_variant(fused_f32_loop, bit_cast<Values>(p)),
+                        make_variant(fused_f32_nan_loop, bit_cast<Values>(p))};
+    auto fixed = create(pair);
+    uint64_t ticket;
+    for (unsigned i = 0; i < 2; ++i) {
+        require(sj_select(fixed.get(), i, &ticket) == SJ_OK);
         fill_n(y, 7, NAN);
-        require(f(&a) == 0 && !memcmp(ref, y, sizeof(y)));
+        require(call(fixed, &a) == 0 && !memcmp(ref, y, sizeof(y)));
     }
+    x[1] = NAN;
+    r[2] = -INFINITY;
+    x[5] = r[5] = INFINITY;
+    require(call(fixed, &a) == 3);
+    require(sj_select(fixed.get(), 0, &ticket) == SJ_OK);
+    require(sj_drained(fixed.get(), ticket) == SJ_OK && call(fixed, &a) == 0);
+    x[1] = 2;
+    x[5] = 6;
     uint32_t ranges[] = {7, 2, 0, 1, 3, 7};
     a.meta = ranges;
-    auto f = slab.stitch(dfa_ranges_loop, {2, 0});
-    require(f(&a) == 5 && y[0] == x[0] && !memcmp(y+1, x+3, 4*sizeof(float)));
+    auto slot = create();
+    publish(slot, make_variant(dfa_ranges_loop, {2, 0}));
+    require(call(slot, &a) == 5 && y[0] == x[0] && !memcmp(y+1, x+3, 4*sizeof(float)));
 }
 
-static void fused(Slab& slab) {
+static void fused(bool jit) {
     auto x = random_input(N), r = random_input(N);
     Floats y(N), ref(N);
     SjArgs a{x.data(), r.data(), y.data(), nullptr, params, nullptr, N, 0};
-    Image image(slab, fused_f32_loop, constants());
+    Image image(jit, fused_f32_loop, constants());
     aot_fused_restricted_fixed(x.data(), r.data(), ref.data(), N);
     Trial t{y};
     t.entries = {
         {"unrestricted", [&]{ aot_fused_unrestricted(a.x, a.rhs, a.out, N, params); }},
         {"restricted", [&]{ aot_fused_restricted(a.x, a.rhs, a.out, N, params); }},
         {"fixed", [&]{ aot_fused_restricted_fixed(a.x, a.rhs, a.out, N); }}};
-    if (image.fn) t.entries.push_back({"jit", [&]{ image.fn(&a); }});
+    if (image.slot) t.entries.push_back({"jit", [&]{ call(image.slot, &a); }});
     t.verify(ref);
     t.measure();
     t.report("fused", "fixed", "[4096]", image);
 }
 
-static void sparse(Slab& slab, bool dot) {
+static void sparse(bool jit, bool dot) {
     unsigned n = dot ? N : 1024, rows = dot ? 1 : 32;
     auto x = random_input(n), w = random_input(n*rows);
     for (float& f : w) f = rng()%10 ? 0.f : f/sqrtf(float(n));
@@ -395,7 +392,7 @@ static void sparse(Slab& slab, bool dot) {
         setup.push_back(now()-start);
     }
     double pack = percentile(setup, .5);
-    Image image(slab, dot ? sparse_dot_loop : sparse_matvec_loop,
+    Image image(jit, dot ? sparse_dot_loop : sparse_matvec_loop,
                 {dot ? uint32_t(packed.size()) : rows});
     SjArgs a{x.data(), packed.data(), y.data(), m.data(), nullptr, nullptr, n, rows};
     Trial t{y};
@@ -406,7 +403,7 @@ static void sparse(Slab& slab, bool dot) {
         }},
         {"list", [&]{ (dot ? aot_sparse_list_dot : aot_sparse_list_matvec)(&a); }, pack},
         {"packed", [&]{ (dot ? aot_sparse_packed_dot : aot_sparse_packed_matvec)(&a); }, pack}};
-    if (image.fn) t.entries.push_back({"jit", [&]{ image.fn(&a); }});
+    if (image.slot) t.entries.push_back({"jit", [&]{ call(image.slot, &a); }});
     for (auto& e : t.entries) {
         fill(y.begin(), y.end(), NAN);
         e.call();
@@ -422,13 +419,16 @@ static void sparse(Slab& slab, bool dot) {
     t.report(dot ? "sparse_dot" : "sparse_matvec", "csr", dot ? "[4096]" : "[32,1024]", image, pack);
 }
 
-static void telemetry(Slab& slab) {
+static void telemetry(bool jit) {
     auto x = random_input(N), r = random_input(N);
     Floats y(N);
-    SjPlan* plan = nullptr;
-    require(sjb_create(SJ_TELEMETRY, 0, nullptr, 0, nullptr, 0, nullptr, 0, &plan) == SJ_OK);
-    Image plain(slab, fused_f32_loop, constants());
-    Image meter(slab, fused_f32_nan_loop, constants(), SJ_MAX_CODE_BYTES);
+    Image plain(jit, fused_f32_loop, constants());
+    Image meter(jit, fused_f32_nan_loop, constants());
+    // Time the AOT toggle against an unmetered AOT slot. Exercise the
+    // selected native pair for hit counts and concurrent switches.
+    SjPlan *plan = nullptr, *aot = nullptr;
+    require(sjb_create(SJ_TELEMETRY, jit, nullptr, 0, nullptr, 0, nullptr, 0, &plan) == SJ_OK);
+    require(sjb_create(SJ_TELEMETRY, 0, nullptr, 0, nullptr, 0, nullptr, 0, &aot) == SJ_OK);
     SjArgs a{x.data(), r.data(), y.data(), nullptr, params, nullptr, N, 0};
     uint64_t ticket, calls, hits;
     auto toggle = [&](bool enabled) { require(sjb_toggle(plan, enabled, &ticket) == SJ_OK); };
@@ -446,19 +446,27 @@ static void telemetry(Slab& slab) {
     run();
     counts();
     uint64_t observed = hits;
-    if (meter.fn) require(meter.fn(&a) == 3 && plain.fn(&a) == 0);
+    if (meter.slot) require(call(meter.slot, &a) == 3 && call(plain.slot, &a) == 0);
     Trial t{y};
-    t.entries = {{"plain", [&]{ aot_stripped(&a); }},
-                 {"stripped", run, 0, [&]{ toggle(false); }},
-                 {"instrumented", run, 0, [&]{ toggle(true); }}};
-    if (plain.fn) {
-        t.entries.push_back({"jit", [&]{ plain.fn(&a); }});
-        t.entries.push_back({"stitched_meter", [&]{ meter.fn(&a); }});
+    // Charge both paths for the same reader registration and dispatch boundary.
+    auto baseline = create();
+    SjVariant unmetered{};
+    unmetered.aot = aot_stripped;
+    unmetered.invoke = invoke;
+    publish(baseline, unmetered);
+    auto run_aot = [&] { require(sjb_run(aot, a.x, N, a.rhs, N, a.out, N, &ticket) == SJ_OK); };
+    t.entries = {{"plain", [&]{ call(baseline, &a); }},
+                 {"stripped", run_aot, 0, [&]{ require(sjb_toggle(aot, 0, &ticket) == SJ_OK); }},
+                 {"instrumented", run_aot, 0, [&]{ require(sjb_toggle(aot, 1, &ticket) == SJ_OK); }}};
+    if (plain.slot) {
+        t.entries.push_back({"jit", [&]{ call(plain.slot, &a); }});
+        t.entries.push_back({"stitched_meter", [&]{ call(meter.slot, &a); }});
     }
     t.verify(ref);
     x[1] = x[7] = r[7] = r[19] = 0;
     t.verify([&]{ aot_stripped(&a); return y; }());
     t.measure();
+    require(sjb_destroy(aot) == SJ_OK);
     t.report("telemetry", "toggle", "[4096]", plain);
     double tax = 100*(t.get("instrumented").median()/t.get("stripped").median()-1);
 
@@ -499,7 +507,31 @@ static void telemetry(Slab& slab) {
          << ",\"uaf\":0,\"sanitizer_errors\":0}";
 }
 
+static void negative_stitch() {
+    uint8_t scratch[SJ_MAX_CODE_BYTES]{};
+    uint64_t values[SJ_MAX_VALUES]{};
+    auto bad = fused_f32_loop;
+    bad.size = SJ_MAX_CODE_BYTES + 1;
+    require(sj::stitch(bad, values, scratch, 4096) == SJ_INVALID);
+    bad = fused_f32_loop;
+    bad.bytes = scratch;  // Missing landing pad.
+    require(sj::stitch(bad, values, scratch, 4096) == SJ_INVALID);
+    bad = fused_f32_loop;
+    SjHole hole{bad.size, SJ_A64_BRANCH26, 0, bad.size};
+    bad.flags |= SJ_FLAG_LOCAL_RELOCS;
+    bad.holes = &hole;
+    bad.hole_count = 1;
+    require(sj::stitch(bad, values, scratch, 4096) == SJ_INVALID);
+}
+
+[[noreturn]] void sj_run_probe_trial_fd(int fd) noexcept;
+
 int main(int argc, char** argv) try {
+    if (argc == 3 && string(argv[1]) == "--sj-probe-trial") sj_run_probe_trial_fd(stoi(argv[2]));
+    if (argc == 2 && string(argv[1]) == "--negative-stitch") {
+        negative_stitch();
+        return 0;
+    }
     require(argc == 1 || argc == 5 || (argc == 6 && string(argv[5]) == "--aot"));
     rng.seed(argc == 1 ? 59003 : stoul(argv[1]));
     if (argc > 1) {
@@ -511,46 +543,56 @@ int main(int argc, char** argv) try {
     page = sysconf(_SC_PAGESIZE);
     require(page >= 4096);
     auto start = now();
-    Slab slab(argc == 6);
-    if (slab.rx) {
-        // BTI C, MOV W0,#42, RET. Local measurement only.
-        constexpr uint32_t trial[] = {0xd503245f, 0x52800540, 0xd65f03c0};
-        SjStencil test{reinterpret_cast<const uint8_t*>(trial), nullptr, sizeof(trial), 0, 2, 0};
-        require(slab.stitch(test, {})(nullptr) == 42);
+    SjProbe p{};
+    bool jit = false;
+    if (argc == 6) {
+        p.page_size = page;
+        p.error_no = ENOTSUP;
+    } else {
+        int status = sj_probe_all(&p);
+        require(status == SJ_OK || status == SJ_UNAVAILABLE);
+        jit = status == SJ_OK && p.supported;
     }
     auto probe = now()-start;
-    check_patches(slab);
+    check_patches(jit);
     Times pub, protect;
     void* mapping = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
     require(mapping != MAP_FAILED);
-    for (int i = 0; i < rounds; ++i) {
-        if (slab.rx) {
+    {
+        auto slot = create();
+        auto v = make_variant(fused_f32_loop, constants());
+        if (jit) for (int i = 0; i < max(2, warmup); ++i) publish(slot, v);
+        for (int i = 0; i < max(rounds, 200); ++i) {
+            if (jit) pub.push_back(publish(slot, v));
             start = now();
-            slab.stitch(fused_f32_loop, constants());
-            pub.push_back(now()-start);
+            require(mprotect(mapping, page, PROT_READ) == 0);
+            require(mprotect(mapping, page, PROT_READ | PROT_WRITE) == 0);
+            protect.push_back(now()-start);
         }
-        start = now();
-        require(mprotect(mapping, page, PROT_READ) == 0);
-        require(mprotect(mapping, page, PROT_READ | PROT_WRITE) == 0);
-        protect.push_back(now()-start);
     }
-    munmap(mapping, page);
-    cout << setprecision(17) << "{\"runtime_mode\":\"mock_runtime_standalone\",\"probe\":{\"method\":\""
-         << (slab.rx ? "mock_memfd_bench" : "mock_aot") << "\",\"available\":"
-         << (slab.rx ? "true" : "false") << ",\"errno\":" << slab.error
-         << ",\"kern_return\":0,\"signal\":0,\"stage\":\"" << (slab.rx ? "EXECUTE" : "UNAVAILABLE")
-         << "\"},\"probe_ms\":" << probe/1e6 << ",\"latency_us\":{\"jit\":";
+    require(munmap(mapping, page) == 0);
+    constexpr const char* stages[] = {"NONE", "BUILD", "LOAD", "CREATE", "TRUNCATE", "MAP_RW",
+                                     "MAP_RX", "WRITE", "ICACHE", "EXECUTE", "PROTOCOL", "TIMEOUT"};
+    require(p.stage >= SJ_STAGE_NONE && p.stage <= SJ_STAGE_TIMEOUT);
+    const char* method = !jit ? "none" : p.method == SJ_METHOD_MEMFD ? "memfd" :
+                         p.method == SJ_METHOD_MAP_JIT ? "map_jit" : "none";
+    cout << setprecision(17) << "{\"runtime_mode\":\"real_runtime\",\"probe\":{\"method\":\""
+         << method << "\",\"available\":" << (jit ? "true" : "false") << ",\"errno\":" << p.error_no
+         << ",\"kern_return\":" << p.kern_return << ",\"signal\":" << p.signal_no
+         << ",\"stage\":\"" << (jit ? "EXECUTE" : stages[p.stage]) << "\",\"page_size\":" << p.page_size
+         << ",\"features\":" << p.features << "},\"probe_ms\":" << probe/1e6
+         << ",\"latency_us\":{\"jit\":";
     latency(pub);
     cout << ",\"mprotect\":";
     latency(protect);
     cout << "},\"cases\":[";
-    dfa(slab, "clustered", 64, 96);
-    dfa(slab, "dense", 64, 256);
-    dfa(slab, "sparse", 128, 1);
-    fused(slab);
-    sparse(slab, true);
-    sparse(slab, false);
-    telemetry(slab);
+    dfa(jit, "clustered", 64, 96);
+    dfa(jit, "dense", 64, 256);
+    dfa(jit, "sparse", 128, 1);
+    fused(jit);
+    sparse(jit, true);
+    sparse(jit, false);
+    telemetry(jit);
     cout << ",\"checksum\":" << checksum << "}\n";
     return 0;
 } catch (const exception& e) {

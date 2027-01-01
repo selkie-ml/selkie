@@ -7,14 +7,15 @@ from selkie.jit import _native
 from selkie.jit.dfa_filter import DfaFilter
 from selkie.serve.dfa_sampling import sample_dfa_token
 from selkie.serve.engine import sample_next_token
-from tools.w59 import spec
 
 
 @pytest.mark.parametrize("ranges,span", [(64, 96), (64, 256), (128, 1)])
 @pytest.mark.parametrize("native", [False, True])
 def test_full_table(ranges, span, native, monkeypatch):
-    lib = spec.build_standalone_mock() if native else None
-    monkeypatch.setattr(_native, "load_native", lambda: lib)
+    if native:
+        assert _native.load_native() is not None
+    else:
+        monkeypatch.setattr(_native, "load_native", lambda: None)
     v = 151936
     t = np.full((12, v), -1, np.int32)
     tokens = np.arange(v, dtype=np.uint32)
@@ -85,16 +86,16 @@ def test_invalid_inputs():
             g.legal_ids(1)
 
 
-def test_native_rejects_bad_ranges(monkeypatch):
-    monkeypatch.setattr(_native, "load_native", spec.build_standalone_mock)
+def test_native_rejects_bad_ranges():
+    assert _native.load_native() is not None
     for meta in ([4, 1, 0, 5], [4, 1, 2, 1], [4, 2, 0, 3, 1, 4], [4, 1]):
         with pytest.raises(ValueError):
             _native.Plan.create(_native.DFA, meta=np.array(meta, np.uint32))
     assert not {"torch", "mlx", "jax"}.intersection(sys.modules)
 
 
-def test_fragmented_native_and_borrowed_table(monkeypatch):
-    monkeypatch.setattr(_native, "load_native", spec.build_standalone_mock)
+def test_fragmented_native_and_borrowed_table():
+    assert _native.load_native() is not None
     t = np.array([[0, -1]], np.int32)
     classes = np.arange(101, dtype=np.uint8) % 2
     x = np.arange(101, dtype=np.float32)

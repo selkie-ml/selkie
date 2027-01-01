@@ -1,4 +1,4 @@
-"""Ownership, standalone receipts and static wheel contents."""
+"""Ownership, integrated receipts and static wheel contents."""
 import argparse
 import json
 from pathlib import Path
@@ -19,7 +19,8 @@ A = (paths("selkie/jit/", "__init__.py abi.h build_ext.py arena.hpp slot.hpp sti
 HEADERS = {f"selkie/jit/generated/{target}_stencils_gen.hpp" for target in spec.TARGETS}
 B = (paths("selkie/jit/", "_native.py policy.py dfa_filter.py telemetry.py micro_ops.py kernels.cpp aot.cpp")
      | HEADERS | {"selkie/serve/dfa_sampling.py"}
-     | paths("tools/w59/", "mock_abi.h mock_runtime.cpp stencils.cpp spec.py regen.py bench.cpp cert.py check.py")
+     | paths("tools/w59/", "mock_abi.h mock_runtime.cpp stencils.cpp spec.py regen.py bench.cpp cert.py check.py "
+                           "stencils_x86_64.cpp stencils_macos_arm64.cpp")
      | paths("selkie/tests/", "test_w59_dfa_filter.py test_w59_telemetry.py test_w59_micro_ops.py test_w59_cert.py"))
 
 

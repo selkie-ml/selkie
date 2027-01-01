@@ -25,33 +25,52 @@ constexpr uint64_t pack(unsigned id, uint64_t gen, unsigned index) {
 
 struct alignas(64) Reader {
     std::atomic<uint64_t> live{0};
-    std::atomic<bool> claimed{false};
+    // Low bit 1 = busy (non-stealable), 0 = free (0) or idle-cached (owner << 1).
+    std::atomic<uint64_t> state{0};
     // Covers the interval before announcement, including an empty slot.
     std::atomic<const void *> calling{nullptr};
 };
 struct Registry { Reader readers[R]; };
 inline constinit Registry registry;
+inline constinit std::atomic<uint64_t> next_reader_id{1};
 static_assert(std::is_trivially_destructible_v<Registry>);
 
 struct Registration {
     Reader *reader = nullptr;
+    uint64_t my_id = 0;
     bool active = false;
     bool claim() noexcept {
-        if (reader) return true;
+        if (!my_id) my_id = next_reader_id.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t busy = (my_id << 1) | 1u;
+        const uint64_t idle = my_id << 1;
+        if (reader) {
+            uint64_t expected = idle;
+            if (reader->state.compare_exchange_strong(expected, busy, std::memory_order_acq_rel))
+                return true;
+            reader = nullptr;
+        }
         for (auto &r : registry.readers) {
-            bool free = false;
-            if (r.claimed.compare_exchange_strong(free, true, std::memory_order_acq_rel)) {
+            uint64_t expected = 0;
+            if (r.state.compare_exchange_strong(expected, busy, std::memory_order_acq_rel)) {
                 reader = &r;
                 return true;
+            }
+        }
+        for (auto &r : registry.readers) {
+            uint64_t expected = r.state.load(std::memory_order_acquire);
+            while ((expected & 1u) == 0) {
+                if (r.state.compare_exchange_weak(expected, busy, std::memory_order_acq_rel)) {
+                    reader = &r;
+                    return true;
+                }
             }
         }
         return false;
     }
     ~Registration() {
         if (reader) {
-            reader->live.store(0);
-            reader->calling.store(nullptr);
-            reader->claimed.store(false, std::memory_order_release);
+            uint64_t expected = my_id << 1;
+            reader->state.compare_exchange_strong(expected, 0, std::memory_order_release);
         }
     }
 };
@@ -61,7 +80,8 @@ struct PinGuard {
     Registration &reg;
     ~PinGuard() {
         reg.reader->live.store(0);
-        reg.reader->calling.store(nullptr, std::memory_order_release);
+        reg.reader->calling.store(nullptr);
+        reg.reader->state.store(reg.my_id << 1, std::memory_order_release);
         reg.active = false;
     }
 };
