@@ -12,7 +12,7 @@ import pytest
 from selkie.serve.engine import EchoServeEngine, LogitsEngine
 from selkie.serve.quality_sanity import (
     CallableLogitsTarget, EngineTarget, OpenAIHTTPTarget, QualitySanityConfig,
-    _format_prompt, _haystack, _is_instruct, _main,
+    _format_prompt, _haystack, _is_instruct, _isolation, _isolation_prompt, _main,
     build_reference_receipt, dumps_receipt, format_footer, run_quality_sanity,
 )
 from selkie.tests._http_helpers import running
@@ -444,15 +444,30 @@ def test_isolation_drift(logit, expected, extreme):
     assert r["summary"]["batch_leak_count"] == 0
 
 
-@pytest.mark.parametrize("fault", [None, "ragged", "full"])
-def test_native_isolation_matches_length_buckets(fault):
-    from selkie.serve.quality_sanity import _isolation
+def test_isolation_prompts():
+    tag = "K27108F"
+    prompts = [_isolation_prompt(i, tag, shared=False, instruct=True) for i in range(4)]
+    assert len({p.split()[0] for p in prompts}) == 4
+    for i, prompt in enumerate(prompts):
+        assert "Spell" not in prompt
+        assert prompt.endswith(f" {i}. Repeat only this identifier: {tag}")
+        assert _isolation_prompt(i, tag, shared=True, instruct=True) == (
+            f"Shared notebook entry. Repeat only this identifier: {tag}")
+        label = ("Label", "Tag", "Code", "ID")[i]
+        assert _isolation_prompt(i, tag, shared=False, instruct=False) == (
+            f"{label} {i}: {tag}\nRepeat label: ")
+        assert _isolation_prompt(i, tag, shared=True, instruct=False) == (
+            f"Shared notebook entry.\nLabel: {tag}\nRepeat label: ")
 
+
+@pytest.mark.parametrize("instruct", [False, True])
+@pytest.mark.parametrize("fault", [None, "ragged", "full"])
+def test_native_isolation_matches_length_buckets(fault, instruct):
     calls = []
     original_sibling = {}
 
     def grouped(prompts):
-        calls.append([bytes(p) for p in prompts])
+        calls.append([tuple(p) for p in prompts])
         lengths = list(map(len, prompts))
         ragged = len(set(lengths)) > 1
         values = np.stack([_vector(65) for _ in prompts])
@@ -461,7 +476,7 @@ def test_native_isolation_matches_length_buckets(fault):
             if lengths.count(length) > 1:
                 values[i, 0] = 2 + np.log2(lengths.count(length))
         if fault == "ragged" and ragged:
-            sibling = bytes(prompts[3])
+            sibling = tuple(prompts[3])
             if original_sibling.setdefault(len(prompts), sibling) == sibling:
                 values[0, 0] = 8
         if fault == "full" and not ragged and prompts[0] != prompts[1]:
@@ -469,7 +484,8 @@ def test_native_isolation_matches_length_buckets(fault):
         return values
 
     target = CallableLogitsTarget(lambda ids: _vector(65), vocab_size=259, batch_logits_fn=grouped)
-    result = _isolation(target, QualitySanityConfig(batch_isolation_max_new_tokens=1))
+    cfg = QualitySanityConfig(is_instruct=instruct, batch_isolation_max_new_tokens=1)
+    result = _isolation(target, cfg)
     assert result["passed"] is (fault is None)
     assert result["solo_vs_batched_kl_mbpb"] > 1
     assert (result["sibling_kl_leak_count"] > 0) == bool(fault)
@@ -485,7 +501,7 @@ def test_native_isolation_matches_length_buckets(fault):
             assert (case["ragged_sibling_kl_mbpb"] > .05) == (fault == "ragged")
         distinct, ident = calls.pop(0), calls.pop(0)
         assert len(set(map(len, distinct + ident))) == 1
-        assert len(set(map(tuple, distinct))) == case["batch"]
+        assert len(set(distinct)) == case["batch"]
         assert ident == [distinct[i]] * len(ident)
         assert (case["same_input_vs_distinct_siblings_kl_mbpb"] > .05) == (fault == "full")
     assert not calls
@@ -497,6 +513,27 @@ def test_isolation_near_tie():
     assert result["ids_mismatch_count"] == 40 and result["sibling_leak_count"] == 0
     assert result["same_input_vs_distinct_siblings_kl_mbpb"] == 0.0
     assert 0 < result["solo_vs_batched_kl_mbpb"] < .5
+
+
+def test_isolation_near_tie_missing_batched_tag():
+    model = Callback()
+
+    def logits(ids, batched=False):
+        values = model.single(ids)
+        # Solo completes the tag, but every batched row stops after the initial K.
+        if ids[-1] == ord("K"):
+            values[256] = 10.01 if batched else 9.99
+        return values
+
+    target = CallableLogitsTarget(logits, vocab_size=259, eos_token_ids=(256,),
+                                  batch_logits_fn=lambda prompts: np.stack(
+                                      [logits(ids, batched=True) for ids in prompts]))
+    result = _isolation(target, QualitySanityConfig())
+    assert not result["passed"]
+    assert result["ids_mismatch_count"] == 40
+    assert 0 < result["solo_vs_batched_kl_mbpb"] < .5
+    assert result["sibling_leak_count"] == result["nonfinite_count"] == 0
+    assert result["wipe_passed"]
 
 
 @pytest.mark.parametrize("fault,leaks", [("tie", 0), ("wipe", 4), ("shared", 2)])
