@@ -2,20 +2,38 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
 import sys
+import time
 
 import numpy as np
 
 from selkie.serve.engine import BackendChecks, BackendUnavailableError, LogitsEngine
-from selkie.serve.hf_loader import BackendCapability, LoadedHFModel, adapter_options, capability, load_hf_model
+from selkie.serve.hf_loader import (
+    BackendCapability, LoadedHFModel, adapter_options, capability, load_hf_model, normalize_quant,
+)
 
 from . import _require_platform
 
 
+_FAMILIES = {"llama", "qwen3", "qwen3_moe", "deepseek_v3", "gemma3_text", "mamba2"}
+_FORMATS = {"bf16", "q4_g64"}
+_NOTES = "Single TPU, BF16 or runtime affine Q4, BF16/E5M2 attention or recurrent SSD."
+
+
 def supports_hf_family(family_name: str, quant_format: str = "bf16") -> BackendCapability:
-    formats = {"bf16", "q4_g64"} if family_name in ("llama", "qwen3", "qwen3_moe") else None
-    return capability("tpu_pallas", family_name, quant_format, formats,
-                      "Single TPU, full attention, BF16 KV. Affine Q4 expands at load time.")
+    quant = normalize_quant(quant_format)
+    if family_name == "mamba2" and quant not in _FORMATS:
+        return BackendCapability(False, "tpu_pallas", family_name, quant,
+            reason=f"Missing {quant} SSD weight reader or projection.",
+            hint="Try cpu_sme with this checkpoint. tpu_pallas accepts bf16, q4_g64 for mamba2.",
+            missing_ops=("SSD",), notes=_NOTES)
+    return capability("tpu_pallas", family_name, quant, _FORMATS if family_name in _FAMILIES else None, _NOTES)
+
+
+def supports_runtime_quant(family_name: str, quant_format: str) -> BackendCapability:
+    return capability("tpu_pallas", family_name, quant_format,
+                      {"q4_g64"} if family_name in _FAMILIES else None, _NOTES)
 
 
 def _device():
@@ -41,16 +59,38 @@ def available():
 
 def validate_checkpoint(raw, names, source, quant):
     from selkie.serve.hf_loader import normalized_text_config, require_full_attention
-    require_full_attention(normalized_text_config(raw))
-    if source != quant:
-        raise ValueError("TPU serving requires a matching checkpoint codec")
+    from selkie.frontend.hf_configs import parse_hf_config
+
+    text = normalized_text_config(raw)
+    mt = text.get("model_type")
+    if source != quant and (source, quant) != ("bf16", "q4_g64"):
+        raise ValueError("TPU serving requires a matching checkpoint codec or BF16->q4_g64 runtime packing")
+    if quant not in _FORMATS or mt not in _FAMILIES | {"deepseek_v2"}:
+        raise ValueError(f"Unsupported TPU checkpoint {mt} ({quant})")
+    if mt in ("llama", "qwen3", "qwen3_moe"):
+        require_full_attention(text)
+        return
+    # Reuse frontend geometry, routing, time-step and rotary validation, including HF defaults.
+    p = parse_hf_config(text).params
+    if mt == "mamba2":
+        if p["use_bias"]:
+            raise ValueError("Mamba-2 use_bias is unsupported")
+        return
+    if p["attention_bias"] or p.get("mlp_bias"):
+        raise ValueError("Projection biases are unsupported")
+    if mt == "gemma3_text":
+        if any(text.get(k, "gelu_pytorch_tanh") not in ("gelu_pytorch_tanh", "gelu", "geglu")
+               for k in ("hidden_act", "hidden_activation")):
+            raise ValueError("Expected Gemma GELU activation")
+    elif any(text.get(k, "silu") != "silu" for k in ("hidden_act", "hidden_activation")):
+        raise ValueError("Expected SiLU activation")
 
 
 def accepts_checkpoint(directory, raw, source, quant):
     try:
         validate_checkpoint(raw, (), source, quant)
         return True
-    except ValueError:
+    except (ValueError, KeyError, TypeError):
         return False
 
 
@@ -67,7 +107,7 @@ def _dense_schedules(weights, *, profile, calibration):
                          "float32", "ordered", ("tpu_pipeline",))
     candidates = (legacy, *dma)
     result = {}
-    for n, k in sorted({w.shape for w in weights.values() if w.ndim == 2}):
+    for n, k in sorted({w.shape for w in weights.values() if getattr(w, "ndim", None) == 2}):
         if min(n, k) < 256 or n % 256 or k % 256:
             continue
         best = select_tpu_schedule(candidates, profile=profile, calibration=calibration,
@@ -77,123 +117,177 @@ def _dense_schedules(weights, *, profile, calibration):
     return result
 
 
-def _make_step(config, *, schedules=None):
-    import jax
-    import jax.numpy as jnp
-    from selkie.frontend.hf_coreir import _frequencies
-    from .dma_dense import build_dma_dense
-    from .q4_decode import append_kv, decode_attention, rms_norm
-
-    # RMSNorm and attention return FP32 activations with resident BF16 weights.
-    projections = {shape: build_dma_dense(tile_m=s.tile_m, tile_n=s.tile_n, tile_k=s.tile_k,
-        buffers=s.buffers, dma_slots=s.dma_slots, vmem_limit_bytes=s.vmem_limit_bytes,
-        fp32_activations=True) for shape, s in (schedules or {}).items()}
-
-    def project(x, weight):
-        dense = projections.get(weight.shape)
-        if (dense is not None and x.ndim == 2 and x.shape[0] == 1 and
-                x.dtype == jnp.float32 and weight.dtype == jnp.bfloat16):
-            return dense(x, weight)
-        return x @ weight.T
-
-    p = config.params
-    d, kv, heads = p["head_dim"], p["num_key_value_heads"], p["num_attention_heads"]
-    inv, gain = _frequencies(p, d)
-    eps = p["rms_norm_eps"]
-
-    def step(weights, token, pos, cache):
-        x = weights["embed_tokens.weight"][token][None, :]
-        phase = jnp.asarray(inv, jnp.float32) * pos
-        cos, sin = gain*jnp.cos(phase), gain*jnp.sin(phase)
-        for i in range(p["num_hidden_layers"]):
-            prefix = f"layers.{i}."
-
-            def w(name):
-                return weights[prefix + name + ".weight"]
-
-            def rotate(label, h):
-                a = project(y, w("self_attn."+label+"_proj")).reshape(1, h, d)
-                if config.model_type != "llama":
-                    a = rms_norm(a, w("self_attn."+label+"_norm"), eps)
-                u, v = jnp.split(a, 2, axis=-1)
-                return jnp.concatenate((u*cos-v*sin, v*cos+u*sin), axis=-1)
-
-            y = rms_norm(x, w("input_layernorm"), eps)
-            q = rotate("q", heads).reshape(1, kv, heads//kv, d)
-            v = project(y, w("self_attn.v_proj")).reshape(1, kv, d)
-            cache = append_kv(cache, i, pos, jnp.stack((rotate("k", kv), v)), None)
-            a = decode_attention(q, cache[i], pos, backend="xla")
-            x = x + project(a, w("self_attn.o_proj"))
-            y = rms_norm(x, w("post_attention_layernorm"), eps)
-            if prefix+"mlp.gate.weight" in weights:
-                logits = project(y, w("mlp.gate"))
-                scores, ids = jax.lax.top_k(logits, p["num_experts_per_tok"])
-                probs = (jax.nn.softmax(scores) if p["norm_topk_prob"] else
-                         jnp.take_along_axis(jax.nn.softmax(logits), ids, axis=-1))
-
-                def expert(name):
-                    return w("mlp.experts."+name+"_proj")[ids[0]]
-
-                gate = jnp.einsum("bi,koi->ko", y, expert("gate"))
-                up = jnp.einsum("bi,koi->ko", y, expert("up"))
-                x += probs @ jnp.einsum("ki,koi->ko", jax.nn.silu(gate)*up, expert("down"))
-            else:
-                gate = jax.nn.silu(project(y, w("mlp.gate_proj")))
-                x += project(gate * project(y, w("mlp.up_proj")), w("mlp.down_proj"))
-        logits = project(rms_norm(x, weights["norm.weight"], eps), weights["lm_head.weight"])
-        return logits[0], cache
-
-    return jax.jit(step, donate_argnums=(3,))
-
-
 class _TpuEngine(LogitsEngine):
-    def __init__(self, loaded, device, *, calibration=None, **options):
+    def __init__(self, loaded, device, *, calibration=None, kv_dtype: str = "bf16",
+                 state_dtype: str | None = None, use_pallas_moe: bool | None = None, **options):
         import jax
-        import jax.numpy as jnp
+        from .breadth_serve import make_step, stream_weights
 
-        super().__init__(model_path=loaded.model_path, backend="tpu_pallas", **options)
-        self.device = device
-        p = loaded.hf_config.params
-        self.shape = (p["num_hidden_layers"], 2, 1, p["num_key_value_heads"],
-                      self.info.max_model_len, p["head_dim"])
-        with jax.default_device(device):
-            self.weights = {name: jnp.asarray(a, jnp.bfloat16 if a.ndim > 1 else jnp.float32)
-                            for name, a in loaded.bind_weights().items()}
+        if kv_dtype not in ("bf16", "e5m2") or state_dtype not in (None, "fp32", "bf16"):
+            raise ValueError("Expected bf16/e5m2 KV and fp32/bf16 SSD state")
+        opts = dict(tokenizer=loaded.tokenizer, max_model_len=loaded.max_model_len,
+                    quant=loaded.quant_format, served_model_name=loaded.served_model_name)
+        opts.update(options)
+        super().__init__(model_path=loaded.model_path, backend="tpu_pallas", **opts)
+        self.device, self.config = device, loaded.hf_config
+        self.kv_dtype = kv_dtype
+        self.state_dtype = state_dtype or "fp32"
+        self._batch = self._contexts = None
+        self._active = {}
         self.schedules = {}
-        if calibration:
-            from ...target import TPU_HARDWARE_PROFILES
+        v6e = False
+        if device.platform == "tpu":
             from .probe_driver import _device_arch
-            if _device_arch(device.device_kind) == "v6e":
-                self.schedules = _dense_schedules(self.weights, profile=TPU_HARDWARE_PROFILES["tpu_v6e_1"],
-                                                  calibration=calibration)
-        self.step = _make_step(loaded.hf_config, schedules=self.schedules)
+            v6e = _device_arch(device.device_kind) == "v6e"
+        self.use_pallas_moe = v6e if use_pallas_moe is None else use_pallas_moe and device.platform == "tpu"
+        with jax.default_device(device):
+            self.weights = stream_weights(loaded, self.info.quant, self.use_pallas_moe)
+        if calibration and v6e:
+            from ...target import TPU_HARDWARE_PROFILES
+            self.schedules = _dense_schedules(self.weights, profile=TPU_HARDWARE_PROFILES["tpu_v6e_1"],
+                                              calibration=calibration)
+        # HF Mamba2ForCausalLM ignores config.norm_before_gate and always applies
+        # SiLU(gate) before grouped RMSNorm (norm_before_gate=False), even though
+        # Mamba2Config serializes a dead default norm_before_gate=True.
+        archs = loaded.raw_config.get("architectures") or ()
+        mamba2_nbg = (False if self.config.model_type == "mamba2" and "Mamba2ForCausalLM" in archs
+                      else self.config.params.get("norm_before_gate", False))
+        self.step = make_step(self.config, self.info.vocab_size, self.schedules,
+                              mamba2_norm_before_gate=mamba2_nbg)
+
+    def _allocate(self, batch, capacity, *, state_dtype=None):
+        import jax.numpy as jnp
+        from .breadth_serve import state_layout
+
+        if self.weights is None:
+            raise RuntimeError("TPU engine closed")
+        dtype = state_dtype or self.state_dtype
+        layout = tuple(state_layout(self.config, batch, capacity, self.kv_dtype, dtype))
+        stats = self.device.memory_stats() or {}
+        required = sum(math.prod(shape)*np.dtype(dt).itemsize for pair in layout for shape, dt in pair)
+        if stats.get("bytes_limit") and required > stats["bytes_limit"] - stats["bytes_in_use"]:
+            raise MemoryError(f"Insufficient HBM for {required} bytes of episode state")
+        return tuple(tuple(jnp.zeros(shape, dt, device=self.device) for shape, dt in pair) for pair in layout)
+
+    def _check(self, contexts):
+        if (not len(contexts) or any(not 0 < len(row) <= self.info.max_model_len for row in contexts)
+                or any(not isinstance(t, (int, np.integer)) or not 0 <= t < self.info.vocab_size
+                       for row in contexts for t in row)):
+            raise ValueError("Invalid TPU context or token")
+
+    def _forward(self, rows, lengths, state):
+        import jax
+
+        width = max(map(len, rows))
+        # Bucket prefills to reuse compiled programs across different prompt lengths.
+        if width > 1:
+            width = min(self.info.max_model_len, max(64, 1 << (width-1).bit_length()))
+        tokens = np.zeros((len(rows), width), np.int32)
+        for i, row in enumerate(rows):
+            tokens[i, :len(row)] = row
+        return self.step(self.weights, jax.device_put(tokens, self.device),
+                         jax.device_put(np.asarray(lengths, np.int32), self.device), state)
 
     def _logits(self, prompt_ids, cancel_event):
-        import jax
-        import jax.numpy as jnp
         from .wipe import wipe_jax_buffers
 
-        with jax.default_device(self.device):
-            cache = jnp.zeros(self.shape, jnp.bfloat16)
+        if cancel_event.is_set():
+            return
+        self._check([prompt_ids])
+        key = object()
+        self._active[key] = self._allocate(1, self.info.max_model_len)
         try:
-            pos = 0
-            chunk = prompt_ids
-            while pos < self.info.max_model_len and not cancel_event.is_set():
-                for token in chunk:
-                    if cancel_event.is_set():
-                        return
-                    if pos >= self.info.max_model_len or not 0 <= token < self.info.vocab_size:
-                        raise ValueError("Invalid TPU context or token")
-                    logits, cache = self.step(self.weights, int(token), pos, cache)
-                    pos += 1
-                row = np.array(logits[:self.info.vocab_size], np.float32)
-                token = yield row
-                chunk = [int(row.argmax()) if token is None else token]
+            row, length = prompt_ids, len(prompt_ids)
+            while key in self._active and not cancel_event.is_set():
+                logits, self._active[key], _ = self._forward([row], [length], self._active[key])
+                host = np.array(logits[0], np.float32)
+                if cancel_event.is_set():
+                    return
+                token = yield host
+                if length == self.info.max_model_len or key not in self._active or cancel_event.is_set():
+                    return
+                row = [int(host.argmax()) if token is None else token]
+                self._check([row])
+                length += 1
         finally:
-            wipe_jax_buffers(cache)
+            wipe_jax_buffers(self._active.pop(key, None))
+
+    def _reset_batch(self):
+        from .wipe import wipe_jax_buffers
+
+        state, self._batch, self._contexts = self._batch, None, None
+        if state is not None:
+            wipe_jax_buffers(state)
+
+    def batch_logits(self, contexts):
+        rows = tuple(map(tuple, contexts))
+        self._check(rows)
+        continuation = (self._contexts is not None and len(rows) == len(self._contexts)
+                        and all(row[:-1] == prev for row, prev in zip(rows, self._contexts)))
+        try:
+            if not continuation:
+                self._reset_batch()
+                self._batch = self._allocate(len(rows), self.info.max_model_len)
+            inputs = [row[-1:] for row in rows] if continuation else rows
+            logits, self._batch, _ = self._forward(inputs, list(map(len, rows)), self._batch)
+            self._contexts = rows
+            return np.array(logits, np.float32)
+        except BaseException:
+            self._reset_batch()
+            raise
+
+    def reset(self):
+        from .wipe import wipe_jax_buffers
+
+        state = self._batch, tuple(self._active.values())
+        self._active.clear()
+        self._batch = self._contexts = None
+        wipe_jax_buffers(state)
 
     def close(self):
-        self.weights = None
+        try:
+            self.reset()
+        finally:
+            self.weights = None
+
+    def benchmark_decode(self, batch_size: int, pos: int, *, context_len: int | None = None,
+                         warmup: int = 5, iters: int = 20, state_dtype: str | None = None) -> dict:
+        """Time fixed-length decode on synthetic state. pos counts live tokens including this one."""
+        import jax
+        import jax.numpy as jnp
+        from .breadth_serve import active_bytes
+        from .wipe import wipe_jax_buffers
+
+        capacity = pos if context_len is None else context_len
+        if state_dtype not in (None, "fp32", "bf16"):
+            raise ValueError("Expected fp32 or bf16 state_dtype")
+        if (any(type(n) is not int for n in (batch_size, pos, capacity, warmup, iters)) or
+                not (batch_size > 0 and 1 <= pos <= capacity <= self.info.max_model_len and warmup >= 0 and iters > 0)):
+            raise ValueError("Invalid TPU decode benchmark dimensions")
+        self._reset_batch()
+        tokens = jax.device_put((np.arange(batch_size, dtype=np.int32) % self.info.vocab_size)[:, None], self.device)
+        lengths = jax.device_put(np.full(batch_size, pos, np.int32), self.device)
+        state = self._allocate(batch_size, capacity, state_dtype=state_dtype)
+        try:
+            times, bad = [], 0
+            for i in range(-max(1, warmup), iters):
+                start = time.perf_counter()
+                logits, state, routes = self.step(self.weights, tokens, lengths, state)
+                jax.block_until_ready((logits, state, routes))
+                if i >= 0:
+                    times.append(time.perf_counter() - start)
+                    bad += int(jnp.count_nonzero(~jnp.isfinite(logits)))
+            recurrent = self.config.model_type == "mamba2"
+            traffic = active_bytes(self.weights, routes, state, pos, recurrent)
+            seconds = float(np.median(times))
+            bw = traffic / seconds / 1e9
+            return dict(batch_size=batch_size, pos=pos, context_len=capacity, ms_per_step=seconds*1000,
+                        tok_per_s=batch_size/seconds, active_bytes_per_step=traffic,
+                        achieved_hbm_bw_gb_s=bw, pct_peak_hbm_bw=bw/1600.*100,
+                        quant_format=self.info.quant, kv_dtype=self.kv_dtype, nonfinite_count=bad,
+                        state_dtype=str(state[0][1].dtype) if recurrent else None)
+        finally:
+            wipe_jax_buffers(state)
 
 
 def from_hf_bundle(loaded_hf: LoadedHFModel, *, calibration=None, **kwargs) -> _TpuEngine:
@@ -201,14 +295,13 @@ def from_hf_bundle(loaded_hf: LoadedHFModel, *, calibration=None, **kwargs) -> _
     opts = adapter_options(loaded_hf, "tpu_pallas", kwargs)
     device = _device()
     checks = BackendChecks("tpu_pallas", "TPU")
-    with checks.require("cannot load TPU decoder", "full attention and RoPE, bias-free SiLU, BF16 or affine Q4",
+    with checks.require("cannot load TPU decoder", "supported TPU architecture and BF16 or affine Q4",
                         "Use cpu_sme for other layouts."):
         return _TpuEngine(loaded_hf, device, calibration=calibration, **opts)
 
 
 def create_serve_engine(model_path, *, quant="auto", max_model_len=4096, served_model_name=None,
                         tokenizer=None, **kwargs):
-    _device()
     return load_hf_model(model_path, backend="tpu_pallas", quant=quant, max_model_len=max_model_len,
                          served_model_name=served_model_name, tokenizer=tokenizer,
                          instantiate_engine=True, strict_backend=False, **kwargs)
