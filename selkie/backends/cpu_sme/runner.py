@@ -6,6 +6,7 @@ panels are owned by the session and all outstanding views observe the wipe.
 Outside an episode the caller owns the returned arrays and prepared panels.
 """
 from contextlib import contextmanager
+from enum import IntEnum
 from functools import partial, wraps
 from math import isfinite, prod
 import os
@@ -31,9 +32,9 @@ from .build_ext import load_cpu_sme_ext
 _QUARANTINE = Event()
 _FALLBACK_LOCK = RLock()
 _RUNNERS = WeakSet()
-_KINDS = ("bf16", "fp32", "int8", "bf16_za16", "fp16_za16")
-_STEPS = (2, 1, 4, 1, 1)
-_DTYPES = (np.uint16, np.float32, np.int8, np.uint16, np.float16)
+_KINDS = ("bf16", "fp32", "int8", "bf16_za16", "fp16_za16", "fp16_f32")
+_STEPS = (2, 1, 4, 1, 1, 2)
+_DTYPES = (np.uint16, np.float32, np.int8, np.uint16, np.float16, np.float16)
 
 
 def _after_fork():
@@ -92,10 +93,38 @@ def rusage_delta(before, after):
     }
 
 
+class Contract58(IntEnum):
+    ORDERED = 1
+    BOUNDED = 2
+    FULL_K = 3
+    A8 = 4
+    LOW16 = 5
+    INT_EXACT = 6
+
+
+def _policy(policy, idx=None):
+    if idx == 2:
+        if policy is None or policy is OrderPolicy.EXACT or policy == Contract58.INT_EXACT:
+            return Contract58.INT_EXACT
+        if isinstance(policy, str) and policy.lower() == "exact":
+            return Contract58.INT_EXACT
+        require(False, "invalid CPU integer contract")
+    if policy is None:
+        return Contract58.BOUNDED
+    if isinstance(policy, OrderPolicy):
+        policy = policy.value
+    if isinstance(policy, str):
+        policy = {"ordered": 1, "bounded": 2, "full_k": 3}.get(policy.lower())
+    require(policy in (1, 2, 3), "invalid CPU floating-point contract")
+    return Contract58(policy)
+
+
 def _kind_index(kind, order_policy):
     idx = _KINDS.index(kind)
-    if idx >= 3:
+    if idx in (3, 4):
         require(order_policy is OrderPolicy.BOUNDED, "ZA16 requires explicit OrderPolicy.BOUNDED")
+    else:
+        require(_policy(order_policy, idx) != Contract58.FULL_K or idx == 0, "FULL_K requires BF16")
     return idx
 
 
@@ -206,7 +235,7 @@ def _fma_accumulate(product, acc, total, high, low, adjust, mask):
     acc[:] = total
 
 
-def _numpy_gemm(temps, a, b, kind, out):
+def _numpy_gemm(temps, a, b, kind, out, *, full_k=False):
     """Use explicit destinations throughout, including inside each K tile."""
     if kind == 2:
         np.einsum("ik,kj->ij", a, b, dtype=np.int32, out=out, optimize=False)
@@ -223,7 +252,7 @@ def _numpy_gemm(temps, a, b, kind, out):
     elif kind == 4:
         half = temps.empty(out.shape, np.float16)
     out.fill(0)
-    tile = a.shape[1] if kind >= 3 else 256
+    tile = a.shape[1] if kind in (3, 4) or full_k else 256
     for first in range(0, a.shape[1], tile):
         acc.fill(0)
         for i in range(first, min(first + tile, a.shape[1])):
@@ -238,6 +267,13 @@ def _numpy_gemm(temps, a, b, kind, out):
                 half[:] = acc
                 acc[:] = half
         out += acc
+
+
+def _reference58(temps, a, b, kind, out, policy):
+    if _policy(policy, kind) == Contract58.FULL_K:
+        _numpy_gemm(temps, a, b, kind, out, full_k=True)
+    else:
+        _numpy_gemm(temps, a, b, kind, out)
 
 
 def _quantize_int8(temps, x):
@@ -501,18 +537,20 @@ def bf16_affine_to_fp32(value):
 
 
 class CpuSmeRunner(BackendRunnerBase):
-    def __init__(self, workers=None, *, fast_only=True):
+    def __init__(self, workers=None, *, fast_only=True, benchmark_full=False):
         require(workers is None or type(workers) is int and workers > 0, "invalid worker count")
         require(type(fast_only) is bool, "expected boolean fast_only")
-        self.fast_only = fast_only
+        require(type(benchmark_full) is bool, "expected boolean benchmark_full")
+        self.benchmark_full = benchmark_full
+        self.fast_only = fast_only = fast_only and not benchmark_full
         self.workers = min(workers or 10, 12) if fast_only else workers or 0
         self._lock = RLock()
         _RUNNERS.add(self)
         self._episode = None
         try:
             self.ext = load_cpu_sme_ext()
-            if fast_only and self.ext is not None:
-                self.workers = self.ext.worker_count(0, self.workers, True)
+            if self.ext is not None and (workers or fast_only or benchmark_full):
+                self.workers = self.ext.worker_count(0, workers or 0, fast_only, benchmark_full)
         except RuntimeError:
             self.ext = None
 
@@ -528,6 +566,85 @@ class CpuSmeRunner(BackendRunnerBase):
         info["configured_workers"] = self.workers
         info["quarantined"] = self.quarantined
         return info
+
+    info = device_info
+
+    @property
+    def profile58(self):
+        return self.device_info()["profile58"]
+
+    @property
+    def pool58(self):
+        return self.device_info()["pool58"]
+
+    @property
+    def last58(self):
+        return self.device_info()["last58"]
+
+    @property
+    def probe58(self):
+        return self.device_info()["probe58"]
+
+    @_synchronized
+    def calibrate58(self):
+        return self.ext.calibrate58(self.benchmark_full)["profile58"]["sync_ns"]
+
+    @_synchronized
+    def prepare58(self, op, flags, p, inputs, outputs, workers=0):
+        if self.ext is None:
+            raise NotImplementedError("CPU58 plans unavailable")
+        if self._episode is not None:
+            raise RuntimeError("prepare58 inside open_episode() is not supported; prepare plans outside episode scope")
+        if self.benchmark_full:
+            flags |= 64  # C58_BENCH_FULL
+        if workers == 0:
+            workers = self.workers
+        return self.ext.prepare58(op, flags, p, inputs, outputs, workers)
+
+    @_synchronized
+    def run58(self, plan, inputs, outputs, p=None):
+        if self.ext is None:
+            raise NotImplementedError("CPU58 plans unavailable")
+        return self.ext.run58(plan, inputs, outputs, p)
+
+    @_synchronized
+    def lut58_apply(self, kind, table, indices, count, *, backend="auto"):
+        """Decode exactly count logical codes. Packed codes are low-bit first."""
+        require(type(count) is int and count > 0, "invalid LUT length")
+        out = self._empty((count,), np.uint8)
+        return self.ext.lut58_apply(kind, table, indices, count, backend, out)
+
+    @_synchronized
+    def micro58(self, op, a, b, *, up=None, kind="bf16", variant="auto",
+                inline=False, repeats=1):
+        """Measure one owner's small GEMM, router, EAGLE or rank-32 SiLU LoRA.
+
+        Inputs are [M,K], [K,N] (or [K,32] and [32,N] for LoRA). Router
+        returns (scores, ids). last58 reports average ns, including any
+        inline packing, scans and top-8. Explicit tile requests may fall back.
+        """
+        require(kind in ("bf16", "int8"), "expected BF16 or S8")
+        require(op in ("gemm", "lora", "router", "eagle"), "invalid micro op")
+        require((op == "lora") == (up is not None), "LoRA needs two weights")
+        index = _KINDS.index(kind)
+        with _temporaries() as temps:
+            a, b = temps.matrix(a, index), temps.matrix(b, index)
+            m, k = a.shape
+            require(m <= 32 and b.shape[0] == k, "invalid micro dimensions")
+            n = b.shape[1]
+            if up is not None:
+                up = temps.matrix(up, index)
+                require(n == up.shape[0] == 32, "expected rank 32")
+                n = up.shape[1]
+                up = self._pack(temps, up, index, True, transient=True)
+            if not inline:
+                a = self._pack(temps, a, index, False, transient=True)
+            b = self._pack(temps, b, index, True, transient=True)
+            out = self._empty((m, n), np.int32 if index else np.float32)
+            ids = self._empty((m, 8), np.int32) if op == "router" else None
+            opcode = {"gemm": 1, "lora": 3, "router": 4, "eagle": 5}[op]
+            self.ext.c58_micro_run(opcode, index, a, b, out, k, up, ids, variant, repeats)
+            return out if ids is None else (out, ids)
 
     def rusage_snapshot(self) -> dict:
         """Sample process totals and the reference timer, if available."""
@@ -733,7 +850,7 @@ class CpuSmeRunner(BackendRunnerBase):
                       id(x.base) in session._static_weights)
             if static and id(dst) in session._static_panels:
                 return dst
-            self.ext.pack(idx, x, dst, transpose, self.workers, self.fast_only)
+            self.ext.pack(idx, x, dst, transpose, self.workers, self.fast_only, self.benchmark_full)
             if static:
                 dst.flags.writeable = False
                 session._static_panels.add(id(dst))
@@ -779,7 +896,8 @@ class CpuSmeRunner(BackendRunnerBase):
             left = self._pack(temps, a, idx, False, transient=True, private=True)
             right = self._pack(temps, b, idx, True, transient=True, private=True)
             cap = self.ext.export_gemm_vtable(
-                idx, left, right, k, workers, engine_id, ref_out, m, b.shape[1], self.fast_only)
+                idx, left, right, k, workers, engine_id, ref_out, m, b.shape[1], self.fast_only,
+                _policy(order_policy, idx), self.benchmark_full)
             if self._episode is not None:
                 # A PyCapsule cannot be weakref.ref'd. The native link is
                 # invalidated by its destructor and holds no Python references.
@@ -820,7 +938,7 @@ class CpuSmeRunner(BackendRunnerBase):
                             raise RuntimeError("expired CPU GEMM")
                         try:
                             with _temporaries() as temps:
-                                _numpy_gemm(temps, left, right, idx, out)
+                                _reference58(temps, left, right, idx, out, order_policy)
                         except BaseException:
                             out.fill(0)
                             raise
@@ -830,7 +948,8 @@ class CpuSmeRunner(BackendRunnerBase):
                 if episode is not self._episode:
                     raise RuntimeError("expired CPU GEMM")
                 try:
-                    self.ext.gemm(idx, left, right, out, k, self.workers, self.fast_only)
+                    self.ext.gemm(idx, left, right, out, k, self.workers, self.fast_only,
+                                  _policy(order_policy, idx), self.benchmark_full)
                 except BaseException:
                     out.fill(0)
                     raise
@@ -850,16 +969,20 @@ class CpuSmeRunner(BackendRunnerBase):
             dtype = np.int32 if idx == 2 else np.float32
             if self.ext is None:
                 out = temps.empty((m, b.shape[1]), dtype)
-                _numpy_gemm(temps, a, b, idx, out)
+                _reference58(temps, a, b, idx, out, order_policy)
                 return self._result(out)
             left = self._pack(temps, a, idx, False, transient=True)
             right = self._pack(temps, b, idx, True, transient=True)
             out = self._empty((m, b.shape[1]), dtype)
-            self.ext.gemm(idx, left, right, out, k, self.workers, self.fast_only)
+            self.ext.gemm(idx, left, right, out, k, self.workers, self.fast_only,
+                                  _policy(order_policy, idx), self.benchmark_full)
             return out
 
-    def bf16_gemm(self, a, b):
-        return self._gemm(a, b, "bf16")
+    def bf16_gemm(self, a, b, *, order_policy=None):
+        return self._gemm(a, b, "bf16", order_policy)
+
+    def fp16_f32_gemm(self, a, b, *, order_policy=None):
+        return self._gemm(a, b, "fp16_f32", order_policy)
 
     def fp32_gemm(self, a, b):
         return self._gemm(a, b, "fp32")
@@ -885,27 +1008,36 @@ class CpuSmeRunner(BackendRunnerBase):
             return mm(active, temps.borrow(down).T)
 
     @_synchronized
-    def _moe(self, kind, x, expert_ids, codes, scales, extra=None):
+    def _moe(self, kind, x, expert_ids, codes, scales, extra=None, *, sx=None, scheduler="static"):
+        mode = ("static", "whole_lpt", "split_lpt").index(scheduler)
         with _temporaries() as temps:
-            x, ids = temps.array(x, np.float32), temps.array(expert_ids)
+            x, ids = temps.array(x, None if kind == 3 else np.float32), temps.array(expert_ids)
             codes = temps.array(codes)
-            scales = temps.borrow(scales) if kind == 0 else temps.array(scales)
+            scales = temps.borrow(scales) if kind in (0, 3) else temps.array(scales)
             require(x.ndim == ids.ndim == 2 and codes.ndim == 3 and
                     min(*x.shape, *ids.shape, *codes.shape) > 0 and x.shape[0] == ids.shape[0]
                     and ids.dtype == np.int32, "invalid routed rows or expert IDs")
             e, n, width = codes.shape
             k = x.shape[1]
             require(ids.min() >= 0 and ids.max() < e, "invalid expert index")
-            sx = None
+            if kind == 3:
+                if sx is None:
+                    require(x.dtype == np.float32 and np.isfinite(x).all(), "expected finite FP32 for A8")
+                    x, sx = _quantize_int8(temps, x)
+                else:
+                    sx = temps.array(sx)
+                    require(x.dtype == np.int8 and sx.dtype == np.float32 and
+                            sx.shape == (len(x),) and np.isfinite(sx).all() and sx.min() > 0,
+                            "expected signed A8 and positive row scales")
             if kind == 2:
                 require(codes.dtype == np.int8 and k == width and k < 131072 and
                         scales.dtype == np.float32 and scales.shape == (e, n), "invalid W8A8 layout")
                 x, sx = _quantize_int8(temps, x)
             else:
-                group = 64 if kind == 0 else 16
+                group = 64 if kind in (0, 3) else 16
                 require(codes.dtype == np.uint32 and width * 8 == k and k % group == 0 and
                         scales.shape == (e, n, k // group), "invalid packed expert dimensions")
-                if kind == 0:
+                if kind in (0, 3):
                     def affine(param):
                         require(param.shape == scales.shape and param.flags.c_contiguous
                                 and param.flags.aligned and
@@ -926,9 +1058,37 @@ class CpuSmeRunner(BackendRunnerBase):
                     extra = temps.array(np.broadcast_to(extra, (e,)), np.float32)
             if self.ext is not None:
                 out = self._empty((*ids.shape, n))
-                self.ext.moe(kind, x, ids, codes, scales, extra, sx, out, self.workers, self.fast_only)
+                self.ext.moe(kind, x, ids, codes, scales, extra, sx, out, self.workers,
+                             self.fast_only, mode, self.benchmark_full)
                 return out
             out = temps.empty((*ids.shape, n))
+            ids = temps.track(ids.copy())
+            require(ids.min() >= 0 and ids.max() < e, "invalid expert index")
+            if kind == 3:
+                require(scales.min() > 0, "invalid A8 weight scale")
+                for row, lane in np.ndindex(ids.shape):
+                    expert = ids[row, lane]
+                    with _temporaries() as local:
+                        q = local.empty((n, k // 8, 8), np.uint32)
+                        np.right_shift(codes[expert, ..., None], _SHIFTS, out=q)
+                        q &= 15
+                        a = x[row].reshape(-1, 64)
+                        d = local.empty((n, k // 64), np.int32)
+                        np.einsum("ngk,gk->ng", q.view(np.int32).reshape(n, -1, 64), a,
+                                  dtype=np.int32, out=d)
+                        values = local.array(d, np.float32)
+                        values *= scales[expert]
+                        if extra is not None:
+                            sums = local.empty((k // 64,))
+                            np.sum(a, axis=1, dtype=np.int32, out=sums)
+                            correction = local.empty(values.shape)
+                            np.multiply(extra[expert], sums, out=correction)
+                            values += correction
+                        values *= sx[row]
+                        out[row, lane].fill(0)
+                        for group in values.T:
+                            out[row, lane] += group
+                return self._result(out)
             for expert in set(ids.flat):
                 # Release the expanded weights before unpacking another expert.
                 with _temporaries() as local:
@@ -952,14 +1112,17 @@ class CpuSmeRunner(BackendRunnerBase):
                     out[rows, lanes] = values
             return self._result(out)
 
-    def moe_gemv_q4_g64(self, x, expert_ids, words, scales, biases=None):
-        return self._moe(0, x, expert_ids, words, scales, biases)
+    def moe_gemv_q4_g64(self, x, expert_ids, words, scales, biases=None, *,
+                        a8=False, sx=None, scheduler="static"):
+        require(type(a8) is bool and (a8 or sx is None), "A8 must be explicitly enabled")
+        return self._moe(3 if a8 else 0, x, expert_ids, words, scales, biases,
+                         sx=sx, scheduler=scheduler)
 
-    def moe_gemv_nvfp4(self, x, expert_ids, words, scales, gain=1.0):
-        return self._moe(1, x, expert_ids, words, scales, gain)
+    def moe_gemv_nvfp4(self, x, expert_ids, words, scales, gain=1.0, *, scheduler="static"):
+        return self._moe(1, x, expert_ids, words, scales, gain, scheduler=scheduler)
 
-    def moe_gemv_w8a8(self, x, expert_ids, codes, scales):
-        return self._moe(2, x, expert_ids, codes, scales)
+    def moe_gemv_w8a8(self, x, expert_ids, codes, scales, *, scheduler="static"):
+        return self._moe(2, x, expert_ids, codes, scales, scheduler=scheduler)
 
     def _vector(self, temps, kind, x, weight, aux, group, p=0., q=0., bf=False):
         def flat(a):
@@ -968,7 +1131,7 @@ class CpuSmeRunner(BackendRunnerBase):
         out = self._empty(x.shape)
         rows = x.reshape(-1, x.shape[-1])
         self.ext.vector(kind, rows, flat(weight), flat(aux), out.reshape(rows.shape),
-                        group, p, q, bf, self.workers, self.fast_only)
+                        group, p, q, bf, self.workers, self.fast_only, self.benchmark_full)
         return out
 
     @_synchronized
@@ -1064,10 +1227,11 @@ class CpuSmeRunner(BackendRunnerBase):
     def barrier_us(self, repeats=100, wide=False):
         if self.ext is None:
             raise RuntimeError("CPU worker pool unavailable")
-        return self.ext.barrier_us(repeats, wide and not self.fast_only, self.workers if self.fast_only else 0)
+        return self.ext.barrier_us(repeats, (wide or self.benchmark_full) and not self.fast_only,
+                                   self.workers, self.benchmark_full)
 
     @_synchronized
     def memory_sweep(self, src, dst, mode):
         if self.ext is None:
             raise RuntimeError("CPU worker pool unavailable")
-        return self.ext.memory_sweep(src, dst, ("read", "write", "copy").index(mode), self.workers, self.fast_only)
+        return self.ext.memory_sweep(src, dst, ("read", "write", "copy").index(mode), self.workers, self.fast_only, self.benchmark_full)
