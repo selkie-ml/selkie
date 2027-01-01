@@ -75,14 +75,22 @@ double chase(const uint32_t* mem, unsigned start, unsigned count = hops) {
 // Missing sysfs geometry in virtual machines. Sweep *effective* instruction
 // and random-data working sets once at prepare time, outside the fast path.
 template<int KB>
+__attribute__((noinline)) void nop_sled() {
+#if defined(__aarch64__)
+    asm volatile(".rept %c0\n nop\n .endr" :: "i"(KB*256) : "memory");
+#elif defined(__x86_64__)
+    asm volatile(".rept %c0\n nop\n .endr" :: "i"(KB*1024) : "memory");
+#endif
+}
+
+template<int KB>
 __attribute__((noinline)) double instruction_time() {
     auto t = now();
-    for (int i = 0; i < 4096/KB; ++i) {
-#if defined(__aarch64__)
-        asm volatile(".rept %c0\n nop\n .endr" :: "i"(KB*256) : "memory");
-#elif defined(__x86_64__)
-        asm volatile(".rept %c0\n nop\n .endr" :: "i"(KB*1024) : "memory");
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
 #endif
+    for (int i = 0; i < 4096/KB; ++i) {
+        nop_sled<KB>();
     }
     return double(now()-t);
 }

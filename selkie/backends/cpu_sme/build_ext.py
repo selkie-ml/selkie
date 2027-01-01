@@ -373,6 +373,8 @@ def _matrix(neon=True):
     machine = platform.machine().lower()
     compiler = ("xcrun", "clang++") if darwin else ("c++",)
     flags = (*_FLAGS, "-ffp-contract=off")
+    if darwin:
+        flags += ("-D__STDC_WANT_LIB_EXT1__=1",)
     if sys.platform == "win32":
         compiler = (_winbuild.compiler(),)
         flags = tuple(f for f in flags if f not in ("-pthread", "-fPIC"))

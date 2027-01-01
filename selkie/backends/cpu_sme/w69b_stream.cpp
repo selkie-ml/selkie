@@ -1,5 +1,5 @@
-#include "w69b_stream.h"
 #include "wipe.h"
+#include "w69b_stream.h"
 #include <cstdlib>
 #ifdef __linux__
 #include <sys/mman.h>
