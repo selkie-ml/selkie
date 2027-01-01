@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from math import ceil, isfinite, prod
 from operator import index
 from pathlib import Path
+from threading import RLock
 from time import perf_counter
 from typing import Any
 
@@ -20,8 +21,11 @@ from ...lower.execution_plan import (
     BarrierKind, BufferSlot, ExecutionPlan, RCB_FLAG_LOGITS, StorageClass,
     build_execution_plan, make_rcb,
 )
-from ...models.qwen4 import Qwen4Config
+from ...models.qwen4 import (
+    Qwen4Config, ShardedPLETable, qwen4_ple_weight_shapes, qwen4_weight_config,
+)
 from . import qwen4_kernels as kernels
+from .hf_q4_engine import _exclusive
 from .runner import Metal4Runner
 
 
@@ -83,7 +87,7 @@ class Qwen4Ctrl:
 
 @dataclass(frozen=True, slots=True)
 class WeightStats:
-    """Shared tensors count once."""
+    """Resident bytes count shared tensors once. ple_bytes separately reports mapped rows."""
     codec: str
     total_bytes: int
     ple_bytes: int
@@ -104,65 +108,26 @@ class Qwen4NativeWeights:
     layer_types: tuple[str, ...]
     ple_layer_idx: int | None
     stats: WeightStats
+    generation_eos_ids: tuple[int, ...] = ()
 
 
 _SHARED_WEIGHTS = ("embed_tokens", "lm_head")
 
 
 def _weight_config(config, codec, layer_types, ple):
-    from dataclasses import fields
-
-    if not isinstance(config, Qwen4Config):
-        raw = config.get("text_config", config)
-        aliases = {
-            "num_hidden_layers": "layers", "hidden_size": "d_model", "vocab_size": "vocab",
-            "num_attention_heads": "n_heads", "num_key_value_heads": "kv_heads",
-            "num_experts": "experts", "num_experts_per_tok": "top_k", "eos_token_id": "eos",
-            "moe_intermediate_size": "expert_dim", "linear_num_key_heads": "H_k",
-            "linear_num_value_heads": "H_v", "linear_key_head_dim": "D_k",
-            "linear_value_head_dim": "D_v",
-        }
-        names = {f.name for f in fields(Qwen4Config)}
-        values = {aliases.get(k, k): v for k, v in raw.items() if aliases.get(k, k) in names}
-        if isinstance(values.get("eos"), list):
-            values["eos"] = values["eos"][0]
-        config = Qwen4Config(**values)
-        if layer_types is None:
-            layer_types = raw.get("layer_types")
-        if ple is ...:
-            ple = raw.get("ple_layer_idx", ...)
-            if ple is ... and "ple_layer_ids" in raw:
-                ids = raw["ple_layer_ids"]
-                ple = ids[0] - 1 if ids else None
-    if codec is not None:
-        config = replace(config, codec=codec)
-    if config.codec not in ("bf16", "q4_g64") or config.expert_codec not in (None, "bf16", "q4_g64"):
-        raise ValueError("expected bf16 or q4_g64 weights")
-    if layer_types is None:
-        layer_types = ("full_attention" if i % 4 == 3 else "linear_attention" for i in range(config.layers))
-    aliases = {"delta": "linear_attention", "linear": "linear_attention", "deltanet": "linear_attention",
-               "qsa": "full_attention", "full": "full_attention", "sparse_attention": "full_attention"}
-    kinds = tuple(aliases.get(t.lower(), t.lower()) for t in layer_types)
-    if len(kinds) != config.layers or set(kinds) - {"linear_attention", "full_attention"}:
-        raise ValueError("expected a DeltaNet or QSA layer type per target layer")
-    if ple is ...:
-        ple = None
-    if isinstance(ple, (list, tuple)):
-        ple, = ple
-    if ple is not None:
-        raise ValueError("Unsupported extra embedding layer")
-    return config, kinds, ple
+    return qwen4_weight_config(config, codec, layer_types, ple)
 
 
 def _source_shapes(c, kinds, ple):
     """Read the two block layouts from the model graph, permitting any layer order."""
     from ...models.qwen4 import qwen4_35b_a3b, qwen4_mtp
 
-    cycle = qwen4_35b_a3b(c, layers=4)
+    cycle = qwen4_35b_a3b(c, layers=4, ple_layer_ids=())
     target = {w.name: w.shape for w in cycle.weight_packs[-1].weights}
     for i, kind in enumerate(kinds):
         block = cycle.weight_packs[0 if kind == "linear_attention" else 3]
         target.update({f"l{i}." + w.name[3:]: w.shape for w in block.weights})
+    target.update(qwen4_ple_weight_shapes(c, ple))
     draft = {w.name: w.shape for p in qwen4_mtp(c).weight_packs for w in p.weights}
     return target, draft
 
@@ -268,10 +233,10 @@ def _nbytes(value):
     return int(value.nbytes) if hasattr(value, "nbytes") else memoryview(value).nbytes
 
 
-def _finish_weights(c, kinds, ple, target, draft, table, shards, loaded, excluded):
+def _finish_weights(c, kinds, ple, target, draft, table, shards, loaded, excluded, generation_eos_ids=()):
     """Keep one binding each for embeddings and the readout, including the MTP case."""
     ple_bytes = 0 if table is None else _nbytes(table)
-    dense, packed, count = ple_bytes, 0, 0
+    dense, packed, count = 0, 0, 0
     for weights in (target, draft):
         for value in weights.values():
             if isinstance(value, tuple):
@@ -283,7 +248,7 @@ def _finish_weights(c, kinds, ple, target, draft, table, shards, loaded, exclude
         draft.update({name: target[name] for name in _SHARED_WEIGHTS})
     stats = WeightStats(c.codec, dense + packed, ple_bytes, packed, dense, shards, loaded,
                         excluded, packed / count if count else 0.)
-    return Qwen4NativeWeights(c, target, draft or None, table, kinds, ple, stats)
+    return Qwen4NativeWeights(c, target, draft or None, table, kinds, ple, stats, generation_eos_ids)
 
 
 def _weight_allocator(ext):
@@ -344,8 +309,9 @@ def pack_qwen4_native_weights(weights_obj, *, ext=None, allow_large_copy: bool =
     _flags(allow_large_copy=allow_large_copy, allow_numpy_fallback=allow_numpy_fallback)
     w = weights_obj
     c, kinds, ple = _weight_config(w.config, None, w.layer_types, w.ple_layer_idx)
-    if getattr(w, "ple_table", None) is not None or getattr(w, "ple_shards", ()):
-        raise ValueError("Unsupported extra checkpoint tables")
+    table = getattr(w, "ple_table", None)
+    if (ple is None) != (table is None) or getattr(w, "ple_shards", ()):
+        raise ValueError("Expected one sharded PLE table for the configured layer")
     source_shapes = _source_shapes(c, kinds, ple)
     if isinstance(w, Qwen4NativeWeights):
         numpy_bytes = sum(a.nbytes for side, group in enumerate((w.target, w.draft or {}))
@@ -406,8 +372,9 @@ def pack_qwen4_native_weights(weights_obj, *, ext=None, allow_large_copy: bool =
                 dest[name] = value
     _upload_projections(target, draft, alloc)
     s = w.stats
-    return _finish_weights(c, kinds, ple, target, draft, None,
-                           s.shards_read, s.tensors_loaded, s.vision_excluded)
+    return _finish_weights(c, kinds, ple, target, draft, table,
+                           s.shards_read, s.tensors_loaded, s.vision_excluded,
+                           getattr(w, "generation_eos_ids", ()))
 
 
 _HF_SUFFIXES = {
@@ -444,7 +411,7 @@ def _weight_aliases(shapes, kinds):
             if suffix == "o_proj.weight":
                 hf = "linear_attn.out_proj.weight" if kinds[i] == "linear_attention" else "self_attn.o_proj.weight"
             else:
-                hf = _HF_SUFFIXES[suffix]
+                hf = suffix if suffix.startswith("ple.") else _HF_SUFFIXES[suffix]
         else:
             prefix, hf = "", _HF_SUFFIXES.get(name, name)
         for key in (name, short, prefix + hf):
@@ -533,11 +500,14 @@ def load_qwen4_native_weights(model_dir, *, ext=None, codec="q4_g64", quantize_l
                               layer_types=None, ple_layer_idx=...,
                               allow_numpy_fallback: bool = False) -> Qwen4NativeWeights:
     """Stream an indexed local text checkpoint into native immutable weight bindings."""
+    from ...serve.hf_loader import load_generation_eos_ids
+
     _flags(quantize_lm_head=quantize_lm_head, allow_numpy_fallback=allow_numpy_fallback)
     directory = Path(model_dir)
     raw = json.loads((directory / "config.json").read_text())
     index = json.loads((directory / "model.safetensors.index.json").read_text())["weight_map"]
     c, kinds, ple = _weight_config(raw, codec, layer_types, ple_layer_idx)
+    generation_eos_ids = load_generation_eos_ids(directory / "generation_config.json", c.vocab)
     shapes = _source_shapes(c, kinds, ple)
     alloc = _weight_allocator(ext)
     if alloc is None:
@@ -553,8 +523,9 @@ def load_qwen4_native_weights(model_dir, *, ext=None, codec="q4_g64", quantize_l
     for path, entries in files.items():
         _read_weight_shard(path, entries, shapes, (target, draft), c, quantize_lm_head, groups, alloc)
         gc.collect()
-    return _finish_weights(c, kinds, ple, target, draft, None, len(files),
-                           sum(map(len, files.values())), excluded)
+    table = ShardedPLETable.load(c, ple, index, directory)
+    return _finish_weights(c, kinds, ple, target, draft, table, len(files),
+                           sum(map(len, files.values())), excluded, generation_eos_ids)
 
 
 @dataclass(frozen=True)
@@ -622,6 +593,12 @@ class _Layout:
         nk, nv = c.H_k * c.D_k, c.H_v * c.D_v
         nd, nq, r = self.nd, self.nq, c.index_dim
         wide = c.streams * c.d_model
+        if self.ple is not None:
+            self.add("ple_embed_in", (8, c.ple_dim), storage=StorageClass.CTRL_IO)
+            self.bindings[self.ids["ple_embed_in"]] = ("owned", "shared", None)
+            self.add("ple_conv_hist", (9, wide))
+            self.add("ple_conv_pending", (8, wide))
+            self.logical_view(f"l{self.ple}.ple_conv_hist", "ple_conv_hist")
         if nd:
             self.add("delta_states", (nd, c.H_v, c.D_v, c.D_k), "float32")
             self.add("delta_conv_hists", (nd, 3, 2*nk + nv))
@@ -885,6 +862,18 @@ class GenerationResult:
         return self.telemetry["wipe_receipt"]
 
 
+def _open_with_ple(table, opener, *args):
+    """Pin the table before native allocation, including across a concurrent engine close."""
+    if table is None:
+        return opener(*args)
+    table.borrow()
+    try:
+        return opener(*args)
+    except BaseException:
+        table.release()
+        raise
+
+
 class Qwen4NativeEpisode:
     """One runner lease. Only explicitly requested debugging data crosses to the host."""
 
@@ -899,7 +888,10 @@ class Qwen4NativeEpisode:
         self.receipts = []
         self.prepare_us = self.exposed_prepare_us = self.commit_us = 0.
         self._invalid = False
-        self.session = lease.__enter__()
+        c = engine.config
+        self._ple_token_hist = (np.full((1, c.ngram_size-1), c.eos, np.int64)
+                                if "ple_embed_in" in bundle.slot_ids else None)
+        self.session = _open_with_ple(engine.weights.ple_table, lease.__enter__)
 
     @property
     def closed(self):
@@ -926,7 +918,13 @@ class Qwen4NativeEpisode:
             self.ctrl = Qwen4Ctrl()
             self.seed = self.expected_root = self.pending = self.prepared = None
             self.wave_rows = self.draft_pos = self.pos = 0
-            self._lease.__exit__(None, None, None)
+            if self._ple_token_hist is not None:
+                self._ple_token_hist.fill(0)
+            try:
+                self._lease.__exit__(None, None, None)
+            finally:
+                if self.engine.weights.ple_table is not None:
+                    self.engine.weights.ple_table.release()
         return self.wipe_receipt
 
     @contextmanager
@@ -1027,6 +1025,13 @@ class Qwen4NativeEpisode:
 
         spec = key(kind, rcb.bucket_M)
         upcoming = key(*anticipate) if anticipate is not None else None
+        hist = self._ple_token_hist
+        if hist is not None and kind in ("target_ar", "target_verify", "target_vacr"):
+            table = self.engine.weights.ple_table
+            m = rcb.active_M
+            ids, _ = table.hash([rcb.tokens[:m]], hist, rcb.anc[:m])
+            staging = table.lookup_bf16_bits(ids)
+            self.session.write_slot_range(self.bundle.slot_ids["ple_embed_in"], 0, staging.tobytes())
         self.session.write_slot_range(1, 0, ctrl.pack())
         if self.pipelined and self.prepared != spec:
             self.exposed_prepare_us += prepare(spec)
@@ -1072,6 +1077,14 @@ class Qwen4NativeEpisode:
                     or (kind in ("target_ar", "target_vacr") and not result.accepted_len)
                     or (kind == "target_commit" and result.accepted_len != ctrl.accepted_len)):
                 raise RuntimeError("Invalid Qwen4 completion control")
+            if hist is not None and kind in ("target_ar", "target_vacr", "target_commit"):
+                parent = -1
+                for node in result.accept_path[:result.accepted_len]:
+                    if not 0 <= node < rcb.active_M or rcb.anc[node] != parent:
+                        raise RuntimeError("Invalid committed PLE path")
+                    hist[0, :-1] = hist[0, 1:]
+                    hist[0, -1] = rcb.tokens[node]
+                    parent = node
             self.ctrl = result
             # The device journal and completion now describe this submission.
             # Only the high-level verify wrapper may publish a pending handle.
@@ -1349,7 +1362,7 @@ class Qwen4NativeMetal4Engine:
                 return "mtp_wave", 4
             return "target_vacr", 4
 
-        stop = {self.config.eos} if eos is None else set(eos)
+        stop = set(self.weights.generation_eos_ids or (self.config.eos,)) if eos is None else set(eos)
         tokens = []
         rounds = calls = verified = 0
         with self.open_episode(length) as ep:
@@ -1425,3 +1438,320 @@ class Qwen4NativeMetal4Engine:
             raise ValueError("Tree width must be between two and eight")
         return self._generate(prompt_ids, max_new_tokens, max_m, True, adaptive, use_shortlist,
                               eos_ids, max_len, profile, pipelined)
+
+
+_BATCH_CTRL = struct.Struct("<8I64i64I")
+_BATCH_WIDTHS = (1, 4, 16, 64)
+
+
+@dataclass(frozen=True, slots=True)
+class Qwen4BatchCtrl:
+    active_batch: int
+    batch_size: int
+    batch_idx: int
+    start_pos: int
+    seq_len: int
+    max_len: int
+    flags: int
+    tokens: tuple
+    pos: tuple
+
+    def pack(self):
+        n = len(self.tokens)
+        if not (1 <= self.active_batch <= self.batch_size <= 64 and 0 <= self.batch_idx < 64
+                and 1 <= self.seq_len <= 8 and 1 <= self.max_len <= 4096
+                and n == len(self.pos) == self.active_batch*self.seq_len <= 64
+                and all(0 <= p < self.max_len for p in self.pos)):
+            raise ValueError("Invalid Qwen4 batch control")
+        pad = (0,)*(64-n)
+        return _BATCH_CTRL.pack(self.active_batch, self.batch_size, self.batch_idx, self.start_pos,
+                                self.seq_len, self.max_len, self.flags, 0, *self.tokens, *pad, *self.pos, *pad)
+
+
+@dataclass(frozen=True, slots=True)
+class BatchedStepResult:
+    argmax: np.ndarray
+    logits: np.ndarray | None
+    elapsed_ms: float
+    gpu_ms: float | None
+
+    @property
+    def valid_mask(self):
+        """False marks a nonfinite row whose recurrent state was reset."""
+        return self.argmax != -1
+
+
+class _BatchLayout(_Layout):
+    """All persistent state is slot-major. Prefill journals live for one command only."""
+
+    def __init__(self, c, weights, length, batch):
+        self.max_batch = batch
+        self.state_strides = {}
+        super().__init__(c, weights, length, 0, 0)
+
+    def state(self):
+        self.draft = False
+        c, length = self.c, self.max_len
+        rows = max(8, self.max_batch)
+        wide, v, k = c.d_model*c.streams, c.H_v*c.D_v, c.H_k*c.D_k
+        self.add("ctrl", (_BATCH_CTRL.size,), "uint8", StorageClass.CTRL_IO)
+        self.add("out", (64,), "int32", StorageClass.CTRL_IO)
+        self.add("logits", (rows, c.vocab), storage=StorageClass.CTRL_IO)
+        self.add("target_pending_hidden", (8, wide), storage=StorageClass.SCRATCH_TEMP)
+
+        def state(key, shape, dtype="bf16"):
+            self.add(key, (self.max_batch, *shape), dtype)
+            self.state_strides[key] = self.slots[-1].nbytes//self.max_batch
+
+        state("target_wide_hidden", (wide,))
+        if self.ple is not None:
+            self.add("ple_embed_in", (rows, c.ple_dim), storage=StorageClass.CTRL_IO)
+            state("ple_conv_hist", (9, wide))
+            self.add("ple_conv_pending", (8, wide))
+        if self.nd:
+            state("delta_states", (self.nd, c.H_v, c.D_v, c.D_k), "float32")
+            state("delta_conv_hists", (self.nd, 3, 2*k+v))
+            self.add("delta_conv_pending", (self.nd, 8, 2*k+v))
+            for key, width in (("k", k), ("u", v), ("g", c.H_v)):
+                self.add("delta_journal_"+key, (self.nd, 8, width), "float32")
+        if self.nq:
+            r, n = c.index_dim, c.kv_heads*c.head_dim
+            state("qsa_kv", (self.nq, 2, length, n))
+            state("qsa_index_blocks", (self.nq, (length+3)//4, r))
+            state("qsa_index_raw_tail", (self.nq, 3, r))
+            state("qsa_selected_blocks", (self.nq, 8, c.budget//4), "int32")
+            self.add("qsa_pending_kv", (self.nq, 2, 8, n))
+            self.add("qsa_pending_blocks", (self.nq, 8, r))
+            self.add("qsa_pending_raw", (self.nq, 8, r))
+
+
+def _batch_program(config, weights, max_batch, max_len):
+    from .runner import plan_to_ext_specs
+
+    c = config
+    if (max_batch not in _BATCH_WIDTHS or not 1 <= max_len <= 4096
+            or c.kv_codec != "bf16" or c.budget < 4 or c.budget % 4
+            or c.n_heads % c.kv_heads or c.H_v % c.H_k
+            or c.rope_dim % 2 or not 0 <= c.rope_dim <= min(c.index_dim, c.head_dim)
+            or not 1 <= c.top_k <= min(c.experts, 8)):
+        raise ValueError("Unsupported Qwen4 batch dimensions")
+    if weights is not None and weights.config != c:
+        raise ValueError("Model and weights disagree")
+    layout = _BatchLayout(c, weights, max_len, max_batch)
+    tapes = {"prefill_c8": kernels.make_batch_tape(layout, 8, True),
+             "reset_batch": kernels.make_batch_reset(layout)}
+    for width in _BATCH_WIDTHS:
+        if width <= max_batch:
+            tapes[f"decode_b{width}"] = kernels.make_batch_tape(layout, width)
+    arena = max(t.allocate() for t in tapes.values())
+    layout.add("scratch", (arena,), "uint8", StorageClass.SCRATCH_TEMP)
+    plans = {name: (build_execution_plan(1, layout.slots, t.epochs(), t.artifacts.values(),
+                                        rcb_slot=0, out_slot=layout.ids["out"], force_direct=True,
+                                        auto_barriers=True, cache_line_bytes=128),)
+             for name, t in tapes.items()}
+    return (*plan_to_ext_specs((), named_plans=plans), layout)
+
+
+def build_qwen4_batched_program_spec(config, weights=None, *, max_batch=64, max_len=4096):
+    """Portable, verified direct-Metal program using one runner lane per command."""
+    sources, buckets, layout = _batch_program(config, weights, max_batch, max_len)
+    return sources, buckets, layout.ids
+
+
+class Qwen4BatchedMetal4Engine:
+    """Compiled batch programs borrow the original sealed target weights and PLE mapping."""
+
+    def __init__(self, config, weights=None, *, ext=None, max_batch=64, max_len=None):
+        if weights is None:
+            weights, config = config, config.config
+        if ext is None:
+            from .build_ext import load_metal4_ext
+            ext = load_metal4_ext()
+        self.ext, self.config = ext, config
+        self.weights = pack_qwen4_native_weights(weights, ext=ext)
+        self.max_batch = index(max_batch)
+        self.max_len = min(config.max_len, 4096) if max_len is None else index(max_len)
+        if self.max_batch not in _BATCH_WIDTHS or not 1 <= self.max_len <= min(config.max_len, 4096):
+            raise ValueError("Invalid Qwen4 batch capacity")
+        self._programs = {}
+        self._compile_lock = RLock()
+
+    def open_episode(self, *, max_batch=None, max_len=None):
+        batch = self.max_batch if max_batch is None else index(max_batch)
+        length = self.max_len if max_len is None else index(max_len)
+        if batch not in _BATCH_WIDTHS or batch > self.max_batch or not 1 <= length <= self.max_len:
+            raise ValueError("Invalid Qwen4 batch episode dimensions")
+        with self._compile_lock:
+            spec = self._compile(batch, length)
+        return Qwen4BatchedEpisode(self, *spec)
+
+    def _compile(self, batch, length):
+        key = batch, length
+        if key not in self._programs:
+            sources, buckets, layout = _batch_program(self.config, self.weights, batch, length)
+            for slot in layout.slots:
+                if slot.storage != StorageClass.WEIGHT_RO:
+                    mode = "shared" if slot.storage == StorageClass.CTRL_IO else "private"
+                    layout.bindings[slot.slot_id] = ("owned", mode, None)
+            program = self.ext.compile_program(sources, buckets, mode="direct_m4")
+            self._programs[key] = program, layout
+        return self._programs[key]
+
+
+class Qwen4BatchedEpisode:
+    def __init__(self, engine, program, layout):
+        self.engine, self._ext, self._slots = engine, engine.ext, layout.ids
+        self.max_batch, self.max_len = layout.max_batch, layout.max_len
+        self._positions = [0]*self.max_batch
+        self._rcb = make_rcb(max_ctx=self.max_len).pack()
+        mutable = [s for s in layout.slots if s.storage != StorageClass.WEIGHT_RO]
+        self._wipe_slots = tuple(s.slot_id for s in mutable)
+        self._wipe_bytes = sum(s.nbytes for s in mutable)
+        c = engine.config
+        self._ple_token_hist = (np.full((self.max_batch, c.ngram_size-1), c.eos, np.int64)
+                                if layout.ple is not None else None)
+        # A failed transaction closes the lease while still holding the operation lock.
+        self._operation = RLock()
+        self.wipe_receipt = None
+        self._episode = _open_with_ple(engine.weights.ple_table, self._ext.open_episode, program, layout.bindings)
+
+    def __enter__(self):
+        self._live()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _live(self):
+        if self._episode is None:
+            raise RuntimeError("Closed Qwen4 batch episode")
+        return self._episode
+
+    @_exclusive
+    def close(self):
+        if self._episode is not None:
+            episode, self._episode = self._episode, None
+            if self._ple_token_hist is not None:
+                self._ple_token_hist.fill(0)
+            self._positions.clear()
+            try:
+                self.wipe_receipt = self._ext.close_episode(episode)
+            finally:
+                if self.engine.weights.ple_table is not None:
+                    self.engine.weights.ple_table.release()
+        r = self.wipe_receipt
+        if not (isinstance(r, dict) and r.get("wipe_verified") is True
+                and r.get("residency_detached") is True and r.get("quarantine_triggered") is False
+                and r.get("verify_zero_status") == 0 and r.get("allocation_count") == 0
+                and tuple(r.get("wiped_slots", ())) == self._wipe_slots
+                and r.get("wiped_bytes", -1) >= self._wipe_bytes):
+            raise RuntimeError("Metal episode wipe verification failed")
+        return r
+
+    @contextmanager
+    def _transaction(self):
+        self._live()
+        try:
+            yield
+        except BaseException:
+            with suppress(BaseException):
+                self.close()
+            raise
+
+    def _submit(self, kind, ctrl):
+        ep = self._live()
+        ext = self._ext
+        ext.write_slot_range(ep, self._slots["ctrl"], 0, ctrl.pack())
+        if kind == "prefill_c8":
+            commit = Qwen4Ctrl(accepted_len=ctrl.seq_len, accept_path=tuple(range(8)))
+            ext.write_slot_range(ep, self._slots["qwen4_ctrl"], 0, commit.pack())
+        hist = self._ple_token_hist
+        if hist is not None and kind != "reset_batch":
+            table = self.engine.weights.ple_table
+            rows = slice(ctrl.batch_idx, ctrl.batch_idx+ctrl.active_batch)
+            tokens = np.asarray(ctrl.tokens, np.int64).reshape(ctrl.active_batch, ctrl.seq_len)
+            ids, updated = table.hash(tokens, hist[rows])
+            ext.write_slot_range(ep, self._slots["ple_embed_in"], 0, table.lookup_bf16_bits(ids).tobytes())
+        receipt = ext.submit(ep, 1, self._rcb, sync=True, plan_kind=kind, profile="hw")
+        if hist is not None and kind != "reset_batch":
+            hist[rows] = updated
+        if receipt:
+            return receipt.get("hw_gpu_ms") or receipt.get("agx_gpu_ms")
+
+    def _read(self, start, count, capture, started, gpu_ms, *, batch_idx=0):
+        ep = self._live()
+        vocab = self.engine.config.vocab
+        data = self._ext.read_slot_range(ep, self._slots["out"], start*4, count*4)
+        argmax = np.frombuffer(data, "<i4")
+        if argmax.size != count or np.any(argmax < -1) or np.any(argmax >= vocab):
+            raise RuntimeError("Malformed Qwen4 prediction readback")
+        logits = None
+        if capture:
+            data = self._ext.read_slot_range(ep, self._slots["logits"], start*vocab*2, count*vocab*2)
+            bits = np.frombuffer(data, "<u2").astype(np.uint32) << 16
+            logits = bits.view(np.float32).reshape(count, vocab)
+        # Decode updates state in place before scoring. A failed row must start
+        # fresh, while its siblings retain their newly committed positions.
+        for row in np.flatnonzero(argmax == -1):
+            self.reset_batch(batch_idx + int(row))
+        return BatchedStepResult(argmax, logits, (perf_counter()-started)*1000, gpu_ms)
+
+    def _row(self, row):
+        self._live()
+        row = index(row)
+        if not 0 <= row < self.max_batch:
+            raise ValueError("Invalid Qwen4 slot")
+        return row
+
+    @_exclusive
+    def reset_batch(self, batch_idx=None):
+        rows = range(self.max_batch) if batch_idx is None else (self._row(batch_idx),)
+        with self._transaction():
+            for row in rows:
+                self._submit("reset_batch", Qwen4BatchCtrl(1, 1, row, 0, 1, self.max_len, 0, (0,), (0,)))
+                self._positions[row] = 0
+                if self._ple_token_hist is not None:
+                    self._ple_token_hist[row].fill(self.engine.config.eos)
+
+    @_exclusive
+    def prefill(self, tokens, *, batch_idx=0, capture_logits=False, start_pos=None):
+        """Append prompt chunks to one slot and return its final prediction."""
+        started = perf_counter()
+        row = self._row(batch_idx)
+        values = _ids(tokens, self.engine.config.vocab)
+        pos = self._positions[row] if start_pos is None else index(start_pos)
+        if pos not in (0, self._positions[row]) or pos+len(values) > self.max_len:
+            raise ValueError("Prefill must fit capacity and append or reset recurrent state")
+        if not pos and self._positions[row]:
+            self.reset_batch(row)
+        gpu = []
+        with self._transaction():
+            for i in range(0, len(values), 8):
+                chunk = values[i:i+8]
+                n = len(chunk)
+                ctrl = Qwen4BatchCtrl(1, 1, row, pos, n, self.max_len, _LOGITS if capture_logits else 0,
+                                      chunk, tuple(range(pos, pos+n)))
+                gpu.append(self._submit("prefill_c8", ctrl))
+                pos += n
+            self._positions[row] = pos
+            return self._read(n-1, 1, capture_logits, started, None if None in gpu else sum(gpu), batch_idx=row)
+
+    @_exclusive
+    def step_decode(self, tokens, *, positions=None, capture_logits=False, bucket=None):
+        started = perf_counter()
+        self._live()
+        values = _ids(tokens, self.engine.config.vocab)
+        n = len(values)
+        if n > self.max_batch:
+            raise ValueError("Batch exceeds capacity")
+        width = next(w for w in _BATCH_WIDTHS if w >= n) if bucket is None else index(bucket)
+        if width not in _BATCH_WIDTHS or not n <= width <= self.max_batch:
+            raise ValueError("Invalid decode bucket")
+        pos = tuple(self._positions[:n])
+        if max(pos) >= self.max_len or positions is not None and tuple(map(index, positions)) != pos:
+            raise ValueError("Decode requires the current position of each live slot")
+        ctrl = Qwen4BatchCtrl(n, width, 0, 0, 1, self.max_len, _LOGITS if capture_logits else 0, values, pos)
+        with self._transaction():
+            gpu = self._submit(f"decode_b{width}", ctrl)
+            self._positions[:n] = [p+1 for p in pos]
+            return self._read(0, n, capture_logits, started, gpu)
