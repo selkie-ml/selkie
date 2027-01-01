@@ -488,7 +488,7 @@ def _live_identity(info) -> LiveIdentity:
     try:
         release = version("selkie-ml")
     except PackageNotFoundError:
-        release = "0.3.0"
+        release = "0.3.1"
     key = LearnKey.from_live(sku, device, selkie_version=release, driver_version=device.driver,
                              toolchain_digest=digest_json((compiler, sdk)), ram_bytes=ram,
                              topology_digest=digest_json((device.device_uuid, device.dies, device.partition)),

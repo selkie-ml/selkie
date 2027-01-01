@@ -132,3 +132,5 @@ MI300X hardware FP8 uses **`E4M3FNUZ`** (exponent bias **8**, `0x80` encodes `Na
 ## Google Cloud TPU v6e (Trillium) — Multi-Step Decode Burst & Q4 Streaming Wall
 
 Dispatching single-step decode kernels from the host hides the memory roof behind host launch overhead. Grouping **`k=16`** consecutive decode steps into a multi-step decode burst eliminates the host dispatch gap down to **0.001 ms**, exposing the true **`1,085 GB/s`** Q4 DRAM streaming wall (**3.68 ms** per step for an 8B model with `g64` group quantization).
+
+Single-queue Pallas `grid=(1,)` kernels issuing `make_async_copy` HBM transfers peak around **`1,081 GB/s`**, whereas XLA's multi-engine HBM streaming path sustains **`1,481 GB/s`**. Decode and bandwidth-bound paths should account for this single-queue DMA ceiling when comparing Pallas loops against XLA-scheduled streaming.

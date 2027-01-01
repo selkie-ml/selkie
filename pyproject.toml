@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "selkie-ml"
-version = "0.3.0"
+version = "0.3.1"
 description = "Hardware-aware ML compiler, verifier, and multi-backend inference runtime"
 readme = "README.md"
 license = "Apache-2.0"
@@ -32,12 +32,11 @@ Issues = "https://github.com/selkie-ml/selkie/issues"
 Documentation = "https://selkie-ml.org"
 
 [project.optional-dependencies]
-cuda = ["torch>=2.4"]
-rocm = ["torch>=2.4"]
+cuda = []
+rocm = []
 tpu = ["jax", "ml-dtypes"]
-metal = ["mlx; sys_platform == 'darwin'"]
+metal = []
 dev = ["pytest>=8.0", "pytest-xdist>=3.5"]
-dev-torch = ["pytest>=8.0", "torch>=2.4"]
 
 [dependency-groups]
 dev = ["pytest>=8.0", "pytest-xdist>=3.5"]

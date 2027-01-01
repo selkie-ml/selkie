@@ -1145,7 +1145,7 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
     try:
         selkie_version = _pkg_version("selkie-ml")
     except PackageNotFoundError:
-        selkie_version = "0.3.0"
+        selkie_version = "0.3.1"
     parser.add_argument("--version", action="version", version=selkie_version)
     commands = parser.add_subparsers(dest="command", required=True)
     numerical = register_subparser(commands, json_errors=json_errors)

@@ -12,12 +12,12 @@
 
 **Plan training and verify kernels.** Compare memory use, checkpointing and sharding across hardware targets. Check generated kernels against numerical references and extend the compiler with custom models and operations.
 
-### New in [v0.3.0](CHANGELOG.md#030)
+### New in [v0.3.1](CHANGELOG.md#031)
 
-- **CUDA and Metal 4** both serve Qwen3-30B-A3B. CUDA supports AWQ and GPTQ weights. Metal keeps expert routing on the GPU and records multiple decode steps in one encoder.
-- **ROCm** reached 3,977.2 tok/s on MI300X with Qwen3-8B Q4 at 64 concurrent requests in InferenceX 1k/1k.
-- **TPU v6e** adds batched FP8 attention in Pallas. The 48-layer Qwen3-30B-A3B decoder reached 3,256 tok/s.
-- **The compiler** estimates minimum data movement and shares scratch memory across fused regions.
+- **Zero-PyTorch / Zero-MLX extras** (`cuda`, `rocm`, `metal`) and pure-`ctypes` `libamdhip64.so` ROCm serving with fixed batch isolation and Q4 GEMV/MFMA parity.
+- **Google TPU v6e** reaches **8,715.7 tok/s** on Llama-3-8B (`B=64`, `319.9` at `B=1`), **8,067.4 tok/s** on Qwen3-8B, and **3,532.4 tok/s** (`400.0` at `B=1`) on Qwen3-30B-A3B with factored BF16 decode, multi-step bursts, and vectorized staging-buffer MoE.
+- **Standalone quality-sanity gate** (`selkie/serve/quality_sanity.py`) covering logit/greedy parity, 1K/4K Needle recall, structured prompts, output hygiene, and sibling batch-isolation checks.
+- **Metal 4 Qwen4 native loader** removes legacy `mlx` dependencies with streaming upload; experimental `--learn` / `selkie tune` remains strictly off by default.
 
 ## Quickstart for OpenAI-compatible inference
 
@@ -69,7 +69,7 @@ git clone https://github.com/selkie-ml/selkie.git && cd selkie && \
   uv sync && uv pip install -e .
 ```
 
-The `.[dev-torch]` extra is available from source. You can use `python3 -B -m selkie` in place of `selkie` from the checkout.
+You can use `python3 -B -m selkie` in place of `selkie` from the checkout.
 
 ## Native Compilation, Fusion & Verification
 

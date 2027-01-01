@@ -2235,7 +2235,7 @@ def _project_two_stage_moe(x, safe, probabilities, weights, interpret, q4_decode
         kernel, grid_spec=grid, name="two_stage_moe", interpret=interpret,
         out_shape=jax.ShapeDtypeStruct(chunks.shape, bf), metadata={"disjoint_dma_output": "0"},
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",),
-                                             vmem_limit_bytes=(16 if weights.arch == "v5e" else 32) << 20),
+                                             vmem_limit_bytes=_weights_vmem_limit(weights)),
     )(total, owners + offset, starts, ends, chunks, gu, dn)
     selected = staged.reshape(capacity, d_pad)[positions, :d].reshape(m, safe.shape[1], d)
     # Check every selected lane before weighting, even for zero or cancelling routes.

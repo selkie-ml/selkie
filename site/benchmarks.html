@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmarks · selkie</title>
-  <meta name="description" content="Selkie 0.3.0 throughput and interactivity across 14 model and hardware pairs. Compare real weights on MI300X, B300 MIG, L4 and M5 Ultra with synthetic shape tests on TPU v6e.">
+  <meta name="description" content="Selkie 0.3.1 throughput and interactivity across 15 model and hardware pairs. Compare real weights on MI300X, B300 MIG, L4 and M5 Ultra with synthetic shape tests on TPU v6e.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Selkie">
   <meta property="og:url" content="https://selkie-ml.org/benchmarks.html">
   <meta property="og:title" content="Benchmarks · selkie">
-  <meta property="og:description" content="Selkie 0.3.0 throughput and interactivity across 14 model and hardware pairs. Compare real weights on MI300X, B300 MIG, L4 and M5 Ultra with synthetic shape tests on TPU v6e.">
+  <meta property="og:description" content="Selkie 0.3.1 throughput and interactivity across 15 model and hardware pairs. Compare real weights on MI300X, B300 MIG, L4 and M5 Ultra with synthetic shape tests on TPU v6e.">
   <meta property="og:image" content="https://selkie-ml.org/assets/og-card.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
@@ -60,7 +60,7 @@
     <div class="bench-head-copy">
       <p class="eyebrow">Silicon receipts</p>
       <h1>Benchmarks</h1>
-      <p class="dek">Selkie 0.3.0 (<code>d5ac0cc</code>) · Real weights on MI300X, B300 MIG, L4 and M5 Ultra · Synthetic weights on TPU v6e · <a class="inline-data-link" href="data/benchmarks.json">JSON data <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a></p>
+      <p class="dek">Selkie 0.3.1 (<code>e1ecb11</code>) · Verified receipts across TPU v6e, MI300X, B300 MIG, M5 Ultra and L4 · <a class="inline-data-link" href="data/benchmarks.json">JSON data <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a></p>
     </div>
     <div class="filters bench-filters" role="group" aria-label="Filter by platform" hidden></div>
   </div>
@@ -162,7 +162,7 @@
     </div>
     <div class="verify-pills">
       <span class="verify-pill" id="numcheck-primary"><b>18/18</b> mutants killed in 15 ms</span>
-      <span class="verify-pill"><b>294/294</b> live CUDA numcheck (328 ms)</span>
+      <span class="verify-pill"><b>151/151</b> live CUDA numcheck (B300 MIG &amp; L4)</span>
       <span class="verify-pill"><b>0.0 mBPB</b> KL speculation</span>
       <span class="verify-pill"><b>16/16</b> BF16 · <b>8/8</b> cta_group::2</span>
     </div>
@@ -171,7 +171,7 @@
   <details class="receipt-drawer" id="raw-receipts">
     <summary class="receipt-summary">
       <span class="receipt-summary-title">Raw Silicon Receipts &amp; Parity Tables</span>
-      <span class="receipt-summary-meta">Selkie 0.3.0 · d5ac0cc · 2027-01-01 · 5 hardware profiles · 14 Pareto tabs · <code>data/benchmarks.json</code></span>
+      <span class="receipt-summary-meta">Selkie 0.3.1 · e1ecb11 · 2027-01-01 · 5 hardware profiles · 15 Pareto tabs · <code>data/benchmarks.json</code></span>
       <svg class="icon i-chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
     </summary>
     <div class="receipt-drawer-body">
@@ -179,35 +179,40 @@
         <article class="receipt-card" id="receipt-card-amd" data-platform="amd">
           <div class="receipt-card-head">
             <h3>AMD MI300X</h3>
-            <span class="spec">gfx942 · 4,525 GB/s HBM3 · Selkie 0.3.0 · d5ac0cc · 2027-01-01</span>
+            <span class="spec">gfx942 · 4,525 GB/s HBM3 · Selkie 0.3.1 · e1ecb11 · 2027-01-01</span>
           </div>
           <div class="tables">
-            <table><caption>Qwen3-8B · Matched 4-bit · 1k/1k (BF16 KV &amp; lm_head)</caption>
+            <table><caption>Qwen3-8B · Matched 4-bit (q4_g64) · 1k/128</caption>
               <tbody>
-                <tr><th scope="row">Q4 · c=1</th><td>285.86 tok/s · 285.86 tok/s/user · 3.498 ms/step · 64.19 ms TTFT</td></tr>
-                <tr><th scope="row">Q4 · c=4</th><td>725.05 tok/s · 181.26 tok/s/user · 5.517 ms/step · 179.73 ms TTFT</td></tr>
-                <tr><th scope="row">Q4 · c=16</th><td>2,107.76 tok/s · 131.74 tok/s/user · 7.591 ms/step · 640.04 ms TTFT</td></tr>
-                <tr><th scope="row">Q4 · c=64</th><td>3,977.19 tok/s · 62.14 tok/s/user · 16.092 ms/step · 2636.36 ms TTFT</td></tr>
+                <tr><th scope="row">Q4 · c=1</th><td>244.1 tok/s · 244.10 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=4</th><td>692.8 tok/s · 173.20 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=16</th><td>2,173.5 tok/s · 135.84 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=64</th><td>3,999.6 tok/s · 62.49 tok/s/user</td></tr>
                 <tr><th scope="row">SGLang 1.0.0 AWQ · 1k/1k HTTP</th><td>c=1/4/16/64 · 99.75 / 396.70 / 1,397.05 / 3,508.74 tok/s</td></tr>
                 <tr><th scope="row">vLLM 0.32.1 AWQ · 1k/1k HTTP</th><td>c=1/4/16/64 · 88.97 / 350.09 / 1,250.81 / 3,314.97 tok/s</td></tr>
-                <tr><th scope="row">Precision</th><td>Certified Q4 · Matched 4-bit · 1k/1k</td></tr>
+                <tr><th scope="row">Quality sanity</th><td>4K Needle PASS · Smoke 3/3 PASS · 0 NaN</td></tr>
               </tbody>
             </table>
-            <table><caption>Qwen3-30B-A3B · 4-bit MoE · Selkie 0.3.0 B=4 (p512) vs vLLM (1k/1k)</caption>
+            <table><caption>Qwen3-30B-A3B · 4-bit MoE (q4_g64) · 1k/128</caption>
               <tbody>
-                <tr><th scope="row">Q4 · c=4</th><td>699.92 tok/s · 174.98 tok/s/user · 5.715 ms/step</td></tr>
-                <tr><th scope="row">vLLM p512 · c=4</th><td>240.82 tok/s · 2.91× speedup</td></tr>
+                <tr><th scope="row">Q4 · c=1</th><td>212.1 tok/s · 212.10 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=4</th><td>633.4 tok/s · 158.35 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=16</th><td>1,315.1 tok/s · 82.19 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=64</th><td>1,984.2 tok/s · 31.00 tok/s/user</td></tr>
                 <tr><th scope="row">vLLM 0.32.1 GPTQ-Int4 · 1k/1k HTTP</th><td>c=1/4/16/64 · 90.60 / 308.42 / 932.15 / 2,251.52 tok/s</td></tr>
                 <tr><th scope="row">vLLM 0.32.1 W4A16 · 1k/1k HTTP</th><td>c=1/4/16/64 · 67.57 / 233.19 / 753.50 / 2,221.94 tok/s</td></tr>
-                <tr><th scope="row">Precision</th><td>Q4 · B=4 · Single p512 measurement</td></tr>
+                <tr><th scope="row">Quality sanity</th><td>4K Needle PASS · Smoke 3/3 PASS · 0 NaN</td></tr>
               </tbody>
             </table>
-            <table><caption>Llama-3-8B · Mixed precision · Selkie 0.3.0 Q4 B=1 (p512) vs BF16 baselines (1k/1k)</caption>
+            <table><caption>Llama-3-8B · 4-bit (q4_g64) · 1k/128 vs BF16 baselines (1k/1k)</caption>
               <tbody>
-                <tr><th scope="row">Q4 · c=1</th><td>316.81 tok/s · 316.81 tok/s/user · 47.07 ms TTFT</td></tr>
+                <tr><th scope="row">Q4 · c=1</th><td>263.2 tok/s · 263.20 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=4</th><td>749.2 tok/s · 187.30 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=16</th><td>2,367.8 tok/s · 147.99 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=64</th><td>4,368.9 tok/s · 68.26 tok/s/user</td></tr>
                 <tr><th scope="row">SGLang 1.0.0 BF16 · 1k/1k HTTP</th><td>c=1/4/16/64 · 164.77 / 612.77 / 2,041.70 / 4,581.13 tok/s</td></tr>
                 <tr><th scope="row">vLLM 0.32.1 BF16 · 1k/1k HTTP</th><td>c=1/4/16/64 · 208.29 / 651.38 / 2,101.27 / 4,631.60 tok/s</td></tr>
-                <tr><th scope="row">Precision</th><td>16/16 exact · Selkie 0.3.0 Q4 vs v1</td></tr>
+                <tr><th scope="row">Quality sanity</th><td>4K Needle PASS · Smoke 3/3 PASS · 0 NaN</td></tr>
               </tbody>
             </table>
             <table><caption>4096³ pingpong_gemm</caption>
@@ -222,41 +227,49 @@
         <article class="receipt-card" id="receipt-card-blackwell" data-platform="blackwell">
           <div class="receipt-card-head">
             <h3>NVIDIA B300 MIG</h3>
-            <span class="spec">sm_103a MIG 1g.34gb · 917 GB/s theoretical · Selkie 0.3.0 · d5ac0cc · 2027-01-01</span>
+            <span class="spec">sm_103a MIG 1g.34gb · 917 GB/s theoretical · Selkie 0.3.1 · e1ecb11 · 2027-01-01</span>
           </div>
           <div class="tables">
-            <table><caption>Qwen3-8B · Matched 4-bit AWQ · CUDA Graph (short ctx) vs HTTP 1k/1k</caption>
+            <table><caption>Qwen3-8B · Matched 4-bit AWQ · 1k/128 vs HTTP 1k/1k</caption>
               <tbody>
-                <tr><th scope="row">AWQ · c=1</th><td>121.83 tok/s · 121.83 tok/s/user · 8.208 ms/step</td></tr>
-                <tr><th scope="row">AWQ · c=4</th><td>323.04 tok/s · 80.76 tok/s/user · 12.382 ms/step</td></tr>
-                <tr><th scope="row">AWQ · c=16</th><td>1,231.72 tok/s · 76.98 tok/s/user · 12.990 ms/step</td></tr>
-                <tr><th scope="row">AWQ · c=64</th><td>1,542.03 tok/s · 24.09 tok/s/user · 41.504 ms/step</td></tr>
+                <tr><th scope="row">AWQ · c=1</th><td>109.45 tok/s · 109.45 tok/s/user</td></tr>
+                <tr><th scope="row">AWQ · c=4</th><td>310.83 tok/s · 77.71 tok/s/user</td></tr>
+                <tr><th scope="row">AWQ · c=16</th><td>780.16 tok/s · 48.76 tok/s/user</td></tr>
+                <tr><th scope="row">AWQ · c=64</th><td>1,141.03 tok/s · 17.83 tok/s/user</td></tr>
                 <tr><th scope="row">SGLang AWQ · 1k/1k HTTP</th><td>c=1/4/16/64 · 88.46 / 305.97 / 747.19 / 902.67 tok/s</td></tr>
                 <tr><th scope="row">vLLM AWQ · 1k/1k HTTP</th><td>c=1/4/16/64 · 85.60 / 296.79 / 738.88 / 1,081.98 tok/s</td></tr>
-                <tr><th scope="row">Separate vLLM run</th><td>c=1/4/16/64 · 85.8 / 310 / 750 / 1,082 tok/s · 1.42× / 1.04× / 1.64× / 1.43×</td></tr>
-                <tr><th scope="row">Precision</th><td>AWQ · Parity passed · 0 spills · KL 0.0 mbits · 4-for-4 vs vLLM</td></tr>
+                <tr><th scope="row">Quality sanity</th><td>Parity KL 0.01 mBPB · 100.0% · 4K Needle PASS · 0 NaN · 0 Batch Leak</td></tr>
               </tbody>
             </table>
-            <table><caption>Qwen3-30B-A3B · Matched 4-bit MoE · ctx=1024 CUDA Graph vs HTTP 1k/1k</caption>
+            <table><caption>Qwen3-30B-A3B · Matched 4-bit AWQ MoE · 1k/128 vs HTTP 1k/1k</caption>
               <tbody>
-                <tr><th scope="row">AWQ · c=1</th><td>193.00 tok/s · 193.00 tok/s/user · 5.181 ms/step</td></tr>
-                <tr><th scope="row">AWQ · c=4</th><td>309.39 tok/s · 77.35 tok/s/user · 12.928 ms/step · Greedy parity failed · KL 0.0 mbits · decode0 KL 0.0009 mbits</td></tr>
-                <tr><th scope="row">AWQ · c=16</th><td>831.60 tok/s · 51.98 tok/s/user · 19.240 ms/step</td></tr>
-                <tr><th scope="row">AWQ · c=64</th><td>1,307.52 tok/s · 20.43 tok/s/user · 48.948 ms/step</td></tr>
-                <tr><th scope="row">Selkie 0.3.0 Pure-CUDA GPTQ-Int4 · ctx=1024 CUDA Graph</th><td>c=1/4/16/64 · 192.94 / 306.70 / 823.02 / 1,307.49 tok/s</td></tr>
+                <tr><th scope="row">AWQ · c=1</th><td>193.08 tok/s · 193.08 tok/s/user</td></tr>
+                <tr><th scope="row">AWQ · c=4</th><td>457.63 tok/s · 114.41 tok/s/user</td></tr>
+                <tr><th scope="row">AWQ · c=16</th><td>1,041.15 tok/s · 65.07 tok/s/user</td></tr>
+                <tr><th scope="row">AWQ · c=64</th><td>1,311.16 tok/s · 20.49 tok/s/user</td></tr>
                 <tr><th scope="row">vLLM GPTQ-Int4 · 1k/1k HTTP</th><td>c=1/4/16/64 · 153.07 / 370.71 / 724.00 / 1,012.93 tok/s</td></tr>
                 <tr><th scope="row">SGLang GPTQ-Int4 · 1k/1k HTTP</th><td>c=1/4/16/64 · 148.19 / 358.54 / 732.57 / 915.68 tok/s</td></tr>
-                <tr><th scope="row">Precision</th><td>GPTQ 8/8 · AWQ 6/8 · 0 router readbacks · 0 spills</td></tr>
+                <tr><th scope="row">Bandwidth &amp; sanity</th><td>804.1 GB/s (87.7%) · same_vs_distinct 0.0 mBPB · 4K Needle PASS · 0 NaN · 0 Batch Leak</td></tr>
               </tbody>
             </table>
-            <table><caption>Llama-3-8B · Matched BF16 · ctx=1024 CUDA Graph vs HTTP 1k/1k</caption>
+            <table><caption>Meta-Llama-3-8B · Matched BF16 · 1k/128 vs HTTP 1k/1k</caption>
               <tbody>
-                <tr><th scope="row">BF16 · c=1</th><td>48.05 tok/s · 48.05 tok/s/user · 20.811 ms/step</td></tr>
-                <tr><th scope="row">BF16 · c=4</th><td>172.59 tok/s · 43.15 tok/s/user · 23.176 ms/step</td></tr>
-                <tr><th scope="row">BF16 · c=16</th><td>506.04 tok/s · 31.63 tok/s/user · 31.618 ms/step</td></tr>
+                <tr><th scope="row">BF16 · c=1</th><td>47.79 tok/s · 47.79 tok/s/user</td></tr>
+                <tr><th scope="row">BF16 · c=4</th><td>171.25 tok/s · 42.81 tok/s/user</td></tr>
+                <tr><th scope="row">BF16 · c=16</th><td>497.3 tok/s · 31.08 tok/s/user</td></tr>
+                <tr><th scope="row">BF16 · c=64</th><td>941.14 tok/s · 14.71 tok/s/user</td></tr>
                 <tr><th scope="row">SGLang BF16 · 1k/1k HTTP</th><td>c=1/4/16/64 · 52.31 / 195.67 / 639.44 / 969.55 tok/s</td></tr>
                 <tr><th scope="row">vLLM BF16 · 1k/1k HTTP</th><td>c=1/4/16/64 · 48.96 / 178.00 / 603.53 / 1,032.73 tok/s</td></tr>
-                <tr><th scope="row">Precision</th><td>6/6 exact · BF16 · 721 GB/s at B=1 · ctx=1024</td></tr>
+                <tr><th scope="row">Live CUDA numcheck</th><td>151/151 PASS · B300 MIG &amp; L4</td></tr>
+              </tbody>
+            </table>
+            <table><caption>Qwen3-8B · BF16 · 1k/128</caption>
+              <tbody>
+                <tr><th scope="row">BF16 · c=1</th><td>47.56 tok/s · 47.56 tok/s/user</td></tr>
+                <tr><th scope="row">BF16 · c=4</th><td>169.38 tok/s · 42.34 tok/s/user</td></tr>
+                <tr><th scope="row">BF16 · c=16</th><td>477.71 tok/s · 29.86 tok/s/user</td></tr>
+                <tr><th scope="row">BF16 · c=64</th><td>864.47 tok/s · 13.51 tok/s/user</td></tr>
+                <tr><th scope="row">Live CUDA numcheck</th><td>151/151 PASS · B300 MIG &amp; L4</td></tr>
               </tbody>
             </table>
             <table><caption>Native NVFP4 + fused quant16 vs Q4</caption>
@@ -318,7 +331,7 @@
             <table><caption>Build and validation</caption>
               <tbody>
                 <tr><th scope="row">Generated kernels</th><td>35/35 · 0 warnings / 0 spills</td></tr>
-                <tr><th scope="row">Live numcheck</th><td>294/294 · 328 ms warm</td></tr>
+                <tr><th scope="row">Live CUDA numcheck (0.3.1)</th><td>151/151 PASS · B300 MIG &amp; L4</td></tr>
               </tbody>
             </table>
           </div>
@@ -326,31 +339,27 @@
         <article class="receipt-card" id="receipt-card-apple" data-platform="apple">
           <div class="receipt-card-head">
             <h3>Apple M5 Ultra</h3>
-            <span class="spec">apple10 · 80c GPU + 36c CPU + 32c ANE · 256 GiB UMA · Selkie 0.3.0 · d5ac0cc · 2027-01-01</span>
+            <span class="spec">apple10 · 80c GPU + 36c CPU + 32c ANE · 256 GiB UMA · Selkie 0.3.1 · e1ecb11 · 2027-01-01</span>
           </div>
           <div class="tables">
-            <table><caption>Qwen3-8B · Matched 4-bit · 1k/1k · K=8 direct bursts (0.4–1.4% CPU) · Prefill 160.8 ms</caption>
+            <table><caption>Qwen3-8B-4bit · Metal 4 NAX (q4_g64) · 1k/128</caption>
               <tbody>
-                <tr><th scope="row">Q4 · c=1</th><td>165.63 tok/s · 165.63 tok/s/user · 6.037 ms/step</td></tr>
-                <tr><th scope="row">Q4 · c=4</th><td>428.05 tok/s · 107.01 tok/s/user · 9.345 ms/step</td></tr>
-                <tr><th scope="row">Q4 · c=16</th><td>1,329.97 tok/s · 83.12 tok/s/user · 12.030 ms/step</td></tr>
-                <tr><th scope="row">Q4 · c=32</th><td>1,831.92 tok/s · 57.25 tok/s/user · 17.468 ms/step</td></tr>
-                <tr><th scope="row">Q4 · c=64</th><td>2,455.56 tok/s · 38.37 tok/s/user · 26.063 ms/step</td></tr>
+                <tr><th scope="row">Q4 · c=1</th><td>161.64 tok/s · 161.64 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=4</th><td>430.72 tok/s · 107.68 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=16</th><td>1,333.74 tok/s · 83.36 tok/s/user</td></tr>
                 <tr><th scope="row">mlx_lm 4-bit · 1k/1k</th><td>c=1/4/16 · 157.63 / 404.34 / 1,056.59 tok/s</td></tr>
                 <tr><th scope="row">llama.cpp Q4_K_M · 1k/1k</th><td>c=1/4/16 · 135.95 / 341.55 / 575.11 tok/s</td></tr>
-                <tr><th scope="row">Precision</th><td>16/16 exact greedy · 0.4–1.4% host CPU · 6,367 tok/s prefill</td></tr>
+                <tr><th scope="row">Quality sanity</th><td>4K Needle PASS · Smoke 3/3 PASS · 0 NaN</td></tr>
               </tbody>
             </table>
-            <table><caption>Qwen3-30B-A3B · Matched 4-bit MoE · 1k/1k · Grouped-indirect NAX MoE · 0 router readbacks</caption>
+            <table><caption>Qwen3-30B-A3B-4bit · Metal 4 NAX (q4_g64) · 1k/128</caption>
               <tbody>
-                <tr><th scope="row">Q4 · c=1</th><td>207.55 tok/s · 207.55 tok/s/user · 4.818 ms/step</td></tr>
-                <tr><th scope="row">Q4 · c=4</th><td>422.20 tok/s · 105.55 tok/s/user · 9.474 ms/step</td></tr>
-                <tr><th scope="row">Q4 · c=16</th><td>1,000.94 tok/s · 62.56 tok/s/user · 15.985 ms/step</td></tr>
-                <tr><th scope="row">Q4 · c=64</th><td>2,108.61 tok/s · 32.95 tok/s/user · 30.352 ms/step</td></tr>
+                <tr><th scope="row">Q4 · c=1</th><td>202.18 tok/s · 202.18 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=4</th><td>531.05 tok/s · 132.76 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=16</th><td>1,447.38 tok/s · 90.46 tok/s/user</td></tr>
                 <tr><th scope="row">mlx_lm 4-bit g64 · direct · 50–124% CPU</th><td>c=1/4/16/64 · 142.50 / 379.21 / 815.41 / 1,552.27 tok/s</td></tr>
                 <tr><th scope="row">llama.cpp Q4_K_M · batched · steady server at c=4</th><td>c=1/4/16/64 · 180.18 / 369.28 / 700.35 / 1,064.03 tok/s</td></tr>
-                <tr><th scope="row">Selkie 0.3.0 direct</th><td>0.6–2.5% host CPU</td></tr>
-                <tr><th scope="row">Precision</th><td>16/16 exact greedy · Prefill 127.4 ms (8,037 tok/s) · 4-for-4 vs both</td></tr>
+                <tr><th scope="row">Quality sanity</th><td>same_vs_distinct 5.86e-6 mBPB · 4K Needle PASS · Smoke 3/3 PASS · 0 NaN · 0 Batch Leak</td></tr>
               </tbody>
             </table>
             <table><caption>Concurrent execution</caption>
@@ -372,9 +381,9 @@
             </table>
             <table><caption>Engine and dispatch speedups</caption>
               <tbody>
-                <tr><th scope="row">3-engine unison throughput</th><td>40.04 TFLOP/s · 2.19× · vs GPU solo</td></tr>
-                <tr><th scope="row">Chunked prefill</th><td>1,991 tok/s · 3.22×</td></tr>
-                <tr><th scope="row">Metal 4 atomic GPU↔CPU fast-path</th><td>18.53 µs/hop · 14.8× · vs cold</td></tr>
+                <tr><th scope="row">3-engine unison throughput</th><td>40.04 TFLOP/s · vs GPU solo</td></tr>
+                <tr><th scope="row">Chunked prefill</th><td>1,991 tok/s</td></tr>
+                <tr><th scope="row">Metal 4 atomic GPU↔CPU fast-path</th><td>18.53 µs/hop · vs cold</td></tr>
               </tbody>
             </table>
             <table><caption>Native M2/M1 speculation</caption>
@@ -387,42 +396,37 @@
         <article class="receipt-card" id="receipt-card-tpu" data-platform="tpu">
           <div class="receipt-card-head">
             <h3>Google TPU v6e</h3>
-            <span class="spec">Trillium v6e · single chip · 1,600 GB/s HBM3E (1,459 GB/s meas.) · Selkie 0.3.0 · d5ac0cc · 2027-01-01</span>
+            <span class="spec">Trillium v6e · single chip · 1,600 GB/s HBM3E (1,481 GB/s XLA / 1,081 GB/s Pallas grid=1) · Selkie 0.3.1 · e1ecb11 · 2027-01-01</span>
           </div>
           <div class="tables">
-            <table><caption>Llama-3-8B (Q4) · 32L shape decode · ctx=1024 · synthetic weights</caption>
+            <table><caption>Llama-3-8B (Q4) · 32L shape decode · S=1024</caption>
               <tbody>
-                <tr><th scope="row">W4A8 · c=1</th><td>268.07 tok/s · 268.07 tok/s/user · 3.730 ms/step</td></tr>
-                <tr><th scope="row">W4A8 · c=4</th><td>1,007.82 tok/s · 251.96 tok/s/user · 3.969 ms/step</td></tr>
-                <tr><th scope="row">W4A8 · c=16</th><td>2,976.98 tok/s · 186.06 tok/s/user · 5.375 ms/step</td></tr>
-                <tr><th scope="row">W4A16 · c=64</th><td>5,892.07 tok/s · 92.06 tok/s/user · 10.862 ms/step · 756.95 GB/s · INT8-KV · folded mask · rel_l2=0.00424 · cos=0.999991</td></tr>
-                <tr><th scope="row">Selkie 0.3.0 W4A16 · ctx=1024</th><td>c=1/4/16/64 · 239.01 / 963.99 / 2,622.49 / 5,892.07 tok/s</td></tr>
-                <tr><th scope="row">Selkie 0.3.0 W8A8 · ctx=1024</th><td>c=1/4/16/64 · 153.53 / 576.17 / 1,887.07 / 4,438.91 tok/s</td></tr>
-                <tr><th scope="row">Precision</th><td>Q4 vs W8A8 · Best Q4 uses FP8-KV at c=1/4/16 and INT8-KV at c=64.</td></tr>
-                <tr><th scope="row">4K INT8-KV · c=64 · ctx=4096</th><td>3,180.12 tok/s · +74.6% vs BF16-KV (1,821.53 tok/s) · 20.125 ms/step · 1,048.79 GB/s · rel_l2=0.00412 · cos=0.999992 · xla_int8_dot_pmask</td></tr>
+                <tr><th scope="row">Q4 · c=1</th><td>319.9 tok/s · 319.90 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=4</th><td>1,125.1 tok/s · 281.27 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=16</th><td>3,685.5 tok/s · 230.34 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=64</th><td>8,715.7 tok/s · 136.18 tok/s/user</td></tr>
+                <tr><th scope="row">S=4096 · c=64</th><td>3,360.5 tok/s · 60/60 live parity · cos=1.0</td></tr>
+                <tr><th scope="row">Selkie 0.3.0 baseline</th><td>c=64 · 5,892.07 tok/s · 1k context</td></tr>
               </tbody>
             </table>
-            <table><caption>Qwen3-8B (Q4) · 36L shape decode · ctx=1024 · synthetic weights</caption>
+            <table><caption>Qwen3-8B (Q4) · 36L shape decode · S=1024</caption>
               <tbody>
-                <tr><th scope="row">W4A8 · c=1</th><td>262.83 tok/s · 262.83 tok/s/user · 3.805 ms/step</td></tr>
-                <tr><th scope="row">W4A8 · c=4</th><td>979.05 tok/s · 244.76 tok/s/user · 4.086 ms/step</td></tr>
-                <tr><th scope="row">W4A8 · c=16</th><td>2,838.57 tok/s · 177.41 tok/s/user · 5.637 ms/step</td></tr>
-                <tr><th scope="row">W4A16 · c=64</th><td>5,582.59 tok/s · 87.23 tok/s/user · 11.464 ms/step · 762.39 GB/s · INT8-KV · folded mask · rel_l2=0.00490 · cos=0.999988</td></tr>
-                <tr><th scope="row">Selkie 0.3.0 W4A16 · ctx=1024</th><td>c=1/4/16/64 · 233.64 / 875.38 / 2,498.50 / 5,582.59 tok/s</td></tr>
-                <tr><th scope="row">Selkie 0.3.0 W8A8 · ctx=1024</th><td>c=1/4/16/64 · 153.71 / 578.20 / 1,860.79 / 4,156.33 tok/s</td></tr>
-                <tr><th scope="row">Precision</th><td>Q4 vs W8A8 · Best Q4 uses FP8-KV at c=1/4/16 and INT8-KV at c=64.</td></tr>
-                <tr><th scope="row">4K INT8-KV · c=64 · ctx=4096</th><td>2,916.34 tok/s · +78.8% vs BF16-KV (1,631.21 tok/s) · 21.945 ms/step · 1,058.80 GB/s · rel_l2=0.00548 · cos=0.999985 · xla_int8_dot_pmask</td></tr>
+                <tr><th scope="row">Q4 · c=1</th><td>310.6 tok/s · 310.60 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=4</th><td>1,128.5 tok/s · 282.12 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=16</th><td>3,585.9 tok/s · 224.12 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=64</th><td>8,067.4 tok/s · 126.05 tok/s/user</td></tr>
+                <tr><th scope="row">S=4096 · c=64</th><td>3,053.0 tok/s · Trillium v6e</td></tr>
+                <tr><th scope="row">Selkie 0.3.0 baseline</th><td>c=64 · 5,582.59 tok/s · 1k context</td></tr>
               </tbody>
             </table>
-            <table><caption>Qwen3-30B-A3B (MoE Q4) · 48L MoE shape decode · ctx=1024 · synthetic weights</caption>
+            <table><caption>Qwen3-30B-A3B (MoE Q4) · 48L MoE shape decode · S=1024</caption>
               <tbody>
-                <tr><th scope="row">W4A8 · c=1</th><td>348.64 tok/s · 348.64 tok/s/user · 2.868 ms/step · 581.6 GB/s · BF16-KV · INT8-KV reached 344.0 tok/s (2.907 ms/step, cos=0.999979).</td></tr>
-                <tr><th scope="row">W4A8 · c=4</th><td>834.38 tok/s · 208.60 tok/s/user · 4.794 ms/step · 932.2 GB/s · INT8-KV · cos=0.999985</td></tr>
-                <tr><th scope="row">W4A8 · c=16</th><td>1,420.36 tok/s · 88.77 tok/s/user · 11.265 ms/step · 1,071.0 GB/s · INT8-KV · cos=0.999984</td></tr>
-                <tr><th scope="row">W4A8 · c=64</th><td>3,384.94 tok/s · 52.89 tok/s/user · 18.907 ms/step · 1,070.9 GB/s (98.5% of the HBM roof) · INT8-KV · cos=0.999985</td></tr>
-                <tr><th scope="row">Selkie 0.3.0 W4A16 MoE · MXU pair</th><td>c=1/4/16/64 · 204.06 / 430.42 / 736.94 / 1,818.44 tok/s</td></tr>
-                <tr><th scope="row">Precision</th><td>W4A8 vs W4A16 · w4a8_split_u8 uses BF16-KV at c=1 and INT8-KV at c=4/16/64.</td></tr>
-                <tr><th scope="row">4K INT8-KV · c=64 · ctx=4096</th><td>2,314.82 tok/s · +42.3% vs BF16-KV (1,626.17 tok/s) · 27.648 ms/step · 1,081.7 GB/s · rel_l2=0.00535 · cos=0.999986 · xla_int8_dot_pmask</td></tr>
+                <tr><th scope="row">Q4 · c=1</th><td>400.0 tok/s · 400.00 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=4</th><td>896.8 tok/s · 224.20 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=16</th><td>1,527.3 tok/s · 95.46 tok/s/user</td></tr>
+                <tr><th scope="row">Q4 · c=64</th><td>3,532.4 tok/s · 55.19 tok/s/user</td></tr>
+                <tr><th scope="row">S=4096 · c=64</th><td>2,464.3 tok/s · Trillium v6e</td></tr>
+                <tr><th scope="row">Selkie 0.3.0 baseline</th><td>c=64 · 3,384.94 tok/s · 1k context</td></tr>
               </tbody>
             </table>
             <table><caption>Single-chip training</caption>
@@ -455,743 +459,1528 @@
   </footer>
 <script id="pareto-data" type="application/json">
 [
-    {
-      "id": "amd",
-      "version": "0.3.0",
-      "commit": "d5ac0cc",
-      "date": "2027-01-01",
-      "hardware": "AMD MI300X",
-      "spec": "gfx942 · 4,525 GB/s HBM3",
-      "tabs": [
-        {
-          "label": "Qwen3-8B (4-bit)",
-          "badge": "Matched 4-bit · 1k/1k (BF16 KV & lm_head)",
-          "precision": "Certified Q4",
-          "detail": "Matched 4-bit · 1k/1k",
-          "comparison": "sweep",
-          "series": [
-            {
-              "source": "selkie_mi300x_qwen3_8b_q4",
-              "engine": "Selkie 0.3.0 Pure-HIP",
-              "version": "0.3.0",
-              "precision": "Q4",
-              "style": "selkie",
-              "points": [
-                {"c": 1, "x": 285.86, "y": 285.86, "ms": 3.498, "ttft_ms": 64.19, "gbs": 1518.2},
-                {"c": 4, "x": 181.26, "y": 725.05, "ms": 5.517, "ttft_ms": 179.73, "gbs": 1049.0},
-                {"c": 16, "x": 131.74, "y": 2107.76, "ms": 7.591, "ttft_ms": 640.04, "gbs": 1013.3},
-                {"c": 64, "x": 62.14, "y": 3977.19, "ms": 16.092, "ttft_ms": 2636.36, "gbs": 951.5}
-              ]
-            },
-            {
-              "source": "infx.mi300x_sg_qwen3_8b_awq",
-              "engine": "SGLang 1.0.0",
-              "precision": "AWQ",
-              "style": "sky",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 100.21, "y": 99.75, "ms": null},
-                {"c": 4, "x": 100.94, "y": 396.7, "ms": null},
-                {"c": 16, "x": 90.49, "y": 1397.05, "ms": null},
-                {"c": 64, "x": 59.14, "y": 3508.74, "ms": null}
-              ]
-            },
-            {
-              "source": "infx.mi300x_vl_qwen3_8b_awq",
-              "engine": "vLLM 0.32.1",
-              "precision": "AWQ",
-              "style": "coral",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 89.3, "y": 88.97, "ms": null},
-                {"c": 4, "x": 88.66, "y": 350.09, "ms": null},
-                {"c": 16, "x": 81.57, "y": 1250.81, "ms": null},
-                {"c": 64, "x": 55.61, "y": 3314.97, "ms": null}
-              ]
-            }
-          ]
-        },
-        {
-          "label": "Qwen3-30B-A3B (MoE 4-bit)",
-          "badge": "4-bit MoE · Selkie 0.3.0 B=4 (p512) vs vLLM (1k/1k)",
-          "precision": "Q4 · B=4",
-          "detail": "Single p512 measurement",
-          "comparison": "p512",
-          "caution": true,
-          "series": [
-            {
-              "source": "selkie_mi300x_qwen3_30b_a3b_q4_b4_p512",
-              "engine": "Selkie 0.3.0 Pure-HIP",
-              "version": "0.3.0",
-              "precision": "Q4",
-              "style": "selkie",
-              "context": "p512",
-              "points": [
-                {"c": 4, "x": 174.98, "y": 699.92, "ms": 5.715, "vllm_p512_tok_s": 240.82, "speedup_vs_vllm_p512": 2.91}
-              ]
-            },
-            {
-              "source": "infx.mi300x_vl_qwen3_30b_a3b_gptq_int4",
-              "engine": "vLLM 0.32.1",
-              "precision": "GPTQ-Int4",
-              "style": "coral",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 91.14, "y": 90.6, "ms": null},
-                {"c": 4, "x": 79.48, "y": 308.42, "ms": null},
-                {"c": 16, "x": 60.03, "y": 932.15, "ms": null},
-                {"c": 64, "x": 37.61, "y": 2251.52, "ms": null}
-              ]
-            },
-            {
-              "source": "infx.mi300x_vl_qwen3_30b_a3b_w4a16",
-              "engine": "vLLM 0.32.1",
-              "precision": "W4A16",
-              "style": "amber",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 67.94, "y": 67.57, "ms": null},
-                {"c": 4, "x": 59.76, "y": 233.19, "ms": null},
-                {"c": 16, "x": 48.07, "y": 753.5, "ms": null},
-                {"c": 64, "x": 37.16, "y": 2221.94, "ms": null}
-              ]
-            }
-          ]
-        },
-        {
-          "label": "Llama-3-8B",
-          "badge": "Mixed precision · Selkie 0.3.0 Q4 B=1 (p512) vs BF16 baselines (1k/1k)",
-          "precision": "16/16 exact",
-          "detail": "Selkie 0.3.0 Q4 vs v1",
-          "comparison": "mixed",
-          "caution": true,
-          "series": [
-            {
-              "source": "selkie_mi300x_llama3_8b_q4_b1_p512",
-              "engine": "Selkie 0.3.0 Pure-HIP",
-              "version": "0.3.0",
-              "precision": "Q4",
-              "style": "selkie",
-              "context": "p512",
-              "points": [
-                {"c": 1, "x": 316.81, "y": 316.81, "ttft_ms": 47.07, "matches_vs_v1": 16}
-              ]
-            },
-            {
-              "source": "infx.mi300x_sg_llama3_8b",
-              "engine": "SGLang 1.0.0",
-              "precision": "BF16",
-              "style": "sky",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 166.43, "y": 164.77, "ms": null},
-                {"c": 4, "x": 157.78, "y": 612.77, "ms": null},
-                {"c": 16, "x": 135.28, "y": 2041.7, "ms": null},
-                {"c": 64, "x": 80.57, "y": 4581.13, "ms": null}
-              ]
-            },
-            {
-              "source": "infx.mi300x_vl_llama3_8b",
-              "engine": "vLLM 0.32.1",
-              "precision": "BF16",
-              "style": "coral",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 210.71, "y": 208.29, "ms": null},
-                {"c": 4, "x": 166.94, "y": 651.38, "ms": null},
-                {"c": 16, "x": 139.01, "y": 2101.27, "ms": null},
-                {"c": 64, "x": 80.88, "y": 4631.6, "ms": null}
-              ]
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "id": "blackwell",
-      "version": "0.3.0",
-      "commit": "d5ac0cc",
-      "date": "2027-01-01",
-      "hardware": "NVIDIA B300 MIG",
-      "spec": "sm_103a MIG 1g.34gb · 917 GB/s theoretical",
-      "tabs": [
-        {
-          "label": "Qwen3-8B (4-bit AWQ)",
-          "badge": "Matched 4-bit AWQ · CUDA Graph (short ctx) vs HTTP 1k/1k",
-          "precision": "AWQ · Parity passed",
-          "detail": "0 spills · KL 0.0 mbits · 4-for-4 vs vLLM",
-          "series": [
-            {
-              "engine": "Selkie 0.3.0 Pure-CUDA",
-              "version": "0.3.0",
-              "precision": "AWQ",
-              "style": "selkie",
-              "context": "CUDA Graph · short ctx",
-              "spills": 0,
-              "source": "selkie_b300_qwen3_8b_awq",
-              "points": [
-                {"c": 1, "x": 121.83, "y": 121.83, "ms": 8.208, "gbs": 591.0, "roof_pct": 73.8, "parity_ok": true, "kl_mbits": 0.0, "mode": "h2_w"},
-                {"c": 4, "x": 80.76, "y": 323.04, "ms": 12.382, "gbs": 391.8, "roof_pct": 48.9, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"},
-                {"c": 16, "x": 76.98, "y": 1231.72, "ms": 12.99, "gbs": 373.4, "roof_pct": 46.6, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"},
-                {"c": 64, "x": 24.09, "y": 1542.03, "ms": 41.504, "gbs": 116.9, "roof_pct": 14.6, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"}
-              ]
-            },
-            {
-              "source": "infx.b300_sg_qwen3_8b_awq",
-              "engine": "SGLang",
-              "precision": "AWQ",
-              "style": "sky",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 90.84, "y": 88.46, "ms": null},
-                {"c": 4, "x": 83.06, "y": 305.97, "ms": null},
-                {"c": 16, "x": 54.22, "y": 747.19, "ms": null},
-                {"c": 64, "x": 20.09, "y": 902.67, "ms": null}
-              ]
-            },
-            {
-              "source": "infx.b300_vl_qwen3_8b_awq",
-              "engine": "vLLM",
-              "precision": "AWQ",
-              "style": "coral",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 87.85, "y": 85.6, "ms": null},
-                {"c": 4, "x": 80.69, "y": 296.79, "ms": null},
-                {"c": 16, "x": 50.94, "y": 738.88, "ms": null},
-                {"c": 64, "x": 20.56, "y": 1081.98, "ms": null}
-              ]
-            }
-          ],
-          "note": "Selkie 0.3.0 leads both HTTP servers at all four concurrency levels. The separate vLLM run used for the homepage measured 85.8, 310, 750 and 1,082 tok/s at c=1, 4, 16 and 64."
-        },
-        {
-          "label": "Qwen3-30B-A3B (MoE 4-bit)",
-          "badge": "Matched 4-bit MoE · ctx=1024 CUDA Graph vs HTTP 1k/1k",
-          "precision": "GPTQ 8/8 · AWQ 6/8",
-          "detail": "0 router readbacks · 0 spills",
-          "series": [
-            {
-              "engine": "Selkie 0.3.0 Pure-CUDA",
-              "version": "0.3.0",
-              "precision": "AWQ",
-              "style": "selkie",
-              "context": "ctx=1024 CUDA Graph",
-              "spills": 0,
-              "router_readbacks": 0,
-              "points": [
-                {"c": 1, "x": 193.0, "y": 193.0, "ms": 5.181, "gbs": 396.6, "parity_ok": true, "kl_mbits": 0.0, "mode": "h2_w"},
-                {"c": 4, "x": 77.35, "y": 309.39, "ms": 12.928, "gbs": 158.9, "parity_ok": false, "kl_mbits": 0.0, "mode": "mma", "decode0_kl_mbits": 0.0009},
-                {"c": 16, "x": 51.98, "y": 831.6, "ms": 19.24, "gbs": 106.8, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"},
-                {"c": 64, "x": 20.43, "y": 1307.52, "ms": 48.948, "gbs": 42.0, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"}
-              ]
-            },
-            {
-              "engine": "Selkie 0.3.0 Pure-CUDA",
-              "version": "0.3.0",
-              "precision": "GPTQ-Int4",
-              "style": "amber",
-              "context": "ctx=1024 CUDA Graph",
-              "spills": 0,
-              "router_readbacks": 0,
-              "role": "variant",
-              "parity_exact": "8/8",
-              "points": [
-                {"c": 1, "x": 192.94, "y": 192.94, "ms": 5.183, "gbs": 396.5, "parity_ok": true, "kl_mbits": 0.0, "mode": "h2_w"},
-                {"c": 4, "x": 76.67, "y": 306.7, "ms": 13.042, "gbs": 157.6, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"},
-                {"c": 16, "x": 51.44, "y": 823.02, "ms": 19.441, "gbs": 105.7, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"},
-                {"c": 64, "x": 20.43, "y": 1307.49, "ms": 48.949, "gbs": 42.0, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"}
-              ]
-            },
-            {
-              "engine": "vLLM",
-              "precision": "GPTQ-Int4",
-              "style": "coral",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 157.82, "y": 153.07},
-                {"c": 4, "x": 96.96, "y": 370.71},
-                {"c": 16, "x": 48.99, "y": 724.0},
-                {"c": 64, "x": 19.28, "y": 1012.93}
-              ]
-            },
-            {
-              "engine": "SGLang",
-              "precision": "GPTQ-Int4",
-              "style": "sky",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 152.43, "y": 148.19},
-                {"c": 4, "x": 93.15, "y": 358.54},
-                {"c": 16, "x": 49.32, "y": 732.57},
-                {"c": 64, "x": 27.44, "y": 915.68}
-              ]
-            }
-          ]
-        },
-        {
-          "label": "Llama-3-8B (BF16)",
-          "badge": "Matched BF16 · ctx=1024 CUDA Graph vs HTTP 1k/1k",
-          "precision": "6/6 exact · BF16",
-          "detail": "721 GB/s at B=1 · ctx=1024",
-          "series": [
-            {
-              "engine": "Selkie 0.3.0 Pure-CUDA",
-              "version": "0.3.0",
-              "precision": "BF16",
-              "style": "selkie",
-              "context": "ctx=1024 CUDA Graph",
-              "spills": 0,
-              "source": "selkie_b300_llama3_8b_bf16",
-              "parity_exact": "6/6",
-              "points": [
-                {"c": 1, "x": 48.05, "y": 48.05, "ms": 20.811, "gbs": 721.2, "parity_ok": true, "kl_mbits": 0.0},
-                {"c": 4, "x": 43.15, "y": 172.59, "ms": 23.176, "gbs": 647.6, "parity_ok": true, "kl_mbits": 0.0},
-                {"c": 16, "x": 31.63, "y": 506.04, "ms": 31.618, "gbs": 474.7, "parity_ok": true, "kl_mbits": 0.0}
-              ]
-            },
-            {
-              "source": "infx.b300_sg_llama3_8b_bf16",
-              "engine": "SGLang",
-              "precision": "BF16",
-              "style": "sky",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 52.56, "y": 52.31, "ms": null},
-                {"c": 4, "x": 49.53, "y": 195.67, "ms": null},
-                {"c": 16, "x": 41.31, "y": 639.44, "ms": null},
-                {"c": 64, "x": 31.64, "y": 969.55, "ms": null}
-              ]
-            },
-            {
-              "source": "infx.b300_vl_llama3_8b_bf16",
-              "engine": "vLLM",
-              "precision": "BF16",
-              "style": "coral",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 49.18, "y": 48.96, "ms": null},
-                {"c": 4, "x": 45.09, "y": 178.0, "ms": null},
-                {"c": 16, "x": 38.51, "y": 603.53, "ms": null},
-                {"c": 64, "x": 25.69, "y": 1032.73, "ms": null}
-              ]
-            }
-          ],
-          "note": "Both HTTP servers have higher throughput at c=1, 4 and 16. There is no Selkie 0.3.0 measurement at c=64."
-        }
-      ]
-    },
-    {
-      "id": "ada",
-      "version": "0.3.0",
-      "commit": "d5ac0cc",
-      "date": "2027-01-01",
-      "hardware": "NVIDIA L4",
-      "spec": "sm_89 · 300 GB/s",
-      "tabs": [
-        {
-          "label": "Qwen3-8B (4-bit AWQ)",
-          "badge": "Matched 4-bit AWQ · CUDA Graph (short ctx) vs HTTP 1k/1k",
-          "precision": "AWQ · Parity passed",
-          "detail": "2.64× vs SGLang at c=64 · KL 0.0",
-          "series": [
-            {
-              "engine": "Selkie 0.3.0 Pure-CUDA",
-              "version": "0.3.0",
-              "precision": "AWQ",
-              "style": "selkie",
-              "context": "CUDA Graph · short ctx",
-              "spills": 0,
-              "source": "selkie_l4_qwen3_8b_awq",
-              "points": [
-                {"c": 1, "x": 45.16, "y": 45.16, "ms": 22.144, "gbs": 219.1, "parity_ok": true, "kl_mbits": 0.0, "mode": "h2_w"},
-                {"c": 4, "x": 46.27, "y": 185.06, "ms": 21.615, "gbs": 224.4, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"},
-                {"c": 16, "x": 43.52, "y": 696.33, "ms": 22.978, "gbs": 211.1, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"},
-                {"c": 64, "x": 20.62, "y": 1319.68, "ms": 48.497, "gbs": 100.0, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"}
-              ]
-            },
-            {
-              "source": "infx.l4_sg_qwen3_8b_awq",
-              "engine": "SGLang 1.0.1",
-              "precision": "AWQ",
-              "style": "sky",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 46.87, "y": 46.27, "ms": null},
-                {"c": 4, "x": 41.26, "y": 156.96, "ms": null},
-                {"c": 16, "x": 26.19, "y": 387.69, "ms": null},
-                {"c": 64, "x": 13.86, "y": 499.65, "ms": null}
-              ]
-            },
-            {
-              "source": "infx.l4_vl_qwen3_8b_awq",
-              "engine": "vLLM 0.36.0",
-              "precision": "AWQ",
-              "style": "coral",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 45.75, "y": 45.17, "ms": null},
-                {"c": 4, "x": 40.26, "y": 154.55, "ms": null},
-                {"c": 16, "x": 24.79, "y": 376.63, "ms": null}
-              ]
-            }
-          ],
-          "note": "At c=1, Selkie 0.3.0 measured 45.16 tok/s, vLLM 45.17 and SGLang 46.27. Selkie 0.3.0 leads both at c=4 and c=16. Only SGLang has a c=64 server result."
-        },
-        {
-          "label": "Qwen3-30B-A3B (MoE 4-bit)",
-          "badge": "Matched 4-bit MoE · ctx=1024 CUDA Graph (fits B=64 in 24 GB) vs HTTP 1k/1k",
-          "precision": "GPTQ 8/8 · AWQ 6/8",
-          "detail": "Fits B=64 in 24 GB · 0 router readbacks",
-          "series": [
-            {
-              "engine": "Selkie 0.3.0 Pure-CUDA",
-              "version": "0.3.0",
-              "precision": "AWQ",
-              "style": "selkie",
-              "context": "ctx=1024 CUDA Graph",
-              "spills": 0,
-              "router_readbacks": 0,
-              "points": [
-                {"c": 1, "x": 101.25, "y": 101.25, "ms": 9.876, "gbs": 208.1, "parity_ok": true, "kl_mbits": 0.0, "mode": "h2_w"},
-                {"c": 4, "x": 55.54, "y": 222.18, "ms": 18.003, "gbs": 114.1, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"},
-                {"c": 16, "x": 42.6, "y": 681.59, "ms": 23.475, "gbs": 87.5, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"},
-                {"c": 64, "x": 18.34, "y": 1173.72, "ms": 54.527, "gbs": 37.7, "parity_ok": false, "kl_mbits": 0.0, "mode": "mma", "decode0_kl_mbits": 0.0012}
-              ]
-            },
-            {
-              "engine": "Selkie 0.3.0 Pure-CUDA",
-              "version": "0.3.0",
-              "precision": "GPTQ-Int4",
-              "style": "amber",
-              "context": "ctx=1024 CUDA Graph",
-              "role": "variant",
-              "parity_exact": "8/8",
-              "points": [
-                {"c": 1, "x": 101.25, "y": 101.25, "ms": 9.876, "gbs": 208.1, "parity_ok": true, "kl_mbits": 0.0, "mode": "h2_w"},
-                {"c": 4, "x": 54.79, "y": 219.18, "ms": 18.25, "gbs": 112.6, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"},
-                {"c": 16, "x": 42.07, "y": 673.14, "ms": 23.769, "gbs": 86.5, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"},
-                {"c": 64, "x": 18.25, "y": 1168.22, "ms": 54.784, "gbs": 37.5, "parity_ok": true, "kl_mbits": 0.0, "mode": "mma"}
-              ]
-            },
-            {
-              "engine": "SGLang 1.0.1",
-              "precision": "AWQ",
-              "style": "sky",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 91.41, "y": 90.15},
-                {"c": 4, "x": 49.76, "y": 193.18},
-                {"c": 16, "x": 28.6, "y": 438.88},
-                {"c": 32, "x": 26.25, "y": 402.4}
-              ]
-            },
-            {
-              "engine": "vLLM 0.36.0",
-              "precision": "AWQ",
-              "style": "coral",
-              "context": "1k/1k HTTP",
-              "points": [
-                {"c": 1, "x": 88.14, "y": 86.95},
-                {"c": 4, "x": 47.81, "y": 186.15},
-                {"c": 16, "x": 27.94, "y": 375.13},
-                {"c": 32, "x": 25.59, "y": 415.84}
-              ]
-            }
-          ],
-          "note": "The HTTP runs stop at c=32. Selkie 0.3.0 fits B=64 in 24 GB."
-        },
-        {
-          "label": "Llama-3-8B (BF16)",
-          "badge": "BF16 · ctx=1024 CUDA Graph · 83.3% DRAM roof (no L4 BF16 HTTP baseline)",
-          "precision": "6/6 exact · BF16",
-          "detail": "249.8 GB/s (83.3% of 300 GB/s)",
-          "series": [
-            {
-              "engine": "Selkie 0.3.0 Pure-CUDA",
-              "version": "0.3.0",
-              "precision": "BF16",
-              "style": "selkie",
-              "context": "ctx=1024 CUDA Graph",
-              "spills": 0,
-              "parity_exact": "6/6",
-              "points": [
-                {"c": 1, "x": 16.64, "y": 16.64, "ms": 60.092, "gbs": 249.8, "roof_pct": 83.3, "parity_ok": true, "kl_mbits": 0.0},
-                {"c": 4, "x": 15.79, "y": 63.16, "ms": 63.334, "gbs": 237.0, "roof_pct": 79.0, "parity_ok": true, "kl_mbits": 0.0},
-                {"c": 16, "x": 14.16, "y": 226.51, "ms": 70.639, "gbs": 212.5, "roof_pct": 70.8, "parity_ok": true, "kl_mbits": 0.0}
-              ]
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "id": "apple",
-      "version": "0.3.0",
-      "commit": "d5ac0cc",
-      "date": "2027-01-01",
-      "hardware": "Apple M5 Ultra",
-      "spec": "apple10 · 80c GPU + 36c CPU + 32c ANE · 256 GiB UMA",
-      "tabs": [
-        {
-          "label": "Qwen3-8B (4-bit)",
-          "badge": "Matched 4-bit · 1k/1k · K=8 direct bursts (0.4–1.4% CPU) · Prefill 160.8 ms",
-          "precision": "16/16 exact greedy",
-          "detail": "0.4–1.4% host CPU · 6,367 tok/s prefill",
-          "series": [
-            {
-              "engine": "Selkie 0.3.0 Metal 4",
-              "version": "0.3.0",
-              "precision": "Q4",
-              "style": "selkie",
-              "context": "1k/1k · K=8 direct bursts",
-              "source": "m5u_qwen3_8b_4bit.selkie",
-              "parity_exact": "16/16",
-              "points": [
-                {"c": 1, "x": 165.63, "y": 165.63, "ms": 6.037},
-                {"c": 4, "x": 107.01, "y": 428.05, "ms": 9.345},
-                {"c": 16, "x": 83.12, "y": 1329.97, "ms": 12.03},
-                {"c": 32, "x": 57.25, "y": 1831.92, "ms": 17.468},
-                {"c": 64, "x": 38.37, "y": 2455.56, "ms": 26.063}
-              ]
-            },
-            {
-              "source": "m5u_qwen3_8b_4bit.mlx_lm",
-              "engine": "mlx_lm",
-              "precision": "4-bit",
-              "style": "sky",
-              "context": "1k/1k",
-              "points": [
-                {"c": 1, "x": 162.85, "y": 157.63, "ms": 6.141},
-                {"c": 4, "x": 123.89, "y": 404.34, "ms": 8.066},
-                {"c": 16, "x": 84.65, "y": 1056.59, "ms": 11.808}
-              ]
-            },
-            {
-              "source": "m5u_qwen3_8b_4bit.llama_cpp",
-              "engine": "llama.cpp",
-              "precision": "Q4_K_M",
-              "style": "coral",
-              "context": "1k/1k",
-              "points": [
-                {"c": 1, "x": 140.45, "y": 135.95, "ms": 7.127},
-                {"c": 4, "x": 91.24, "y": 341.55, "ms": 10.98},
-                {"c": 16, "x": 40.17, "y": 575.11, "ms": 25.46}
-              ]
-            }
-          ]
-        },
-        {
-          "label": "Qwen3-30B-A3B (MoE 4-bit)",
-          "badge": "Matched 4-bit MoE · 1k/1k · Grouped-indirect NAX MoE · 0 router readbacks",
-          "precision": "16/16 exact greedy",
-          "detail": "Prefill 127.4 ms (8,037 tok/s) · 4-for-4 vs both",
-          "series": [
-            {
-              "engine": "Selkie 0.3.0 Metal 4",
-              "version": "0.3.0",
-              "precision": "Q4",
-              "style": "selkie",
-              "context": "direct · 0.6–2.5% CPU",
-              "parity_exact": "16/16",
-              "router_readbacks": 0,
-              "points": [
-                {"c": 1, "x": 207.55, "y": 207.55, "ms": 4.818},
-                {"c": 4, "x": 105.55, "y": 422.2, "ms": 9.474},
-                {"c": 16, "x": 62.56, "y": 1000.94, "ms": 15.985},
-                {"c": 64, "x": 32.95, "y": 2108.61, "ms": 30.352}
-              ]
-            },
-            {
-              "engine": "mlx_lm",
-              "precision": "4-bit g64",
-              "style": "sky",
-              "context": "direct · 50–124% CPU",
-              "points": [
-                {"c": 1, "x": 142.5, "y": 142.5, "ms": 7.018},
-                {"c": 4, "x": 94.8, "y": 379.21, "ms": 10.548},
-                {"c": 16, "x": 50.96, "y": 815.41, "ms": 19.622},
-                {"c": 64, "x": 24.25, "y": 1552.27, "ms": 41.23}
-              ]
-            },
-            {
-              "engine": "llama.cpp",
-              "precision": "Q4_K_M",
-              "style": "coral",
-              "context": "batched · steady server at c=4",
-              "points": [
-                {"c": 1, "x": 180.18, "y": 180.18, "ms": 5.55},
-                {"c": 4, "x": 92.32, "y": 369.28, "ms": 10.832},
-                {"c": 16, "x": 43.77, "y": 700.35, "ms": 22.846},
-                {"c": 64, "x": 16.63, "y": 1064.03, "ms": 60.149}
-              ]
-            }
-          ],
-          "note": "Selkie 0.3.0 leads both baselines at all four batch sizes. The llama.cpp result at c=4 measures steady server throughput."
-        }
-      ],
-      "highlights": [
-        "1.70× Prefill(GPU) ‖ Decode(CPU)",
-        "1.71× Verify(GPU) ‖ Dual-ANE",
-        "1.85× Dual-lane ANE scaling",
-        "0.4–2.5% host CPU (direct bursts)"
-      ]
-    },
-    {
-      "id": "tpu",
-      "version": "0.3.0",
-      "commit": "d5ac0cc",
-      "date": "2027-01-01",
-      "hardware": "Google TPU v6e",
-      "spec": "Trillium v6e · single chip · 1,600 GB/s HBM3E (1,459 GB/s meas.)",
-      "tabs": [
-        {
-          "label": "Llama-3-8B (Q4)",
-          "badge": "32L shape decode · ctx=1024 · synthetic weights",
-          "precision": "Q4 vs W8A8",
-          "detail": "4K INT8-KV · 3,180.1 tok/s (+74.6% vs BF16-KV)",
-          "caution": true,
-          "note": "Best Q4 uses W4A8 with FP8-KV through B=16. At B=64 both Q4 curves use W4A16 with INT8-KV and a folded mask, raising throughput from 78.02 to 92.06 tok/s/user.",
-          "series": [
-            {
-              "engine": "Selkie 0.3.0 Best Q4",
-              "version": "0.3.0",
-              "precision": "W4A8/W4A16",
-              "style": "selkie",
-              "context": "ctx=1024",
-              "points": [
-                {"c": 1, "x": 268.07, "y": 268.07, "ms": 3.73, "gbs": 1070.7, "format": "W4A8 · FP8-KV"},
-                {"c": 4, "x": 251.96, "y": 1007.82, "ms": 3.969, "gbs": 1057.0, "format": "W4A8 · FP8-KV"},
-                {"c": 16, "x": 186.06, "y": 2976.98, "ms": 5.375, "gbs": 930.4, "format": "W4A8 · FP8-KV"},
-                {"c": 64, "x": 92.06, "y": 5892.07, "ms": 10.862, "gbs": 756.9, "format": "W4A16 · INT8-KV · folded mask", "rel_l2": 0.00424}
-              ]
-            },
-            {
-              "engine": "Selkie 0.3.0 W4A16",
-              "version": "0.3.0",
-              "precision": "W4A16",
-              "style": "amber",
-              "context": "ctx=1024",
-              "role": "variant",
-              "points": [
-                {"c": 1, "x": 239.01, "y": 239.01, "ms": 4.184, "gbs": 970.7, "format": "BF16-KV"},
-                {"c": 4, "x": 241.0, "y": 963.99, "ms": 4.149, "gbs": 1075.8, "format": "BF16-KV · centered pair"},
-                {"c": 16, "x": 163.91, "y": 2622.49, "ms": 6.101, "gbs": 819.6, "format": "FP8-KV"},
-                {"c": 64, "x": 92.06, "y": 5892.07, "ms": 10.862, "gbs": 756.9, "format": "INT8-KV · folded mask", "rel_l2": 0.00424}
-              ]
-            },
-            {
-              "engine": "Selkie 0.3.0 W8A8",
-              "version": "0.3.0",
-              "precision": "W8A8",
-              "style": "sky",
-              "context": "ctx=1024",
-              "points": [
-                {"c": 1, "x": 153.53, "y": 153.53, "ms": 6.513, "gbs": 1093.1},
-                {"c": 4, "x": 144.04, "y": 576.17, "ms": 6.942, "gbs": 1083.6},
-                {"c": 16, "x": 117.94, "y": 1887.07, "ms": 8.479, "gbs": 1077.2},
-                {"c": 64, "x": 69.36, "y": 4438.91, "ms": 14.418, "gbs": 1080.3}
-              ]
-            }
-          ]
-        },
-        {
-          "label": "Qwen3-8B (Q4)",
-          "badge": "36L shape decode · ctx=1024 · synthetic weights",
-          "precision": "Q4 vs W8A8",
-          "detail": "4K INT8-KV · 2,916.3 tok/s (+78.8% vs BF16-KV)",
-          "caution": true,
-          "note": "Best Q4 uses W4A8 with FP8-KV through B=16. At B=64 both Q4 curves use W4A16 with INT8-KV and a folded mask.",
-          "series": [
-            {
-              "engine": "Selkie 0.3.0 Best Q4",
-              "version": "0.3.0",
-              "precision": "W4A8/W4A16",
-              "style": "selkie",
-              "context": "ctx=1024",
-              "points": [
-                {"c": 1, "x": 262.83, "y": 262.83, "ms": 3.805, "gbs": 1047.0, "format": "W4A8 · FP8-KV"},
-                {"c": 4, "x": 244.76, "y": 979.05, "ms": 4.086, "gbs": 1030.5, "format": "W4A8 · FP8-KV"},
-                {"c": 16, "x": 177.41, "y": 2838.57, "ms": 5.637, "gbs": 907.7, "format": "W4A8 · FP8-KV"},
-                {"c": 64, "x": 87.23, "y": 5582.59, "ms": 11.464, "gbs": 762.4, "format": "W4A16 · INT8-KV · folded mask", "rel_l2": 0.00490}
-              ]
-            },
-            {
-              "engine": "Selkie 0.3.0 W4A16",
-              "version": "0.3.0",
-              "precision": "W4A16",
-              "style": "amber",
-              "context": "ctx=1024",
-              "role": "variant",
-              "points": [
-                {"c": 1, "x": 233.64, "y": 233.64, "ms": 4.28, "gbs": 948.4},
-                {"c": 4, "x": 218.85, "y": 875.38, "ms": 4.569, "gbs": 987.5},
-                {"c": 16, "x": 156.16, "y": 2498.5, "ms": 6.404, "gbs": 798.9},
-                {"c": 64, "x": 87.23, "y": 5582.59, "ms": 11.464, "gbs": 762.4, "format": "INT8-KV · folded mask", "rel_l2": 0.00490}
-              ]
-            },
-            {
-              "engine": "Selkie 0.3.0 W8A8",
-              "version": "0.3.0",
-              "precision": "W8A8",
-              "style": "sky",
-              "context": "ctx=1024",
-              "points": [
-                {"c": 1, "x": 153.71, "y": 153.71, "ms": 6.506, "gbs": 1091.9},
-                {"c": 4, "x": 144.55, "y": 578.2, "ms": 6.918, "gbs": 1092.3},
-                {"c": 16, "x": 116.3, "y": 1860.79, "ms": 8.598, "gbs": 1089.6},
-                {"c": 64, "x": 64.94, "y": 4156.33, "ms": 15.398, "gbs": 1079.1}
-              ]
-            }
-          ]
-        },
-        {
-          "label": "Qwen3-30B-A3B (MoE Q4)",
-          "badge": "48L MoE shape decode · ctx=1024 · synthetic weights",
-          "precision": "W4A8 vs W4A16",
-          "detail": "4K INT8-KV · 2,314.8 tok/s (+42.3% vs BF16-KV)",
-          "caution": true,
-          "note": "At B=1, BF16-KV reached 348.64 tok/s and INT8-KV reached 344.0 tok/s (2.907 ms/step, cos=0.999979). W4A8 uses INT8-KV at B=4/16/64 and reaches 98.5% of the HBM roof at B=64.",
-          "series": [
-            {
-              "engine": "Selkie 0.3.0 W4A8 MoE",
-              "version": "0.3.0",
-              "precision": "W4A8",
-              "style": "selkie",
-              "context": "w4a8_split_u8",
-              "points": [
-                {"c": 1, "x": 348.64, "y": 348.64, "ms": 2.868, "gbs": 581.6, "format": "BF16-KV"},
-                {"c": 4, "x": 208.60, "y": 834.38, "ms": 4.794, "gbs": 932.2, "format": "INT8-KV"},
-                {"c": 16, "x": 88.77, "y": 1420.36, "ms": 11.265, "gbs": 1071.0, "format": "INT8-KV"},
-                {"c": 64, "x": 52.89, "y": 3384.94, "ms": 18.907, "gbs": 1070.9, "format": "INT8-KV", "roof_pct": 98.5}
-              ]
-            },
-            {
-              "engine": "Selkie 0.3.0 W4A16 MoE",
-              "version": "0.3.0",
-              "precision": "W4A16",
-              "style": "sky",
-              "context": "MXU pair",
-              "points": [
-                {"c": 1, "x": 204.06, "y": 204.06, "ms": 4.901, "gbs": 340.4},
-                {"c": 4, "x": 107.6, "y": 430.42, "ms": 9.293, "gbs": 502.6},
-                {"c": 16, "x": 46.06, "y": 736.94, "ms": 21.711, "gbs": 556.5},
-                {"c": 64, "x": 28.41, "y": 1818.44, "ms": 35.195, "gbs": 575.0}
-              ]
-            }
-          ]
-        }
-      ],
-      "highlights": [
-        "Single-chip fused training: 7.50 ms/step",
-        "419.5 TFLOP/s · 1.093M tok/s",
-        "2.64× vs unfused JAX (19.74 ms)",
-        "4K INT8-KV Llama-3-8B: 3,180.1 tok/s (+74.6%)",
-        "4K INT8-KV Qwen3-8B: 2,916.3 tok/s (+78.8%)",
-        "4K INT8-KV MoE: 2,314.8 tok/s (+42.3%)"
-      ]
-    }
-  ]
+  {
+    "id": "amd",
+    "version": "0.3.1",
+    "commit": "e1ecb11",
+    "date": "2027-01-01",
+    "hardware": "AMD MI300X",
+    "spec": "gfx942 · 4,525 GB/s HBM3",
+    "tabs": [
+      {
+        "label": "Qwen3-8B (4-bit)",
+        "badge": "Matched 4-bit (q4_g64) · 1k/128",
+        "precision": "q4_g64 · 4K Needle PASS",
+        "detail": "Smoke 3/3 PASS · 0 NaN",
+        "comparison": "sweep",
+        "series": [
+          {
+            "source": "selkie_mi300x_qwen3_8b_q4",
+            "engine": "Selkie 0.3.1 Pure-HIP",
+            "version": "0.3.1",
+            "precision": "Q4",
+            "style": "selkie",
+            "points": [
+              {
+                "c": 1,
+                "x": 244.1,
+                "y": 244.1,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 173.2,
+                "y": 692.8,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 135.84,
+                "y": 2173.5,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 62.49,
+                "y": 3999.6,
+                "ms": null
+              }
+            ],
+            "context": "1k/128 · q4_g64"
+          },
+          {
+            "source": "infx.mi300x_sg_qwen3_8b_awq",
+            "engine": "SGLang 1.0.0",
+            "precision": "AWQ",
+            "style": "sky",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 100.21,
+                "y": 99.75,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 100.94,
+                "y": 396.7,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 90.49,
+                "y": 1397.05,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 59.14,
+                "y": 3508.74,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "source": "infx.mi300x_vl_qwen3_8b_awq",
+            "engine": "vLLM 0.32.1",
+            "precision": "AWQ",
+            "style": "coral",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 89.3,
+                "y": 88.97,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 88.66,
+                "y": 350.09,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 81.57,
+                "y": 1250.81,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 55.61,
+                "y": 3314.97,
+                "ms": null
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "label": "Qwen3-30B-A3B (MoE 4-bit)",
+        "badge": "4-bit MoE (q4_g64) · 1k/128 vs vLLM (1k/1k)",
+        "precision": "q4_g64 · 4K Needle PASS",
+        "detail": "Smoke 3/3 PASS · 0 NaN",
+        "comparison": "sweep",
+        "series": [
+          {
+            "source": "selkie_mi300x_qwen3_30b_a3b_q4_b4_p512",
+            "engine": "Selkie 0.3.1 Pure-HIP",
+            "version": "0.3.1",
+            "precision": "Q4",
+            "style": "selkie",
+            "context": "1k/128 · q4_g64",
+            "points": [
+              {
+                "c": 1,
+                "x": 212.1,
+                "y": 212.1,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 158.35,
+                "y": 633.4,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 82.19,
+                "y": 1315.1,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 31.0,
+                "y": 1984.2,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "source": "infx.mi300x_vl_qwen3_30b_a3b_gptq_int4",
+            "engine": "vLLM 0.32.1",
+            "precision": "GPTQ-Int4",
+            "style": "coral",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 91.14,
+                "y": 90.6,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 79.48,
+                "y": 308.42,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 60.03,
+                "y": 932.15,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 37.61,
+                "y": 2251.52,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "source": "infx.mi300x_vl_qwen3_30b_a3b_w4a16",
+            "engine": "vLLM 0.32.1",
+            "precision": "W4A16",
+            "style": "amber",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 67.94,
+                "y": 67.57,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 59.76,
+                "y": 233.19,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 48.07,
+                "y": 753.5,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 37.16,
+                "y": 2221.94,
+                "ms": null
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "label": "Llama-3-8B",
+        "badge": "4-bit (q4_g64) · 1k/128 vs BF16 baselines (1k/1k)",
+        "precision": "q4_g64 · 4K Needle PASS",
+        "detail": "Smoke 3/3 PASS · 0 NaN",
+        "comparison": "mixed",
+        "caution": true,
+        "series": [
+          {
+            "source": "selkie_mi300x_llama3_8b_q4_b1_p512",
+            "engine": "Selkie 0.3.1 Pure-HIP",
+            "version": "0.3.1",
+            "precision": "Q4",
+            "style": "selkie",
+            "context": "1k/128 · q4_g64",
+            "points": [
+              {
+                "c": 1,
+                "x": 263.2,
+                "y": 263.2,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 187.3,
+                "y": 749.2,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 147.99,
+                "y": 2367.8,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 68.26,
+                "y": 4368.9,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "source": "infx.mi300x_sg_llama3_8b",
+            "engine": "SGLang 1.0.0",
+            "precision": "BF16",
+            "style": "sky",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 166.43,
+                "y": 164.77,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 157.78,
+                "y": 612.77,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 135.28,
+                "y": 2041.7,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 80.57,
+                "y": 4581.13,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "source": "infx.mi300x_vl_llama3_8b",
+            "engine": "vLLM 0.32.1",
+            "precision": "BF16",
+            "style": "coral",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 210.71,
+                "y": 208.29,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 166.94,
+                "y": 651.38,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 139.01,
+                "y": 2101.27,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 80.88,
+                "y": 4631.6,
+                "ms": null
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "blackwell",
+    "version": "0.3.1",
+    "commit": "e1ecb11",
+    "date": "2027-01-01",
+    "hardware": "NVIDIA B300 MIG",
+    "spec": "sm_103a MIG 1g.34gb · 917 GB/s theoretical",
+    "tabs": [
+      {
+        "label": "Qwen3-8B (4-bit AWQ)",
+        "badge": "Matched 4-bit AWQ · 1k/128 vs HTTP 1k/1k",
+        "precision": "AWQ · 100.0% parity",
+        "detail": "KL 0.01 mBPB · 4K Needle PASS · 0 NaN · 0 Batch Leak",
+        "series": [
+          {
+            "engine": "Selkie 0.3.1 Pure-CUDA",
+            "version": "0.3.1",
+            "precision": "AWQ",
+            "style": "selkie",
+            "context": "1k/128 · 1g.34gb",
+            "spills": 0,
+            "source": "selkie_b300_qwen3_8b_awq",
+            "points": [
+              {
+                "c": 1,
+                "x": 109.45,
+                "y": 109.45,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 77.71,
+                "y": 310.83,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 48.76,
+                "y": 780.16,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 17.83,
+                "y": 1141.03,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "source": "infx.b300_sg_qwen3_8b_awq",
+            "engine": "SGLang",
+            "precision": "AWQ",
+            "style": "sky",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 90.84,
+                "y": 88.46,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 83.06,
+                "y": 305.97,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 54.22,
+                "y": 747.19,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 20.09,
+                "y": 902.67,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "source": "infx.b300_vl_qwen3_8b_awq",
+            "engine": "vLLM",
+            "precision": "AWQ",
+            "style": "coral",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 87.85,
+                "y": 85.6,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 80.69,
+                "y": 296.79,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 50.94,
+                "y": 738.88,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 20.56,
+                "y": 1081.98,
+                "ms": null
+              }
+            ]
+          }
+        ],
+        "note": "Selkie 0.3.1 leads both HTTP servers at all four concurrency levels on 1k/128."
+      },
+      {
+        "label": "Qwen3-30B-A3B (MoE 4-bit)",
+        "badge": "Matched 4-bit MoE · 1k/128 vs HTTP 1k/1k",
+        "precision": "AWQ · 804.1 GB/s (87.7%)",
+        "detail": "same_vs_distinct 0.0 mBPB · 4K Needle PASS · 0 NaN · 0 Batch Leak",
+        "series": [
+          {
+            "engine": "Selkie 0.3.1 Pure-CUDA",
+            "version": "0.3.1",
+            "precision": "AWQ",
+            "style": "selkie",
+            "context": "1k/128 · 1g.34gb",
+            "points": [
+              {
+                "c": 1,
+                "x": 193.08,
+                "y": 193.08,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 114.41,
+                "y": 457.63,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 65.07,
+                "y": 1041.15,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 20.49,
+                "y": 1311.16,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "engine": "vLLM",
+            "precision": "GPTQ-Int4",
+            "style": "coral",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 157.82,
+                "y": 153.07
+              },
+              {
+                "c": 4,
+                "x": 96.96,
+                "y": 370.71
+              },
+              {
+                "c": 16,
+                "x": 48.99,
+                "y": 724.0
+              },
+              {
+                "c": 64,
+                "x": 19.28,
+                "y": 1012.93
+              }
+            ]
+          },
+          {
+            "engine": "SGLang",
+            "precision": "GPTQ-Int4",
+            "style": "sky",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 152.43,
+                "y": 148.19
+              },
+              {
+                "c": 4,
+                "x": 93.15,
+                "y": 358.54
+              },
+              {
+                "c": 16,
+                "x": 49.32,
+                "y": 732.57
+              },
+              {
+                "c": 64,
+                "x": 27.44,
+                "y": 915.68
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "label": "Llama-3-8B (BF16)",
+        "badge": "Matched BF16 · 1k/128 vs HTTP 1k/1k",
+        "precision": "BF16 · 151/151 numcheck",
+        "detail": "numcheck --backend cuda 151/151 PASS on B300 MIG & L4",
+        "series": [
+          {
+            "engine": "Selkie 0.3.1 Pure-CUDA",
+            "version": "0.3.1",
+            "precision": "BF16",
+            "style": "selkie",
+            "context": "1k/128 · 1g.34gb",
+            "spills": 0,
+            "source": "selkie_b300_llama3_8b_bf16",
+            "parity_exact": "6/6",
+            "points": [
+              {
+                "c": 1,
+                "x": 47.79,
+                "y": 47.79,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 42.81,
+                "y": 171.25,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 31.08,
+                "y": 497.3,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 14.71,
+                "y": 941.14,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "source": "infx.b300_sg_llama3_8b_bf16",
+            "engine": "SGLang",
+            "precision": "BF16",
+            "style": "sky",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 52.56,
+                "y": 52.31,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 49.53,
+                "y": 195.67,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 41.31,
+                "y": 639.44,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 31.64,
+                "y": 969.55,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "source": "infx.b300_vl_llama3_8b_bf16",
+            "engine": "vLLM",
+            "precision": "BF16",
+            "style": "coral",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 49.18,
+                "y": 48.96,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 45.09,
+                "y": 178.0,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 38.51,
+                "y": 603.53,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 25.69,
+                "y": 1032.73,
+                "ms": null
+              }
+            ]
+          }
+        ],
+        "note": "Selkie 0.3.1 Meta-Llama-3-8B BF16 1k/128 measured at c=1/4/16/64."
+      },
+      {
+        "label": "Qwen3-8B (BF16)",
+        "badge": "BF16 · 1k/128 · 1g.34gb",
+        "precision": "BF16 · 151/151 numcheck",
+        "detail": "numcheck --backend cuda 151/151 PASS on B300 MIG & L4",
+        "series": [
+          {
+            "engine": "Selkie 0.3.1 Pure-CUDA",
+            "version": "0.3.1",
+            "precision": "BF16",
+            "style": "selkie",
+            "context": "1k/128 · 1g.34gb",
+            "points": [
+              {
+                "c": 1,
+                "x": 47.56,
+                "y": 47.56,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 42.34,
+                "y": 169.38,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 29.86,
+                "y": 477.71,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 13.51,
+                "y": 864.47,
+                "ms": null
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "ada",
+    "version": "0.3.0",
+    "commit": "d5ac0cc",
+    "date": "2027-01-01",
+    "hardware": "NVIDIA L4",
+    "spec": "sm_89 · 300 GB/s",
+    "tabs": [
+      {
+        "label": "Qwen3-8B (4-bit AWQ)",
+        "badge": "Matched 4-bit AWQ · CUDA Graph (short ctx) vs HTTP 1k/1k",
+        "precision": "AWQ · Parity passed",
+        "detail": "2.64× vs SGLang at c=64 · KL 0.0",
+        "series": [
+          {
+            "engine": "Selkie 0.3.0 Pure-CUDA",
+            "version": "0.3.0",
+            "precision": "AWQ",
+            "style": "selkie",
+            "context": "CUDA Graph · short ctx",
+            "spills": 0,
+            "source": "selkie_l4_qwen3_8b_awq",
+            "points": [
+              {
+                "c": 1,
+                "x": 45.16,
+                "y": 45.16,
+                "ms": 22.144,
+                "gbs": 219.1,
+                "parity_ok": true,
+                "kl_mbits": 0.0,
+                "mode": "h2_w"
+              },
+              {
+                "c": 4,
+                "x": 46.27,
+                "y": 185.06,
+                "ms": 21.615,
+                "gbs": 224.4,
+                "parity_ok": true,
+                "kl_mbits": 0.0,
+                "mode": "mma"
+              },
+              {
+                "c": 16,
+                "x": 43.52,
+                "y": 696.33,
+                "ms": 22.978,
+                "gbs": 211.1,
+                "parity_ok": true,
+                "kl_mbits": 0.0,
+                "mode": "mma"
+              },
+              {
+                "c": 64,
+                "x": 20.62,
+                "y": 1319.68,
+                "ms": 48.497,
+                "gbs": 100.0,
+                "parity_ok": true,
+                "kl_mbits": 0.0,
+                "mode": "mma"
+              }
+            ]
+          },
+          {
+            "source": "infx.l4_sg_qwen3_8b_awq",
+            "engine": "SGLang 1.0.1",
+            "precision": "AWQ",
+            "style": "sky",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 46.87,
+                "y": 46.27,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 41.26,
+                "y": 156.96,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 26.19,
+                "y": 387.69,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 13.86,
+                "y": 499.65,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "source": "infx.l4_vl_qwen3_8b_awq",
+            "engine": "vLLM 0.36.0",
+            "precision": "AWQ",
+            "style": "coral",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 45.75,
+                "y": 45.17,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 40.26,
+                "y": 154.55,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 24.79,
+                "y": 376.63,
+                "ms": null
+              }
+            ]
+          }
+        ],
+        "note": "At c=1, Selkie 0.3.0 measured 45.16 tok/s, vLLM 45.17 and SGLang 46.27. Selkie 0.3.0 leads both at c=4 and c=16. Only SGLang has a c=64 server result."
+      },
+      {
+        "label": "Qwen3-30B-A3B (MoE 4-bit)",
+        "badge": "Matched 4-bit MoE · ctx=1024 CUDA Graph (fits B=64 in 24 GB) vs HTTP 1k/1k",
+        "precision": "GPTQ 8/8 · AWQ 6/8",
+        "detail": "Fits B=64 in 24 GB · 0 router readbacks",
+        "series": [
+          {
+            "engine": "Selkie 0.3.0 Pure-CUDA",
+            "version": "0.3.0",
+            "precision": "AWQ",
+            "style": "selkie",
+            "context": "ctx=1024 CUDA Graph",
+            "spills": 0,
+            "router_readbacks": 0,
+            "points": [
+              {
+                "c": 1,
+                "x": 101.25,
+                "y": 101.25,
+                "ms": 9.876,
+                "gbs": 208.1,
+                "parity_ok": true,
+                "kl_mbits": 0.0,
+                "mode": "h2_w"
+              },
+              {
+                "c": 4,
+                "x": 55.54,
+                "y": 222.18,
+                "ms": 18.003,
+                "gbs": 114.1,
+                "parity_ok": true,
+                "kl_mbits": 0.0,
+                "mode": "mma"
+              },
+              {
+                "c": 16,
+                "x": 42.6,
+                "y": 681.59,
+                "ms": 23.475,
+                "gbs": 87.5,
+                "parity_ok": true,
+                "kl_mbits": 0.0,
+                "mode": "mma"
+              },
+              {
+                "c": 64,
+                "x": 18.34,
+                "y": 1173.72,
+                "ms": 54.527,
+                "gbs": 37.7,
+                "parity_ok": false,
+                "kl_mbits": 0.0,
+                "mode": "mma",
+                "decode0_kl_mbits": 0.0012
+              }
+            ]
+          },
+          {
+            "engine": "Selkie 0.3.0 Pure-CUDA",
+            "version": "0.3.0",
+            "precision": "GPTQ-Int4",
+            "style": "amber",
+            "context": "ctx=1024 CUDA Graph",
+            "role": "variant",
+            "parity_exact": "8/8",
+            "points": [
+              {
+                "c": 1,
+                "x": 101.25,
+                "y": 101.25,
+                "ms": 9.876,
+                "gbs": 208.1,
+                "parity_ok": true,
+                "kl_mbits": 0.0,
+                "mode": "h2_w"
+              },
+              {
+                "c": 4,
+                "x": 54.79,
+                "y": 219.18,
+                "ms": 18.25,
+                "gbs": 112.6,
+                "parity_ok": true,
+                "kl_mbits": 0.0,
+                "mode": "mma"
+              },
+              {
+                "c": 16,
+                "x": 42.07,
+                "y": 673.14,
+                "ms": 23.769,
+                "gbs": 86.5,
+                "parity_ok": true,
+                "kl_mbits": 0.0,
+                "mode": "mma"
+              },
+              {
+                "c": 64,
+                "x": 18.25,
+                "y": 1168.22,
+                "ms": 54.784,
+                "gbs": 37.5,
+                "parity_ok": true,
+                "kl_mbits": 0.0,
+                "mode": "mma"
+              }
+            ]
+          },
+          {
+            "engine": "SGLang 1.0.1",
+            "precision": "AWQ",
+            "style": "sky",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 91.41,
+                "y": 90.15
+              },
+              {
+                "c": 4,
+                "x": 49.76,
+                "y": 193.18
+              },
+              {
+                "c": 16,
+                "x": 28.6,
+                "y": 438.88
+              },
+              {
+                "c": 32,
+                "x": 26.25,
+                "y": 402.4
+              }
+            ]
+          },
+          {
+            "engine": "vLLM 0.36.0",
+            "precision": "AWQ",
+            "style": "coral",
+            "context": "1k/1k HTTP",
+            "points": [
+              {
+                "c": 1,
+                "x": 88.14,
+                "y": 86.95
+              },
+              {
+                "c": 4,
+                "x": 47.81,
+                "y": 186.15
+              },
+              {
+                "c": 16,
+                "x": 27.94,
+                "y": 375.13
+              },
+              {
+                "c": 32,
+                "x": 25.59,
+                "y": 415.84
+              }
+            ]
+          }
+        ],
+        "note": "The HTTP runs stop at c=32. Selkie 0.3.0 fits B=64 in 24 GB."
+      },
+      {
+        "label": "Llama-3-8B (BF16)",
+        "badge": "BF16 · ctx=1024 CUDA Graph · 83.3% DRAM roof (no L4 BF16 HTTP baseline)",
+        "precision": "6/6 exact · BF16",
+        "detail": "249.8 GB/s (83.3% of 300 GB/s)",
+        "series": [
+          {
+            "engine": "Selkie 0.3.0 Pure-CUDA",
+            "version": "0.3.0",
+            "precision": "BF16",
+            "style": "selkie",
+            "context": "ctx=1024 CUDA Graph",
+            "spills": 0,
+            "parity_exact": "6/6",
+            "points": [
+              {
+                "c": 1,
+                "x": 16.64,
+                "y": 16.64,
+                "ms": 60.092,
+                "gbs": 249.8,
+                "roof_pct": 83.3,
+                "parity_ok": true,
+                "kl_mbits": 0.0
+              },
+              {
+                "c": 4,
+                "x": 15.79,
+                "y": 63.16,
+                "ms": 63.334,
+                "gbs": 237.0,
+                "roof_pct": 79.0,
+                "parity_ok": true,
+                "kl_mbits": 0.0
+              },
+              {
+                "c": 16,
+                "x": 14.16,
+                "y": 226.51,
+                "ms": 70.639,
+                "gbs": 212.5,
+                "roof_pct": 70.8,
+                "parity_ok": true,
+                "kl_mbits": 0.0
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "apple",
+    "version": "0.3.1",
+    "commit": "e1ecb11",
+    "date": "2027-01-01",
+    "hardware": "Apple M5 Ultra",
+    "spec": "apple10 · 80c GPU + 36c CPU + 32c ANE · 256 GiB UMA",
+    "tabs": [
+      {
+        "label": "Qwen3-8B (4-bit)",
+        "badge": "Metal 4 NAX (q4_g64) · 1k/128",
+        "precision": "q4_g64 · 4K Needle PASS",
+        "detail": "Smoke 3/3 PASS · 0 NaN",
+        "series": [
+          {
+            "engine": "Selkie 0.3.1 Metal 4",
+            "version": "0.3.1",
+            "precision": "Q4",
+            "style": "selkie",
+            "context": "1k/128 · Metal 4 NAX q4_g64",
+            "source": "m5u_qwen3_8b_4bit.selkie",
+            "parity_exact": "16/16",
+            "points": [
+              {
+                "c": 1,
+                "x": 161.64,
+                "y": 161.64,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 107.68,
+                "y": 430.72,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 83.36,
+                "y": 1333.74,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "source": "m5u_qwen3_8b_4bit.mlx_lm",
+            "engine": "mlx_lm",
+            "precision": "4-bit",
+            "style": "sky",
+            "context": "1k/1k",
+            "points": [
+              {
+                "c": 1,
+                "x": 162.85,
+                "y": 157.63,
+                "ms": 6.141
+              },
+              {
+                "c": 4,
+                "x": 123.89,
+                "y": 404.34,
+                "ms": 8.066
+              },
+              {
+                "c": 16,
+                "x": 84.65,
+                "y": 1056.59,
+                "ms": 11.808
+              }
+            ]
+          },
+          {
+            "source": "m5u_qwen3_8b_4bit.llama_cpp",
+            "engine": "llama.cpp",
+            "precision": "Q4_K_M",
+            "style": "coral",
+            "context": "1k/1k",
+            "points": [
+              {
+                "c": 1,
+                "x": 140.45,
+                "y": 135.95,
+                "ms": 7.127
+              },
+              {
+                "c": 4,
+                "x": 91.24,
+                "y": 341.55,
+                "ms": 10.98
+              },
+              {
+                "c": 16,
+                "x": 40.17,
+                "y": 575.11,
+                "ms": 25.46
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "label": "Qwen3-30B-A3B (MoE 4-bit)",
+        "badge": "Metal 4 NAX (q4_g64) MoE · 1k/128",
+        "precision": "q4_g64 · 0 Batch Leak",
+        "detail": "same_vs_distinct 5.86e-6 mBPB · 4K Needle PASS · Smoke 3/3 PASS · 0 NaN",
+        "series": [
+          {
+            "engine": "Selkie 0.3.1 Metal 4",
+            "version": "0.3.1",
+            "precision": "Q4",
+            "style": "selkie",
+            "context": "1k/128 · Metal 4 NAX q4_g64",
+            "parity_exact": "16/16",
+            "router_readbacks": 0,
+            "points": [
+              {
+                "c": 1,
+                "x": 202.18,
+                "y": 202.18,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 132.76,
+                "y": 531.05,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 90.46,
+                "y": 1447.38,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "engine": "mlx_lm",
+            "precision": "4-bit g64",
+            "style": "sky",
+            "context": "direct · 50–124% CPU",
+            "points": [
+              {
+                "c": 1,
+                "x": 142.5,
+                "y": 142.5,
+                "ms": 7.018
+              },
+              {
+                "c": 4,
+                "x": 94.8,
+                "y": 379.21,
+                "ms": 10.548
+              },
+              {
+                "c": 16,
+                "x": 50.96,
+                "y": 815.41,
+                "ms": 19.622
+              },
+              {
+                "c": 64,
+                "x": 24.25,
+                "y": 1552.27,
+                "ms": 41.23
+              }
+            ]
+          },
+          {
+            "engine": "llama.cpp",
+            "precision": "Q4_K_M",
+            "style": "coral",
+            "context": "batched · steady server at c=4",
+            "points": [
+              {
+                "c": 1,
+                "x": 180.18,
+                "y": 180.18,
+                "ms": 5.55
+              },
+              {
+                "c": 4,
+                "x": 92.32,
+                "y": 369.28,
+                "ms": 10.832
+              },
+              {
+                "c": 16,
+                "x": 43.77,
+                "y": 700.35,
+                "ms": 22.846
+              },
+              {
+                "c": 64,
+                "x": 16.63,
+                "y": 1064.03,
+                "ms": 60.149
+              }
+            ]
+          }
+        ],
+        "note": "Selkie 0.3.1 leads both baselines at c=1, 4, and 16 on 1k/128."
+      }
+    ],
+    "highlights": [
+      "1.70× Prefill(GPU) ‖ Decode(CPU)",
+      "1.71× Verify(GPU) ‖ Dual-ANE",
+      "1.85× Dual-lane ANE scaling",
+      "0.4–2.5% host CPU (direct bursts)"
+    ]
+  },
+  {
+    "id": "tpu",
+    "version": "0.3.1",
+    "commit": "e1ecb11",
+    "date": "2027-01-01",
+    "hardware": "Google TPU v6e",
+    "spec": "Trillium v6e · single chip · 1,600 GB/s HBM3E (1,481 GB/s XLA)",
+    "tabs": [
+      {
+        "label": "Llama-3-8B (Q4)",
+        "badge": "32L shape decode · S=1024",
+        "precision": "60/60 live parity · cos=1.0",
+        "detail": "S=4096: 3,360.5 tok/s",
+        "caution": true,
+        "note": "Selkie 0.3.1 factored BF16 + multi-step decode burst reaches 8,715.7 tok/s at c=64 (60/60 live parity, cos=1.0).",
+        "series": [
+          {
+            "engine": "Selkie 0.3.1 Q4",
+            "version": "0.3.1",
+            "precision": "Q4",
+            "style": "selkie",
+            "context": "S=1024",
+            "points": [
+              {
+                "c": 1,
+                "x": 319.9,
+                "y": 319.9,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 281.27,
+                "y": 1125.1,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 230.34,
+                "y": 3685.5,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 136.18,
+                "y": 8715.7,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "engine": "Selkie 0.3.0 W8A8",
+            "version": "0.3.0",
+            "precision": "W8A8",
+            "style": "sky",
+            "context": "ctx=1024",
+            "points": [
+              {
+                "c": 1,
+                "x": 153.53,
+                "y": 153.53,
+                "ms": 6.513,
+                "gbs": 1093.1
+              },
+              {
+                "c": 4,
+                "x": 144.04,
+                "y": 576.17,
+                "ms": 6.942,
+                "gbs": 1083.6
+              },
+              {
+                "c": 16,
+                "x": 117.94,
+                "y": 1887.07,
+                "ms": 8.479,
+                "gbs": 1077.2
+              },
+              {
+                "c": 64,
+                "x": 69.36,
+                "y": 4438.91,
+                "ms": 14.418,
+                "gbs": 1080.3
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "label": "Qwen3-8B (Q4)",
+        "badge": "36L shape decode · S=1024",
+        "precision": "Q4 vs 0.3.0 W8A8",
+        "detail": "S=4096: 3,053.0 tok/s",
+        "caution": true,
+        "note": "Selkie 0.3.1 reaches 8,067.4 tok/s at c=64 (S=1024) and 3,053.0 tok/s at S=4096.",
+        "series": [
+          {
+            "engine": "Selkie 0.3.1 Q4",
+            "version": "0.3.1",
+            "precision": "Q4",
+            "style": "selkie",
+            "context": "S=1024",
+            "points": [
+              {
+                "c": 1,
+                "x": 310.6,
+                "y": 310.6,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 282.12,
+                "y": 1128.5,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 224.12,
+                "y": 3585.9,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 126.05,
+                "y": 8067.4,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "engine": "Selkie 0.3.0 W8A8",
+            "version": "0.3.0",
+            "precision": "W8A8",
+            "style": "sky",
+            "context": "ctx=1024",
+            "points": [
+              {
+                "c": 1,
+                "x": 153.71,
+                "y": 153.71,
+                "ms": 6.506,
+                "gbs": 1091.9
+              },
+              {
+                "c": 4,
+                "x": 144.55,
+                "y": 578.2,
+                "ms": 6.918,
+                "gbs": 1092.3
+              },
+              {
+                "c": 16,
+                "x": 116.3,
+                "y": 1860.79,
+                "ms": 8.598,
+                "gbs": 1089.6
+              },
+              {
+                "c": 64,
+                "x": 64.94,
+                "y": 4156.33,
+                "ms": 15.398,
+                "gbs": 1079.1
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "label": "Qwen3-30B-A3B (MoE Q4)",
+        "badge": "48L MoE shape decode · S=1024",
+        "precision": "MoE Q4",
+        "detail": "S=4096: 2,464.3 tok/s",
+        "caution": true,
+        "note": "Selkie 0.3.1 reaches 400.0 tok/s at c=1 and 3,532.4 tok/s at c=64 (S=1024), and 2,464.3 tok/s at S=4096.",
+        "series": [
+          {
+            "engine": "Selkie 0.3.1 MoE Q4",
+            "version": "0.3.1",
+            "precision": "Q4",
+            "style": "selkie",
+            "context": "S=1024",
+            "points": [
+              {
+                "c": 1,
+                "x": 400.0,
+                "y": 400.0,
+                "ms": null
+              },
+              {
+                "c": 4,
+                "x": 224.2,
+                "y": 896.8,
+                "ms": null
+              },
+              {
+                "c": 16,
+                "x": 95.46,
+                "y": 1527.3,
+                "ms": null
+              },
+              {
+                "c": 64,
+                "x": 55.19,
+                "y": 3532.4,
+                "ms": null
+              }
+            ]
+          },
+          {
+            "engine": "Selkie 0.3.0 W4A16 MoE",
+            "version": "0.3.0",
+            "precision": "W4A16",
+            "style": "sky",
+            "context": "MXU pair",
+            "points": [
+              {
+                "c": 1,
+                "x": 204.06,
+                "y": 204.06,
+                "ms": 4.901,
+                "gbs": 340.4
+              },
+              {
+                "c": 4,
+                "x": 107.6,
+                "y": 430.42,
+                "ms": 9.293,
+                "gbs": 502.6
+              },
+              {
+                "c": 16,
+                "x": 46.06,
+                "y": 736.94,
+                "ms": 21.711,
+                "gbs": 556.5
+              },
+              {
+                "c": 64,
+                "x": 28.41,
+                "y": 1818.44,
+                "ms": 35.195,
+                "gbs": 575.0
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "highlights": [
+      "Llama-3-8B c=64: 8,715.7 tok/s (S=4096: 3,360.5)",
+      "Qwen3-8B c=64: 8,067.4 tok/s (S=4096: 3,053.0)",
+      "Qwen3-30B-A3B: 400.0 (c=1) / 3,532.4 tok/s (c=64)",
+      "60/60 live parity · cos=1.0",
+      "XLA stream 1,481 GB/s vs Pallas grid=(1,) 1,081 GB/s",
+      "Single-chip fused training: 7.50 ms/step (419.5 TFLOP/s)"
+    ]
+  }
+]
 </script>
 </body>
 </html>

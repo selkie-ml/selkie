@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.3.1] - Unreleased
+## [0.3.1] - 2027-01-01
 
 ### Inference, Serving & Decode Optimization
 
@@ -13,7 +13,7 @@
 
 ### Google Cloud TPU v6e (Trillium)
 
-- **Default-ON factored BF16 & multi-step decode bursts:** Enabled byte-factored BF16 Q4 decode by default for `B<=16`, added multi-step `make_decode_burst` execution to eliminate host dispatch gaps, and added opt-in `q4_g128`, `factored_i8`, and pipelined native KV variants alongside exact `K=24` resident MoE execution (up to 8,493 tok/s on Llama-3-8B `g128`, 7,964 tok/s on Qwen3-8B `g128`, and 3,448 tok/s on Qwen3-30B-A3B `g128` in synthetic benchmarks).
+- **Default-ON factored BF16 & multi-step decode bursts:** Enabled byte-factored BF16 Q4 decode by default for `B<=16`, added multi-step `make_decode_burst` execution to eliminate host dispatch gaps, and added opt-in `q4_g128`, `factored_i8`, and pipelined native KV variants alongside vectorized staging-buffer `two_stage_moe`, opt-in `g256`, dense `dma_slots` 2..6, and exact `K=24` resident MoE execution (reaching **8,715.7 tok/s** at `B=64` and **319.9 tok/s** at `B=1` on Llama-3-8B, **8,067.4 tok/s** at `B=64` on Qwen3-8B, and **3,532.4 tok/s** at `B=64` / **400.0 tok/s** at `B=1` on Qwen3-30B-A3B).
 - **Fused decode ops & wider panels:** Added `tk=2048/4096` panels with 3-slot DMA pipelining, fused `post_qkv_rope_kv_write`, dual-accumulator factored BF16 dots, `vmem_resident` MoE execution, and vectorized `block_m=128` Pallas codegen with exact 3-pass BF16 MXU RoPE and split `gdn_prefill`/`gdn_decode` XProf LOGO-CV calibration.
 
 ### Training Rematerialization
@@ -34,10 +34,17 @@
 - **Codegen safety invariants:** Fixed fault-flag propagation, 64-bit offset arithmetic, and `OrderPolicy.EXACT` enforcement (rejecting nondeterministic `atomicAdd` paths when exact ordering is required).
 - **Soundness & proof fixes:** Fixed fidelity, symbolic layout, sentinel handling, Q0.48 verification, codec catalog, execution plan, and `numpy_ref` soundness defects with targeted regression tests.
 
+### ROCm/HIP, Metal 4 & Packaging Hygiene
+
+- **AMD MI300X ROCm/HIP batch-isolation & Q4 parity:** Fixed ROCm HIP batch-isolation defects, MoE grid splitting, and Q4 GEMV/MFMA parity using pure-`ctypes` `libamdhip64.so`, and added a matched-width sibling leak control to `quality_sanity.py` (`4,368.9 tok/s` Llama-3-8B, `3,999.6 tok/s` Qwen3-8B, and `1,984.2 tok/s` Qwen3-30B-A3B at `B=64`, `q4_g64`, `1k/128`, 4K Needle PASS, 0 NaN).
+- **Zero-MLX Metal 4 Qwen4 native loader:** Removed legacy `mlx` dependencies from `metal4/serve_adapter.py` and `qwen4_plan.py` with streaming weight upload.
+- **Zero-PyTorch / Zero-MLX packaging extras:** Removed `torch>=2.4` from `cuda`/`rocm` extras, removed `dev-torch`, and removed `mlx` from the `metal` extra in `pyproject.toml` (`cuda = []`, `rocm = []`, `metal = []`, keeping `tpu = ["jax", "ml-dtypes"]`).
+
 ### Documentation
 
-- Updated `docs/HARDWARE_NOTES.md` with verified findings across Apple M5 Ultra SME2, Intel Xeon 6 (Granite Rapids) AMX, NVIDIA Ada/Blackwell, AMD MI300X `E4M3FNUZ`/`E4M3FN`, and Google Cloud TPU v6e multi-step decode bursts.
+- Updated `docs/HARDWARE_NOTES.md` with verified findings across Apple M5 Ultra SME2, Intel Xeon 6 (Granite Rapids) AMX, NVIDIA Ada/Blackwell, AMD MI300X `E4M3FNUZ`/`E4M3FN`, and Google Cloud TPU v6e multi-step decode bursts and single-queue Pallas `make_async_copy` (`1,081 GB/s`) vs XLA (`1,481 GB/s`) HBM streaming.
 - Added `docs/RELEASE_CHECKLIST.md` with the 8-step release runbook.
+- Refreshed `site/benchmarks.html` and `site/data/benchmarks.json` with verified `0.3.1` throughput and quality-sanity receipts.
 
 ## [0.3.0]
 

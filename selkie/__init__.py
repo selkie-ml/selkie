@@ -4,7 +4,7 @@ from importlib import import_module
 import sys
 from types import ModuleType
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __all__ = (
     "__version__", "Schedule", "InterconnectSpec", "LossSpec", "OptimizerSpec",
     "RematPlan", "ShardingPlan", "TrainingGraph", "build_training_graph",

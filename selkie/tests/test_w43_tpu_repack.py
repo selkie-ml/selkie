@@ -209,7 +209,7 @@ def test_dense_reservation_and_compiler_limits():
     limits = [kw.value for call in ast.walk(tree) if isinstance(call, ast.Call)
               and getattr(call.func, "attr", None) == "CompilerParams"
               for kw in call.keywords if kw.arg == "vmem_limit_bytes"]
-    assert len(limits) == 6 and all(node.func.id == "_weights_vmem_limit" for node in limits)
+    assert len(limits) == 7 and all(node.func.id == "_weights_vmem_limit" for node in limits)
     compiler = {}
     dense._resolve_tiles(8, 128, 128, False, "v6e", 8, 128, 128, 1, size,
                          scaled=False, compiler_options=compiler)
