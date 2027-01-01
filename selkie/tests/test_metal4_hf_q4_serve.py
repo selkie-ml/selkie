@@ -152,14 +152,14 @@ def test_program_spec_b32_b64(batch, nax, vocab, monkeypatch):
             assert "candidates[(row+tid)*PANELS+tg.x]" in body
             assert "logits[(row+r)*N+col]" in body
         else:
-            assert "candidates[(row+r)*(N/64)+tg.x]" in body
+            assert ("candidates[(row+r)*(N/WIDTH)+tg.x]" if nax else "candidates[(row+r)*(N/64)+tg.x]") in body
             if nax:
                 assert "uint dst = (row+r)*N+col;" in body and "logits[dst]" in body
                 assert "Q4WeightTiles" in body and "xs+k0" in body and "dynamic_length" not in body
                 assert "reinterpret_cast<threadgroup float *>(t.ws)" in body
                 assert body.count("threadgroup_barrier") == 3
                 assert f"M = {b};" in body and f"SG = {4 if b == 64 else 8};" in body
-                assert "M*64*sizeof(float) <= sizeof(t.ws)" in body and "r += SG" in body
+                assert "M*WIDTH*sizeof(float) <= sizeof(t.ws)" in body and "r += SG" in body
             else:
                 assert "logits[(row+r)*N+col0+lane]" in body
         if nax:
@@ -247,6 +247,11 @@ def _check_dispatches(c, kernels, plans, ids):
         rows, splits = geometry[name]
         prefill = name.startswith("prefill")
         ops = [op for e in plan["epochs"] for op in e["ops"]]
+        nax_mode = any(key.endswith("_nax") for key in kernels)
+        aligned_q = c.hidden_size in (1024, 2048, 3072, 4096)
+        if (name == "decode_b16" and nax_mode and c.model_type == "qwen3" and aligned_q
+                and c.hidden_size % 64 == c.q_dim % 256 == c.intermediate_size % 256 == 0):
+            splits = 8
 
         def launches(prefix, expected, count, grid, threads=None):
             selected = [op for op in ops if kernels[op["kernel_id"]]["name"].startswith(prefix)]
@@ -268,13 +273,13 @@ def _check_dispatches(c, kernels, plans, ids):
                  (c.num_attention_heads, rows, 1), 128 if splits == 32 and c.head_dim == 128 else 32)
         aligned = c.hidden_size in (1024, 2048, 3072, 4096)
         nax_mode = any(key.endswith("_nax") for key in kernels)
-        fused = (
-            (prefill and aligned and c.q_dim % 64 == c.intermediate_size % 64 == 0)
-            or (nax_mode and not prefill and rows >= 4 and aligned
-                and c.hidden_size % 64 == 0 and c.q_dim % 256 == c.intermediate_size % 256 == 0)
-        )
         dense = not prefill and nax_mode and c.model_type == "qwen3" and aligned and (
             c.q_dim % 256 == c.intermediate_size % 256 == 0)
+        fused = (
+            (prefill and aligned and c.q_dim % 64 == c.intermediate_size % 64 == 0)
+            or (nax_mode and not prefill and (rows > 4 if dense else rows >= 4) and aligned
+                and c.hidden_size % 64 == 0 and c.q_dim % 256 == c.intermediate_size % 256 == 0)
+        )
         fused_split = fused and not prefill
         launches("hf_final_norm", "hf_final_norm", 0 if fused_split else 1,
                  (1, 1 if prefill else rows, 1))
@@ -308,7 +313,11 @@ def _check_dispatches(c, kernels, plans, ids):
                        else f"m{m}_nax" if large_nax
                        else "m16_simd" if simd else f"sk{sk}_nax" if sk > 1 else "nax" if nax_dec else f"m{tile}")
             if dense and m == 2:
-                tile, panel, variant = 4, 16 if head else 8, "m4"
+                tile, panel, variant = 2, 16 if head else 8, ("m2" if head else "m2_bf4")
+            elif dense and m == 4 and not head:
+                tile, panel, variant, sk, planes, threads = 4, 8, "m4_h4", 1, 1, 128
+            elif dense and m == 4 and head and k % 64 == n % 64 == 0:
+                tile, panel, variant, sk, planes, threads = 16, 32, "w32_sk1_nax", 1, 1, 128
             elif dense and nax_dec and m <= 16 and not head:
                 tile, panel, threads = 16, 32, 128
                 variant = f"w32_sk{sk}_nax"
@@ -393,9 +402,14 @@ def test_pipeline_plans(hidden, ffn, monkeypatch):
         return [e["ops"][0] for e in plans[name, 1]["epochs"]]
 
     dense = hidden == 1024
-    assert "hf_qkv_m1" in kernels and ("hf_qkv_m4" in kernels) == dense
+    assert "hf_qkv_m1" in kernels
+    if dense:
+        assert "hf_qkv_m2_bf4" in kernels and "hf_qkv_m4_h4" in kernels
+    else:
+        assert "hf_qkv_m4_h4" not in kernels
     for kind in ("qkv", "gate_up", "o_proj", "down_proj"):
-        for plan in ("decode_b4", "decode_b16", "prefill_c37"):
+        plans_to_check = ("decode_b16", "prefill_c37") if dense else ("decode_b4", "decode_b16", "prefill_c37")
+        for plan in plans_to_check:
             main, = [op for op in ops(plan) if op["kernel_id"].startswith(f"hf_{kind}_")
                      and op["kernel_id"].endswith("_nax")]
             body = spec.sources[main["kernel_id"]]
@@ -738,7 +752,7 @@ def test_qwen3_8b_layout_and_offsets(nax, monkeypatch):
     assert ("hf_gate_up_m16_simd" in kernels) != nax
     source = kernels["hf_gqa_split_1_nax" if nax else "hf_gqa_split_1"]["source"]
     assert "fast::exp2" in source and ("b+=64" if nax else "b+=32") in source
-    assert "t += SPLITS*4" in kernels["hf_gqa_split_4"]["source"]
+    assert "t += SPLITS*4" in kernels["hf_gqa_split_8" if nax else "hf_gqa_split_4"]["source"]
     source = next(iter(kernels.values()))["source"]
     table = re.search(r"inv_freq\[D/2\] = \{([^}]+)\}", source)[1]
     freqs = np.array([float(v.strip().removesuffix("f")) for v in table.split(",")])

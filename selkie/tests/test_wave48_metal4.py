@@ -37,7 +37,7 @@ QWEN = HFQ4Config(
     tie_word_embeddings=False, max_position_embeddings=40960, embed_quantized=True,
     lm_head_quantized=True)
 LEGACY = ((1, 32), (4, 8), (16, 4), (32, 4), (64, 4))
-DENSE = ((1, 32), (2, 8), (4, 8), (16, 4), (32, 4), (64, 4))
+DENSE = ((1, 32), (2, 8), (4, 8), (16, 8), (32, 4), (64, 4))
 
 
 @pytest.fixture(autouse=True)
@@ -72,18 +72,30 @@ def test_dense_cold_dram_plans():
         plan = plans[f"decode_b{b}", 1]
         ops = _ops(plan)
         names = [op["kernel_id"] for op in ops]
-        assert len(plan["epochs"]) == (328 if b <= 2 else 399)
-        assert sum(e["pre_barrier"] == 2 for e in plan["epochs"]) == (327 if b <= 2 else 398)
+        assert len(plan["epochs"]) == (328 if b <= 4 else 399)
+        assert sum(e["pre_barrier"] == 2 for e in plan["epochs"]) == (327 if b <= 4 else 398)
         assert names.count(f"hf_gqa_split_{splits}") == 36
-        if b <= 2:
-            assert names[0] == "hf_embed" and not any(name.endswith("_nax") for name in names)
-            assert not any("_sk" in name for name in names)
-            gate = p.sources["hf_gate_up_m1" if b == 1 else "hf_gate_up_m4"]
-            assert "simd_sum(acc[R+o][r])" in gate and "y[dst]" in gate and "sk_out" not in gate
-            if b == 2:
-                assert "TILE = 4, R = 2, OUT = 4" in gate and "float qx[OUT][TILE]" in gate
-                assert "min(TILE, rows-row)" in gate and "if (r >= live) continue;" in gate
-                assert "TILE = 4, R = 4" in p.sources["hf_lm_head_m4"]
+        if b <= 4:
+            assert names[0] == "hf_embed"
+            assert not any(name.endswith("_red") for name in names)
+            if b <= 2:
+                assert not any(name.endswith("_nax") for name in names)
+                assert not any("_sk" in name for name in names)
+            if b == 1:
+                gate = p.sources["hf_gate_up_m1"]
+                assert "simd_sum(acc[R+o][r])" in gate and "y[dst]" in gate and "sk_out" not in gate
+            elif b == 2:
+                gate = p.sources["hf_gate_up_m2_bf4"]
+                assert "TILE = 2, R = 2, OUT = 4" in gate and "bfloat4 lo[OUT]" in gate
+                assert "float4 sx[TILE]" in gate
+                assert "simd_sum(acc[R+o][r])" in gate and "y[dst]" in gate and "sk_out" not in gate
+                assert "TILE = 2, R = 4" in p.sources["hf_lm_head_m2"]
+            else:
+                gate = p.sources["hf_gate_up_m4_h4"]
+                assert "TILE = 4, R = 2, OUT = 4" in gate and "half4 lo[OUT]" in gate
+                assert "float4 sx[TILE]" in gate and "if (live == TILE)" in gate
+                assert "simd_sum(acc[R+o][r])" in gate and "y[dst]" in gate and "sk_out" not in gate
+                assert "hf_lm_head_w32_sk1_nax" in names and names[-1] == "hf_argmax_32"
             continue
         assert names[0] == "hf_embed_norm"
         assert names[-1] == "hf_argmax_64"
