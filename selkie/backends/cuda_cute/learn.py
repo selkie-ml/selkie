@@ -106,7 +106,7 @@ def cuda_identity_from_profile(profile: TargetProfile) -> LiveIdentity:
     try:
         release = version("selkie-ml")
     except PackageNotFoundError:
-        release = "0.3.1"
+        release = "0.4.0"
     key = LearnKey.from_live(sku, device, selkie_version=release, driver_version=device.driver,
                              toolchain_digest=digest_json((device.compiler, device.arch)), ram_bytes=profile.ram_bytes,
                              topology_digest=v2_topology_digest(profile), estimator_revision="wave67b.v2",

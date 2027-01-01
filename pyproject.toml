@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "selkie-ml"
-version = "0.3.1"
+version = "0.4.0"
 description = "Hardware-aware ML compiler, verifier, and multi-backend inference runtime"
 readme = "README.md"
 license = "Apache-2.0"

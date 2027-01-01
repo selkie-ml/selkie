@@ -67,7 +67,7 @@ def main():
           bbox=dict(boxstyle="round,pad=.55,rounding_size=1", fc="#0e2529", ec=TEAL, lw=.5))
     label(.035, .89, "AMD MI300X · 4-bit Qwen3-8B — Interactivity vs. throughput",
           16.5, INK, "DejaVu Serif", weight="bold")
-    label(.035, .838, "1k input / 1k output tokens    ·    Real weights    ·    "
+    label(.035, .838, "Selkie 1k/128  ·  HTTP baselines 1k/1k    ·    Real weights    ·    "
           "Concurrency  1 → 4 → 16 → 64    ·    Throughput on a log scale", 8.7, font="DejaVu Sans")
 
     ax = fig.add_axes([.084, .266, .86, .485], facecolor="none")

@@ -37,7 +37,7 @@ def _selkie_version() -> str:
     try:
         return version("selkie-ml")
     except PackageNotFoundError:
-        return "0.3.1"
+        return "0.4.0"
 
 
 @lru_cache(1)

@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.4.0] - 2027-01-01
+
+### Runtime and compiler
+
+- Removed 7,419 lines of PyTorch and MLX integration. The runtime uses neither framework. The core package lists only NumPy in `requires_dist`.
+- CoreIR compiles an 80-layer graph in 0.74–0.92 ms. Executable refinement checks how kernels implement the plan, and `SemiringMap` preserves exact 64-bit integer arithmetic. The ahead-of-time (AOT) importer loads a `.selkie_ir` artifact in 0.42 ms without PyTorch.
+- Unified hardware counters and the self-calibrating cost model across five backends. Held-out MAPE is 0.17%–1.28% across NVIDIA Blackwell and Ada, AMD MI300X, Apple Silicon Metal 4, Google TPU v6e and Multi-CPU. A warm persistent cache loads in under 1 ms. Learning with `--learn` or `selkie tune` remains off by default.
+- Quality-sensitive passes use symmetric `fwht_b64` and require FP32 MoE routers. A DFA risk sidecar costs 0.47 ns and can trigger an 11.8 µs top-K LM-head rescue.
+
+**Model support.** CoreIR and portable Multi-CPU execution (SME2, AMX, AVX-512 and NEON) cover 18 Hugging Face model families and 16 quantization formats. Fast native GPU serving covers Llama, Qwen2, Qwen3, Qwen3-MoE and Qwen4-35B-A3B (PLE).
+
+### Decode performance
+
+The B300 MIG, MI300X and M5 Ultra comparisons use `B=64` unless indicated. Selkie runs use 1k/128 and HTTP baselines use 1k/1k.
+
+- **NVIDIA Blackwell B300 MIG (`sm_103a`).** Native `tcgen05` W4A16 reaches 2,244 tok/s on Qwen3-8B AWQ, 1.15× faster than BF16 and 2.49× SGLang / 2.07× vLLM. Qwen3-30B-A3B MoE reaches 2,242 tok/s. Tensor Core GQA Flash-Decode sustains 853 GB/s (93.0% of the roof) and Llama-3-8B BF16 reaches 2,038 tok/s.
+- **AMD ROCm MI300X (`gfx942`).** Deterministic grouped MoE reaches 2,773 tok/s on Qwen3-30B-A3B (+39.8% vs v0.3.1). Prefill time to first token improved by 3.3–4.0× with zero scratch spills and `solo_vs_batched = 0.000063 mBPB`. Llama-3-8B reaches 4,382 tok/s and Qwen3-8B reaches 3,973 tok/s.
+- **Apple M5 Ultra (Metal 4).** Barrier elision removes 17.8% of dense barriers and 23.5% of MoE barriers. Switching kernels for small batches raises throughput by 20.3% at `B=2` and 9.4% at `B=4`. Qwen3-8B reaches 2,449 tok/s and Qwen3-30B-A3B reaches 2,058 tok/s with FP32 routers.
+- **Qwen4-35B-A3B.** The native loader memory-maps exactly 38.15 GiB of PLE weights without copying or using MLX. BF16 autoregressive decode spans 86–497 tok/s with 0.0 mBPB batch isolation error.
+- **Google Cloud TPU v6e.** A four-slot Pallas ring and `int4_g64 + fwht` reduce KV HBM use by 46.9%. Single-chip shape tests at `B=64`, `S=4096` reach 3,667.2 tok/s on Llama-3-8B (+11.3%) and 3,327.0 tok/s on Qwen3-8B (+11.2%). At `S=1024`, Llama-3-8B reaches 8,408/8,560 tok/s (g128/g256) and Qwen3-30B-A3B reaches 3,601.5 tok/s. At `S=4096`, the MoE reaches 2,496.0 tok/s with compressed KV and 3,679.4 tok/s with g256 e5m2.
+
 ## [0.3.1] - 2027-01-01
 
 ### Inference, Serving & Decode Optimization

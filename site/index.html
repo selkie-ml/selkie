@@ -82,7 +82,7 @@
   </svg>
   <div class="wrap hero-grid">
     <div class="pitch">
-      <p class="eyebrow">Open source <span>·</span> Apache-2.0</p>
+      <p class="eyebrow">Open source <span>·</span> Apache-2.0 <span>·</span> v0.4.0</p>
       <h1>Fast <em>local</em> LLM inference. <span>Selkie compiles model graphs to native accelerator kernels so they run fast across platforms.</span></h1>
       <div class="actions">
         <a class="btn primary" href="benchmarks.html">Explore Benchmarks <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
@@ -125,9 +125,9 @@
   <div class="wrap">
     <div class="rule-title"><h2 class="kicker"><svg class="icon i-pulse" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12h6l3-9 4 18 3-9h6"/></svg> Silicon receipts</h2><a href="benchmarks.html">All benchmarks <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></div>
     <div class="stats">
-      <article id="receipt-amd"><h3><svg class="icon i-stack" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg> AMD MI300X</h3><p class="metric">2.87× <small>vs SGLang</small></p><p>Qwen3-8B Q4 · 285.9–3,977.2 tok/s · 3.21× vLLM at B=1</p></article>
-      <article id="receipt-apple"><h3><svg class="icon i-chip" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v14H5zM9 9h6v6H9zM8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3m14-8h3m-3 4h3m-3 4h3"/></svg> Apple M5 Ultra</h3><p class="metric">2,109 <small>tok/s</small></p><p>Qwen3-30B-A3B 4-bit · 4-for-4 vs mlx_lm &amp; llama.cpp · 207.6–2,108.6 tok/s</p></article>
-      <article id="receipt-blackwell"><h3><svg class="icon i-cube" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 20V12l9-5M3 7l9 5m-4.5-7.5 9 5v5"/></svg> NVIDIA B300 MIG</h3><p class="metric">1,542 <small>tok/s</small></p><p>Qwen3-8B AWQ · 4-for-4 vs vLLM · 1.42×–1.64× (B=1, 16) · 0 spills</p></article>
+      <article id="receipt-amd"><h3><svg class="icon i-stack" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg> AMD MI300X</h3><p class="metric">4,382 <small>tok/s</small></p><p>Llama-3-8B Q4 at B=64 · Qwen3-8B Q4 243.3–3,973.1 tok/s · Qwen3-30B-A3B 2,773.0 tok/s (+39.8%)</p></article>
+      <article id="receipt-apple"><h3><svg class="icon i-chip" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v14H5zM9 9h6v6H9zM8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3m14-8h3m-3 4h3m-3 4h3"/></svg> Apple M5 Ultra</h3><p class="metric">2,449 <small>tok/s</small></p><p>Qwen3-8B 4-bit at B=64 · Qwen3-30B-A3B 202.5–2,058.4 tok/s · 4-for-4 vs mlx_lm &amp; llama.cpp</p></article>
+      <article id="receipt-blackwell"><h3><svg class="icon i-cube" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 20V12l9-5M3 7l9 5m-4.5-7.5 9 5v5"/></svg> NVIDIA B300 MIG</h3><p class="metric">2,244 <small>tok/s</small></p><p>Qwen3-8B AWQ · 2.49× SGLang / 2.07× vLLM at B=64 · 1.15× faster than BF16 · 0 spills</p></article>
     </div>
   </div>
 </section>

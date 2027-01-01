@@ -123,7 +123,21 @@ On Intel Xeon 6 (Granite Rapids), interleaving AMX tile instructions with AVX-51
 ## NVIDIA Ada (`sm_89`) & Blackwell (`sm_103a`) — Subnormals & Bit-Plane MMA
 
 - **Subnormal MMA precision.** Both Ada (`sm_89`) and Blackwell (`sm_103a`) exhibit zero-FTZ (gradual underflow) behavior in MMA paths tested without flush-to-zero enabled. Quantized and low-bit scaling checks should account for subnormal preservation rather than assuming FTZ truncation.
-- **1-bit bit-plane MMA.** Both architectures provide high-throughput 1-bit `mma.b1` bit-plane operations suitable for binary/bit-packed dot-product paths.
+- **1-bit bit-plane MMA.** On Blackwell (`sm_103a`), `mma.b1` is software-emulated at **8.77 TOP/s**, **217× slower** than the Ada L4 at **1,900.5 TOP/s**. Account for emulation when selecting binary dot-product kernels.
+- **Tensor Core throughput.** On B300 MIG, legacy warp-level MMA peaked at 70.0 TFLOPS. Native `tcgen05` paths sustained 186–238 TFLOPS.
+- **Loop dispatch.** CUDA 13 Graph conditional `WHILE` nodes took 4.14 µs/it. A flat bytecode tape took 0.84 µs/it in the same test.
+
+## Apple M5 Ultra (`apple10`) — Matrix throughput and address translation
+
+`BMOPA` sustained 165–171 TOP/s. With 16 KiB pages, the measured L1 TLB held 128 entries and the L2 TLB held 2,048 entries. These cover 2 MiB and 32 MiB respectively.
+
+## Streaming loads and page tables
+
+In cache-thrashing tests, GPU `.cs` streaming loads provided 100% L2 and page table entry (PTE) protection. ARM64 `ldnp` non-temporal loads provided 84–115% PTE protection relative to the reference workload. These figures describe the measured workloads and depend on the access pattern.
+
+## Structured transforms and precision recovery
+
+The structured transform tests covered Kronecker transforms at `R65`, `R128` and `R16384`. Reverse-Ozaki split-precision tests used `FP16 R1024` and `BF16 R255` to recover precision from lower-precision products.
 
 ## AMD Instinct MI300X (`gfx942`) — FP8 Format Conversion Invariant
 

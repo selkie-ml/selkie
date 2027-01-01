@@ -49,7 +49,7 @@
     </div>
   </header>
   <main id="main">
-<header class="page-head wrap"><p class="eyebrow">Field guide</p><h1>Docs &amp; quickstart</h1><p class="dek">Probe the machine, check numerical behavior and search for a schedule that fits.</p></header>
+<header class="page-head wrap"><p class="eyebrow">Field guide · Selkie 0.4.0</p><h1>Docs &amp; quickstart</h1><p class="dek">Probe the machine, check numerical behavior and search for a schedule that fits.</p></header>
 <div class="wrap reader">
   <nav aria-label="On this page" class="toc"><strong class="kicker">On this page</strong><a href="#start">Quickstart</a><a href="#serve">Serving (OpenAI API)</a><a href="#detect">Hardware detection</a><a href="#numcheck">Numerical checks</a><a href="#doctor">Environment</a><a href="#models">Models &amp; planning</a><a href="#backends">Backend matrix</a><a href="#plugins">Custom operators</a><a href="#skill">Agent skill preview</a><a href="#roadmap">Roadmap</a></nav>
   <div class="prose">
@@ -258,10 +258,17 @@ negate = "demo:register"</code></pre>
         </li>
       </ol>
       <aside>
-        <p>Each move preserves static isolation checks, explicit backend boundaries and existing <code>v0.3.x</code> serving and planning workflows. Experimental learning stays off by default.</p>
+        <p>Each move preserves static isolation checks, explicit backend boundaries and existing <code>v0.4.x</code> serving and planning workflows. Experimental learning stays off by default.</p>
         <a class="text-link" href="#backends">See the current backend matrix <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
       </aside>
-      <h3 id="roadmap-near-term">Active Near-Term Capabilities Feeding the Spine (<code>v0.3.x</code> → <code>v0.4</code>)</h3>
+      <h3 id="roadmap-near-term">Planned for v0.5.0</h3>
+      <ul>
+        <li><strong>Select program flow and data representation together.</strong> Represent code, schedule tapes, lookup tables and layouts jointly in <code>CoreIR</code>. Use monotonic promotion within each workload regime so a candidate replaces the current plan only when it improves that regime.</li>
+        <li><strong>Model CPU and GPU address translation together.</strong> Probe the CPU and GPU translation hierarchy in under 50 ms. Account for TLB capacity, page-table walkers and contention in the shared system-level cache (SLC). Use monolithic slab allocation and non-temporal load hints (<code>.cs</code> and <code>ldnp</code>) to limit interference.</li>
+        <li><strong>Combine multi-axis dynamic sparsity with lossless self-speculation.</strong> Use page-block KV indexers and lookahead block-neuron sparsity at <code>B=1..4</code>, then switch to grouped execution at <code>B&gt;=16</code>. Use bit-plane escalation to increase precision and verify sparse proposals against the full model without retraining.</li>
+        <li><strong>Lower CoreIR directly to GPU and TPU serving kernels.</strong> Expand native GPU serving from five families to all 18+ CoreIR families, including Gemma 3/4, gpt-oss-120b and Inkling-2-Mini.</li>
+      </ul>
+      <h3>Ongoing compiler work</h3>
       <ul>
         <li><strong>Unified optimal hardware utilization &amp; kink-free Pareto compilation.</strong> Implement barrier-drain-aware split-K, transposed-operand MMA and exact centered dequantization.</li>
         <li><strong>Opt-in fast local hardware learning mode.</strong> Keep <code>--learn</code> / <code>selkie tune</code> off by default. Make evidence caching order-invariant, prevent roof-probe transfer from poisoning local evidence and require anytime-valid monotonic promotion.</li>
@@ -271,6 +278,7 @@ negate = "demo:register"</code></pre>
         <li><strong>Bounded e-graph algebraic rewrite discovery.</strong> Search equivalent expressions under two-tier numerical error budgets.</li>
         <li><strong>Deep CPU &amp; SIMD/SME2/LUT optimization.</strong> Target matrix extensions, zero-multiply low-bit table lookup, dynamic sparsity and cache-aware streaming.</li>
         <li><strong>Formal correctness proof infrastructure.</strong> Require proof-carrying rewrites and layout bijections, static floating-point and quantization error bounds, and static verification of kernel race freedom, uniformity and bounds.</li>
+        <li><strong>Zero-byte symbolic config tracing.</strong> Trace 8B–51B Hugging Face configurations in 35–123 ms without downloading or materializing weight tensors.</li>
       </ul>
       <h3 id="roadmap-non-goals">Explicitly Scoped Out Until the Core Spine Is Solid (Deliberate Non-Goals for Now)</h3>
       <ul>

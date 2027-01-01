@@ -18,7 +18,7 @@ Use partial identification to bound plausible costs when the evidence cannot dis
 
 Keep tile invariants static and manage resource ownership at runtime. Use block tables to virtualize KV and SSM arenas, copy-on-write radix pools to share prefixes and ragged execution to handle variable lengths. This separation is a prerequisite for dynamic multi-request serving and irregular training.
 
-Selkie orders work by dependency. Graph semantics define what the compiler can lower, realization contracts define which schedules it can check, and verified tiles provide the basis for dynamic execution. Each move lands incrementally, preserving existing static isolation checks, explicit backend boundaries and current `v0.3.x` serving and planning workflows. Experimental learning (`--learn` / `selkie tune`) stays off by default.
+Selkie orders work by dependency. Graph semantics define what the compiler can lower, realization contracts define which schedules it can check, and verified tiles provide the basis for dynamic execution. Each move lands incrementally, preserving existing static isolation checks, explicit backend boundaries and current `v0.4.x` serving and planning workflows. Experimental learning (`--learn` / `selkie tune`) stays off by default.
 
 ### Gauge-Rescaling Monoid & FlashAttention-Class Algebraic Synthesis (Post-Move 1 + Move 2)
 
@@ -35,7 +35,14 @@ Once Move 1 (Compositional Semantic Core IR) and Move 2 (Executable Refinement) 
 - GQA + logit softcap + attention sink + dual-value VJP lowered in `O(N)` intermediate memory.
 - At least `4/6` held-out non-attention operator families eliminate their major intermediate buffers automatically.
 
-## Active Near-Term Capabilities Feeding the Spine (`v0.3.x` → `v0.4`)
+## Planned for v0.5.0
+
+- **Select program flow and data representation together.** Represent code, schedule tapes, lookup tables and layouts jointly in `CoreIR`. Use monotonic promotion within each workload regime so a candidate replaces the current plan only when it improves that regime.
+- **Model CPU and GPU address translation together.** Probe the CPU and GPU translation hierarchy in under 50 ms. Account for TLB capacity, page-table walkers and contention in the shared system-level cache (SLC). Use monolithic slab allocation and non-temporal load hints (`.cs` and `ldnp`) to limit interference.
+- **Combine multi-axis dynamic sparsity with lossless self-speculation.** Use page-block KV indexers and lookahead block-neuron sparsity at `B=1..4`, then switch to grouped execution at `B>=16`. Use bit-plane escalation to increase precision and verify sparse proposals against the full model without retraining.
+- **Lower CoreIR directly to GPU and TPU serving kernels.** Expand native GPU serving from five families to all 18+ CoreIR families, including Gemma 3/4, gpt-oss-120b and Inkling-2-Mini.
+
+## Ongoing compiler work
 
 - **Unified optimal hardware utilization & kink-free Pareto compilation.** Implement barrier-drain-aware split-K, transposed-operand MMA and exact centered dequantization.
 - **Opt-in fast local hardware learning mode.** Keep `--learn` / `selkie tune` off by default. Make evidence caching order-invariant, prevent roof-probe transfer from poisoning local evidence and require anytime-valid monotonic promotion.
@@ -45,7 +52,6 @@ Once Move 1 (Compositional Semantic Core IR) and Move 2 (Executable Refinement) 
 - **Bounded e-graph algebraic rewrite discovery.** Search equivalent expressions under two-tier numerical error budgets.
 - **Deep CPU & SIMD/SME2/LUT optimization.** Target matrix extensions, zero-multiply low-bit table lookup, dynamic sparsity and cache-aware streaming.
 - **Formal correctness proof infrastructure.** Require proof-carrying rewrites and layout bijections, static floating-point and quantization error bounds, and static verification of kernel race freedom, uniformity and bounds.
-- **Offline AOT `CoreIR` Hugging Face importer (`selkie import-hf`).** Export model graphs in an isolated out-of-process `meta`-device subprocess into portable `.selkie_ir` artifacts, keeping the Selkie runtime permanently zero-PyTorch and zero-MLX.
 - **Zero-byte symbolic config tracing.** Trace 8B–51B Hugging Face configurations in 35–123 ms without downloading or materializing weight tensors.
 
 ## Explicitly Scoped Out Until the Core Spine Is Solid (Deliberate Non-Goals for Now)

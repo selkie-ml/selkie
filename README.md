@@ -12,12 +12,12 @@
 
 **Plan training and verify kernels.** Compare memory use, checkpointing and sharding across hardware targets. Check generated kernels against numerical references and extend the compiler with custom models and operations.
 
-### New in [v0.3.1](CHANGELOG.md#031)
+### New in [v0.4.0](CHANGELOG.md#040)
 
-- **Zero-PyTorch / Zero-MLX extras** (`cuda`, `rocm`, `metal`) and pure-`ctypes` `libamdhip64.so` ROCm serving with fixed batch isolation and Q4 GEMV/MFMA parity.
-- **Google TPU v6e** reaches **8,715.7 tok/s** on Llama-3-8B (`B=64`, `319.9` at `B=1`), **8,067.4 tok/s** on Qwen3-8B, and **3,532.4 tok/s** (`400.0` at `B=1`) on Qwen3-30B-A3B with factored BF16 decode, multi-step bursts, and vectorized staging-buffer MoE.
-- **Standalone quality-sanity gate** (`selkie/serve/quality_sanity.py`) covering logit/greedy parity, 1K/4K Needle recall, structured prompts, output hygiene, and sibling batch-isolation checks.
-- **Metal 4 Qwen4 native loader** removes legacy `mlx` dependencies with streaming upload; experimental `--learn` / `selkie tune` remains strictly off by default.
+- **No PyTorch or MLX runtime dependency.** CoreIR compiles an 80-layer graph in 0.74–0.92 ms and loads a precompiled `.selkie_ir` artifact in 0.42 ms.
+- **Model support.** CoreIR and portable Multi-CPU execution cover 18 Hugging Face families and 16 quantization formats. Fast native GPU serving covers Llama, Qwen2, Qwen3, Qwen3-MoE and Qwen4-35B-A3B (PLE).
+- **[Measured decode throughput](https://selkie-ml.org/benchmarks.html)** at `B=64` reaches 4,382 tok/s on MI300X (Llama-3-8B Q4), 2,449 on M5 Ultra (Qwen3-8B 4-bit) and 2,244 on B300 MIG (Qwen3-8B AWQ). TPU v6e reaches 8,560 tok/s in the Llama-3-8B shape test at `S=1024`.
+- **Hardware calibration** spans five backends. Local learning with `--learn` or `selkie tune` stays off by default.
 
 ## Quickstart for OpenAI-compatible inference
 
@@ -124,7 +124,7 @@ costs = registry.get_cost_profile("demo")
 
 ## Roadmap
 
-Selkie’s four compiler priorities are a compositional semantic IR, a single lowering path from plan to execution, regret-guided hardware selection under correctness proofs, and dynamic resource ownership. Near-term work (`v0.3.x` → `v0.4`) includes fusion, CPU optimization, opt-in hardware learning and formal verification. Multi-node SPMD, cloud serving orchestration and a turnkey training engine depend on that foundation.
+From `v0.4` → `v0.5`, Selkie will preserve existing serving and planning workflows while extending direct CoreIR lowering to GPUs and TPUs. Planned work includes joint selection of code and data layouts, CPU and GPU address translation costs, dynamic sparsity and lossless self-speculation without retraining.
 
 See [ROADMAP.md](ROADMAP.md) for the full plan or read it at [selkie-ml.org/docs.html#roadmap](https://selkie-ml.org/docs.html#roadmap).
 

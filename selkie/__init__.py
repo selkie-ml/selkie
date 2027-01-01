@@ -6,7 +6,7 @@ import time
 from types import ModuleType
 from typing import Literal
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 __all__ = (
     "__version__", "Schedule", "InterconnectSpec", "LossSpec", "OptimizerSpec",
     "RematPlan", "ShardingPlan", "TrainingGraph", "build_training_graph",
