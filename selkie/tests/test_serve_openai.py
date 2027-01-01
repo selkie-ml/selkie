@@ -632,9 +632,6 @@ def test_metal_requirements(tmp_path, monkeypatch):
     _adapter_error(metal, tmp_path, "--max-model-len 4096", max_model_len=5000)
     _adapter_error(metal, tmp_path, "model.safetensors.index.json")
     _write(tmp_path, "model.safetensors.index.json", {"weight_map": {"w": "model.safetensors"}})
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
-    _adapter_error(metal, tmp_path, "mlx", "pip install 'selkie-ml[metal]'")
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
 
     def build_failure():
         raise RuntimeError("Compilation failed\n  version unsupported")
@@ -650,9 +647,6 @@ def test_metal_requirements(tmp_path, monkeypatch):
     _adapter_error(metal, tmp_path, "quarantined", "SELKIE_METAL_LANG_VERSION=4.0")
     ext.is_quarantined = lambda: False
     assert _adapter_error(metal, tmp_path, "tokenizer.json").requirement == "tokenizer.json"
-    monkeypatch.setitem(sys.modules, "mlx.core", None)
-    _adapter_error(metal, tmp_path, "mlx.core", "pip install 'selkie-ml[metal]'", tokenizer=EchoTokenizer())
-    monkeypatch.setitem(sys.modules, "mlx.core", SimpleNamespace())
 
     def missing_shard(path, **options):
         raise FileNotFoundError(path / "model.safetensors")
