@@ -2,14 +2,117 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from selkie.rope import RoPESpec
 from selkie.serve.engine import BackendChecks, LogitsEngine
+
+if TYPE_CHECKING:
+    from selkie.serve.hf_loader import BackendCapability, LoadedHFModel
+
+
+def available() -> bool:
+    if not Path("/dev/kfd").exists() or not Path("/usr/bin/hipcc").exists():
+        return False
+    from .graph_runner import LiveHipGraphDriver
+    try:
+        with LiveHipGraphDriver() as driver:
+            return driver.info()["gcnArchName"].split(":")[0] == "gfx942"
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
+def validate_checkpoint(raw, names, source, quant):
+    from selkie.serve.hf_loader import normalized_text_config, require_full_attention
+
+    text = normalized_text_config(raw)
+    require_full_attention(text)
+    family = text.get("model_type")
+    if family in ("llama", "qwen3", "qwen3_moe"):
+        for key in ("use_qk_norm", "qk_norm"):
+            if text.get(key, family != "llama") != (family != "llama"):
+                raise ValueError(f"Unsupported {key} for {family}")
+    if family == "qwen3_moe" or text.get("num_experts"):
+        if (text.get("norm_topk_prob", True) is not True or text.get("mlp_only_layers")
+                or text.get("decoder_sparse_step", 1) != 1 or text.get("shared_expert_intermediate_size")
+                or text.get("num_shared_experts") or text.get("n_shared_experts")
+                or text.get("routed_scaling_factor", 1.) != 1. or text.get("scoring_func", "softmax") != "softmax"
+                or text.get("topk_method", "greedy") != "greedy" or text.get("n_group", 1) != 1):
+            raise ValueError("HIP requires all-sparse routing with normalized softmax top-k and no shared experts")
+    for name in names:
+        if name.endswith(".bias"):
+            raise ValueError(f"HIP does not execute bias tensor {name}")
+        if (".qkv_proj." in name or ".gate_up_proj" in name or ".switch_mlp." in name
+                or ".experts." in name and not name.split(".experts.", 1)[1].split(".")[0].isdigit()):
+            raise ValueError(f"HIP requires separate Q/K/V and per-expert projections, found {name}")
+
+
+def _tensor_names(directory):
+    from selkie.weight_stream import WeightStream
+    if (directory / "model.safetensors.index.json").exists() or any(directory.glob("*.safetensors")):
+        return WeightStream(directory).entries
+    return ()
+
+
+def accepts_checkpoint(directory, raw, source, quant):
+    try:
+        validate_checkpoint(raw, _tensor_names(directory), source, quant)
+        _checkpoint_shape(directory, 1)
+        return True
+    except (ValueError, KeyError, TypeError, RuntimeError, OSError):
+        return False
+
+
+def supports_hf_family(family_name: str, quant_format: str = "bf16", *,
+                       config=None, tensor_names=()) -> BackendCapability:
+    from selkie.serve.hf_loader import BackendCapability, capability, normalize_quant
+
+    formats = None
+    if family_name in ("llama", "qwen3", "qwen3_moe"):
+        formats = {"bf16", "q4_g64", "fp8_e4m3fnuz", "fp8_e4m3fn"}
+        if config is not None or tensor_names:
+            try:
+                validate_checkpoint({"model_type": family_name, **(config or {})}, tensor_names,
+                                    quant_format, quant_format)
+            except ValueError as exc:
+                return BackendCapability(False, "rocm_hip", family_name, normalize_quant(quant_format),
+                                         str(exc), "Try cpu_sme.", ("HIP decoder layout",))
+    return capability("rocm_hip", family_name, quant_format, formats,
+                      "Fixed gfx942 shapes. Convert E4M3FN to E4M3FNUZ with doubled scales, "
+                      "then widen to BF16. Optional runtime Q4 packing.")
+
+
+@contextmanager
+def _bundle_reader(loaded):
+    from selkie.numeric import bf16_fence_np
+
+    class Reader:
+        def get_tensor_view(self, name):
+            if name == "lm_head.weight" and loaded.hf_config.params["tie_word_embeddings"]:
+                name = "model.embed_tokens.weight"
+            value = loaded._decode(name, entries[name].scheme, planes[name])
+            if len(dict(entries[name].parts[0][3])["codes"].shape) == 1:
+                value = value.reshape(-1)
+            return (bf16_fence_np(value).view(np.uint32) >> 16).astype(np.uint16)
+
+    entries = loaded.bundle.entries
+    with loaded.bundle.mapped() as planes:
+        yield Reader()
+
+
+def from_hf_bundle(loaded_hf: LoadedHFModel, **kwargs) -> LogitsEngine:
+    from selkie.serve.hf_loader import adapter_options
+
+    options = adapter_options(loaded_hf, "rocm_hip", kwargs)
+    if options["quant"].startswith("fp8_"):
+        options["quant"] = "bf16"
+    return _create(loaded_hf.model_path, **options, loaded=loaded_hf)
 
 
 def _validate_hip_rope(config, shape):
@@ -77,6 +180,7 @@ def _checkpoint_shape(directory, max_model_len, checks=None):
     scaling = config.get("rope_scaling")
     if scaling and not ("type" in scaling or "rope_type" in scaling):
         raise ValueError("rope_scaling requires an explicit unscaled RoPE type")
+    validate_checkpoint(config, (), None, None)
 
     matches = []
     for name, shape in MODELS.items():
@@ -163,6 +267,11 @@ class _HipEngine(LogitsEngine):
 def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
                         served_model_name=None, tokenizer=None):
     """Load BF16 safetensors once, optionally packing projections to group-64 Q4."""
+    return _create(model_path, quant=quant, max_model_len=max_model_len,
+                   served_model_name=served_model_name, tokenizer=tokenizer)
+
+
+def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, loaded=None):
     checks = BackendChecks("rocm_hip", "ROCm HIP")
     codec = {"auto": "bf16", "q4": "q4_g64"}.get(quant, quant)
     if codec not in ("bf16", "q4_g64"):
@@ -184,12 +293,14 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
                         f"llama, qwen3 or qwen3_moe with one of these shapes: {', '.join(MODELS)}",
                         "Select an unscaled BF16 checkpoint with full attention."):
         shape = _checkpoint_shape(directory, max_model_len, checks)
+        if loaded is None:
+            validate_checkpoint(checks.config(directory), _tensor_names(directory), "bf16", codec)
     with ExitStack() as resources, checks.require(
         f"cannot load weights from {directory}",
         "one BF16 .safetensors file or model.safetensors.index.json and all listed shards",
         "Check the BF16 weights and shard index against config.json.",
     ):
-        with SafetensorsShardReader(directory) as reader:
+        with (_bundle_reader(loaded) if loaded else SafetensorsShardReader(directory)) as reader:
             if tokenizer is None:
                 tokenizer = checks.tokenizer(directory)
             checks.vocabulary(tokenizer, shape.vocab)

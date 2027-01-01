@@ -141,10 +141,12 @@ def classify_repack_route(src: QuantSchemeSpec, dst: TargetSlotSpec) -> RepackRo
     if src == t:
         return r.IDENTITY
     a, b = _fmt(src.format), _fmt(t.format)
+    if b == "q8":
+        raise ValueError("Q8 destination encoding is unsupported. Only identical Q8 layouts can be copied.")
     if (src.group_axis, src.weight_axis) != (t.group_axis, t.weight_axis):
         return r.REQUANT
     if b in _DENSE and t.global_gain == 1 and t.group_order == "seq":
-        if a in _DENSE or a in _Q4 | _FP4 or a.startswith(("fp8", "gguf_q")):
+        if a in _DENSE or a in _Q4 | _FP4 or a == "q8" or a.startswith(("fp8", "gguf_q")):
             if a == b or b == "f32" or (b == "bf16" and a == "mxfp4_g32"):
                 return r.LOSSLESS_WIDEN
             if b == "bf16":
@@ -513,8 +515,19 @@ def _safetensor_entry(name, key, fields):
         _check(len(fields) == 1, f"missing scales for {name}")
         fmt = _float_type(c)
         return _entry(name, shape, QuantSchemeSpec(fmt, 32 if fmt == "f32" else 16), fields)
+    if len(shape) == 3 and c.dtype == "U32" and b is not None:
+        _check(all(len(a.shape) == 3 and a.shape[0] == shape[0] for a in fields.values()),
+               "invalid stacked affine planes")
+        single = _safetensor_entry(name, key, {r: replace(a, shape=a.shape[1:]) for r, a in fields.items()})
+        return _entry(name, (shape[0], *single.shape), single.scheme, fields)
     _check(len(shape) == 2 and len(c.shape) == 2 and all(s.shape), "invalid packed shape")
-    if key == "qweight":
+    if c.dtype == "I8":
+        _check(s.shape in ((n,), (n, 1), (n, k // 64)) and (s.shape[-1] > 0)
+               and (len(s.shape) == 1 or s.shape[1] == 1 or k % 64 == 0)
+               and z is b is idx is gain is None, "expected per-row or G64 int8 scales")
+        scheme = QuantSchemeSpec("q8", 8, k if s.shape in ((n,), (n, 1)) else 64,
+                                 zero_mode="sym", scale_dtype=_float_type(s))
+    elif key == "qweight":
         _check(c.dtype in ("I32", "U32") and len(s.shape) == 2 and b is gain is None,
                "invalid qweight")
         groups, cols = s.shape
@@ -569,7 +582,7 @@ def _safetensor_entry(name, key, fields):
             scheme = QuantSchemeSpec("nvfp4_g16" if gain else "mxfp4_g32", 4, group,
                                      scale_dtype="e4m3fn" if gain else "e8m0", packing_order="lsb")
         else:
-            _check(c.dtype in ("F8_E4M3", "F8_E4M3FN", "FP8", "U8"), "invalid FP8 storage")
+            _check(c.dtype in ("F8_E4M3", "F8_E4M3FN", "F8_E4M3FNUZ", "FP8", "U8"), "invalid FP8 storage")
             grid = ((n+127)//128, (k+127)//128)
             if s.name.endswith("weight_scale_inv") and s.shape == grid:
                 fmt, group = "fp8_block128", 128
@@ -580,7 +593,8 @@ def _safetensor_entry(name, key, fields):
             else:
                 _check(s.shape == grid, "invalid FP8 scale grid")
                 fmt, group = "fp8_block128", 128
-            scheme = QuantSchemeSpec(fmt, 8, group, scale_dtype=_float_type(s), packing_order="e4m3fn")
+            order = "e4m3fnuz" if c.dtype == "F8_E4M3FNUZ" else "e4m3fn"
+            scheme = QuantSchemeSpec(fmt, 8, group, scale_dtype=_float_type(s), packing_order=order)
     return _entry(name, (n, k), scheme, fields)
 
 
@@ -737,6 +751,27 @@ def _fp8_scale_rows(s, p, lo, hi):
     return p.scales
 
 
+def _validate_q8(s, p):
+    codes, scales = p.codes, p.scales
+    _check(s.bits == 8 and codes.dtype == np.int8 and codes.ndim in (2, 3) and all(codes.shape),
+           "Q8 requires a signed int8 matrix or expert stack")
+    k = codes.shape[-1]
+    _check(type(s.group_size) is int and s.group_size > 0 and k % s.group_size == 0,
+           "Q8 group size must be positive and divide K")
+    groups = k // s.group_size
+    _check(scales is not None and (scales.shape == (*codes.shape[:-1], groups)
+                                   or groups == 1 and scales.shape == codes.shape[:-1]),
+           "invalid Q8 scale shape")
+    _check(scales.dtype in _DENSE.values() and
+           (s.scale_dtype is None or _DENSE.get(_fmt(s.scale_dtype)) == scales.dtype),
+           "invalid Q8 scale dtype")
+    _check(p.zeros is p.biases is p.g_idx is p.global_scales is None
+           and s.zero_mode in (None, "sym") and s.global_gain == 1 and s.group_order == "seq"
+           and s.g_idx_mode == "none" and s.packing_order == "row_major"
+           and (s.group_axis, s.weight_axis) == (1, 0),
+           "unsupported Q8 metadata")
+
+
 def _validate_rows(s, p, lo, hi):
     f = _fmt(s.format)
     if f in _Q4:
@@ -747,6 +782,9 @@ def _validate_rows(s, p, lo, hi):
         if f.startswith("ct_") and p.zeros is not None and p.zeros.shape == p.scales.shape:
             z = p.zeros[lo:hi]
             _check(z.min() >= 0 and z.max() <= 15, "u4 zero outside 0..15")
+    elif f == "q8":
+        _validate_q8(s, p)
+        _check(np.isfinite(_float(p.scales[lo:hi])).all(), "nonfinite Q8 scale")
     elif f.startswith("fp8"):
         codes = p.codes[lo:hi]
         bad = codes == 128 if _fnuz(s) else (codes & 127) == 127
@@ -769,7 +807,7 @@ def _expert_planes(s: QuantSchemeSpec, p: PackedPlanes, i: int) -> PackedPlanes:
     f = _fmt(s.format)
     scales = p.scales
     if scales is not None:
-        if scales.ndim == 3:
+        if scales.ndim == 3 or f == "q8":
             scales = scales[i]
         elif f == "fp8_tensor" and scales.ndim == 1 and scales.shape[0] == n_experts:
             scales = scales[i:i + 1]
@@ -792,6 +830,8 @@ def _expert_planes(s: QuantSchemeSpec, p: PackedPlanes, i: int) -> PackedPlanes:
 def decode_packed(scheme: QuantSchemeSpec, planes: PackedPlanes, row_start=0, row_end=None):
     """Decode a physical row interval to logical FP32 values."""
     s, p = scheme, planes
+    if _fmt(s.format) == "q8":
+        _validate_q8(s, p)
     if p.codes.ndim == 3:
         return np.stack([
             decode_packed(s, _expert_planes(s, p, i), row_start, row_end)
@@ -807,6 +847,10 @@ def decode_packed(scheme: QuantSchemeSpec, planes: PackedPlanes, row_start=0, ro
         return _float(raw)
     if f.startswith("gguf_"):
         return decode_gguf_blocks(raw, f)
+    if f == "q8":
+        groups = raw.shape[-1] // s.group_size
+        scale = _float(p.scales[lo:hi]).reshape(hi-lo, groups, 1)
+        return (raw.reshape(hi-lo, groups, -1) * scale).reshape(raw.shape)
     if f in _Q4:
         q, scale, zero, bias = _q4_rows(s, p, lo, hi)
         idx = p.g_idx
@@ -974,6 +1018,8 @@ def _convert_rows(s, t, p, route, lo, hi, lane):
             codes, scale = convert_e4m3fn_to_e4m3fnuz(codes, _float(scale))
             scale = _cast(scale, t.scale_dtype or "f32")
         return {"codes": codes, "scales": scale}
+    if f == "q8":
+        return {"codes": p.codes[lo:hi], "scales": p.scales[lo:hi]}
     if f in _FP4:
         out = {"codes": p.codes[lo:hi], "scales": p.scales[lo:hi]}
         if p.global_scales is not None:
@@ -1047,6 +1093,8 @@ def _plane_sizes(t, p, n, k, *, identity=False):
         return {"codes": n*k*np.dtype(_DENSE[f]).itemsize}
     if f.startswith("gguf_"):
         return {"codes": n*p.codes.shape[-1]}
+    if f == "q8":
+        return {"codes": n*k, "scales": n*(k//t.group_size)*p.scales.dtype.itemsize}
     if f in _FP4:
         sizes = {"codes": n*k//2, "scales": n*k//t.group_size}
         if p.global_scales is not None:
@@ -1166,15 +1214,18 @@ def _is_gguf(path):
         return f.read(4) == b"GGUF"
 
 
-def _header(path, *, allow_raw=False):
+def _header(path, *, allow_raw=False, include=None):
     """Keep the cache usable for legacy arbitrary WeightStream byte planes."""
     if _is_gguf(path):
         entries, digest, stats = _read_gguf(path)
+        if include is not None:
+            entries = {k: v for k, v in entries.items() if include(k)}
         tag, safe, gguf, headers = "gguf_v3", None, digest, {}
     else:
         stream = WeightStream(path)
         try:
-            entries = _group_entries(stream.entries)
+            entries = _group_entries(stream.entries if include is None else
+                                     {k: v for k, v in stream.entries.items() if include(k)})
         except ValueError:
             if not allow_raw:
                 raise
@@ -1207,9 +1258,9 @@ def _manifest(entries, header, resolved):
 class WeightBundle:
     """Immutable source descriptors. Only access to entries resolves payload metadata."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, include=None):
         self.path = Path(path).resolve()
-        self._entries, self._header = _header(self.path)
+        self._entries, self._header = _header(self.path, include=include)
         self._resolved = set()
 
     def source_manifest(self) -> dict[str, object]:
@@ -1243,14 +1294,23 @@ class WeightBundle:
             return self._resolve(name, files)
 
     @contextmanager
-    def mapped(self, prefix: str = "") -> ContextManager[Mapping[str, PackedPlanes]]:
+    def mapped(self, prefix: str = "", *, names=None) -> ContextManager[Mapping[str, PackedPlanes]]:
         """Borrow read-only physical planes. Release all views before leaving."""
         with _maps() as files:
             result = {}
             try:
-                for name in self._entries:
+                for name in self._entries if names is None else names:
                     if name.startswith(prefix):
                         e = self._resolve(name, files)
+                        fields = e.parts[0][3]
+                        if e.scheme.format in _DENSE:
+                            if len(e.parts) == 1 or all(part[3] == fields for part in e.parts):
+                                result[name] = _planes(files, fields, slice(None))
+                            else:
+                                result[name] = PackedPlanes(np.stack([
+                                    _planes(files, roles, expert).codes[lo:hi]
+                                    for expert, lo, hi, roles in e.parts]))
+                            continue
                         for expert, lo, hi, roles in e.parts:
                             p = _planes(files, roles, expert)
                             for row in range(lo, hi, 128):
@@ -1258,10 +1318,27 @@ class WeightBundle:
                                 for mm in files.values():
                                     madvise_dontneed(mm, 0, len(mm))
                             del p
-                        result[name] = _planes(files, e.parts[0][3], slice(None))
+                        _check(all(part[3] == fields for part in e.parts),
+                               "use stream_repack for a multipart packed stack")
+                        result[name] = _planes(files, fields, slice(None))
                 yield MappingProxyType(result)
             finally:
                 result.clear()
+
+    def visit_shards(self, names, consume):
+        """Visit logical tensors with borrowed planes grouped by backing shard.
+
+        A logical weight with metadata in a separate file needs both mappings
+        for its group. No array returned by the callback may retain a mapping.
+        """
+        groups = {}
+        for name in names:
+            paths = frozenset(t.path for _, _, _, fields in self._entries[name].parts for _, t in fields)
+            groups.setdefault(paths, []).append(name)
+        for group in groups.values():
+            with self.mapped(names=group) as planes:
+                for name in group:
+                    consume(name, planes[name])
 
     def slice_fused(self, name: str, sizes: tuple[int, ...]) -> tuple[TensorSliceEntry, ...]:
         e = self[name]

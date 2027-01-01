@@ -18,7 +18,8 @@ namespace {
 // 16-row half-panel, including pairs for BF16 and quartets for INT8.
 template<class T>
 inline auto load_half(const T* src, svbool_t pg) __arm_streaming __arm_preserves("za") {
-    if constexpr (sizeof(T) == 2) return svreinterpret_bf16(svld1_u16(pg, src));
+    if constexpr (std::is_same_v<T, float16_t>) return svld1_f16(pg, src);
+    else if constexpr (sizeof(T) == 2) return svreinterpret_bf16(svld1_u16(pg, src));
     else if constexpr (sizeof(T) == 4) return svld1_f32(pg, src);
     else return svld1_s8(pg, src);
 }
@@ -30,7 +31,12 @@ inline void product(const T* a, const T* b, svbool_t pg) __arm_streaming __arm_i
     auto a1 = load_half(a + half, pg);
     auto b0 = load_half(b, pg);
     auto b1 = load_half(b + half, pg);
-    if constexpr (sizeof(T) == 2) {
+    if constexpr (std::is_same_v<T, float16_t>) {
+        svmopa_za32_f16_m(0, pg, pg, a0, b0);
+        svmopa_za32_f16_m(1, pg, pg, a0, b1);
+        svmopa_za32_f16_m(2, pg, pg, a1, b0);
+        svmopa_za32_f16_m(3, pg, pg, a1, b1);
+    } else if constexpr (sizeof(T) == 2) {
         svmopa_za32_bf16_m(0, pg, pg, a0, b0);
         svmopa_za32_bf16_m(1, pg, pg, a0, b1);
         svmopa_za32_bf16_m(2, pg, pg, a1, b0);
@@ -75,7 +81,7 @@ inline void tile32(const Gemm& g, size_t m, size_t n) __arm_streaming __arm_inou
     auto out = static_cast<unsigned char*>(g.out) + 4 * (m*g.n + n);
     // Combine floating partials in K order as in blocked_matmul. Validated
     // INT8 can stay in ZA throughout, since no accumulator can overflow.
-    const size_t block = step == 4 ? groups : 256 / step;
+    const size_t block = step == 4 || g.full_k ? groups : 256 / step;
     size_t begin = 0;
     do {
         svzero_za();
@@ -148,6 +154,7 @@ void sme_gemm(void* ctx, int tid, int workers) noexcept {
             case 2: tile32<int8_t>(g, m, n); break;
             case 3: tile16<true>(g, m, n); break;
             case 4: tile16<false>(g, m, n); break;
+            case 5: tile32<float16_t>(g, m, n); break;
         }
     }
     svzero_za();

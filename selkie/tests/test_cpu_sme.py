@@ -48,8 +48,8 @@ def test_cpu_build():
         assert info["portable_only"] and not build_ext.sme2_available()
     elif platform.system() == "Darwin" and platform.machine() == "arm64" and build_ext._has_sme2():
         assert info["has_neon"] and info["has_sme2"], build_ext.disassembly_check()
-    fast = min(12, info["max_spin_workers"])
-    wide = min(24, info["max_spin_workers"])
+    fast = info["profile58"]["fast_cap"]
+    wide = info["profile58"]["wide_cap"]
     assert info["fast_tier_workers"] == fast
     assert info["wide_tier_workers"] == wide
     assert info["max_spin_workers"] <= max(1, info["ncpu"] - 4)
@@ -57,11 +57,11 @@ def test_cpu_build():
     assert ext.worker_count(2 << 20, 0) == fast
     assert ext.worker_count((32 << 20) - 1, 0) == fast
     assert ext.worker_count(32 << 20, 0) == fast
-    assert ext.worker_count(2 << 20, 12) == fast
+    assert ext.worker_count(2 << 20, 12) == min(12, wide)
     assert ext.worker_count(1, 13) == min(13, wide)
-    assert ext.worker_count(1, 24) == wide
-    assert ext.worker_count(1, 32) == wide
-    assert ext.worker_count(1, 33) == wide
+    assert ext.worker_count(1, 24) == min(24, wide)
+    assert ext.worker_count(1, 32) == min(32, wide)
+    assert ext.worker_count(1, 33) == min(33, wide)
     if build_ext.sme2_available():
         check = build_ext.disassembly_check()
         assert check["checked"] and check["passed"], check

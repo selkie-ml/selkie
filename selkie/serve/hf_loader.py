@@ -1,0 +1,601 @@
+"""Local HF checkpoint discovery, verified text lowering and lazy serving adapters.
+
+Capability queries describe family/codec support independently of the host.
+They are truth-valued and carry diagnostics. Device, layout and shape checks
+are separate, since two models in the same family may require different kernels.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
+from importlib import import_module
+import json
+from pathlib import Path
+import re
+from types import ModuleType
+
+import numpy as np
+
+from selkie.frontend import (
+    FAMILIES, HFTextConfig, LoweredHFModel, WeightBinding, canonicalize_weight_keys,
+    lower_hf_config_to_coreir, parse_hf_config,
+)
+from selkie.weight_bundle import (
+    PackedPlanes, WeightBundle, convert_e4m3fn_to_e4m3fnuz, decode_bf16, decode_packed,
+)
+from .engine import BackendChecks, BackendUnavailableError, ServeEngine
+from .tokenizer import Tokenizer
+
+__all__ = [
+    "BackendCapability", "LoadedHFModel", "backend_family_matrix", "load_hf_model",
+    "normalize_backend_name", "resolve_backend_adapter",
+]
+
+_BACKENDS = ("cuda_cute", "metal4", "rocm_hip", "tpu_pallas", "cpu_sme")
+_ALIASES = dict(cuda="cuda_cute", metal="metal4", rocm="rocm_hip", hip="rocm_hip",
+                tpu="tpu_pallas", cpu="cpu_sme")
+_DENSE = {"bf16", "fp16", "f32"}
+_FORMATS = _DENSE | {"q4_g64", "q4_g128", "q8", "awq_g128", "gptq_sym", "gptq_asym",
+                     "ct_sym_g128", "ct_asym_g128", "mxfp4_g32", "nvfp4_g16",
+                     "fp8_e4m3fn", "fp8_e4m3fnuz", "gguf"}
+_QUANTS = dict(fp32="f32", float32="f32", f16="fp16", float16="fp16", bfloat16="bf16",
+               q4="q4_g64", q8_g64="q8", int8="q8", awq="awq_g128", gptq="gptq_sym",
+               mlx_affine_g64="q4_g64", mlx_affine_g128="q4_g128", mxfp4="mxfp4_g32",
+               nvfp4="nvfp4_g16", fp8="fp8_e4m3fn", compressed_tensors="ct_sym_g128")
+_MISSING = {
+    "mamba2": "SSD scan", "qwen4_35b_a3b": "GatedDeltaNet and sparse indexer",
+    "qwen3_next": "GatedDeltaNet", "gpt_oss": "sink attention and clamped SwiGLU",
+    "inkling_2_mini": "CrossBlockMix and dynamic convolution", "deepseek_v3": "MLA",
+    "gemma3_text": "alternating local attention and sandwich norms",
+    "gemma2": "attention softcap", "mixtral": "routed experts",
+}
+
+
+def normalize_backend_name(backend: str) -> str:
+    key = backend.strip().lower()
+    key = _ALIASES.get(key, key)
+    if key != "auto" and key not in _BACKENDS:
+        raise BackendUnavailableError(f"Unknown backend {backend!r}. Choose from {', '.join(_BACKENDS)}.",
+                                      backend=backend)
+    return key
+
+
+def normalize_quant(quant: str) -> str:
+    key = quant.lower()
+    return _QUANTS.get(key, key)
+
+
+def resolve_backend_adapter(backend: str) -> ModuleType:
+    key = normalize_backend_name(backend)
+    if key == "auto":
+        raise ValueError("Use load_hf_model to select a backend for a checkpoint")
+    return import_module(f"selkie.backends.{key}.serve_adapter")
+
+
+@dataclass(frozen=True)
+class BackendCapability:
+    supported: bool
+    backend: str
+    family: str
+    quant_format: str
+    reason: str = ""
+    hint: str = ""
+    missing_ops: tuple[str, ...] = ()
+    notes: str = ""
+
+    def __bool__(self) -> bool:
+        return self.supported
+
+    def require(self) -> None:
+        if not self:
+            raise BackendUnavailableError(
+                f"{self.backend} cannot serve {self.family} ({self.quant_format}). {self.reason} {self.hint}",
+                backend=self.backend, requirement=", ".join(self.missing_ops), hint=self.hint)
+
+
+def _ple_error(backend, quant, detail):
+    return BackendCapability(False, backend, "qwen4_35b_a3b", quant,
+                             f"Missing PLE n-gram embedding lookup and injection for {detail}.",
+                             "Use a PLE-capable runtime or a Qwen4 checkpoint trained without PLE.",
+                             ("PLE",))
+
+
+def capability(backend: str, family: str, quant: str, formats: set[str] | None,
+               notes: str = "", *, ple_layer_ids=(), tensor_names=()) -> BackendCapability:
+    quant = normalize_quant(quant)
+    if family == "qwen4_35b_a3b":
+        notes += " PLE layers are unsupported."
+        tensor = next((name for name in tensor_names if "ple" in name.split(".")), None)
+        if ple_layer_ids or tensor:
+            detail = f"ple_layer_ids={ple_layer_ids!r}" if ple_layer_ids else f"tensor {tensor}"
+            return _ple_error(backend, quant, detail)
+    if family not in FAMILIES or formats is None:
+        missing = _MISSING.get(family, f"{family} decoder")
+    elif quant not in formats:
+        missing = f"{quant} weight reader or projection"
+    else:
+        return BackendCapability(True, backend, family, quant, notes=notes)
+    hint = ("Try cpu_sme with this checkpoint." if family in FAMILIES and quant in _FORMATS
+            else "Check model_type and use a supported checkpoint format.")
+    if formats:
+        hint += f" {backend} accepts {', '.join(sorted(formats))} for {family}."
+    return BackendCapability(False, backend, family, quant, f"Missing {missing}.", hint, (missing,), notes)
+
+
+def is_qwen4_config(raw: dict) -> bool:
+    text = raw.get("text_config", raw)
+    kind = text.get("model_type", raw.get("model_type"))
+    return (isinstance(kind, str) and kind.startswith("qwen4")) or (
+        kind is None and {"H_k", "H_v", "hc_rank", "experts"} <= text.keys())
+
+
+def normalized_text_config(raw: dict) -> dict:
+    """Merge HF rotary declarations without mutating the original checkpoint."""
+    text = dict(raw.get("text_config", raw))
+    scaling = {}
+
+    def merge(target, key, value):
+        if key == "rope_theta" and (type(value) not in (int, float) or not 0 < value < float("inf")):
+            raise ValueError(f"Invalid rope_theta {value!r}. Use a finite positive number.")
+        if key in target and target[key] is not None and target[key] != value:
+            raise ValueError(f"Conflicting RoPE declarations for {key}: {target[key]!r} and {value!r}. "
+                             "Align rope_parameters, rope_scaling and the text config.")
+        target[key] = value
+
+    declared = False
+    for config in ((raw, text) if "text_config" in raw else (text,)):
+        if config.get("rope_theta") is not None:
+            merge(text, "rope_theta", config["rope_theta"])
+        for label in ("rope_parameters", "rope_scaling"):
+            params = config.get(label)
+            if params is None:
+                continue
+            if not isinstance(params, dict):
+                raise ValueError(f"{label} must be an object")
+            declared = True
+            for key, value in params.items():
+                if isinstance(value, dict):
+                    raise ValueError(f"Unsupported per-layer RoPE declaration {label}.{key}")
+                if key in ("rope_theta", "partial_rotary_factor", "head_dim", "rope_dim"):
+                    merge(text, key, value)
+                else:
+                    key = "rope_type" if key == "type" else key
+                    if key == "rope_type" and value == "base":
+                        value = "default"
+                    merge(scaling, key, value)
+    if declared:
+        text["rope_scaling"] = scaling or None
+    if text.get("model_type") in ("llama", "qwen2", "qwen3") and not text.get("num_experts"):
+        for key in ("moe_intermediate_size", "num_experts_per_tok"):
+            if text.get(key) == 0:
+                del text[key]
+        quant = text.get("quantization") or text.get("quantization_config") or {}
+        if (text["model_type"] == "qwen2" and isinstance(quant, dict) and quant.get("bits") == 4
+                and quant.get("mode", "affine") == "affine" and quant.get("quant_method", "mlx") == "mlx"):
+            text.setdefault("attention_bias", False)
+    return text
+
+
+def check_qwen4_ple(raw, backend, quant, *, directory=None, names=()):
+    """Fail before reading payloads, even if a PLE checkpoint omits the layer list."""
+    for config in (raw, raw.get("text_config", {})):
+        ids = config.get("ple_layer_ids")
+        if config.get("ple_layer_idx") is not None:
+            ids = [config["ple_layer_idx"]]
+        if ids is not None and ids != [] and ids != ():
+            _ple_error(backend, quant, f"ple_layer_ids={ids!r}").require()
+    if directory is not None:
+        index = directory / "model.safetensors.index.json"
+        if index.is_file():
+            names = json.loads(index.read_bytes())["weight_map"]
+        elif any(directory.glob("*.safetensors")):
+            from selkie.weight_stream import WeightStream
+            names = WeightStream(directory).entries
+    for name in names:
+        if "ple" in name.split("."):
+            _ple_error(backend, quant, f"tensor {name}").require()
+
+
+def backend_family_matrix(quant_format: str = "bf16") -> dict[str, dict[str, BackendCapability]]:
+    """Return backend -> family -> verdict, without initializing any devices."""
+    matrix = {}
+    for key in _BACKENDS:
+        adapter = resolve_backend_adapter(key)
+        matrix[key] = {f: adapter.supports_hf_family(f, quant_format) for f in FAMILIES}
+    return matrix
+
+
+def _check_codec(backend, family, source, quant):
+    """Explicit adapter calls and the loader must accept the same conversions."""
+    if source != quant and not (source in _DENSE and quant in {"q4_g64", "q8"}):
+        raise BackendUnavailableError(f"Cannot load {source} as {quant} on {backend} for {family}. Use quant='auto'.",
+                                      backend=backend, requirement=source, hint="Use quant='auto'.")
+
+
+def require_full_attention(text):
+    """Common restrictions of the HIP and TPU serving kernels."""
+    if any(text.get(k) for k in ("attention_bias", "mlp_bias", "use_bias", "qkv_bias")):
+        raise ValueError("Projection biases are unsupported")
+    if any(text.get(k, "silu") != "silu" for k in ("hidden_act", "hidden_activation")):
+        raise ValueError("Expected SiLU activation")
+    if (text.get("use_sliding_window") or text.get("sliding_window")
+            or any(kind != "full_attention" for kind in text.get("layer_types") or ())):
+        raise ValueError("Expected full attention in every layer, sliding attention is unsupported")
+    if text.get("partial_rotary_factor", 1.) != 1.:
+        raise ValueError("Expected full RoPE")
+
+
+def _checkpoint_verdict(adapter, family, quant, source, raw, names):
+    verdict = adapter.supports_hf_family(family, source)
+    if verdict and source != quant:
+        runtime = getattr(adapter, "supports_runtime_quant", adapter.supports_hf_family)
+        verdict = runtime(family, quant)
+    if verdict and hasattr(adapter, "validate_checkpoint"):
+        try:
+            adapter.validate_checkpoint(raw, names, source, quant)
+        except (ValueError, KeyError, TypeError) as exc:
+            return BackendCapability(False, verdict.backend, family, quant, str(exc),
+                                     "Use a compatible checkpoint or cpu_sme.", ("checkpoint layout",))
+    return verdict
+
+
+def adapter_options(loaded, backend, overrides):
+    """Check direct adapter calls too, including a caller's runtime codec override."""
+    options = dict(max_model_len=loaded.max_model_len, served_model_name=loaded.served_model_name,
+                   tokenizer=loaded.tokenizer, quant=loaded.quant_format)
+    options.update({k: v for k, v in overrides.items() if v is not None})
+    if options["quant"] == "auto":
+        options["quant"] = loaded.quant_format
+    options["quant"] = normalize_quant(options["quant"])
+    adapter = resolve_backend_adapter(backend)
+    verdict = _checkpoint_verdict(adapter, loaded.family, options["quant"], loaded.source_format,
+                                  loaded.raw_config, loaded.bundle.list_logical_tensors())
+    if loaded.family == "qwen4_35b_a3b":
+        check_qwen4_ple(loaded.raw_config, verdict.backend, options["quant"],
+                        names=loaded.bundle.list_logical_tensors())
+    verdict.require()
+    _check_codec(verdict.backend, loaded.family, loaded.source_format, options["quant"])
+    BackendChecks(verdict.backend, verdict.backend).model_len(options["max_model_len"], loaded.max_model_len)
+    return options
+
+
+def _select(backend, family, quant, source, strict, directory, raw, names):
+    candidates = _BACKENDS if backend == "auto" else (backend,)
+    for key in candidates:
+        adapter = resolve_backend_adapter(key)
+        codec = quant
+        if codec == "auto":
+            codec = adapter.default_quant(family, source) if hasattr(adapter, "default_quant") else source
+        verdict = _checkpoint_verdict(adapter, family, codec, source, raw, names)
+        if not verdict:
+            if backend != "auto" or key == "cpu_sme":
+                verdict.require()
+            continue
+        if backend != "auto" and not strict:
+            return key, adapter, codec
+        if backend == "auto" and hasattr(adapter, "accepts_checkpoint"):
+            if not adapter.accepts_checkpoint(directory, raw, source, codec):
+                continue
+        if adapter.available():
+            return key, adapter, codec
+    requirement = {"tpu_pallas": "JAX with a TPU device", "cuda_cute": "CUDA driver and toolkit",
+                   "rocm_hip": "gfx942 and hipcc", "metal4": "Apple Silicon with Metal 4",
+                   "cpu_sme": "Wave 58 CPU extension"}.get(backend, "an available serving backend")
+    hint = "Try cpu_sme or install the matching runtime and check device access."
+    raise BackendUnavailableError(f"{backend} unavailable for {family} ({codec}). Requires {requirement}. {hint}",
+                                  backend=backend, requirement=requirement, hint=hint)
+
+
+_GG_NAMES = {"token_embd": "embed_tokens", "output_norm": "norm", "output": "lm_head",
+             "attn_norm": "input_layernorm", "ffn_norm": "post_attention_layernorm",
+             "attn_q": "self_attn.q_proj", "attn_k": "self_attn.k_proj",
+             "attn_v": "self_attn.v_proj", "attn_output": "self_attn.o_proj",
+             "attn_q_norm": "self_attn.q_norm", "attn_k_norm": "self_attn.k_norm",
+             "ffn_up": "mlp.up_proj", "ffn_down": "mlp.down_proj", "ffn_gate": "mlp.gate_proj"}
+
+
+def _gg_name(name):
+    root, _, suffix = name.rpartition(".")
+    layer = re.fullmatch(r"blk\.(\d+)\.(\w+)", root)
+    label = layer[2] if layer else root
+    if label not in _GG_NAMES:
+        return name
+    return (f"layers.{layer[1]}." if layer else "") + _GG_NAMES[label] + "." + suffix
+
+
+@dataclass(frozen=True)
+class _Source:
+    name: str
+    expert: int | None = None
+    rows: tuple[int, int] | None = None
+
+
+def _qwen4_key(key, kinds):
+    """Map indexed Qwen4 short names and HF text names to the frontend ABI."""
+    local_name = key.removeprefix("model.").removeprefix("language_model.")
+    if local_name in ("embed_tokens", "lm_head"):
+        return local_name + ".weight"
+    if local_name == "mixer.hc_norm":
+        return local_name + ".weight"
+    short = re.fullmatch(r"l(\d+)\.(.+)", local_name)
+    if short:
+        layer, suffix = int(short[1]), short[2]
+        if layer >= len(kinds):
+            raise ValueError(f"Invalid Qwen4 layer {layer}")
+        linear = kinds[layer] == "linear_attention"
+        label = suffix.removesuffix(".weight")
+        if label in ("attn_hc", "mlp_hc") or label.startswith(("attn_hc.", "mlp_hc.")):
+            local = suffix + ".weight" if suffix.endswith(".hc_norm") else suffix
+        elif label in ("moe_gu", "moe_down") or label.startswith("experts."):
+            local = "mlp." + {"moe_gu": "experts.gate_up_proj", "moe_down": "experts.down_proj"}.get(label, label)
+        elif label in ("gate_proj", "up_proj", "down_proj"):
+            local = "mlp.shared_expert." + label + ".weight"
+        elif label in ("router", "shared_expert_gate"):
+            local = "mlp." + ("gate" if label == "router" else label) + ".weight"
+        elif linear:
+            label = {"o_proj": "out_proj", "delta_conv": "conv1d", "delta_norm": "norm"}.get(label, label)
+            local = "linear_attn." + label + ("" if label in ("A_log", "dt_bias") else ".weight")
+        else:
+            local = "self_attn." + label + ".weight"
+        return f"layers.{layer}.{local}"
+    for old, new in (("linear_attn.in_proj_", "linear_attn."),
+                     ("self_attn.q_proj", "self_attn.q_gate_proj"),
+                     ("self_attn.indexer.index_qk_proj", "self_attn.index_qk"),
+                     ("self_attn.indexer.q_layernorm", "self_attn.index_q_norm"),
+                     ("self_attn.indexer.k_layernorm", "self_attn.index_k_norm"),
+                     ("attn_hyper_connection", "attn_hc"), ("mlp_hyper_connection", "mlp_hc"),
+                     ("hyper_connection_mixer", "mixer"), ("input_mix_weight_down.weight", "down"),
+                     ("input_mix_weight_up.weight", "up"), ("block_inject_weight.weight", "block_inject")):
+        key = key.replace(old, new)
+    return key
+
+
+def _text_tensor(name):
+    return not (name.endswith("rotary_emb.inv_freq") or any(
+        part in name.split(".") for part in ("vision", "vision_tower", "visual", "vision_model", "mtp",
+                                             "multi_modal_projector")))
+
+
+def _inventory(bundle, config):
+    gguf = bundle.source_manifest()["source_format_tag"] == "gguf_v3"
+    shapes, sources, sizes = {}, {}, {}
+
+    def add(key, shape, name, expert=None, rows=None):
+        if key in shapes:
+            raise ValueError(f"Duplicate tensor {key}")
+        shapes[key], sources[key] = shape, _Source(name, expert, rows)
+
+    for name, entry in bundle.entries.items():
+        roles = dict(entry.parts[0][3])
+        codes = roles["codes"]
+        fmt = entry.scheme.format
+        fmt = "fp8_" + entry.scheme.packing_order if fmt.startswith("fp8") else normalize_quant(fmt)
+        sizes[fmt] = sizes.get(fmt, 0) + codes.nbytes
+        if codes.name.endswith("_blocks"):
+            for plane in roles.values():
+                add(plane.name, plane.shape, name)
+        else:
+            key = _gg_name(name) if gguf else name
+            shape = entry.shape
+            if config.model_type == "qwen4_35b_a3b":
+                key = _qwen4_key(key, config.params["layer_types"])
+            # Stacked exporters supply one physical tensor for all the
+            # per-expert HF keys. Gate and up occupy consecutive row ranges.
+            if len(shape) == 3 and config.model_type in ("qwen3_moe", "qwen4_35b_a3b"):
+                match = re.fullmatch(r"(.+\.mlp\.)(?:switch_mlp|experts)\.(gate_up|gate|up|down)_proj(?:\.weight)?", key)
+                if match:
+                    labels = match[2].split("_")
+                    count, n, k = shape
+                    if n % len(labels):
+                        raise ValueError(f"Invalid fused rows in {name}")
+                    width = n // len(labels)
+                    for expert in range(count):
+                        for i, label in enumerate(labels):
+                            dest = f"{match[1]}experts.{expert}.{label}_proj.weight"
+                            add(dest, (width, k), name, expert, (i*width, (i+1)*width))
+                    continue
+            if len(codes.shape) == 1 or (gguf and shape[0] == 1 and ("norm" in key or key.endswith(".bias"))):
+                shape = shape[1:]
+            add(key, shape, name)
+    if not sizes:
+        raise ValueError("Empty text checkpoint")
+    packed = sizes.keys() - _DENSE
+    if not gguf and len(packed) > 1:
+        raise ValueError(f"Mixed packed formats {sorted(packed)} require separate projection codecs")
+    return shapes, sources, "gguf" if gguf else max(packed or sizes, key=sizes.get)
+
+
+def _slice(array: np.ndarray, part: WeightBinding) -> np.ndarray:
+    # Bundle vectors are promoted to rows. MXFP4 already has logical K.
+    shape = part.source_shape
+    if part.role == "blocks":
+        shape = (*shape[:-2], shape[-2] * 32)
+    array = array.reshape(shape)
+    if part.rows or part.stride:
+        index = [slice(None)] * array.ndim
+        index[part.axis] = slice(*part.rows) if part.rows else slice(part.offset, None, part.stride)
+        array = array[tuple(index)]
+    return array.swapaxes(-1, -2) if part.transpose else array
+
+
+@dataclass
+class LoadedHFModel:
+    model_path: Path
+    raw_config: dict
+    hf_config: HFTextConfig
+    family: str
+    quant_format: str
+    lowered: LoweredHFModel
+    bundle: WeightBundle
+    tokenizer: Tokenizer
+    backend: str
+    dtype: str
+    max_model_len: int
+    mechanics: frozenset[str]
+    source_format: str
+    served_model_name: str | None
+    _sources: dict[str, _Source] = field(repr=False)
+    _closed: bool = field(default=False, init=False)
+
+    def _decode(self, name, scheme, planes):
+        if self.backend == "rocm_hip" and scheme.packing_order == "e4m3fn":
+            scales = planes.scales
+            if scales.dtype == np.uint16:
+                scales = decode_bf16(scales)
+            codes, scales = convert_e4m3fn_to_e4m3fnuz(planes.codes, scales)
+            planes = PackedPlanes(codes, scales)
+            scheme = replace(scheme, packing_order="e4m3fnuz")
+        return decode_packed(scheme, planes)
+
+    def _layout(self, name, array):
+        # GGML interleaves the two rotary halves for Llama-family Q/K.
+        if self.family in ("llama", "mistral") and re.fullmatch(r"blk\.\d+\.attn_[qk]\.weight", name):
+            d = self.hf_config.params["head_dim"]
+            array = array.reshape(-1, d//2, 2, array.shape[-1]).swapaxes(1, 2).reshape(array.shape)
+        return array
+
+    def bind_weights(self, *, dtype=np.float32) -> dict[str, np.ndarray]:
+        """Materialize owned canonical arrays, including tied aliases."""
+        return self._bind(dtype)
+
+    def _bind(self, dtype, retain_packed=None, consume=None):
+        """Read in shard order. A native consumer can take each completed binding.
+
+        With dtype=None keep dense planes in wire precision (including BF16
+        bits). No mmap-backed value escapes the shard callback.
+        """
+        if self._closed:
+            raise RuntimeError("HF checkpoint closed")
+        weights, entries = self.lowered.weights, self.bundle.entries
+        uses = defaultdict(list)
+        values, pending = {}, {}
+        for key, parts in weights.parts.items():
+            if key not in weights.aliases:
+                for part in parts:
+                    if part.role != "scales":
+                        uses[self._sources[part.source].name].append((key, part))
+
+        def visit(name, planes):
+            scheme = entries[name].scheme
+            decoded = None
+            for key, part in uses[name]:
+                parts, source = weights.parts[key], self._sources[part.source]
+                if retain_packed and retain_packed(key, parts, source, scheme, planes):
+                    continue
+                if decoded is None:
+                    raw = (planes.codes if dtype is None and scheme.format in _DENSE
+                           else self._decode(name, scheme, planes))
+                    decoded = self._layout(name, np.asarray(raw, dtype=dtype))
+                array = decoded
+                if source.expert is not None:
+                    array = array[source.expert, slice(*source.rows)]
+                array = _slice(array, part)
+                if part.expert is not None:
+                    if key not in pending:
+                        formats = {entries[self._sources[p.source].name].scheme.format for p in parts}
+                        precision = np.float32 if dtype is None and len(formats) > 1 else array.dtype
+                        pending[key] = [np.empty((len(parts), *array.shape), precision), len(parts)]
+                    stack = pending[key]
+                    if array.dtype == np.uint16 and stack[0].dtype == np.float32:
+                        array = decode_bf16(array)
+                    stack[0][part.expert] = array
+                    stack[1] -= 1
+                    if stack[1]:
+                        continue
+                    array, _ = pending.pop(key)
+                else:
+                    array = array.copy()
+                if consume is None or not consume(key, array):
+                    values[key] = array
+
+        self.bundle.visit_shards(uses, visit)
+        if pending:
+            raise ValueError(f"Incomplete expert stack {next(iter(pending))}")
+        for key, other in weights.aliases.items():
+            # A streaming consumer that took ownership also owns its aliases.
+            if other in values:
+                values[key] = values[other]
+        return values
+
+    def apply_chat_template(self, messages, **kwargs) -> str:
+        return self.tokenizer.apply_chat_template(messages, **kwargs)
+
+    def close(self) -> None:
+        # WeightBundle holds descriptors only. All mmap borrows end inside bind_weights.
+        self._closed = True
+
+    def __enter__(self) -> LoadedHFModel:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+def load_hf_model(model_dir: str | Path, backend: str = "auto", dtype: str = "auto", *,
+                  quant: str = "auto", max_model_len: int | None = None,
+                  served_model_name: str | None = None, tokenizer: Tokenizer | None = None,
+                  instantiate_engine: bool = False, strict_backend: bool = True,
+                  **engine_kwargs) -> LoadedHFModel | ServeEngine:
+    """Load a local directory or file with adjacent HF config and tokenizer.
+
+    Return a verified LoadedHFModel by default, or an independently owned
+    ServeEngine with instantiate_engine=True. For offline inspection of a
+    named backend strict_backend=False skips hardware discovery only.
+    """
+    path = Path(model_dir)
+    directory = path if path.is_dir() else path.parent
+    backend = normalize_backend_name(backend)
+    checks = BackendChecks(backend, "HF")
+    raw = checks.config(directory)
+    text = raw.get("text_config", raw)
+    if not isinstance(text, dict):
+        raise ValueError("expected a text configuration")
+    text = normalized_text_config(raw)
+    if is_qwen4_config(raw):
+        check_qwen4_ple(raw, backend, quant, directory=directory if path.is_dir() else None)
+        text = dict(text, model_type="qwen4_35b_a3b")
+        if text.get("layer_types") is not None:
+            aliases = {"delta": "linear_attention", "linear": "linear_attention",
+                       "deltanet": "linear_attention", "qsa": "full_attention",
+                       "full": "full_attention", "sparse_attention": "full_attention"}
+            text["layer_types"] = [aliases.get(k, k) for k in text["layer_types"]]
+    config = parse_hf_config(dict(raw, text_config=text))
+    family = config.model_type
+    if path.is_dir() and not any(path.glob("*.safetensors")):
+        files = list(path.glob("*.gguf"))
+        if len(files) > 1:
+            raise ValueError("Multiple GGUF files. Select a single checkpoint file.")
+        if files:
+            path = files[0]
+
+    def include(name):
+        if family == "qwen4_35b_a3b" and "ple" in name.split("."):
+            check_qwen4_ple(raw, backend, quant, names=(name,))
+        return _text_tensor(name)
+
+    bundle = WeightBundle(path, include=include)
+    if family == "qwen4_35b_a3b":
+        check_qwen4_ple(raw, backend, quant, names=bundle.list_logical_tensors())
+    shapes, sources, source = _inventory(bundle, config)
+    quant = normalize_quant(quant)
+    dtype = (source if source in _DENSE else "f32") if dtype == "auto" else normalize_quant(dtype)
+    if dtype not in _DENSE:
+        raise ValueError(f"Unsupported dtype {dtype!r}")
+    backend, adapter, quant = _select(backend, family, quant, source, strict_backend, directory, raw,
+                                      bundle.list_logical_tensors())
+    checks = BackendChecks(backend, "HF")
+    _check_codec(backend, family, source, quant)
+    limit = config.params.get("max_position_embeddings", config.params.get("max_len"))
+    length = min(4096, limit or 4096) if max_model_len is None else max_model_len
+    checks.model_len(length, limit)
+    weights = canonicalize_weight_keys(config, shapes)
+    lowered = lower_hf_config_to_coreir(config, weights, ring_cap=length, verify=True)
+    if tokenizer is None:
+        tokenizer = checks.tokenizer(directory)
+    checks.vocabulary(tokenizer, config.params.get("unpadded_vocab_size") or config.params["vocab_size"])
+    loaded = LoadedHFModel(path, raw, lowered.config, family, quant, lowered, bundle, tokenizer,
+                           backend, dtype, length, lowered.mechanics, source, served_model_name, sources)
+    if not instantiate_engine:
+        return loaded
+    with loaded:
+        return adapter.from_hf_bundle(loaded, **engine_kwargs)

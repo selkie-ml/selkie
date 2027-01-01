@@ -1134,21 +1134,37 @@ def test_serve_cancel_during_prefill(tmp_path, serve, cancel_after):
 
 @pytest.mark.parametrize("blocked", [False, True])
 def test_serve_qwen4(tmp_path, serve, monkeypatch, blocked):
-    (tmp_path / "config.json").write_text('{"text_config":{"model_type":"qwen4_moe"}}')
-    (tmp_path / "model.safetensors.index.json").write_text("{}")
+    from selkie.models.qwen4 import Qwen4Config
+    from selkie.tests.test_move1_wave61_e2e import _write_safetensors
+    from selkie.weight_bundle import WeightBundle
+
     for name in ("mlx", "mlx.core", "torch"):
         monkeypatch.delitem(sys.modules, name, raising=False)
     if blocked:
         monkeypatch.setitem(sys.modules, "mlx", None)
         monkeypatch.setitem(sys.modules, "mlx.core", None)
-    load = Mock(return_value=SimpleNamespace(config=SimpleNamespace(vocab=128)))
+    c = Qwen4Config.tiny(max_len=128)
+    raw = dict(asdict(c), model_type="qwen4_moe")
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": raw}))
+    _, kinds, ple = qwen4_plan._weight_config(c, None, None, None)
+    shapes, _ = qwen4_plan._source_shapes(c, kinds, ple)
+    arrays = {name: np.zeros(shape, np.uint16) for name, shape in shapes.items()}
+    _write_safetensors(tmp_path / "model.safetensors", arrays)
+    index = dict(weight_map=dict.fromkeys(arrays, "model.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    visit = Mock(wraps=WeightBundle.visit_shards)
+    monkeypatch.setattr(WeightBundle, "visit_shards", lambda *args: visit(*args))
+    monkeypatch.setattr(qwen4_plan, "checkpoint_backend", lambda: pytest.fail("unexpected SDK probe"))
+    monkeypatch.setattr(qwen4_plan, "load_qwen4_native_weights", lambda *a, **kw: pytest.fail("legacy loader"))
     native = Mock()
-    monkeypatch.setattr(qwen4_plan, "load_qwen4_native_weights", load)
     monkeypatch.setattr(qwen4_plan, "Qwen4NativeMetal4Engine", native)
     ext = _Metal(None)
     engine = serve(tmp_path, ext)
-    load.assert_called_once_with(tmp_path, ext=ext, codec="q4_g64")
-    native.assert_called_once_with(load.return_value, ext=ext)
+    visit.assert_called_once()
+    native.assert_called_once()
+    weights, = native.call_args.args
+    assert native.call_args.kwargs == {"ext": ext}
+    assert weights.stats.codec == "q4_g64" and weights.stats.shards_read == 1
     engine.close()
     if blocked:
         assert sys.modules["mlx"] is sys.modules["mlx.core"] is None
