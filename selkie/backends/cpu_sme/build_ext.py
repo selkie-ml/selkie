@@ -172,8 +172,9 @@ _SME_OPS = set("""
     rdsvl rdvl ror sbfx sdiv sel smaddl smstart smstop smull st1b st1h st1w st1d
     stp str strb strh stur sturb sturh sub subs sxtb sxth sxtw tbnz tbz tst ubfiz ubfx
     udiv umaddl umull umulh uunpkhi uunpklo uxtb uxth uxtw whilelo whilelt zero zip1 zip2
-    fadd fsub fmul fdiv fmadd fmsub fnmadd fnmsub fcmp fcmpe fcsel fcvt fcvtzs fcvtzu
-    scvtf ucvtf fabs fneg fsqrt fmin fmax fmov fmla fmls
+    frintn frintm fmaxnm fminnm movprfx fmad fmsb fscale uzp1 uzp2 rev rbit clz
+    fadd fsub fmul fdiv fdivr fmadd fmsub fnmadd fnmsub fcmp fcmpe fcmge fcsel fcvt fcvtzs fcvtzu
+    scvtf ucvtf fabs fneg fsqrt fmin fmax fmov fmla fmls prfm prfum sli
 """.split()) | _PRODUCTS | _RETURNS
 _PROBE_REQUIRED_OPS = {
     "c58_sme_svl_bytes": frozenset(("rdsvl",)),
@@ -193,6 +194,13 @@ _PROBE_REQUIRED_OPS = {
 }
 
 
+_B_SME = {
+    "c58_sme_micro": {"smstart", "smstop", "zero_za", "bfmopa", "smopa"},
+    **{f"c58_luti{bits}": {"smstart", "smstop", "zero_za", "ldr_zt0", "zero_zt0", f"luti{bits}"}
+       for bits in (2, 4)},
+}
+
+
 def _inspect_sme(assembly, *, required=None, allow_diag_scalar_fp=False):
     """Propagate all reachable streaming and ZA states, including loop backedges."""
     check_probe_ops = required is not None and set(required) == set(_PROBE_SME)
@@ -207,11 +215,14 @@ def _inspect_sme(assembly, *, required=None, allow_diag_scalar_fp=False):
         match = re.fullmatch(r"_*(?:z8)?(sme_zero|sme_gemm)(?:pvii|\(.*\))?", symbol)
         kernel = match[1] if match else None
         name = kernel or symbol.removeprefix("_")
+        if name in _B_SME:
+            kernel = name
         required.discard(name)
         blocks = _sme_blocks(code)
         # Kernels must explicitly zero ZA even on empty paths. Helpers only
         # acquire that obligation when they write ZA, never on a read alone.
-        pending = [(0, False, False, bool(kernel), False)]
+        lut_kernel = name in ("c58_luti2", "c58_luti4")
+        pending = [(0, False, False, bool(kernel), lut_kernel)]
         seen, sites, seen_ops = set(), set(), set()
         returned = False
         while pending:
@@ -252,6 +263,8 @@ def _inspect_sme(assembly, *, required=None, allow_diag_scalar_fp=False):
                         za = True
                         if kernel:
                             needs_clear = True
+                        if lut_kernel:
+                            zt0_dirty = True
                 elif op == "smstop":
                     if (args != "za" and not streaming) or (args != "sm" and not za):
                         passed = False
@@ -308,6 +321,8 @@ def _inspect_sme(assembly, *, required=None, allow_diag_scalar_fp=False):
             passed = False
         if kernel == "sme_gemm" and not _PRODUCTS <= site_ops:
             passed = False
+        if name in _B_SME and not _B_SME[name] <= site_ops:
+            passed = False
         if check_probe_ops and name in _PROBE_REQUIRED_OPS:
             if not _PROBE_REQUIRED_OPS[name] <= (site_ops | seen_ops):
                 passed = False
@@ -323,9 +338,12 @@ _PROBE_SME = tuple("c58_sme_" + suffix for suffix in (
 _ARM_FEATURES = ("NEON", "DOT", "I8MM", "ARM_BF16", "ARM_FP16")
 _X86_FEATURES = ("AVX2", "FMA", "F16C", "AVX512F", "AVX512BW", "AVX512VL", "AVX512DQ",
                  "AVX512FP16", "VNNI", "X86_BF16", "VBMI", "AMX_TILE", "AMX_INT8", "AMX_BF16")
-_INSPECTION_POLICY = 3
+_INSPECTION_POLICY = 4
 _SOURCES = ("build_ext.py", "hot_pool.h", "wipe.h", "ext.cpp", "portable_kernels.cpp",
             "../selkie_rt/rt_engine_vtable.h", "neon_moe_kernels.cpp", "sme2_kernels.cpp",
+            "cpu58_core.h", "cpu58_lut.h", "cpu58_lut.cpp", "cpu58_ragged.cpp",
+            "cpu58_ordered_arm.cpp", "cpu58_ordered_x86.cpp", "cpu58_arm_dot.cpp",
+            "cpu58_x86_dot.cpp", "cpu58_amx.cpp", "cpu58_sme_micro.cpp", "cpu58_sme_lut.S",
             "cpu58_abi.h", "cpu58_internal.h", "cpu58_profile.cpp", "cpu58_pick.cpp",
             "cpu58_probe.cpp", "cpu58_probe_arm.cpp", "cpu58_probe_sme.S", "cpu58_probe_x86.cpp")
 
@@ -380,7 +398,9 @@ def _inspect_object(tool, obj, tmp, *, diagnostic=False):
                        "--mattr=+sme2,+sme-f16f16,+sme-b16b16", obj], tmp)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         raise _InspectionError(f"Cannot inspect {obj.name}") from exc
-    check = _inspect_sme(result.stdout, required=_PROBE_SME if diagnostic else None,
+    required = {"cpu58_sme_micro": ("c58_sme_micro",),
+                "cpu58_sme_lut": ("c58_luti2", "c58_luti4")}.get(obj.stem)
+    check = _inspect_sme(result.stdout, required=_PROBE_SME if diagnostic else required,
                          allow_diag_scalar_fp=diagnostic)
     if not check["passed"]:
         raise _InspectionError(f"Unsafe or unrecognized SME object {obj.name} {check}")
@@ -467,22 +487,46 @@ def build_probe_exe():
 
 def _build(neon, digest):
     compiler, flags, arch, mode = _matrix(neon)
-    common = [*compiler, *flags, mode]
+    # _matrix describes the baseline. Enable optional code only after
+    # the corresponding isolated compiler probes have succeeded.
+    features = _features((*compiler, *flags), arch, digest) if neon and arch else ()
+    if arch == "arm" and "-DCPU58_HAS_NEON" in features:
+        mode = "-DSELKIE_NEON"
+    elif arch == "x86" and "-DCPU58_HAS_AVX2" in features:
+        mode = "-DSELKIE_X86"
+    else:
+        mode = "-DSELKIE_PORTABLE"
+    common = [*compiler, *flags, mode, *features]
     link = ["-shared"]
     if sys.platform == "darwin":
         link.extend(("-undefined", "dynamic_lookup"))
     check = dict(checked=False, passed=False)
     with tempfile.TemporaryDirectory(prefix=f"selkie_cpu_{digest}_", dir=_exec_build_root()) as tmp:
         os.chmod(tmp, 0o700)
-        _, probe_check, profile = _compile_probe(tmp, digest)
+        exe, probe_check, profile = _compile_probe(tmp, digest)
+        common.append(f'-DCPU58_EXE="{exe}"' if mode != "-DSELKIE_PORTABLE" else "-DCPU58_EXE=nullptr")
         sources = [_ROOT / "ext.cpp", _ROOT / "portable_kernels.cpp", profile,
-                   _ROOT / "cpu58_pick.cpp"]
+                   _ROOT / "cpu58_pick.cpp", _ROOT / "cpu58_lut.cpp", _ROOT / "cpu58_ragged.cpp"]
         if arch == "x86":
             common.append("-DCPU58_REPORT_ONLY")
             sources.append(_ROOT / "cpu58_probe_x86.cpp")
+        if mode == "-DSELKIE_X86":
+            sources.extend((_ROOT / "cpu58_ordered_x86.cpp", _ROOT / "cpu58_x86_dot.cpp"))
+            if sys.platform == "linux" and all("-DCPU58_HAS_" + f in features for f in
+                    ("AMX_TILE", "AMX_INT8", "AMX_BF16", "AVX512F", "AVX512BW", "AVX512VL")):
+                obj = Path(tmp, "cpu58_amx.o")
+                amx = ["-mamx-tile", "-mamx-bf16", "-mamx-int8", "-mavx512f", "-mavx512bw", "-mavx512vl"]
+                if not _run([*common, *amx, "-c", _ROOT / "cpu58_amx.cpp", "-o", obj],
+                            tmp, probe=True).returncode:
+                    common.append("-DSELKIE_AMX")
+                    sources.append(obj)
         if mode == "-DSELKIE_NEON":
-            sources.append(_ROOT / "neon_moe_kernels.cpp")
-            if _has_sme2() and (tool := _objdump()):
+            sources.extend((_ROOT / "cpu58_ordered_arm.cpp", _ROOT / "cpu58_arm_dot.cpp"))
+            if "-DCPU58_HAS_DOT" in features:
+                obj = Path(tmp, "neon_moe_kernels.o")
+                _run([*common, "-march=armv8-a+dotprod", "-c", _ROOT / "neon_moe_kernels.cpp", "-o", obj], tmp)
+                sources.append(obj)
+            if probe_check["passed"] and (tool := _objdump()):
                 test = _run([*common, _SME_ARCH, "-x", "c++", "-c", "-", "-o", os.devnull],
                             tmp, probe=True, source=_PROBE)
                 if not test.returncode:
@@ -494,6 +538,13 @@ def _build(neon, digest):
                           "-fno-slp-vectorize", "-c", _ROOT / "sme2_kernels.cpp", "-o", obj], tmp)
                     check = _inspect_object(tool, obj, tmp)
                     sources.append(obj)
+                    for name in ("cpu58_sme_micro.cpp", "cpu58_sme_lut.S"):
+                        obj = Path(tmp, Path(name).stem + ".o")
+                        args = common + ["-fno-jump-tables", "-fno-vectorize", "-fno-slp-vectorize"]
+                        _run([*(compiler if name.endswith(".S") else args), _SME_ARCH,
+                              "-c", _ROOT / name, "-o", obj], tmp)
+                        check[obj.stem] = _inspect_object(tool, obj, tmp)
+                        sources.append(obj)
                 else:
                     check["reason"] = test.stderr[-1000:]
         output = Path(tmp, _NAME + sysconfig.get_config_var("EXT_SUFFIX"))
@@ -526,7 +577,7 @@ def _extension(neon, digest, pid):
 def _load():
     if sys.implementation.name != "cpython" or sys.platform not in ("darwin", "linux"):
         raise RuntimeError("CPU backend requires CPython on macOS or Linux")
-    neon = _matrix()[3] == "-DSELKIE_NEON" and os.environ.get("SELKIE_CPU_SME_PORTABLE") != "1"
+    neon = _matrix()[2] is not None and os.environ.get("SELKIE_CPU_SME_PORTABLE") != "1"
     with _BUILD_LOCK:
         try:
             return _extension(neon, _digest(neon), os.getpid())
