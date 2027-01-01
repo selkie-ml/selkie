@@ -1024,6 +1024,32 @@ def _source_checks(root):
             "Four-layer import order": layers, "Acyclic imports": cycles}
 
 
+def _import_hf(args):
+    from .core_ir import export_hf_via_subprocess, import_wire_ir_file, load_selkie_ir_artifact, save_selkie_ir
+
+    exporter_options = args.exporter_python is not None or args.exporter_script is not None
+    if args.verify:
+        if args.out or args.compress or exporter_options:
+            raise ValueError("--verify cannot be used with --out, --compress, --exporter-python or --exporter-script")
+        artifact = load_selkie_ir_artifact(args.verify)
+        digest = artifact.digest
+    elif not args.out:
+        raise ValueError("--out is required for import")
+    elif args.wire:
+        if exporter_options:
+            raise ValueError("--wire cannot be used with --exporter-python or --exporter-script")
+        digest = save_selkie_ir(import_wire_ir_file(args.wire), args.out, compress=args.compress, verify=False)
+    else:
+        digest = export_hf_via_subprocess(args.out, exporter_python=args.exporter_python or sys.executable,
+                                         exporter_script=args.exporter_script,
+                                         builtin=args.builtin, hf_model=args.hf_model, compress=args.compress)
+    path = args.verify or args.out
+    if args.json:
+        _json(dict(path=str(path), graph_digest=digest, verified=True))
+    else:
+        print(f"{digest}  {path}")
+
+
 def _doctor(args):
     checks = {}
 
@@ -1167,6 +1193,19 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
         selkie_version = "0.3.1"
     parser.add_argument("--version", action="version", version=selkie_version)
     commands = parser.add_subparsers(dest="command", required=True)
+    importer = commands.add_parser("import-hf", help="Import a static trace or verify portable CoreIR",
+                                   json_errors=json_errors, allow_abbrev=False)
+    importer.set_defaults(run=_import_hf)
+    source = importer.add_mutually_exclusive_group(required=True)
+    source.add_argument("--wire", type=Path)
+    source.add_argument("--verify", type=Path)
+    source.add_argument("--builtin", choices=("llama_mini", "qwen4_ple_hash"))
+    source.add_argument("--hf-model")
+    importer.add_argument("--exporter-python")
+    importer.add_argument("--exporter-script", type=Path, help="Path to an external aot_export_hf.py")
+    importer.add_argument("--out", type=Path)
+    importer.add_argument("--compress", action="store_true")
+    importer.add_argument("--json", action="store_true")
     numerical = register_subparser(commands, json_errors=json_errors)
     numerical.add_argument("--plugins", action="store_true", help="Load installed selkie.plugins entry points")
     numerical.set_defaults(run=_run_numcheck, registry=registry)
@@ -1324,7 +1363,12 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
             RuntimeError, OverflowError, ET.ParseError, json.JSONDecodeError) as error:
         message = f"SkuFingerprintMismatch: {error}" if isinstance(error, SkuFingerprintMismatch) else str(error)
         if args.json:
-            _json({"error": message})
+            details = {"error": message}
+            if args.command == "import-hf":
+                from .core_ir import AotImportError
+                if isinstance(error, AotImportError):
+                    details.update(category=error.category, node_index=error.node_index, op=error.op)
+            _json(details)
         else:
             print(f"{parser.prog} {args.command} failed — {message}", file=sys.stderr)
         return 1

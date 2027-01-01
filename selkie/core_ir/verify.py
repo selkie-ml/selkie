@@ -9,10 +9,10 @@ from selkie.contracts import OrderPolicy, VerificationError, require
 from .ir import (
     CoreGraph, CoreNode, CoreOp, CoreTensor, EffectToken, Guard, SyncMemAnnotation,
     SyncScope, TrapCode, Uniformity, _check_params, _graph_digest_impl, can_reorder_across,
-    is_rounding_fence, param_dict,
+    _FAULT_CODES, _parameter_value, is_rounding_fence, param_dict,
 )
 from .sym import (
-    SymAssumptions, prove_divisible, prove_equal, prove_in_bounds, prove_nonnegative,
+    SymAssumptions, SymExpr, prove_divisible, prove_equal, prove_in_bounds, prove_nonnegative,
     prove_reshape_volume, sym_add, sym_bounds, sym_mul, sym_sub,
 )
 
@@ -145,13 +145,33 @@ def _view_perm(p):
 
 _UNARY = frozenset(("neg", "abs", "exp", "log", "sqrt", "rsqrt", "silu", "gelu",
                     "sigmoid", "tanh", "relu", "softcap", "not", "identity", "square",
-                    "sin", "cos", "clamp"))
+                    "sin", "cos", "clamp", "bit_not"))
 _BINARY = frozenset(("add", "sub", "mul", "div", "max", "min", "eq", "ne", "lt", "le",
-                     "gt", "ge", "and", "or", "tropical_add"))
+                     "gt", "ge", "and", "or", "tropical_add", "mod", "rem", "floordiv", "truncdiv",
+                     "bit_xor", "xor", "bit_and", "bit_or", "shl", "shr", "pow"))
 
 
-_INTEGER_TYPES = frozenset(("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"))
-_INDEX_DTYPES = {**{name: name for name in _INTEGER_TYPES}, "i32": "int32", "i64": "int64"}
+_INDEX_DTYPES = {prefix + str(bits): name + str(bits)
+                 for name in ("int", "uint") for prefix in (name, name[0])
+                 for bits in (8, 16, 32, 64)}
+_INTEGER_TYPES = frozenset(_INDEX_DTYPES)
+_BITWISE = frozenset(("bit_xor", "xor", "bit_and", "bit_or", "bit_not"))
+_SHIFTS = frozenset(("shl", "shr"))
+_DTYPE_NAMES = {**_INDEX_DTYPES, "bfloat16": "bf16", "e4m3fn": "fp8_e4m3fn",
+                **{prefix + str(n): f"float{n}" for prefix in ("f", "fp") for n in (16, 32, 64)}}
+
+
+def _literal_shape(value, limits):
+    if type(value) is tuple:
+        if not value:
+            return (0,)
+        child = _literal_shape(value[0], limits)
+        require(all(_literal_shape(x, limits) == child for x in value[1:]), "ragged constant")
+        return (len(value), *child)
+    require(type(value) in (int, float, bool), "invalid constant literal")
+    if limits is not None:
+        require(limits.min <= value <= limits.max, "constant outside integer range")
+    return ()
 
 
 def _group_axis(p):
@@ -161,6 +181,11 @@ def _group_axis(p):
 def _check_shapes(op, p, inputs, outputs, assumptions):
     src = inputs[0].shape if inputs else ()
     dst = outputs[0].shape if outputs else ()
+    key = "dtype" if op is CoreOp.Cast else "out_dtype"
+    if key in p and op in (CoreOp.SemiringMap, CoreOp.IndexedContraction, CoreOp.Reduce, CoreOp.TopK, CoreOp.Cast):
+        declared, actual = p[key], outputs[0].dtype
+        require(type(declared) is str and _DTYPE_NAMES.get(declared, declared) == _DTYPE_NAMES.get(actual, actual),
+                f"{op.name} output dtype mismatch")
     if op in (CoreOp.Const, CoreOp.Iota, CoreOp.View, CoreOp.Broadcast) and "shape" in p:
         _shape(p["shape"], dst, assumptions)
     if op is CoreOp.IndexedContraction:
@@ -168,6 +193,16 @@ def _check_shapes(op, p, inputs, outputs, assumptions):
     elif op is CoreOp.SemiringMap:
         fn = p.get("op", "identity")
         n = len(inputs)
+        if fn in _BITWISE or fn in _SHIFTS:
+            require(all(t.dtype in _INTEGER_TYPES or (fn in _BITWISE and t.dtype == "bool")
+                        for t in inputs), f"{fn} requires integer operands" +
+                    (" or bool" if fn in _BITWISE else ""))
+            if all(t.dtype == "bool" for t in inputs):
+                require(outputs[0].dtype == "bool", "expected boolean bitwise result")
+            else:
+                require(outputs[0].dtype in _INTEGER_TYPES, "expected integer bitwise or shift result")
+        if fn in ("eq", "ne", "lt", "le", "gt", "ge", "and", "or", "not"):
+            require(outputs[0].dtype == "bool", "expected boolean predicate result")
         require((n == 1 and fn in _UNARY) or (n == 2 and fn in _BINARY)
                 or (fn == "where" and n == 3) or (fn == "affine" and n <= 3)
                 or (fn in ("swiglu", "geglu") and n <= 2), "invalid map operation or arity")
@@ -182,6 +217,8 @@ def _check_shapes(op, p, inputs, outputs, assumptions):
             _shape(expected, dst, assumptions)
     elif op is CoreOp.Reduce:
         fn = p.get("op", "sum")
+        if "safe" in p:
+            require(fn == "softmax" and type(p["safe"]) is bool, "invalid safe softmax flag")
         require(fn in ("sum", "mean", "max", "min", "prod", "lse", "sum_sq", "max_abs_bits",
                        "argmax_pair", "softmax") and (len(outputs) == 1 or fn == "argmax_pair"),
                 "invalid reduction")
@@ -283,6 +320,13 @@ def _check_shapes(op, p, inputs, outputs, assumptions):
                             "Iota range exceeds dtype")
     elif op is CoreOp.Const:
         require("value" in p, "missing constant value")
+        dtype = outputs[0].dtype
+        declared = p.get("dtype", dtype)
+        require(_DTYPE_NAMES.get(declared, declared) == _DTYPE_NAMES.get(dtype, dtype),
+                "constant dtype mismatch")
+        literal = _literal_shape(p["value"], np.iinfo(_INDEX_DTYPES[dtype]) if dtype in _INDEX_DTYPES else None)
+        if literal and literal != dst and not prove_reshape_volume(literal, dst, assumptions):
+            _shape(_broadcast_shape(literal, dst, assumptions), dst, assumptions)
 
 
 def _bind_guards(g):
@@ -612,7 +656,12 @@ def verify_graph(graph: CoreGraph, *, assumptions: SymAssumptions | None = None,
                     "invalid guard position")
             require(guard.kind in ("INDEX_BOUNDS", "SCATTER_INJECTIVE", "CAPACITY_CEILING")
                     and type(guard.args) is tuple and len(guard.args) >= 2, "invalid guard")
-            if guard.kind != "CAPACITY_CEILING":
+            require(type(guard.trap_code) in (int, TrapCode) and int(guard.trap_code) in _FAULT_CODES
+                    and TrapCode(guard.trap_code) is TrapCode[guard.kind], "invalid guard trap code")
+            if guard.kind == "CAPACITY_CEILING":
+                require(len(guard.args) == 2 and all(type(x) is int or isinstance(x, SymExpr)
+                                                    for x in guard.args), "invalid capacity guard")
+            else:
                 require(len(guard.args) <= 4 and all(_valid_id(key) for key in guard.args[:2])
                         and (len(guard.args) < 3 or type(guard.args[2]) is int)
                         and (len(guard.args) < 4 or _valid_id(guard.args[3])), "invalid guard IDs")
@@ -622,6 +671,7 @@ def verify_graph(graph: CoreGraph, *, assumptions: SymAssumptions | None = None,
                 op = node.op
                 require(type(op) is CoreOp, "unknown CoreOp")
                 _check_params(node.params)
+                require(_parameter_value(node.params), "invalid record in node params")
                 _annotation(node.meta)
                 require(isinstance(node.meta.order_policy, OrderPolicy), "invalid order policy")
                 if check_order_fences:

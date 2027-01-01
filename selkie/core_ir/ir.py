@@ -9,12 +9,16 @@ from hashlib import sha256
 from json import dumps
 from operator import attrgetter
 from struct import Struct
-from typing import Any, Literal
+from types import UnionType
+from typing import Any, Literal, get_args, get_origin, get_type_hints
 
 import numpy as np
 
-from selkie.contracts import OrderPolicy, require
-from .sym import D, SymExpr, canonical_key
+from selkie.contracts import OrderPolicy, VerificationError, require
+from .sym import (
+    D, Add, CeilDiv, FloorDiv, Max, Min, Mul, Sub, SymConst, SymExpr, SymSum, SymVar,
+    dim,
+)
 
 
 FAULT_EMPTY = 0xFFFFFFFF
@@ -218,13 +222,20 @@ class CoreMeta:
     raw_attrs: tuple[tuple[str, Any], ...] = ()
 
 
+_DEFAULT_TRAP = object()
+
+
 @dataclass(frozen=True, slots=True)
 class Guard:
     kind: str
     args: tuple
     before_node: int
     source_op_id: str = ""
-    trap_code: int = TrapCode.INDEX_BOUNDS
+    trap_code: int = _DEFAULT_TRAP
+
+    def __post_init__(self):
+        if self.trap_code is _DEFAULT_TRAP:
+            object.__setattr__(self, "trap_code", TrapCode.__members__.get(self.kind, TrapCode.NONE))
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,6 +267,12 @@ def _freeze(value):
 def make_params(mapping: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
     require(all(type(k) is str for k in mapping), "expected string parameter keys")
     return tuple((k, _freeze(mapping[k])) for k in sorted(mapping))
+
+
+def _parameter_value(value):
+    if type(value) is tuple:
+        return all(map(_parameter_value, value))
+    return type(value) in (int, float, bool, str, type(None)) or isinstance(value, (SymExpr, Enum))
 
 
 def _check_params(params):
@@ -374,7 +391,7 @@ def graph_to_canonical_obj(graph: CoreGraph) -> tuple:
         if isinstance(value, Enum):
             return ("enum", cls.__name__, value.name)
         if isinstance(value, SymExpr):
-            return ("dimension", canonical_key(value))
+            return ("dimension", _sym_encode(value))
         if cls is tuple:
             return ("tuple", *map(encode, value))
         key = id(value)
@@ -416,6 +433,150 @@ def _dc_info(cls):
 
 
 _CORE_ENUMS = frozenset((CoreOp, Uniformity, SyncScope, TrapCode, OrderPolicy))
+_ENUM_NAMES = {cls.__name__: cls for cls in _CORE_ENUMS}
+_DIM_OPS = {"add": Add, "sub": Sub, "mul": Mul, "floor": FloorDiv, "ceil": CeilDiv,
+            "min": Min, "max": Max}
+_DIM_TAGS = {cls: tag for tag, cls in _DIM_OPS.items()}
+
+
+def _sym_encode(expr, nested=False):
+    """Encode the executable tree, including variables that algebra would cancel."""
+    if type(expr) is int:
+        return ("int", expr)
+    if isinstance(expr, SymConst):
+        # Only the outer dimension tag distinguishes SymConst from a raw int.
+        return ("const" if nested else "int", expr.value)
+    if isinstance(expr, (SymVar, SymSum)):
+        identity = ("var", expr.name) if isinstance(expr, SymVar) else ("sum", expr.counts_id)
+        source = () if expr.provenance_ssa is None else (expr.provenance_ssa,)
+        return (*identity, source, expr.lo, () if expr.hi is None else (expr.hi,),
+                getattr(expr, "divisibility", 1))
+    return (_DIM_TAGS[type(expr)], _sym_encode(expr.a, True), _sym_encode(expr.b, True))
+
+
+def _dimension(key, depth, nested=False):
+    require(depth >= 0, "dimension exceeds depth limit")
+    require(type(key) in (list, tuple) and key and type(key[0]) is str, "invalid dimension")
+    tag = key[0]
+    if tag == "int" or nested and tag == "const":
+        require(len(key) == 2 and type(key[1]) is int, "invalid dimension literal")
+        return key[1] if nested and tag == "int" else SymConst(key[1])
+    if tag in ("var", "sum"):
+        _, ident, provenance, lo, hi, div = key
+        require(type(lo) is int and type(ident) is (str if tag == "var" else int)
+                and type(provenance) in (list, tuple) and len(provenance) <= 1
+                and (not provenance or type(provenance[0]) is str)
+                and type(hi) in (list, tuple) and len(hi) <= 1
+                and (not hi or type(hi[0]) is int) and type(div) is int, "invalid symbol")
+        source = provenance[0] if provenance else None
+        upper = hi[0] if hi else None
+        if tag == "var":
+            return dim(SymVar(ident, lo, upper, div, source))
+        require(div == 1, "invalid sum divisibility")
+        return dim(SymSum(ident, lo, upper, source))
+    require(tag in _DIM_OPS and len(key) == 3, "invalid dimension operation")
+    return _DIM_OPS[tag](_dimension(key[1], depth - 1, True), _dimension(key[2], depth - 1, True))
+
+
+@cache
+def _field_check(hint):
+    """Compile validators once from trusted local record annotations only."""
+    origin, args = get_origin(hint), get_args(hint)
+    if hint is Any:
+        return lambda x: True
+    if hint is SymExpr:
+        return lambda x: isinstance(x, SymExpr)
+    if origin is Literal:
+        return lambda x: type(x) is str and x in args
+    if origin is UnionType:
+        alternatives = tuple(map(_field_check, args))
+        return lambda x: any(check(x) for check in alternatives)
+    if origin is tuple:
+        if args[-1] is Ellipsis:
+            check = _field_check(args[0])
+            return lambda x: type(x) is tuple and (not x or all(map(check, x)))
+        checks = tuple(map(_field_check, args))
+        return lambda x: (type(x) is tuple and len(x) == len(checks)
+                          and all(check(v) for check, v in zip(checks, x)))
+    return lambda x: type(x) is hint
+
+
+def _record_schema(cls):
+    hints = get_type_hints(cls)
+    if cls is Guard:
+        hints["trap_code"] = int | TrapCode
+    return cls, tuple(_field_check(hints[name]) for name in _field_names(cls))
+
+
+_RECORD_NAMES = {cls.__name__: _record_schema(cls) for cls in (
+    CoreTensor, CoreNode, CoreMeta, CoreGraph, Guard, Effect, EffectToken,
+    StateSlotDesc, SyncMemAnnotation, BoundaryABI, VisitTemplate, VisitInstance,
+    VisitTemplateTable,
+)}
+
+
+def _decode_value(value, depth, nodes_left):
+    if depth < 0:
+        raise VerificationError("canonical value exceeds depth limit")
+    kind = type(value)
+    if kind is int or kind is str or value is None or kind is bool:
+        return value
+    if kind is not list and kind is not tuple:
+        raise VerificationError("invalid canonical value")
+    if not value:
+        return ()
+    tag = value[0]
+    require(type(tag) is str, "invalid canonical tag")
+    if tag == "tuple":
+        require(len(value) > 1, "noncanonical empty tuple")
+        return tuple(_decode_value(item, depth - 1, nodes_left) for item in value[1:])
+    if tag == "enum":
+        _, name, member = value
+        require(type(name) is str and type(member) is str, "invalid enum")
+        return _ENUM_NAMES[name][member]
+    if tag == "float":
+        require(len(value) == 2 and type(value[1]) is str, "invalid float")
+        number = float.fromhex(value[1])
+        require(number.hex() == value[1], "noncanonical float")
+        return number
+    if tag == "dimension":
+        require(len(value) == 2, "invalid dimension")
+        return _dimension(value[1], depth - 1)
+    cls, checks = _RECORD_NAMES[tag]
+    if cls is CoreNode:
+        nodes_left[0] -= 1
+        require(nodes_left[0] >= 0, "graph exceeds node limit")
+    if len(value) != len(checks) + 1:
+        raise VerificationError(f"wrong field count for {tag}")
+    args = tuple(_decode_value(item, depth - 1, nodes_left) for item in value[1:])
+    for i, (item, check) in enumerate(zip(args, checks)):
+        if not check(item):
+            raise VerificationError(f"invalid {tag}.{_field_names(cls)[i]}")
+    record = cls(*args)
+    if cls is CoreNode:
+        require(_parameter_value(record.params), "invalid record in node params")
+    return record
+
+
+def graph_from_canonical_obj(obj: Any, *, verify: bool = True, allow_boundary: bool = False,
+                             require_guards: bool = True, max_depth: int = 128,
+                             max_nodes: int = 200_000) -> CoreGraph:
+    """Decode the closed canonical tuple or its JSON array representation."""
+    try:
+        require(type(obj) in (tuple, list) and len(obj) == 3 and obj[0] == "core_ir"
+                and type(obj[1]) is int and obj[1] == 1, "invalid CoreIR envelope")
+        graph = _decode_value(obj[2], max_depth, [max_nodes])
+        require(type(graph) is CoreGraph, "expected CoreGraph root")
+        if verify:
+            # The verifier depends on the record definitions in this module.
+            from importlib import import_module
+            verify_graph = import_module(f"{__package__}.verify").verify_graph
+            verify_graph(graph, allow_boundary=allow_boundary, require_guards=require_guards)
+        return graph
+    except VerificationError:
+        raise
+    except (KeyError, TypeError, ValueError, ArithmeticError, IndexError, RecursionError) as exc:
+        raise VerificationError("invalid canonical CoreIR") from exc
 
 
 def _enum_token(cls, value) -> bytes:
@@ -740,7 +901,7 @@ def _graph_digest_impl(graph: CoreGraph, graph_cache: dict[int, bytes] | None = 
             enc = sym_memo.get(sid)
             if enc is None:
                 sub: list[bytes] = [b"Y"]
-                encode_into(canonical_key(value), sub)
+                encode_into(_sym_encode(value), sub)
                 enc = b"".join(sub)
                 sym_memo[sid] = enc
             append(enc)

@@ -194,7 +194,7 @@ def _activation_prime(b, x, fn):
     return m("add", cdf, m("mul", x, pdf))
 
 
-def _map_grads(b, p, xs, y, dy):
+def _map_grads(b, p, xs, y, dy, active=(True, True)):
     m, x, fn = b.map, xs[0], p.get("op", "identity")
     if fn == "identity":
         return (dy,)
@@ -205,6 +205,28 @@ def _map_grads(b, p, xs, y, dy):
     if fn == "div":
         dx = m("div", dy, xs[1])
         return dx, m("neg", m("mul", dx, y))
+    if fn in ("mod", "rem"):
+        if not any(map(_float, xs)):
+            return ()
+        quotient = (m("truncdiv", x, xs[1], dtype=y.dtype) if fn == "rem"
+                    else m("div", m("sub", x, y, dtype=dy.dtype), xs[1]))
+        return dy, m("neg", m("mul", dy, quotient))
+    if fn == "pow":
+        exponent = xs[1]
+        dx = dp = None
+        if active[0]:
+            # At p=0 the function is constant even at x=0. Avoid forming 0**-1.
+            one = b.const(1.0)
+            base = m("where", m("eq", exponent, b.const(0.0)), one, x)
+            power = m("pow", base, m("sub", exponent, one, dtype=dy.dtype))
+            dx = m("mul", m("mul", dy, exponent), power)
+        if active[1]:
+            zero = b.const(0.0)
+            masked = m("and", m("eq", x, zero), m("ge", exponent, zero))
+            base = m("where", m("lt", x, zero), b.const(float("nan")), x)
+            log_x = m("log", m("where", masked, b.const(1.0), base))
+            dp = m("where", masked, zero, m("mul", m("mul", dy, y), log_x))
+        return dx, dp
     if fn in ("min", "max", "tropical_add"):
         left = m("le" if fn == "min" else "ge", x, xs[1])
         zero = b.const(0.0)
@@ -258,7 +280,9 @@ def _map_grads(b, p, xs, y, dy):
     elif fn == "cos":
         prime = m("neg", m("sin", x))
     else:
-        require(fn in ("eq", "ne", "ge", "le", "gt", "lt", "and", "or", "not"), "unknown map adjoint")
+        require(fn in ("eq", "ne", "ge", "le", "gt", "lt", "and", "or", "not",
+                       "floordiv", "truncdiv", "bit_xor", "xor", "bit_and", "bit_or",
+                       "bit_not", "shl", "shr"), "unknown map adjoint")
         return ()
     return (m("mul", dy, prime),)
 
@@ -566,7 +590,7 @@ class _Reverse:
                 return tuple(
                     b.map("mul", dy, xs[1 - j]) if k in self.live else None for j, k in enumerate(n.inputs)
                 )
-            return _map_grads(b, p, xs, y, dy)
+            return _map_grads(b, p, xs, y, dy, tuple(i in self.live for i in n.inputs))
         if op is O.Reduce:
             if p.get("op") == "argmax_pair" and len(ys) > 1:
                 peak = 0 if len(ys) == 2 else 1

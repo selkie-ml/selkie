@@ -21,6 +21,7 @@ from selkie.ops import OpKind as K
 from selkie.ops import normalize_op_attrs
 from selkie.verifier_core import derive_commit_bindings
 
+from .interp import _integral_affine_param
 from .ir import (
     CoreGraph,
     CoreMeta,
@@ -41,7 +42,7 @@ from .ir import (
 )
 from .ir import CoreOp as O
 from .sym import SymSum, sym_add
-from .verify import verify_graph
+from .verify import _INDEX_DTYPES, verify_graph
 
 _CODECS = {
     "fp8": "fp8_e4m3fn",
@@ -195,13 +196,18 @@ class _Builder:
             self.nodes.append(
                 CoreNode(O.SemiringMap, tuple(t.id for t in xs), (result.id,), (("op", fn),), meta=self.meta)
             )
-        # The reference arithmetic path widens numbers to FP64. Restore
-        # integer indices before they reach a gather, scatter or loop test.
-        if dtype.startswith(("i", "u")) and fn in ("add", "sub", "mul"):
+        # Preserve explicit index fences, including for mixed floating inputs.
+        if dtype in _INDEX_DTYPES and fn in ("add", "sub", "mul") and any(x.dtype != dtype for x in xs):
             return self.cast(result, dtype)
         return result
 
-    def affine(self, x, scale=1.0, bias=0.0, dtype=None, **params):
+    def affine(self, x, scale=None, bias=None, dtype=None, **params):
+        if scale is None:
+            scale = 1 if x.dtype in _INDEX_DTYPES else 1.0
+        if bias is None:
+            bias = 0 if x.dtype in _INDEX_DTYPES else 0.0
+        if x.dtype in _INDEX_DTYPES:
+            scale, bias = _integral_affine_param(scale), _integral_affine_param(bias)
         return self.map("affine", x, dtype=dtype, scale=scale, bias=bias, **params)
 
     def view(self, x, shape):
@@ -1175,11 +1181,11 @@ def _accepted_path(b, xs):
 
 
 def _remainder(b, x, size):
-    divisor = b.const(size)
-    quotient = b.cast(b.one(O.SemiringMap, (x, divisor), dtype="f64", op="div"), "int64")
-    # Keep the intermediate product wide until the integer index boundary.
-    multiple = b.one(O.SemiringMap, (quotient,), dtype="f64", op="affine", scale=float(size))
-    return b.cast(b.one(O.SemiringMap, (x, multiple), dtype="f64", op="sub"), "int64")
+    """Floor modulo maps ring positions to [0, size). Callers mask invalid lanes separately."""
+    dtype = "uint64" if x.dtype.startswith("u") else "int64"
+    if x.dtype != dtype:
+        x = b.cast(x, dtype)
+    return b.map("mod", x, b.const(size, (), dtype))
 
 
 def _history_window(b, depth, path, valid):
@@ -1325,7 +1331,7 @@ def _publish(b, binding, values, old, path, valid):
                 size = next(dict(o.attrs)["block_size"] for o in b.spec.ops if o.op_id == binding.producer)
                 if binding.rule == "index_complete_prefix":
                     mask = b.map("and", valid, b.map("eq", _remainder(b, positions, size), b.const(size - 1)))
-                    ids = b.cast(b.affine(positions, 1 / size), "int64")
+                    ids = b.map("floordiv", positions, b.const(size, (), positions.dtype))
                 else:
                     ids = _remainder(b, positions, size)
                     mask = b.map("and", valid, b.map("lt", ids, b.const(size - 1)))
