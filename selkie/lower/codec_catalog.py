@@ -91,14 +91,14 @@ CODEC_CATALOG = MappingProxyType({entry.name: entry for entry in (
     ),
     CodecCatalogEntry(
         "map162_nvfp4_int8", "expert",
-        PiecePack(("map162_nvfp4_int8",), 4.5, lut_bytes=1296, is_lossless_repack=True,
-                  tile_m_min=16, tile_k_multiple=16),
-        "int8_mma", FidelityTier.EXACT_0ULP, requires_prior_codec=NVFP4_PRIOR_CODEC,
+        PiecePack(("map162_nvfp4_int8",), 4.5, lut_bytes=1296, is_lossless_repack=False,
+                  tile_m_min=16, tile_k_multiple=16, max_kl_mbpb=0.25),
+        "int8_mma", FidelityTier.BOUNDED_METRIC, requires_prior_codec=NVFP4_PRIOR_CODEC,
         payload_bits_per_weight=4.0, int_ops_per_weight=None,
         receipt_gaussian_sqnr_db=None, receipt_heavy_tail_sqnr_db=None,
         notes=(
-            "Lossless algebraic repack of nvfp4_e2m1_e4m3. A 162 x 8 uint8 LUT = 1,296 B "
-            "maps the exact 8,127 * 16 = 130,032 signed E2M1 products into int8_mma. "
+            "A 162 x 8 uint8 LUT rounds scaled E2M1 magnitudes to row-scaled INT8. "
+            "This lossy NVFP4 recoding requires calibration and explicit opt-in. "
             "4.5 bpp source weight stream (8.0 bpp unpacked int8 MMA staging)."
         ),
     ),
@@ -230,7 +230,7 @@ def build_provenance_guarded_overlay(
     if model is not None:
         codecs = model_moe_weight_codecs(model, visit_span=visit_span)
         require(codecs, "no GroupedMoE weights in the selected scope")
-        if entry.piece_pack.is_lossless_repack:
+        if entry.requires_prior_codec == NVFP4_PRIOR_CODEC:
             if visit_span is not None:
                 require(codecs == {"nvfp4"},
                         f"{codec_name} explicit visit_span requires homogeneous nvfp4 experts, got {sorted(codecs)}")

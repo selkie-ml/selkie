@@ -85,12 +85,15 @@ def _restored_before_exit(
         seen.add(key)
         witness = node.bit_plane_witness
         committed = node.fidelity.kind in ("Z", "P") and not node.is_draft_only
-        if (committed and witness and witness.coarse_slice_id == slot.slot_id
-                and witness.exact_0ulp_reconstruction and witness.dominates_episode_exit
-                and node.kv_reconstructed
-                and not _uncovered(slot, full_span, node.state_reads)
-                and any(s.slot_id == witness.delta_slice_id for s in node.state_reads)):
-            continue
+        if witness and witness.coarse_slice_id == slot.slot_id:
+            # A partial or invalid refinement cannot count as an exact overwrite.
+            if (committed and witness.exact_0ulp_reconstruction
+                    and witness.dominates_episode_exit and node.kv_reconstructed
+                    and not _uncovered(slot, full_span, node.state_reads)
+                    and any(s.slot_id == witness.delta_slice_id for s in node.state_reads)
+                    and not _uncovered(slot, full_span, node.state_writes)):
+                continue
+            committed = False
         gaps = _uncovered(slot, span, node.state_writes) if committed and node.state_writes else (span,)
         successors = children[node.node_id]
         if gaps and not successors:

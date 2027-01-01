@@ -162,7 +162,7 @@ def lower_pallas_work_window(window: WorkWindow, *, arch: str, bucket_m: int,
             and tile_m % 8 == 0,
             "invalid Pallas bucket")
     if expert_mask is None:
-        expert_mask = window.expert_mask or (1 << experts) - 1
+        expert_mask = (1 << experts) - 1 if window.expert_mask is None else window.expert_mask
     require(type(expert_mask) is int and 0 <= expert_mask < 1 << experts, "invalid expert mask")
     words = tuple((expert_mask >> offset) & 0xffffffff for offset in range(0, experts, 32))
     tiles = tuple(int(bool(window.mask >> row & ((1 << tile_m) - 1)))

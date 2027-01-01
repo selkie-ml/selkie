@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
+from itertools import chain
 import math
 import struct
 from typing import Callable, Mapping, Sequence
@@ -592,9 +593,11 @@ def audit_tree_q048_exactness(
         max_mass_error = max(max_mass_error, sum_err)
 
         # Verify sampled token matches Q0.48 oracle and has positive target support.
-        for word in raw_words:
-            tok_out, used = q048_sample_verify(tokens, target_q, offer_laws_q, [int(word)])
-            if used != 1 or int(target_q[tok_out]) <= 0:
+        words = iter(raw_words)
+        for word in words:
+            # A rational acceptance boundary may need more than one word.
+            tok_out, _ = q048_sample_verify(tokens, target_q, offer_laws_q, chain((word,), words))
+            if int(target_q[tok_out]) <= 0:
                 errors += 1
 
         # Check exact conservation: for Dirac SAM offer(s) + conditional Child 2, check KL vs target_q

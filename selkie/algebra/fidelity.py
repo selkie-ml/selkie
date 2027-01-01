@@ -25,6 +25,7 @@ __all__ = (
     "RealizedCreditBudget", "CausalSliceWitness",
     "FidelityTier", "ObserverKind", "fidelity_tier_rank", "admits_observer_fidelity",
     "project_tier_to_fidelity", "gamma_rational", "dot_error_bound", "chain_error_bound",
+    "chain_underflow_bound", "FP32_SUBNORMAL_QUANTUM", "FP64_SUBNORMAL_QUANTUM",
     "RealExactErrorCertificate", "make_dot_error_certificate", "compose_real_exact_bounds",
     "hadamard128_error_bound", "combine_metric_fidelities",
 )
@@ -1084,10 +1085,45 @@ def make_dot_error_certificate(old_len: int, new_len: int, *, max_allowed_bound:
                                      input_dtype, accum_dtype)
 
 
-def chain_error_bound(k: int, r: int, bits: int = 24) -> float:
+FP32_SUBNORMAL_QUANTUM = 2.0**-149
+FP64_SUBNORMAL_QUANTUM = 2.0**-1074
+
+
+def _chain_growth(k, r, bits):
     require(type(k) is int and type(r) is int, "invalid chain lengths")
-    product = (1 + gamma_rational(2 * k, bits)) * (1 + gamma_rational(2 * r, bits))
-    return nextafter(float(2 * (product - 1)), inf)
+    return (1 + gamma_rational(2 * k, bits)) * (1 + gamma_rational(2 * r, bits))
+
+
+def chain_error_bound(k: int, r: int, bits: int = 24) -> float:
+    """Relative coefficient for (AB)C vs A(BC), with inner dimensions k, r.
+
+    Multiply by the exact |A| @ |B| @ |C| and add chain_underflow_bound.
+    The coefficient alone assumes no underflow.
+    """
+    return nextafter(float(2 * (_chain_growth(k, r, bits) - 1)), inf)
+
+
+def chain_underflow_bound(k: int, r: int, bits: int = 24, *,
+                          max_abs_a: float | None = None, max_abs_c: float | None = None) -> float:
+    """Absolute term for round-to-nearest, gradual underflow and no overflow.
+
+    Each length-d dot has at most 2d roundings of at most half a quantum
+    absolute error in addition to relative error. The outer dots contribute
+    k+r quanta. Each of the k*r inner contributions can be amplified by
+    |A| or |C|. Both stages' relative growth bounds apply to all terms.
+    Omitted entrywise maxima default to the format's largest finite value.
+    """
+    require(bits in (24, 53), "invalid chain precision")
+    growth = _chain_growth(k, r, bits)
+    quantum = FP32_SUBNORMAL_QUANTUM if bits == 24 else FP64_SUBNORMAL_QUANTUM
+    largest = float.fromhex("0x1.fffffep127" if bits == 24 else "0x1.fffffffffffffp1023")
+    a = largest if max_abs_a is None else max_abs_a
+    c = largest if max_abs_c is None else max_abs_c
+    require(all(type(x) in (int, float) and 0 <= x <= largest for x in (a, c)),
+            "invalid chain magnitude")
+    # Keep even half-quantum contributions and the sum of two FP64 maxima exact.
+    units = k + r + k * r * (Fraction(a) + Fraction(c))
+    return nextafter(float(units * growth * Fraction(quantum)), inf)
 
 
 def hadamard128_error_bound() -> float:

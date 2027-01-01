@@ -174,7 +174,7 @@ def test_refinement_requires_delta_and_reconstruction(missing):
     coarse = f.SlotSlice(1, "episode_rw")
     delta = f.SlotSlice(2, "scratch_temp")
     writer = f.StochasticNode("write", fidelity=f.Fidelity.approx(0.2), state_writes=(coarse,))
-    refine = f.StochasticNode("refine", parents=("write",), state_reads=(coarse, delta),
+    refine = f.StochasticNode("refine", parents=("write",), state_reads=(coarse, delta), state_writes=(coarse,),
                               bit_plane_witness=f.BitPlaneRefineWitness(1, 2, "nested_lattice", True, True))
     assert v.check_stochastic_dag(f.StochasticTransitionDAG((writer, refine))) == ()
     invalid = replace(refine, state_reads=(coarse,) if missing == "delta" else (coarse, delta),

@@ -562,12 +562,13 @@ class WorkWindow:
     hi: int
     mask: int
     pos_base: int = 0
-    expert_mask: int = 0
+    expert_mask: int | None = None
     parents: tuple[int, ...] = ()
 
     def __post_init__(self):
         require(_name(self.op_id) and _uint(self.mask) and _uint(self.pos_base)
-                and _uint(self.expert_mask) and _uint(self.lo) and _uint(self.hi) and self.lo <= self.hi
+                and (self.expert_mask is None or _uint(self.expert_mask))
+                and _uint(self.lo) and _uint(self.hi) and self.lo <= self.hi
                 and self.mask.bit_length() <= self.hi
                 and (not self.mask or (self.mask & -self.mask).bit_length() > self.lo),
                 "invalid work window")

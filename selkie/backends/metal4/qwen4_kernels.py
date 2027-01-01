@@ -320,7 +320,7 @@ def qkvz_ab(t, p):
 
 
 def _hc_norm(t, p, *, inject=False, reduce_moe=False):
-    """Keep the FP32 update live through the RMS reduction, also storing BF16 h."""
+    """Normalize the stored BF16 stream values, accumulating squares in FP32."""
     c = t.c
     d, streams, top = c.d_model, c.streams, c.top_k
     vector = d % 4 == 0
@@ -352,7 +352,9 @@ def _hc_norm(t, p, *, inject=False, reduce_moe=False):
             value = f"{fp} branch = {fp}(y[m*W+i]);"
         update = value + f"""
         val = fma({fp}(gain), branch, val);
-        h[base+i] = {bf}(val);"""
+        {bf} stored = {bf}(val);
+        h[base+i] = stored;
+        val = {fp}(stored);"""
     normalize = ""
     if p is not None:
         args.extend([("scale", fp, p+"hc_norm.weight"), ("norm", bf, "norm", True)])

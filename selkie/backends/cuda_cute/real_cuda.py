@@ -210,6 +210,19 @@ def profile_call(row, fn, *, native_timing=False):
         row["cupti_error"] = traceback.format_exc()
 
 
+def split16_residual_bound(x: float) -> float:
+    """Bound |x - hi - lo| for a finite FP32 lane with gradual underflow.
+
+    The first subtraction is exact by Sterbenz's lemma or trivially when
+    hi is zero. Two normal BF16 roundings cost at most (2^-8)^2 |x|. Below
+    normal range the final rounding costs at most half a BF16 quantum.
+    """
+    magnitude = abs(float(x))
+    if not magnitude < float.fromhex("0x1.ffp127"):
+        raise ValueError("split16 requires a finite BF16 high part")
+    return max(magnitude * 2.0**-16, 2.0**-134)
+
+
 # Shared by the standalone BF16 contractions. A and C fragments are
 # ordered by K/N half, then by M half. Pairs pack low column first.
 BF16_MMA = r"""
@@ -223,6 +236,8 @@ __device__ __forceinline__ unsigned pair16(float x,float y) {
     asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(p) : "f"(y),"f"(x));
     return p;
 }
+// Two-term approximation per lane. See split16_residual_bound for the
+// discarded residual before the two separate MMA accumulations.
 __device__ __forceinline__ void split16(float x,float y,unsigned& hi,unsigned& lo) {
     hi=pair16(x,y);
     lo=pair16(x-__uint_as_float(hi<<16),y-__uint_as_float(hi&0xffff0000u));

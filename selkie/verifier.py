@@ -8,7 +8,7 @@ from collections import defaultdict
 from dataclasses import replace
 from functools import reduce, wraps
 from hashlib import sha256
-from itertools import accumulate, combinations
+from itertools import accumulate
 from math import prod
 from operator import or_
 
@@ -32,7 +32,7 @@ from .verifier_core import (
 )
 from .algebra.fidelity import (
     DEFAULT_APPROX_BUDGET_MBPB, CausalSliceWitness, Fidelity, FidelityTier, admits_observer_fidelity,
-    chain_error_bound, dot_error_bound, hadamard128_error_bound,
+    chain_error_bound, chain_underflow_bound, dot_error_bound, hadamard128_error_bound,
 )
 from .autodiff import (
     LossSpec, TrainingOp, _forward_tape, _matmul_flops, build_training_graph, verify_muon_pe6_schedule,
@@ -168,12 +168,16 @@ def _verify_visit_bindings(bindings: tuple[VisitBinding, ...], lowering_by_id, m
         stop = binding.visit_span[1]
         require(max_visits is None or stop <= max_visits, "visit span exceeds max_visits")
         require(model is None or stop <= len(model.visits), "visit span exceeds model visits")
-    for a, b in combinations(bindings, 2):
-        if a.target_family != b.target_family:
-            continue
-        if a.prefix_class == b.prefix_class or "any" in (a.prefix_class, b.prefix_class):
-            require(a.visit_span[1] <= b.visit_span[0] or b.visit_span[1] <= a.visit_span[0],
-                    "conflicting visit bindings")
+    # Three prefix classes per family. Only the furthest prior end can overlap.
+    ends = defaultdict(dict)
+    for binding in sorted(bindings, key=lambda b: b.visit_span):
+        start, stop = binding.visit_span
+        family = ends[binding.target_family]
+        prefix = binding.prefix_class
+        limit = (max(family.values(), default=0) if prefix == "any"
+                 else max(family.get("any", 0), family.get(prefix, 0)))
+        require(start >= limit, "conflicting visit bindings")
+        family[prefix] = stop
 
 
 def _verify_prefix_tiles(overlay: DeploymentOverlay, allow_mixed_private, model):
@@ -1363,7 +1367,13 @@ def verify_storage_tail(witness: AlgebraicRewriteWitness, logical: int, storage:
 
 
 @_algebraic_checks
-def verify_chain_witness(witness, shapes, policy, *, private=True, rounding_free=True, tile=1) -> None:
+def verify_chain_witness(witness, shapes, policy, *, private=True, rounding_free=True, tile=1,
+                         abs_floor=None) -> None:
+    """Verify the relative coefficient and the additive FP32 underflow allowance.
+
+    Shape-only receipts implicitly include the format-wide floor. A caller
+    publishing an explicit absolute term must cover it without input bounds.
+    """
     w = witness
     require(type(w) is AlgebraicRewriteWitness and type(tile) is int and tile > 0
             and private is True and rounding_free is True, "invalid chain assumptions")
@@ -1375,6 +1385,9 @@ def verify_chain_witness(witness, shapes, policy, *, private=True, rounding_free
             and w.after_ops == ('BC', 'A(BC)') and w.operand == 'AB' and w.dimensions == (m, k, r, n)
             and w.fidelity is FidelityTier.REAL_EXACT_BOUNDED_FP and w.envelope == chain_error_bound(k, r)
             and policy.observe == 'bounded_tensor' and _admitted(policy, w), 'chain witness')
+    if abs_floor is not None:
+        require(type(abs_floor) is float and chain_underflow_bound(k, r) <= abs_floor < float("inf"),
+                "insufficient chain underflow floor")
     require(w.slot == 'AB' and w.capacity == 4 * k * n and m * r > k * n
             and k * r * n + m * k * n < m * k * r + m * r * n, 'chain cost')
 
