@@ -5,10 +5,74 @@ from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 import math
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from selkie.serve.engine import BackendChecks, LogitsEngine
 from . import pure_decode, pure_moe, pure_serve_engine as native
 from .pure_serve_engine import _Decoder, _unique
+
+if TYPE_CHECKING:
+    from selkie.serve.hf_loader import BackendCapability, LoadedHFModel
+
+
+def available() -> bool:
+    from .nvcc_probe import cuda_available
+    return Path("/dev/nvidiactl").exists() and cuda_available()
+
+
+def _check_q4(shapes):
+    for name, shape in shapes.items():
+        if name.endswith("_proj.weight") and (shape[0] % 4 or shape[1] % 64):
+            raise ValueError(f"Cannot pack {name} {shape}. Q4 requires N divisible by 4 and K divisible by 64.")
+
+
+def validate_checkpoint(raw, names, source, quant):
+    if quant == "q4_g64":
+        if source not in ("bf16", "fp16", "f32"):
+            raise ValueError("CUDA Q4 requires floating source weights")
+        _check_q4(_layout(raw).shapes)
+
+
+def accepts_checkpoint(directory, raw, source, quant):
+    try:
+        validate_checkpoint(raw, (), source, quant)
+        if not supports_hf_family(raw["model_type"], source):
+            return False
+        native._shards(directory, _layout(raw).shapes)
+        return True
+    except (ValueError, TypeError, KeyError, OSError):
+        return False
+
+
+def supports_hf_family(family_name: str, quant_format: str = "bf16") -> BackendCapability:
+    from selkie.serve.hf_loader import capability
+
+    formats = None
+    notes = "Full attention and full RoPE. Q4 G64 is packed from floating weights."
+    if family_name in ("llama", "qwen2", "qwen3"):
+        formats = {"bf16", "fp16", "f32", "awq_g128"}
+    elif family_name == "qwen3_moe":
+        formats = {"ct_sym_g128", "gptq_sym"}
+        notes = "All-sparse symmetric INT4 G128, no activation permutation."
+    return capability("cuda_cute", family_name, quant_format, formats, notes)
+
+
+def supports_runtime_quant(family_name: str, quant_format: str) -> BackendCapability:
+    """Only the runtime packer accepts Q4. The file reader requires floating planes."""
+    from selkie.serve.hf_loader import capability
+    if family_name in ("llama", "qwen2", "qwen3") and quant_format == "q4_g64":
+        return capability("cuda_cute", family_name, quant_format, {"q4_g64"},
+                          "Pack floating projections with N % 4 == 0 and K % 64 == 0.")
+    return supports_hf_family(family_name, quant_format)
+
+
+def from_hf_bundle(loaded_hf: LoadedHFModel, **kwargs) -> LogitsEngine:
+    from selkie.serve.hf_loader import adapter_options
+
+    options = adapter_options(loaded_hf, "cuda_cute", kwargs)
+    options["quant"] = {"awq_g128": "awq", "ct_sym_g128": "compressed_tensors",
+                        "gptq_sym": "gptq", "f32": "auto"}.get(options["quant"], options["quant"])
+    return create_serve_engine(loaded_hf.model_path, **options)
 
 
 def _layout(config: dict) -> _Decoder:
@@ -253,6 +317,8 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
             "Select a supported causal LM and a compatible --quant option.",
         ):
             decoder = _layout(config)
+            if quant in ("q4", "q4_g64") and not decoder.group_size:
+                _check_q4(decoder.shapes)
             checks.model_len(max_model_len, config.get("max_position_embeddings"))
             if decoder.moe_experts:
                 quant = pure_moe.resolve_quant(decoder.quant_format, quant)

@@ -2,12 +2,163 @@
 
 from __future__ import annotations
 
-import importlib.util
 import platform
 import sys
+from contextlib import ExitStack
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+import numpy as np
 
 from selkie.serve.engine import BackendChecks, LogitsEngine
+
+if TYPE_CHECKING:
+    from selkie.serve.hf_loader import BackendCapability, LoadedHFModel
+
+
+def available() -> bool:
+    from .build_ext import metal4_ext_available
+    return sys.platform == "darwin" and metal4_ext_available()
+
+
+_DEFAULT_CODEC = "q4_g64"
+
+
+def default_quant(family, source):
+    return _DEFAULT_CODEC if family == "qwen4_35b_a3b" else source
+
+
+def validate_checkpoint(raw, names, source, quant):
+    from selkie.serve.hf_loader import is_qwen4_config, normalized_text_config
+
+    if not is_qwen4_config(raw):
+        return
+    text = normalized_text_config(raw)
+    head_dim = text.get("head_dim", 256)
+    rope_dim = text.get("rope_dim", 64)
+    # These are constants in qwen4_kernels and the native graph, not
+    # arguments supplied by the weight encoder.
+    fixed = dict(rope_theta=1e7, rms_norm_eps=1e-6, linear_conv_kernel_dim=4,
+                 index_block_size=4, indexer_block_size=4, o_gate=True, kv_codec="bf16", norm_topk_prob=True,
+                 routed_scaling_factor=1., scoring_func="softmax", hidden_act="silu",
+                 hidden_activation="silu", attention_bias=False, mlp_bias=False, qkv_bias=False,
+                 use_conv_bias=False, use_bias=False, rotary_dim=rope_dim, query_pre_attn_scalar=head_dim,
+                 attention_multiplier=head_dim**-.5, embedding_multiplier=1., residual_multiplier=1.,
+                 rope_traditional=False, rope_layout="neox", rope_pairing="neox",
+                 attention_factor=1., rope_type="default", use_sliding_window=False,
+                 use_qk_norm=True, qk_norm=True, logit_scale=1., logits_scaling=1.)
+    for params in (text, text.get("rope_scaling") or {}):
+        for key, expected in fixed.items():
+            if params.get(key, expected) != expected:
+                raise ValueError(f"Metal Qwen4 requires {key}={expected!r}, got {params[key]!r}")
+    if (text.get("rope_scaling") or {}).get("factor", 1.) != 1.:
+        raise ValueError("Metal Qwen4 requires unscaled RoPE")
+    if text.get("sliding_window") or text.get("attn_logit_softcapping") or text.get("final_logit_softcapping"):
+        raise ValueError("Metal Qwen4 does not support sliding attention or softcaps")
+    if "partial_rotary_factor" in text and text["partial_rotary_factor"] * head_dim != rope_dim:
+        raise ValueError("Metal Qwen4 partial_rotary_factor must match rope_dim")
+    if rope_dim % 2 or not 0 < rope_dim <= min(text.get("index_dim", 128), head_dim):
+        raise ValueError("Metal Qwen4 requires an even rope_dim within both index and attention heads")
+    if not 1 <= text.get("num_experts_per_tok", text.get("top_k", 8)) <= min(
+            8, text.get("num_experts", text.get("experts", 256))):
+        raise ValueError("Metal Qwen4 supports at most eight routed experts per token")
+    if text.get("full_attention_interval", 4) != 4 and text.get("layer_types") is None:
+        raise ValueError("Specify explicit Qwen4 layer_types for a nonstandard full_attention_interval")
+    width = text.get("moe_intermediate_size", text.get("expert_dim", 512))
+    if text.get("shared_expert_intermediate_size", width) != width:
+        raise ValueError("Metal Qwen4 requires equal shared and routed expert widths")
+
+
+def accepts_checkpoint(directory, raw, source, quant):
+    from selkie.serve.hf_loader import is_qwen4_config
+    from . import hf_q4_engine as affine
+    try:
+        if is_qwen4_config(raw):
+            from selkie.serve.hf_loader import check_qwen4_ple
+            check_qwen4_ple(raw, "metal4", quant, directory=directory)
+            validate_checkpoint(raw, (), source, quant)
+            return (directory / "model.safetensors.index.json").is_file()
+        if source != "q4_g64" or not affine.is_hf_q4_checkpoint(raw):
+            return False
+        with ExitStack() as files:
+            tensors, _ = affine._headers(directory, files)
+            _, layout = affine.weight_layout(affine._config(raw, tensors))
+            return all(tensors[name][1]["dtype"] == dtype and tensors[name][1]["shape"] == list(shape)
+                       for name, (_, _, dtype, shape) in layout.items())
+    except (ValueError, TypeError, KeyError, OSError, RuntimeError):
+        return False
+
+
+def supports_hf_family(family_name: str, quant_format: str = "bf16", *,
+                       ple_layer_ids=(), tensor_names=()) -> BackendCapability:
+    from selkie.serve.hf_loader import capability
+
+    formats = None
+    if family_name == "qwen4_35b_a3b":
+        formats = {"bf16", "q4_g64"}
+    elif family_name in ("llama", "qwen2", "qwen3", "qwen3_moe"):
+        formats = {"q4_g64"}
+    return capability("metal4", family_name, quant_format, formats,
+                      "Indexed floating Qwen4 with optional Q4 packing, or bias-free affine G64 text checkpoints.",
+                      ple_layer_ids=ple_layer_ids, tensor_names=tensor_names)
+
+
+def from_hf_bundle(loaded_hf: LoadedHFModel, **kwargs) -> LogitsEngine:
+    from selkie.serve.hf_loader import adapter_options
+
+    options = adapter_options(loaded_hf, "metal4", kwargs)
+    return _create(loaded_hf.model_path, loaded=loaded_hf, **options)
+
+
+def _qwen4_weights(loaded, ext, codec):
+    """Encode text tensors during WeightBundle traversal. No optional SDK probe."""
+    from selkie.serve.hf_loader import _qwen4_key
+    from . import qwen4_plan as plan
+
+    validate_checkpoint(loaded.raw_config, (), loaded.source_format, codec)
+    config, kinds, ple = plan._weight_config(loaded.hf_config.to_dict(), codec, None, ...)
+    shapes, _ = plan._source_shapes(config, kinds, ple)
+    keys = {_qwen4_key(name, kinds): name for name in shapes}
+    unfused = {key.partition(".")[0] + "." + name + ".weight"
+               for key, names in plan._fusion_groups(kinds) for name in names}
+    alloc = plan._weight_allocator(ext)
+    target, gate_up = {}, {}
+
+    def store(name, value):
+        if value.shape != shapes[name]:
+            raise ValueError(f"{name} expected {shapes[name]}, got {value.shape}")
+        encoded = plan._encode_tensor(config, name, value, np, True)
+        if name not in unfused:
+            if isinstance(encoded, tuple):
+                encoded = tuple(plan._upload(a, alloc) for a in encoded)
+            else:
+                encoded = plan._upload(encoded, alloc)
+        target[name] = encoded
+
+    def consume(key, value):
+        if key == "embed_tokens.weight" and "lm_head.weight" in loaded.lowered.weights.aliases:
+            store(keys["lm_head.weight"], value)
+        if ".mlp.experts." in key:
+            base, label = key.removesuffix(".weight").rsplit(".", 1)
+            if label in ("gate_proj", "up_proj"):
+                pair = gate_up.setdefault(base, {})
+                pair[label] = value
+                if len(pair) == 2:
+                    store(keys[base+".gate_up_proj"], np.concatenate((pair["gate_proj"], pair["up_proj"]), axis=1))
+                    del gate_up[base]
+                return True
+            key = base + "." + label
+        store(keys[key], value)
+        return True
+
+    loaded._bind(None, consume=consume)
+    missing = shapes.keys() - target.keys()
+    if missing:
+        raise ValueError(f"Missing Qwen4 projection {min(missing)}")
+    plan._fuse_projections(target, kinds, np)
+    plan._upload_projections(target, {}, alloc)
+    return plan._finish_weights(config, kinds, ple, target, {}, None,
+                                len(loaded.bundle.source_manifest()["shards"]), len(shapes), 0)
 
 
 def _host():
@@ -95,31 +246,48 @@ class _HFQ4MetalEngine(_MetalEngine):
 def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
                         served_model_name=None, tokenizer=None):
     """Serve native affine Q4 checkpoints or indexed Qwen4 weights."""
+    return _create(model_path, quant=quant, max_model_len=max_model_len,
+                   served_model_name=served_model_name, tokenizer=tokenizer)
+
+
+def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, loaded=None):
+    from selkie.serve.hf_loader import check_qwen4_ple, is_qwen4_config, load_hf_model
+
     checks = BackendChecks("metal4", "Metal 4", _host())
-    codec = {"auto": "q4_g64", "q4": "q4_g64"}.get(quant, quant)
+    codec = {"auto": _DEFAULT_CODEC, "q4": "q4_g64"}.get(quant, quant)
     if codec not in ("bf16", "q4_g64"):
         raise checks.error(f"does not support --quant {quant}", "--quant auto, bf16, q4 or q4_g64",
                            "Use --quant auto for Q4 or --quant bf16.")
+    directory = Path(model_path)
+    raw = loaded.raw_config if loaded else {}
+    if not raw and (directory / "config.json").is_file():
+        raw = checks.config(directory)
+    with checks.require("cannot read Qwen4 layout", "valid text configuration and shard index",
+                        "Check config.json and model.safetensors.index.json."):
+        qwen4 = is_qwen4_config(raw)
+        if qwen4:
+            check_qwen4_ple(raw, "metal4", codec, directory=directory)
+            validate_checkpoint(raw, (), None, codec)
     if sys.platform != "darwin" or platform.machine() != "arm64":
         raise checks.error(
             "requires Apple Silicon", "macOS 26+ on Apple Silicon (darwin/arm64) with Xcode",
             "Use --backend cuda_cute on NVIDIA Linux, --backend rocm_hip on AMD MI300X Linux, "
             "or `selkie serve demo --backend echo` for CPU testing.")
-    directory = Path(model_path)
-    raw = checks.config(directory)
+    if not raw:
+        raw = checks.config(directory)
     from .hf_q4_engine import is_hf_q4_checkpoint
 
     with checks.require("cannot read the model layout in config.json", "a qwen4* or affine Q4 checkpoint",
                         "Use a Qwen4 or affine 4-bit (group size 64) Qwen3/MoE/Qwen2/Llama checkpoint."):
         config = raw.get("text_config", raw)
-        family = config.get("model_type", raw.get("model_type"))
-        hf_q4 = is_hf_q4_checkpoint(raw)
+        family = loaded.family if loaded else config.get("model_type", raw.get("model_type"))
+        hf_q4 = not qwen4 and is_hf_q4_checkpoint(raw)
         if hf_q4 and codec != "q4_g64":
             raise checks.error(
                 f"does not support --quant {quant} for affine Q4 checkpoints",
                 "--quant auto, q4 or q4_g64",
                 "Use --quant auto or --quant q4 for affine 4-bit checkpoints.")
-        if not hf_q4 and (not isinstance(family, str) or not family.startswith("qwen4")):
+        if not hf_q4 and not qwen4:
             raise checks.error(
                 f"found model_type={family!r} in config.json", "a qwen4* checkpoint",
                 "Select a Qwen4 model directory or an affine 4-bit (group size 64) Qwen3/Qwen2/Llama checkpoint.")
@@ -127,18 +295,15 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
         if not hf_q4:
             limit = min(limit, config.get("max_len", 4096))
         checks.model_len(max_model_len, limit)
-    install = "Run `uv pip install 'selkie-ml[metal]'`."
+    install = "Run `uv pip install 'selkie-ml[metal]'` for Metal tooling. WeightBundle needs no mlx.core."
     if not hf_q4:
         index = directory / "model.safetensors.index.json"
         if not index.is_file():
             raise checks.error(f"cannot find {index}", index.name,
                                "Restore the Qwen4 safetensors index and all matching text shards.")
-        with checks.require("cannot find MLX", "mlx", install):
-            if importlib.util.find_spec("mlx") is None:
-                raise ModuleNotFoundError("Missing mlx")
     with checks.require("extension unavailable", "a working Metal 4 device and native extension",
                         "Use macOS 26+ with Metal 4 and run `xcode-select --install`. "
-                        "For shader version errors, run `export SELKIE_METAL_LANG_VERSION=4.0` and retry."):
+                        "For shader version errors, run `export SELKIE_METAL_LANG_VERSION=4.0` and retry. " + install):
         from .build_ext import load_metal4_ext
 
         ext = load_metal4_ext()
@@ -159,17 +324,18 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
             native = HFQ4Metal4Engine(weights, ext=ext, max_batch=1, max_seq_len=max_model_len)
             return _HFQ4MetalEngine(tokenizer, model_path, native, quant=codec,
                                     max_model_len=max_model_len, served_model_name=served_model_name)
-    # The weight reader otherwise treats a broken MLX install as a NumPy fallback.
-    with checks.require("cannot load MLX", "mlx.core", install):
-        from ..metal_common.optional_sdk import require_mlx
-
-        require_mlx()
     with checks.require(f"cannot load Qwen4 weights from {directory}",
                         "model.safetensors.index.json and matching safetensors shards",
-                        "Check that all Qwen4 text shards listed in the index are present and intact."):
-        from .qwen4_plan import Qwen4NativeMetal4Engine, load_qwen4_native_weights
+                        "Check that all Qwen4 text shards listed in the index are present and intact. " + install):
+        from .qwen4_plan import Qwen4NativeMetal4Engine
 
-        weights = load_qwen4_native_weights(directory, ext=ext, codec=codec)
+        if loaded is None:
+            with load_hf_model(directory, backend="metal4", quant=codec, max_model_len=max_model_len,
+                               tokenizer=tokenizer, strict_backend=False) as checkpoint:
+                weights = _qwen4_weights(checkpoint, ext, codec)
+        else:
+            weights = _qwen4_weights(loaded, ext, codec)
+        checks.model_len(max_model_len, weights.config.max_len)
         checks.vocabulary(tokenizer, weights.config.vocab)
         native = Qwen4NativeMetal4Engine(weights, ext=ext)
         return _MetalEngine(tokenizer, model_path, native, quant=codec,
