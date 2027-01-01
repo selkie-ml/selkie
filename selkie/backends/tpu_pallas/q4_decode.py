@@ -65,6 +65,25 @@ QWEN3_8B = DecodeSpec(36, 4096, 32, 8, 128, 12288, 1_000_000., 1e-6, True)
 QWEN3_30B_A3B = DecodeSpec(48, 2048, 32, 4, 128, 768, 1_000_000., 1e-6, True, 128, 8)
 
 
+def recommended_dense_q4_mode(batch, *, layout=None):
+    """Live-verified Pass 10 Trillium dense Q4 decode mode recommendation.
+
+    Default to BF16 activations across all layouts at B>=64 (pure-BF16 wide
+    MXU reconstruction cuts Llama-3-8B B=64 ctx=1024 INT8-KV from 10.86 ms to
+    8.73 ms / 7,328 tok/s on byte_pair and 9.49 ms / 6,743 tok/s on bf16_pair
+    centered with 0.327% Gaussian rel_l2). Lower-batch byte_pair returns
+    w4a8_byte_pair (opt into INT8 activations after checking residual drift).
+    This helper never changes the mode or repacks the banks of make_decode.
+    """
+    if type(batch) is not int or not 1 <= batch <= 64:
+        raise ValueError("expected 1..64 decode rows")
+    if layout == "byte_pair":
+        return "w4a8_byte_mxu_bf16" if batch >= 64 else "w4a8_byte_pair"
+    if layout not in (None, "bf16_pair"):
+        raise ValueError("expected bf16_pair or byte_pair")
+    return "w4a16_factored_pair" if batch <= 16 else "w4a16_centered_mxu_bf16"
+
+
 class DecodeWeights(NamedTuple):
     norms: tuple
     projections: tuple
@@ -288,6 +307,9 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
     The optional trace returns per-layer residuals and selected expert IDs for
     accuracy and active-panel traffic accounting outside the timed execution.
     With trace="routes" only the final residual and route IDs are returned.
+    K and N tiles are inferred from each projection bank. Pack with
+    [L, N//tn, K//tile_k, packed_rows, tn], using a common tn within each
+    fused stream. QKV may use a different tn from O and the FFN.
     """
     layout = "byte_pair" if mode.startswith("w4a8") else "bf16_pair"
     if mode in ("w4a16_mxu_pipelined", "w4a8_int8_fast_pipelined"):

@@ -689,8 +689,8 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
             a = a * lax.rsqrt(jnp.mean(a*a, axis=1, keepdims=True) + rms_eps) * extra[0][:1, :]
         if count == 3:
             run(0, a, skip)
-            skip[...] = skip[...] + extra[0][...]
-            a = skip[...]
+            a = skip[...] + extra[0][...]
+            skip[...] = a
             a = a * lax.rsqrt(jnp.mean(a*a, axis=1, keepdims=True) + rms_eps) * extra[1][:1, :]
         if count > 1:
             run(count-2, a, intermediate, gated=not split_after)
