@@ -166,6 +166,26 @@ class CachePolicy(StrEnum):
     SUPERPAGE_ARENA = auto()
 
 
+def resolve_cache_policy(policy, backend):
+    """Map a solver policy to a backend kernel variant, rejecting foreign hints."""
+    if policy == "default":
+        return "default"
+    if policy == "superpage_arena":
+        return "superpage_arena"
+    variants = {"cuda": ("stream_cs", "stream_cs_nc"), "cpu": ("stream_nt",)}
+    engine = {"cuda_cute": "cuda", "cpu_sme": "cpu", "host_cpu": "cpu"}.get(backend, backend)
+    supported = variants.get(engine, ())
+    if supported and policy == CachePolicy.STREAM_CS_NT:
+        return supported[0]
+    if policy in supported:
+        return policy
+    raise ValueError(f"incompatible cache policy {policy!r} for {backend}")
+
+
+def valid_cta_tape(choice):
+    return choice.grid_ctas == 1 and choice.cta_threads == 256 and choice.tape_bytes == TAPE_MAX_BYTES
+
+
 ExactnessClass = Literal["bit_exact", "bounded_approx"]
 
 
@@ -307,6 +327,66 @@ class Q4LaunchV1(_Record):
 
     def cache_key(self) -> str:
         return self.canonical_digest()
+
+
+# Explicit native MFMA hint -> (BM, BN). K metadata groups are 64 elements.
+Q4_TILES = {16: (16, 16), 32: (16, 32), 64: (64, 16), 6432: (64, 32),
+             6464: (64, 64), 128: (64, 128)}
+
+
+def moe_group_workspace_bytes(routes: int, experts: int) -> int:
+    """HIP counts, offsets, route order and four-word tile descriptors, aligned to 16 bytes."""
+    if type(routes) is not int or type(experts) is not int or routes < 1 or not 1 <= experts <= 128:
+        raise ValueError("invalid MoE grouping shape")
+    max_tiles = min(routes, experts + 1 + routes // 16)
+    arrays = sum((size + 3) & ~3 for size in (experts + 1, experts + 2, routes))
+    return 4 * (arrays + 4 + 4 * max_tiles)
+
+
+def q4_binding_digest(op, *, variant, top=1):
+    """Keep the layer and phase in the binding, independent of dispatch choice."""
+    return digest_json(("gfx942", variant, op, top))
+
+
+def q4_default_hint(m, n):
+    if m <= 16:
+        return 16 if n <= 4096 else 32
+    if m >= 128 and n >= 128:
+        return 128
+    return 6464 if n >= 16384 else 6432 if n > 4096 else 64
+
+
+def canonical_q4_launch(*, m, n, k, bindings_digest, tile_hint=0, split_k=1, expert_count=0,
+                        grouped=False, weight_layout="interleaved_fp16"):
+    """M counts routed rows for experts. Zero hints select the native default."""
+    if weight_layout == "interleaved":
+        weight_layout = "interleaved_fp16"
+    if weight_layout not in ("interleaved_fp16", "row_major", "packed"):
+        raise ValueError("unsupported Q4 layout")
+    if (split_k not in (1, 2, 4, 8) or k % (64 * split_k) or expert_count < 0
+            or split_k > 1 and (expert_count or weight_layout != "interleaved_fp16")
+            or grouped and (not expert_count or weight_layout != "interleaved_fp16")):
+        raise ValueError("invalid Q4 launch")
+    hint = tile_hint or q4_default_hint(m, n)
+    if expert_count:
+        hint = (16 if n % 32 else 32) if grouped else 16
+    if hint not in Q4_TILES:
+        raise ValueError("invalid Q4 tile")
+    bm, bn = Q4_TILES[hint]
+    bk = (((512 if bn == 16 else 256) if bm == 16 else (32 if bn == 128 else 64))
+          if (not expert_count or grouped) else 64)
+    workspace = 4*m*n*split_k if split_k > 1 else 0
+    if grouped:
+        workspace = moe_group_workspace_bytes(m, expert_count)
+    kernel = ("moe_bf16_grouped" if grouped else "moe_bf16_decode" if expert_count else
+              "q4_g64_mfma_split" if split_k > 1 else "q4_g64_mfma_gemm")
+    launch = Q4LaunchV1(op="GroupedMoE" if expert_count else "Linear", kernel_key=kernel,
+                        m=m, n=n, k=k, bm=bm, bn=bn, bk=bk, tile_hint=hint, split_k=split_k,
+                        workspace_bytes=workspace, weight_layout=weight_layout,
+                        bindings_digest=bindings_digest, quant_codec="q4_g64",
+                        expert_count=expert_count, grouped=grouped)
+    launch.to_dict()
+    return launch
 
 
 @dataclass(frozen=True, slots=True)
@@ -616,6 +696,14 @@ def f1b_tape_checksum(state_words: Sequence[int], iters: int, taken: int) -> int
     return fnv1a_u32_words((*state_words, iters, taken))
 
 
+ARM_MIN_REUSE_TOKENS = 160
+
+
+def gather_image_bytes(count):
+    _require(type(count) is int and count > 0, "invalid gather count")
+    return 48 + 76 * count
+
+
 @dataclass(frozen=True, slots=True)
 class SjGatherPlanSpec(_Record):
     op_digest: str
@@ -628,21 +716,28 @@ class SjGatherPlanSpec(_Record):
     block_bytes: int = 128
     contention_class: str = "unknown"
     fallback_id: str = "data_prefetched"
+    l1i_bytes: int | None = None
 
     def _validate(self):
-        _require(self.min_reuse_tokens >= 1 and self.block_bytes > 0, "invalid reuse or block size")
+        _require(self.min_reuse_tokens >= ARM_MIN_REUSE_TOKENS and self.block_bytes > 0, "invalid reuse or block size")
         _require(self.emitted_code_bytes is None or self.emitted_code_bytes <= self.max_code_bytes,
                  "emission exceeded code budget")
 
 
 def validate_sj_gather_plan_spec(spec: SjGatherPlanSpec, *, l1i_bytes: int | None = None,
-                                 expected_reuse_tokens: int | None = None) -> None:
+                                 expected_reuse_tokens: int | None = None, cyclic_layers=1,
+                                 other_code_bytes=0) -> None:
     _require(isinstance(spec, SjGatherPlanSpec), "expected gather spec")
     spec.to_dict()
-    if spec.require_l1i_known or l1i_bytes is not None:
-        # The emitted image is already bounded by max_code_bytes.
-        _require(type(l1i_bytes) is int and l1i_bytes > 0 and 2 * spec.max_code_bytes <= l1i_bytes,
-                 "unknown or insufficient L1I")
+    image = spec.emitted_code_bytes if spec.emitted_code_bytes is not None else spec.max_code_bytes
+    _require(spec.block_bytes == 128 and image > 48 and (image-48) % 76 == 0,
+             "unsupported gather image or block size")
+    _require(type(cyclic_layers) is int and cyclic_layers > 0
+             and type(other_code_bytes) is int and other_code_bytes >= 0, "invalid cyclic footprint")
+    if spec.l1i_bytes is not None:
+        l1i_bytes = spec.l1i_bytes if l1i_bytes is None else min(l1i_bytes, spec.l1i_bytes)
+    _require(type(l1i_bytes) is int and 2 * (spec.max_code_bytes * cyclic_layers + other_code_bytes) <= l1i_bytes,
+             "unknown or insufficient L1I")
     if expected_reuse_tokens is not None:
         _require(type(expected_reuse_tokens) is int and expected_reuse_tokens >= spec.min_reuse_tokens,
                  "insufficient reuse")

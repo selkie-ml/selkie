@@ -288,10 +288,10 @@ class MaskedLinearPlan(_Plan):
         return self.stats()
 
 
-def compile_gather_reduce(indices, **options):
+def compile_gather_reduce(indices, *, translation=None, **options):
     """Explicit stationary reduction only. KV copies keep their native semantics."""
     from selkie.jit.micro_ops import GatherReducePlan
-    return GatherReducePlan.compile(indices, **options)
+    return GatherReducePlan.compile(indices, translation=translation, **options)
 
 
 class KvGatherPlan(_Plan):

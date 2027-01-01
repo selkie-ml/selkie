@@ -1644,7 +1644,9 @@ def _verify_weight_reads(plan, slots, weights, resolved):
 def verify_execution_plan_static_isolation(plan, *, registry=None, policy=None) -> None:
     """Prove static wipe coverage without importing the execution layer."""
     require(_record(plan, ("bucket_m", "plan_digest", "physical", "slots", "rcb_slot",
-                           "out_slot", "ltw_slab_slot", "epochs", "segments", "wipe_slots", "kernels")),
+                           "out_slot", "ltw_slab_slot", "epochs", "segments", "wipe_slots", "kernels",
+                           "cache_policy")) and type(plan.cache_policy) is str and plan.cache_policy in
+            ("default", "stream_cs", "stream_cs_nc", "stream_nt", "superpage_arena"),
             "unknown execution plan fields or external handles")
     _check_pure_descriptor(plan)
     require(type(plan.slots) is tuple, "expected immutable execution slots")

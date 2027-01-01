@@ -36,16 +36,17 @@ BASE = c.RepresentationChoice(c.BindingTime.DYN_TENSOR, c.ControlCarrier.HOST_LO
 TAPE = replace(BASE, is_canonical_baseline=False, kernel_key="tape", binding_time=c.BindingTime.CONST_TAPE,
                control_carrier=c.ControlCarrier.CTA_TAPE_GLOBAL, grid_ctas=1, cta_threads=256, tape_bytes=4096)
 CONST = replace(TAPE, control_carrier=c.ControlCarrier.CTA_TAPE_CONST, kernel_key="constant")
-KNEE = c.WalkerKnee("mlp", "normal", 4096, 1 << 27, 1, (1, 2, 4, 8, 11, 16),
+KNEE = c.WalkerKnee("mlp", "solo", 4096, 1 << 27, 1, (1, 2, 4, 8, 11, 16),
                     (12.25, 6.12, 3.14, 1.74, 1.16, 1.16), 11, capacity_walks_per_ns=11/12.25,
                     service_ns=12.25)
-STREAM = c.StreamProtection("cs", "read", 4096, 1 << 25, 1 << 27, 10., 40., 11., 80., 81.,
+STREAM = c.StreamProtection("cs", "read", 64, 1 << 27, 1 << 27, 10., 40., 11., 80., 81.,
                             6, .1, True, True, 30., 29., 2., eta_nt=.99)
 HIER = c.TranslationHierarchy(key_digest=KEY.digest, source="fixture", engine="cuda",
                               l1i_bytes=192 << 10, l1d_bytes=128 << 10, l2_bytes=4 << 20,
                               page_bytes=4096, superpage_bytes=2 << 20, va_preserves_superpage=True,
                               tlb_l1_entries=8, tlb_l2_entries=64, walk_hit_ns=12.25, walk_miss_ns=100.,
-                              supports_cuda_cs=True, walker_knees=(KNEE,), stream_protection=(STREAM,))
+                              supports_cuda_cs=True, pte_shares_cache=True, evidence_digest=c.digest_json("fixture"),
+                              walker_knees=(KNEE,), stream_protection=(STREAM,))
 
 
 def _graph():
@@ -108,7 +109,7 @@ def test_carriers_exactness_and_confidence():
     choices = (BASE, multi, coop, cond)
     assert len(_solve(choices=choices)) == 1
     priced = _solve(choices=choices, driver_cuda_version=(13, 0), max_coop_ctas=2)
-    assert [p.representation.selected_index for p in priced] == [3, 2, 0]
+    assert [p.representation.selected_index for p in priced] == [3, 0]
     poly = replace(TAPE, map_realization=c.MapRealization.ALU_POLY)
     approx = replace(poly, exactness="bounded_approx", max_error_bound=1e-6)
     lut = replace(TAPE, map_realization=c.MapRealization.INREG_LUT, table_bytes=64)
@@ -141,16 +142,17 @@ def test_walker_ceiling_and_cliff():
         assert cost(n).tlb_us == pytest.approx(one.tlb_us / min(n, 11))
     cliff = replace(KNEE, cliff_detected=True, cliff_level=16, safe_max_level=8)
     assert not cost(8, cliff).cliff_guard and cost(16, cliff).cliff_guard
-    assert cost(16, cliff).tlb_us == cost(8, cliff).tlb_us
-    assert len(_solve(translation=replace(HIER, walker_knees=(cliff,)), m_flight=16)) == 1
+    assert cost(16, cliff).tlb_us == pytest.approx(one.tlb_us / 11)
+    assert len(_solve(translation=replace(HIER, walker_knees=(cliff,)), m_flight=16,
+                      streams=(rep.EpochStream(1 << 27, stride_bytes=4096),))) == 1
 
 
 def test_half_l1i_and_reuse():
-    spec = c.SjGatherPlanSpec("op", "pattern", 69856, 43)
-    args = dict(l1i_bytes=192 << 10, expected_reuse_tokens=43)
+    spec = c.SjGatherPlanSpec("op", "pattern", 69968, 160)
+    args = dict(l1i_bytes=192 << 10, expected_reuse_tokens=160)
     rep.verify_sj_gather(spec, **args)
     for bad in (dict(l1i_bytes=None), dict(l1i_bytes=128 << 10), dict(other_code_bytes=69856),
-                dict(expected_reuse_tokens=42), dict(expected_reuse_tokens=None)):
+                dict(expected_reuse_tokens=159), dict(expected_reuse_tokens=None)):
         with pytest.raises(ValueError):
             rep.verify_sj_gather(spec, **(args | bad))
 
@@ -197,22 +199,26 @@ def test_opt_in_hardware_selectors():
     assert legacy.cache_policy == "default"
     opts = dict(translation=HIER, use_coupled_pricing=True)
     assert hw.solve_hardware_plan(M5, use_coupled_pricing=True, translation=replace(
-        HIER, supports_cuda_cs=False)).cache_policy == "superpage_arena"
+        HIER, supports_cuda_cs=False)) == legacy
     assert hw.solve_hardware_plan(M5, **opts, uncertainty_us=1e9) == legacy
     stream = hw.solve_hardware_plan(L4, working_set_bytes=1 << 20, use_coupled_pricing=True,
                                     translation=replace(HIER, va_preserves_superpage=False))
-    assert stream.cache_policy == "stream_cs_nt"
+    assert stream.cache_policy == "default"  # no matching stream geometry
     args = dict(n_buffers=1, total_bytes=64 << 20)
     assert not hw.select_superpage_arena(M5, **args).enabled
-    assert hw.select_superpage_arena(M5, **args, **opts).enabled
+    assert not hw.select_superpage_arena(M5, **args, **opts).enabled
+    assert hw.select_superpage_arena(L4, **args, **opts).enabled
     assert not hw.select_superpage_arena(M5, n_buffers=4, total_bytes=1024, **opts).enabled
     args = dict(sibling_n=3072, sibling_k=2304, sibling_weight_bytes=4_000_000, sibling_m=4,
                 attn_kv_bytes_per_visit=2 << 20, attn_layers=40, attn_us=5., sibling_base_us=10.)
     old = hw.select_spatial_overlap(M5, **args)
     assert old == hw.select_spatial_overlap(M5, translation=HIER, **args)
-    new = hw.select_spatial_overlap(M5, **args, **opts)
+    assert old == hw.select_spatial_overlap(M5, **args, **opts)
+    metal = dict(use_coupled_pricing=True, translation=replace(
+        HIER, engine="metal", supports_cuda_cs=False, stream_protection=()))
+    new = hw.select_spatial_overlap(M5, **args, **metal)
     assert 0 < dict(new.rationale)["cache_resident"] < 1 and new != old
-    assert not hw.select_spatial_overlap(M5, **args, **opts, uncertainty_us=100).enable
+    assert not hw.select_spatial_overlap(M5, **args, **metal, uncertainty_us=100).enable
     platform = load_hardware_profile().knowledge
     m, n, k = 9, 14336, 4096
     op = HeteroOp("proj", "Linear", "dense", m, n, k, "bf16", 2*k*n, 2*m*k, 2*m*n)
@@ -435,7 +441,7 @@ def test_separate_fit(channel):
 @pytest.mark.parametrize("backend", ["cpu_sme", "cuda_cute", "metal4", "rocm_hip", "tpu_pallas"])
 def test_provider_and_sidecar(tmp_path, backend):
     module = import_module(f"selkie.backends.{backend}.learn")
-    assert module.discover_translation_provider() is None
+    assert (module.discover_translation_provider() is not None) == (backend == "cpu_sme")
     physical = PhysicalProvider()
     identity = physical.identity()
     key = identity.key
@@ -457,7 +463,8 @@ def test_provider_and_sidecar(tmp_path, backend):
     with LearningSession(root=tmp_path, backend=physical) as session:
         assert session.calibrate().channels
     with LearnStore.open(key, root=tmp_path) as store:
-        assert module.attach_translation_sidecar(store, **opts) is None
+        if backend != "cpu_sme":
+            assert module.attach_translation_sidecar(store, **opts) is None
         assert module.attach_translation_sidecar(store, **opts, provider=provider, cache_only=True) is None
         assert module.attach_translation_sidecar(store, **opts, provider=provider) == hierarchy
         with pytest.raises(ValueError):
@@ -482,7 +489,8 @@ def test_conditional_graph_and_stock_identity(profile, digest):
     assert stock_digest(profile) == digest
     before = profile.to_dict()
     for version in ((12, 4), (13, 0), 13000):
-        assert cuda_conditional_graph_supported(profile, driver_cuda_version=version) is (profile != M5)
+        expected = profile != M5 and (version != (12, 4) or profile not in (B300, SM103))
+        assert cuda_conditional_graph_supported(profile, driver_cuda_version=version) is expected
     assert not cuda_conditional_graph_supported(profile, driver_cuda_version=(12, 3))
     assert cuda_resource_arch(profile) == (profile.schedule_arch if profile in (B300, SM103) else None)
     assert representation_capability_digest(profile) != representation_capability_digest(profile, translation=HIER)
@@ -713,7 +721,8 @@ def test_joint_l1d_and_device_tape_accounting():
     price = rep.price_coupled_epoch(streams=streams, translation=replace(HIER, page_bytes=None))
     assert price.outer_alloc_bytes == 128 << 10 and price.memory_us > 0
     coop = replace(TAPE, control_carrier=c.ControlCarrier.COOP_TAPE)
-    for candidate in (TAPE, CONST, coop):
+    assert len(_solve(choices=(BASE, coop), max_coop_ctas=1)) == 1
+    for candidate in (TAPE, CONST):
         plan = _solve(choices=(BASE, candidate), max_coop_ctas=1)[0].representation
         assert plan.selected_index == 1 and plan.peak_device_bytes == candidate.tape_bytes
 
@@ -721,7 +730,7 @@ def test_joint_l1d_and_device_tape_accounting():
 def test_hip_grouped_manifest_inventory():
     assert rep.moe_group_workspace_bytes(512, 128) == 5696
     grouped = [q for q in _launches(512, 128) if q.grouped]
-    assert {q.tile_hint for q in grouped} == {16, 32}
+    assert {q.tile_hint for q in grouped} == {32}
     assert all(q.bm == 16 and q.workspace_bytes == 5696 for q in grouped)
     assert not any(q.grouped for q in _launches(512, 128, max_workspace_bytes=5695))
     assert not any(q.grouped for q in _launches(512, 129))
@@ -736,7 +745,8 @@ def test_hip_grouped_manifest_inventory():
 
 def test_cache_policy_requires_exposed_time_savings():
     h = replace(HIER, va_preserves_superpage=False, tlb_l1_entries=1 << 25,
-                tlb_l2_entries=1 << 25, l2_bytes=32 << 20)
+                tlb_l2_entries=1 << 25, l2_bytes=32 << 20,
+                stream_protection=(replace(STREAM, stride_bytes=4096, span_bytes=72 << 20, stream_bytes=72 << 20),))
     opts = dict(translation=h, working_set_bytes=8 << 20, min_margin_us=.1)
     q = hw.WorkloadQuery(M=64, N=8192, K=2304, allowed_dtypes=("fp32",))
     assert hw.solve_hardware_plan(B300, q, **opts, use_coupled_pricing=True) == hw.solve_hardware_plan(

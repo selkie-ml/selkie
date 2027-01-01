@@ -1,5 +1,5 @@
 """Versioned serving contract. All directory offsets are absolute, little endian."""
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from enum import IntFlag
 from hashlib import sha256
 import json
@@ -175,7 +175,9 @@ def _validate(p):
 def frozen_plan_from_fabric(fabric: WholeChipFabric, *, primary_engine_id=None,
                             kkt=FrozenKktConfig(), tier0=FrozenTier0Config(), sla=FrozenSlaCaps(),
                             capabilities=PlanCapabilities(15), extensions=None) -> FrozenServingPlan:
-    engines = tuple(FrozenEngineSpec(**asdict(e)) for e in fabric.engines)
+    _engine_fields = {f.name for f in fields(FrozenEngineSpec)}
+    engines = tuple(FrozenEngineSpec(**{k: v for k, v in asdict(e).items() if k in _engine_fields})
+                    for e in fabric.engines)
     p = FrozenServingPlan(ABI_VERSION, capabilities, fabric.chip_bw_gbs, fabric.handoff_spatial_us,
                           fabric.handoff_timeslice_us, fabric.requires_explicit_staging,
                           engines[0].engine_id if primary_engine_id is None else primary_engine_id,

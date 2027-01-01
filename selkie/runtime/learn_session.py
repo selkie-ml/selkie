@@ -648,23 +648,37 @@ class LearningSession:
             self._attach_translation(deadline_ns, cache_only=cache_only)
 
     def _attach_translation(self, deadline, *, cache_only):
-        if self._translation_generation == self._generation:
+        self.translation = self._translation_generation = None
+        # Revalidate even on a generation hit. Telemetry expires independently.
+        end = self._io_deadline(deadline)
+        if time.monotonic_ns() >= end:
             return
-        self.translation = None
-        # Never consume the last probe budget of a physical acquisition.
-        budget_ns = int(PROBE_MAX_BUDGET_MS * 1e6)
-        if deadline - self._clock_ns() < budget_ns:
-            return
-        end = min(self._io_deadline(deadline), time.monotonic_ns() + budget_ns)
         try:
             with LearnStore.open(self._identity.key, root=self.root, readonly=cache_only, deadline_ns=end) as store:
-                self.translation = post_admission_translation(self.backend, store, deadline_ns=end,
-                                                               cache_only=cache_only)
+                self.translation = post_admission_translation(
+                    self.backend, store, deadline_ns=min(end, time.monotonic_ns() + int(PROBE_MAX_BUDGET_MS * 1e6)),
+                    expected_generation=self._generation, cache_only=cache_only)
         except Exception:
             # Optional telemetry cannot invalidate an already admitted fit.
-            self.translation = None
-        if not cache_only or self.translation is not None:
+            return
+        if self.translation is not None:
             self._translation_generation = self._generation
+
+    def acquire_physical(self, *, cache_only=False):
+        self._ensure_physical(self._start() + round(self.passive_deadline_s * 1e9), cache_only=cache_only)
+        return self._fit
+
+    def solve_hardware_plan(self, *args, use_coupled_pricing=False, **kwargs):
+        from ..lower.hw_solver import solve_hardware_plan
+        self.acquire_physical(cache_only=True)
+        return solve_hardware_plan(self._profile(), *args, translation=self.translation,
+                                   use_coupled_pricing=use_coupled_pricing, **kwargs)
+
+    def whole_chip_fabric(self, *, translation_enabled=False, **kwargs):
+        from .whole_chip_conc import fabric_from_hardware_knowledge
+        self.acquire_physical(cache_only=True)
+        return fabric_from_hardware_knowledge(self._profile().knowledge, translation=self.translation,
+                                               translation_enabled=translation_enabled, **kwargs)
 
     def _acquire_physical(self, deadline, *, cache_only=False):
         self._expire()
@@ -891,7 +905,7 @@ class LearningSession:
             if self._closed:
                 raise RuntimeError("closed learning session")
             try:
-                self._acquire_physical(start + round(self.passive_deadline_s * 1e9), cache_only=True)
+                self._ensure_physical(start + round(self.passive_deadline_s * 1e9), cache_only=True)
             except (OSError, ValueError, _BudgetExhausted):
                 self._calibration_reasons = ("CACHE_UNAVAILABLE",)
         else:

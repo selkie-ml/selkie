@@ -1,7 +1,11 @@
 """CUDA source fragments for full, aligned 16-byte cold vectors."""
 
 
+from selkie.representation_contracts import resolve_cache_policy
+
+
 def check_policy(policy):
+    policy = resolve_cache_policy(policy, "cuda")
     if policy not in ("default", "stream_cs", "stream_cs_nc"):
         raise ValueError(f"unknown cache policy {policy!r}")
     return policy

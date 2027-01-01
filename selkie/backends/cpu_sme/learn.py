@@ -34,7 +34,9 @@ from .probe_driver import cache_geometry, cpu_limit, memory_limit, micro_roof, v
 from .runner import CpuSmeRunner
 
 
-discover_translation_provider, attach_translation_sidecar = translation_hooks(__package__)
+# LearnStore owns publication. Discovery only instantiates the cold provider.
+discover_translation_provider, attach_translation_sidecar = translation_hooks(
+    __package__, factory="selkie.backends.w69b_translation:SidecarTranslationProbeProvider")
 
 
 def _selkie_version() -> str:

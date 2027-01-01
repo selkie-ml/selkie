@@ -36,6 +36,12 @@ from selkie.ops import OpKind
 from .causal_slice_lower import CudaCausalGuard, lower_cuda_causal_guard
 from .emit import SUPPORTED_CUDA_ARCHES as _ARCHES, arch_sm_number, kernel_launch_geometry
 
+CUDA_CONDITIONAL_MINIMUM = {"sm89": (12, 4), "sm90": (12, 4), "sm100": (12, 8), "sm103": (12, 9)}
+
+
+def _conditional_arch(arch):
+    return arch.replace("sm_", "sm").removesuffix("a") if isinstance(arch, str) else ""
+
 
 _CUDA_ERROR_ILLEGAL_STATE = 401
 CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 6
@@ -45,48 +51,9 @@ _RCB = "__rcb__"
 Slot = str | int
 
 
-def _conditional_arch(arch):
-    if not isinstance(arch, str):
-        return ""
-    return arch.replace("sm_", "sm").removesuffix("a")
-
-
-_CONDITIONAL_MIN_CUDA = {
-    "sm89": (12, 4),
-    "sm90": (12, 4),
-    "sm100": (12, 8),
-    "sm103": (12, 9),
-}
-
-
 def supports_cuda_conditional_graph(arch, profile=None, cuda_version=None):
-    """Static eligibility. Runtime module load and instantiation still have to succeed."""
-    arch = _conditional_arch(arch)
-    min_ver = _CONDITIONAL_MIN_CUDA.get(arch)
-    if min_ver is None:
-        return False
-    capability = getattr(profile, "supports_conditional_graph", None)
-    if capability is not None and capability is not True:
-        return False
-    key = getattr(profile, "key", None)
-    if key is not None and (getattr(key, "backend", None) not in ("cuda_cute", "synthetic")
-                            or _conditional_arch(getattr(key, "arch", None)) != arch):
-        return False
-    if cuda_version is None:
-        cuda_version = getattr(profile, "cuda_version", None)
-    if cuda_version is None:
-        return True
-    min_int = min_ver[0] * 1000 + min_ver[1] * 10
-    if type(cuda_version) is int:
-        return cuda_version >= min_int
-    if isinstance(cuda_version, str):
-        parts = cuda_version.split(".")
-        if len(parts) < 2 or not all(v.isdecimal() for v in parts):
-            return False
-        cuda_version = tuple(map(int, parts))
-    return (isinstance(cuda_version, tuple) and len(cuda_version) >= 2
-            and all(type(v) is int and v >= 0 for v in cuda_version)
-            and cuda_version[:2] >= min_ver)
+    from selkie.target import cuda_conditional_graph_supported
+    return cuda_conditional_graph_supported(profile, arch=arch, driver_cuda_version=cuda_version)
 
 
 def graph_cuda_source() -> str:
@@ -179,6 +146,8 @@ class CudaGraphNode:
     device_flag: tuple[int, int] | None = field(default=None, repr=False)
     route: str = field(default="", repr=False)
     workspace_bytes: int = field(default=0, repr=False)
+    cache_policy: str = field(default="default", repr=False)
+    kernel_cache_key: str | None = field(default=None, repr=False)
 
     @property
     def direct_write(self):
@@ -215,6 +184,9 @@ class CudaKernelBinding:
     # aliasing contract. Geometry alone cannot prove matching pointer effects.
     resource_plan_digest: str | None = None
     supports_pdl_trigger: bool = False  # Unconditional trigger on every producer CTA.
+    step_outcome_arg: int | None = None
+    cache_policy: str = "default"
+    kernel_cache_key: str | None = None
 
     def __call__(self, node, slot_pointer):
         return self.factory(node, slot_pointer)
@@ -224,6 +196,12 @@ def validate_kernel_binding_geometry(node, binding):
     """Require an explicit match, including the shared-memory footprint."""
     if node.kind is not CudaGraphNodeKind.KERNEL:
         raise ValueError("binding requires a kernel node")
+    from selkie.representation_contracts import resolve_cache_policy
+    node_policy = getattr(node, "cache_policy", "default")
+    node_key = getattr(node, "kernel_cache_key", None)
+    if (resolve_cache_policy(getattr(binding, "cache_policy", "default"), "cuda") != node_policy or
+            node_key is not None and getattr(binding, "kernel_cache_key", None) != node_key):
+        raise ValueError("kernel cache policy or identity mismatch")
     if node.deployment is not None and node.deployment != getattr(binding, "deployment", None):
         raise ValueError(f"{node.op_id} binding must implement the verified deployment launch")
     if node.causal_guard is not None:
@@ -283,6 +261,7 @@ class CudaLoop:
     context_left: int
     output_left: int
     resources: tuple[tuple[str, str], ...]
+    step_outcome: tuple[str, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,7 +312,7 @@ class CudaGraphPlan:
                 raise ValueError("PDL node without PDL support")
             if node.conditional is not None or node.cuda is not None:
                 if (node.kind is not CudaGraphNodeKind.KERNEL or not self.profile_fingerprint
-                        or not supports_cuda_conditional_graph(self.arch)
+                        or self.arch not in CUDA_CONDITIONAL_MINIMUM
                         or node.cuda is not None and self.arch not in ("sm100", "sm103")):
                     raise ValueError("CUDA descriptor without matching compiled target")
                 if node.cuda is not None and (node.cuda.arch != self.arch
@@ -567,6 +546,9 @@ def _bound_graph(graph, bindings):
         if not bindings or any(getattr(bindings.get(name), "resource_plan_digest", None) != digest
                                for name, digest in graph.loop.resources):
             raise ValueError("loop requires exact phase binding provenance")
+        name, arg = graph.loop.step_outcome
+        if getattr(bindings.get(name), "step_outcome_arg", None) != arg:
+            raise ValueError("missing StepOutcome kernel binding")
         _validate_bindings(graph, bindings, require_reference=True)
         return graph
     if bindings is None and not graph.has_pdl:
@@ -771,7 +753,7 @@ def _device_flags(plan):
 def build_cuda_graph_plan(plan, *, arch="sm89", bucket_m=None, pdl_overlap=False, pdl_raw: bool = False,
                           flash_splits: int | None = None, decode_route: str = "split",
                           causal_windows: Mapping[str, WorkWindow] | None = None,
-                          explicit_dag: bool = True, profile=None, pdl_proofs=(),
+                          explicit_dag: bool = True, profile=None, pdl_proofs=(), cuda_version=None,
                           schedule_dag_opt: bool = False, eliminate_war_aliases: bool = True,
                           dag_layout_map=None) -> CudaGraphPlan:
     from selkie.lower.dsl import TargetLoweringReport
@@ -805,6 +787,8 @@ def build_cuda_graph_plan(plan, *, arch="sm89", bucket_m=None, pdl_overlap=False
     device_flags = {}
     if tape:
         verify_execution_plan(plan, profile=profile)
+        if plan.cache_policy == "stream_nt":
+            raise ValueError("CPU streaming policy on CUDA graph")
         if schedule_dag_opt:
             from selkie.lower.dag_scheduler import reschedule_execution_plan
 
@@ -813,7 +797,7 @@ def build_cuda_graph_plan(plan, *, arch="sm89", bucket_m=None, pdl_overlap=False
                 eliminate_war=eliminate_war_aliases, cost_guided=False)
         artifacts = {k.kernel_id: k.cuda for k in plan.kernels}
         if any(getattr(op, "conditional", None) for e in plan.epochs for op in e.ops):
-            if not supports_cuda_conditional_graph(arch, profile):
+            if profile is None or not supports_cuda_conditional_graph(arch, profile, cuda_version):
                 raise ValueError("unsupported CUDA conditional target")
             if pdl_overlap or pdl_raw or pdl_proofs or causal_windows:
                 raise ValueError("conditional graph cannot use PDL or external work windows")
@@ -984,6 +968,9 @@ def build_cuda_graph_plan(plan, *, arch="sm89", bucket_m=None, pdl_overlap=False
                                      cuda=artifacts.get(kernel),
                                      conditional=op.conditional if tape else None,
                                      device_flag=device_flags.get(label),
+                                     cache_policy=plan.cache_policy if tape else "default",
+                                     kernel_cache_key=(plan.kernel_cache_key(kernel)
+                                                       if tape and plan.cache_policy != "default" else None),
                                      bindings=op.bindings if tape and schedule_dag_opt else ())
             if profile is not None and node.kind == kind.KERNEL:
                 verify_cuda_geometry(node.grid, node.threads, node.shared_bytes, profile)
@@ -1117,23 +1104,20 @@ def build_cuda_loop_plan(loop, *, arch, profile, kernel_bindings, cuda_version=N
         raise ValueError("conditional graph unavailable")
     device = lower_schedule_tape(loop, profile=profile, representation=ControlCarrier.COND_GRAPH)
     ops = unpack_flat_tape(loop.tape, n_ops=loop.n_ops)
-    if (not loop.phases or loop.header_pc != 0 or loop.latch_pc != len(ops)-2
-            or any(op.code not in (Op.RUN, Op.PROPOSE, Op.VERIFY, Op.COMMIT, Op.REPAIR,
-                                   Op.NOOP, Op.BARRIER) for op in ops[:-2])):
-        raise ValueError("WHILE requires a fixed sequence of bound phases")
+    producer = device.step_outcome
     bound = ops[-2].limit
     requested = bound if requested is None else requested
     if any(type(v) is not int or not 0 <= v < 2**32 for v in (requested, context_left, output_left)):
         raise ValueError("invalid loop budgets")
     if min(loop.phases[0].slots[i].nbytes for i in (loop.control_slot, loop.result_slot)) < 40:
         raise ValueError("undersized LoopState")
-    if loop.phases[0].slots[loop.journal_slot].nbytes < 16:
-        raise ValueError("undersized StepOutcome journal")
     phases = [build_cuda_graph_plan(p, arch=arch, profile=profile) for p in loop.phases]
     base = phases[0]
     identity = (base.plan_digest if len(phases) == 1
                 else digest_json(tuple(p.plan_digest for p in phases)))
-    if loop.binding_digest != identity:
+    exec_identity = (loop.phases[0].plan_digest if len(loop.phases) == 1
+                     else digest_json(tuple(p.plan_digest for p in loop.phases)))
+    if loop.binding_digest not in (identity, exec_identity):
         raise ValueError("loop binding digest disagrees with compiled phases")
     nodes, edges, resources = [base.nodes[0]], [], {}
     for op in ops[:-2]:
@@ -1151,7 +1135,7 @@ def build_cuda_loop_plan(loop, *, arch, profile, kernel_bindings, cuda_version=N
     if not resources:
         raise ValueError("empty WHILE body")
     desc = CudaLoop(loop.control_slot, loop.journal_slot, loop.result_slot, bound,
-                    min(requested, bound), context_left, output_left, tuple(resources.items()))
+                    min(requested, bound), context_left, output_left, tuple(resources.items()), producer)
     graph = _graph_plan(device.plan_digest, arch, base.bucket_m, False, nodes, edges,
                         base.wipe_spans, 0, base.flash_splits, base.max_ctx,
                         fingerprint=base.profile_fingerprint, loop=desc)
@@ -1537,6 +1521,7 @@ class LiveCudaGraphDriver:
         return attrs.to_resource_facts(key_digest=key_digest, schedule_digest=schedule_digest)
 
     def add_loop(self, plan, bindings):
+        _bound_graph(plan, bindings)
         loop = plan.loop
         self.add_memcpy_node(plan.nodes[0])
         body = (_BoundKernel * (len(plan.nodes)-1))()
@@ -1546,6 +1531,11 @@ class LiveCudaGraphDriver:
             validate_kernel_binding_geometry(node, binding)
             fn, args = binding(node, self._slot_pointer)
             args = tuple(args)
+            name, index = loop.step_outcome
+            if node.op_id == name:
+                if (index >= len(args) or not isinstance(args[index], ct.c_void_p)
+                        or not args[index].value or args[index].value != self._slot_pointer(loop.journal_slot).value):
+                    raise ValueError("StepOutcome argument does not bind the journal header")
             params = (ct.c_void_p * len(args))(*(ct.addressof(arg) for arg in args))
             keepalive.append((args, params))
             dynamic = self._dynamic_smem(node)
@@ -1580,7 +1570,7 @@ class LiveCudaGraphDriver:
             params = (ct.c_void_p * len(args))(*(ct.addressof(arg) for arg in args))
             c = node.conditional
             if c is not None and c.predicate == "device_counter":
-                if not supports_cuda_conditional_graph(self.arch) or node.device_flag is None:
+                if self.arch not in CUDA_CONDITIONAL_MINIMUM or node.device_flag is None:
                     raise ValueError("missing device predicate or unsupported architecture")
                 slot, offset = node.device_flag
                 self._call("add_device_if", self._handle, fn, params, *dims,

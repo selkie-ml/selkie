@@ -8,12 +8,9 @@ from dataclasses import replace
 import numpy as np
 
 from selkie.representation_contracts import (
-    SjGatherPlanSpec, digest_json, validate_sj_gather_plan_spec,
+    ARM_MIN_REUSE_TOKENS, SjGatherPlanSpec, digest_json, gather_image_bytes, validate_sj_gather_plan_spec,
 )
 from . import _native as native
-
-
-ARM_MIN_REUSE_TOKENS = 160
 
 
 class GatherReducePlan(native.Plan, AbstractContextManager):
@@ -21,7 +18,12 @@ class GatherReducePlan(native.Plan, AbstractContextManager):
     def compile(cls, indices, *, source_blocks, expected_reuse, block_floats=32,
                 l1i_bytes=None, min_reuse_tokens=ARM_MIN_REUSE_TOKENS, cyclic_layers=1,
                 contention_class="unknown", code_budget=None, require_jit=False,
-                evidence_digest=""):
+                evidence_digest="", translation=None, other_code_bytes=0):
+        if translation is not None:
+            translation.to_dict()
+            discovered = translation.l1i_bytes if translation.engine == "cpu" else None
+            l1i_bytes = (min(discovered, l1i_bytes) if discovered and l1i_bytes is not None
+                         else discovered)
         ids = np.asarray(indices)
         if (ids.ndim != 1 or not ids.size or ids.dtype.kind not in "iu"
                 or type(source_blocks) is not int or type(block_floats) is not int
@@ -36,19 +38,19 @@ class GatherReducePlan(native.Plan, AbstractContextManager):
                 or (code_budget is not None and (type(code_budget) is not int or code_budget < 0))):
             raise ValueError("invalid gather geometry, indices or reuse")
         ids = ids.astype(np.uint32, copy=True)
-        size = 48 + 76 * ids.size
+        size = gather_image_bytes(ids.size)
         spec = SjGatherPlanSpec(
             op_digest=digest_json(("fp32-fma8-v1", source_blocks, block_floats)),
             pattern_digest=hashlib.sha256(ids.tobytes()).hexdigest(),
             max_code_bytes=size, min_reuse_tokens=min_reuse_tokens, emitted_code_bytes=size,
             source_blocks=source_blocks, block_bytes=4 * block_floats,
-            contention_class=contention_class)
+            contention_class=contention_class, l1i_bytes=l1i_bytes)
         spec.to_dict()
         try:
             validate_sj_gather_plan_spec(spec, l1i_bytes=l1i_bytes,
-                                         expected_reuse_tokens=expected_reuse)
-            if (2 * size * cyclic_layers > l1i_bytes or block_floats != 32
-                    or (code_budget is not None and size > code_budget)):
+                                         expected_reuse_tokens=expected_reuse, cyclic_layers=cyclic_layers,
+                                         other_code_bytes=other_code_bytes)
+            if code_budget is not None and size > code_budget:
                 raise ValueError("unsupported width or cyclic code budget exceeded")
             eligible = True
         except ValueError:

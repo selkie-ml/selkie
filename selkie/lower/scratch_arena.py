@@ -222,7 +222,7 @@ class ScratchArenaPlanner:
                 plan.bucket_m, slots, epochs, plan.kernels, rcb_slot=ids[plan.rcb_slot],
                 out_slot=ids[plan.out_slot], ltw_slab_slot=ids[plan.ltw_slab_slot],
                 physical=plan.physical, force_direct=all(s.kind != "icb" for s in plan.segments),
-                **opts)
+                cache_policy=plan.cache_policy, **opts)
             require(_barriers(result) <= _barriers(plan) + max_extra_barriers, "barrier budget exceeded")
             _check_relocation(plan, result, terms, bindings)
             return ArenaResult(result, bindings, before, after, lower, True, "compacted")

@@ -6,6 +6,8 @@ import math
 from statistics import median
 from typing import Literal, Sequence
 
+from ..target import cuda_conditional_graph_supported
+from ..representation_contracts import ControlCarrier
 from ..learn_math import check_digest, digest_json
 from ..runtime.learn_contracts import ComparisonRequest, EState, MatchedBlock, SafetyProof
 from . import counter_guided
@@ -376,6 +378,7 @@ def verify_learning_rewrite(before_report, after_report, proposal, hw_or_profile
                             alpha_lifetime: float = ALPHA_LIFETIME_DEFAULT,
                             require_zero_ulp: bool = True, max_kl_mbpb: float | None = None,
                             allow_neutral_timing_for_spill_cleanup: bool = False,
+                            control_carrier=None, driver_cuda_version=None,
                             **verification_options) -> VerificationOutcome:
     base = counter_guided.verify_and_accept_rewrite(
         before_report, after_report, proposal, hw_or_profile,
@@ -383,6 +386,9 @@ def verify_learning_rewrite(before_report, after_report, proposal, hw_or_profile
         teardown_ok=getattr(proof, "wipe_ok", False), require_zero_ulp=require_zero_ulp,
         allow_neutral_timing_for_spill_cleanup=False, **verification_options)
     reasons = list(base.rejection_reasons)
+    if control_carrier == ControlCarrier.COND_GRAPH and not cuda_conditional_graph_supported(
+            hw_or_profile, driver_cuda_version=driver_cuda_version):
+        reasons.append("conditional_graph_unavailable")
     if base.accepted and not base.speedup_pct > 0:
         reasons.append("whole_graph_speedup")
     if not evaluate_safety_proof(proof, require_zero_ulp=require_zero_ulp, max_kl_mbpb=max_kl_mbpb)[0]:

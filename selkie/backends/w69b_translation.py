@@ -18,7 +18,8 @@ from selkie.representation_contracts import (
 )
 from selkie.runtime.w69b_cache import cache_geometry_detailed
 from selkie.runtime.w69b_translation_model import (
-    detect_walker_knee, seal_translation, stream_protection, unseal_translation,
+    TRANSLATION_TTL_NS, detect_walker_knee, preserves_coverage, seal_translation,
+    stream_protection, translation_coverage, unseal_translation,
 )
 
 
@@ -117,8 +118,26 @@ def _geometry(lib):
                         ("effective estimate" if k in sizes else "unknown") for k in sorted(missing))
 
 
+def _walker_reference(deltas, steps):
+    """Estimate the reference miss fraction and incremental ns per walk.
+
+    Require two resolved TLB transitions and a positive paired latency
+    difference at the actual 2048-page sweep size. A raw chain time includes
+    data service and cannot serve as a translation measurement.
+    """
+    if len(steps) < 2 or steps[1] >= 2048:
+        return None, None
+    excess = median(row[-1] - row[0] for row in deltas)
+    if excess <= 1:
+        return None, None
+    miss_frac = 1 - steps[1] / 2048
+    return miss_frac, excess / miss_frac
+
+
 class _NativeCPU:
-    def __init__(self, clock_ns=time.monotonic_ns):
+    def __init__(self, clock_ns=time.monotonic_ns, *, pressure_fits=None):
+        # Only independently fitted curves matching this exact probe cell.
+        self.pressure_fits = dict(pressure_fits or {})
         self.clock_ns = clock_ns
         self.lib = build_native_probe()
         self.sizes, self.notes = _geometry(self.lib)
@@ -147,52 +166,30 @@ class _NativeCPU:
         steps = [16 << (i-1) for i in range(1, 8)
                  if sum(row[i]-row[i-1] > 1 for row in deltas) >= 2]
         geometry = dict(stride_bytes=self.page, span_bytes=2048*self.page)
+        miss_frac_ref, service_ns = _walker_reference(deltas, steps)
         knees = []
         for axis in ("mlp", "threads"):
             times = tuple(getattr(out, axis))
             if min(times) > 0:
                 knees.append(detect_walker_knee((1, 2, 4, 8)[:len(times)], times, axis=axis,
-                                                **geometry))
+                                                miss_frac_ref=miss_frac_ref, service_ns=service_ns, **geometry))
         trials = [(s.solo, s.normal.measurements(), s.hinted.measurements()) for s in out.samples]
         solo, ordinary, streaming = zip(*trials)
         normal, nb, normal_ok = zip(*ordinary)
         hinted, hb, hinted_ok = zip(*streaming)
+        hint = "ldnp" if self.arm else "none"
+        fit = self.pressure_fits.get((key_digest, hint, self.page, 2048*self.page, 4 << 20))
         cell = stream_protection(solo, normal, hinted, normal_gbs=nb, hinted_gbs=hb,
-                                 overlap_ok=all(normal_ok+hinted_ok), hint="ldnp" if self.arm else "none",
+                                 overlap_ok=all(normal_ok+hinted_ok), hint=hint, pressure_fit_eta=fit,
                                  stream_bytes=4 << 20, **geometry)
-        evidence = digest_json([deltas, list(out.mlp), list(out.threads), trials])
+        evidence = digest_json([deltas, list(out.mlp), list(out.threads), trials, fit])
         return TranslationHierarchy(
             key_digest=key_digest, engine="cpu", source="live", page_bytes=self.page,
             os_page_bytes=self.page, supports_arm_ldnp=self.arm, walker_knees=tuple(knees),
-            tlb_l1_entries=steps[0] if steps else None,
+            walk_miss_ns=service_ns, tlb_l1_entries=steps[0] if steps else None,
             tlb_l2_entries=steps[1] if len(steps) > 1 else None,
             stream_protection=(cell,), evidence_digest=evidence, rejected=self.notes,
             **{k: self.sizes.get(k) for k in ("l1i_bytes", "l1d_bytes", "l2_bytes")})
-
-
-def _coverage(record):
-    """Identify usable measurement channels independently of the cache key."""
-    channels = {field for field in ("l1i_bytes", "l1d_bytes", "l2_bytes", "tlb_l1_entries",
-                                    "tlb_l2_entries", "walk_hit_ns", "walk_miss_ns")
-                if getattr(record, field)}
-    for k in record.walker_knees:
-        if min(k.per_chain_ns) <= 0 or len(k.levels) < 2:
-            continue
-        regime = (k.axis, k.mode, k.stride_bytes, k.span_bytes, k.active_lanes)
-        channels.add(("sweep", regime))
-        if k.capacity_walks_per_ns and k.service_ns:
-            channels.add(("capacity", regime))
-        if k.cliff_detected:
-            channels.add(("cliff", regime))
-    for s in record.stream_protection:
-        if s.overlap_ok and s.repeats >= 5 and min(s.solo_ns, s.normal_ns, s.hinted_ns) > 0:
-            regime = (s.hint, s.direction, s.stride_bytes, s.span_bytes, s.stream_bytes)
-            channels.add(("stream", regime))
-            if s.bw_matched:
-                channels.add(("matched", regime))
-            if s.eta_nt is not None:
-                channels.add(("fit", regime))
-    return channels
 
 
 def _read(path, key=None):
@@ -205,8 +202,7 @@ def _read(path, key=None):
         if len(raw) > 65536:
             return None
         obj, record = unseal_translation(raw.decode("ascii"), key)
-        if _coverage(record):
-            return obj, record
+        return obj, record
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         pass
     return None
@@ -226,8 +222,7 @@ def _publish(path, record, ttl_ns, clock, end):
             if (incumbent.key_digest == record.key_digest
                     and obj["created_ns"] <= created < obj["expires_ns"]):
                 return incumbent if clock() < end else None
-            if ((incumbent.source == "live" and record.source != "live")
-                    or not _coverage(incumbent) <= _coverage(record)):
+            if obj["physical_generation"] or not preserves_coverage(incumbent, record):
                 return None
         generation = old[0]["generation"]+1 if old else 1
         if generation >= 2**64 or created+ttl_ns >= 2**64:
@@ -254,7 +249,7 @@ def _publish(path, record, ttl_ns, clock, end):
 
 def probe_translation_hierarchy(key_digest: str, *, backend: TranslationProbeBackend | None,
                                 deadline_ns: int, clock_ns=time.monotonic_ns, cache_only=False,
-                                cache_dir=None, ttl_ns=86_400_000_000_000,
+                                cache_dir=None, ttl_ns=TRANSLATION_TTL_NS,
                                 max_wall_ns=49_000_000) -> TranslationHierarchy | None:
     start = clock_ns()
     end = min(deadline_ns, start+max_wall_ns, start+int(PROBE_MAX_BUDGET_MS*1e6))
@@ -262,7 +257,24 @@ def probe_translation_hierarchy(key_digest: str, *, backend: TranslationProbeBac
             or type(ttl_ns) is not int or ttl_ns <= 0):
         return None
     path = Path(cache_dir, "translation.v1.json") if cache_dir is not None else None
+    if path and (path.parent / "physical.v2.json").exists():
+        # An explicit path into a learning namespace must use the same locks,
+        # generation checks and publication as an attached session provider.
+        if path.parent.name != key_digest:
+            return None
+        from selkie.runtime.learn_registry import attach_translation_sidecar
+        from selkie.runtime.learn_store import LearnStore
+        try:
+            with LearnStore.open_physical(key_digest, root=path.parent.parent, readonly=cache_only,
+                                          deadline_ns=end) as store:
+                provider = SidecarTranslationProbeProvider(backend=backend, clock_ns=clock_ns, ttl_ns=ttl_ns)
+                return attach_translation_sidecar(store, key_digest=key_digest, deadline_ns=end,
+                                                  cache_only=cache_only, provider=provider)
+        except (ValueError, OSError):
+            return None
     cached = path and _read(path, key_digest)
+    if cached and cached[0]["physical_generation"]:
+        return None
     if cached and cached[0]["created_ns"] <= time.time_ns() < cached[0]["expires_ns"]:
         return cached[1] if clock_ns() < end else None
     if cache_only or backend is None or clock_ns()+6_000_000 >= end:
@@ -276,7 +288,7 @@ def probe_translation_hierarchy(key_digest: str, *, backend: TranslationProbeBac
                 or record.source == "unknown" or not record.evidence_digest):
             return None
         validate_translation_hierarchy(record)
-        if not _coverage(record):
+        if not translation_coverage(record):
             return None
         record = replace(record, probe_budget_ms=(end-start)/1e6)
         if path:
@@ -290,14 +302,16 @@ def probe_translation_hierarchy(key_digest: str, *, backend: TranslationProbeBac
 
 class SidecarTranslationProbeProvider:
     """One caller-owned cache directory per identity and mapping regime."""
-    def __init__(self, cache_dir, *, backend=None, clock_ns=time.monotonic_ns,
-                 ttl_ns=86_400_000_000_000):
+    def __init__(self, cache_dir=None, *, backend=None, clock_ns=time.monotonic_ns,
+                 ttl_ns=TRANSLATION_TTL_NS):
         self.cache_dir, self.backend = cache_dir, backend
         self.clock_ns, self.ttl_ns = clock_ns, ttl_ns
 
-    def prepare(self):
+    def prepare(self, *, pressure_fits=None):
         if self.backend is None:
-            self.backend = _NativeCPU(self.clock_ns)
+            self.backend = _NativeCPU(self.clock_ns, pressure_fits=pressure_fits)
+        elif pressure_fits is not None:
+            raise ValueError("pressure fits must be supplied at preparation")
         return self
 
     def probe_translation(self, key_digest: str, *, deadline_ns: int,

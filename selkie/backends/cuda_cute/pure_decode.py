@@ -342,7 +342,8 @@ def _projection_sources(pair_packed, profile="p3"):
 
 
 def source(bf16, pair_packed=False, profile=DEFAULT_PROFILE, *, cache_policy: str = "default"):
-    stream = check_policy(cache_policy) != "default"
+    cache_policy = check_policy(cache_policy)
+    stream = cache_policy != "default"
     config = profile_config(profile)
     kernels = (code for _, code in _projection_sources(pair_packed, profile))
     flags = (f"#define IS_BF16 {int(bf16)}\n#define B4_H2W_OPT {int(config.b4_h2w_opt)}\n"
@@ -388,7 +389,8 @@ def tc_gqa_source(bf16, *, cache_policy: str = "default"):
         f"using B = {'__nv_bfloat16' if bf16 else '__half'};\n"
         "struct SoftmaxPart { float num[128], peak, mass, pad[2]; };\n"
     )
-    stream = check_policy(cache_policy) != "default"
+    cache_policy = check_policy(cache_policy)
+    stream = cache_policy != "default"
     return header + (KV_HELPERS if stream else "") + _tc_gqa(stream)
 
 

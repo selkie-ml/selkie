@@ -17,11 +17,12 @@ import numpy as np
 from ...weight_residency import (
     QuantizedResidencyPlanner, WeightResidencyCandidate, WeightUse, direct_packed,
 )
-from .graph_runner import LiveHipGraphDriver, capture_guarded_loop
+from .graph_runner import LiveHipGraphDriver, capture_guarded_loop, validate_q4_arguments
 from .kernels import CODECS, selections
 
 try:
-    from ...representation_contracts import Q4LaunchV1, digest_json
+    from ...representation_contracts import (Q4LaunchV1, canonical_q4_launch, digest_json,
+                                              moe_group_workspace_bytes, q4_binding_digest, q4_default_hint, Q4_TILES)
 except ModuleNotFoundError as error:
     # The frozen standalone Wave 66 archive omits Wave 69 wire contracts.
     if error.name != "selkie.representation_contracts":
@@ -453,6 +454,8 @@ MI300X_CUS = 304
 
 
 def _tile(m, n):
+    if Q4LaunchV1 is not None:
+        return Q4_TILES[q4_default_hint(m, n)]
     if m <= 16:
         return 16, 16 if n <= 4096 else 32
     if m >= 128 and n >= 128:
@@ -467,8 +470,8 @@ def q4_decode_unsplit_blocks(m, n):
 
 def build_q4_launch(op, kernel, m, n, k, *, variant, model_dim, m4_splits=None,
                     experts=0, expert_projection=False, split_moe_o=False,
-                    m4_mode=None, m4_stream=None):
-    """Workspace here is FP32 split partials. Routing and residency own separate arenas."""
+                    m4_mode=None, m4_stream=None, top=1, bindings_digest=None):
+    """Resolve the incumbent dispatch before creating its canonical launch receipt."""
     split, hint = 1, 0
     grouped = kernel == "moe_bf16_grouped"
     if op.startswith("decode.") and variant == 2 and n == model_dim:
@@ -482,6 +485,16 @@ def build_q4_launch(op, kernel, m, n, k, *, variant, model_dim, m4_splits=None,
             kernel = "q4_g64_mfma_split"
             split = 8 if k >= 8192 and k % 512 == 0 else 4
             hint = 32 if m <= 16 else 6432
+    if Q4LaunchV1 is not None and kernel in ("q4_g64_mfma_gemm", "q4_g64_mfma_split",
+                                                "moe_bf16_decode", "moe_bf16_grouped"):
+        expert = kernel.startswith("moe_")
+        if expert and (not experts or not 1 <= top <= min(8, experts)):
+            raise ValueError("invalid routing dimensions")
+        if bindings_digest is None:
+            bindings_digest = q4_binding_digest(op, variant=variant, top=top if expert else 1)
+        return canonical_q4_launch(m=m*top if expert else m, n=n, k=k, tile_hint=hint, split_k=split,
+                                   expert_count=experts if expert else 0, grouped=grouped,
+                                   bindings_digest=bindings_digest)
     if "mfma" in kernel:
         bm, bn = _tile(m, n)
         if hint or kernel.endswith("_dual"):
@@ -513,19 +526,12 @@ def build_q4_launch(op, kernel, m, n, k, *, variant, model_dim, m4_splits=None,
     return launch
 
 
-def moe_group_workspace_bytes(routes: int, experts: int) -> int:
-    """16-byte aligned scratch size for batch-global grouped MoE routing & tiles."""
-    if routes < 1 or experts < 1 or experts > 128:
-        raise ValueError("invalid MoE grouping shape")
-    max_tiles = min(routes, experts + 1 + routes // 16)
-    total_ints = (
-        ((experts + 1 + 3) & ~3)
-        + ((experts + 2 + 3) & ~3)
-        + ((routes + 3) & ~3)
-        + 4
-        + max_tiles * 4
-    )
-    return total_ints * 4
+if Q4LaunchV1 is None:  # Frozen Wave 66 archive
+    def moe_group_workspace_bytes(routes, experts):
+        if routes < 1 or not 1 <= experts <= 128:
+            raise ValueError("invalid MoE grouping shape")
+        tiles = min(routes, experts + 1 + routes // 16)
+        return 4 * (sum((n+3) & ~3 for n in (experts+1, experts+2, routes)) + 4 + 4*tiles)
 
 
 class Session:
@@ -628,7 +634,7 @@ class Session:
             self.gate, self.up = (alloc(2 * rows * c.f) for _ in range(2))
         self._planned_variant = weights.variant
         self.residency_plan, self._dispatch = self._plan_residency()
-        self.q4_partial_bytes = max((launch.workspace_bytes for launch in self.q4_launches.values()), default=0)
+        self.q4_partial_bytes = max((launch.workspace_bytes for launch in self.q4_launches.values() if launch.split_k > 1), default=0)
         self.q4_partial = alloc(self.q4_partial_bytes) if self.q4_partial_bytes else None
         self.expanded_bytes = self.residency_plan.workspace_bytes
         self.expanded = alloc(self.expanded_bytes) if self.expanded_bytes else None
@@ -662,7 +668,7 @@ class Session:
                 key, kernel, m, matrix.n, matrix.k, variant=self.w.variant,
                 model_dim=self.w.shape.d, m4_splits=self.m4_splits,
                 experts=self.w.shape.experts, expert_projection=expert, split_moe_o=self.split_moe_o,
-                m4_mode=self.m4_mode, m4_stream=self.m4_stream)
+                m4_mode=self.m4_mode, m4_stream=self.m4_stream, top=self.w.shape.top if expert else 1)
             return launches[key].kernel_key
 
         def add(phase, name, matrix, m, fused=None):
@@ -682,10 +688,11 @@ class Session:
             force_vec = not fused and not mfma and self.w.variant == 2 and m >= 16
             if force_vec:
                 kernel = "q4_g64_2col"
-            kernel = describe(key, kernel, m, matrix)
+            if k % 64 == 0:
+                kernel = describe(key, kernel, m, matrix)
             tile = (16 if m <= 16 else 64) if mfma else 1
             options = []
-            if fused or mfma or force_vec or m < 64:
+            if k % 64 == 0 and (fused or mfma or force_vec or m < 64):
                 options.append(direct_packed(kernel, tile_m=tile, **storage))
             if not fused:
                 keys[phase == "prefill", id(matrix), m, n, k, phase == "logits"] = key
@@ -745,12 +752,15 @@ class Session:
         if meta and not expand:
             ptrs = [x, w, meta, None, y, residual]
             if launch.kernel_key in ("q4_g64_mfma_gemm", "q4_g64_mfma_split"):
-                dims = [rows, n, k, 2, *flags, launch.tile_hint]
+                # Preserve the native auto-selector for incumbent unsplit launches.
+                dims = [rows, n, k, 2, *flags, launch.tile_hint if launch.split_k > 1 else 0]
             if launch.split_k > 1:
                 if not self.q4_partial or not 0 < launch.workspace_bytes <= self.q4_partial_bytes:
                     raise ValueError("missing or undersized planned split workspace")
                 ptrs.append(self.q4_partial)
                 dims.append(launch.split_k)
+            if Q4LaunchV1 is not None and launch.kernel_key in ("q4_g64_mfma_gemm", "q4_g64_mfma_split"):
+                validate_q4_arguments(launch, ptrs, dims, workspace_bytes=self.q4_partial_bytes)
             self.op(launch.kernel_key, ptrs, dims)
         else:
             if meta:
@@ -880,7 +890,11 @@ class Session:
                 if self.w.q4 and self.q4_launches[scope+"gate"].grouped:
                     moe_ptrs.append(self.moe_work)
                     moe_dims = [m, c.experts, c.top, c.d, c.f, 2, self.moe_work_bytes]
-                    self.op(self.q4_launches[scope+"gate"].kernel_key, moe_ptrs, moe_dims)
+                    launch = self.q4_launches[scope+"gate"]
+                    if Q4LaunchV1 is not None:
+                        validate_q4_arguments(launch, moe_ptrs, moe_dims, workspace_bytes=self.moe_work_bytes,
+                                              op=scope+"gate", variant=self.w.variant, batch=m, top=c.top)
+                    self.op(launch.kernel_key, moe_ptrs, moe_dims)
                 else:
                     kernel = self.q4_launches[scope+"gate"].kernel_key if self.w.q4 else "moe_bf16_decode"
                     self.op(kernel, moe_ptrs, moe_dims)

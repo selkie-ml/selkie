@@ -12,11 +12,13 @@ import secrets
 import stat
 import time
 
-from ..learn_math import (Evidence, canonical_json, check_digest, evidence_from_dict,
+from ..learn_math import (Evidence, canonical_json, check_digest, digest_json, evidence_from_dict,
                           evidence_to_dict, merge)
 from ..target import LearnKey
-from ..representation_contracts import (TRANSLATION_SIDECAR_SCHEMA, TranslationHierarchy,
-                                         validate_translation_hierarchy)
+from ..representation_contracts import TranslationHierarchy, validate_translation_hierarchy
+from .w69b_translation_model import (
+    TRANSLATION_TTL_NS, preserves_coverage, seal_translation, unseal_translation,
+)
 from .learn_contracts import (CHANNEL_FIELDS, Control, LifetimeLedger, PhysicalCache, REASON_CODES,
                               channel_digest, channel_freshness, physical_regime_digest)
 
@@ -26,7 +28,6 @@ _EVIDENCE = "evidence.v1.json"
 _PHYSICAL = "physical.v2.json"
 _TRANSLATION = "translation.v1.json"
 _SCHEMAS = {_EVIDENCE: ("selkie.learn.evidence.v1", "CORRUPT_EVIDENCE"),
-            _TRANSLATION: (TRANSLATION_SIDECAR_SCHEMA, "CORRUPT_EVIDENCE"),
             _CONTROL: ("selkie.learn.control.v1", "CORRUPT_CONTROL"),
             _PHYSICAL: ("selkie.learn.physical_cache.v2", "CORRUPT_PHYSICAL")}
 _LEDGER = "lifetime.json"
@@ -362,32 +363,77 @@ class LearnStore:
                     os.fsync(parent)
             raise
 
-    def _translation(self, data):
-        hierarchy = TranslationHierarchy.from_dict(data)
-        validate_translation_hierarchy(hierarchy)
-        if hierarchy.key_digest != self._digest:
-            raise ValueError("translation namespace mismatch")
-        return hierarchy
-
-    def read_translation_sidecar(self, *, deadline_ns=None) -> TranslationHierarchy | None:
-        with self._transaction(deadline_ns=deadline_ns) as (_, parent):
-            if not self._admitted(parent):
-                return None
-            return self._record(parent, _TRANSLATION, self._translation)
-
-    def _admitted(self, parent):
+    def _admitted(self, parent, expected_generation):
         cache = self._record(parent, _PHYSICAL, self._physical)
         if not cache or not cache.current or not cache.current.fit.channels:
-            return False
+            return None
         validate_publication(None, cache.current)
-        return True
+        if all(state == "expired" for state in channel_freshness(cache.current).values()):
+            return None
+        if expected_generation is not None and cache.current.generation != expected_generation:
+            return None
+        return cache.current
 
-    def write_translation_sidecar(self, hierarchy: TranslationHierarchy, *, deadline_ns=None):
+    def _physical_fit_digest(self, physical) -> str:
+        return digest_json(physical.fit.to_dict())
+
+    def _translation(self, parent, physical):
+        try:
+            raw = _read(parent, _TRANSLATION, 65536)
+            if raw:
+                obj, record = unseal_translation(raw.decode("ascii"), self._digest)
+                if (obj["physical_generation"] == physical.generation
+                        and obj["physical_regime"] == physical.fit.regime_digest
+                        and obj["physical_fit_digest"] == self._physical_fit_digest(physical)):
+                    return obj, record
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+            pass  # Optional, independently refreshable evidence.
+        return None
+
+    def translation_snapshot(self, *, deadline_ns=None, expected_generation=None):
+        """Read admission and evidence under one lock. Recheck generation at publication."""
+        with self._transaction(deadline_ns=deadline_ns) as (_, parent):
+            physical = self._admitted(parent, expected_generation)
+            if not physical:
+                return None, None
+            old = self._translation(parent, physical)
+            if old and old[0]["created_ns"] <= time.time_ns() < old[0]["expires_ns"]:
+                return physical.generation, old[1]
+            return physical.generation, None
+
+    def read_translation_sidecar(self, *, deadline_ns=None, expected_generation=None) -> TranslationHierarchy | None:
+        return self.translation_snapshot(deadline_ns=deadline_ns, expected_generation=expected_generation)[1]
+
+    def write_translation_sidecar(self, hierarchy: TranslationHierarchy, *, deadline_ns=None,
+                                  expected_generation=None, ttl_ns=TRANSLATION_TTL_NS):
         validate_translation_hierarchy(hierarchy)
         with self._transaction(write=True, deadline_ns=deadline_ns) as (_, parent):
-            if not self._admitted(parent):
+            physical = self._admitted(parent, expected_generation)
+            if not physical:
                 raise ValueError("translation requires physical admission")
-            _publish(parent, _TRANSLATION, hierarchy.to_dict(), self._translation)
+            if hierarchy.key_digest != self._digest or type(ttl_ns) is not int or ttl_ns <= 0:
+                raise ValueError("invalid translation namespace or lifetime")
+            old = self._translation(parent, physical)
+            now = time.time_ns()
+            if old:
+                obj, incumbent = old
+                if obj["created_ns"] <= now < obj["expires_ns"]:
+                    return incumbent
+                if not preserves_coverage(incumbent, hierarchy):
+                    return None
+            payload = seal_translation(hierarchy, generation=old[0]["generation"]+1 if old else 1,
+                                       created_ns=now, expires_ns=now+ttl_ns,
+                                       physical_generation=physical.generation,
+                                       physical_regime=physical.fit.regime_digest,
+                                       physical_fit_digest=self._physical_fit_digest(physical))
+
+            def validate(data):
+                unseal_translation(canonical_json(data), self._digest)
+                if deadline_ns is not None and time.monotonic_ns() >= deadline_ns:
+                    raise TimeoutError("translation publication deadline")
+
+            _publish(parent, _TRANSLATION, json.loads(payload), validate, 65536)
+            return hierarchy
 
     def _physical(self, data):
         for name in ("current", "previous"):

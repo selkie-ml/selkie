@@ -382,9 +382,7 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
 def build_opt_in_loop(loop, *, enabled=False, arch, profile, kernel_bindings, cuda_version=None, **bounds):
     """Explicit Phase A hook. Absent confirmed capability keeps the host serving loop."""
     from .graph_runner import build_cuda_loop_plan, supports_cuda_conditional_graph
-    confirmed = (cuda_version is not None or getattr(profile, "cuda_version", None) is not None
-                 or getattr(profile, "supports_conditional_graph", None) is True)
-    if not enabled or not confirmed or not supports_cuda_conditional_graph(arch, profile, cuda_version):
+    if not enabled or profile is None or not supports_cuda_conditional_graph(arch, profile, cuda_version):
         return None
     return build_cuda_loop_plan(loop, arch=arch, profile=profile, kernel_bindings=kernel_bindings,
                                 cuda_version=cuda_version, **bounds)

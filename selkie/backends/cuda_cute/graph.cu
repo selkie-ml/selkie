@@ -173,34 +173,37 @@ extern "C" __global__ void selkie_loop_control(cudaGraphConditionalHandle handle
         const unsigned *seed, LoopState *state, LoopConfig config, uint32_t reset,
         unsigned *journal, size_t journal_words, LoopState *result) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const uint64_t pos = uint64_t(seed[0]) | (uint64_t(seed[1]) << 32);
+        const uint32_t available = pos < seed[14] ? uint32_t(seed[14] - pos) : 0;
+        const uint32_t context = config.context_left < available ? config.context_left : available;
         if (reset) {
             *state = {};
             for (size_t j = 0; j < journal_words; ++j) journal[j] = 0;
             if (journal_words < 4 || !seed[6] || seed[6] > seed[7] || seed[7] > 8)
                 state->status = 1;
-        } else if (!state->status) {
+        } else if (!state->status && !state->done) {
             const StepOutcome step{journal[0], journal[1], journal[2], journal[3]};
             journal[0] = journal[1] = journal[2] = journal[3] = 0;
-            if (state->iter >= config.max_iters) state->status = 2;
-            else ++state->iter;
-            if (!state->status) {
-                if (step.status) {
-                    state->status = step.status;
-                } else if (step.committed_delta > UINT32_MAX - state->committed ||
-                           step.emitted_delta > UINT32_MAX - state->emitted) {
-                    state->status = 2;
-                } else {
-                    state->committed += step.committed_delta;
-                    state->emitted += step.emitted_delta;
-                }
-                if (step.done) state->done = 1;
+            // Validate the entire transaction before publishing either counter.
+            if (step.status) {
+                state->status = step.status;
+            } else if (state->iter >= config.max_iters || state->iter >= config.requested ||
+                       state->committed >= context || state->emitted >= config.output_left ||
+                       step.committed_delta > context - state->committed ||
+                       step.emitted_delta > config.output_left - state->emitted) {
+                state->status = 2;
+            } else if (step.done > 1 || (!step.done && !step.committed_delta && !step.emitted_delta)) {
+                state->status = 3;
+            } else {
+                ++state->iter;
+                state->committed += step.committed_delta;
+                state->emitted += step.emitted_delta;
+                state->done = step.done;
             }
         }
-        uint64_t pos = uint64_t(seed[0]) | (uint64_t(seed[1]) << 32);
         bool again = !state->done && !state->status && state->iter < config.requested &&
-            state->iter < config.max_iters && state->committed < config.context_left &&
-            state->emitted < config.output_left && pos < seed[14] &&
-            state->committed < seed[14] - pos;
+            state->iter < config.max_iters && state->committed < context &&
+            state->emitted < config.output_left;
         state->done = !again;
         *result = *state;
         cudaGraphSetConditional(handle, again ? 1u : 0u);

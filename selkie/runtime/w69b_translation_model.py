@@ -13,12 +13,51 @@ from selkie.representation_contracts import (
 from selkie.target import directional_memory_us
 
 
+def translation_coverage(record):
+    """Identify usable measurement channels independently of the cache key."""
+    channels = {field for field in ("l1i_bytes", "l1d_bytes", "l2_bytes", "tlb_l1_entries",
+                                    "tlb_l2_entries", "walk_hit_ns", "walk_miss_ns")
+                if getattr(record, field)}
+    for k in record.walker_knees:
+        if min(k.per_chain_ns) <= 0 or len(k.levels) < 2:
+            continue
+        regime = (k.axis, k.mode, k.stride_bytes, k.span_bytes, k.active_lanes)
+        channels.add(("sweep", regime))
+        if k.capacity_walks_per_ns and k.service_ns:
+            channels.add(("capacity", regime))
+        if k.cliff_detected:
+            channels.add(("cliff", regime))
+    for s in record.stream_protection:
+        if s.overlap_ok and s.repeats >= 5 and min(s.solo_ns, s.normal_ns, s.hinted_ns) > 0:
+            regime = (s.hint, s.direction, s.stride_bytes, s.span_bytes, s.stream_bytes)
+            channels.add(("stream", regime))
+            if s.bw_matched:
+                channels.add(("matched", regime))
+            if s.eta_nt is not None:
+                channels.add(("fit", regime))
+    return channels
+
+
+TRANSLATION_TTL_NS = 86_400_000_000_000
+
+
+def preserves_coverage(incumbent, candidate):
+    return ((incumbent.source != "live" or candidate.source == "live")
+            and translation_coverage(incumbent) <= translation_coverage(candidate))
+
+
 _FIELDS = {"schema", "key_digest", "generation", "created_ns", "expires_ns", "record",
-           "evidence_digest", "payload_sha256"}
+           "evidence_digest", "physical_generation", "physical_regime", "physical_fit_digest",
+           "payload_sha256"}
 
 
-def seal_translation(record, *, generation, created_ns, expires_ns):
+def seal_translation(record, *, generation, created_ns, expires_ns,
+                     physical_generation=0, physical_regime="", physical_fit_digest=""):
+    if not translation_coverage(record) or not record.evidence_digest or record.source == "unknown":
+        raise ValueError("missing translation evidence")
     obj = dict(schema=TRANSLATION_SIDECAR_SCHEMA, key_digest=record.key_digest,
+               physical_generation=physical_generation, physical_regime=physical_regime,
+               physical_fit_digest=physical_fit_digest,
                generation=generation, created_ns=created_ns, expires_ns=expires_ns,
                record=record.to_dict(), evidence_digest=record.evidence_digest)
     return canonical_json(dict(obj, payload_sha256=digest_json(obj)))
@@ -34,13 +73,19 @@ def unseal_translation(text, key):
     if key is None:
         key = obj["key_digest"]
     if (obj["schema"] != TRANSLATION_SIDECAR_SCHEMA or obj["key_digest"] != key
+            or type(obj["physical_generation"]) is not int or not 0 <= obj["physical_generation"] < 2**64
+            or type(obj["physical_regime"]) is not str
+            or type(obj["physical_fit_digest"]) is not str
+            or bool(obj["physical_generation"]) != bool(obj["physical_regime"])
+            or bool(obj["physical_generation"]) != bool(obj["physical_fit_digest"])
             or not key or checksum != digest_json(obj)
             or any(type(obj[k]) is not int or not 0 < obj[k] < 2**64
                    for k in ("generation", "created_ns", "expires_ns"))
             or obj["created_ns"] >= obj["expires_ns"]):
         raise ValueError("invalid translation identity, digest or lifetime")
     record = TranslationHierarchy.from_dict(obj["record"])
-    if (record.key_digest != key or record.source == "unknown" or not record.evidence_digest
+    if (not translation_coverage(record) or record.key_digest != key
+            or record.source == "unknown" or not record.evidence_digest
             or record.evidence_digest != obj["evidence_digest"]):
         raise ValueError("unverified translation evidence")
     return obj, record
@@ -257,11 +302,11 @@ def _supports(h, mode):
 
 
 def _same_geometry(h, d, cell):
-    return (h.page_bytes in (None, d.page_bytes) and d.stride_bytes == cell.stride_bytes
+    return (h.page_bytes == d.page_bytes and d.stride_bytes == cell.stride_bytes
             and d.span_bytes == cell.span_bytes)
 
 
-def _eta(h, d, direction, size):
+def stream_eta(h, d, direction, size):
     if not size or not _supports(h, d.hint):
         return 0.
     matches = [s for s in h.stream_protection if s.hint == d.hint and s.direction == direction
@@ -269,9 +314,10 @@ def _eta(h, d, direction, size):
     if len(matches) != 1:
         return 0.
     s = matches[0]
+    backend = s.backend.lower()
     if (s.repeats < 5 or not s.overlap_ok or not s.bw_matched or s.eviction_ns <= s.floor_ns
             or s.protection_ns <= 0
-            or s.backend.lower().startswith("metal")):
+            or backend and not (backend.startswith(h.engine) or h.engine == "cpu" and backend == "host_cpu")):
         return 0.
     return s.eta_nt or 0.
 
@@ -295,7 +341,7 @@ def _footprints(pairs):
             fetch += d.code_bytes + spill*(d.code_passes-1)
             code += d.code_bytes
         size = d.stream_read_bytes + d.stream_write_bytes
-        protected = sum(n*_eta(h, d, direction, n) for direction, n in
+        protected = sum(n*stream_eta(h, d, direction, n) for direction, n in
                         (("read", d.stream_read_bytes), ("write", d.stream_write_bytes)))
         u = size if d.stream_unique_bytes is None else min(size, d.stream_unique_bytes)
         pressure += (size-protected)*(u/size) if size else 0.
@@ -311,7 +357,7 @@ def _stream_mode(h, d):
     return hint if _supports(h, hint) else "normal"
 
 
-def _limits(h, d, backgrounds):
+def matching_knees(h, d, backgrounds=()):
     if ((d.axis == "threads" and h.engine != "cpu") or
             (d.axis in ("warps", "blocks") and h.engine not in ("cuda", "rocm", "metal"))):
         return []
@@ -324,6 +370,19 @@ def _limits(h, d, backgrounds):
         modes.add("solo")
     return [k for k in h.walker_knees if k.axis == d.axis and k.mode in modes
             and _supports(h, k.mode) and k.active_lanes == d.active_lanes and _same_geometry(h, d, k)]
+
+
+def walk_service_ns(h, hit, shares):
+    service = h.walk_hit_ns if h.walk_hit_ns is not None else h.walk_miss_ns or 0.
+    if shares and h.walk_miss_ns is not None:
+        service = hit*service + (1-hit)*h.walk_miss_ns
+    return service
+
+
+def miss_fractions(h, local, domain):
+    m2 = max(0., 1-h.tlb_l2_entries/max(1, domain)) if h.tlb_l2_entries else 0.
+    m1 = max(0., 1-h.tlb_l1_entries/max(1, local)) if h.tlb_l1_entries else m2
+    return m1, min(m1, m2)
 
 
 def price_translation(hierarchy: TranslationHierarchy, demands: tuple[TranslationDemand, ...], *,
@@ -363,10 +422,7 @@ def price_translation(hierarchy: TranslationHierarchy, demands: tuple[Translatio
     hit = min(1., cache_bytes/max(1., footprint)) if cache_hit_override is None else cache_hit_override
     pages = unique_pages(demands)
     domain_pages = max(pages, shared_tlb_pages or 0)
-    m2 = max(0., 1-h.tlb_l2_entries/max(1, domain_pages)) if h.tlb_l2_entries else 0.
-    service = h.walk_hit_ns if h.walk_hit_ns is not None else h.walk_miss_ns or 0.
-    if shares(h) and h.walk_miss_ns is not None:
-        service = hit*service + (1-hit)*h.walk_miss_ns
+    service = walk_service_ns(h, hit, shares(h))
     walks = hits = dep = m1_sum = m2_sum = refs = 0.
     capacity = cap = None
     seen = defaultdict(list)
@@ -378,8 +434,7 @@ def price_translation(hierarchy: TranslationHierarchy, demands: tuple[Translatio
         cold = _union(previous+list(runs))-_union(previous)
         previous.extend(runs)
         q = max(local, d.page_references)
-        m1 = max(0., 1-h.tlb_l1_entries/max(1, local)) if h.tlb_l1_entries else m2
-        miss = min(m1, m2)
+        m1, miss = miss_fractions(h, local, domain_pages)
         w = cold + (q-cold)*miss
         l2 = (q-cold)*(m1-miss)
         walks += w
@@ -388,7 +443,7 @@ def price_translation(hierarchy: TranslationHierarchy, demands: tuple[Translatio
         m2_sum += miss*q
         refs += q
         dep += (w*service + l2*l1_tlb_miss_ns)/(d.concurrency*d.active_lanes)
-        for k in _limits(h, d, backgrounds):
+        for k in matching_knees(h, d, backgrounds):
             if k.cliff_detected:
                 concurrency[k] += d.concurrency
                 cap = min(cap or k.safe_max_level, k.safe_max_level)

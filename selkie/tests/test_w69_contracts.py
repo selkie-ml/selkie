@@ -51,7 +51,7 @@ STREAM = c.StreamProtection("cs", "read", 4096, 2**25, 2**27, 10., 40., 9., 80.,
 HIER = c.TranslationHierarchy(key_digest="key", source="fixture", engine="cuda", page_bytes=4096,
                               tlb_l1_entries=256, tlb_l2_entries=1024, walker_knees=(KNEE,),
                               stream_protection=(STREAM,), probe_budget_ms=49.)
-SPEC = c.SjGatherPlanSpec("op", "pattern", 69856, 43)
+SPEC = c.SjGatherPlanSpec("op", "pattern", 69968, 160)
 
 
 def run(*args):
@@ -263,9 +263,10 @@ def test_stream_guard(updates):
 
 def test_gather_budget():
     validate = c.validate_sj_gather_plan_spec
-    validate(SPEC, l1i_bytes=196608, expected_reuse_tokens=43)
-    validate(replace(SPEC, max_code_bytes=98304, emitted_code_bytes=98304), l1i_bytes=196608)
-    validate(replace(SPEC, require_l1i_known=False))
+    validate(SPEC, l1i_bytes=196608, expected_reuse_tokens=160)
+    validate(replace(SPEC, max_code_bytes=98304, emitted_code_bytes=69968), l1i_bytes=196608)
+    with pytest.raises(ERROR):
+        validate(replace(SPEC, require_l1i_known=False))
     for size in (None, 0, 131072, 139711):
         with pytest.raises(ERROR):
             validate(SPEC, l1i_bytes=size)
@@ -274,7 +275,7 @@ def test_gather_budget():
         with pytest.raises(ERROR):
             validate(replace(SPEC, **updates), l1i_bytes=196608)
     with pytest.raises(ERROR):
-        validate(SPEC, l1i_bytes=196608, expected_reuse_tokens=42)
+        validate(SPEC, l1i_bytes=196608, expected_reuse_tokens=159)
 
 
 def test_ownership_manifest():

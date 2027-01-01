@@ -881,6 +881,8 @@ def _destination(out, count):
 
 
 def _nt(stream_policy):
+    from ...representation_contracts import resolve_cache_policy
+    stream_policy = resolve_cache_policy(stream_policy, "cpu")
     if stream_policy not in ("default", "stream_nt"):
         raise ValueError("unknown stream policy")
     return stream_policy == "stream_nt"

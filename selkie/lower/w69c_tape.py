@@ -1,16 +1,16 @@
 """External bounded programs. No changes to CoreIR or ExecutionPlan identity."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from selkie.ir import AccessMode
 from selkie.representation_contracts import (
-    ControlCarrier, ExecOffer, LayoutOffer, RepresentationDemand, RepresentationPlan,
+    ControlCarrier, resolve_cache_policy, valid_cta_tape, ExecOffer, LayoutOffer, RepresentationDemand, RepresentationPlan,
     TAPE_ABI_VERSION, TAPE_MAX_BYTES, TAPE_MAX_OPS, TAPE_OP_BYTES,
     TapeOp, TapeOpcode as Op, digest_json, f1b_tape_checksum, fnv1a_u32_words,
     pack_flat_tape, unpack_flat_tape, validate_representation_plan, validate_tape_program,
 )
 from .execution_ir import BarrierKind, LaunchNode, StorageClass
-from .execution_plan import ExecutionPlan, _plan_backing, verify_execution_plan
+from .execution_plan import ExecutionPlan, _plan_backing, verify_execution_plan, with_cache_policy
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +28,7 @@ class LoopPlan:
     # Entry i supplies predicate i+1, sampled after the indicated instruction.
     predicate_producers: tuple[int, ...] = ()
     abi: int = TAPE_ABI_VERSION
+    step_outcome_producer: str | None = None
 
     @property
     def fuel(self):
@@ -41,6 +42,8 @@ class DeviceLoopPlan:
     fingerprint: str
     tape_digest: str
     plan_digest: str
+    cache_policy: str = "default"
+    step_outcome: tuple[str, int] | None = None
 
 
 _FORWARD = {Op.JUMP, Op.SKIP_IF, Op.BR_TRUE, Op.EXIT_IF}
@@ -175,17 +178,56 @@ def verify_loop_plan(plan: LoopPlan, *, profile=None) -> None:
             incoming[target] = journal, prev_p & defined, prev_s & init_scratch
 
 
+def verify_step_outcome(plan):
+    """Prove one unconditional writer of the complete journal header per trip."""
+    ops = unpack_flat_tape(plan.tape, n_ops=plan.n_ops)
+    _check(plan.phases and plan.header_pc == 0 and plan.latch_pc == len(ops)-2
+           and all(op.code in _PHASES | {Op.NOOP, Op.BARRIER} for op in ops[:-2]),
+           "WHILE requires a fixed sequence of bound phases")
+    _check(plan.phases[0].slots[plan.journal_slot].nbytes >= 16, "undersized StepOutcome")
+    writers = []
+    for op in ops[:-2]:
+        if op.code not in _PHASES:
+            continue
+        phase = plan.phases[op.phase]
+        for epoch in phase.epochs:
+            for launch in epoch.ops:
+                for b in launch.bindings:
+                    if b.access == AccessMode.READ:
+                        continue
+                    if b.slot_id == plan.journal_slot:
+                        _check(b.access == AccessMode.WRITE and not b.byte_offset and not b.spans
+                               and (not b.nbytes or b.nbytes >= 16), "partial StepOutcome")
+                        writers.append((launch.op_id, b.arg_index))
+                    else:
+                        _check(phase.slots[b.slot_id].storage == StorageClass.SCRATCH_TEMP,
+                               "WHILE body cannot publish committed data before the latch")
+    _check(len(writers) == 1 and writers[0][0] == plan.step_outcome_producer,
+           "missing or ambiguous StepOutcome producer")
+    return writers[0]
+
+
 def lower_schedule_tape(plan: LoopPlan, *, profile=None,
                         representation=ControlCarrier.HOST_LOOP) -> DeviceLoopPlan:
     verify_loop_plan(plan, profile=profile)
+    policies = {p.cache_policy for p in plan.phases}
+    _check(len(policies) <= 1, "inconsistent phase cache policies")
+    policy = next(iter(policies), "default")
     if isinstance(representation, RepresentationPlan):
         validate_representation_plan(representation)
         _check(representation.regime.bindings_digest == plan.binding_digest, "binding mismatch")
         choice = representation.choices[representation.selected_index]
+        policy = resolve_cache_policy(choice.cache_policy, representation.backend)
+        phases = tuple(with_cache_policy(p, policy, backend=representation.backend, profile=profile)
+                       for p in plan.phases)
+        binding = (phases[0].plan_digest if len(phases) == 1
+                   else digest_json(tuple(p.plan_digest for p in phases))) if phases else plan.binding_digest
+        plan = replace(plan, phases=phases, binding_digest=binding)
         representation = choice.control_carrier
         if representation in (ControlCarrier.CTA_TAPE_GLOBAL, ControlCarrier.CTA_TAPE_CONST):
-            _check(choice.grid_ctas == 1, "CTA tape cannot synchronize a grid")
+            _check(valid_cta_tape(choice), "invalid CTA tape geometry")
     carrier = ControlCarrier(representation)
+    producer = verify_step_outcome(plan) if carrier == ControlCarrier.COND_GRAPH else None
     _check(carrier != ControlCarrier.COOP_TAPE, "unsupported cooperative tape")
     if carrier in (ControlCarrier.CTA_TAPE_GLOBAL, ControlCarrier.CTA_TAPE_CONST):
         _check(not plan.phases, "CTA interpreter only supports built-in phases")
@@ -194,7 +236,11 @@ def lower_schedule_tape(plan: LoopPlan, *, profile=None,
     identity = (plan.abi, fingerprint, carrier.name, tape_digest, plan.n_ops, plan.max_iters,
                 plan.control_slot, plan.journal_slot, plan.result_slot, plan.binding_digest,
                 tuple(p.plan_digest for p in plan.phases), plan.predicate_producers)
-    return DeviceLoopPlan(plan, carrier, fingerprint, tape_digest, digest_json(identity))
+    if policy != "default":
+        identity += (policy,)
+    if plan.step_outcome_producer is not None:
+        identity += (plan.step_outcome_producer,)
+    return DeviceLoopPlan(plan, carrier, fingerprint, tape_digest, digest_json(identity), policy, producer)
 
 
 def execution_offers(demand: RepresentationDemand, layout: LayoutOffer) -> tuple[ExecOffer, ...]:

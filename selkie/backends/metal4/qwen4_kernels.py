@@ -33,7 +33,7 @@ struct alignas(128) Qwen4Ctrl {
     uint fifo_len, mtp_wave_b, mtp_wave_depth, mtp_wave_src[4];
     int verify_preds[8];
     float verify_probs[8];
-    uint ctrl_flags, emit_limit_plus_one, eos_plus_one[4];
+    uint ctrl_flags, _pad[5];
 };
 static_assert(sizeof(RoundControlBlock)==256, "RoundControlBlock ABI");
 static_assert(sizeof(Qwen4Ctrl)==256, "Qwen4Ctrl ABI");
@@ -43,6 +43,9 @@ inline bool fits_context(constant RoundControlBlock &rcb, uint count, uint alloc
         && rcb.pos + count <= rcb.max_ctx && rcb.pos + count <= allocated;
 }
 """
+
+_CTRL_HEADER = _HEADER.replace("uint ctrl_flags, _pad[5];",
+                               "uint ctrl_flags, emit_limit_plus_one, eos_plus_one[4];")
 
 
 class Tape:
@@ -104,7 +107,9 @@ class Tape:
         # prefix. Neither may execute even partially on a rejected count.
         guard = (f"if (!fits_context(rcb, M, {self.max_len}u)) return;"
                  if self.mode in ("ar", "repair") else "")
-        header, prologue, control, group = _HEADER, "", "rcb", "tg"
+        header = (_CTRL_HEADER if (self.guarded or "emit_limit_plus_one" in body or "eos_plus_one" in body)
+                  else _HEADER)
+        prologue, control, group = "", "rcb", "tg"
         if self.guarded:
             control = "seed"
             prologue = "device const RoundControlBlock &rcb = *working;\n    "
@@ -1649,9 +1654,10 @@ def commits(t):
 
 
 def _prediction_guard(t):
+    prob_check = " || !isfinite(ctrl->verify_probs[i])" if (t.guarded or t.has_draft) else ""
     return f"""
         for (uint i=0; i<M; ++i) {{
-            if (uint(ctrl->verify_preds[i]) >= {t.c.vocab}u || !isfinite(ctrl->verify_probs[i])) {{
+            if (uint(ctrl->verify_preds[i]) >= {t.c.vocab}u{prob_check}) {{
                 ctrl->accepted_len=0;
                 ctrl->bonus_token=-1;
                 return;
@@ -1718,6 +1724,16 @@ def _publish_fifo(t):
 def _accept(t):
     # Before a forced chunk the host can supply the next prompt token in the
     # otherwise output-only bonus field. This shifts across chunk boundaries.
+    clip = """
+        if (!prompt) {
+            if (ctrl->emit_limit_plus_one) n = min(n, ctrl->emit_limit_plus_one - 1u);
+            for (uint j=0; j<n; ++j) {
+                int v = ctrl->verify_preds[ctrl->accept_path[j]];
+                for (uint e=0; e<4; ++e)
+                    if (uint(v)+1u == ctrl->eos_plus_one[e]) n = j+1;
+            }
+            if (n) last = uint(ctrl->accept_path[n-1]);
+        }""" if (t.guarded or t.has_draft) else ""
     t.emit("q4_accept_resolve", (1, 1, 1), (32, 1, 1), [], f"""
         if (li) return;
         {_prediction_guard(t)}
@@ -1730,16 +1746,7 @@ def _accept(t):
                 ctrl->accept_path[n++] = int(i);
                 last=i;
             }}
-        }}
-        if (!prompt) {{
-            if (ctrl->emit_limit_plus_one) n = min(n, ctrl->emit_limit_plus_one - 1u);
-            for (uint j=0; j<n; ++j) {{
-                int v = ctrl->verify_preds[ctrl->accept_path[j]];
-                for (uint e=0; e<4; ++e)
-                    if (uint(v)+1u == ctrl->eos_plus_one[e]) n = j+1;
-            }}
-            if (n) last = uint(ctrl->accept_path[n-1]);
-        }}
+        }}{clip}
         if (!fits_context(rcb, n, {t.max_len}u)) {{
             ctrl->accepted_len=0;
             return;
@@ -1955,7 +1962,7 @@ def make_tape(layout, kind, bucket):
     return t
 
 
-_BATCH_HEADER = _HEADER.replace("constant RoundControlBlock &", "thread const RoundControlBlock &") + """
+_BATCH_HEADER = _CTRL_HEADER.replace("constant RoundControlBlock &", "thread const RoundControlBlock &") + """
 struct Qwen4BatchCtrl {
     uint active_batch, batch_size, batch_idx, start_pos, seq_len, max_len, flags, _pad;
     int tokens[64];

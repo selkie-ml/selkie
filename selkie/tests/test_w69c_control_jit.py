@@ -120,21 +120,23 @@ def test_cuda_sources_and_capabilities():
     assert "struct StepOutcome" in source and "step.committed_delta" in source
     assert not supports("sm80", SimpleNamespace(supports_conditional_graph=True))
     l4 = resolve_profile("l4_24gb_sm89")
-    assert supports("sm89", l4) and cuda_resource_arch(l4) is None
+    assert not supports("sm89", l4) and cuda_resource_arch(l4) is None
 
 
 def test_bound_loop_and_native_call():
     profile = resolve_profile("l4_24gb_sm89")
+    profile = replace(profile, key=replace(profile.key, driver="12040"))
     a = ir._launch("produce", ir.BufferBinding(0, ir.TEMP, 0, ir.WRITE), groups=3)
-    b = ir._launch("consume", ir.BufferBinding(0, ir.TEMP, 0, ir.READ),
-                   ir.BufferBinding(1, ir.OUT, 0, ir.WRITE))
+    b = ir._launch("consume", ir.BufferBinding(0, ir.TEMP, 0, ir.READ))
     phase = ir._build(ir._epoch(0, a), ir._epoch(1, b), profile=profile)
     base = cuda.build_cuda_graph_plan(phase, profile=profile)
     loop = replace(program(T(O.RUN), BACK, HALT), phases=(phase,), control_slot=ir.RING,
-                   journal_slot=ir.TEMP, result_slot=ir.STATE, binding_digest=base.plan_digest)
+                   journal_slot=ir.TEMP, result_slot=ir.STATE, binding_digest=base.plan_digest,
+                   step_outcome_producer="produce")
     bindings = {n.op_id: cuda.CudaKernelBinding(
-        n.grid, n.threads, 0, lambda *_: (123, [ct.c_uint(7)]), lambda *_: True,
-        resource_plan_digest=base.plan_digest) for n in base.nodes[1:]}
+        n.grid, n.threads, 0, lambda *_: (123, [ct.c_void_p(128)]), lambda *_: True,
+        resource_plan_digest=base.plan_digest, step_outcome_arg=0 if n.op_id == "produce" else None)
+        for n in base.nodes[1:]}
 
     def build(**kwargs):
         return cuda.build_cuda_loop_plan(loop, arch="sm_89", profile=profile,
@@ -144,6 +146,7 @@ def test_bound_loop_and_native_call():
     driver = cuda.LiveCudaGraphDriver(library=MagicMock())
     driver.indices = {k: i for i, (k, _, _) in enumerate(graph.wipe_spans)}
     driver._call = MagicMock()
+    driver._slot_pointer = lambda slot: ct.c_void_p(128)
     driver.add_loop(graph, bindings)
     calls = driver._call.call_args_list
     assert [c.args[0] for c in calls] == ["add_memcpy", "add_loop", "add_dep"]

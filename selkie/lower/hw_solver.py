@@ -1,4 +1,5 @@
 """Static matrix lowering from measured compute, memory and launch constraints."""
+from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from hashlib import sha256
@@ -11,7 +12,12 @@ from ..contracts import OrderPolicy
 from ..hw_knowledge import (EngineLink, EngineSpec, FabricSpec, HardwareKnowledge,
                             PlatformKnowledge, StagingLaw, _flags, _ints, _numbers, _rates)
 from ..ir import ModelSpec, WeightSpec
-from ..representation_contracts import CachePolicy, TranslationHierarchy
+try:
+    from ..representation_contracts import CachePolicy, TranslationHierarchy
+except ModuleNotFoundError as _err:
+    if _err.name != "selkie.representation_contracts":
+        raise
+    CachePolicy = TranslationHierarchy = None
 from ..model_sim import (_FAMILY, _tensor_bytes, _weight_codec, codec_bytes_per_elem,
                          state_slot_bytes, weight_nbytes, weight_pack_bytes)
 from ..sim import (GuardrailReport, HeteroBoundary, HeteroOp, HeteroProgram, HeteroRegion,
@@ -25,8 +31,14 @@ from .contraction_ir import CoissueMode, uses_mpp
 from .gqa_flash_decode import DecodeResources, select_split_kv
 from .io_floor import expected_active_experts
 from .physical_pricing import SplitCostOverlay
-from .w69a_representation import (EpochStream, beats_baseline, enumerate_q4_launches,
-                                  price_coupled_epoch, select_q4_launch)
+try:
+    from .w69a_representation import (EpochStream, beats_baseline, enumerate_q4_launches,
+                                      price_coupled_epoch, select_q4_launch, stream_hint, translation_matches)
+except ModuleNotFoundError as _err:
+    if _err.name not in ("selkie.lower.w69a_representation", "selkie.representation_contracts"):
+        raise
+    EpochStream = beats_baseline = enumerate_q4_launches = price_coupled_epoch = None
+    select_q4_launch = stream_hint = translation_matches = None
 
 __all__ = (
     "AttentionTilingPlan", "CommandBufferModePlan", "HardwareLoweringPlan", "MoeDispatchPlan",
@@ -285,6 +297,8 @@ def select_moe_dispatch(profile_or_hw: TargetProfile | HardwareKnowledge, *,
                         uncertainty_us=0., min_margin_us=0.) -> MoeDispatchPlan:
     """Choose an expert projection path from staging requirements and matrix rates."""
     hw = profile_or_hw.knowledge if isinstance(profile_or_hw, TargetProfile) else profile_or_hw
+    if use_coupled_pricing and translation and not translation_matches(profile_or_hw, translation):
+        use_coupled_pricing = False
     if not _uses_dma(hw):
         if use_coupled_pricing and weight_codec == "q4_g64":
             launches = enumerate_q4_launches(m=sum(histogram) if histogram else m_per_expert,
@@ -292,7 +306,7 @@ def select_moe_dispatch(profile_or_hw: TargetProfile | HardwareKnowledge, *,
             selected = select_q4_launch(launches, profile_or_hw=hw, histogram=histogram,
                                         translation=translation, uncertainty_us=uncertainty_us,
                                         min_margin_us=min_margin_us)
-            return MoeDispatchPlan(selected.kernel_key, weight_codec)
+            return MoeDispatchPlan("grouped_gemm" if selected.grouped else "independent_routes", weight_codec)
         return MoeDispatchPlan("grouped_gemm", weight_codec)
     if not prepacked and not fused_epilogue and weight_codec in ("bf16", "fp8", "s8"):
         return MoeDispatchPlan("ragged_dot", "native")
@@ -561,6 +575,8 @@ def select_spatial_overlap(profile_or_hw: TargetProfile | HardwareKnowledge, *,
     hw = profile_or_hw.knowledge if isinstance(profile_or_hw, TargetProfile) else profile_or_hw
     e, cache = hw.execution, hw.memory.outer_cache()
     kv = attn_layers * attn_kv_bytes_per_visit
+    if use_coupled_pricing and translation and not translation_matches(profile_or_hw, translation):
+        use_coupled_pricing = False
     if use_coupled_pricing:
         joint = price_coupled_epoch(hw, translation=translation, m_flight=e.cores,
             streams=(EpochStream(kv, attn_kv_bytes_per_visit),
@@ -641,8 +657,8 @@ def select_superpage_arena(profile_or_hw: TargetProfile | HardwareKnowledge, *,
     page, minimum = mem.superpage_bytes, 2
     if use_coupled_pricing:
         h = translation
-        if not (h and h.va_preserves_superpage and h.page_bytes and h.superpage_bytes
-                and h.superpage_bytes > h.page_bytes and h.tlb_l2_entries):
+        if not (h and translation_matches(profile_or_hw, h) and h.va_preserves_superpage
+                and h.page_bytes and h.superpage_bytes and h.superpage_bytes > h.page_bytes and h.tlb_l2_entries):
             return SuperpageArenaDecision(False, page, 1, "No verified translation reach or backing")
         page = h.superpage_bytes
         padding = (-total_bytes) % page + (n_buffers - 1) * 63
@@ -1260,6 +1276,8 @@ def solve_hardware_plan(profile_or_hw: TargetProfile | HardwareKnowledge,
         return best
     resolved = _resolve_hw_profile(profile_or_hw, physical_overlay, expected_sku)
     hw = resolved.knowledge if isinstance(resolved, TargetProfile) else resolved
+    if not translation_matches(resolved, translation):
+        return best
     atom = next(a for a in hw.atoms if a.tag == best.atom_tag)
     weights = ceil(query.N * query.K * atom.w_bytes_per_elem)
     page = translation.page_bytes or 4096
@@ -1272,24 +1290,33 @@ def solve_hardware_plan(profile_or_hw: TargetProfile | HardwareKnowledge,
     args = dict(translation=translation, streams=(stream, EpochStream(working_set_bytes)),
                 m_flight=hw.execution.cores, compute_us=compute, overlap=overlap)
     normal = price_coupled_epoch(hw, **args)
+    exposed = max(0., evidence["memory_us"] - evidence["overlap_us"])
+    main_read_gbs = hw.memory.main_level().read_gbs
     options = []
-    if ((translation.supports_cuda_cs or translation.supports_arm_ldnp) and weights % 16 == 0
+    if (stream_hint(translation) and translation.page_bytes and weights % 16 == 0
             and query.M <= best.tile_m and not query.reuse_k):
         hinted = price_coupled_epoch(hw, cache_policy=CachePolicy.STREAM_CS_NT, **args)
-        if not hinted.cliff_guard:
-            options.append((hinted.estimated_us, "stream_cs_nt"))
-    if select_superpage_arena(hw, n_buffers=1, total_bytes=weights, stream_count=hw.execution.cores,
+        if not hinted.cliff_guard and hinted.protected_bytes > 0 and hinted.estimated_us < normal.estimated_us:
+            bw_saved = max(0., max(normal.outer_us, normal.dram_us) - max(hinted.outer_us, hinted.dram_us))
+            ws_cap = min(hinted.protected_bytes, working_set_bytes) / (1000 * main_read_gbs)
+            saved = min(exposed, normal.estimated_us - hinted.estimated_us, bw_saved, ws_cap)
+            if saved > 0:
+                options.append((saved, "stream_cs_nt"))
+    if select_superpage_arena(resolved, n_buffers=1, total_bytes=weights, stream_count=hw.execution.cores,
                               translation=translation, use_coupled_pricing=True).enabled:
         pooled = price_coupled_epoch(hw, cache_policy=CachePolicy.SUPERPAGE_ARENA, **args)
         pad = (-weights) % translation.superpage_bytes / (1000 * hw.memory.main_level().write_gbs)
-        options.append((pooled.estimated_us + pad, "superpage_arena"))
+        if not pooled.cliff_guard and pooled.estimated_us + pad < normal.estimated_us:
+            tlb_saved = normal.tlb_us - pooled.tlb_us - pad
+            saved = min(exposed, normal.estimated_us - (pooled.estimated_us + pad), tlb_saved)
+            if saved > 0:
+                options.append((saved, "superpage_arena"))
     if options:
-        cost, policy = min(options)
-        if beats_baseline(cost, normal.estimated_us, uncertainty_us=uncertainty_us, min_margin_us=min_margin_us):
-            # Replace the original body once, retaining launch, epilogue and join costs.
-            body = compute + evidence["memory_us"] - evidence["overlap_us"]
-            return replace(best, cache_policy=policy, estimated_op_us=best.estimated_op_us - body + cost,
-                           rationale=best.rationale + (("coupled_savings_us", normal.estimated_us - cost),))
+        savings, policy = max(options)
+        total = best.estimated_op_us - savings
+        if beats_baseline(total, best.estimated_op_us, uncertainty_us=uncertainty_us, min_margin_us=min_margin_us):
+            return replace(best, cache_policy=policy, estimated_op_us=total,
+                           rationale=best.rationale + (("coupled_savings_us", savings),))
     return best
 
 
