@@ -180,8 +180,11 @@ extern "C" __global__ void gate_r(unsigned *payload, unsigned *ready, unsigned *
 
 
 def probe_hip_available() -> bool:
+    import ctypes as ct
+
     try:
-        import torch
-        return bool(torch.version.hip and torch.cuda.is_available())
-    except (ImportError, OSError, RuntimeError, AttributeError):
+        runtime = ct.CDLL("libamdhip64.so")
+        count = ct.c_int()
+        return runtime.hipGetDeviceCount(ct.byref(count)) == 0 and count.value > 0
+    except (OSError, AttributeError):
         return False

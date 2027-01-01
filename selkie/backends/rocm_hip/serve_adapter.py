@@ -135,10 +135,10 @@ class _HipEngine(LogitsEngine):
             return
         driver = self._driver
         with _storage(driver, {}) as (alloc, capture):
-            # Session sizes KV and scratch from its constructor prefix plus a
-            # fixed benchmark tail. Reserve the context before setting active rows.
-            session = Session(driver, alloc, self._weights, 1, self.info.max_model_len)
-            session.prefix = len(prompt_ids)
+            # Projection planning needs the actual prefill shape. Only KV and
+            # the route trace need space for the entire generation.
+            session = Session(driver, alloc, self._weights, 1, len(prompt_ids),
+                              capacity=self.info.max_model_len)
             session.begin(np.asarray([prompt_ids], dtype=np.int32))
             session.forward(True)
             graph = None

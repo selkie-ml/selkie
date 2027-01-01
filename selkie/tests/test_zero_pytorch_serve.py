@@ -55,7 +55,7 @@ def test_no_framework_imports():
     root = Path(__file__).resolve().parents[1]
     patterns = (
         "serve/**/*.py", "runtime/**/*.py", "counters.py", "backends/*/serve_adapter.py",
-        "backends/*/counter*.py", "backends/cuda_cute/pure*.py", "backends/rocm_hip/real_model.py",
+        "backends/*/counter*.py", "backends/cuda_cute/pure*.py", "backends/rocm_hip/*.py",
         "backends/metal4/hf_q4*.py", "backends/metal4/qwen4_plan.py",
         "backends/metal4_nax/qwen4_engine.py", "backends/metal_common/runtime.py",
     )

@@ -698,7 +698,9 @@ __device__ inline void expert_tile(const bf *x, Panel w, Panel up, void *out,
 template<bool Gate, bool Q4, bool Fast>
 __global__ void experts(const bf *x, const int *ids, Panel w, Panel up, void *out,
                         int e, int top, int n, int k, int routes) {
-    int route = blockIdx.y, expert = ids[route];
+    int route = blockIdx.y + blockIdx.z * gridDim.y;
+    if (route >= routes) return;
+    int expert = ids[route];
     int base = route / (8 * top) * (8 * top);
     int lane = threadIdx.x % 64;
     u64 mask = __ballot(lane < 8 * top && base + lane < routes && ids[base + lane] == expert);
@@ -720,13 +722,14 @@ __global__ void experts(const bf *x, const int *ids, Panel w, Panel up, void *ou
 }
 
 __global__ void combine(const float *partial, const float *probs, bf *out,
-                        const bf *res, int top, int dim) {
+                        const bf *res, int top, int dim, int rows) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= dim) return;
-    size_t idx = size_t(blockIdx.y) * dim + col;
+    int row = blockIdx.y + blockIdx.z * gridDim.y;
+    if (col >= dim || row >= rows) return;
+    size_t idx = size_t(row) * dim + col;
     float total = 0;
     for (int j = 0; j < top; ++j) {
-        int route = blockIdx.y * top + j;
+        int route = row * top + j;
         total = fmaf(probs[route], partial[size_t(route) * dim + col], total);
     }
     out[idx] = mat_bf16(total + (res ? mat_f32(res[idx]) : 0.f));
@@ -745,12 +748,18 @@ int launch_experts(hipStream_t stream, void **p, const int *d) {
     auto ids = static_cast<int *>(p[1]);
     auto active = static_cast<bf *>(p[6]);
     auto partial = static_cast<float *>(p[7]);
-    RUN((experts<true, Q4, Fast>), dim3(blocks(hidden, 8), m * top), 256,
+    // B=16, T=512, top=8 already needs 65536 route blocks. Keep
+    // the ballot window in flattened route order across grid planes.
+    auto grid = [](unsigned cols, unsigned rows) {
+        unsigned planes = blocks(rows, 65535);
+        return dim3(cols, blocks(rows, planes), planes);
+    };
+    RUN((experts<true, Q4, Fast>), grid(blocks(hidden, 8), m * top), 256,
         static_cast<bf *>(p[0]), ids, panel(0), panel(1), active, e, top, hidden, dim, m * top);
-    RUN((experts<false, Q4, Fast>), dim3(blocks(dim, 8), m * top), 256,
+    RUN((experts<false, Q4, Fast>), grid(blocks(dim, 8), m * top), 256,
         active, ids, panel(2), Panel{}, partial, e, top, dim, hidden, m * top);
-    RUN(combine, dim3(blocks(dim), m), 256, partial, static_cast<float *>(p[2]),
-        static_cast<bf *>(p[8]), static_cast<bf *>(p[9]), top, dim);
+    RUN(combine, grid(blocks(dim), m), 256, partial, static_cast<float *>(p[2]),
+        static_cast<bf *>(p[8]), static_cast<bf *>(p[9]), top, dim, m);
     return hipSuccess;
 }
 
@@ -927,7 +936,9 @@ int launch_transformer(const char *op, hipStream_t stream, void **p, const int *
             if (d[5] == 0) return launch_experts<false, false>(stream, p, d);
             return hipErrorInvalidValue;
         }
-        if (!aligned4(p[1]) || (p[4] && (!p[5] || d[0] > 8 || d[5] < 1 || d[6] < 0)))
+        // The eight-token ballot window is local to experts. A trace
+        // contains gridDim.x rows at each (layer, position).
+        if (!aligned4(p[1]) || (p[4] && (!p[5] || d[5] < 1 || d[6] < 0)))
             return hipErrorInvalidValue;
         if (Fast && p[6] && d[0] <= 65535) {
             RUN(router_scores, dim3(blocks(d[1],4), d[0]), 64, b(0), vec(1), fp(6), d[1], d[3]);

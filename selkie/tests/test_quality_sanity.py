@@ -440,6 +440,53 @@ def test_isolation_drift(logit, expected, extreme):
     assert r["summary"]["batch_leak_count"] == 0
 
 
+@pytest.mark.parametrize("fault", [None, "ragged", "full"])
+def test_native_isolation_matches_length_buckets(fault):
+    from selkie.serve.quality_sanity import _isolation
+
+    calls = []
+    original_sibling = {}
+
+    def grouped(prompts):
+        calls.append([bytes(p) for p in prompts])
+        lengths = list(map(len, prompts))
+        ragged = len(set(lengths)) > 1
+        values = np.stack([_vector(65) for _ in prompts])
+        for i, length in enumerate(lengths):
+            # No dependence on sibling contents, only on the physical batch size.
+            if lengths.count(length) > 1:
+                values[i, 0] = 2 + np.log2(lengths.count(length))
+        if fault == "ragged" and ragged:
+            sibling = bytes(prompts[3])
+            if original_sibling.setdefault(len(prompts), sibling) == sibling:
+                values[0, 0] = 8
+        if fault == "full" and not ragged and prompts[0] != prompts[1]:
+            values[:, 0] = 8
+        return values
+
+    target = CallableLogitsTarget(lambda ids: _vector(65), vocab_size=259, batch_logits_fn=grouped)
+    result = _isolation(target, QualitySanityConfig(batch_isolation_max_new_tokens=1))
+    assert result["passed"] is (fault is None)
+    assert result["solo_vs_batched_kl_mbpb"] > 1
+    assert (result["sibling_kl_leak_count"] > 0) == bool(fault)
+    for case in result["cases"]:
+        i = case["probe_row"]
+        if case["solo_vs_batched_kl_mbpb"]:
+            assert case["solo_vs_batched_peak_step"] == 0
+        if not case["shared_prefix"]:
+            original, changed = calls.pop(0), calls.pop(0)
+            assert list(map(len, original)) == case["prompt_lengths"] == list(map(len, changed))
+            assert len(set(case["prompt_lengths"])) > 1
+            assert [j for j, p in enumerate(original) if changed[j] == p] == [i]
+            assert (case["ragged_sibling_kl_mbpb"] > .05) == (fault == "ragged")
+        distinct, ident = calls.pop(0), calls.pop(0)
+        assert len(set(map(len, distinct + ident))) == 1
+        assert len(set(map(tuple, distinct))) == case["batch"]
+        assert ident == [distinct[i]] * len(ident)
+        assert (case["same_input_vs_distinct_siblings_kl_mbpb"] > .05) == (fault == "full")
+    assert not calls
+
+
 def test_isolation_near_tie():
     r = _run(Callback("tie").target())
     result = r["checks"]["batch_isolation"]

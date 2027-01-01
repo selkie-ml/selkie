@@ -530,11 +530,19 @@ class Session:
     def op(self, name, ptrs, dims, floats=()):
         self.driver.launch(name, ptrs, dims, floats, self.w.variant)
 
-    def _use_q4_mfma(self, rows):
-        # HIP previously padded any four-row prompt. Preserve that reduction
-        # order outside B=4, and the existing padded decode for B=5..15.
+    def _use_q4_mfma(self, rows, *, prefill=False):
+        # Match solo prefill, including its padded four-token prompt. MFMA
+        # rounds decoded weights to BF16, while vector dots use FP32 affine sums.
+        if prefill and not self.pad_decode:
+            return self.w.q4 and self.w.variant == 2 and (self.prefix == 4 or self.prefix >= 16)
         padded = (rows == 4 and (self.batch != 4 or self.pad_decode)) or (rows == self.batch and rows > 4)
         return self.w.q4 and self.w.variant == 2 and (rows >= 16 or padded)
+
+    def _dual_q4(self, rows, prefill):
+        # A fused vector gate applies SiLU before the BF16 store.
+        if prefill and self.w.variant == 2 and not self.pad_decode:
+            return self.prefix <= 8
+        return rows <= 8 or (not prefill and self._use_q4_mfma(rows))
 
     def _plan_residency(self):
         """Inventory the two fixed passes. All generic projections share one stream."""
@@ -551,25 +559,26 @@ class Session:
                                   "exact", index, index, 2 * n * k))
             storage = dict(codec="q4_g64", layout="interleaved_fp16", align_k=64,
                            packed_bytes=n*k//2, metadata_bytes=n*k//16)
-            mfma = self._use_q4_mfma(m)
+            mfma = self._use_q4_mfma(m, prefill=phase == "prefill")
             kernel = fused or ("q4_g64_mfma_gemm" if mfma else "q4_g64_gemv_bf16")
-            if not fused and self.batch == 4 and self.w.variant == 2 and not self.pad_decode:
-                # Batching short prompts must preserve the B=1 vector dot order.
-                if phase == "prefill" and 4 < self.prefix < 16:
-                    kernel, mfma = "q4_g64_2col", False
-                elif (phase == "decode" and self.q4_partial and n == self.w.shape.d
-                      and k >= 4096 and k % (64 * self.m4_splits) == 0):
+            # The generic HIP GEMV launcher promotes M >= 16 to MFMA.
+            force_vec = not fused and not mfma and self.w.variant == 2 and m >= 16
+            if force_vec:
+                kernel = "q4_g64_2col"
+            elif not fused and self.batch == 4 and self.w.variant == 2 and not self.pad_decode:
+                if (phase == "decode" and self.q4_partial and n == self.w.shape.d
+                        and k >= 4096 and k % (64 * self.m4_splits) == 0):
                     kernel = "q4_g64_gemv_m4_split"
             elif (not fused and phase == "decode" and self.q4_partial
                   and n == self.w.shape.d and k % 256 == 0):
                 kernel = "q4_g64_mfma_split"
             tile = (16 if m < 64 else 64) if mfma else 1
             options = []
-            if fused or mfma or m < 64:
+            if fused or mfma or force_vec or m < 64:
                 options.append(direct_packed(kernel, tile_m=tile, **storage))
             if not fused:
                 keys[phase == "prefill", id(matrix), m, n, k, phase == "logits"] = key
-                if m >= 64:
+                if m >= 64 and not force_vec:
                     # The scalar variant's native order is dequantize then BF16.
                     options.append(WeightResidencyCandidate(
                         "transient_expanded", "bf16_matmul_bf16w", tile_m=16,
@@ -579,9 +588,9 @@ class Session:
         if self.w.q4:
             for phase, m in (("prefill", self.batch * self.prefix), ("decode", self.batch)):
                 decode = phase == "decode"
-                family = "mfma" if self._use_q4_mfma(m) else "gemv"
+                family = "mfma" if self._use_q4_mfma(m, prefill=not decode) else "gemv"
                 qkv = f"q4_g64_{family}_qkv" if decode else None
-                dual = m <= 8 or (decode and self._use_q4_mfma(m))
+                dual = self._dual_q4(m, not decode)
                 for i, layer in enumerate(self.w.layers):
                     for name in ("q", "k", "v", "o"):
                         add(phase, f"{i}.{name}", layer[name], m, qkv if name != "o" else None)
@@ -614,18 +623,17 @@ class Session:
             self.op(choice.kernel_key, [x, w, meta, None, y, residual, self.q4_partial],
                     [*dims, self.m4_splits])
             return
-        if meta and self._use_q4_mfma(rows) and not expand:
-            if (not prefill and not logits and self.q4_partial and rows == self.batch
-                    and n == self.w.shape.d and k % 256 == 0):
-                splits = 8 if k >= 8192 and k % 512 == 0 else 4
-                self.op(
-                    "q4_g64_mfma_split",
-                    [x, w, meta, None, y, residual, self.q4_partial],
-                    [rows, n, k, 2, *flags, 6432 if rows == 64 else 32, splits],
-                )
-                return
+        if meta and choice.kernel_key == "q4_g64_mfma_split":
+            splits = 8 if k >= 8192 and k % 512 == 0 else 4
             self.op(
-                "q4_g64_mfma_gemm",
+                choice.kernel_key,
+                [x, w, meta, None, y, residual, self.q4_partial],
+                [rows, n, k, 2, *flags, 6432 if rows == 64 else 32, splits],
+            )
+            return
+        if meta and choice.kernel_key == "q4_g64_mfma_gemm":
+            self.op(
+                choice.kernel_key,
                 [x, w, meta, None, y, residual],
                 [rows, n, k, 2, *flags, 0],
             )
@@ -723,9 +731,9 @@ class Session:
                     [m, c.experts, c.top, c.d, c.f, int(self.w.q4)],
                 )
             else:
-                if self.w.q4 and (m <= 8 or (not prefill and self._use_q4_mfma(m))):
+                if self.w.q4 and self._dual_q4(m, prefill):
                     self.op(
-                        "q4_g64_mfma_dual" if self._use_q4_mfma(m) else "q4_g64_gemv_dual",
+                        "q4_g64_mfma_dual" if self._use_q4_mfma(m, prefill=prefill) else "q4_g64_gemv_dual",
                         [self.norm, gate.data, gate.meta, None, up.data, up.meta, None, self.gate],
                         [m, c.f, c.d, 1, 1],
                     )

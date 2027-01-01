@@ -366,8 +366,10 @@ class _Comparison:
     matches: int = 0
     total: int = 0
     unavailable: int = 0
+    last_peak_step: int | None = None
 
     def compare(self, row, ref, *, per_token=False):
+        self.last_peak_step = None
         self.matches += sum(a == b for a, b in zip(row.ids, ref.ids))
         self.total += max(len(row.ids), len(ref.ids), 1)
         if row.logits is None or ref.logits is None:
@@ -393,6 +395,8 @@ class _Comparison:
             if np.array_equal(a, b) and np.isfinite(a).all():
                 continue
             kl = kl_metrics(a, b)["kl_mbpb"]
+            if per_token and (kl > peak or not math.isfinite(kl)):
+                self.last_peak_step = i
             peak = max(peak, kl) if math.isfinite(kl) else math.inf
         self.peak = max(self.peak or 0.0, peak)
         return peak
@@ -589,6 +593,20 @@ def _isolation_prompt(i, tag, shared, instruct):
     return f"{prefix}: {tag}\nRepeat label: "
 
 
+def _matched_sibling(tokenizer, index, prompt, seed, shared, instruct, seen):
+    """Change the sentinel while retaining the template and exact token count."""
+    for attempt in range(1024):
+        tag = "K" + hashlib.sha256(f"{seed}:{attempt}".encode()).hexdigest()[:6].upper()
+        if tag in seen:
+            continue
+        ids = _prompt_ids(tokenizer, _isolation_prompt(index, tag, shared, instruct),
+                          is_instruct=instruct)
+        if len(ids) == len(prompt) and ids != prompt:
+            seen.add(tag)
+            return ids, tag
+    raise ValueError("cannot form a distinct token-length-matched isolation prompt")
+
+
 def _isolation(target, cfg):
     instruct = _is_instruct(target.tokenizer, cfg)
     probe = _prompt_ids(target.tokenizer, "Reply only with CLEAN.", is_instruct=instruct,
@@ -607,6 +625,29 @@ def _isolation(target, cfg):
 
     def _finite_peak(comp):
         return comp.peak if comp.peak is not None and math.isfinite(comp.peak) else None
+
+    def control(prompts, labels):
+        nonlocal bad, sentinel_leaks, leaks, stable
+        rows = target.run(prompts, limit, scores=True)
+        for tag, row in zip(labels, rows, strict=True):
+            bad += row.nonfinite
+            sentinels = sum(t in row.text for t in seen_tags if t != tag)
+            sentinel_leaks += sentinels
+            leaks += sentinels
+            if not row.valid or sentinels:
+                stable = False
+        return rows
+
+    def compare_siblings(row, ref, tag):
+        nonlocal sibling_kl_leaks, leaks, stable
+        kl = sibling_metrics.compare(row, ref, per_token=True)
+        if kl is not None and kl > cfg.batch_isolation_sibling_max_kl_mbpb:
+            sibling_kl_leaks += 1
+            leaks += 1
+            stable = False
+        elif row.ids != ref.ids and (kl is None or tag not in row.text or tag not in ref.text):
+            stable = False
+        return kl if kl is not None and math.isfinite(kl) else None
 
     def compare_wipe(row, ref):
         nonlocal leaks, sentinel_leaks, extreme_leaks, ids_mismatches
@@ -641,12 +682,14 @@ def _isolation(target, cfg):
             # the zero-diff identical-siblings vs distinct-siblings separating control.
             probe_idx = 0
             worst_solo_kl = -1.0
+            worst_step = None
             for idx, (tag, row, ref) in enumerate(zip(tags, batch, solo, strict=True)):
                 bad += row.nonfinite + ref.nonfinite
                 sentinels = sum(t in row.text or t in ref.text for t in seen_tags if t != tag)
                 step_kl = solo_metrics.compare(row, ref, per_token=True)
                 if step_kl is not None and step_kl > worst_solo_kl:
                     worst_solo_kl = step_kl
+                    worst_step = solo_metrics.last_peak_step
                     probe_idx = idx
                 extreme = step_kl is not None and step_kl > cfg.batch_isolation_leak_kl_mbpb
                 ids_differ = row.ids != ref.ids
@@ -659,26 +702,25 @@ def _isolation(target, cfg):
                     stable = False
                 elif ids_differ and (step_kl is None or tag not in row.text or tag not in ref.text):
                     stable = False
-            # Identical-siblings vs distinct-siblings catches real cross-request
-            # leaks without false-tripping on B=1 GEMV vs B>1 GEMM reduction order.
-            ident_prompts = [prompts[probe_idx]] * size
-            ident = target.run(ident_prompts, limit, scores=True)
-            own_tag = tags[probe_idx]
-            for row in ident:
-                bad += row.nonfinite
-                sentinels = sum(t in row.text for t in seen_tags if t != own_tag)
-                sentinel_leaks += sentinels
-                leaks += sentinels
-                if not row.valid or sentinels:
-                    stable = False
-            sib_kl = sibling_metrics.compare(batch[probe_idx], ident[probe_idx], per_token=True)
-            if sib_kl is not None and sib_kl > cfg.batch_isolation_sibling_max_kl_mbpb:
-                sibling_kl_leaks += 1
-                leaks += 1
-                stable = False
-            elif batch[probe_idx].ids != ident[probe_idx].ids and (
-                    sib_kl is None or own_tag not in batch[probe_idx].text or own_tag not in ident[probe_idx].text):
-                stable = False
+            # A native callback may group by length. Change siblings at fixed
+            # lengths and slots, then also exercise a full-width distinct batch.
+            lengths = list(map(len, prompts))
+            own, own_tag = prompts[probe_idx], tags[probe_idx]
+            distinct, ragged_kl = batch, None
+            if target.batch_mode == "native" and len(set(lengths)) > 1:
+                changed, changed_tags = [own] * size, [own_tag] * size
+                matched, matched_tags = prompts.copy(), tags.copy()
+                for i, p in enumerate(prompts):
+                    if len(p) != len(own):
+                        changed[i], changed_tags[i] = _matched_sibling(
+                            target.tokenizer, i, p, tags[i], shared, instruct, seen_tags)
+                        matched[i], matched_tags[i] = _matched_sibling(
+                            target.tokenizer, probe_idx, own, tags[i], shared, instruct, seen_tags)
+                other = control(changed, changed_tags)
+                ragged_kl = compare_siblings(batch[probe_idx], other[probe_idx], own_tag)
+                distinct = control(matched, matched_tags)
+            ident = control([own] * size, [own_tag] * size)
+            sib_kl = compare_siblings(distinct[probe_idx], ident[probe_idx], own_tag)
             if size > 1:
                 other = ident[0] if probe_idx != 0 else ident[size - 1]
                 sp_kl = spread_metrics.compare(ident[probe_idx], other, per_token=True)
@@ -696,8 +738,12 @@ def _isolation(target, cfg):
                 batch=size,
                 shared_prefix=shared,
                 probe_row=probe_idx,
-                same_input_vs_distinct_siblings_kl_mbpb=(
-                    sib_kl if sib_kl is not None and math.isfinite(sib_kl) else None),
+                prompt_lengths=lengths,
+                solo_vs_batched_peak_step=worst_step,
+                solo_vs_batched_kl_mbpb=(
+                    worst_solo_kl if 0 <= worst_solo_kl < math.inf else None),
+                ragged_sibling_kl_mbpb=ragged_kl,
+                same_input_vs_distinct_siblings_kl_mbpb=sib_kl,
                 wipe_passed=wipe_ok,
             ))
     passed = stable and wiped and not leaks and not bad

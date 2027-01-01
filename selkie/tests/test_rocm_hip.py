@@ -1179,18 +1179,8 @@ def test_pass5_session_storage_and_dispatch(batch, pad, monkeypatch):
         spans[ptr] = size
         return ptr
 
-    def matrix(n, k):
-        return real.Matrix(128, 256, n, k)
-
     kv = c.kv * c.hd
-    layer = dict(
-        pre=16, post=16, qw=16, kw=16,
-        q=matrix(c.d, c.d), k=matrix(kv, c.d), v=matrix(kv, c.d), o=matrix(c.d, c.d),
-        gate=matrix(c.f, c.d), up=matrix(c.f, c.d), down=matrix(c.d, c.f),
-    )
-    weights = SimpleNamespace(
-        shape=c, variant=2, q4=True, embed=16, norm=16, layers=[layer], head=matrix(c.vocab, c.d)
-    )
+    weights = _one_layer_q4(2)
     driver = SimpleNamespace(launch=lambda *args: calls.append(args))
     session = real.Session(driver, alloc, weights, batch, 1024, capacity=2048)
     assert session.pad_decode is pad
@@ -1268,6 +1258,91 @@ def test_pass5_session_storage_and_dispatch(batch, pad, monkeypatch):
         session.linear(session.norm, weights.head, session.logits, batch, logits=True)
     assert not calls
     assert real.Session(driver, alloc, weights, 1, 14).capacity == 14 + real.WARMUP + real.STEPS
+
+
+def _one_layer_q4(variant):
+    from types import SimpleNamespace
+
+    c = real.MODELS["Qwen3-8B"]
+    kv = c.kv * c.hd
+
+    def matrix(n, k):
+        return real.Matrix(128, 256, n, k)
+
+    layer = dict(pre=16, post=16, qw=16, kw=16, q=matrix(c.d, c.d),
+                 k=matrix(kv, c.d), v=matrix(kv, c.d), o=matrix(c.d, c.d),
+                 gate=matrix(c.f, c.d), up=matrix(c.f, c.d), down=matrix(c.d, c.f))
+    return SimpleNamespace(shape=c, variant=variant, q4=True, embed=16, norm=16,
+                           layers=[layer], head=matrix(c.vocab, c.d))
+
+
+def test_hip_availability_uses_runtime(monkeypatch):
+    import ctypes as ct
+    from types import SimpleNamespace
+
+    from selkie.backends.rocm_hip.island_kernels import probe_hip_available
+
+    def count(ptr):
+        ct.cast(ptr, ct.POINTER(ct.c_int))[0] = devices
+        return status
+
+    monkeypatch.setattr(ct, "CDLL", lambda name: SimpleNamespace(hipGetDeviceCount=count))
+    for status, devices in ((0, 1), (0, 0), (1, 1)):
+        assert probe_hip_available() is (status == 0 and devices > 0)
+
+
+def test_hip_adapter_plans_active_prefix():
+    from contextlib import ExitStack
+    from threading import Event
+    from unittest.mock import Mock
+
+    from selkie.backends.rocm_hip.serve_adapter import _HipEngine
+    from selkie.serve.tokenizer import EchoTokenizer
+
+    driver = Mock()
+    driver.alloc.side_effect = lambda size: size << 16
+    driver.verify_zero_u64.return_value = 0
+    driver.capture.side_effect = lambda fn: fn() or Mock()
+    weights = _one_layer_q4(0)
+    engine = _HipEngine(EchoTokenizer(), "test", driver, weights, ExitStack(),
+                        quant="q4_g64", max_model_len=4224)
+    episode = engine._logits([3, 2, 1], Event())
+    try:
+        next(episode)
+        episode.send(7)
+        launches = [call.args for call in driver.launch.call_args_list]
+        assert [d[0] for op, _, d, *_ in launches if op == "embed_bf16"] == [3, 1]
+        attention = [d for op, _, d, *_ in launches if op == "gqa_decode_attn_bf16"]
+        assert [(d[1], d[5]) for d in attention] == [(3, 4224), (1, 4224)]
+        assert driver.write.call_args_list[-1].args[1].tolist() == [7]
+    finally:
+        episode.close()
+        engine.close()
+
+
+@pytest.mark.parametrize("prefix", [1, 2, 3, 4, 5, 8, 9, 14, 15, 16])
+def test_short_prefill_matches_solo_projection_family(prefix, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("GFX942_Q4_M4_MFMA", raising=False)
+    calls = []
+    driver = SimpleNamespace(launch=lambda op, *args: calls.append(op))
+    weights = _one_layer_q4(2)
+    for batch in range(1, 17):
+        session = real.Session(driver, int, weights, batch, prefix, capacity=4224)
+        calls.clear()
+        session.forward(True)
+        mfma = prefix == 4 or prefix >= 16
+        name = ("q4_g64_mfma_gemm" if mfma else
+                "q4_g64_2col" if batch * prefix >= 16 else "q4_g64_gemv_bf16")
+        assert session.residency_plan.for_weight("prefill.0.q").kernel_key == name
+        assert calls[:-2].count(name) == (5 if prefix <= 8 else 7)
+        assert ("silu_mul_bf16" in calls) == (prefix > 8)
+        assert session.expanded is None
+        calls.clear()
+        session.forward(False)
+        assert ("q4_g64_mfma_qkv" in calls) == (batch > 4)
+        assert ("q4_g64_mfma_split" in calls) == (batch == 16)
 
 
 def test_pass5_fallback_head_workspace():
@@ -1910,6 +1985,19 @@ int main(int argc, char **argv) {
     decode(4,32,"attn_split_v2<2>",24,4);
     decode(4,32,"attn_split_v2<1>",24,8);
     decode(2049,2,"attn_split_v2<2>");
+    int router_dims[]={16,128,8,2048,1,4224,47};
+    for (int variant : {0,2}) {
+        calls.clear();
+        assert(!launch("moe_router_topk",nullptr,args,router_dims,nullptr,variant));
+        assert(calls.back()==(variant ? "router_select" : "router") && gridDim.x==16);
+        args[5]=nullptr;
+        assert(launch("moe_router_topk",nullptr,args,router_dims,nullptr,variant)==hipErrorInvalidValue);
+        args[5]=span;
+    }
+    int moe_dims[]={16*4224,128,8,2048,768,0};
+    calls.clear();
+    assert(!launch("moe_bf16_decode",nullptr,args,moe_dims,nullptr,2));
+    assert(calls.size()==3 && calls.back()=="combine" && gridDim.y==33792 && gridDim.z==2);
     int qkv[]={16,4096,1021,4096};
     calls.clear();
     assert(!launch("q4_g64_mfma_qkv",nullptr,args,qkv,nullptr,2));
@@ -2045,6 +2133,39 @@ def test_gqa_wave64_decode(tmp_path, wave_compiler):
     np.testing.assert_array_equal(reduce(np.vstack((bad, records, bad))), expected)
 
 
+def test_hip_grouped_rope_and_causal_slots(tmp_path, wave_compiler):
+    """Run rectangular sub-batches of ragged requests, then one cursor-driven decode."""
+    from selkie.numeric import bf16_fence_np
+
+    check = tmp_path / "slots"
+    subprocess.run([*wave_compiler, "-O1", "-o", check], input=_HOST_GQA, text=True, check=True)
+    rng = np.random.default_rng(49)
+    for batch in (4, 16):
+        lengths = np.resize([3, 2, 2, 3], batch)
+        inputs = bf16_fence_np(rng.normal(size=(3, batch, 4, 128)))
+        for t in np.unique(lengths):
+            rows = np.flatnonzero(lengths == t)
+            x = inputs[:, rows, :t+1]
+            data = (x.view(np.uint32) >> 16).astype(np.uint16)
+            raw = subprocess.check_output([check, "slots", str(len(rows)), str(t)],
+                                          input=data.tobytes(), timeout=60)
+            got = real.bf16_to_fp32(np.frombuffer(raw, np.uint16)).reshape(4, len(rows), t+1, 128)
+            q, k, v = x.astype(np.float64)
+            angle = np.arange(t+1)[:, None] * 1e6 ** (-np.arange(64) / 64)
+            for src, actual in zip((q, k), got[:2]):
+                lo, hi = np.split(src, 2, axis=-1)
+                rotated = np.concatenate([lo*np.cos(angle) - hi*np.sin(angle),
+                                          hi*np.cos(angle) + lo*np.sin(angle)], axis=-1)
+                np.testing.assert_allclose(actual, rotated, rtol=.004, atol=1e-6)
+            np.testing.assert_array_equal(got[2], v)
+            q, k = got[:2].astype(np.float64)
+            scores = q @ k.swapaxes(-2, -1) / np.sqrt(128)
+            scores[:, *np.triu_indices(t+1, 1)] = -np.inf
+            prob = np.exp(scores - scores.max(axis=-1, keepdims=True))
+            expected = (prob / prob.sum(axis=-1, keepdims=True)) @ v
+            np.testing.assert_allclose(got[3], expected, rtol=.004, atol=2e-6)
+
+
 _HOST_GQA = r"""
 #include "gfx942_kernels.hip"
 #include <climits>
@@ -2065,6 +2186,58 @@ void reduce_heads(const vector<float4> &tmp, int heads, int splits){
     output(y);
 }
 int main(int argc,char **argv){
+    if(!strcmp(argv[1],"slots")){
+        int b=atoi(argv[2]), t=atoi(argv[3]), cap=t+2, cursor=t-1;
+        int count=b*(t+1)*32;
+        vector<u64> inputs(3*count),result(4*count),kc(b*cap*32,~u64(0)),vc=kc;
+        read_input(inputs);
+        auto vec=[](u64 *p){return reinterpret_cast<uint4*>(p);};
+        auto bits=[](u64 *p){return reinterpret_cast<bf*>(p);};
+        for(int pass=0;pass<2;pass++){
+            int len=pass ? 1 : t;
+            Context ctx{len,1,1,cap,0,pass ? &cursor : nullptr};
+            vector<u64> q(b*len*32),k(q.size()),v(q.size()),y(q.size());
+            for(int r=0;r<b;r++){
+                int src=(r*(t+1)+pass*t)*32;
+                for(auto dst : {&q,&k,&v}){
+                    std::copy_n(inputs.data()+src,len*32,dst->data()+r*len*32);
+                    src+=count;
+                }
+            }
+            for(int row=0;row<b*len;row++) for(int head=0;head<2;head++){
+                blockIdx=dim3(head,row,0);
+                for(int lane=0;lane<64;lane++){
+                    threadIdx.x=lane;
+                    rotate<false>(bits(q.data()),bits(k.data()),bits(v.data()),nullptr,nullptr,
+                                  bits(kc.data()),bits(vc.data()),ctx,1e6f,1e-6f);
+                }
+            }
+            auto attn=pass ? attn_split_v2<1> : attn_split<1>;
+            for(int row=0;row<b*len;row++) run(64,[&]{
+                attn(vec(q.data()),vec(kc.data()),vec(vc.data()),y.data(),nullptr,ctx,1);
+            },row,0,b*len);
+            vector<Chunk> tmp(b);
+            vector<int> out(b,-1),tokens(b,-1);
+            for(int r=0;r<b;r++){
+                int dst=(r*(t+1)+pass*t)*32;
+                std::copy_n(q.data()+r*len*32,len*32,result.data()+dst);
+                std::copy_n(y.data()+r*len*32,len*32,result.data()+3*count+dst);
+                tmp[r]={{1.f,11+r},0};
+                run(64,[&]{advance(tmp.data(),out.data(),tokens.data(),&cursor,nullptr,1);},r,0,b);
+                assert(tokens[r]==11+r && out[r]==tokens[r]);
+            }
+            assert(cursor==t+pass);
+        }
+        int dst=count;
+        for(auto cache : {&kc,&vc}) for(int r=0;r<b;r++){
+            auto p=cache->data()+r*cap*32;
+            std::copy_n(p,(t+1)*32,result.data()+dst);
+            dst+=(t+1)*32;
+            for(int i=(t+1)*32;i<cap*32;i++) assert(p[i]==~u64(0));
+        }
+        output(result);
+        return 0;
+    }
     if(!strcmp(argv[1],"reduce")){
         int splits=atoi(argv[2]);
         vector<float4> tmp(33*splits);
@@ -2204,8 +2377,8 @@ template<class V> V host_mma(uint64_t a,uint64_t b,V c) {
     return c;
 }
 
-template<class Fn> void run(int threads,Fn fn,int bx=0,int by=0,int nx=1,int ny=1){
-    blockIdx=dim3(bx,by,0); gridDim=dim3(nx,ny); blockDim=dim3(threads);
+template<class Fn> void run(int threads,Fn fn,int bx=0,int by=0,int nx=1,int ny=1,int bz=0){
+    blockIdx=dim3(bx,by,bz); gridDim=dim3(nx,ny); blockDim=dim3(threads);
     std::vector<std::thread> workers;
     for(int t=0;t<threads;t++) workers.emplace_back([&,t]{threadIdx=dim3(t,0,0); fn();});
     for(auto &worker:workers) worker.join();
@@ -2455,6 +2628,89 @@ template<bool Gate> void expert_math(){
     }
 }
 
+// Two nonzero codes in a [0,1] group. GEMV cancels 15*s - 15*s
+// exactly. Rounding each operand for MFMA changes the eighth expert.
+void q4_router_boundary(){
+    constexpr int k=64, e=9, top=8;
+    B x(16*k), single(k), four(4*k), many(16*k), w(e*k);
+    Weights a(k*k,1);
+    std::fill(a.data.begin(),a.data.end(),0);
+    std::fill(a.meta.begin(),a.meta.end(),Q4Params<__half>{__half(1.f/15),0});
+    a.data[0]=0xf1;
+    a.data[k/8]=0xf00;
+    for(int i=0;i<16;i++){
+        x[i*k]=mat_bf16(15); x[i*k+1]=mat_bf16(-1); x[i*k+2]=mat_bf16(1);
+    }
+    for(int i=0;i<7;i++) w[i*k+1]=mat_bf16(1);
+    w[7*k]=mat_bf16(1);
+    run(256,[&]{
+        q4_vec_2col<1,false,true>(x.data(),a.panel(),a.panel(),single.data(),nullptr,1,k,k,true);
+        q4_g64_gemv_m4_flat<2,false,true>(vec(x),a.panel().words,a.meta.data(),
+                                           nullptr,nullptr,four.data(),nullptr,k,k);
+        q4_g64_mfma_gemm<16,16,true>(vec(x),a.panel(),many.data(),nullptr,16,k,k,true,1);
+    });
+    assert(!single[0] && !four[0] && mat_f32(many[0])==-1.f/256);
+    for(auto src : {single.data(),four.data(),many.data()}){
+        int ids[top]; float p[top];
+        run(256,[&]{router(src,vec(w),ids,p,e,top,k,true,nullptr,nullptr,0,0);});
+        assert(ids[7]==(src==many.data() ? 8 : 7));
+    }
+}
+
+B moe_batch(int m){
+    constexpr int k=64,e=12,top=8,n=8;
+    int cursor=2, routes=m*top;
+    B x=input(m*k,14), w=input(e*k,42), res=input(m*n,12), y(m*n);
+    vector<int> ids(routes,-1),trace(8*routes,-1);
+    vector<float> scores(m*e,NAN),p(routes,NAN),partial(routes*n,NAN);
+    for(int r=0;r<m;r++){
+        for(int j=0;j<e/4;j++) run(64,[&]{
+            router_scores(x.data(),vec(w),scores.data(),e,k);
+        },j,r,e/4,m);
+        run(64,[&]{router_select(scores.data(),ids.data(),p.data(),e,top,true,
+                                 trace.data(),&cursor,4,1);},r,0,m);
+        vector<int> order;
+        for(int j=0;j<e;j++){
+            double dot=0;
+            for(int i=0;i<k;i++) dot+=double(mat_f32(x[r*k+i]))*mat_f32(w[j*k+i]);
+            assert(scores[r*e+j]==dot);
+            order.push_back(j);
+        }
+        std::stable_sort(order.begin(),order.end(),[&](int a,int b){return scores[r*e+a]>scores[r*e+b];});
+        double mass=0;
+        for(int j=0;j<top;j++) mass+=std::exp(double(scores[r*e+order[j]]));
+        for(int j=0;j<top;j++){
+            int i=r*top+j;
+            assert(ids[i]==order[j] && trace[6*routes+i]==ids[i]);
+            assert(std::abs(p[i]-std::exp(double(scores[r*e+order[j]]))/mass)<1e-6);
+        }
+    }
+    assert(std::count(trace.begin(),trace.end(),-1)==7*routes);
+    // Exercise the first output tile of both projections with independent
+    // inputs. Split the grid inside a ballot window, including a padded CTA.
+    B active=input(routes*k,22),gate(routes*n,0xffff);
+    Weights a(e*n*k,7),b(e*n*k,9);
+    int height=routes/2+1;
+    for(int i=0;i<2*height;i++) run(256,[&]{
+        experts<true,true,true>(x.data(),ids.data(),a.panel(),b.panel(),gate.data(),e,top,n,k,routes);
+        experts<false,true,true>(active.data(),ids.data(),a.panel(),{},partial.data(),e,top,n,k,routes);
+    },0,i%height,1,height,i/height);
+    for(int r=0;r<m;r++) for(int c=0;c<n;c++){
+        blockIdx=dim3(0,r%2,r/2); gridDim=dim3(1,2); threadIdx.x=c;
+        combine(partial.data(),p.data(),y.data(),res.data(),top,n,m);
+        double sum=mat_f32(res[r*n+c]);
+        for(int j=0;j<top;j++){
+            int i=r*top+j, col=ids[i]*n+c;
+            assert(gate[i*n+c]==mat_bf16(gated(a.dot(x,r,col,k),b.dot(x,r,col,k))));
+            double down=a.dot(active,i,col,k);
+            assert(partial[i*n+c]==down);
+            sum+=p[i]*down;
+        }
+        assert(std::abs(mat_f32(y[r*n+c])-sum)<=.004*std::abs(sum)+1e-6);
+    }
+    return B(y.begin(),y.begin()+n);
+}
+
 template<int Count> void pointwise(int n=Count*2048){
     B x=input(n,3),w=input(n,10),y(n);
     run(256,[&]{norm_vec<Count>(vec(x),vec(w),vec(y),1e-6f,n/8);});
@@ -2588,6 +2844,9 @@ int main(){
     m4_split_math(); m4_vs_single();
     pointwise<1>(); pointwise<2>(); pointwise<1>(192); pointwise<2>(3136);
     routing(128,false,true); routing(69,true,false);
+    q4_router_boundary();
+    auto solo=moe_batch(1);
+    for(int m : {4,16}) assert(moe_batch(m)==solo);
     attention_math<1>(1,74,1,false); attention_math<2>(1,57,3,false);
     attention_math<1>(1,3,7,false); attention_math<2>(1,8,1,false);
     attention_math<4>(1,30,1,false); attention_math<8>(1,12,3,false);
