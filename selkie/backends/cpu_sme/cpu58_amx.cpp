@@ -1,4 +1,5 @@
 #include "cpu58_core.h"
+#ifdef SELKIE_AMX
 #include <immintrin.h>
 
 namespace {
@@ -14,43 +15,43 @@ static_assert(sizeof(config) == 64 && offsetof(Palette,rows) == 48 &&
               config.rows[2] * config.cols[2] == 1024);
 
 template<bool S8>
-void project(const Gemm &g, MicroScratch &s) noexcept {
+void project(const Gemm &g, MicroScratch &s, int tid = 0, int workers = 1) noexcept {
     constexpr unsigned step = S8 ? 4 : 2;
     const auto groups = (g.k+step-1)/step;
-    for (size_t r = 0; r < g.m; r += 16) {
+    const size_t across = (g.n+15)/16;
+    for (size_t tile = tid; tile < ((g.m+15)/16)*across; tile += workers) {
+        const size_t r = tile/across*16, n = tile%across*16;
         const size_t rows = std::min<size_t>(16,g.m-r);
-        for (size_t n = 0; n < g.n; n += 16) {
-            const size_t cols = std::min<size_t>(16,g.n-n);
-            _tile_zero(0);
-            for (size_t base = 0; base < groups; base += 16) {
-                const auto count = std::min<size_t>(16,groups-base);
-                auto b = static_cast<const uint8_t *>(g.b)+((n/32*groups+base)*32+n%32)*4;
-                auto a = static_cast<const uint8_t *>(g.a)+base*128+r*4;
-                if (rows < 16 || count < 16 || g.k%step) std::memset(s.rows,0,sizeof s.rows);
-                for (size_t j = 0; j < count; ++j) {
-                    const size_t bytes = std::min<size_t>(step,g.k-(base+j)*step)*(4/step);
-                    for (size_t i = 0; i < rows; ++i)
-                        std::memcpy(s.rows+i*64+j*4,a+j*128+i*4,bytes);
-                }
-                _tile_loadd(1,s.rows,64);
-                if (count == 16 && cols == 16 && (base+count < groups || !(g.k%step))) {
-                    _tile_loadd(2,b,128);
-                } else {
-                    std::memset(s.weights,0,sizeof s.weights);
-                    for (size_t j = 0; j < count; ++j) {
-                        size_t bytes = std::min<size_t>(step,g.k-(base+j)*step)*(4/step);
-                        for (size_t i = 0; i < cols; ++i)
-                            std::memcpy(s.weights+j*64+i*4,b+j*128+i*4,bytes);
-                    }
-                    _tile_loadd(2,s.weights,64);
-                }
-                if constexpr (S8) _tile_dpbssd(0,1,2);
-                else _tile_dpbf16ps(0,1,2);
+        const size_t cols = std::min<size_t>(16,g.n-n);
+        _tile_zero(0);
+        for (size_t base = 0; base < groups; base += 16) {
+            const auto count = std::min<size_t>(16,groups-base);
+            auto b = static_cast<const uint8_t *>(g.b)+((n/32*groups+base)*32+n%32)*4;
+            auto a = static_cast<const uint8_t *>(g.a)+(r/32*groups+base)*128+r%32*4;
+            if (rows < 16 || count < 16 || g.k%step) std::memset(s.rows,0,sizeof s.rows);
+            for (size_t j = 0; j < count; ++j) {
+                const size_t bytes = std::min<size_t>(step,g.k-(base+j)*step)*(4/step);
+                for (size_t i = 0; i < rows; ++i)
+                    std::memcpy(s.rows+i*64+j*4,a+j*128+i*4,bytes);
             }
-            _tile_stored(0,s.tail,64);
-            for (size_t i = 0; i < rows; ++i)
-                std::memcpy(static_cast<uint8_t *>(g.out)+((r+i)*g.n+n)*4,s.tail+i*16,cols*4);
+            _tile_loadd(1,s.rows,64);
+            if (count == 16 && cols == 16 && (base+count < groups || !(g.k%step))) {
+                _tile_loadd(2,b,128);
+            } else {
+                std::memset(s.weights,0,sizeof s.weights);
+                for (size_t j = 0; j < count; ++j) {
+                    size_t bytes = std::min<size_t>(step,g.k-(base+j)*step)*(4/step);
+                    for (size_t i = 0; i < cols; ++i)
+                        std::memcpy(s.weights+j*64+i*4,b+j*128+i*4,bytes);
+                }
+                _tile_loadd(2,s.weights,64);
+            }
+            if constexpr (S8) _tile_dpbssd(0,1,2);
+            else _tile_dpbf16ps(0,1,2);
         }
+        _tile_stored(0,s.tail,64);
+        for (size_t i = 0; i < rows; ++i)
+            std::memcpy(static_cast<uint8_t *>(g.out)+((r+i)*g.n+n)*4,s.tail+i*16,cols*4);
     }
 }
 
@@ -110,4 +111,57 @@ void c58_amx(Micro58 &job) noexcept {
     _tile_release();
     // The caller verifies and erases the complete private MicroScratch.
 }
+void c58_amx_gemm(void *ctx, int tid, int workers) noexcept {
+    const auto &g = *static_cast<const Gemm *>(ctx);
+    alignas(64) MicroScratch s{};
+    _tile_loadconfig(&config);
+    if (g.kind == 2) project<true>(g,s,tid,workers);
+    else project<false>(g,s,tid,workers);
+    _tile_release();
+    erase58(&s,sizeof s);
+}
+
+// The scheduler supplies one expert and disjoint route/column rectangles.
+void c58_amx_moe_chunk(Moe &m, const size_t *routes, size_t first, size_t last,
+                       size_t begin, size_t end) noexcept {
+    alignas(64) MicroScratch s{};
+    const size_t expert = m.expert(routes[first]);
+    const auto *weights = static_cast<const int8_t *>(m.codes)+expert*m.n*m.k;
+    const auto *scales = static_cast<const float *>(m.scales)+expert*m.n;
+    _tile_loadconfig(&config);
+    for (size_t r = first; r < last; r += 16) {
+        const size_t rows = std::min<size_t>(16,last-r);
+        for (size_t n = begin; n < end; n += 16) {
+            const size_t cols = std::min<size_t>(16,end-n);
+            _tile_zero(0);
+            for (size_t base = 0; base < m.k; base += 64) {
+                const auto count = std::min<size_t>(64,m.k-base);
+                if (count < 64 || rows < 16) std::memset(s.rows,0,sizeof s.rows);
+                if (count < 64 || cols < 16) std::memset(s.weights,0,sizeof s.weights);
+                for (size_t i = 0; i < rows; ++i) {
+                    const auto row = routes[r+i]/m.top;
+                    std::memcpy(s.rows+i*64,static_cast<const int8_t *>(m.x)+row*m.k+base,count);
+                }
+                for (size_t j = 0; j < cols; ++j) {
+                    const auto *src = weights+(n+j)*m.k+base;
+                    for (size_t k = 0; k < count; k += 4)
+                        std::memcpy(s.weights+k*16+j*4,src+k,std::min<size_t>(4,count-k));
+                }
+                _tile_loadd(1,s.rows,64);
+                _tile_loadd(2,s.weights,64);
+                _tile_dpbssd(0,1,2);
+            }
+            _tile_stored(0,s.tail,64);
+            for (size_t i = 0; i < rows; ++i) {
+                const size_t route = routes[r+i];
+                for (size_t j = 0; j < cols; ++j)
+                    m.out[route*m.n+n+j] = float(std::bit_cast<int32_t>(s.tail[i*16+j])) *
+                                           (m.sx[route/m.top]*scales[n+j]);
+            }
+        }
+    }
+    _tile_release();
+    erase58(&s,sizeof s);
+}
 void c58_amx_release(void *, int, int) noexcept { _tile_release(); }
+#endif

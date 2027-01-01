@@ -1,6 +1,7 @@
 """Wave 58 projections and per-request state for verified HF CoreIR graphs."""
 from __future__ import annotations
 
+import os
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
@@ -20,6 +21,7 @@ from selkie.serve.hf_loader import (
 from selkie.weight_bundle import PackedPlanes, decode_bf16, decode_packed
 from selkie.weight_stream import aligned_buffer
 from . import load_cpu_sme_ext
+from .decode_plan import native_steps
 
 
 def available() -> bool:
@@ -101,16 +103,20 @@ class _Episode:
         np.copyto(result, x, casting="unsafe")
         return result
 
+    def reserve_slot(self, name, shape, dtype):
+        old = self.state.get(name)
+        if old is None or old.shape != shape or old.dtype != np.dtype(dtype):
+            new = self.empty(shape, dtype, persistent=True)
+            new.fill(0)
+            if old is not None:
+                # Capacity grows before wrapping, so committed rows are in order.
+                new[:len(old)] = old
+            self.state[name] = new
+        return self.state[name]
+
     def reserve(self, slots):
         for slot in slots:
-            old = self.state.get(slot.name)
-            if old is None or old.shape != slot.shape:
-                new = self.empty(slot.shape, slot.dtype, persistent=True)
-                new.fill(0)
-                if old is not None:
-                    # Capacity grows before wrapping, so committed rows are in order.
-                    new[:len(old)] = old
-                self.state[slot.name] = new
+            self.reserve_slot(slot.name, slot.shape, slot.dtype)
 
     def _wipe(self, slabs):
         if slabs:
@@ -177,14 +183,18 @@ def _native_projection(graph, node):
 class _CpuCoreIRExecutor:
     """Specialize only the concrete, verified HF serving ABI.
 
-    State effects here are whole-slot committed reads/writes. The frontend emits
-    explicit guarded gathers/scatters for ring wrap. Reference primitive helpers
-    retain reduction order, FP64 nonlinearities, casts and quantization fences.
+    Only closed subgraphs of verified primitives can bypass the interpreter.
+    Ring updates retain the frontend's snapshot semantics across chunk wraps.
     """
 
+    # Region-only callers may use the evaluator without a native runtime.
+    use_native_ops = False
+
     def __init__(self, loaded, ext, workers, stats, limit, quant, dtype, *,
-                 calibration=None, choice_policy=None, explicit_workers=None):
+                 calibration=None, choice_policy=None, explicit_workers=None, use_native_ops: bool | None = None):
         self.ext, self.workers, self.stats = ext, workers, stats
+        self.use_native_ops = (os.environ.get("SELKIE_CPU_NATIVE_OPS", "1") != "0"
+                               if use_native_ops is None else use_native_ops) and ext is not None
         self.calibration, self.choice_policy = calibration, choice_policy
         self.explicit_workers = explicit_workers
         self.dictionaries = {}
@@ -482,11 +492,18 @@ class _CpuCoreIRExecutor:
                     base = fence.inputs[0]
                     fused.add(i-2)
                 routed[i] = (graph.values[base].name, gather.inputs[1])
-        # Bound scratch residency across long stacks. A fused projection
-        # consumes the route IDs at the contraction, one op after the gather.
+        steps, skipped = native_steps(graph, capacity) if self.use_native_ops else ({}, set())
+        fused.update(skipped)
+        lazy = {step.params[0] for step in steps.values() if step.op in ("attention", "mla_attention")}
+        slots = tuple(slot for slot in graph.state_slots if slot.name not in lazy)
+        # Keep all inputs live until their fused consumer runs. Skipped
+        # intermediates never enter the episode's allocation or retirement sets.
         last = {}
         for i, node in enumerate(graph.nodes):
-            for key in node.inputs + node.outputs:
+            if i in fused:
+                continue
+            inputs = steps[i].inputs if i in steps else node.inputs
+            for key in inputs + node.outputs:
                 last[key] = i
             if i in routed:
                 last[routed[i][1]] = i
@@ -494,28 +511,34 @@ class _CpuCoreIRExecutor:
         for key, i in last.items():
             if key not in graph.outputs:
                 retire[i].append(key)
-        return graph, routed, fused, retire
+        schedule = tuple((i, node, tuple(graph.values[v] for v in node.outputs), steps.get(i))
+                         for i, node in enumerate(graph.nodes) if i not in fused)
+        return graph, routed, schedule, retire, slots
+
+    def _capacity(self, end):
+        return min(self.limit, 1 << max(3, (end - 1).bit_length()))
 
     def forward(self, ep, tokens, cancel):
         batch, seq = tokens.shape
         end = ep.pos + seq
         if seq < 1 or end > self.limit:
             raise ValueError("Invalid CPU episode length")
-        capacity = min(self.limit, 1 << max(3, (end - 1).bit_length()))
-        graph, routed, fused, retire = self.plan(batch, seq, capacity)
-        ep.reserve(graph.state_slots)
+        capacity = self._capacity(end)
+        graph, routed, schedule, retire, slots = self.plan(batch, seq, capacity)
+        ep.reserve(slots)
         self.stats["decode_calls" if ep.pos else "prefill_calls"] += 1
         self.stats["tokens_processed"] += batch * seq
         self.stats["max_batch"] = max(batch, self.stats["max_batch"])
         feed = dict(self.weights, tokens=tokens, logical_pos=ep.track(np.asarray(ep.pos)))
         # Packed matrices are resolved by the projection kernel using the key.
         values = {i: feed.get(graph.values[i].name) for i in graph.inputs}
-        for i, node in enumerate(graph.nodes):
+        for index, (i, node, out, step) in enumerate(schedule):
+            if index and index % 64 == 0:
+                ep.release(values.values())
             if cancel.is_set():
                 raise _Cancelled
-            out = tuple(graph.values[j] for j in node.outputs)
-            if i in fused:
-                result, out = (), ()
+            if step is not None:
+                result = self._native(ep, step, tuple(values[j] for j in step.inputs), out[0].shape, capacity)
             elif i in routed:
                 name, ids = routed[i]
                 result = self._routed(ep, name, values[ids], values[node.inputs[0]], out[0].shape)
@@ -531,13 +554,80 @@ class _CpuCoreIRExecutor:
                 values[t.id] = a
             for key in retire.get(i, ()):
                 values.pop(key, None)
-            if i % 128 == 127:
-                ep.release(values.values())
         logits = ep.copy(values[graph.outputs[0]][:, -1, :ep.engine.info.vocab_size])
         if not ep.track(np.isfinite(logits)).all():
             raise EngineError("Nonfinite CPU logits")
         ep.pos = end
         return logits
+
+    @staticmethod
+    def _contiguous(ep, x, dtype=None):
+        dtype = dtype or x.dtype
+        return x if x.flags.c_contiguous and x.flags.aligned and x.dtype == dtype else ep.copy(x, dtype)
+
+    def _native(self, ep, step, args, shape, capacity):
+        dtype = args[0].dtype
+        if len(args) > 1 and step.op in ("activation", "attention", "mla_attention"):
+            dtype = np.result_type(args[0], args[1])
+        x = self._contiguous(ep, args[0], dtype)
+        y = ep.empty(shape, x.dtype)
+        if step.op == "rmsnorm":
+            width = shape[-1]
+            self.ext.ops_rmsnorm(x.reshape(-1, width), self._contiguous(ep, args[1]),
+                                 y.reshape(-1, width), *step.params, workers=self.workers)
+        elif step.op == "rope":
+            freq, *params = step.params
+            self.ext.ops_rope(x, self._contiguous(ep, args[1]), freq, y, *params, workers=self.workers)
+        elif step.op == "activation":
+            kind, p, q = step.params
+            up = self._contiguous(ep, args[1], x.dtype) if len(args) == 2 else None
+            self.ext.ops_activation(kind, x, up, y, p, q, workers=self.workers)
+            self.stats["native_vector_calls"] += 1
+        else:
+            self._attention(ep, step, x, args[1:], y, capacity)
+        self.stats["native_" + step.op + "_calls"] += 1
+        return y
+
+    def _attention(self, ep, step, q, args, y, capacity):
+        slot, scale, window, softcap, width = step.params
+        mla = step.op == "mla_attention"
+        if q.ndim == 6:
+            b, t, kv, group, _, _ = q.shape
+            q = q.reshape(b, t, kv*group, width)
+            args = tuple(self._contiguous(ep, a, q.dtype).reshape(b, t, kv, width) for a in args)
+        batch, time, heads, _ = q.shape
+        out = y.reshape(batch, time, heads, -1)
+        data = self._contiguous(ep, args[0], q.dtype)
+        extra = 1 if slot or mla else 2
+        aux = self._contiguous(ep, args[extra], q.dtype) if len(args) > extra else None
+        ring = None
+        if slot:
+            ring = ep.reserve_slot(slot, (capacity, batch, *data.shape[2:]), q.dtype)
+
+        def attend(query, new, dest, pos):
+            if ring is not None:
+                self.ext.ops_kv_commit(ring, new, None, pos, workers=self.workers)
+                self.stats["native_kv_commit_calls"] += 1
+            k = new if ring is None else None
+            if mla:
+                self.ext.ops_mla_attention(query, k, dest, width, scale, pos, window, softcap,
+                                           ring_kv=ring, uv=aux, workers=self.workers)
+            else:
+                v = self._contiguous(ep, args[1], q.dtype) if ring is None else None
+                self.ext.ops_attention(query, k, v, dest, scale, pos, window, softcap,
+                                       sinks=aux, ring_kv=ring, workers=self.workers)
+
+        # Committing a whole wrapping chunk could evict keys still needed by
+        # its first queries. Publish one token at a time only in that case.
+        if slot and time > 1 and ep.pos + time > capacity:
+            for t in range(time):
+                with ep.workspace():
+                    part = ep.empty((batch, 1, heads, out.shape[-1]), q.dtype)
+                    attend(self._contiguous(ep, q[:, t:t+1]), self._contiguous(ep, data[:, t:t+1]),
+                           part, ep.pos+t)
+                    out[:, t:t+1] = part
+        else:
+            attend(q, data, out, ep.pos if slot else 0)
 
     def _region(self, ep, graph, args, cancel):
         """Keep region intermediates in the same wipe domain as the outer graph."""
@@ -572,16 +662,38 @@ class _CpuCoreIRExecutor:
                 self.stats["fallback_gemm_calls"] += 1
             return interp._contraction(args, p, out_dtype=out[0].dtype)
         if op == CoreOp.SemiringMap:
-            if p.get("op") == "swiglu" and "out_dtype" not in p and len(args) == 2 and x.shape[-1] % 8 == 0:
-                width = x.shape[-1]
-                gate, up = ep.copy(x).reshape(-1, width), ep.copy(args[1]).ravel()
-                result = ep.empty(gate.shape)
-                self.ext.vector(2, gate, up, None, result, width, 0., 0., False, self.workers)
-                self.stats["native_vector_calls"] += 1
-                result = result.reshape(shape)
-            else:
-                result = interp._map(args, p, out_dtype=out[0].dtype)
+            if (self.use_native_ops and p == {"op": "add"} and not node.meta.rounding_fence
+                    and len(args) == 2 and shape and x.shape == shape and x.dtype.char in "fd"
+                    and args[1].dtype.char in "fd" and args[1].shape in (shape, shape[-1:])
+                    and out[0].dtype.startswith("f")):
+                dtype = np.result_type(x, args[1])
+                result = ep.empty(shape, dtype)
+                self.ext.ops_residual_add(self._contiguous(ep, x, dtype),
+                                          self._contiguous(ep, args[1], dtype), result, workers=self.workers)
+                self.stats["native_residual_add_calls"] += 1
+                return result
+            result = interp._map(args, p, out_dtype=out[0].dtype)
             return interp._map_output(result, p, out[0].dtype)
+        if (self.use_native_ops and op in (CoreOp.Reduce, CoreOp.TopK) and x.ndim and x.dtype.char in "fd"
+                and not node.meta.rounding_fence and p.get("axis", -1) in (-1, x.ndim-1)
+                and p.get("out_dtype") in (None, "f32", "fp32", "float32", "f64", "fp64", "float64")):
+            target = p.get("out_dtype")
+            dtype = np.dtype(interp._DTYPE_NAMES.get(target, target)) if target else x.dtype
+            if p.get("op") == "softmax" and p.keys() <= {"op", "axis", "safe", "out_dtype"}:
+                data = self._contiguous(ep, x, np.promote_types(x.dtype, dtype)).reshape(-1, x.shape[-1])
+                result = ep.empty(data.shape, data.dtype)
+                self.ext.ops_softmax(data, result, p.get("safe", True), workers=self.workers)
+                self.stats["native_softmax_calls"] += 1
+                return self._contiguous(ep, result.reshape(shape), dtype)
+            if (op == CoreOp.TopK and p.get("largest", True) and not p.get("nan_high")
+                    and p.keys() <= {"k", "axis", "largest", "nan_high", "out_dtype"}):
+                data = self._contiguous(ep, x, dtype).reshape(-1, x.shape[-1])
+                k = shape[-1]
+                top = ep.empty((len(data), k), dtype)
+                ids = ep.empty(top.shape, np.int64)
+                self.ext.ops_topk(data, top, ids, k, workers=self.workers)
+                self.stats["native_topk_calls"] += 1
+                return (top.reshape(shape), ids.reshape(shape)) if len(out) == 2 else top.reshape(shape)
         if op == CoreOp.Reduce:
             return interp._reduce(node, x, p)
         if op == CoreOp.AssociativeScan:
@@ -641,7 +753,8 @@ class _CpuCoreIRExecutor:
 
 
 class CpuSmeServeEngine(LogitsEngine):
-    def __init__(self, loaded, *, workers, dtype, calibration="auto", choice_policy=None, **options):
+    def __init__(self, loaded, *, workers, dtype, calibration="auto", choice_policy=None,
+                 use_native_ops: bool | None = None, **options):
         super().__init__(model_path=loaded.model_path, backend="cpu_sme", **options)
         if workers is not None and (type(workers) is not int or workers < 1):
             raise ValueError("workers must be a positive integer")
@@ -659,7 +772,8 @@ class CpuSmeServeEngine(LogitsEngine):
         self._executor = _CpuCoreIRExecutor(loaded, ext, self.workers, self.stats,
                                            self.info.max_model_len, self.info.quant, dtype,
                                            calibration=calibration, choice_policy=choice_policy,
-                                           explicit_workers=workers)
+                                           explicit_workers=workers, use_native_ops=use_native_ops)
+        self.use_native_ops = self._executor.use_native_ops
 
     @property
     def wipe_count(self):
