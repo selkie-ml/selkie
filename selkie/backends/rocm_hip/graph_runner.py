@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes as ct
 import os
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -54,6 +55,36 @@ def _kernel_build_flags() -> tuple[str, ...]:
     )
 
 
+def _patch_workload_query_source(source: str) -> str:
+    """Apply the captured pointer layout to dummy operands before dispatch."""
+    # Some bridges also accept a one-bit shorthand for both offsets. Keep
+    # that path intact and add the full mask for split launches (p[6] live).
+    if re.search(r"\bdims\s*\[\s*14\s*\](?!\s*&\s*1\b)", source):
+        return source
+    marker = "selected_index = dims[15];"
+    if source.count(marker) != 1:
+        raise ValueError("unrecognized workload query bridge")
+    return source.replace(marker, """const unsigned null_ptr_mask = unsigned(dims[14]);
+        if (!(null_ptr_mask & 1u)) {
+            for (int i = 0; i < 16; ++i)
+                if (null_ptr_mask & (1u << i)) p[i] = nullptr;
+        }
+        """ + marker)
+
+
+def _workload_capabilities(source: str) -> frozenset[str]:
+    """The shared library exposes internal dispatcher keys through launch()."""
+    keys = set(re.findall(r'\bis\("([a-z0-9_]+)"\)', source))
+    names = {key for key in keys if key.startswith(("q4_g64_", "moe_", "dequantize_q4_"))
+             and ("_finite" in key or key.endswith("_stream"))
+             or key in ("moe_router_topk_fused", "gqa_decode_attn_w71b_bf16", "hip_loop_attention_w71b")}
+    if "gqa_decode_attn_w71b_bf16" in names:
+        names.update(("attn_reduce_fast", "gqa_v2h4_s8", "gqa_cta_xcd", "gqa_decode_mfma_bf16"))
+    if "moe_bf16_grouped_finite" in names and "s_wave_counts" in source:
+        names.add("moe_group_build_warp_lds")
+    return frozenset(names)
+
+
 @lru_cache(maxsize=8)
 def build(target: str, kernel_flags: tuple[str, ...] | None = None) -> Path:
     """Private process-local builds. Never load binaries from earlier runs."""
@@ -75,9 +106,11 @@ def build(target: str, kernel_flags: tuple[str, ...] | None = None) -> Path:
     if source.startswith("learn_"):
         from .learn_probes import ROCM_LEARN_PROBES_SOURCE
         source = dest.with_suffix(".hip")
-        source.write_text(ROCM_LEARN_PROBES_SOURCE)
+        body = ROCM_LEARN_PROBES_SOURCE
         if target == "libhip_learn_workload.so":
+            body = _patch_workload_query_source(body)
             flags.extend(["-DSELKIE_QUERY_WORKLOAD", "-I", str(_HERE)])
+        source.write_text(body)
     if source == "gfx942_kernels.hip" or target == "libhip_learn_workload.so":
         flags.extend(frozen)
     cmd = ["/usr/bin/hipcc", "--offload-arch=gfx942", "-O3", *flags, "-std=c++17",
@@ -241,6 +274,10 @@ class LiveHipGraphDriver:
         before = build.cache_info().misses
         self.kernels = None if calibration_only else ct.CDLL(
             str(build("libgfx942_kernels.so", self._kernel_flags)))
+        if self.kernels is not None:
+            self.kernels._kernel_flags = self._kernel_flags
+            self.kernels._dispatch_keys = _workload_capabilities(
+                (_HERE / "gfx942_kernels.hip").read_text() + (_HERE / "transformer.hip").read_text())
         self.compile_count = build.cache_info().misses - before
         self.lib.hipGetErrorString.argtypes = [_I]
         self.lib.hipGetErrorString.restype = ct.c_char_p
@@ -331,9 +368,35 @@ class LiveHipGraphDriver:
     @cached_property
     def learn_workload(self):
         flags = getattr(self, "_kernel_flags", _kernel_build_flags())
-        return ct.CDLL(str(build("libhip_learn_workload.so", flags)))
+        library = ct.CDLL(str(build("libhip_learn_workload.so", flags)))
+        library._kernel_flags = flags
+        return library
 
-    def query_kernel_attrs(self, op, variant, dims, block_threads, dynamic_smem_bytes=0, **options):
+    def w71b_capabilities(self) -> frozenset[str]:
+        library = getattr(self, "kernels", None)
+        if library is None:
+            return frozenset()
+        names = ("mat_bf16_finite", "attn_reduce_fast", "gqa_v2h4_s8", "gqa_cta_xcd",
+                 "gqa_decode_attn_w71b_bf16", "hip_loop_attention_w71b",
+                 "gqa_decode_attn_cta_xcd_bf16", "gqa_decode_mfma_bf16",
+                 "moe_group_build_warp_lds", "moe_router_topk_fused",
+                 "q4_g64_gemv_bf16_finite", "q4_g64_gemv_m4_split_finite",
+                 "q4_g64_gemv_dual_finite", "q4_g64_gemv_qkv_finite", "q4_g64_2col_finite",
+                 "q4_g64_mfma_gemm_finite", "q4_g64_mfma_split_finite",
+                 "q4_g64_mfma_dual_finite", "q4_g64_mfma_qkv_finite",
+                 "q4_g64_mfma_finite_gemm", "q4_g64_mfma_finite_split",
+                 "q4_g64_mfma_finite_dual", "q4_g64_mfma_finite_qkv",
+                 "moe_bf16_grouped_finite", "moe_bf16_decode_finite")
+        query = getattr(library, "selkie_w71b_has_capability", None)
+        found = {name for name in names if getattr(library, name, None) is not None
+                 or (query is not None and query(name.encode()) == 1)}
+        found.update(getattr(library, "_dispatch_keys", ()))
+        if "gqa_decode_attn_cta_xcd_bf16" in found:
+            found.add("gqa_cta_xcd")
+        return frozenset(found)
+
+    def query_kernel_attrs(self, op, variant, dims, block_threads, dynamic_smem_bytes=0, *,
+                           interleaved=None, null_ptr_mask=None, **options):
         from .learn_probes import _image_digest, query_hip_kernel_attrs
         if self._capturing:
             raise RuntimeError("query resources outside graph capture")
@@ -341,8 +404,22 @@ class LiveHipGraphDriver:
             library = self.learn_probes
         else:
             library = self.learn_workload
-            if self.kernels is not None and getattr(self, "_kernel_flags", None) is not None:
-                options.setdefault("image_digest", _image_digest(self.kernels._name))
+            flags = getattr(self, "_kernel_flags", None)
+            if flags is not None and any(getattr(image, "_kernel_flags", flags) != flags
+                                         for image in (library, self.kernels)):
+                raise ValueError("workload and deployed kernel flags differ")
+            if op.startswith("q4_g64_") or null_ptr_mask is not None:
+                from ...lower.w71c_binding import normalize_q4_resource_query
+                spec = normalize_q4_resource_query(
+                    op, variant, dims, interleaved=interleaved, null_ptr_mask=null_ptr_mask,
+                    m4_mode=("mfma" if os.getenv("GFX942_Q4_M4_MFMA") == "1"
+                             else os.getenv("GFX942_Q4_M4_MODE", "2col")))
+                dims = spec.dims
+                if (provenance := options.get("provenance")) is not None:
+                    provenance.update(specialization_id=spec.specialization_id,
+                                      null_ptr_mask=spec.null_ptr_mask)
+            if self.kernels is not None and flags is not None and "image_digest" not in options:
+                options["image_digest"] = _image_digest(self.kernels._name)
         return query_hip_kernel_attrs(library, op, variant, dims, block_threads, dynamic_smem_bytes, **options)
 
     def sync(self) -> None:

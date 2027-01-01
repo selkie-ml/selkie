@@ -1,7 +1,7 @@
 """Immutable, backend-independent whole-round tape and control block ABI."""
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, fields, replace
+from dataclasses import InitVar, dataclass, field, fields, replace
 from enum import Enum
 import hashlib
 import json
@@ -26,6 +26,7 @@ from .execution_ir import (
     _check_width, _disjoint_by_proof, _name, _positive, epoch_partition_proofs,
     _span_partition_certified, _valid_partition, expand_binding_effects, make_rcb, verify_partition_proof,
 )
+from .launch_geometry import LaunchGeometryV1, validate_launch_geometry
 from .physical_ir import PhysicalPlan, encoder_windows
 
 
@@ -53,9 +54,25 @@ class ExecutionPlan:
     wipe_slots: tuple[int, ...]
     kernels: tuple[KernelArtifactRef, ...]
     cache_policy: str = "default"
+    # The storage verifier requires exactly the original slots, even for
+    # empty bindings. Only bound tapes need an additional descriptor slot.
+    launch_geometries: InitVar[tuple[tuple[str, LaunchGeometryV1], ...]] = field(default=(), kw_only=True)
+
+    def __new__(cls, *args, launch_geometries=(), **kwargs):
+        if cls is ExecutionPlan and launch_geometries != ():
+            cls = _BoundExecutionPlan
+        return object.__new__(cls)
 
     def kernel_cache_key(self, kernel_id):
         kernel = next(k for k in self.kernels if k.kernel_id == kernel_id)
+        if self.launch_geometries:
+            ids = {op.op_id for epoch in self.epochs for op in epoch.ops
+                   if isinstance(op, LaunchNode) and op.kernel_id == kernel_id}
+            bound = sorted((name, g.canonical_digest()) for name, g in self.launch_geometries
+                           if name in ids or (not self.epochs and name == kernel_id))
+            if bound:
+                payload = kernel.source_key, self.cache_policy, bound
+                return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
         if self.cache_policy == "default":
             return kernel.source_key
         return hashlib.sha256(json.dumps((kernel.source_key, self.cache_policy)).encode()).hexdigest()
@@ -63,11 +80,20 @@ class ExecutionPlan:
     def with_epochs(self, epochs, **options) -> "ExecutionPlan":
         """Rebuild and verify a transformed tape against the same allocation."""
         options.setdefault("cache_policy", self.cache_policy)
+        options.setdefault("launch_geometries", self.launch_geometries)
         options.setdefault("force_direct", all(s.kind != "icb" for s in self.segments))
         return build_execution_plan(
             self.bucket_m, self.slots, epochs, self.kernels, rcb_slot=self.rcb_slot,
             out_slot=self.out_slot, ltw_slab_slot=self.ltw_slab_slot, physical=self.physical,
             **options)
+
+
+@dataclass(frozen=True, slots=True)
+class _BoundExecutionPlan(ExecutionPlan):
+    launch_geometries: tuple[tuple[str, LaunchGeometryV1], ...] = field(default=(), kw_only=True)
+
+    def storage_plan(self) -> ExecutionPlan:
+        return ExecutionPlan(**{f.name: getattr(self, f.name) for f in fields(ExecutionPlan)})
 
 
 def order_concurrent_ops(ops: tuple[LaunchNode, ...]) -> tuple[LaunchNode, ...]:
@@ -92,7 +118,10 @@ def compute_plan_digest(plan: ExecutionPlan) -> str:
                      or getattr(value, f.name) != ())}
 
     tape = {f.name: getattr(plan, f.name) for f in fields(plan)
-            if f.name not in ("physical", "plan_digest")}
+            if f.name not in ("physical", "plan_digest", "launch_geometries")}
+    if plan.launch_geometries:
+        tape["launch_geometries"] = [(name, g.to_dict()) for name, g in
+                                     sorted(plan.launch_geometries, key=lambda pair: pair[0])]
     if plan.cache_policy == "default":
         del tape["cache_policy"]  # Preserve the pre-Wave 69 executable identity.
     data = json.dumps(tape, default=encode, sort_keys=True, separators=(",", ":"))
@@ -681,7 +710,7 @@ def _physical_alias_sets(plan):
 def verify_shared_prefix_ro(plan: ExecutionPlan, shared_prefix_slots=(), *,
                             codec_receipts=(), expected_codec_receipts=None) -> None:
     """Check every binding and blit destination, including aliases of a shared prefix."""
-    require(type(plan) is ExecutionPlan and type(shared_prefix_slots) in (tuple, list, set, frozenset)
+    require(type(plan) in (ExecutionPlan, _BoundExecutionPlan) and type(shared_prefix_slots) in (tuple, list, set, frozenset)
             and type(codec_receipts) is tuple, "invalid shared prefix declarations")
     aliases, prefix = _physical_alias_sets(plan)
     prefix.update(_slot(plan, i).slot_id for i in shared_prefix_slots)
@@ -787,14 +816,61 @@ def _verify_wipe_contract(plan, contract):
         mil_tmp_wiped=contract.mil_tmp_wiped, mil_unload_wiped=contract.mil_unload_wiped)
 
 
-def verify_execution_plan(plan: ExecutionPlan, *, cache_line_bytes=None,
+def _check_launch_geometries(plan, q4_launches=None):
+    from ..representation_contracts import Q4LaunchV1
+
+    require(type(plan.launch_geometries) is tuple, "expected immutable launch geometries")
+    require(q4_launches is None or isinstance(q4_launches, Mapping), "expected Q4 launch mapping")
+    if not plan.launch_geometries:
+        require(not q4_launches, "unmatched Q4 launch entries on unbound plan")
+        return
+    ids = {op.op_id for epoch in plan.epochs for op in epoch.ops if isinstance(op, LaunchNode)}
+    seen = set()
+    q4_bound = set()
+    for pair in plan.launch_geometries:
+        require(type(pair) is tuple and len(pair) == 2, "invalid geometry pair")
+        name, geom = pair
+        require(type(name) is str and name.strip() and name not in seen, "invalid or duplicate op_id")
+        require(not plan.epochs or name in ids, "unknown geometry op_id")
+        seen.add(name)
+        require(type(geom) is LaunchGeometryV1, "expected LaunchGeometryV1")
+        validate_launch_geometry(geom)
+        if geom.q4_launch_key is not None:
+            require(q4_launches is not None and name in q4_launches,
+                    "Q4-bound geometry requires matching Q4LaunchV1")
+            q4 = q4_launches[name]
+            require(type(q4) is Q4LaunchV1, "expected Q4LaunchV1")
+            geom.validate_q4_launch_match(q4)
+            if geom.op_kind == "dense_gemm":
+                require(geom.batch == q4.m, "dense Q4 geometry batch disagrees with Q4LaunchV1.m")
+            else:
+                require(q4.m % geom.batch == 0 and 1 <= q4.m // geom.batch <= q4.expert_count,
+                        "MoE Q4 geometry batch disagrees with Q4LaunchV1")
+            q4_bound.add(name)
+        elif q4_launches is not None:
+            require(name not in q4_launches, "non-Q4 geometry cannot pair with Q4LaunchV1")
+    if q4_launches is not None:
+        require(set(q4_launches.keys()) == q4_bound, "unmatched Q4 launch entries")
+
+
+def with_launch_geometries(plan, launch_geometries, *, q4_launches=None) -> ExecutionPlan:
+    if type(plan) is _BoundExecutionPlan:
+        plan = plan.storage_plan()
+    updated = replace(plan, launch_geometries=tuple(launch_geometries))
+    _check_launch_geometries(updated, q4_launches)
+    return replace(updated, plan_digest=compute_plan_digest(updated))
+
+
+def verify_execution_plan(plan: ExecutionPlan, *, cache_line_bytes=None, q4_launches=None,
                           shared_prefix_slots=(), codec_receipts=(), expected_codec_receipts=None,
                           wipe_contract: WipeContract | None = None, strict_wipes=False,
                           registry=None, policy=None, profile=None) -> None:
     """Check a supplied tape independently, without repairing order or barriers."""
     try:
-        require(type(plan) is ExecutionPlan, "expected ExecutionPlan")
-        verify_execution_plan_static_isolation(plan, registry=registry, policy=policy)
+        require(type(plan) in (ExecutionPlan, _BoundExecutionPlan), "expected ExecutionPlan")
+        _check_launch_geometries(plan, q4_launches)
+        storage = plan.storage_plan() if type(plan) is _BoundExecutionPlan else plan
+        verify_execution_plan_static_isolation(storage, registry=registry, policy=policy)
         kernels = _check_resources(plan, profile=profile)
         verify_shared_prefix_ro(plan, shared_prefix_slots, codec_receipts=codec_receipts,
                                 expected_codec_receipts=expected_codec_receipts)
@@ -842,12 +918,14 @@ def build_execution_plan(bucket_m, slots, epochs, kernels, *, rcb_slot, out_slot
                          schedule_dag_opt: bool = False, eliminate_war_aliases: bool = True,
                          dag_layout_map=None, dag_allow_reorder: bool = True,
                          dag_cost_guided: bool = False, dag_preserve_pdl: bool = True,
-                         dag_profile_or_hw=None, dag_arena=None, cache_policy="default", backend=None) -> ExecutionPlan:
+                         dag_profile_or_hw=None, dag_arena=None, cache_policy="default", backend=None,
+                         launch_geometries=(), q4_launches=None) -> ExecutionPlan:
     """Build a deterministic verified tape from immutable resource and epoch descriptors."""
     try:
         plan = ExecutionPlan(bucket_m, "", physical, tuple(slots), rcb_slot, out_slot,
                              ltw_slab_slot, tuple(epochs), (), (), tuple(kernels),
-                             _resolved_policy(cache_policy, profile, backend))
+                             _resolved_policy(cache_policy, profile, backend),
+                             launch_geometries=tuple(launch_geometries))
         by_id = _check_resources(plan, profile=profile)
         wipe = tuple(s.slot_id for s in plan.slots if s.storage is not StorageClass.WEIGHT_RO)
         epochs = tuple(_schedule(plan, by_id, building=True, auto_barriers=auto_barriers,
@@ -855,8 +933,9 @@ def build_execution_plan(bucket_m, slots, epochs, kernels, *, rcb_slot, out_slot
         segments = partition_segments(epochs, by_id, force_direct=force_direct)
         plan = replace(plan, epochs=epochs, segments=segments, wipe_slots=wipe)
         plan = replace(plan, plan_digest=compute_plan_digest(plan))
-        verify_execution_plan(plan, cache_line_bytes=cache_line_bytes, profile=profile,
-                              shared_prefix_slots=shared_prefix_slots, codec_receipts=codec_receipts,
+        verify_execution_plan(plan, cache_line_bytes=cache_line_bytes, q4_launches=q4_launches,
+                              profile=profile, shared_prefix_slots=shared_prefix_slots,
+                              codec_receipts=codec_receipts,
                               expected_codec_receipts=expected_codec_receipts,
                               wipe_contract=wipe_contract, strict_wipes=strict_wipes,
                               registry=registry, policy=policy)
@@ -1103,6 +1182,7 @@ def apply_causal_slice_to_plan(plan: ExecutionPlan, sliced_plan: CausalSlicePlan
         plan.bucket_m, emitted.slots, epochs, tuple(k for k in plan.kernels if k.kernel_id in retained),
         rcb_slot=plan.rcb_slot, out_slot=plan.out_slot, ltw_slab_slot=plan.ltw_slab_slot,
         physical=expected_physical, profile=profile, force_direct=all(s.kind != "icb" for s in plan.segments),
+        launch_geometries=tuple(pair for pair in plan.launch_geometries if pair[0] in survivors),
     )
 
 

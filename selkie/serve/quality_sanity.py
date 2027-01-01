@@ -49,6 +49,8 @@ class QualitySanityConfig:
     batch_isolation_max_new_tokens: int = 8
     batch_isolation_leak_kl_mbpb: float = 1.0
     batch_isolation_sibling_max_kl_mbpb: float = 0.05
+    parity_per_token: bool = False
+    parity_strict_trace: bool = False
 
     def __post_init__(self):
         for name, maximum in (("parity_max_new_tokens", 256), ("smoke_max_new_tokens", 256),
@@ -368,13 +370,20 @@ class _Comparison:
     unavailable: int = 0
     last_peak_step: int | None = None
 
-    def compare(self, row, ref, *, per_token=False):
+    def compare(self, row, ref, *, per_token=False, strict_trace=False):
         self.last_peak_step = None
         self.matches += sum(a == b for a, b in zip(row.ids, ref.ids))
         self.total += max(len(row.ids), len(ref.ids), 1)
         if row.logits is None or ref.logits is None:
             self.unavailable += 1
             return
+        if strict_trace:
+            if (row.logits.ndim != 2 or ref.logits.ndim != 2
+                    or row.logits.shape[-1] != ref.logits.shape[-1]
+                    or len(row.logits) != len(row.ids) or len(ref.logits) != len(ref.ids)
+                    or not len(row.ids)):
+                self.unavailable += 1
+                return
         # Greedy paths may diverge. Compare distributions only while their
         # conditioning tokens match, including the first differing decision.
         steps = min(len(row.logits), len(ref.logits))
@@ -435,7 +444,8 @@ def _parity(target, cfg, reference, outputs):
             continue
         else:
             ref = baseline[name]
-        metrics.compare(row, ref)
+        metrics.compare(row, ref, per_token=cfg.parity_per_token,
+                        strict_trace=cfg.parity_strict_trace)
         row.logits = None  # Coherence only needs the generated text and IDs.
     for row in baseline.values():
         row.logits = None
