@@ -11,7 +11,8 @@ from pathlib import Path
 from types import MappingProxyType
 
 from .autodiff import (InterconnectSpec, LossSpec, OptimizerSpec, RematPlan, ShardingPlan,
-                       TrainingGraph, TrainingOp, _matmul_flops, _replay_op_ids, build_training_graph)
+                       TrainingGraph, TrainingOp, _matmul_flops, _replay_op_ids, build_training_graph,
+                       moe_recompute_pair_default)
 from .dsl import _tensor_bytes
 from .hw_knowledge import harmonic_cache_hit_rate
 from .model_sim import _geometry_hw, dtype_pair_tops, resolve_profile
@@ -124,6 +125,8 @@ class TrainingSimReport:
                 return value.value
             if isinstance(value, dict):
                 return {k: encode(v) for k, v in value.items()}
+            if isinstance(value, frozenset):
+                return sorted(value)
             if isinstance(value, (list, tuple)):
                 return type(value)(map(encode, value))
             return value
@@ -307,24 +310,43 @@ def _layout(graph, plan):
 
 
 def _saved_bytes(graph, cp=1):
-    """Backward residuals internal to composite ops, in addition to named SSA edges."""
+    """Physical private saves, excluding SSA aliases and VJP-local reconstruction."""
     saved = {}
-    n, d = graph.batch_size * graph.seq_len, graph.spec.d_model
+    seen = {t.name for op in graph.forward_ops for t in op.outputs}
+    typed = {b.fwd_op_id: b.saved_residuals for b in graph.backward_ops}
     for op in graph.forward_ops:
-        a, size = dict(op.attrs), 0
-        if op.op is OpKind.GroupedMoE:
-            # Packed inputs, expert outputs and hidden gate. Top-2 replays the pair.
-            size = 2 * n * a["K"] * (2*d + a["f"] * (1 if a["K"] == 2 else 3))
-        elif op.op is OpKind.GatedDeltaNet:
+        if op.op_id not in typed:
+            continue
+        residuals = typed[op.op_id]
+        size = 0
+        for t in residuals:
+            if t.name in seen:
+                continue
+            if (op.op is OpKind.GroupedMoE and t.name.endswith(".moe_gu")
+                    and moe_recompute_pair_default(dict(op.attrs)["K"])):
+                continue
+            seen.add(t.name)
+            size += _tensor_bytes(t)
+        if op.op is OpKind.GatedDeltaNet and not residuals:
+            a = dict(op.attrs)
             # Each context rank saves an FP32 state at the start of every
             # local chunk. Keep global units until the per-rank division.
             chunks = cp * ceil(graph.seq_len / (cp * a["chunk_c"]))
             size = 4 * graph.batch_size * chunks * a["H_v"] * a["D_k"] * a["D_v"]
-        elif op.op is OpKind.ElementwiseAct and a["op"] == "swiglu":
-            size = 4 * prod(op.outputs[0].shape)
         if size:
             saved[op.outputs[0].name] = size
     return saved
+
+
+def compute_h_keep_bytes(b, mu_f):
+    """Incremental STORE traffic for one backward read."""
+    if b < 0 or mu_f not in (0, 1):
+        raise ValueError("invalid materialization or payload")
+    return (2 - mu_f) * b
+
+
+def price_remat_delta_bytes(b, mu_f, *, closure_reads=0, transient_writes=0, transient_reads=0):
+    return closure_reads + transient_writes + transient_reads - compute_h_keep_bytes(b, mu_f)
 
 
 def _pad(x, tile):
@@ -381,10 +403,14 @@ class _Cost:
     logical: int
     work: float
     sync: float
+    replay_work: float | None = None
 
     @property
     def ms(self):
         return self.work + self.sync
+
+    def replay(self):
+        return self if self.replay_work is None else replace(self, work=self.replay_work)
 
 
 def _auxiliary_padding(machine, graph, op, shapes, partitions, tp, backward):
@@ -464,13 +490,18 @@ def _op_cost(machine, graph, op, shapes, sizes, residual, partitions, tp, ep, im
         rows = tokens + e*tile/2 * tanh(tokens/(e*tile))
         rows *= 1 + sqrt(imbalance**2 + e/tokens)
         issued = machine.product(rows, 2*f, d, backward) + machine.product(rows, d, f, backward)
-        if backward and a["K"] == 2:
+        replay_pair = moe_recompute_pair_default(a["K"])
+        if backward and replay_pair:
             issued += gemm(rows, 2*f, d)
         scalar, exp = tokens*(f*(10 if backward else 4) + 2*d*factor), tokens*f
-        # Pack, gate/up, SwiGLU, down, unpermute and combine.
-        scratch = 2 * rows * (2*d + 3*f) * factor
+        # Packed inputs, expert outputs and hidden. The generic residual
+        # traffic already includes a retained pair. A temporary pair is
+        # written once per reconstruction, and dPair once in the VJP.
+        scratch = 2 * rows * (2*d + f) * factor
+        pair = (8 if a.get("pair_dtype") == "f32" else 4) * tokens * f
+        scratch += pair * (int(replay_pair) + int(backward))
         write += scratch
-        reuse += scratch + 2*tokens*d
+        reuse += scratch + 2*tokens*d + (0 if backward else residual/split)
         launches = 5*factor
     elif kind is _CE:
         family = "ce_loss"
@@ -535,7 +566,17 @@ def _op_cost(machine, graph, op, shapes, sizes, residual, partitions, tp, ep, im
     else:
         scalar = factor*sum(prod(t.shape) for t in op.outputs)/split
     work = machine.time(issued, scalar, exp, read, write, reuse, x+y+2*params)
-    return _Cost(family, logical, work, launches*machine.launch)
+    replay_work = None
+    if residual and not backward:
+        # Replay shifts a backward-only save (e.g. LSE) to the replay
+        # kernel. A gate/up pair already feeds forward SwiGLU, so replay
+        # incurs another write. The VJP read is common to both schedules.
+        b = residual / split
+        delta = price_remat_delta_bytes(b, int(kind is OpKind.GroupedMoE),
+                                        transient_writes=b, transient_reads=b)
+        if delta != b:
+            replay_work = machine.time(issued, scalar, exp, read, write - b + delta, reuse, x+y+2*params)
+    return _Cost(family, logical, work, launches*machine.launch, replay_work)
 
 
 @lru_cache(128)
@@ -574,7 +615,7 @@ def _forward_costs(graph, profile, sharding, *, moe_imbalance=.15, full_causal_a
         physical_overlay_sha256 = _ACTIVE_PHYSICAL_SHA256.get()
     tape = _tape(graph, resolve_profile(profile), sharding or ShardingPlan(), moe_imbalance,
                  full_causal_attn, registry, physical_overlay_sha256)
-    return {name: (f.logical, f.ms) for name, (f, _) in tape.items()}
+    return {name: (f.logical, f.replay().ms) for name, (f, _) in tape.items()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -957,6 +998,9 @@ def _simulate_graph(graph: TrainingGraph, profile, cfg, *, remat=None, sharding=
         limit = max(0, (budget-fixed)//outstanding) if cfg.remat_policy == "auto" else None
         remat = _plan(_Ref(graph), profile, cfg.remat_policy, limit, p,
                       cfg.moe_imbalance, cfg.full_causal_attn, extensions, physical_overlay_sha256)
+        # Do not expose the cached receipt's mutable dictionaries to callers.
+        remat = replace(remat, op_actions=remat.op_actions.copy(),
+                        saved_bytes_by_op=remat.saved_bytes_by_op.copy())
     else:
         if (remat.batch_size != graph.batch_size or remat.seq_len != graph.seq_len
                 or remat.graph_fingerprint != _graph_fingerprint(_Ref(graph)) or remat.sharding != p):
@@ -968,6 +1012,7 @@ def _simulate_graph(graph: TrainingGraph, profile, cfg, *, remat=None, sharding=
             raise ValueError("checkpoint plan differs from the verified replay and memory estimates")
     act = remat.peak_act_bytes + (outstanding-1)*remat.saved_act_bytes
     peak = fixed + act
+    arena_peak = fixed + max(remat.peak_act_bytes, remat.arena_peak_bytes) + (outstanding-1)*remat.saved_act_bytes
     tape = _tape(graph, profile, p, cfg.moe_imbalance, cfg.full_causal_attn, registry,
                  physical_overlay_sha256)
     breakdown = Counter()
@@ -990,7 +1035,7 @@ def _simulate_graph(graph: TrainingGraph, profile, cfg, *, remat=None, sharding=
 
     ff, fwd = phase(f for f, _ in tape.values())
     bf, bwd = phase(b for _, b in tape.values())
-    rf, replay = phase(tape[name][0] for name in _replay_op_ids(graph, remat))
+    rf, replay = phase(tape[name][0].replay() for name in _replay_op_ids(graph, remat))
     opt_work, opt_sync = times(opt)
     opt_ms = opt_work + opt_sync
     breakdown[opt.family] += opt_work
@@ -1008,13 +1053,13 @@ def _simulate_graph(graph: TrainingGraph, profile, cfg, *, remat=None, sharding=
     achieved = model / (step*1e9)
     mfu = (ff+bf) / (step*1e9*chips*dtype_pair_tops(profile, graph.opt.param_dtype))
     bottlenecks = tuple(k for k, t in breakdown.most_common(2) if t > 0)
-    if peak > budget:
+    if arena_peak > budget:
         bottlenecks = ("memory", *bottlenecks)
     return TrainingSimReport(graph.spec.name, profile.key.sku, chips, cfg.batch_size, cfg.seq_len, micro,
                              ff, bf, rf, opt.logical, model+opt.logical, model, fwd, bwd, replay, opt_ms,
                              exposed, comm, overlap_pct, step, achieved, mfu,
                              cfg.batch_size*cfg.seq_len*1000/step, tuple((k, breakdown[k]) for k in _FAMILIES),
-                             *storage, act, workspace, peak, budget, peak <= budget, remat, p, bottlenecks)
+                             *storage, act, workspace, peak, budget, arena_peak <= budget, remat, p, bottlenecks)
 
 
 def simulate_training(spec, target, cfg=TrainingConfig(), *, remat: RematPlan | None = None,

@@ -56,8 +56,23 @@ def test_training_accounting_and_optimizer_inventory():
     assert report.grad_bytes == graph.total_params * 4
 
 
+def test_moe_capacity_boundary():
+    cfg = TrainingConfig(batch_size=16, seq_len=2048)
+    peaks = {}
+    for layers in (28, 29, 35, 36):
+        report = simulate_training(training_moe(d_model=768, layers=layers), V6, cfg)
+        peaks[layers] = report.peak_mem_bytes
+        assert report.mem_budget_bytes == 31_610_959_298
+    # Retaining the logical pair moves the boundary to 28/29. The
+    # default top-2 emitter rebuilds it, so the physical crossing is 35/36.
+    pair = 4 * 16 * 2048 * 2 * 768
+    assert peaks[28] + 28 * pair == 30_797_574_144 <= report.mem_budget_bytes
+    assert report.mem_budget_bytes < 31_863_105_536 == peaks[29] + 29 * pair
+    assert peaks[35] == 31_209_863_168 <= report.mem_budget_bytes < 32_074_067_968 == peaks[36]
+
+
 def test_liveness_and_budgeted_recomputation():
-    graph = build_training_graph(training_moe(d_model=768, layers=28), batch_size=16, seq_len=2048)
+    graph = build_training_graph(training_moe(d_model=768, layers=36), batch_size=16, seq_len=2048)
     live = analyze_liveness(graph)
     assert live.live_bytes[live.peak_step] == max(live.live_bytes) == live.peak_act_bytes
     intervals = {name: (born, last) for name, born, last in live.intervals}
@@ -67,7 +82,7 @@ def test_liveness_and_budgeted_recomputation():
     cfg = TrainingConfig(batch_size=16, seq_len=2048)
     base = simulate_training(graph.spec, V6, cfg)
     assert not base.fits_mem
-    for policy in ("loop_boundary", "selective_moe", "auto"):
+    for policy in ("loop_boundary", "selective_attn", "auto"):
         plan = simulate_training(graph.spec, V6, replace(cfg, remat_policy=policy))
         assert plan.peak_mem_bytes < base.peak_mem_bytes
         # Replaying only a SwiGLU gate costs time but adds no matrix FLOPs.
@@ -79,7 +94,10 @@ def test_liveness_and_budgeted_recomputation():
             assert plan.remat_plan == solve_remat(graph, V6)
         if policy == "loop_boundary":
             assert {"l0.out", "l1.out"} <= set(plan.remat_plan.checkpoint_tensors)
-    selective = solve_remat(graph, V6, policy="selective_moe")
+    # The top-2 pair is already rebuilt and the protected router pins its input.
+    moe = solve_remat(graph, V6, policy="selective_moe")
+    assert not moe.recompute_op_ids and moe.saved_act_bytes == base.remat_plan.saved_act_bytes
+    selective = solve_remat(graph, V6, policy="selective_attn")
     best = solve_remat(graph, V6, policy="auto", act_budget_bytes=selective.peak_act_bytes)
     assert best.peak_act_bytes <= selective.peak_act_bytes < live.peak_act_bytes
     assert best.extra_ms <= selective.extra_ms + 1e-9
@@ -89,7 +107,7 @@ def test_liveness_and_budgeted_recomputation():
 
 
 def test_checkpoint_plan_is_bound_to_graph_dimensions_and_sharding():
-    spec = training_moe(d_model=768, layers=28)
+    spec = training_moe(d_model=768, layers=36)
     cfg = TrainingConfig(batch_size=16, seq_len=2048)
     plain = simulate_training(spec, V6, cfg)
     assert not plain.fits_mem
@@ -262,7 +280,7 @@ def test_partitioned_storage_and_communication():
 
 
 def test_tuner_rejects_impossible_memory_and_searches_microbatches():
-    spec = training_moe(d_model=768, layers=28)
+    spec = training_moe(d_model=768, layers=36)
     cfg = TrainingConfig(batch_size=16)
     assert not auto_tune_training(spec, V6, replace(cfg, hbm_headroom_frac=.01))
     reports = auto_tune_training(spec, V6, cfg, remat_policies=("none",), allow_offload=False)

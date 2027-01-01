@@ -25,12 +25,12 @@ from selkie.train_sim import (TRAINING_FAMILY_ALIASES, TRAINING_OP_FAMILIES,
 
 V6, M5 = "tpu_v6e_1", "m5_ultra_80c"
 TARGETS = (V6, "a100_sm80", "l4_sm89", M5)
-# Exact uncalibrated step_ms snapshots for the synthetic MoE (batch=4, seq=512).
+# Synthetic MoE (batch=4, seq=512, K=2) with local gate/up replay and retained LSEs.
 PRE_CHANGE_STEP_MS = {
-    "tpu_v6e_1": 11.068977420759968,
-    "a100_sm80": 6.044328990797226,
-    "l4_sm89": 19.152870522414446,
-    "m5_ultra_80c": 11.963438632016624,
+    "tpu_v6e_1": 10.922995673977095,
+    "a100_sm80": 5.996858107387379,
+    "l4_sm89": 18.69256493737211,
+    "m5_ultra_80c": 11.921253227774926,
 }
 CFG = TrainingConfig(batch_size=4, seq_len=512)
 FAMILIES = ("dense_gemm", "moe_gemm", "attention", "vector_norm_act", "ce_loss",
@@ -376,7 +376,8 @@ def test_parse_validate_fit_and_replay_training(spec, sku, source):
 def test_training_predictions_honor_replay_layout_and_coefficients(spec):
     profile = resolve_profile(V6)
     layout = dict(sharding=ShardingPlan(dp=2), interconnect=default_interconnect(profile, 2))
-    cfg = replace(CFG, remat_policy="selective_moe")
+    # Attention has a replayable save even when the router pins the MoE input.
+    cfg = replace(CFG, remat_policy="selective_attn")
     coeffs = CalibrationCoeffs(profile.key, family_beta=(("allreduce", 1.3), ("moe", .8)))
     replay = simulate_training(spec, profile, cfg, coeffs=coeffs, **layout)
     assert replay.remat_ms > 0 and replay.comm_exposed_ms > 0

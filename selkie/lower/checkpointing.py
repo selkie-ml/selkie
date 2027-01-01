@@ -1,21 +1,101 @@
 """Activation lifetimes, protected replay regions and trunk checkpoint scheduling."""
+from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
-from itertools import accumulate
+from itertools import accumulate, product
+from math import prod
 
-from ..autodiff import (RematPlan, ShardingPlan, TrainingGraph, _advance_ids, _internal_residual_map,
-                        _revolve_visits, default_protected_remat_ops)
+from ..autodiff import (RematAction, RematPlan, ShardingPlan, TrainingGraph, _advance_ids,
+                        _internal_residual_map, _revolve_visits, default_protected_remat_ops,
+                        moe_recompute_pair_default, validate_remat_plan_legality)
+from ..contracts import require
 from ..dsl import _tensor_bytes
 from ..hw_knowledge import HardwareKnowledge
 from ..model_sim import resolve_profile
 from ..ops import OpKind
 from ..target import TargetProfile
 from ..train_sim import (_Ref, _default_activation_budget, _forward_costs, _graph_fingerprint,
-                         _layout, _saved_bytes)
+                         _layout, _saved_bytes, compute_h_keep_bytes, price_remat_delta_bytes)
 from .revolve import (_kv_witness, build_revolve_schedule, select_revolve_slots,
                       verify_revolve_trace)
 from .sharding import valid
+
+
+def align_bytes(b):
+    if b < 0:
+        raise ValueError("negative allocation")
+    return (b + 255) & ~255
+
+
+def pack_static_arena(intervals):
+    """First-fit inclusive (birth, last, bytes) triples. Return offsets in input order and high water."""
+    rows = tuple(intervals)
+    offsets = [0] * len(rows)
+    # Largest first avoids interleaving small cotangents with long-lived
+    # checkpoints. Preserve birth and input order on ties.
+    placed = []
+    peak = 0
+    for i in sorted(range(len(rows)), key=lambda i: (-rows[i][2], rows[i][0])):
+        start, end, count = rows[i]
+        if not 0 <= start <= end:
+            raise ValueError("invalid lifetime")
+        size = align_bytes(count)
+        if not size:
+            continue
+        offset = 0
+        for lo, hi, birth, last in placed:
+            if offset + size <= lo:
+                break
+            if birth <= end and start <= last:
+                offset = max(offset, hi)
+        item = (offset, offset + size, start, end)
+        placed.insert(bisect_left(placed, item), item)
+        offsets[i] = offset
+        peak = max(peak, offset + size)
+    return tuple(offsets), peak
+
+
+def _arena_intervals(tape, path, parts, keys=None, *, names=None, storage_keys=None):
+    """Expand replay immediately before the first VJP of each disjoint region."""
+    n = len(tape.ops)
+    # Leave room for the tape boundary and n replay events before a VJP.
+    stride = n + 2
+    dropped = set()
+    rows = []
+
+    def add(x, start, end):
+        rows.append((start, end, (tape.size[x] + parts - 1) // parts))
+        if names is not None:
+            names.append(tape.labels[x])
+        if storage_keys is not None:
+            storage_keys.append(x)
+
+    for start, edge in path:
+        rev = min(k for k in tape.reverse[start:edge.stop] if k is not None)
+        dropped.update(edge.dropped)
+        origin = rev * stride - n
+        uses = {}
+        for i in edge.replay:
+            for x in tape.ops[i].inputs:
+                uses[x] = origin + i
+        for x in edge.dropped:
+            if x in tape.forward_end:
+                add(x, tape.born[x] * stride, tape.forward_end[x] * stride)
+            add(x, origin + tape.born[x], tape.last[x] * stride)
+        for i in edge.replay:
+            for t in tape.ops[i].outputs:
+                if t.name not in dropped:
+                    add(t.name, origin + i, uses.get(t.name, origin + i))
+    for x in (tape.born if keys is None else keys):
+        if x not in dropped:
+            add(x, tape.born[x] * stride, tape.last[x] * stride)
+    return tuple(rows)
+
+
+@lru_cache(64)
+def _arena_peak(tape, path, parts):
+    return pack_static_arena(_arena_intervals(tape, path, parts))[1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,7 +108,7 @@ class LivenessReport:
 
 
 class _Tape:
-    def __init__(self, graph, cp, data):
+    def __init__(self, graph, cp, data, split_protected=False):
         ops = self.ops = graph.forward_ops
         protected = set(default_protected_remat_ops(graph, preserve_routing_exact=True))
         self.protected_idx = frozenset(i for i, op in enumerate(ops) if op.op_id in protected)
@@ -57,6 +137,14 @@ class _Tape:
                 replicated = not t.shape or (op.op is OpKind.EmbeddingLookup and j > 0)
                 size[t.name] = _tensor_bytes(t) * (data if replicated else 1)
                 born[t.name] = last[t.name] = i
+        if split_protected:
+            # JAX ends the remat region at the router. The grouped VJP in
+            # the next region saves its live-in even when it rebuilds the pair.
+            for i, op in enumerate(ops):
+                if op.op is OpKind.GroupedMoE:
+                    producer = born[op.inputs[0]]
+                    if not no_replay.isdisjoint(range(producer + 1, i)):
+                        no_replay.add(producer)
         self.no_replay = frozenset(no_replay)
         # Private buffers have tagged identities even if a primal already
         # uses the conventional display name. Preserve public string labels.
@@ -91,19 +179,21 @@ class _Tape:
                     if primal != "loss":
                         grad_birth[k] += size[x]
                 last[x] = k
-        # A fused kernel's private saves need not have the lifetime of its output.
-        # Regenerate the SwiGLU sigmoid in FP32 from the saved gate and up.
-        # The packed MoE pool already includes its expert intermediates.
+        # A logical packed binding can be supplied locally by the VJP.
+        # Keep its name for backward bindings without reserving any bytes.
         pools = _saved_bytes(graph, cp)
-        typed = {b.fwd_op_id: b.saved_residuals for b in graph.backward_ops}
+        self.pair_ops = frozenset(op.op_id for op in ops if op.op is OpKind.GroupedMoE
+                                  and moe_recompute_pair_default(dict(op.attrs)["K"]))
+        self.moe_inputs = {op.inputs[0] for op in ops if op.op_id in self.pair_ops}
         for op_id, label in _internal_residual_map(graph).items():
             i = ids[op_id]
             x = ops[i].outputs[0].name
-            count = max(pools.get(x, 0), sum(map(_tensor_bytes, typed[op_id])))
+            count = pools.get(x, 0)
             key = ("internal", x)
             self.labels[key] = label
             size[key], born[key], last[key] = count, i, self.reverse[i]
-            self.internal[i].append(key)
+            if count:
+                self.internal[i].append(key)
         self.saved = tuple(x for x in born if born[x] < n <= last[x])
         delta = [0] * (steps + 1)
         for x, i in born.items():
@@ -130,8 +220,8 @@ class _Tape:
 
 
 @lru_cache(12)
-def _tape(ref, cp=1, data=1):
-    return _Tape(ref.graph, cp, data)
+def _tape(ref, cp=1, data=1, split_protected=False):
+    return _Tape(ref.graph, cp, data, split_protected)
 
 
 def analyze_liveness(graph: TrainingGraph) -> LivenessReport:
@@ -165,6 +255,11 @@ def _region(tape, start, stop, select, keep=()):
     drop = set()
     for i in range(start, stop):
         op = ops[i]
+        if select and OpKind.GroupedMoE in select and i not in tape.no_replay:
+            # For a VJP-local pair, the normalized expert input is the
+            # remaining discretionary save. Router outputs stay pinned.
+            drop.update(t.name for t in op.outputs if t.name in tape.moe_inputs
+                        and tape.forward_end[t.name] < stop and tape.last[t.name] >= rev)
         if i not in tape.no_replay and (select is None or op.op in select):
             drop.update(t.name for t in op.outputs
                         if tape.forward_end[t.name] < stop and tape.last[t.name] >= rev)
@@ -209,7 +304,7 @@ def _region(tape, start, stop, select, keep=()):
     peak = max(peak, max(live[i] - saving for i, saving in
                          zip(range(start, stop), accumulate(release))))
     peak = max(peak, max(live[k] for k in tape.reverse[start:stop] if k is not None))
-    return _Edge(stop, peak, freed, tuple(sorted(replay)), tuple(drop))
+    return _Edge(stop, peak, freed, tuple(sorted(replay)), tuple(sorted(drop, key=tape.labels.__getitem__)))
 
 
 def _keep(tape, i):
@@ -359,6 +454,241 @@ def _bounds(tape, policy):
     return floor, baseline
 
 
+K_MAX = 4096
+
+
+def _bucket_width(capacity):
+    return max(1, (capacity + K_MAX - 1) // K_MAX)
+
+
+def _repeat_dp(row, count, capacity, bound):
+    """Exact bounded DP for identical menus at one workspace ceiling.
+
+    The supporting line through adjacent lower hull points A,B bounds
+    the best possible suffix. Given any other choices, the optimal mix
+    of A and B is just integer division. Only those other choices need
+    DP states, since visits with identical menus are interchangeable.
+    """
+    hull = []
+    for x, y, i in sorted(row):
+        if hull and (x == hull[-1][0] or y >= hull[-1][1]):
+            continue
+        while len(hull) >= 2:
+            a, b, _ = hull[-2]
+            u, v, _ = hull[-1]
+            if (b - v) * (x - u) > (v - y) * (u - a):
+                break
+            hull.pop()
+        hull.append((x, y, i))
+    if not hull or hull[0][0] * count > capacity:
+        return None
+    if hull[-1][0] * count <= capacity:
+        return hull[-1][1] * count, (hull[-1][2],) * count
+    k = next(i for i, (x, _, _) in enumerate(hull) if x * count > capacity)
+    x, y, a = hull[k - 1]
+    u, v, b = hull[k]
+    rate = (y - v) / (u - x)
+    lower = count * y - (capacity - count * x) * rate
+    if lower > bound + 1e-10:
+        return None
+    others = sorted((t - y + rate * (p - x), p, t, i) for p, t, i in row if i != a and i != b)
+    best = None
+    states = {0: (0., ())}
+    for left in range(count, -1, -1):
+        nxt = {}
+        for j, (cost, path) in states.items():
+            slack = capacity - j - left * x
+            if slack >= 0:
+                nb = min(left, slack // (u - x))
+                total = cost + (left - nb) * y + nb * v
+                if total < bound:
+                    bound = total
+                    best = total, path + (a,) * (left - nb) + (b,) * nb
+            if not left:
+                continue
+            gap = bound - (cost + left * y - slack * rate) + 1e-10
+            for penalty, p, t, i in others:
+                if penalty > gap:
+                    break
+                dst = j + p
+                if dst + (left - 1) * hull[0][0] <= capacity and (
+                        dst not in nxt or cost + t < nxt[dst][0]):
+                    nxt[dst] = cost + t, path + (i,)
+        states = nxt
+        if not states:
+            break
+    return best
+
+
+def _repeated_visits(rows, repeated, width, capacity):
+    """Slice the workspace Pareto frontier at every attainable high water."""
+    other = [row for row in rows if row != repeated]
+    count = len(rows) - len(other)
+    best, solution = float("inf"), None
+    for indices in product(*(range(len(row)) for row in other)):
+        fixed = [row[i] for row, i in zip(other, indices)]
+        units = sum((p + width - 1) // width for p, _, _ in fixed)
+        base = max((w for _, w, _ in fixed), default=0)
+        cost = sum(t for _, _, t in fixed)
+        for limit in sorted({max(base, w) for _, w, _ in repeated}):
+            room = (capacity - limit) // width - units
+            row = [((p + width - 1) // width, t, i)
+                   for i, (p, w, t) in enumerate(repeated) if w <= limit]
+            result = _repeat_dp(row, count, room, best - cost)
+            if result and cost + result[0] < best:
+                best = cost + result[0]
+                choices, rest = iter(result[1]), iter(indices)
+                solution = tuple(next(choices if r == repeated else rest) for r in rows)
+    return solution
+
+
+def solve_hierarchical_rb_dp(menus, capacity):
+    """Choose one (persistent bytes, serial workspace bytes, delta ms) per visit.
+
+    Return menu indices or None. Only persistence is rounded up. For a
+    fixed workspace ceiling, minimum memory is separable across visits.
+    Trying each distinct ceiling gives an exact witness even when the
+    rounded search cannot fit a single path.
+    """
+    if capacity < 0:
+        return None
+    rows = tuple(tuple(row) for row in menus)
+    if any(not row for row in rows):
+        return None
+    unique = Counter(rows)
+    if any(min(p, w) < 0 for row in unique for p, w, _ in row):
+        raise ValueError("negative storage")
+
+    def measure(indices):
+        selected = [row[i] for row, i in zip(rows, indices)]
+        return (sum(p for p, _, _ in selected) + max((w for _, w, _ in selected), default=0),
+                sum(t for _, _, t in selected))
+
+    cheap = {row: min(range(len(row)), key=lambda i: row[i][2]) for row in unique}
+    fastest = tuple(cheap[row] for row in rows)
+    if measure(fastest)[0] <= capacity:
+        return fastest
+    width = _bucket_width(capacity)
+    repeated, count = unique.most_common(1)[0]
+    if count >= 4 and prod(len(row) for row in rows if row != repeated) <= 16:
+        result = _repeated_visits(rows, repeated, width, capacity)
+    else:
+        result = _sparse_dp(rows, width, capacity)
+    best = measure(result)[1] if result is not None else float("inf")
+    keep = (0,) * len(rows)
+    peak, time = measure(keep)
+    if peak <= capacity and time <= best:
+        best, result = time, keep
+    for peak, time, choices in _workspace_witnesses(unique):
+        if peak <= capacity and time < best:
+            best, result = time, tuple(choices[row] for row in rows)
+    return result
+
+
+def _workspace_witnesses(unique):
+    """Minimum persistent storage at each distinct workspace ceiling."""
+    for limit in sorted({w for row in unique for _, w, _ in row}):
+        choices = {row: min((i for i, (_, w, _) in enumerate(row) if w <= limit),
+                            key=lambda i: (row[i][0], row[i][2]), default=None)
+                   for row in unique}
+        if None in choices.values():
+            continue
+        peak = sum(n * row[choices[row]][0] for row, n in unique.items()) + limit
+        time = sum(n * row[choices[row]][2] for row, n in unique.items())
+        yield peak, time, choices
+
+
+def _sparse_dp(rows, width, capacity):
+    # Each bucket stores the lower envelope of (workspace, time).
+    # Backpointers share prefixes and tie-breaking follows menu order.
+    frontier = {0: [(0, 0., None)]}
+    for row in rows:
+        options = [((p + width - 1) // width, w, t) for p, w, t in row]
+        pending = {}
+        for j, labels in frontier.items():
+            for i, (units, w, t) in enumerate(options):
+                dst = j + units
+                slack = capacity - dst * width
+                if w > slack:
+                    continue
+                bucket = pending.setdefault(dst, {})
+                for prior, cost, prev in labels:
+                    if prior > slack:
+                        break
+                    workspace = max(w, prior)
+                    if workspace not in bucket or cost + t < bucket[workspace][0]:
+                        bucket[workspace] = cost + t, (i, prev)
+        frontier = {}
+        for j, bucket in pending.items():
+            labels = []
+            for w, (cost, link) in sorted(bucket.items()):
+                if not labels or cost < labels[-1][1]:
+                    labels.append((w, cost, link))
+            if labels:
+                frontier[j] = labels
+        if not frontier:
+            break
+    if frontier:
+        _, _, link = min((label for labels in frontier.values() for label in labels),
+                         key=lambda label: label[1])
+        path = []
+        while link is not None:
+            i, link = link
+            path.append(i)
+        return tuple(reversed(path))
+    return None
+
+
+@lru_cache(12)
+def _visit_menus(tape, times, parts):
+    """Level 1. Close replay cones within each visit and prune at identical cuts."""
+    edges = _edges(tape, "per_layer")
+    saves = [0] * len(edges)
+    for x in tape.saved:
+        saves[tape.born[x]] += tape.size[x]
+    menus, paths = [], []
+    prefix = 0
+    n = len(tape.ops)
+    pivot = (n - 1) * (n + 2) + 1
+    for left, right in zip(tape.cuts, tape.cuts[1:]):
+        total = sum(saves[left:right])
+        reverse = [k for k in tape.reverse[left:right] if k is not None]
+        first, last = min(reverse, default=n), max(reverse, default=-1)
+        # Persistent carrier inputs belong to the previous visit. Include
+        # crossing forward temporaries and incoming cotangents in this one.
+        keys = [x for x, birth in tape.born.items() if left <= birth < right
+                or birth < left <= tape.last[x] < n
+                or n <= birth <= last and tape.last[x] >= first]
+        # A label records released saves, local high water, time and path.
+        states = [[] for _ in range(right - left + 1)]
+        states[0].append((0, 0, 0., ()))
+        for start in range(left, right):
+            for edge in edges[start]:
+                dst = states[edge.stop - left]
+                cost = sum(times[i] for i in edge.replay)
+                for freed, peak, ms, path in states[start - left]:
+                    f = freed + edge.freed
+                    h = max(peak, edge.peak - prefix - freed)
+                    t = ms + cost
+                    if any(a >= f and b <= h and c <= t for a, b, c, _ in dst):
+                        continue
+                    dst[:] = [v for v in dst if not (v[0] <= f and v[1] >= h and v[2] >= t)]
+                    dst.append((f, h, t, path + ((start, edge),) if edge.freed else path))
+        menu, choices = [], []
+        for _, _, ms, path in sorted(states[-1], key=lambda label: label[0]):
+            intervals = _arena_intervals(tape, path, parts, keys)
+            # Only the unbroken lifetimes crossing the forward/reverse
+            # cut persist. All other allocations are local to this choice.
+            persistent = sum(align_bytes(s) for a, b, s in intervals if a <= pivot <= b)
+            _, high_water = pack_static_arena(intervals)
+            menu.append((persistent, high_water - persistent, ms))
+            choices.append(path)
+        menus.append(tuple(menu))
+        paths.append(tuple(choices))
+        prefix += total
+    return tuple(menus), tuple(paths)
+
+
 @lru_cache(64)
 def _optimize(tape, policy, budget, times):
     """Exact DP retaining nondominated (prefix savings, replay time) pairs."""
@@ -450,13 +780,13 @@ def _visit_storage(tape, parts):
                   for start in tape.trunk[:-1]]
     keep = pinned | boundaries[0] | {x for x in tape.saved if not first <= tape.born[x] < end}
     pinned.update(x for x in keep - boundaries[0] if tape.born[x] < first)
-    size = {x: (s + parts - 1) // parts for x, s in tape.size.items()}
+    size = {x: align_bytes((s + parts - 1) // parts) for x, s in tape.size.items()}
     boundary = max(sum(size[x] for x in row) for row in boundaries)
     permanent = sum(size[x] for x in pinned)
     live = tape.report.live_bytes
     prefix_reverse = [k for k in tape.reverse[:first] if k is not None]
     prefix_peak = max((*live[:first], *(live[k] for k in prefix_reverse)), default=0)
-    workspace = (prefix_peak + parts - 1) // parts
+    workspace = align_bytes((prefix_peak + parts - 1) // parts)
     turns = {}
     for visit, (start, stop) in enumerate(zip(tape.trunk, tape.trunk[1:])):
         if stop == end:
@@ -486,6 +816,48 @@ def _visit_storage(tape, parts):
     return keep, boundary, workspace, permanent, turns
 
 
+def _saved_by_op(tape, keep, parts):
+    """Per-producer retained payloads exclude padding and reusable restart slots."""
+    saved = dict.fromkeys((op.op_id for op in tape.ops), 0)
+    for x in keep:
+        saved[tape.ops[tape.born[x]].op_id] += (tape.size[x] + parts - 1) // parts
+    return saved
+
+
+def _accounting(tape, keep, parts, peak, replay=(), turns=()):
+    actions = dict.fromkeys((op.op_id for op in tape.ops), RematAction.KEEP)
+    for key in replay:
+        actions[key] = RematAction.REMAT_ONCE_TRANSIENT
+    for turn in turns:
+        for key in turn.turn_recompute_ops:
+            actions[key] = RematAction.REVOLVE_DROP
+    return dict(op_actions=actions, saved_bytes_by_op=_saved_by_op(tape, keep, parts),
+                recompute_pair_ops=tape.pair_ops, arena_peak_bytes=peak)
+
+
+def _revolve_trace(actions, slots, boundary, workspace, permanent, turns, protected, proofs):
+    intervals = {}
+    for step, action in enumerate(actions):
+        if action.kind == "turn":
+            row, inputs, _ = turns[action.visit_start]
+            # Only a save or restore supplies the current boundary without a copy.
+            shared = actions[step - 1].kind in ("save_slot", "restore_slot")
+            intervals[action.visit_start] = row if shared else row + inputs
+    report = verify_revolve_trace(
+        actions, len(turns), slots, boundary_bytes=boundary, turn_workspace_bytes=workspace,
+        visit_intervals=intervals, pinned_bytes=permanent, advance_workspace=[v[2] for v in turns.values()],
+        protected_op_ids=protected, kv_commit_op_ids=tuple(p.op_id for p in proofs),
+        kv_identity_proofs=proofs)
+    # The trace packs aligned restart slots, including any unaliased active boundary.
+    return report, max(report.modeled_reservation_bytes, permanent + report.logical_peak_size_desc_bytes)
+
+
+def _restart_bytes(actions, boundary):
+    # Outstanding microbatches also retain the forward restart stack beyond the saved root.
+    first_turn = next(i for i, a in enumerate(actions) if a.kind == "turn")
+    return boundary * sum(a.kind == "save_slot" and a.slot_idx != 0 for a in actions[:first_turn])
+
+
 def _revolve_plan(ref, tape, costs, budget, parts, sharding):
     graph = ref.graph
     visits = list(zip(tape.trunk, tape.trunk[1:]))
@@ -505,22 +877,9 @@ def _revolve_plan(ref, tape, costs, budget, parts, sharding):
                 proofs.append(proof)
     protected = set(default_protected_remat_ops(graph))
     replay = _revolve_visits(graph, protected)
-    forward = [turns[i][2] for i in range(len(visits))]
     while slots:
         actions = build_revolve_schedule(len(visits), slots, turn_recompute_ops_by_visit=replay)
-        intervals = {}
-        for step, action in enumerate(actions):
-            if action.kind == "turn":
-                row, inputs, _ = turns[action.visit_start]
-                # Only a save or restore supplies the current boundary without a copy.
-                shared = actions[step - 1].kind in ("save_slot", "restore_slot")
-                intervals[action.visit_start] = row if shared else row + inputs
-        report = verify_revolve_trace(
-            actions, len(visits), slots, boundary_bytes=boundary, turn_workspace_bytes=workspace,
-            visit_intervals=intervals, pinned_bytes=permanent, advance_workspace=forward,
-            protected_op_ids=protected, kv_commit_op_ids=tuple(p.op_id for p in proofs),
-            kv_identity_proofs=proofs)
-        peak = report.modeled_reservation_bytes
+        report, peak = _revolve_trace(actions, slots, boundary, workspace, permanent, turns, protected, proofs)
         if peak <= budget:
             break
         slots -= 1
@@ -537,12 +896,133 @@ def _revolve_plan(ref, tape, costs, budget, parts, sharding):
                 ("logical_peak_birth_order_bytes", permanent + report.logical_peak_birth_order_bytes),
                 ("kv_identity_proofs", tuple(proofs)), ("ranges", ()))
     checkpoints = tuple(tape.labels[x] for x in tape.born if x in keep)
-    saved = sum((tape.size[x] + parts - 1) // parts for x in keep)
-    # Outstanding microbatches retain the forward restart stack in addition to the saved root.
-    first_turn = next(i for i, a in enumerate(actions) if a.kind == "turn")
-    saved += boundary * sum(a.kind == "save_slot" and a.slot_idx != 0 for a in actions[:first_turn])
+    accounting = _accounting(tape, keep, parts, peak, turns=report.actions)
+    saved = sum(accounting["saved_bytes_by_op"].values()) + _restart_bytes(actions, boundary)
     return RematPlan("auto", checkpoints, (), peak, saved, extra_flops, extra_ms, segments,
-                     _graph_fingerprint(ref), graph.batch_size, graph.seq_len, sharding, budget, report.actions)
+                     _graph_fingerprint(ref), graph.batch_size, graph.seq_len, sharding, budget, report.actions,
+                     **accounting)
+
+
+def _budgeted_path(tape, policy, budget, times, parts):
+    """Use visit menus first. The native cut DAG also admits cross-visit
+    closures and supplies an independent exact witness near the floor.
+    """
+    candidate = None
+    if policy == "auto":
+        menus, paths = _visit_menus(tape, times, parts)
+        choices = solve_hierarchical_rb_dp(menus, budget)
+        if choices is not None:
+            path = tuple(edge for row, choice in zip(paths, choices) for edge in row[choice])
+            # A uniform selective schedule can sit exactly on the byte
+            # boundary even when its rounded labels would be infeasible.
+            if tape.moe_inputs:
+                selective = _fixed(tape, "selective_moe")
+                if (sum(times[i] for _, e in selective for i in e.replay)
+                        < sum(times[i] for _, e in path for i in e.replay)
+                        and _arena_peak(tape, selective, parts) <= budget):
+                    return selective
+            if _arena_peak(tape, path, parts) <= budget:
+                return path
+            candidate = path
+    floor = _bounds(tape, policy)[0][0]
+    if policy == "auto" and budget * parts < floor:
+        return None
+    target = max(budget * parts, floor)
+    for attempt in range(3):
+        path = _optimize(tape, policy, target, times)
+        peak = _arena_peak(tape, path, parts)
+        if peak <= budget:
+            return path
+        if candidate is None or peak < _arena_peak(tape, candidate, parts):
+            candidate = path
+        if target == floor:
+            break
+        target = floor if attempt else max(floor, target - parts * (peak - budget))
+    if policy == "auto":
+        # The additive menu bound can overstate the global static arena because
+        # replay workspaces reuse holes across visits. Probe a few relaxed
+        # additive ceilings plus workspace witnesses before declaring failure.
+        unique = Counter(menus)
+        max_ws = max((w for row in unique for _, w, _ in row), default=0)
+        for limit in (budget + max_ws // 2, budget + max_ws):
+            if limit <= budget:
+                continue
+            choices = solve_hierarchical_rb_dp(menus, limit)
+            if choices is None:
+                continue
+            path = tuple(edge for row, choice in zip(paths, choices) for edge in row[choice])
+            peak = _arena_peak(tape, path, parts)
+            if peak <= budget:
+                return path
+            if candidate is None or peak < _arena_peak(tape, candidate, parts):
+                candidate = path
+        for _, _, choices in _workspace_witnesses(unique):
+            path = tuple(edge for row, options in zip(menus, paths) for edge in options[choices[row]])
+            peak = _arena_peak(tape, path, parts)
+            if peak <= budget:
+                return path
+            if candidate is None or peak < _arena_peak(tape, candidate, parts):
+                candidate = path
+    return candidate
+
+
+def _partitioned_tape(ref, s, *, split_protected=False):
+    graph = ref.graph
+    # The vocabulary tower is replicated across all partitions except TP.
+    replicas = s.dp * s.fsdp * s.ep * s.cp * s.pp
+    # Only a context split crossing a chunk adds a boundary state.
+    partial = s.cp > 1 and any(op.op is OpKind.GatedDeltaNet and
+                               graph.seq_len % (s.cp * dict(op.attrs)["chunk_c"])
+                               for op in graph.forward_ops)
+    return _tape(ref, s.cp if partial else 1, replicas, split_protected), replicas * s.tp
+
+
+def _native_path(tape, plan):
+    # Auto may choose a selective region. Its retained labels distinguish
+    # the actual drops from other eligible saves inside the same range.
+    checkpoints = set(plan.checkpoint_tensors)
+    pinned = {x for x in tape.saved if tape.labels[x] in checkpoints}
+    path = tuple((i, _region(tape, i, j, None, pinned)) for i, j in dict(plan.segments)["ranges"])
+    require(all(edge is not None for _, edge in path), "invalid remat accounting region")
+    require(tuple(tape.ops[k].op_id for _, edge in path for k in edge.replay) == plan.recompute_op_ids,
+            "replay ranges disagree with remat accounting")
+    return path
+
+
+def _verify_remat_accounting(graph, plan):
+    """Repack the verified schedule without repeating the target-dependent search."""
+    require(type(plan.sharding) is ShardingPlan and valid(graph, plan.sharding), "invalid remat partition")
+    tape, parts = _partitioned_tape(_Ref(graph), plan.sharding)
+    metadata = dict(plan.segments)
+    require(len(metadata) == len(plan.segments), "duplicate remat metadata")
+    require("ranges" in metadata, "missing replay ranges")
+    budget = plan.act_budget_bytes
+    require(budget is None or type(budget) is int, "invalid act_budget_bytes")
+    checkpoints = set(plan.checkpoint_tensors)
+    restart = 0
+    if plan.revolve_actions:
+        keep, boundary, workspace, permanent, turns = _visit_storage(tape, parts)
+        _, peak = _revolve_trace(plan.revolve_actions, metadata.get("revolve_slots", len(turns)),
+                                 boundary, workspace, permanent, turns, default_protected_remat_ops(graph),
+                                 metadata.get("kv_identity_proofs", ()))
+        restart = _restart_bytes(plan.revolve_actions, boundary)
+    else:
+        path = _native_path(tape, plan)
+        keep = set(tape.saved) - {x for _, edge in path for x in edge.dropped}
+        peak = _arena_peak(tape, path, parts)
+    require(checkpoints == {tape.labels[x] for x in keep}, "incorrect remat checkpoint set")
+    saved = _saved_by_op(tape, keep, parts)
+    require(plan.saved_bytes_by_op == saved, "incorrect saved_bytes_by_op")
+    require(type(plan.saved_act_bytes) is int and plan.saved_act_bytes == sum(saved.values()) + restart,
+            "incorrect saved_act_bytes")
+    require(plan.arena_peak_bytes == peak, "incorrect arena_peak_bytes")
+    if plan.policy == "none":
+        require(not plan.revolve_actions and not metadata["ranges"], "unexpected replay for none policy")
+    logical = (tape.report.peak_act_bytes + parts - 1) // parts
+    expected = logical if plan.policy == "none" and budget is None else peak
+    require(type(plan.peak_act_bytes) is int and plan.peak_act_bytes == expected, "incorrect peak_act_bytes")
+    fits = budget is None or peak <= budget
+    require(metadata.get("fits") is fits and plan.fits is fits, "incorrect remat fits flag")
 
 
 def solve_remat(graph: TrainingGraph, profile: TargetProfile | HardwareKnowledge | str, *,
@@ -552,66 +1032,57 @@ def solve_remat(graph: TrainingGraph, profile: TargetProfile | HardwareKnowledge
     """Plan one global microbatch. The budget and returned sizes are per chip."""
     if policy not in {"none", "auto", "loop_boundary", "per_layer", *_SELECT}:
         raise ValueError(f"unknown checkpoint policy {policy!r}")
+    require(act_budget_bytes is None or type(act_budget_bytes) is int, "invalid act_budget_bytes")
     s = _layout(graph, sharding or ShardingPlan())
     if not valid(graph, s):
         raise ValueError("illegal training partition for this microbatch, sequence or model")
     if policy == "auto" and act_budget_bytes is None:
         act_budget_bytes = _default_activation_budget(graph, profile, s)
-    # The vocabulary tower is replicated over batch and context partitions
-    # and retained whole by its owning pipeline stage. Only TP splits it.
-    replicas = s.dp * s.fsdp * s.ep * s.cp * s.pp
-    parts = replicas * s.tp
-    budget = None if act_budget_bytes is None else act_budget_bytes * parts
     ref = _Ref(graph)
-    # A context split crossing a chunk adds a boundary state. Other splits
-    # can reuse the unpartitioned tape and its replay search.
-    partial = s.cp > 1 and any(op.op is OpKind.GatedDeltaNet and
-                               graph.seq_len % (s.cp * dict(op.attrs)["chunk_c"])
-                               for op in graph.forward_ops)
-    tape = _tape(ref, s.cp if partial else 1, replicas)
-    peak = tape.report.peak_act_bytes
+    target = resolve_profile(profile)
+    tape, parts = _partitioned_tape(ref, s, split_protected=bool(target.tpu))
     path = ()
+    costs = {}
+    budget = act_budget_bytes
     optimize = budget is not None and policy not in ("none", "loop_boundary")
-    if policy != "none" and (not optimize or peak > budget):
-        costs = _forward_costs(graph, resolve_profile(profile), s, moe_imbalance=moe_imbalance,
+    if (policy != "none" and (budget is None or budget > 0)
+            and (not optimize or tape.report.peak_act_bytes > budget * parts
+                 or _arena_peak(tape, (), parts) > budget)):
+        costs = _forward_costs(graph, target, s, moe_imbalance=moe_imbalance,
                                full_causal_attn=full_causal_attn, registry=registry)
         for key, proof in tape.kv_proofs.items():
             if proof is not None:
                 costs[key] = (0, 0.)
         if optimize:
-            floor = _bounds(tape, policy)[0][0]
-            if policy == "auto" and budget < floor:
-                plan = _revolve_plan(ref, tape, costs, act_budget_bytes, parts, s)
+            times = tuple(costs[op.op_id][1] for op in tape.ops)
+            path = _budgeted_path(tape, policy, budget, times, parts)
+            if policy == "auto" and (path is None or _arena_peak(tape, path, parts) > budget):
+                plan = _revolve_plan(ref, tape, costs, budget, parts, s)
                 if plan is not None:
                     return plan
-            # If no legal schedule fits, return the minimum native peak with
-            # fits=False against the original budget.
-            times = tuple(costs[op.op_id][1] for op in tape.ops)
-            path = _optimize(tape, policy, max(budget, floor), times)
+                if path is None:
+                    path = _optimize(tape, policy, _bounds(tape, policy)[0][0], times)
         else:
             path = _fixed(tape, policy)
-    dropped, ids = set(), []
-    if path:
-        regions = dict(path)
-        peak = freed = i = 0
-        while i < len(tape.ops):
-            edge = regions.get(i) or _keep(tape, i)
-            peak = max(peak, edge.peak - freed)
-            freed += edge.freed
-            dropped.update(edge.dropped)
-            ids.extend(tape.ops[p].op_id for p in edge.replay)
-            i = edge.stop
+    dropped = {x for _, e in path for x in e.dropped}
+    ids = tuple(tape.ops[p].op_id for _, e in path for p in e.replay)
     keep = tuple(x for x in tape.saved if x not in dropped)
-    saved = sum(tape.size[x] for x in keep)
+    peak = _arena_peak(tape, path, parts)
+    accounting = _accounting(tape, keep, parts, peak, ids)
     segments = (("fits", budget is None or peak <= budget),
                 ("ranges", tuple((i, e.stop) for i, e in path)))
     proofs = tuple(tape.kv_proofs[key] for key in ids if key in tape.kv_proofs)
     if proofs:
         segments += (("kv_identity_proofs", proofs),)
-    return RematPlan(policy, tuple(tape.labels[x] for x in keep), tuple(ids), (peak + parts - 1) // parts,
-                     (saved + parts - 1) // parts, sum(costs[x][0] for x in ids),
+    # Preserve the simulator's unbudgeted SSA liveness metric for plain
+    # sharding comparisons. All capacity decisions use the packed arena.
+    logical = (tape.report.peak_act_bytes + parts - 1) // parts
+    return RematPlan(policy, tuple(tape.labels[x] for x in keep), ids,
+                     logical if policy == "none" and budget is None else peak,
+                     sum(accounting["saved_bytes_by_op"].values()), sum(costs[x][0] for x in ids),
                      sum(costs[x][1] for x in ids), segments, _graph_fingerprint(ref),
-                     graph.batch_size, graph.seq_len, s, act_budget_bytes)
+                     graph.batch_size, graph.seq_len, s, act_budget_bytes,
+                     **accounting)
 
 
 def prune_dead_checkpoint_saves(remat_plan: RematPlan, sliced_plan) -> RematPlan:
@@ -623,7 +1094,6 @@ def prune_dead_checkpoint_saves(remat_plan: RematPlan, sliced_plan) -> RematPlan
     A pruned schedule cannot masquerade as an unsliced training receipt.
     """
     from dataclasses import replace
-    from ..contracts import require
     from ..verifier import verify_causal_slice_soundness
 
     cert = sliced_plan.certificate
@@ -671,7 +1141,7 @@ def prune_dead_checkpoint_saves(remat_plan: RematPlan, sliced_plan) -> RematPlan
     proofs = tuple(p for p in dict(remat_plan.segments).get("kv_identity_proofs", ()) if p.op_id in retained)
     return replace(remat_plan, checkpoint_tensors=saves, recompute_op_ids=ids,
                    graph_fingerprint="", segments=(("kv_identity_proofs", proofs),) if proofs else (),
-                   revolve_actions=(),
+                   revolve_actions=(), op_actions={}, recompute_pair_ops=frozenset(), saved_bytes_by_op={},
                    saved_act_bytes=remat_plan.saved_act_bytes if saves else 0,
                    extra_flops=remat_plan.extra_flops if ids else 0,
                    extra_ms=remat_plan.extra_ms if ids else 0.)

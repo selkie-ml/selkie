@@ -32,7 +32,7 @@ __all__ = (
 from ._schedule import Schedule
 from .autodiff import (
     InterconnectSpec, LossSpec, OptimizerSpec, RematPlan, ShardingPlan,
-    TrainingGraph, build_training_graph, verify_training_graph,
+    TrainingGraph, build_training_graph, verify_training_graph, _register_remat_verifier,
 )
 from .contracts import (
     StaticIsolationProof, StaticIsolationPolicy, CanonicalTarget, DraftKLNeutral, OrderPolicy, PrefixInvariant,
@@ -317,8 +317,9 @@ def _register_training(module):
             lower.__class__ = PendingSolver
             return
     from .lower import sharding
-    from .lower.checkpointing import solve_remat
+    from .lower.checkpointing import _verify_remat_accounting, solve_remat
 
+    _register_remat_verifier(_verify_remat_accounting)
     module._register_remat_solver(solve_remat)
     module._register_sharding_solver(sharding.solve_sharding, sharding.default_interconnect, sharding.valid)
     module._register_auto_tuner(sharding.auto_tune_training)

@@ -4,13 +4,19 @@ The tape names each weight gradient separately, including repeated writes.
 CuTe tiles describe the native layout. The toolkit-only implementation breaks
 each CTA tile into warp MMA fragments, including on Hopper and Blackwell.
 """
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from math import prod
 from typing import NamedTuple
 
 from ...autodiff import (
-    OptimizerSpec, RematPlan, ShardingPlan, TrainingGraph, _PE6_COEFFS, verify_training_graph,
+    OptimizerSpec, RematPlan, ShardingPlan, TrainingGraph, _PE6_COEFFS, _validate_remat_receipt,
+    _verify_commit_inputs, default_protected_remat_ops, verify_training_graph,
 )
-from ...contracts import OrderPolicy, require
+from ...contracts import OrderPolicy, VerificationError, require
+from ...lower.checkpointing import (_arena_intervals, _native_path, _partitioned_tape,
+                                    align_bytes, pack_static_arena)
 from ...lower.sharding import valid as valid_mesh
 from ...ops import OpKind
 from ...train_sim import _Ref, _graph_fingerprint, _layout
@@ -19,6 +25,151 @@ from .emit import (
     arch_supports_pdl, emit_cute_dsl_descriptor,
 )
 from .ops_cuh import _VERIFY_ZERO
+
+
+@dataclass(frozen=True, slots=True)
+class AliasProof:
+    op_id: str
+    sources: tuple[str, ...]
+    destinations: tuple[str, ...]
+    in_place: bool
+    fallback_reason: str | None = None
+    h_tmp_reused_for_rms: bool = False
+
+
+def can_stream_fuse_async(*, m_in: int, f_sfu: int, arch: str,
+                          occupancy_drop: bool = False) -> bool:
+    """Gate Wave-50 STREAM_FUSE_ASYNC strictly on SM80/SM89 RF-operand MMA.
+
+    Normalizes Selkie's underscore-free ``sm80``/``sm89`` identifiers to
+    ``sm_80``/``sm_89``; rejects SM90/SM100/SM103, SM75, ``m_in != 1``,
+    ``f_sfu != 0``, and any occupancy cliff.
+    """
+    norm_arch = {"sm80": "sm_80", "sm89": "sm_89"}.get(arch, arch)
+    return (m_in == 1 and f_sfu == 0 and norm_arch in {"sm_80", "sm_89"}
+            and not occupancy_drop)
+
+
+def _pending_reader(pdl_pending, dw_fork_pending, comm_stream_pending):
+    if pdl_pending:
+        return "unsynchronized_pdl"
+    if dw_fork_pending:
+        return "unsynchronized_dw_fork"
+    if comm_stream_pending:
+        return "unsynchronized_comm_stream"
+    return None
+
+
+def _span_error(spans, live, alignment, element_size):
+    spans = tuple(spans)
+    live = tuple(live)
+    if alignment < element_size or alignment % element_size:
+        return "misaligned"
+    if any(start < 0 or size <= 0 for start, size in (*spans, *live)):
+        return "invalid_span"
+    for i, (start, size) in enumerate(spans):
+        if start % alignment:
+            return "misaligned"
+        for other, length in (*spans[:i], *live):
+            if start < other + length and other < start + size:
+                return "overlapping_spans"
+    return None
+
+
+def check_bijective_inplace_legality(
+        op_id="swiglu", sources=("g", "u", "dh"), destinations=("dg", "du", "h_tmp"), *,
+        use_count=(1, 1, 1), src_spans=None, dst_spans=None, live_spans=(),
+        src_storage=None, dst_storage=None, live_storage=(), src_shapes=None, dst_shapes=None,
+        src_dtypes=("bf16",)*3, dst_dtypes=None, alignment=256, mapping_matches=True,
+        beta_gate=0, beta_up=0, beta_h=0, pdl_pending=False, dw_fork_pending=False,
+        comm_stream_pending=False) -> AliasProof:
+    """Check three dense buffers, in kernel operand order.
+
+    Spans are (byte offset, capacity) in a common arena. Each destination
+    must start exactly at its paired source. Without concrete offsets the
+    planner binds distinct aligned allocations by storage identity.
+    """
+    sources, destinations = tuple(sources), tuple(destinations)
+    live_spans = tuple(live_spans)
+    live_storage = tuple(live_storage)
+    if src_spans is not None:
+        src_spans = tuple(src_spans)
+    if dst_spans is not None:
+        dst_spans = tuple(dst_spans)
+
+    def reject(reason):
+        return AliasProof(op_id, sources, destinations, False, reason)
+
+    if beta_gate or beta_up or beta_h:
+        return reject("accumulating_beta")
+    pending = _pending_reader(pdl_pending, dw_fork_pending, comm_stream_pending)
+    if pending:
+        return reject(pending)
+    if isinstance(use_count, Mapping):
+        use_count = tuple(use_count.get(x) for x in sources)
+    if tuple(use_count) != (1, 1, 1):
+        return reject("multiple_readers")
+    src_storage = sources if src_storage is None else tuple(src_storage)
+    dst_storage = src_storage if dst_storage is None else tuple(dst_storage)
+    if any(len(names) != 3 or len(set(names)) != 3
+           for names in (sources, destinations, src_storage, dst_storage)):
+        return reject("duplicate_storage")
+    if set(live_storage).intersection((*src_storage, *dst_storage)):
+        return reject("overlapping_storage")
+    if (not mapping_matches or src_storage != dst_storage or
+            any(name in sources and name != src for src, name in zip(sources, destinations))):
+        return reject("element_mapping")
+    src_shapes = ((1,),)*3 if src_shapes is None else tuple(src_shapes)
+    dst_shapes = src_shapes if dst_shapes is None else tuple(dst_shapes)
+    if (src_shapes != dst_shapes or len(src_shapes) != 3 or len(set(src_shapes)) != 1
+            or not src_shapes[0] or any(dim <= 0 for dim in src_shapes[0])):
+        return reject("shape_mismatch")
+    dst_dtypes = src_dtypes if dst_dtypes is None else dst_dtypes
+    if (tuple(src_dtypes) != tuple(dst_dtypes) or len(src_dtypes) != 3
+            or len(set(src_dtypes)) != 1 or src_dtypes[0] not in ("bf16", "fp16")):
+        return reject("dtype_mismatch")
+    size = 2 * prod(src_shapes[0])
+    if type(alignment) is not int or alignment < 2 or alignment & (alignment - 1):
+        return reject("misaligned")
+    if src_spans is None:
+        if live_spans or dst_spans is not None:
+            return reject("missing_source_spans")
+        # Identical dense shapes and storage identities imply equal capacity
+        # for symbolic allocations. Concrete bindings are checked below.
+        return AliasProof(op_id, sources, destinations, True)
+    dst_spans = src_spans if dst_spans is None else dst_spans
+    for spans in (src_spans, dst_spans):
+        if len(spans) != 3:
+            return reject("invalid_span")
+        error = _span_error(spans, live_spans, alignment, 2)
+        if error:
+            return reject(error)
+    for (src, n), (dst, capacity) in zip(src_spans, dst_spans):
+        if src != dst:
+            return reject("element_mapping")
+        if capacity < n or n < size:
+            return reject("insufficient_capacity")
+    return AliasProof(op_id, sources, destinations, True)
+
+
+def can_reuse_h_tmp_for_rms(*, h_tmp_bytes: int, y_tmp_bytes: int, reader_completed: bool,
+                            h_offset=0, alignment=256, live_spans=(), h_storage="h_tmp",
+                            live_storage=(), pdl_pending=False,
+                            dw_fork_pending=False, comm_stream_pending=False) -> tuple[bool, str | None]:
+    """live_spans includes x, inv_rms, scale and any other live allocation."""
+    reason = _pending_reader(pdl_pending, dw_fork_pending, comm_stream_pending)
+    if not reason and not reader_completed:
+        reason = "unfinished_dw"
+    if not reason and not 0 < y_tmp_bytes <= h_tmp_bytes:
+        reason = "insufficient_capacity"
+    if not reason and (y_tmp_bytes % 2 or type(alignment) is not int or alignment < 2
+                       or alignment & (alignment - 1)):
+        reason = "misaligned"
+    if not reason and h_storage in live_storage:
+        reason = "overlapping_storage"
+    if not reason:
+        reason = _span_error(((h_offset, h_tmp_bytes),), live_spans, alignment, 2)
+    return reason is None, reason
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,11 +193,24 @@ class CuteTrainingDescriptor:
     dx_writes: tuple[tuple[str, bool], ...]
     # For an independent matrix dW, the dX before which its inputs are ready.
     dw_fork: str | None = None
+    remat_action: str = "keep"
+    in_place_alias: bool = False
+    alias_fallback_reason: str | None = None
+    stream_fuse_async: bool = False
 
     @property
     def accum_dx(self) -> bool:
         """Beta for the first (or only) activation destination."""
         return bool(self.dx_writes and self.dx_writes[0][1])
+
+
+class ArenaSlot(NamedTuple):
+    """One allocation over inclusive dispatch indices. Aliases share a slot."""
+    names: tuple[str, ...]
+    first: int
+    last: int
+    offset: int
+    size: int
 
 
 class _Fence(NamedTuple):
@@ -69,6 +233,11 @@ class CuteTrainingPlan:
     fsdp_events: tuple[_Fence, ...]
     estimated_smem_peak_bytes: int
     opt: OptimizerSpec
+    remat_actions: tuple[tuple[str, str], ...] = ()
+    alias_proofs: tuple[AliasProof, ...] = ()
+    stream_fuse_ops: tuple[str, ...] = ()
+    arena_slots: tuple[ArenaSlot, ...] = ()
+    estimated_peak_bytes: int | None = None
 
 
 def _check_target(arch, codec, pdl):
@@ -76,6 +245,35 @@ def _check_target(arch, codec, pdl):
     require(codec in ("bf16", "fp8"), "expected bf16 or fp8 training")
     require(codec != "fp8" or arch_supports_fp8(arch), "scaled FP8 requires sm89 or later")
     require(not pdl or arch_supports_pdl(arch), "PDL requires sm90 or sm100 or sm103")
+
+
+_TRANSIENT = "remat_once_transient"
+
+
+def _remat_actions(graph, remat):
+    require(not getattr(remat, "revolve_actions", ()), "CUDA training does not support Revolve schedules")
+    ids = tuple(getattr(remat, "recompute_op_ids", ()))
+    op_actions = getattr(remat, "op_actions", {})
+    if isinstance(op_actions, Mapping):
+        op_actions = tuple(op_actions.items())
+    require(isinstance(op_actions, Sequence), "invalid CUDA op_actions")
+    valid = {op.op_id for op in graph.forward_ops}
+    actions = {}
+    for pair in op_actions:
+        require(isinstance(pair, Sequence) and not isinstance(pair, str) and len(pair) == 2,
+                "invalid CUDA op_actions pair")
+        key, value = pair
+        require(isinstance(key, str) and key in valid, "unknown CUDA remat op_id")
+        require(key not in actions, "duplicate CUDA remat op_id")
+        action = str(getattr(value, "value", value)).lower()
+        if action == "revolve_drop":
+            raise VerificationError("CUDA training does not support Revolve schedules (revolve_drop)")
+        if action == "offload_staged":
+            raise VerificationError("CUDA training does not support offload_staged")
+        require(action in ("keep", _TRANSIENT), f"unsupported CUDA RematAction: {action!r}")
+        require(action != "keep" or key not in ids, "keep conflicts with recompute_op_ids")
+        actions[key] = action
+    return actions, ids + tuple(k for k, a in actions.items() if a == _TRANSIENT and k not in ids)
 
 
 def _replay_schedule(graph, ids):
@@ -104,6 +302,177 @@ def _replay_schedule(graph, ids):
     return schedule
 
 
+def _transient_blocks(graph, actions, ids):
+    """Only split a plain, adjacent down projection with a single saved h."""
+    uses = Counter(x for op in graph.forward_ops for x in op.inputs)
+    blocks = {}
+    for i, b in enumerate(graph.backward_ops):
+        attrs = dict(b.attrs)
+        if (actions.get(b.fwd_op_id) != _TRANSIENT or b.op is not OpKind.ElementwiseAct
+                or attrs.get("op") != "swiglu"):
+            continue
+        blocks[b.fwd_op_id] = None
+        if (not i or len(b.saved) != 2 or len(b.grad_outputs) != 2 or len(b.grad_inputs) != 1
+                or attrs.get("gate_cap") or attrs.get("up_cap")):
+            continue
+        down = graph.backward_ops[i-1]
+        if (down.op is OpKind.Linear and down.fwd_op_id not in ids and len(down.saved) == 1
+                and uses[down.saved[0]] == 1 and down.grad_outputs == b.grad_inputs
+                and len(down.grad_weights) == len(down.grad_inputs) == 1
+                and not any(dict(down.attrs).get(k) for k in ("softcap", "rot128", "fjepa"))):
+            blocks[b.fwd_op_id] = down
+    return blocks
+
+
+def _alias_proofs(graph, blocks, actions, descriptors, edges, events):
+    """Prove reuse against the final dispatch order, including remat reads."""
+    if not blocks:
+        return ()
+    by_id = {d.op_id: d for d in descriptors}
+    order = {key: i for i, key in enumerate(by_id)}
+    producer = {t.name: op for op in graph.forward_ops for t in op.outputs}
+    tensors = {t.name: t for op in graph.forward_ops for t in op.outputs}
+    fwd = {op.op_id: op for op in graph.forward_ops}
+    reverse = {b.fwd_op_id: b for b in graph.backward_ops}
+    uses = Counter(x for op in graph.forward_ops for x in op.inputs)
+    reads = Counter(x for b in graph.backward_ops for x in (*b.saved, *b.grad_inputs))
+    for d in descriptors:
+        if d.phase == "remat":
+            reads.update(fwd[d.op_id.removeprefix("remat.")].inputs)
+    linked = {key for edge in edges for key in edge}
+    pending = {e.op_id for e in events if e.kind != "AllGather"}
+    proofs = []
+    claimed_slots = set()
+    for key, down in blocks.items():
+        b = reverse[key]
+        sources = (*b.saved, *b.grad_inputs)
+        destinations = (*b.grad_outputs, key + ".h_tmp")
+        if down is None:
+            proofs.append(AliasProof(key, sources, destinations, False, "generic_replay"))
+            continue
+        dx = by_id[b.op_id]
+        down_dw = down.op_id + ".dw." + down.grad_weights[0].canonical_weight
+        participants = {key, b.op_id, down.op_id, down_dw}
+        projections = [producer[x] for x in b.saved]
+        participants.update(op.op_id for op in projections)
+        participants.update(reverse[op.op_id].op_id for op in projections)
+        # AllGather is joined before use. Gradient transfers have no compute
+        # join until first_opt. The host joins a fork before the next dispatch.
+        fences = dict(pdl_pending=bool(linked & participants),
+                      comm_stream_pending=bool(pending & participants),
+                      dw_fork_pending=any(d.dw_fork in participants and
+                                          order[d.dw_fork] < order[b.op_id] <= order[d.op_id]
+                                          for d in descriptors if d.dw_fork))
+        specs = [tensors[x] for x in b.saved] + [fwd[key].outputs[0]]
+        dense = all(t.layout == "row_major" and t.dtype == "bf16" and
+                    t.strides == tuple(prod(t.shape[j+1:]) for j in range(len(t.shape))) for t in specs)
+        counts = tuple(max(uses[x], reads[x]) for x in b.saved) + (reads[b.grad_inputs[0]],)
+        proof = check_bijective_inplace_legality(
+            key, sources, destinations, use_count=counts,
+            src_shapes=tuple(t.shape for t in specs), src_dtypes=tuple(t.dtype for t in specs),
+            mapping_matches=dense, beta_gate=dx.dx_writes[0][1], beta_up=dx.dx_writes[1][1],
+            beta_h=dx.accum_dw, **fences)
+        # Match both projection inputs by SSA identity, independent of layer names.
+        gate, up = projections
+        if (gate.op is up.op is OpKind.Linear and gate.inputs == up.inputs
+                and len(gate.inputs) == 1 and gate.inputs[0] in producer):
+            rms = producer[gate.inputs[0]]
+            replay = "remat." + rms.op_id
+            if (rms.op is OpKind.RMSNorm and actions.get(rms.op_id) == _TRANSIENT
+                    and replay in by_id and replay not in claimed_slots
+                    and by_id[replay].op_kind == "rms_apply"):
+                # The scratch slot belongs to dh (or a fresh temporary).
+                # x, inv and scale are separate live bindings.
+                reuse, reason = can_reuse_h_tmp_for_rms(
+                    h_tmp_bytes=2 * prod(specs[-1].shape), y_tmp_bytes=2 * prod(rms.outputs[0].shape),
+                    h_storage=sources[-1] if proof.in_place else destinations[-1],
+                    live_storage=(*rms.inputs, *rms.weights, rms.op_id + ".inv_rms", *destinations[:2]),
+                    reader_completed=order[down_dw] < order[replay],
+                    pdl_pending=replay in linked or down_dw in linked or b.op_id in linked,
+                    comm_stream_pending=down_dw in pending,
+                    dw_fork_pending=by_id[down_dw].dw_fork is not None and order[down_dw] >= order[replay])
+                proof = replace(proof, h_tmp_reused_for_rms=reuse)
+                if reuse:
+                    claimed_slots.add(replay)
+                by_id[replay] = replace(by_id[replay], in_place_alias=reuse, alias_fallback_reason=reason)
+        proofs.append(proof)
+    for proof in proofs:
+        for key in (proof.op_id, reverse[proof.op_id].op_id):
+            by_id[key] = replace(by_id[key], in_place_alias=proof.in_place,
+                                 alias_fallback_reason=proof.fallback_reason)
+    descriptors[:] = by_id.values()
+    return tuple(proofs)
+
+
+def _dispatch_arena(graph, tape, path, parts, plan, blocks):
+    """Expand VJP steps to actual dX/dW dispatches and repack proven aliases."""
+    n = len(tape.ops)
+    stride = n + 2
+    order = {d.op_id: i for i, d in enumerate(plan.descriptors)}
+    first = {i * stride: i for i in range(n)}
+    last = first.copy()
+    for i, bwd in enumerate(graph.backward_ops, n):
+        start = order[bwd.op_id]
+        first[i * stride] = start
+        end = start
+        while end + 1 < len(plan.descriptors) and plan.descriptors[end + 1].phase == "dw":
+            end += 1
+        last[i * stride] = end
+    omitted = set()
+    for start, edge in path:
+        rev = min(k for k in tape.reverse[start:edge.stop] if k is not None)
+        for i in edge.replay:
+            key = "remat." + tape.ops[i].op_id
+            tick = rev * stride - n + i
+            if blocks.get(tape.ops[i].op_id):
+                omitted.add(tick)
+            else:
+                first[tick] = last[tick] = order[key]
+
+    storage_keys = []
+    rows = _arena_intervals(tape, path, parts, storage_keys=storage_keys)
+    # A deferred block omits h replay. Its VJP overwrites gate/up/dh with
+    # dgate/dup/h_tmp, and down's incoming gradient survives through dW.
+    # Key slots by tagged tape identity so a primal named `d.<op>` never
+    # collides with the gradient buffer `("d", "<op>")`.
+    slots = {}
+    latest = {}
+    for i, (key, (birth, death, size)) in enumerate(zip(storage_keys, rows)):
+        if birth in omitted:
+            continue  # Omitted h replay.
+        slots[i] = ((tape.labels[key],), first[birth], last[death], size)
+        latest[key] = i
+
+    def grad_key(name):
+        return ("d", name.removeprefix("d."))
+
+    for proof in plan.alias_proofs:
+        down = blocks[proof.op_id]
+        if not down:
+            continue
+        dw = order[down.op_id + ".dw." + down.grad_weights[0].canonical_weight]
+        idx = latest[grad_key(down.grad_inputs[0])]
+        labels, birth, death, size = slots[idx]
+        slots[idx] = labels, birth, max(death, dw), size
+        for src, dst in zip(proof.sources, proof.destinations):
+            src_key = grad_key(src) if src == proof.sources[-1] else src
+            dst_key = grad_key(dst)
+            idx = latest[src_key]
+            labels, birth, death, size = slots[idx]
+            if dst != proof.destinations[-1]:
+                _, _, death, count = slots.pop(latest[dst_key])
+                require(count == size, "inconsistent CUDA alias size")
+            else:
+                # Verify h_tmp payload fits inside dh's slot capacity.
+                require(2 * prod(next(op.outputs[0].shape for op in graph.forward_ops if op.op_id == proof.op_id)) <= size,
+                        "inconsistent CUDA alias size")
+            slots[idx] = (*labels, dst), birth, max(death, dw), size
+    offsets, peak = pack_static_arena(row[1:] for row in slots.values())
+    return replace(plan, estimated_peak_bytes=peak, arena_slots=tuple(
+        ArenaSlot(labels, birth, death, offset, align_bytes(size))
+        for (labels, birth, death, size), offset in zip(slots.values(), offsets)))
+
+
 def emit_cuda_training_plan(graph: TrainingGraph, remat: RematPlan | None = None,
                             sharding: ShardingPlan | None = None, *, arch="sm90",
                             codec="bf16", pdl=True) -> CuteTrainingPlan:
@@ -116,7 +485,11 @@ def emit_cuda_training_plan(graph: TrainingGraph, remat: RematPlan | None = None
     """
     _check_target(arch, codec, pdl)
     verify_training_graph(graph)
-    require(not remat or not remat.revolve_actions, "CUDA training does not support Revolve schedules")
+    actions, ids = _remat_actions(graph, remat)
+    _validate_remat_receipt(graph, remat)
+    require(set(ids).isdisjoint(default_protected_remat_ops(graph)), "protected CUDA operation replay")
+    commits = [op for op in graph.forward_ops if op.op is OpKind.KVQuantCommit and op.op_id in ids]
+    _verify_commit_inputs(graph, commits, dict(getattr(remat, "segments", ())))
     shards = sharding or ShardingPlan()
     # Match the simulator's implicit stage 3 for an FSDP mesh.
     mesh = replace(shards, zero_stage=3) if (type(shards.fsdp) is int and shards.fsdp > 1
@@ -126,13 +499,43 @@ def emit_cuda_training_plan(graph: TrainingGraph, remat: RematPlan | None = None
             and not mesh.offload_ema_to_host, "CUDA supports DP, stage-3 FSDP and EP only")
     require(shards.pe6_sharding_mode == "expert_and_whole_matrix",
             "CUDA PE6 requires whole matrices or whole experts")
-    if remat and (remat.graph_fingerprint or remat.batch_size or remat.seq_len or remat.sharding):
-        require(remat.batch_size == graph.batch_size and remat.seq_len == graph.seq_len
-                and remat.graph_fingerprint == _graph_fingerprint(_Ref(graph))
-                and remat.sharding == _layout(graph, mesh),
+    if any(getattr(remat, k, None) for k in ("graph_fingerprint", "batch_size", "seq_len", "sharding")):
+        require(getattr(remat, "batch_size", None) == graph.batch_size
+                and getattr(remat, "seq_len", None) == graph.seq_len
+                and getattr(remat, "graph_fingerprint", None) == _graph_fingerprint(_Ref(graph))
+                and getattr(remat, "sharding", None) == _layout(graph, mesh),
                 "CUDA rematerialization plan does not match training graph or sharding")
-    ids = remat.recompute_op_ids if remat else ()
-    replay = _replay_schedule(graph, ids)
+    blocks = _transient_blocks(graph, actions, ids)
+    if not getattr(remat, "graph_fingerprint", ""):
+        return _dispatches(graph, shards, arch, codec, pdl, actions, ids, _replay_schedule(graph, ids), blocks)
+
+    # A certified schedule replays at the region boundary used by the packer.
+    tape, parts = _partitioned_tape(_Ref(graph), mesh)
+    path = _native_path(tape, remat)
+    replay = {}
+    for start, edge in path:
+        rev = min(k for k in tape.reverse[start:edge.stop] if k is not None)
+        replay[rev - len(tape.ops)] = tuple(tape.ops[i] for i in edge.replay)
+    if any(blocks.values()):
+        plan = _dispatches(graph, shards, arch, codec, pdl, actions, ids, replay, blocks)
+        # The dispatch packer proves the three SwiGLU aliases only. A later
+        # RMS replay in a different region needs its own certified lifetime.
+        if all(not blocks[p.op_id] or (p.in_place and not p.h_tmp_reused_for_rms)
+               for p in plan.alias_proofs):
+            packed = _dispatch_arena(graph, tape, path, parts, plan, blocks)
+            if packed.estimated_peak_bytes <= remat.arena_peak_bytes:
+                return packed
+    # An unproven alias would require an extra h_tmp. Replay h normally
+    # and join down dW before any later VJP can reuse its input storage.
+    blocks = dict.fromkeys(blocks)
+    plan = _dispatches(graph, shards, arch, codec, pdl, actions, ids, replay, blocks)
+    packed = _dispatch_arena(graph, tape, path, parts, plan, blocks)
+    require(packed.estimated_peak_bytes <= remat.arena_peak_bytes, "CUDA dispatch exceeds certified arena")
+    return packed
+
+
+def _dispatches(graph, shards, arch, codec, pdl, actions, ids, replay, blocks):
+    deferred = {down.op_id for down in blocks.values() if down}
     weights = {w.name: w.shape for w in graph.canonical_weights}
     groups = {w: g for g in graph.optimizer_groups for w in g.weights}
     reverse = {b.fwd_op_id: b for b in graph.backward_ops}
@@ -156,7 +559,7 @@ def emit_cuda_training_plan(graph: TrainingGraph, remat: RematPlan | None = None
     previous = set()
 
     def append(key, phase, kind, shape, *, inputs=(), outputs=(), accum=False, fence=False,
-               dw_fork=None, fork_point=False):
+               dw_fork=None, fork_point=False, action="keep"):
         nonlocal previous
         native = emit_cute_dsl_descriptor(kind, arch, shape, codec, pdl_overlap=pdl)
         # A stream wait between launches breaks a programmatic dependency.
@@ -171,7 +574,8 @@ def emit_cuda_training_plan(graph: TrainingGraph, remat: RematPlan | None = None
         descriptors.append(CuteTrainingDescriptor(
             key, phase, kind, arch, shape, codec, native.cta_tile, native.mma_atom,
             native.smem_swizzle, native.shared_bytes, native.threads, False,
-            native.uses_fp8, accum, "comm_stream" if fence else None, tuple(dx_writes), dw_fork))
+            native.uses_fp8, accum, "comm_stream" if fence else None, tuple(dx_writes), dw_fork,
+            remat_action=action))
 
     def forward(op, phase):
         key = op.op_id if phase == "fwd" else "remat." + op.op_id
@@ -186,14 +590,25 @@ def emit_cuda_training_plan(graph: TrainingGraph, remat: RematPlan | None = None
         # CE's scalar loss is produced by a tiled vocabulary projection.
         shape = op.outputs[0].shape or (graph.batch_size * graph.seq_len, graph.spec.vocab,
                                         graph.spec.d_model)
-        append(key, phase, op.op.value, shape, inputs=op.inputs,
-               outputs=(t.name for t in op.outputs), fence=fence)
+        kind = op.op.value
+        action = actions.get(op.op_id, "recompute" if phase == "remat" else "keep")
+        if blocks.get(op.op_id):
+            kind = "swiglu_no_s"
+        elif action == _TRANSIENT and phase == "remat" and op.op is OpKind.RMSNorm:
+            attrs = dict(op.attrs)
+            if (len(op.inputs) == 1 and attrs.get("gate", "none") == "none"
+                    and not any(attrs.get(k) for k in ("group_size", "per_head", "rot128",
+                                                       "scale_offset", "bf16_before_scale"))):
+                kind = "rms_apply"
+        append(key, phase, kind, shape, inputs=op.inputs,
+               outputs=(t.name for t in op.outputs), fence=fence, action=action)
 
     for op in graph.forward_ops:
         forward(op, "fwd")
     for i, bwd in enumerate(graph.backward_ops):
         for op in replay.get(i, ()):
-            forward(op, "remat")
+            if not blocks.get(op.op_id):
+                forward(op, "remat")
         op = fwd[bwd.fwd_op_id]
         # Only a plain one-input projection has a certified independent matrix
         # VJP. Keep fused heads, rotations, bias reductions and mixed VJPs serial.
@@ -203,9 +618,17 @@ def emit_cuda_training_plan(graph: TrainingGraph, remat: RematPlan | None = None
                 and len(op.outputs) == 1 and len(attrs.get("segments", ())) <= 1
                 and bool(bwd.grad_weights) and len(weights[bwd.grad_weights[0].canonical_weight]) == 2
                 and not any(attrs.get(k) for k in ("softcap", "rot128", "fjepa")))
-        append(bwd.op_id, "dx", bwd.op.value, op.outputs[0].shape or (
+        down = blocks.get(op.op_id)
+        kind = "swiglu_bwd_emit_h" if down else bwd.op.value
+        append(bwd.op_id, "dx", kind, op.outputs[0].shape or (
             graph.batch_size, graph.seq_len, graph.spec.d_model),
-            inputs=(*bwd.grad_inputs, *bwd.saved), outputs=bwd.grad_outputs, fork_point=fork)
+            inputs=(*bwd.grad_inputs, *bwd.saved), outputs=bwd.grad_outputs, fork_point=fork,
+            action=actions.get(op.op_id, "keep"))
+        if bwd.op_id in deferred:
+            continue
+        if down:
+            # dX consumes only dOut and W. dW needs h, emitted by this VJP.
+            bwd, fork = down, False
         visits = {}
         for index, target in enumerate(bwd.grad_weights):
             w = target.canonical_weight
@@ -226,13 +649,24 @@ def emit_cuda_training_plan(graph: TrainingGraph, remat: RematPlan | None = None
     for w, shape in weights.items():
         append("opt." + w, "opt", groups[w].algo, shape, fence=bool(events))
     require(len({d.op_id for d in descriptors}) == len(descriptors), "duplicate CUDA dispatch")
+    proofs = _alias_proofs(graph, blocks, actions, descriptors, edges, events)
+    stream_fuse_ops = tuple(
+        d.op_id for d in descriptors
+        if d.phase == "dw" and d.remat_action == _TRANSIENT
+        and can_stream_fuse_async(m_in=2, f_sfu=1, arch=arch)
+    )
     linked = {key for edge in edges for key in edge}
-    descriptors = tuple(replace(d, uses_pdl=True) if d.op_id in linked else d for d in descriptors)
+    descriptors = tuple(
+        replace(d, uses_pdl=d.op_id in linked,
+                stream_fuse_async=d.op_id in stream_fuse_ops)
+        for d in descriptors
+    )
     return CuteTrainingPlan(graph.spec.name, arch, codec, descriptors, ids, shards,
-                            tuple(edges), tuple(events), max(d.smem_bytes for d in descriptors), graph.opt)
+                            tuple(edges), tuple(events), max(d.smem_bytes for d in descriptors), graph.opt,
+                            tuple(actions.items()), proofs, stream_fuse_ops)
 
 
-_GEMM = r"""
+_TILE = r"""
 // Row major X[M,K], W[N,K], dY[M,N]. FP8 is E4M3 with one dequantization
 // scale per operand. Store FP32 so revisited weights never round partial dW.
 using Input = @input;
@@ -298,9 +732,9 @@ __device__ __forceinline__ void load_fp8_T_16x32(
 }
 #endif
 
-template<bool TransA, bool TransB>
-__device__ void matmul(const Input* A, const Input* B, float* out,
-                      int M, int N, int K, float scale, int beta) {
+"""
+
+_TILE_STATE = r"""
     // 2-stage 128B-wide K pipeline (48 KiB static smem for TM=64, TN=128):
     // 100% 128B coalesced cp.async.cg for fwd, dx, AND dw with 1 barrier per 4*TK.
     constexpr int K_MULT = 4;
@@ -313,6 +747,9 @@ __device__ void matmul(const Input* A, const Input* B, float* out,
     const int warp = tid >> 5, wm = warp / WARPS_N, wn = warp % WARPS_N;
     const size_t m = size_t(blockIdx.y) * TM, n = size_t(blockIdx.x) * TN;
     float acc[FRAGS][4] = {};
+"""
+
+_SCALAR_MMA = r"""
     constexpr int pack = 4 / sizeof(Input);
     auto mma_stage_scalar = [&](const uint32_t* p) {
         uint32_t a_reg[WM_TILES][4];
@@ -348,6 +785,9 @@ __device__ void matmul(const Input* A, const Input* B, float* out,
     const bool use_async = (K > 0) && a_async && b_async && (WN_TILES % 2 == 0)
         && (A_TILE_C16 >= 4) && (B_TILE_C16 >= 4);
     if (use_async) {
+"""
+
+_ASYNC_MMA = r"""
         auto issue = [&](int stage, size_t k_off) {
             uint4* sA = smem[stage];
             uint4* sB = smem[stage] + A_C16;
@@ -461,6 +901,9 @@ __device__ void matmul(const Input* A, const Input* B, float* out,
             mma_stage(stage);
             stage ^= 1;
         }
+"""
+
+_SCALAR_FALLBACK = r"""
     } else
 #endif
     {
@@ -494,6 +937,9 @@ __device__ void matmul(const Input* A, const Input* B, float* out,
         }
     }
     trigger_dependents();
+"""
+
+_STORE_TILE = r"""
     #pragma unroll
     for (int mi = 0; mi < WM_TILES; ++mi) {
         #pragma unroll
@@ -505,13 +951,21 @@ __device__ void matmul(const Input* A, const Input* B, float* out,
                 size_t col = n + (wn * WN_TILES + ni) * 8 + (lane % 4) * 2 + i % 2;
                 if (row < size_t(M) && col < size_t(N)) {
                     size_t j = row*N + col;
-                    out[j] = scale * acc[f][i] + (beta ? out[j] : 0.f);
+                    @store
                 }
             }
         }
     }
 }
 
+"""
+
+_GEMM = (_TILE + r"""
+template<bool TransA, bool TransB>
+__device__ void matmul(const Input* A, const Input* B, float* out,
+                      int M, int N, int K, float scale, int beta) {
+""" + _TILE_STATE + _SCALAR_MMA + _ASYNC_MMA + _SCALAR_FALLBACK
+         + _STORE_TILE.replace("@store", "out[j] = scale * acc[f][i] + (beta ? out[j] : 0.f);") + r"""
 // Grid (ceil(output_cols/TN), ceil(output_rows/TM)), THREADS threads.
 extern "C" __global__ void selkie_train_fwd(const Input* x, const Input* w, float* y,
         int M, int N, int K, float sx, float sw) {
@@ -526,10 +980,10 @@ extern "C" __global__ void selkie_train_dw(const Input* dy, const Input* x, floa
     // beta=0 overwrites the first contribution, beta=1 adds later visits.
     matmul<true, true>(dy, x, dw, N, K, M, sdy*sx, beta);
 }
-"""
+""")
 
 
-_BACKWARD = r"""
+_BACKWARD_PREFIX = r"""
 // One block per row or matrix, with THREADS threads. The last barrier
 // keeps subsequent reductions from clobbering the result before all reads.
 template<bool Max = false>
@@ -578,6 +1032,65 @@ extern "C" __global__ void selkie_train_swiglu_bwd(
     trigger_dependents();
 }
 
+"""
+
+_REMAT_KERNELS = r"""
+extern "C" __global__ void selkie_train_swiglu_no_s(
+        const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* h, size_t elements) {
+    wait_dependency();
+    size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (i < elements) {
+        float g = __bfloat162float(gate[i]);
+        float uv = __bfloat162float(up[i]);
+        float sig = 1.f / (1.f + expf(-g));
+        __nv_bfloat16 a = __float2bfloat16(g * sig);
+        h[i] = __float2bfloat16(__bfloat162float(a) * uv);
+    }
+    trigger_dependents();
+}
+
+// Only exact, one-to-one aliases are legal. Accumulation requires separate buffers.
+extern "C" __global__ void selkie_train_swiglu_bwd_emit_h(
+        const __nv_bfloat16* gate, const __nv_bfloat16* up, const __nv_bfloat16* dh,
+        __nv_bfloat16* dgate, __nv_bfloat16* dup, __nv_bfloat16* h_tmp,
+        size_t elements, int beta_gate, int beta_up, int beta_h) {
+    wait_dependency();
+    size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (i < elements) {
+        float g = __bfloat162float(gate[i]);
+        float uv = __bfloat162float(up[i]);
+        float d = __bfloat162float(dh[i]);
+        float prev_dg = beta_gate ? __bfloat162float(dgate[i]) : 0.f;
+        float prev_du = beta_up ? __bfloat162float(dup[i]) : 0.f;
+        float prev_h = beta_h ? __bfloat162float(h_tmp[i]) : 0.f;
+        float sig = 1.f / (1.f + expf(-g));
+        __nv_bfloat16 a = __float2bfloat16(g * sig);
+        float af = __bfloat162float(a);
+        float dg = d * uv * sig * (1.f + g * (1.f - sig));
+        float du = d * af;
+        float hv = af * uv;
+        dgate[i] = __float2bfloat16(beta_gate ? dg + prev_dg : dg);
+        dup[i] = __float2bfloat16(beta_up ? du + prev_du : du);
+        h_tmp[i] = __float2bfloat16(beta_h ? hv + prev_h : hv);
+    }
+    trigger_dependents();
+}
+
+extern "C" __global__ void selkie_train_rms_apply(
+        const __nv_bfloat16* x, const __nv_bfloat16* gamma, const float* inv_rms,
+        __nv_bfloat16* y_tmp, int D) {
+    wait_dependency();
+    size_t base = size_t(blockIdx.x)*D;
+    float inv = inv_rms[blockIdx.x];
+    for (size_t col = threadIdx.x; col < size_t(D); col += blockDim.x)
+        y_tmp[base+col] = __float2bfloat16(__bfloat162float(x[base+col]) * inv *
+                                          __bfloat162float(gamma[col]));
+    trigger_dependents();
+}
+
+"""
+
+_BACKWARD = _BACKWARD_PREFIX + _REMAT_KERNELS + r"""
 __device__ float logit(const float* h, const float* w, int D) {
     float raw = 0.f;
     for (size_t d = 0; d < size_t(D); ++d) raw = fmaf(h[d], w[d], raw);
@@ -798,12 +1311,44 @@ struct Event {
     ~Event() { if (handle) episode.check(cudaEventDestroy(handle)); }
     cudaError_t create() { return cudaEventCreateWithFlags(&handle, cudaEventDisableTiming); }
 };
+// Concrete bind-time guard for bijective in-place (gate, up, dh) -> (dg, du, h_tmp).
+// nbytes is the common dense 16-bit payload. The caller must establish allocation
+// capacity and disjointness from other live buffers before checking these three spans.
+inline bool selkie_check_inplace_alias(
+        const void* gate, const void* up, const void* dh,
+        void* dgate, void* dup, void* h_tmp, size_t nbytes,
+        int beta_gate, int beta_up, int beta_h, size_t alignment = 256) {
+    if (!nbytes || (nbytes & 1u) || beta_gate || beta_up || beta_h ||
+        alignment < 2 || (alignment & (alignment - 1)))
+        return false;
+    if (dgate != gate || dup != up || h_tmp != dh)
+        return false;
+    uintptr_t a = reinterpret_cast<uintptr_t>(gate);
+    uintptr_t b = reinterpret_cast<uintptr_t>(up);
+    uintptr_t c = reinterpret_cast<uintptr_t>(dh);
+    if (!a || !b || !c) return false;
+    if ((a % alignment) || (b % alignment) || (c % alignment)) return false;
+    if (a + nbytes < a || b + nbytes < b || c + nbytes < c) return false;
+    auto overlaps = [&](uintptr_t x, uintptr_t y) { return x < y + nbytes && y < x + nbytes; };
+    return !overlaps(a, b) && !overlaps(a, c) && !overlaps(b, c);
+}
 struct Submission {
     cudaStream_t stream;
     int beta;
     bool dependent;
     const char* dx_beta;
     uint32_t* invalid_target;
+    // AliasProof permits (gate, up, dh) -> (dg, du, h_tmp) or later
+    // h_tmp -> y_tmp. A certified alias has no out-of-place scratch.
+    // Reject the binding if its concrete pointers fail can_alias_inplace.
+    bool in_place_alias = false;
+    bool requires_in_place_alias = false;
+    bool can_alias_inplace(const void* gate, const void* up, const void* dh,
+                           void* dgate, void* dup, void* h_tmp, size_t nbytes,
+                           int beta_gate, int beta_up, int beta_h, size_t alignment = 256) const {
+        return in_place_alias && !beta && selkie_check_inplace_alias(
+            gate, up, dh, dgate, dup, h_tmp, nbytes, beta_gate, beta_up, beta_h, alignment);
+    }
     bool accum_dx(size_t operand) const { return dx_beta[operand] == '1'; }
     template<class Kernel, class... Args>
     cudaError_t launch(dim3 grid, Kernel kernel, Args... args) const {
@@ -834,6 +1379,7 @@ struct Transfer {
 };
 [[maybe_unused]] static constexpr char dependent[] = "@dependent";
 [[maybe_unused]] static constexpr char on_dw[] = "@on_dw";
+[[maybe_unused]] static constexpr char allow_alias[] = "@allow_alias";
 
 // These primitives do not implement a standalone graph or optimizer.
 // The caller must implement the graph (including optional heads), global
@@ -915,7 +1461,8 @@ cudaError_t enqueue_training(EpisodeScratch& episode, Run& run, Collective& coll
         }
         pending_dw = episode.overlap() && on_dw[i] == '1';
         auto writer_stream = pending_dw ? dw_stream : compute_stream;
-        Submission launch{writer_stream, beta[i]-'0', dependent[i]=='1', dx_beta[i], episode.status};
+        Submission launch{writer_stream, beta[i]-'0', dependent[i]=='1', dx_beta[i],
+                          episode.status, allow_alias[i]=='1', @certified && allow_alias[i]=='1'};
         SELKIE_CHECK(run(i, launch));
         // ReduceScatter follows the last dW and overlaps subsequent backward work.
         bool transfer = cursor < transfers.size() && transfers[cursor].at == i;
@@ -991,6 +1538,8 @@ def _host_source(plan, pdl):
                     and d.dw_fork not in consumers and not d.uses_pdl,
                     "unsafe CUDA dW fork")
     dx = ["".join(str(int(add)) for _, add in d.dx_writes) for d in plan.descriptors]
+    aliases = "".join("1" if d.in_place_alias and d.phase in ("dx", "remat") else "0"
+                      for d in plan.descriptors)
     fourclock = any(d.phase == "opt" and d.op_kind == "muon_pe6" and len(d.shape) == 3
                     for d in plan.descriptors)
     return (_HOST.replace("@launch", _LAUNCH if pdl else _ORDINARY)
@@ -1001,6 +1550,8 @@ def _host_source(plan, pdl):
             .replace("@width", str(1 + max(map(len, dx))))
             .replace("@dx_beta", ", ".join(f'"{modes}"' for modes in dx))
             .replace("@on_dw", "".join(str(int(d.dw_fork is not None)) for d in plan.descriptors))
+            .replace("@certified", str(plan.estimated_peak_bytes is not None).lower())
+            .replace("@allow_alias", aliases)
             .replace("@beta", "".join(str(int(d.accum_dw or d.accum_dx)) for d in plan.descriptors))
             .replace("@dependent", "".join(str(int(d.op_id in consumers)) for d in plan.descriptors)))
 
@@ -1028,8 +1579,11 @@ using uint64_t = unsigned long long;
 #ifndef INFINITY
 #define INFINITY __uint_as_float(0x7f800000u)
 #endif
-// The GEMMs consume BF16 as packed bytes. Only the optimizer casts a scalar.
+// NVRTC needs no toolkit headers for scalar BF16 conversions.
 using __nv_bfloat16 = unsigned short;
+__device__ inline float __bfloat162float(__nv_bfloat16 x) {{
+    return __uint_as_float(uint32_t(x) << 16);
+}}
 __device__ inline __nv_bfloat16 __float2bfloat16(float x) {{
     unsigned short bits;
     asm("cvt.rn.bf16.f32 %0,%1;" : "=h"(bits) : "f"(x));

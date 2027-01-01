@@ -282,6 +282,9 @@ def verify_backward_bindings(graph, remat, plan, accesses=(), *, registry=None):
                 require(index[consumer.fwd_op_id] < replay_stop.get(producer, 0),
                         "replay occurs after consuming VJP")
             return
+        # The grouped VJP reconstructs this logical save locally.
+        if tensor.name.endswith(".moe_gu") and producer in remat.recompute_pair_ops:
+            return
         require(label in slots, f"missing checkpoint slot for {label}")
         slot = slots[label]
         if label == tensor.name:
