@@ -804,7 +804,6 @@ def test_ram_preflight_disables_tpu_logging_and_accepts_ram_flags(monkeypatch):
     monkeypatch.setenv("TPU_LOG_DIR", "/dev/shm/logs")
     monkeypatch.setenv("XLA_FLAGS", "--xla_dump_to=/dev/shm/xla --xla_dump_hlo_as_text")
     for key in ("XLA_CACHE_DIR", "JAX_COMPILATION_CACHE_DIR", "TMPDIR",
-                "TORCHINDUCTOR_FX_GRAPH_CACHE", "TORCHINDUCTOR_AUTOGRAD_CACHE",
                 "PYTHONDONTWRITEBYTECODE"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(tempfile, "tempdir", None)

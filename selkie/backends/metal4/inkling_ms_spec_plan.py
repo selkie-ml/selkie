@@ -1398,8 +1398,8 @@ class InklingMSpecEpisode:
             raise RuntimeError("episode is closed")
 
     @property
-    def mlx_queue_crossings(self):
-        return self.session.mlx_queue_crossings
+    def external_queue_crossings(self):
+        return self.session.external_queue_crossings
 
     def _dispatch(self, kind, *, profile=False, grid_overrides=None):
         options = {"grid_overrides": grid_overrides} if grid_overrides else {}

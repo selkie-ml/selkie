@@ -1,7 +1,6 @@
 """Portable proofs for the Metal backend. No device SDK is required."""
 from dataclasses import replace
 from math import prod
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -381,16 +380,6 @@ def test_nested_occurrences_keep_reads_and_control_paths():
     assert collect_intrinsics(body).take_all("matmul2d") == (a, b, c)
 
 
-def test_managed_encoder_only():
-    source = Path(region.__file__).with_name("region_mlx.cpp").read_text()
-    for token in ("enc.start_concurrent()", "enc.set_input_array", "enc.set_output_array",
-                  "enc.add_temporaries", "MTLMathModeSafe", "verify_abi", "writable MLX alias",
-                  "row_contiguous", "a.offset()", "buffer(a).length"):
-        assert token in source
-    for token in ("commit", "waitUntilCompleted", "endEncoding"):
-        assert token not in source
-
-
 def test_region_checks_epoch_dependencies():
     p = region.RegionBuilder()
     p.input("x", (32,), "int8")
@@ -403,7 +392,6 @@ def test_region_checks_epoch_dependencies():
         p.lower()
     with pytest.raises(ValueError, match="duplicate"):
         p.input("x", (32,), "int8")
-    assert not region.region_primitive_available(np)
 
 
 @pytest.mark.parametrize("dtype", ["bool_", "int8", "uint8", "uint32", "int32", "float32", "bfloat16"])

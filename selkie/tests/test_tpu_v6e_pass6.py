@@ -479,8 +479,4 @@ def test_qwen_heads(bench, sdk):
 def test_zero_torch_in_tpu():
     for path in ROOT.rglob("*.py"):
         text = path.read_text()
-        if path.name in ("stage_remote.py", "live_cert.py"):
-            # Only the standing RAM-only cache disables are permitted.
-            for key in ("TORCHINDUCTOR_FX_GRAPH_CACHE", "TORCHINDUCTOR_AUTOGRAD_CACHE"):
-                text = text.replace(key + '="0"', "").replace(key + "=0", "")
         assert "torch" not in text.lower(), path

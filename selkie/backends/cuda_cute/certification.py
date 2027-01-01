@@ -1,4 +1,4 @@
-"""Run with python3 -B -m selkie.backends.cuda_cute.live_cert --mode dry_run."""
+"""Run with python3 -B -m selkie.backends.cuda_cute.certification --mode dry_run."""
 from __future__ import annotations
 
 import argparse
@@ -61,11 +61,10 @@ def _verdict(checks):
 def _hardware(arch, live):
     if live:
         sys.dont_write_bytecode = True
-        tmp = ram_cache_root("live_cert")
-        os.environ.update(ram_cuda_env(tmp), TORCH_HOME=str(tmp), XDG_CACHE_HOME=str(tmp),
-                          PYTORCH_KERNEL_CACHE_PATH=str(tmp))
+        tmp = ram_cache_root("certification")
+        os.environ.update(ram_cuda_env(tmp), XDG_CACHE_HOME=str(tmp))
         tempfile.tempdir = str(tmp)
-    from .cert_probe import hardware_probe
+    from .sku import hardware_probe
 
     info = hardware_probe(arch, live)
     _check(arch is None or info["arch"] == arch, "hardware architecture mismatch")
@@ -202,7 +201,7 @@ def _graphs(hardware, live):
         edges = sum(edge.kind == "PDL_OVERLAP" for edge in graph.edges)
         _check(graph.has_pdl == bool(edges) == pdl, f"{arch} incorrect PDL dispatch")
         if live:
-            from .cert_probe import sku_profile
+            from .sku import sku_profile
 
             driver = LiveCudaGraphDriver(arch)
             runner = CudaBackendRunner(sku_profile(arch, hardware["name"]), driver=driver)
@@ -329,7 +328,7 @@ def _training(hardware, live):
 
 
 def _probe(arch, live, profile, skip_stage1):
-    from .cert_probe import probe_check
+    from .sku import probe_check
 
     return probe_check(arch, live, profile, skip_stage1)
 
@@ -384,15 +383,12 @@ def _wipe(arch, live):
     graph = build_cuda_graph_plan(lower(decoder_fixture()), arch=arch)
     driver = LiveCudaGraphDriver(arch) if live else MockCudaGraphDriver()
     if live:
-        import torch
 
         # Load the graph kernels and initialize runtime state before measuring
         # the steady-state allocation baseline.
         with CudaGraphSession(graph, driver=driver) as warmup:
             warmup.launch_round(_controls(graph))
         _check(warmup.wipe_receipt.passed, "warmup wipe failed")
-        torch.cuda.synchronize()
-        baseline = torch.cuda.memory_allocated()
         native_baseline = _native_vram_used()
 
     result = dict(verify_zero_u64=0, allocation_count=0, residency_detached=True,
@@ -430,17 +426,12 @@ def _wipe(arch, live):
             result.setdefault("error", "incomplete episode wipe")
             break
     if live:
-        torch.cuda.synchronize()
-        delta = torch.cuda.memory_allocated() - baseline
         native_delta = _native_vram_used() - native_baseline
-        result["torch_memory_delta_bytes"] = delta
         result["native_vram_delta_bytes"] = native_delta
-        # Native usage includes PyTorch and is device-wide. A change invalidates
+        # Native usage is device-wide. A change invalidates
         # the baseline but cannot by itself be attributed to this session.
         if native_delta:
             result.setdefault("error", "native VRAM did not return to baseline")
-        if delta:
-            result.setdefault("error", "torch allocation did not return to baseline")
     elif "error" not in result:
         result["fault_quarantined"] = _fault_quarantine(graph)
     if result["leaked_bytes"]:
@@ -450,7 +441,7 @@ def _wipe(arch, live):
 
 def _benchmark(hardware, live, blocks):
     from .cert_benchmark import benchmark
-    from .cert_probe import sku_profile
+    from .sku import sku_profile
 
     _check(blocks > 0, "ABBA blocks must be positive")
     arch = hardware["arch"]
@@ -468,7 +459,7 @@ def _staging():
     _check("selkie/tables/apple10_cpu_ane.json" in files, "missing shared target import dependency")
     manifest, data = pack_tarball_bytes()
     _check(files == manifest and len(files) == len(set(files))
-           and "selkie/backends/cuda_cute/live_cert.py" in files, "invalid staging manifest")
+           and "selkie/backends/cuda_cute/certification.py" in files, "invalid staging manifest")
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
         _check(archive.getnames() == files and all(m.isfile() and m.mode == 0o600 for m in archive),
                "archive contents or permissions disagree with manifest")
@@ -477,14 +468,12 @@ def _staging():
     exports = dict(re.findall(r"^export (\w+)=(\S+)$", script, re.M))
     root = "/dev/shm/.selkie_cache"
     _check(exports["SELKIE_CUDA_CACHE_ROOT"] == root and exports["PYTHONDONTWRITEBYTECODE"] == "1"
-           and exports["TORCHINDUCTOR_FX_GRAPH_CACHE"] == exports["TORCHINDUCTOR_AUTOGRAD_CACHE"] == "0"
            and "umask 077" in script and "tmpfs" in script and "/tmp/" not in script,
            "unsafe staging environment")
     private = {path for group in re.findall(r"^chmod 0?700 (.+)$", script, re.M)
                for path in group.split()}
     _check(root in private, "cache root is not private")
-    for key in ("TMPDIR", "TMP", "TEMP", "CUDA_CACHE_PATH", "TRITON_CACHE_DIR",
-                "TORCHINDUCTOR_CACHE_DIR", "TORCH_EXTENSIONS_DIR", "CUPTI_CACHE_DIR"):
+    for key in ("TMPDIR", "TMP", "TEMP", "CUDA_CACHE_PATH", "CUPTI_CACHE_DIR"):
         path = exports[key]
         _check(path in private and path.startswith(root + "/") and ".." not in Path(path).parts,
                f"unprotected cache {key}")

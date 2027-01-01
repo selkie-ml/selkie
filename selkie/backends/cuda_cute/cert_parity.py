@@ -303,7 +303,7 @@ def training_parity(arch: str, codec: str, source: str) -> dict:
     sx, sw, sdy = (.125, .0625, .25) if codec == "fp8" else (1., 1., 1.)
     # Ada/Hopper FP8 m16n8k32.f32.e4m3.e4m3.f32 tensor cores accumulate products
     # internally with a 14-bit significand (FP22, ~2^-13 ULP per K-tile; verified
-    # bit-exact against cuBLASLt torch._scaled_mm), whereas BF16 uses full FP32.
+    # bit-exact against cuBLASLt), whereas BF16 uses full FP32.
     gemm_tol = dict(atol=2e-3, rtol=2e-3) if codec == "fp8" else {}
     opt_tol = dict(atol=5e-4, rtol=2e-3) if codec == "fp8" else {}
     worst = {k: 0.0 for k in ("forward", "dx", "dw", "adamw", "adamw_m", "adamw_v", "adamw_live")}

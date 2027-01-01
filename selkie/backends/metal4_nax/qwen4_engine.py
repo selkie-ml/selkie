@@ -13,7 +13,6 @@ import numpy as np
 from selkie.backends.base import WipeReceipt as BaseWipeReceipt, wipe_buffers
 from selkie.backends.metal4_nax.emit_generalized import run_softmax_topk_router
 from selkie.backends.metal_common.headers import _HEADER
-from selkie.backends.metal_common.optional_sdk import checkpoint_backend
 from selkie.lower.execution_plan import resolve_index_budget_window
 from selkie.models.qwen4 import Qwen4Config
 from selkie.numeric import bf16_fence_np
@@ -215,7 +214,7 @@ def _linear_q4(mx, x, weight, act_dtype):
     """Round activations to act_dtype, accumulate and return FP32 at every length.
 
     Decode and short prefill share one launch with up to eight rows per SIMD
-    group. Longer prefills widen the rounded input before MLX chooses the
+    group. Longer prefills widen the rounded input before the backend chooses the
     result dtype so a finite dot product can exceed the FP16 range.
     """
     x = x.astype(act_dtype)
@@ -680,7 +679,7 @@ def _project_np(x, weight):
     return (x[..., None, :] @ weight.T)[..., 0, :]
 
 
-class MlxMetalDispatch:
+class MetalDispatch:
     def begin_round(self, episode, kind):
         pass
 
@@ -929,7 +928,7 @@ class Qwen4Episode:
             return
 
         def storage(a):
-            # MLX exports shared storage through the buffer protocol. NumPy
+            # The backend exports shared storage through the buffer protocol. NumPy
             # cannot interpret bfloat16, so view its bits without converting.
             if isinstance(a, np.ndarray):
                 return a
@@ -1315,7 +1314,7 @@ def _fuse_rows(xp, dest, prefix, key, *names):
     else:
         fused = xp.concatenate(parts, axis=0)
     if xp is not np:
-        # Materialize before joining the next group so MLX can free the source rows.
+        # Materialize before joining the next group so the backend can free the source rows.
         xp.eval(*(fused if isinstance(fused, tuple) else (fused,)))
     dest[prefix + key] = fused
 
@@ -1324,7 +1323,7 @@ def _load_weights(config, sources, xp, codec, quantize_lm_head, layer_types, ple
     import gc
 
     if xp is None:
-        xp = checkpoint_backend()
+        xp = np
     c, kinds, ple = _loader_config(config, codec, layer_types, ple_layer_idx)
     shapes = _weight_shapes(c, kinds, ple)
     aliases = []
@@ -1643,7 +1642,7 @@ def sparse_indexer_attention(xp, config, q_and_gate, k_proj, v_proj, q_idx, k_ra
     prefill = steps > 8 and paths is None and xp is not np
     dense = steps - len(active) if prefill else 0
     if dense:
-        # MLX aligns the causal diagonal at the right edge of the key sequence.
+        # The attention kernel aligns the causal diagonal at the right edge of the key sequence.
         y = xp.fast.scaled_dot_product_attention(
             xp.swapaxes(q[:, :dense], 1, 2), xp.swapaxes(keys[:, :position + dense], 1, 2),
             xp.swapaxes(values[:, :position + dense], 1, 2), scale=width ** -.5, mask="causal")
@@ -1689,7 +1688,7 @@ def sparse_indexer_attention(xp, config, q_and_gate, k_proj, v_proj, q_idx, k_ra
 class Qwen4Engine:
     """Immutable weights shared by independent, synchronous-batch episodes.
 
-    The NumPy reference uses FP32 Q4 inputs by default. MLX uses FP16.
+    The NumPy reference uses FP32 Q4 inputs by default.
     Specify q4_act_dtype to compare both backends at the same precision.
     """
 
@@ -1715,9 +1714,9 @@ class Qwen4Engine:
             q4_act_dtype = "float32" if self.xp is np else "float16"
         if q4_act_dtype not in ("float16", "float32") and not (
                 self.xp is not np and q4_act_dtype == "bfloat16"):
-            raise ValueError("Expected float16 or float32 Q4 activations, or bfloat16 on MLX")
+            raise ValueError("Expected float16 or float32 Q4 activations, or supported bfloat16")
         self.q4_act_dtype = getattr(self.xp, q4_act_dtype)
-        self.dispatch = MlxMetalDispatch() if dispatch_hook is None else dispatch_hook
+        self.dispatch = MetalDispatch() if dispatch_hook is None else dispatch_hook
         # Metal can batch internal scrubs. External pending and episode close
         # always fence and wipe synchronously.
         self.wipe_round_temps = (self.xp is np) if wipe_round_temps is None else bool(wipe_round_temps)
@@ -2094,7 +2093,7 @@ class Qwen4Engine:
             writes.append((slots, key, where, value))
 
         for key, value in pending.delta_states.items():
-            # When per-round scrub is active on MLX, decouple slot storage from
+            # When per-round scrub is active on device, decouple slot storage from
             # pending before wipe_buffers; otherwise transfer ownership with 0 copy.
             if xp is not np and self.wipe_round_temps:
                 value = xp.take(value, xp.arange(value.shape[0]), axis=0)

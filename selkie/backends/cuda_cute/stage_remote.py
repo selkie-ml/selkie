@@ -168,14 +168,13 @@ def build_remote_exec_script(
         raise ValueError("Specify mode and output only through the named parameters")
     cache_dirs = {
         "TMPDIR": "tmp", "TMP": "tmp", "TEMP": "tmp", "CUDA_CACHE_PATH": "cuda",
-        "TRITON_CACHE_DIR": "triton", "TORCHINDUCTOR_CACHE_DIR": "inductor",
-        "TORCH_EXTENSIONS_DIR": "torch_ext", "CUPTI_CACHE_DIR": "cupti",
+        "CUPTI_CACHE_DIR": "cupti",
     }
     paths = {key: f"{_CACHE}/{leaf}" for key, leaf in cache_dirs.items()}
     dirs = " ".join(dict.fromkeys([_CACHE, *paths.values()]))
     exports = "\n".join(f"export {key}={value}" for key, value in paths.items())
     command = shlex.join([
-        "python3", "-B", "-m", "selkie.backends.cuda_cute.live_cert",
+        "python3", "-B", "-m", "selkie.backends.cuda_cute.certification",
         "--mode", mode, "--out", out, *extra_args,
     ])
     return f"""#!/usr/bin/env bash
@@ -200,8 +199,6 @@ chmod 700 {dirs}
 export PYTHONDONTWRITEBYTECODE=1
 export SELKIE_CUDA_CACHE_ROOT={_CACHE}
 {exports}
-export TORCHINDUCTOR_FX_GRAPH_CACHE=0
-export TORCHINDUCTOR_AUTOGRAD_CACHE=0
 export PYTHONPATH={dest}
 {command}
 """

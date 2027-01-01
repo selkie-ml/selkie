@@ -87,7 +87,7 @@ class CostSurface:
     """Price each model once. The dispatch path never calls either simulator."""
 
     @classmethod
-    def from_models(cls, target, specs: Mapping[str, ModelSpec], *, runtime: str = "mlx",
+    def from_models(cls, target, specs: Mapping[str, ModelSpec], *, runtime: str = "auto",
                     max_t: int = 32, shared_bus: SharedMemoryBus | None = None) -> CostSurface:
         if not specs or type(max_t) is not int or max_t < 1:
             raise ValueError("expected at least one model and a positive token budget")

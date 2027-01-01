@@ -22,7 +22,7 @@ import numpy as np
 from selkie.pack import BufferedStreamingArena
 from selkie.weight_stream import WeightStream
 from selkie.repack_cache import RepackCache, cache_key
-from selkie.backends.cuda_cute import repack_q4 as cuda, sm103_kernels as sm, real_decode
+from selkie.backends.cuda_cute import repack_q4 as cuda, sm103_kernels as sm, decode_helpers
 from selkie.backends.metal4 import repack_q4 as metal
 from selkie.backends.rocm_hip import repack_q4 as hip
 
@@ -51,7 +51,7 @@ sm.pack_mma_panel(planes)
 sm.pack_expert_lanes((q.view("u1"),s,-s),128,256)
 linear = NS(op=NS(value="Linear"), attrs={"codec":"q4_g64"}, weights=("w",))
 weights = {"w": planes}
-real_decode._prepare_q4(NS(ops=[linear]), weights, 1, (8,9))
+decode_helpers._prepare_q4(NS(ops=[linear]), weights, 1, (8,9))
 assert len(weights["w"]) == 2
 expert = NS(op=NS(value="GroupedMoE"), attrs=dict(codec="q4_g64", K=1, E=1, f=256),
             weights=("gate","down"))
@@ -59,7 +59,7 @@ weights = {}
 for name, rows in (("gate",512), ("down",256)):
     scale = np.ones((rows,4),"f2")
     weights[name] = np.zeros((rows,128),"u1"), scale, -scale
-real_decode._prepare_q4(NS(ops=[expert]), weights, 1, (10,3))
+decode_helpers._prepare_q4(NS(ops=[expert]), weights, 1, (10,3))
 assert all(len(w) == 2 for w in weights.values())
 assert not hits and "torch" not in sys.modules, hits
 """, str(tmp_path)], check=True)

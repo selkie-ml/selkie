@@ -71,16 +71,9 @@ _NUMCHECK_BACKENDS = ("cuda", "cuda_cute", "tpu", "tpu_pallas", "metal4", "metal
 
 def _probe_backend_blocker(name, device):
     """Explain failed discovery without importing SDKs or initializing devices."""
-    from importlib.util import find_spec
     from pathlib import Path
     import platform
     from shutil import which
-
-    def installed(package):
-        try:
-            return find_spec(package) is not None
-        except (ImportError, OSError, ValueError):
-            return False
 
     missing = []
     if name == "metal4":
@@ -91,11 +84,7 @@ def _probe_backend_blocker(name, device):
             missing.append("macOS 26+")
         if not which("xcrun"):
             missing.append("Xcode tools (xcrun)")
-        if not installed("mlx"):
-            missing.append("the mlx package")
     elif name == "cuda_cute":
-        if not installed("torch"):
-            missing.append("CUDA-enabled PyTorch (torch)")
         if not which("nvidia-smi"):
             missing.append("nvidia-smi on PATH")
         elif device.platform != "nvidia_cuda":
@@ -166,11 +155,7 @@ def _resolve_serve_engine(model, *, backend="auto", quant="auto", max_model_len=
                 details=[f"{name}: {_probe_backend_blocker(name, device)}"
                          for name in ("metal4", "cuda_cute", "rocm_hip")],
                 hint="Run `selkie hw-detect` and `selkie doctor`.\n"
-                     "  Test without weights with `selkie serve demo --backend echo`.\n"
-                     "  Install the extra for your GPU with one of these commands\n"
-                     "    pip install 'selkie-ml[metal]'\n"
-                     "    pip install 'selkie-ml[cuda]'\n"
-                     "    pip install 'selkie-ml[rocm]'")
+                     "  Test without weights with `selkie serve demo --backend echo`.")
     try:
         adapter = import_module(f".backends.{backend}.serve_adapter", __name__)
         return adapter.create_serve_engine(model, quant=quant, **options, **kwargs)
@@ -372,15 +357,13 @@ def _register_cuda():
         return False
     from .backends.cuda_cute import CudaProbeDriver
 
-    def driver():
-        probe = CudaProbeDriver()
-        # The default auto mode checks the active framework device in device_key().
-        if getattr(probe, "mode", None) == "auto":
-            probe.mode = "nvcc"
-        return probe
-
-    _optional("probe").register_probe_driver("cuda_cute", driver, available=_cuda_available)
+    _optional("probe").register_probe_driver("cuda_cute", CudaProbeDriver, available=_cuda_available)
     return True
+
+
+def _optional_sdks():
+    tpu = _optional("backends.tpu_pallas")
+    return {} if tpu is None else tpu.optional_sdks()
 
 
 @cache

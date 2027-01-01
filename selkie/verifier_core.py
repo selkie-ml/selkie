@@ -41,7 +41,7 @@ _MODES = {
     OpKind.CrossBlockMix: {"softmax_read", "fixed_alpha"},
     OpKind.StochasticSelect: {"greedy", "top_p", "gumbel_coupled", "best_first"},
     OpKind.JoinReduce: {"ltw_slab", "two_stage", "tree", "vmem_fuse"},
-    OpKind.RegionEpoch: {"serial", "mlx_concurrent", "cuda_graph", "tpu_pipeline", "tpu_ici_overlap"},
+    OpKind.RegionEpoch: {"serial", "metal_concurrent", "cuda_graph", "tpu_pipeline", "tpu_ici_overlap"},
     OpKind.HyperConnection: {"init", "read", "inject", "final"},
 }
 

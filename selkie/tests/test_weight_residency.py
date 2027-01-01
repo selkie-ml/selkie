@@ -193,13 +193,13 @@ def test_gfx942_m_and_n_tails_but_whole_k_groups():
 
 
 def test_backend_direct_contracts():
-    from selkie.backends.cuda_cute import real_decode, stage_open
+    from selkie.backends.cuda_cute import decode_helpers, stage_open
     from selkie.backends.metal4 import projection
 
     assert "selkie/weight_residency.py" in stage_open.manifest()
-    source, name = real_decode.projection(4, 128, 128, "q4_g64")
+    source, name = decode_helpers.projection(4, 128, 128, "q4_g64")
     assert name == "selkie_q4_g64_linear_mr<4>" and name in source
-    cuda = real_decode.projection_residency(128, 128, "q4_g64", name)
+    cuda = decode_helpers.projection_residency(128, 128, "q4_g64", name)
     desc = projection.PhysicalWeightDesc("w", "q4_g64", "float16", "row",
                                          ("code", "scale", "bias"), shape=(128, 128))
     metal = projection.projection_residency(desc)

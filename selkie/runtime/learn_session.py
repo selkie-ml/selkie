@@ -462,7 +462,7 @@ class LearningSession:
                            wall_s=self._elapsed(start), reasons=reasons, **values)
 
     def simulate(self, spec, *, m=1, ctx=2048, e_l=1., codec_override=None, kv_codec_override=None,
-                 allow_extrapolation=False, runtime="mlx") -> LearnResult:
+                 allow_extrapolation=False, runtime="auto") -> LearnResult:
         start = self._clock_ns()
         self._snapshot()
         profile = self._profile()
@@ -473,7 +473,7 @@ class LearningSession:
                                 runtime=runtime)
         return self._result(start, sim_report=report)
 
-    def ingest_profile(self, records, *, spec=None, m=16, ctx=2048, runtime="mlx") -> LearnResult:
+    def ingest_profile(self, records, *, spec=None, m=16, ctx=2048, runtime="auto") -> LearnResult:
         start = self._clock_ns()
         rows = tuple(records)
         if not rows:

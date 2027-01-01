@@ -44,7 +44,7 @@ def _model(name):
 
 
 def _runtime(target):
-    return "m4_direct" if target == APPLE else "mlx"
+    return "m4_direct" if target == APPLE else "auto"
 
 
 @pytest.mark.parametrize("name", MODELS)

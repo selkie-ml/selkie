@@ -3,7 +3,7 @@ from dataclasses import replace
 import json
 import re
 import sys
-import threading
+import socket
 from types import SimpleNamespace
 
 import numpy as np
@@ -15,7 +15,7 @@ from selkie.serve.quality_sanity import (
     _format_prompt, _haystack, _is_instruct, _main,
     build_reference_receipt, dumps_receipt, format_footer, run_quality_sanity,
 )
-from selkie.serve.server import create_server
+from selkie.tests._http_helpers import running
 from selkie.serve.tokenizer import EchoTokenizer, load_tokenizer
 
 
@@ -486,17 +486,14 @@ def test_http_logprobs(complete):
     assert r["summary"]["batch_max_kl_mbpb"] == (0.0 if complete else None)
 
 
-def test_live_http_echo():
-    with create_server(EchoServeEngine(), host="127.0.0.1", port=0) as server:
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01})
-        thread.start()
-        try:
-            url = f"http://127.0.0.1:{server.server_port}/v1"
-            r = _run(OpenAIHTTPTarget(url, "echo"), "smoke")
-        finally:
-            server.shutdown()
-            thread.join(timeout=2)
-    assert not thread.is_alive() and server.socket.fileno() == -1
+def test_live_http_echo(monkeypatch):
+    with running(EchoServeEngine()) as client:
+        host, port = client.server.server_address
+        if client.paired:
+            monkeypatch.setattr(socket, "create_connection", client.pipe_connection)
+        url = f"http://{host}:{port}/v1"
+        r = _run(OpenAIHTTPTarget(url, "echo"), "smoke")
+    assert client.server.socket.fileno() == -1
     assert not r["checks"]["parity"]["kl_available"]
     assert r["summary"]["parity_kl_mbpb"] is None and r["summary"]["greedy_match_rate"] == 1
     assert r["summary"]["batch_max_kl_mbpb"] is None and r["summary"]["batch_leak_count"] == 0

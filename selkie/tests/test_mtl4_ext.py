@@ -75,20 +75,19 @@ def test_metal4_msl_version_fallback_contract():
     runner = (ROOT / "runner.cpp").read_text()
     multi = (ROOT / "multi_cb_ext.cpp").read_text()
     leases = (ROOT / "leases.h").read_text()
-    region = (ROOT.parent / "metal_common" / "region_mlx.cpp").read_text()
     probe = (ROOT.parent / "metal_common" / "probe_driver.py").read_text()
 
     assert "selkie_compile_msl4_library(device, compiler, source)" in runner
     assert "selkie_compile_msl4_library(dev, compiler, source)" in multi
     for name, src in (("runner.cpp", runner), ("multi_cb_ext.cpp", multi),
-                      ("region_mlx.cpp", region), ("probe_driver.py", probe)):
+                      ("probe_driver.py", probe)):
         assert "(4 << 16) + 1" not in src, name
 
     for token in ("SELKIE_METAL_LANG_VERSION", '"auto"', '"4.0"', '"4.1"',
                   "g_msl_lang_cache", "supportsFamily:(MTLGPUFamily)1010",
                   "selkie_record_msl_minor", "fallback"):
         assert token in leases, token
-    for name, src in (("region_mlx.cpp", region), ("probe_driver.py", probe)):
+    for name, src in (("probe_driver.py", probe),):
         for token in ("SELKIE_METAL_LANG_VERSION", "lang_cache", "supportsFamily:(MTLGPUFamily)1010"):
             assert token in src, (name, token)
 
@@ -422,33 +421,79 @@ def test_native_prepared_validation_and_invalidation(ext):
         _close(ext, ep)
 
 
-def _borrow(mx, arrays):
-    mx.eval(*arrays)
-    mx.synchronize()
-    return {i: ("dlpack", a.__dlpack__(dl_device=(8, 0), copy=False), a)
-            for i, a in enumerate(arrays, len(_SLOTS))}
+class _ManagedTensor(ctypes.Structure):
+    # DLPack uint8, one lane. The Python owner retains the descriptor and buffer.
+    _fields_ = [("data", ctypes.c_void_p), ("device_type", ctypes.c_int),
+                ("device_id", ctypes.c_int), ("ndim", ctypes.c_int),
+                ("code", ctypes.c_uint8), ("bits", ctypes.c_uint8), ("lanes", ctypes.c_uint16),
+                ("shape", ctypes.POINTER(ctypes.c_int64)), ("strides", ctypes.c_void_p),
+                ("byte_offset", ctypes.c_uint64), ("manager_ctx", ctypes.c_void_p),
+                ("deleter", ctypes.c_void_p)]
+
+
+@pytest.fixture
+def shared_buffer(ext):
+    """Allocate shared MTLBuffers and expose byte views for lease tests."""
+    ptr = ctypes.c_void_p
+    metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    metal.MTLCreateSystemDefaultDevice.restype = ptr
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    objc.sel_registerName.restype = ptr
+    objc.objc_release.argtypes = [ptr]
+    objc.objc_release.restype = None
+    device = metal.MTLCreateSystemDefaultDevice()
+    assert device
+    allocated = []
+
+    def allocate(values):
+        data = bytes(values)
+        create = ctypes.CFUNCTYPE(ptr, ptr, ptr, ctypes.c_size_t, ctypes.c_size_t)(
+            ("objc_msgSend", objc))
+        buf = create(device, objc.sel_registerName(b"newBufferWithLength:options:"), len(data), 0)
+        assert buf
+        allocated.append(buf)
+        contents = ctypes.CFUNCTYPE(ptr, ptr, ptr)(("objc_msgSend", objc))
+        address = contents(buf, objc.sel_registerName(b"contents"))
+        assert address
+        storage = (ctypes.c_uint8 * len(data)).from_address(address)
+        storage.buffer = buf
+        view = memoryview(storage).cast("B")
+        view[:] = data
+        return view
+
+    try:
+        yield allocate
+    finally:
+        for buf in allocated:
+            objc.objc_release(buf)
+        objc.objc_release(device)
+
+
+def _borrow(arrays):
+    capsule = ctypes.pythonapi["PyCapsule_New"]
+    capsule.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+    capsule.restype = ctypes.py_object
+    bindings = {}
+    for i, view in enumerate(arrays, len(_SLOTS)):
+        offset = ctypes.addressof(ctypes.c_uint8.from_buffer(view)) - ctypes.addressof(view.obj)
+        shape = ctypes.c_int64(len(view))
+        tensor = _ManagedTensor(view.obj.buffer, 8, 0, 1, 1, 8, 1, ctypes.pointer(shape), None, offset)
+        bindings[i] = ("dlpack", capsule(ctypes.byref(tensor), b"dltensor", None), (view, tensor))
+    return bindings
 
 
 def _out_of_bounds(capsule):
-    # Only change the public legacy DLTensor byte_offset of a fresh export.
-    # Keep its real Metal buffer, producer and deleter intact.
-    class DLTensor(ctypes.Structure):
-        _fields_ = [("data", ctypes.c_void_p), ("device_type", ctypes.c_int),
-                    ("device_id", ctypes.c_int), ("ndim", ctypes.c_int),
-                    ("dtype", ctypes.c_uint32), ("shape", ctypes.c_void_p),
-                    ("strides", ctypes.c_void_p), ("byte_offset", ctypes.c_uint64)]
-
     pointer = ctypes.pythonapi["PyCapsule_GetPointer"]
     pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
-    pointer.restype = ctypes.POINTER(DLTensor)
+    pointer.restype = ctypes.POINTER(_ManagedTensor)
     view = pointer(capsule, b"dltensor").contents
     assert (view.device_type, view.device_id) == (8, 0)
     view.byte_offset = 1 << 62
 
 
-def test_mlx_lease_guards(ext):
-    mx = pytest.importorskip("mlx.core")
-    base = mx.array(list(range(128)), dtype=mx.uint8)
+def test_dlpack_lease_guards(ext, shared_buffer):
+    base = shared_buffer(list(range(128)))
     # A writable view overlaps the outer weight but misses the nested weight.
     extra = [(_WEIGHT, 64, 1), (_WEIGHT, 8, 1), (_RW, 16, 4), (_RW, 16, 4)]
     program = _program(ext, extra=extra)
@@ -456,14 +501,14 @@ def test_mlx_lease_guards(ext):
                                 (89, 105, "misaligned"), (96, 111, "size")]:
         arrays = [base[:64], base[8:16], base[64:80], base[start:stop]]
         with pytest.raises(ValueError, match=reason):
-            ext.open_episode(program, _bindings() | _borrow(mx, arrays))
+            ext.open_episode(program, _bindings() | _borrow(arrays))
     arrays = [base[:64], base[8:16], base[64:80], base[80:96]]
-    invalid = _borrow(mx, arrays)
+    invalid = _borrow(arrays)
     _out_of_bounds(invalid[len(_SLOTS) + 3][1])
     with pytest.raises(ValueError, match="bounds"):
         ext.open_episode(program, _bindings() | invalid)
     assert base.tolist() == list(range(128))
-    ep = ext.open_episode(program, _bindings() | _borrow(mx, arrays))
+    ep = ext.open_episode(program, _bindings() | _borrow(arrays))
     try:
         assert ext.read_slot_bytes(ep, len(_SLOTS)) == bytes(range(64))
     finally:
@@ -471,11 +516,10 @@ def test_mlx_lease_guards(ext):
     assert base.tolist() == [*range(64), *([0] * 32), *range(96, 128)]
 
 
-def test_capsule_destructor_drains_and_wipes(ext):
-    mx = pytest.importorskip("mlx.core")
-    base = mx.array([0xAA] * 2056, dtype=mx.uint8)
+def test_capsule_destructor_drains_and_wipes(ext, shared_buffer):
+    base = shared_buffer([0xAA] * 2056)
     bindings = _bindings()
-    bindings[_HISTORY] = _borrow(mx, [base[4:-4]])[len(_SLOTS)]
+    bindings[_HISTORY] = _borrow([base[4:-4]])[len(_SLOTS)]
     ep = ext.open_episode(_program(ext), bindings)
     ext.submit(ep, 8, _rcb(1), sync=False)
     del ep  # Only the CPython capsule destructor can drain this ticket.
@@ -483,13 +527,12 @@ def test_capsule_destructor_drains_and_wipes(ext):
     assert not ext.is_quarantined()
 
 
-def test_verify_odd_subranges(ext):
-    mx = pytest.importorskip("mlx.core")
+def test_verify_odd_subranges(ext, shared_buffer):
     lengths = (1, 6, 7, 13, 17, 33)
     extra = [(_RW, n, 1) for n in lengths]
-    bases = [mx.array([0x5A] * (n+6), dtype=mx.uint8) for n in lengths]
+    bases = [shared_buffer([0x5A] * (n+6)) for n in lengths]
     arrays = [base[3:3+n] for base, n in zip(bases, lengths)]
-    ep = ext.open_episode(_program(ext, extra=extra), _bindings() | _borrow(mx, arrays))
+    ep = ext.open_episode(_program(ext, extra=extra), _bindings() | _borrow(arrays))
     try:
         for slot, n in enumerate(lengths, len(_SLOTS)):
             ext.write_slot_bytes(ep, slot, bytes(n))
@@ -506,25 +549,24 @@ def test_verify_odd_subranges(ext):
         assert base.tolist() == [0x5A] * 3 + [0] * n + [0x5A] * 3
 
 
-def test_cross_episode_overlap_and_grid_and_rcb_and_hw_profile(ext):
-    mx = pytest.importorskip("mlx.core")
-    ro_buf = mx.array(list(range(32)), dtype=mx.uint8)
-    rw_buf = mx.array([0x33] * 2048, dtype=mx.uint8)
+def test_cross_episode_overlap_and_grid_and_rcb_and_hw_profile(ext, shared_buffer):
+    ro_buf = shared_buffer(list(range(32)))
+    rw_buf = shared_buffer([0x33] * 2048)
     prog = _program(ext, mode="hybrid_icb4")
     b1 = _bindings()
-    b1[_WEIGHTS] = _borrow(mx, [ro_buf])[len(_SLOTS)]
-    b1[_HISTORY] = _borrow(mx, [rw_buf])[len(_SLOTS)]
+    b1[_WEIGHTS] = _borrow([ro_buf])[len(_SLOTS)]
+    b1[_HISTORY] = _borrow([rw_buf])[len(_SLOTS)]
     ep1 = ext.open_episode(prog, b1)
     try:
         # Second episode sharing the same writable buffer must be rejected.
         b2 = _bindings()
-        b2[_WEIGHTS] = _borrow(mx, [ro_buf])[len(_SLOTS)]
-        b2[_HISTORY] = _borrow(mx, [rw_buf])[len(_SLOTS)]
+        b2[_WEIGHTS] = _borrow([ro_buf])[len(_SLOTS)]
+        b2[_HISTORY] = _borrow([rw_buf])[len(_SLOTS)]
         with pytest.raises(ValueError, match="overlap"):
             ext.open_episode(prog, b2)
         # Second episode sharing ONLY read-only weights with distinct mutable storage succeeds.
         b3 = _bindings()
-        b3[_WEIGHTS] = _borrow(mx, [ro_buf])[len(_SLOTS)]
+        b3[_WEIGHTS] = _borrow([ro_buf])[len(_SLOTS)]
         ep3 = ext.open_episode(prog, b3)
         _close(ext, ep3)
         # Oversized grid override must be rejected.

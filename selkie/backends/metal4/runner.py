@@ -5,7 +5,6 @@ from dataclasses import asdict, replace
 from math import isfinite
 from statistics import median
 import struct
-import sys
 from time import perf_counter_ns
 from typing import Literal
 
@@ -183,12 +182,6 @@ def _bindings(plans, bindings):
             require(slot.storage is not StorageClass.WEIGHT_RO, f"missing weight {slot.name}")
             storage = "shared" if slot.storage is StorageClass.CTRL_IO else "private"
             values[slot.slot_id] = ("owned", storage, None)
-    arrays = [v for v in exports.values() if type(v).__module__.startswith("mlx")]
-    if arrays:
-        # DLPack exporters have already loaded their producing runtime.
-        mx = sys.modules["mlx.core"]
-        mx.eval(*arrays)
-        mx.synchronize()
     for i, owner in exports.items():
         values[i] = ("dlpack", owner.__dlpack__(dl_device=(8, 0), copy=False), owner)
     return values
@@ -251,7 +244,7 @@ class Metal4EpisodeSession:
         self.ext = ext
         self.episode_capsule = episode_capsule
         self.compiled = compiled
-        self.mlx_queue_crossings = 0
+        self.external_queue_crossings = 0
         self.last_receipt = None
         self.closed = False
         self.wipe_receipt = None
@@ -280,7 +273,7 @@ class Metal4EpisodeSession:
         if alloc_bytes is None:
             alloc_bytes = self.stats().get("allocator_bytes", 0)
         receipt = RoundReceipt(done, result.get("hw_gpu_ms"), result.get("agx_gpu_ms"), wall_ms,
-                               ticket.cpu_encode_us, alloc_bytes, self.mlx_queue_crossings)
+                               ticket.cpu_encode_us, alloc_bytes, self.external_queue_crossings)
         self.last_receipt = receipt
         return receipt
 

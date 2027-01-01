@@ -215,9 +215,7 @@ export HOME=/dev/shm/.selkie_cache PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD"
 export TMPDIR=/dev/shm/.selkie_cache/tmp ROCM_CACHE_DIR=/dev/shm/.selkie_cache/rocm
 export MIOPEN_USER_DB_PATH=/dev/shm/.selkie_cache/miopen MIOPEN_CUSTOM_CACHE_DIR=/dev/shm/.selkie_cache/miopen
 export HIP_CACHE_DIR=/dev/shm/.selkie_cache/hip XDG_CACHE_HOME=$HOME/cache
-export TORCHINDUCTOR_CACHE_DIR=$HOME/inductor TORCH_EXTENSIONS_DIR=$HOME/extensions TRITON_CACHE_DIR=$HOME/triton
-export TORCHINDUCTOR_FX_GRAPH_CACHE=0 TORCHINDUCTOR_AUTOGRAD_CACHE=0
-for dir in "$HOME" "$HOME"/{tmp,rocm,miopen,hip,cache,inductor,extensions,triton}; do
+for dir in "$HOME" "$HOME"/{tmp,rocm,miopen,hip,cache}; do
     mkdir -p -m 0700 "$dir"
     test ! -L "$dir" && test -O "$dir" && test "$(stat -c %a "$dir")" = 700 || exit 93
 done

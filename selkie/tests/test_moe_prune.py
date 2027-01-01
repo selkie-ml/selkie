@@ -90,7 +90,7 @@ def test_expected_unique_experts_invariants(E, K):
     assert expected_unique_experts(E, K, 8, p_l2, stage=1) < expected_unique_experts(E, K, 8, p_sing, stage=1)
 
 
-@pytest.mark.parametrize("runtime", ("mlx", "m4_direct"))
+@pytest.mark.parametrize("runtime", ("auto", "m4_direct"))
 @pytest.mark.parametrize("M", (1, 4, 8))
 @pytest.mark.parametrize("domain", ("greedy", "coupled"))
 def test_selkie_sim_off_exact_and_pruned_gains(runtime, M, domain):

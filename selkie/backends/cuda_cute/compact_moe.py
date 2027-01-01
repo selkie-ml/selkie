@@ -21,7 +21,7 @@ from selkie.lower.execution_plan import (
 )
 from selkie.target import cuda_resource_arch
 from .graph_runner import CudaGraphPlan, CudaKernelBinding, build_cuda_graph_plan
-from .real_cuda import BF16_MMA
+from .kernel_utils import BF16_MMA
 
 __all__ = ["CompactMoePlan", "build_compact_moe_plan", "emit_compact_moe_source",
            "plan_tiles", "verify_no_atomics"]

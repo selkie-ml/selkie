@@ -31,7 +31,7 @@ uv pip install selkie-ml
 pip install selkie-ml
 ```
 
-The core package requires NumPy 1.26 or newer. Optional extras include `selkie-ml[metal]`, `selkie-ml[cuda]`, `selkie-ml[rocm]`, `selkie-ml[tpu]` and `selkie-ml[dev]`.
+The core package requires NumPy 1.26 or newer. Metal, CUDA and ROCm use native system libraries. Optional dependencies are available through `selkie-ml[tpu]` and `selkie-ml[dev]`.
 
 ### 02 · Serve
 
@@ -69,7 +69,7 @@ git clone https://github.com/selkie-ml/selkie.git && cd selkie && \
   uv sync && uv pip install -e .
 ```
 
-The `.[dev-torch]` extra is available from source. You can use `python3 -B -m selkie` in place of `selkie` from the checkout.
+You can use `python3 -B -m selkie` in place of `selkie` from the checkout.
 
 ## Native Compilation, Fusion & Verification
 

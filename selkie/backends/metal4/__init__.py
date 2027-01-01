@@ -1,4 +1,4 @@
-"""Whole-round Metal runner with lazy device and MLX access."""
+"""Whole-round Metal runner with lazy device access."""
 from .buckets import (
     CapturedOp, ScratchArenaPlanner, SiblingConfig, build_target_draft_synthetic_buckets,
     capture_graph_to_execution_plan, reference_synthetic_round,

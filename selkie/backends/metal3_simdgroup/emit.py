@@ -22,7 +22,7 @@ def _backend(x, mx_mod):
     if isinstance(x, np.ndarray):
         return np
     if mx_mod is None:
-        import mlx.core as mx_mod
+        raise TypeError("expected a NumPy array or an explicit Metal kernel provider")
     return mx_mod
 
 

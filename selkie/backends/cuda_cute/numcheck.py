@@ -27,7 +27,7 @@ from selkie.numcheck.report import dumps, format_report, json_safe
 from selkie.numcheck.runner import run_suite as _shared_suite
 from selkie.numcheck.shrink import read_recipe
 
-from . import emit, graph_runner as graph, nvcc_probe, probe_driver
+from . import emit, graph_runner as graph, nvcc_probe, cuda_driver
 from .cascade_attn import cascade_prefix_attn_reference, emit_cascade_prefix_attn_source
 from .cert_parity import _MEMORY, _bind, _call
 from .ops_cuh import pack_round_control_block
@@ -829,7 +829,7 @@ class CudaNumcheckAdapter:
         self.mutate = False
 
     def available(self):
-        if not probe_driver.cuda_available():
+        if not cuda_driver.cuda_available():
             return False
         actual = nvcc_probe._device_arch()
         if self.arch and actual != self.arch:
@@ -837,7 +837,7 @@ class CudaNumcheckAdapter:
         self.arch = actual
         self.device_name = _device_name()
         self.compiler, _, version, self.nvcc_version = nvcc_probe._checked_toolchain(
-            probe_driver.nvcc_path(), actual)
+            cuda_driver.nvcc_path(), actual)
         if not nvcc_probe.arch_capabilities(actual, version)["fp8_mma"]:
             raise RuntimeError("unavailable_on_host: the CUDA suite requires native FP8 MMA and CUDA 12.4+")
         return True

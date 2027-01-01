@@ -1,4 +1,4 @@
-"""Shape-specialized MLX kernel bodies. All leading axes flatten into token rows."""
+"""Shape-specialized Metal kernel bodies. All leading axes flatten into token rows."""
 import math
 
 import numpy as np

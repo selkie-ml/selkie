@@ -1,19 +1,14 @@
 """Portable Metal 3.2 calibration with shared native GPU timestamps and checksums."""
 import ctypes as ct
 from dataclasses import replace
-from functools import lru_cache
-import os
-from pathlib import Path
 import re
-import subprocess
 import sys
-import tempfile
 from time import perf_counter
 
 from selkie.probe import register_probe_driver
 from selkie.target import DeviceKey, ProbeMeasurement, TargetProfile
 from ..metal_common.probe_driver import (
-    _HEADER, _NATIVE, _REDUCE, _STREAM, _TILES, _Trial, _measurements, _plan as _shared_plan,
+    _HEADER, _NATIVE, _REDUCE, _STREAM, _TILES, _helper, _gpu_info, _measurements, _plan as _shared_plan,
     _producer, _profile, _query,
 )
 
@@ -53,34 +48,6 @@ def _native(cores):
             raise RuntimeError("Shared native timing ABI changed")
         source = source.replace(token, value)
     return source
-
-
-@lru_cache(maxsize=1)
-def _helper(root: Path, cores: int):
-    inc, lib = root / "include", root / "lib"
-    with tempfile.TemporaryDirectory(prefix="selkie_metal_") as tmp:
-        os.chmod(tmp, 0o700)
-        source = Path(tmp, "probe.mm")
-        selectors = Path(tmp, "selectors.cpp")
-        dylib = Path(tmp, "probe.dylib")
-        source.write_text(_native(cores))
-        # Keep metal-cpp's C declarations out of the Metal.h translation unit.
-        selectors.write_text("#define NS_PRIVATE_IMPLEMENTATION\n#define MTL_PRIVATE_IMPLEMENTATION\n"
-                             "#include <Metal/Metal.hpp>\n")
-        cmd = ["xcrun", "clang++", "-std=c++17", "-O3", "-DNDEBUG", "-dynamiclib",
-               "-DMETALCPP_SYMBOL_VISIBILITY_HIDDEN", "-fobjc-arc", "-fobjc-arc-exceptions",
-               "-fblocks", "-mmacosx-version-min=15.0", f"-I{inc}", f"-I{inc/'metal_cpp'}",
-               str(source), str(selectors), f"-L{lib}", f"-Wl,-rpath,{lib}", "-lmlx",
-               "-framework", "Metal", "-framework", "Foundation", "-o", str(dylib)]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
-                                env=dict(os.environ, TMPDIR=tmp, CLANG_MODULE_CACHE_PATH=tmp))
-        if result.returncode:
-            raise RuntimeError(result.stderr[-8000:])
-        run = ct.CDLL(str(dylib)).run
-        run.restype = ct.c_int
-        run.argtypes = [ct.c_char_p, ct.POINTER(_Trial), ct.c_int, ct.POINTER(ct.c_float),
-                        ct.POINTER(ct.c_double), ct.POINTER(ct.c_uint64), ct.c_char_p, ct.c_size_t]
-        return run
 
 
 def _matrix(dtype, m, k, reload):
@@ -147,37 +114,26 @@ class Metal3ProbeDriver:
     def device_key(self) -> DeviceKey:
         if sys.platform != "darwin":
             raise RuntimeError("Metal calibration requires macOS")
-        import mlx.core as mx
-
-        info = mx.device_info()
-        match = re.fullmatch(r"Apple M([345]) (Pro|Max|Ultra)", info.get("device_name", ""))
-        if not match or not mx.metal.is_available():
+        name, device, cores = _gpu_info()
+        match = re.fullmatch(r"Apple M([345]) (Pro|Max|Ultra)", name)
+        if not match or not cores:
             raise RuntimeError("Expected an Apple M3, M4 or M5 GPU")
-        registry = _query("/usr/sbin/ioreg", "-r", "-c", "AGXAccelerator", "-l")
-        device = re.search(r"\bid (0x[0-9a-fA-F]+),", registry)
-        count = re.search(r'"gpu-core-count"\s*=\s*(?:<([0-9a-fA-F]{8})>|(\d+))', registry)
-        cores = info.get("gpu_core_count") or info.get("gpu_cores") or info.get("num_gpu_cores")
-        if not cores and count:
-            cores = int.from_bytes(bytes.fromhex(count[1]), "little") if count[1] else int(count[2])
-        if not device or not cores:
-            raise RuntimeError("Unverified GPU registry entry")
         generation, tier = match.groups()
         cores = int(cores)
         build = _query("/usr/bin/sw_vers", "-buildVersion")
-        return DeviceKey("metal3_simdgroup", device[1], f"m{generation}_{tier.lower()}_{cores}c",
+        return DeviceKey("metal3_simdgroup", device, f"m{generation}_{tier.lower()}_{cores}c",
                          "apple10" if generation == "5" else "apple9", cores,
                          2 if tier == "Ultra" else 1, "full", build, "Metal-"+build,
-                         "MLX-"+mx.__version__, _query("xcrun", "--show-sdk-version"),
+                         "Metal", _query("xcrun", "--show-sdk-version"),
                          _query("xcrun", "clang++", "--version").splitlines()[0],
                          ("metal3.2", "math-safe", "-O3"), 1, 2)
 
     def probe(self) -> tuple[TargetProfile, tuple[ProbeMeasurement, ...]]:
         key = self.device_key()
-        import mlx.core as mx
 
         ram = int(_query("/usr/sbin/sysctl", "-n", "hw.memsize"))
         start = perf_counter()
-        run = _helper(Path(mx.__file__).resolve().parent, key.cores)
+        run = _helper(_native(key.cores), "15.0")
         seed = (ct.c_float * (128*12))(*(
             .25 + (i % 127)/128 if i % 12 < 8 else .999 if i % 12 < 10 else .001
             for i in range(128*12)))

@@ -1,4 +1,4 @@
-"""Metal 4 probe entry point. Importing the driver does not initialize MLX."""
+"""Metal 4 probe entry point."""
 from selkie.backends.metal_common.probe_driver import MetalProbeDriver
 from selkie.probe import register_probe_driver
 

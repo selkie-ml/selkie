@@ -47,7 +47,7 @@ def _target_surface(target):
     specs = _models().copy()
     if target == UNIFIED:
         specs["replica"] = specs[DENSE]
-    return CostSurface.from_models(target, specs, runtime="m4_direct" if target == UNIFIED else "mlx")
+    return CostSurface.from_models(target, specs, runtime="m4_direct" if target == UNIFIED else "auto")
 
 
 def _job(i=0, model=DENSE, ctx=1024, *, prompt=0, alpha=.9, sla=None, **kw):

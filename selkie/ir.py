@@ -281,7 +281,7 @@ class TypedKernel:
     schedule: Schedule
     buffers: tuple[BufferDecl, ...]
     body: tuple[Statement, ...]
-    grid: tuple[int, int, int]  # threadgroups before conversion to the MLX thread grid
+    grid: tuple[int, int, int]  # threadgroups before conversion to the thread grid
     est_vgprs: int = 56
     contract: PrefixInvariant = CanonicalTarget()
 

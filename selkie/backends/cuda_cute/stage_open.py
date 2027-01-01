@@ -53,7 +53,8 @@ GENERIC = (
     "emit",
     "graph_runner",
     "ops_cuh",
-    "b300_open_cert",
+    "kernel_utils",
+    "graph_planning",
     "sm103_kernels",
 )
 NUMCHECK = (
@@ -93,50 +94,6 @@ def select(path, names, *, read=source):
 def cut(body, start, end):
     i = body.index(start)
     return body[:i] + body[body.index(end, i + len(start)) :]
-
-
-def open_decode(read=source):
-    # Exclude the mixed registry, alternate attention path and training imports.
-    s = read(CUDA + "real_decode.py")
-    s = cut(s, "from selkie.models.llama", "from selkie.dsl")
-    s = cut(s, "def models():", "def _bytes")
-    s = cut(s, "def _weights(", "@lru_cache(maxsize=64)")
-    s = s.replace(
-        "    rng = np.random.default_rng(42)",
-        "    from .b300_open_cert import make_weight",
-    )
-    s = s.replace("_weights(w,rng,dense_fp8)", "make_weight(w)")
-    s = cut(s, "    if any(dict(op.attrs).get(", "    for op in spec.ops:")
-    s = cut(s, "    rel,sink,gate", "def dispatch")
-    s = cut(s, "    if kind=='CrossBlockMix'", "    if kind=='CausalConv'")
-    s = cut(s, "        if a['rot128']:", "        codec =")
-    # Current decode and graph compilation share real_cuda.DEFAULT_ARCH.
-    # Frozen comparisons may still use a revision with inline architecture names.
-    if "DEFAULT_ARCH" not in s:
-        s = s.replace("sm89", "sm103").replace(
-            "epochs=(epoch,)),explicit_dag=True)",
-            "epochs=(epoch,)),arch='sm103',explicit_dag=True)",
-        )
-    s = s.replace(
-        "return attention(xs,a,state)",
-        """if 'cascade' in state:
-            return state['cascade'](op.op_id, *xs[:3])
-        return attention(xs,a,state)""",
-    )
-    s = s.replace(
-        "        eager = decode",
-        """        if row.get('prefix'):
-            from .b300_open_cert import Cascade
-            state['cascade'] = Cascade(m, row['prefix'], [o.op_id for o in spec.ops if o.op.value=='GQAAttention'])
-            state['pos'] = state['pos'] + row['prefix']
-        eager = decode""",
-    )
-    s = s.replace("19 << 30", "28 << 30").replace("19 GiB", "28 GiB")
-    # Fixed causal verification batches have at most four positions.
-    s = s.replace("h,kv,d,kv_codec='bf16'", "h,kv,d,splits=4,kv_codec='bf16'")
-    s = s.replace("partial = q.new_empty(h,16,d+2)", "partial = q.new_empty(h,4,d+2)")
-    s = s.replace("launch(names[0],(h,16),32", "launch(names[0],(h,4),32")
-    return s
 
 
 def _add_numcheck(files, source, extract):
@@ -241,10 +198,12 @@ def manifest(source=source, *, numcheck=True, include_layout=True, base_leaves=N
         )
     )
     files[CUDA + "graph.cu"] = source(CUDA + "graph.cu")
-    real = source(CUDA + "real_cuda.py")
-    target = 'DEFAULT_ARCH = "sm89"' if "DEFAULT_ARCH" in real else '"sm89"'
-    files[CUDA + "real_cuda.py"] = real.replace(target, target.replace("sm89", "sm103"))
-    files[CUDA + "open_decode.py"] = open_decode(source)
+    files[CUDA + "kernel_utils.py"] = files[CUDA + "kernel_utils.py"].replace(
+        'DEFAULT_ARCH = "sm89"', 'DEFAULT_ARCH = "sm103"')
+    decode = source(CUDA + "decode_helpers.py")
+    decode = cut(decode, "from selkie.models.llama", "from selkie.dsl")
+    decode = cut(decode, "def models():", "def _bytes")
+    files[CUDA + "open_decode.py"] = decode.replace("19 << 30", "28 << 30")
     files[CUDA + "cert_parity.py"] = source(CUDA + "cert_parity.py").split("_TRAIN =")[
         0
     ]
@@ -258,22 +217,20 @@ def manifest(source=source, *, numcheck=True, include_layout=True, base_leaves=N
             "_nvcc_output _release _checked_toolchain _device_arch cuda_available load_ram_cdll _check_toolkit",
         )
     )
-    files[CUDA + "probe_driver.py"] = (
-        "import ctypes as ct\nimport platform,re,sys\nfrom . import nvcc_probe\n"
-        "from .nvcc_probe import _check_toolkit, load_ram_cdll, cuda_available\n"
-        "P, I, U, Z = ct.c_void_p, ct.c_int, ct.c_uint, ct.c_size_t\n"
-        + extract(
-            CUDA + "probe_driver",
-            "nvcc_path nvcc_version _UnsupportedAtom driver metadata",
-        )
+    files[CUDA + "cuda_driver.py"] = (
+        "from .nvcc_probe import _check_toolkit, load_ram_cdll, cuda_available, nvcc_path, nvcc_version\n"
     )
     files[CUDA + "open_causal.py"] = (
         "import ctypes as ct\nimport numpy as np\nfrom selkie.dsl import WorkWindow\n"
         "from .causal_slice_lower import emit_causal_zero_fill_kernels\n"
-        "from .graph_runner import (CudaGraphSession, CudaKernelBinding, LiveCudaGraphDriver, "
+        "from .graph_runner import (CudaGraphSession, CudaKernelBinding, LiveCudaGraphDriver, MockCudaGraphDriver, "
         "build_causal_zero_fill_plan, compile_cuda_library)\nfrom .nvcc_probe import arch_capabilities\n"
         "from .ops_cuh import pack_round_control_block\n"
-        + extract(CUDA + "live_cert", "_check _controls _causal_binding _causal")
+        + extract(CUDA + "certification", "_ARCHES _check _controls _causal_binding _causal")
+    )
+    files[CUDA + "open_checks.py"] = source(CUDA + "open_checks.py").replace(
+        "from . import certification, decode_helpers",
+        "from . import open_causal as certification, open_decode as decode_helpers",
     )
     if numcheck:
         _add_numcheck(files, source, extract)
@@ -293,44 +250,30 @@ def gate(stage):
     return receipt
 
 
-PAIRED = (
-    "profile",
-    "micro",
-    "pilot",
-    "abba",
-    "tensor",
-    "tune",
-    "diagnose",
-    "ceiling",
-    "panels",
-    "experts",
-)
-
-
 def base_manifest():
     """Read only the builder's allowlist from the pinned unified trunk."""
 
     def read(path):
         # Compare only the open GPU implementations. Both sides use the
         # standalone graph, verification and staging dependencies.
-        if path == CUDA + "real_decode.py":
-            # Keep the standalone operator set and use only the pinned
-            # panel implementation and its two projection call sites.
-            old = subprocess.check_output(
-                ["git", "show", f"{BASE_REVISION}:selkie/{path}"], cwd=ROOT
-            ).decode()
-            body = source(path)
-            for start, end in (("from .sm103_kernels import", "LIMIT ="),
-                               ("def prepare_panels(", "def _angles(")):
-                body = body[:body.index(start)] + old[old.index(start):old.index(end)] + body[body.index(end):]
-            return (body.replace("_small_projection(x,w[0][0])", "x@w[0][0].float().T")
-                        .replace("_small_projection(x,w[2][0])", "(x@w[2][0].float().T)"))
-        if path not in (CUDA + "sm103_kernels.py", CUDA + "b300_open_cert.py",
+        if path not in (CUDA + "sm103_kernels.py",
                         "tables/nvidia_sm103_mig1g.json"):
             return source(path)
-        return subprocess.check_output(
+        pinned = subprocess.check_output(
             ["git", "show", f"{BASE_REVISION}:selkie/{path}"], cwd=ROOT
         ).decode()
+        if path == CUDA + "sm103_kernels.py":
+            # The frozen GPU sources use the current host packing ABI.
+            host = source(path)
+            packed = "_numpy_weights _panel_words pack_panel pack_mma_panel pack_expert_lanes"
+            nodes = ast.parse(pinned).body
+            lines = pinned.splitlines(keepends=True)
+            for node in nodes:
+                if isinstance(node, ast.FunctionDef) and node.name in packed.split() + ["_packed_like"]:
+                    lines[node.lineno-1:node.end_lineno] = [""] * (node.end_lineno-node.lineno+1)
+            return ("import numpy as np\n" + "".join(lines) + "\n"
+                    + select(CUDA + "sm103_kernels", packed, read=lambda _: host))
+        return pinned
 
     # A frozen snapshot may predate layout or RoPE. Wave 53 leaves are mandatory.
     paths = ["selkie/" + name + ".py" for name in _OPTIONAL_LEAVES]
@@ -399,15 +342,6 @@ def _archive(stage, files, *, paired=False):
     if paired:
         extra, base_gate = frozen(stage.parent, files)
         files.update(extra)
-        files["selkie/" + CUDA + "paired.py"] = source(CUDA + "paired.py").encode()
-        # Both copies need the same process-wide allocator for dlopen memfd names.
-        files["selkie/" + CUDA + "paired_base.py"] = b"""import sys
-from . import nvcc_probe
-sys.modules["selkie.backends.baseline.nvcc_probe"] = nvcc_probe
-from ..baseline import open_decode as base
-from ..baseline import sm103_kernels as old
-from ..baseline.b300_open_cert import Cascade, FP4
-"""
 
     stage.mkdir(mode=0o700, parents=True, exist_ok=True)
     stage.chmod(0o700)
@@ -450,7 +384,6 @@ def script(tag, mode):
         "probe",
         "kernels",
         "serving",
-        *PAIRED,
     ):
         raise ValueError("invalid remote parameters")
     return (
@@ -467,16 +400,14 @@ trap 'exit 92' HUP TERM INT
 export HOME=/dev/shm/.selkie_cache PYTHONDONTWRITEBYTECODE=1
 mkdir -m 700 /dev/shm/selkie_b300_TAG "$HOME"
 cd /dev/shm/selkie_b300_TAG
-export TMPDIR=$HOME/tmp TMP=$HOME/tmp TEMP=$HOME/tmp CUDA_CACHE_PATH=$HOME/nv TRITON_CACHE_DIR=$HOME/triton
-export TORCHINDUCTOR_CACHE_DIR=$HOME/inductor TORCH_EXTENSIONS_DIR=$HOME/extensions
-export TORCHINDUCTOR_FX_GRAPH_CACHE=0 TORCHINDUCTOR_AUTOGRAD_CACHE=0
-export XDG_CACHE_HOME=$HOME/cache XDG_CONFIG_HOME=$HOME/config TORCH_HOME=$HOME/torch CUPTI_CACHE_DIR=$HOME/cupti
+export TMPDIR=$HOME/tmp TMP=$HOME/tmp TEMP=$HOME/tmp CUDA_CACHE_PATH=$HOME/nv
+export XDG_CACHE_HOME=$HOME/cache XDG_CONFIG_HOME=$HOME/config CUPTI_CACHE_DIR=$HOME/cupti
 export PATH="/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin" PYTHONPATH="$PWD"
-mkdir -m 700 "$HOME"/{tmp,nv,triton,inductor,extensions,cache,config,torch,cupti}
+mkdir -m 700 "$HOME"/{tmp,nv,cache,config,cupti}
 echo READY
 tar -xzf - --no-same-owner
-python3 -B -m selkie.backends.cuda_cute.ENTRY MODE
-""".replace("ENTRY", "paired" if mode in PAIRED else "b300_open_cert")
+python3 -B -m selkie.backends.cuda_cute.open_checks MODE
+"""
         .replace("TAG", tag)
         .replace("MODE", mode)
     )
@@ -486,24 +417,9 @@ def run(mode, work=WORK, *, transport=()):
     if mode == "snapshot":
         print(snapshot(work))
         return
-    if mode in PAIRED:
-        gate_result, data = build(work / "paired_open", paired=True)
-    else:
-        gate_result, data = build(work / "stage_open")
-    audit = gate_result
-    (work / (mode + "_gate.json" if mode in PAIRED else "gate.json")).write_text(
-        json.dumps(audit, indent=2) + "\n"
-    )
-    result = {"gate": audit, "mode": mode, "verdict": "✗", "cleanup_verified": False}
-    if mode in PAIRED:
-        result["baseline_revision"] = BASE_REVISION
-        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
-            result["sha256"] = {
-                member.name: hashlib.sha256(
-                    archive.extractfile(member).read()
-                ).hexdigest()
-                for member in archive
-            }
+    gate_result, data = build(work / "stage_open")
+    (work / "gate.json").write_text(json.dumps(gate_result, indent=2) + "\n")
+    result = {"gate": gate_result, "mode": mode, "verdict": "✗", "cleanup_verified": False}
     print(gate_result, flush=True)
     if mode == "dry":
         return
@@ -511,7 +427,6 @@ def run(mode, work=WORK, *, transport=()):
         raise ValueError("supply a remote command prefix with --transport")
     cmd = [*transport, "bash --noprofile --norc -c " + shlex.quote(script(secrets.token_hex(6), mode))]
     dest = work / ("pass1_summary.json" if mode == "all" else mode + ".json")
-    field = mode if mode in PAIRED else "pass1"
     with (
         (work / (mode + ".log")).open("wb") as log,
         subprocess.Popen(
@@ -528,9 +443,9 @@ def run(mode, work=WORK, *, transport=()):
         log_tail=err[-2000:],
     )
     try:
-        result[field] = json.loads(output)
+        result["pass1"] = json.loads(output)
         if ready and not remote.returncode and result["cleanup_verified"]:
-            result["verdict"] = result[field]["verdict"]
+            result["verdict"] = result["pass1"]["verdict"]
     except (json.JSONDecodeError, KeyError):
         result["error"] = "missing or invalid remote receipt"
     finally:
@@ -546,7 +461,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "mode",
-        choices=["snapshot", "dry", "all", "probe", "kernels", "serving", *PAIRED],
+        choices=["snapshot", "dry", "all", "probe", "kernels", "serving"],
     )
     parser.add_argument("--transport", nargs=argparse.REMAINDER)
     args = parser.parse_args()

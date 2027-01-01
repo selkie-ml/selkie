@@ -750,8 +750,8 @@ def _profile(args):
         supports_m4 = True
     except ValueError:
         supports_m4 = False
-    runtime = ("m4_direct" if supports_m4 else "mlx") if args.runtime == "auto" else args.runtime
-    if runtime != "mlx" and not supports_m4:
+    runtime = "m4_direct" if args.runtime == "auto" and supports_m4 else args.runtime
+    if runtime != "auto" and not supports_m4:
         validate_runtime_overlay(profile)
     calibrator = ResidualCalibrator(profile, runtime=runtime)
     predictions = None
@@ -853,9 +853,9 @@ _GPU = {"mlx", "torch", "cuda", "cupy", "triton", "jax", "jaxlib"}
 _BACKEND_FORBIDDEN = {
     "selkie.backends.cpu_sme": _GPU,
     "selkie.backends.apple_ane": _GPU,
-    "selkie.backends.metal": {"torch", "cuda", "cupy", "triton", "jax", "jaxlib"},
+    "selkie.backends.metal": _GPU,
     "selkie.backends.tpu": {"mlx", "torch", "cuda", "cupy", "triton"},
-    "selkie.backends.cuda": {"mlx", "jax", "jaxlib"},
+    "selkie.backends.cuda": {"torch", "mlx", "jax", "jaxlib"},
 }
 
 
@@ -957,13 +957,9 @@ def _source_checks(root):
         layer = _layer(name) if name != "selkie" else None
         allowed = standard
         if name.startswith("selkie.tests."):
-            allowed |= _GPU | {"pytest", "ml_dtypes"}
-        elif name.startswith(("selkie.backends.cuda_cute.", "selkie.backends.rocm_hip.")):
-            allowed |= {"torch"}
+            allowed |= (_GPU - {"torch", "mlx"}) | {"pytest", "ml_dtypes"}
         elif name.startswith("selkie.backends.tpu_pallas."):
             allowed |= {"jax", "jaxlib", "ml_dtypes"}
-        elif name.startswith("selkie.backends.metal"):
-            allowed |= {"mlx"}
         for line, target in targets:
             module = target.partition(".")[0]
             detail = f"{relative}:{line} imports {target}"
@@ -1013,12 +1009,7 @@ def _doctor(args):
     record("Python", sys.version_info >= (3, 11), platform.python_version())
     record("OS and architecture", detail=f"{platform.system()} {platform.release()} {platform.machine()}")
     record("NumPy", detail=np.__version__)
-    optional = {}
-    for name in ("mlx", "jax", "torch"):
-        try:
-            optional[name] = importlib.util.find_spec(name) is not None
-        except (ImportError, ValueError):
-            optional[name] = False
+    optional = sys.modules["selkie"]._optional_sdks()
     record("Optional SDK discovery", detail=", ".join(
         f"{name} {'available' if present else 'absent'}" for name, present in optional.items()))
     try:
@@ -1045,6 +1036,9 @@ def _doctor(args):
         record("Qwen4 speculative pair")
     except Exception as error:
         record("Qwen4 speculative pair", False, str(error))
+    loaded = {name.partition(".")[0] for name in sys.modules.copy()}
+    prohibited = sorted({"torch", "mlx"} & loaded)
+    record("Framework isolation", not prohibited, ", ".join(prohibited))
     ok = all(check["ok"] for check in checks.values())
     verdict = "✓" if ok else "✗"
     if args.json:
@@ -1259,7 +1253,7 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
             comparison.add_argument("--model", help="Optional built-in model name for physics residual comparison")
             cmd.add_argument("--m", type=int, default=16, help="Active streams / tokens per round (default 16)")
             cmd.add_argument("--ctx", type=int, default=2048, help="Context length (default 2048)")
-            cmd.add_argument("--runtime", choices=("auto", "m4_direct", "mlx"), default="auto",
+            cmd.add_argument("--runtime", choices=("auto", "m4_direct"), default="auto",
                              help="Simulator runtime model (default auto)")
             cmd.add_argument("--allow-extrapolation", action="store_true",
                              help="Allow diagnostic simulation beyond verified model M/context limits")

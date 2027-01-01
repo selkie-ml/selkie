@@ -27,7 +27,7 @@ def test_registry_and_unavailable(monkeypatch):
     assert base.list_backends() == ("cpu",)
     registry = nc.default_cuda_registry()
     assert set(nc._OPS) <= set(registry.list_cases())
-    monkeypatch.setattr(nc.probe_driver, "cuda_available", lambda: False)
+    monkeypatch.setattr(nc.cuda_driver, "cuda_available", lambda: False)
     for backend in ("cuda", "cuda_cute"):
         adapter = registry.resolve_backend(backend)
         assert isinstance(adapter, nc.CudaNumcheckAdapter)
@@ -42,8 +42,8 @@ def test_registry_and_unavailable(monkeypatch):
 
 @pytest.mark.parametrize("arch,version", [("sm80", (12, 4)), ("sm89", (12, 3))])
 def test_missing_fp8_support_is_unavailable(monkeypatch, arch, version):
-    monkeypatch.setattr(nc.probe_driver, "cuda_available", lambda: True)
-    monkeypatch.setattr(nc.probe_driver, "nvcc_path", lambda: "nvcc")
+    monkeypatch.setattr(nc.cuda_driver, "cuda_available", lambda: True)
+    monkeypatch.setattr(nc.cuda_driver, "nvcc_path", lambda: "nvcc")
     monkeypatch.setattr(nc.nvcc_probe, "_device_arch", lambda: arch)
     monkeypatch.setattr(nc, "_device_name", lambda: "test device")
     monkeypatch.setattr(nc.nvcc_probe, "_checked_toolchain", lambda *args: (*args, version, "test"))

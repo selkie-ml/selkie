@@ -44,7 +44,7 @@ def roof_probe_source_digest() -> str:
 
 
 def _live_identity(ordinal: int, options: tuple[str, ...]) -> LiveIdentity:
-    from .cert_probe import sku_profile
+    from .sku import sku_profile
 
     info = driver.query_device_identity(ordinal)
     sku = info["sku"]
@@ -315,7 +315,7 @@ class CudaLearningBackend(BoundLearningBackend):
 
 
 def open_learning_backend(target="auto", **bindings) -> CudaLearningBackend | None:
-    """Return a live CUDA learning backend without importing torch, or None if unavailable."""
+    """Return a live CUDA learning backend, or None if unavailable."""
     try:
         if not driver.cuda_driver_available():
             return None

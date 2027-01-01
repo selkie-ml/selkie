@@ -12,18 +12,6 @@ import pytest
 _SEEDS = range(100)
 
 
-@pytest.fixture(scope="module")
-def _tiny_tensor_threads():
-    torch = pytest.importorskip("torch")
-    # On small tensors a thread pool barrier costs more than the actual work.
-    previous = torch.get_num_threads()
-    torch.set_num_threads(1)
-    try:
-        yield torch
-    finally:
-        torch.set_num_threads(previous)
-
-
 class _Mismatch(AssertionError):
     def __init__(self, label, detail):
         super().__init__(f"{label} — {detail}")
@@ -316,8 +304,8 @@ def test_ane_mil(seed, swiglu):
     _check(_AneCase(seed, swiglu, spatial, channels, not swiglu and bool(rng.integers(2))), _run_ane)
 
 
-# Training. Compare every component with PyTorch, then project the very same
-# returned gradients onto independent directions through Selkie's FP64 primal.
+# Compare each parameter bank against a dense NumPy oracle, then check
+# independent joint directions through the FP64 training graph.
 @dataclass(frozen=True)
 class _TrainingCase:
     seed: int
@@ -350,16 +338,17 @@ def _training_case(seed, *, graph):
 
 
 def _training_gradients(rng, params, evaluate, reference):
-    import torch
-
     actual, grads = evaluate(params)
-    weights = {k: torch.tensor(x, dtype=torch.float64, requires_grad=True) for k, x in params.items()}
-    expected = reference(weights)
-    _close(actual, expected.detach().numpy(), "training primal", atol=1e-10, rtol=1e-10)
-    assert grads.keys() == weights.keys()
-    derivatives = torch.autograd.grad(expected, tuple(weights.values()))
-    for name, gradient in zip(weights, derivatives, strict=True):
-        _close(grads[name], gradient.detach().numpy(), f"torch gradient {name}", atol=1e-10, rtol=1e-9)
+    _close(actual, reference(params), "training primal", atol=1e-10, rtol=1e-10)
+    assert grads.keys() == params.keys()
+    # Check each bank separately against the independent dense NumPy oracle.
+    eps = 1e-5
+    for name, value in params.items():
+        direction = rng.normal(size=value.shape) / np.sqrt(value.size)
+        plus = reference(params | {name: value + eps * direction})
+        minus = reference(params | {name: value - eps * direction})
+        _close(np.vdot(grads[name], direction), (plus - minus) / (2 * eps),
+               f"reference gradient {name}", atol=2e-7, rtol=1e-5)
 
     # Per-tensor normalization lets small biases contribute alongside large banks.
     eps = 1e-5
@@ -388,9 +377,7 @@ def _training_activation(name, x):
 
 
 def _run_training_vjp(case):
-    import torch
     from selkie import autodiff as ad
-    from torch.nn import functional as F
 
     rng = np.random.default_rng(case.seed)
     shape = (case.batch, case.length, 2 * case.head_dim)
@@ -411,22 +398,21 @@ def _run_training_vjp(case):
     def reference(weights):
         x = weights["x"]
         for name in case.blocks:
-            y = F.gelu(x, approximate="tanh") if name == "gelu" else getattr(F, name)(x)
-            x = x + F.linear(y, weights["matrix"].T)
-        return ((x + case.offset).softmax(-1) * torch.from_numpy(cotangent)).sum()
+            if name == "gelu":
+                y = .5 * x * (1 + np.tanh(np.sqrt(2 / np.pi) * (x + .044715 * x**3)))
+            else:
+                y = np.maximum(x, 0) if name == "relu" else _silu(x)
+            x = x + y @ weights["matrix"]
+        return np.vdot(_softmax(x + case.offset), cotangent)
 
     _training_gradients(rng, params, evaluate, reference)
 
 
-def test_training_relu_at_kink(_tiny_tensor_threads):
+def test_training_relu_at_kink():
     from selkie import autodiff as ad
 
-    torch = _tiny_tensor_threads
-
-    # A centered secant at zero is not the derivative chosen by autograd.
-    x = torch.zeros(1, dtype=torch.float64, requires_grad=True)
-    _, (grad,) = ad.vjp_numpy(lambda a: _training_activation("relu", a), x.detach().numpy())
-    _close(grad, torch.autograd.grad(x.relu().sum(), x)[0].numpy(), "ReLU subgradient", atol=1e-12)
+    _, (grad,) = ad.vjp_numpy(lambda a: _training_activation("relu", a), np.zeros(1))
+    _close(grad, np.zeros(1), "ReLU subgradient", atol=1e-12)
 
 
 def _training_graph(case):
@@ -470,81 +456,91 @@ def _training_graph(case):
     return ad.build_training_graph(spec, batch_size=case.batch, loss=ad.LossSpec(chunk_size=3, v_tile=4))
 
 
-def _torch_training_attention(x, w, hd, window):
-    import torch
-    from torch.nn import functional as F
+def _softmax(x):
+    e = np.exp(x - x.max(axis=-1, keepdims=True))
+    return e / e.sum(axis=-1, keepdims=True)
 
-    pos = torch.arange(x.shape[1], dtype=x.dtype)
-    phase = torch.outer(pos, 10000. ** (-torch.arange(0, hd, 2, dtype=x.dtype) / hd))
-    rotation = torch.polar(torch.ones_like(phase), phase)
+
+def _silu(x):
+    return x / (1 + np.exp(-x))
+
+
+def _rms(x, weight):
+    return weight * x / np.sqrt((x*x).mean(axis=-1, keepdims=True) + 1e-6)
+
+
+def _dense_attention(x, w, hd, window):
+    pos = np.arange(x.shape[1])
+    phase = np.outer(pos, 10000. ** (-np.arange(0, hd, 2) / hd))
+    rotation = np.exp(1j * phase)
 
     def project(name):
-        return F.linear(x, w[name + "_proj.weight"]).unflatten(-1, (-1, hd)).transpose(1, 2)
+        y = x @ w[name + "_proj.weight"].T
+        return y.reshape(*x.shape[:2], -1, hd).swapaxes(1, 2)
 
     def rotate(t):
-        z = torch.complex(*t.chunk(2, -1)) * rotation
-        return torch.cat((z.real, z.imag), -1)
+        a, b = np.split(t, 2, axis=-1)
+        z = (a + 1j*b) * rotation
+        return np.concatenate((z.real, z.imag), -1)
 
-    mask = (pos[:, None] - pos).ge(0) & (pos[:, None] - pos).lt(window)
-    y = F.scaled_dot_product_attention(rotate(project("q")), rotate(project("k")), project("v"), attn_mask=mask)
-    return F.linear(y.transpose(1, 2).flatten(2), w["o_proj.weight"])
+    distance = pos[:, None] - pos
+    scores = rotate(project("q")) @ rotate(project("k")).swapaxes(-2, -1)
+    probs = _softmax(np.where((distance >= 0) & (distance < window), scores / np.sqrt(hd), -np.inf))
+    y = (probs @ project("v")).swapaxes(1, 2).reshape(x.shape)
+    return y @ w["o_proj.weight"].T
 
 
-def _torch_training_delta(x, w, hd):
-    import torch
-    from torch.nn import functional as F
-
-    qkv = F.linear(x, w["qkv.weight"]).transpose(1, 2)
-    conv = F.conv1d(F.pad(qkv, (3, 0)), w["delta_conv.weight"], groups=qkv.shape[1])
-    q, k, v = F.silu(conv.transpose(1, 2)).split((hd, hd, 2 * (hd + 1)), -1)
-    q, k = (t / (t.square().sum(-1, keepdim=True) + 1e-6).sqrt() for t in (q, k))
-    v = v.unflatten(-1, (2, hd + 1))
-    decay = (-w["A_log"].exp() * F.softplus(F.linear(x, w["a.weight"]) + w["dt_bias"])).exp()
-    beta = F.linear(x, w["b.weight"]).sigmoid()
-    # Transposed state and explicit transition matrix, independent of the
-    # production recurrence's residual-vector update and journal.
-    state = x.new_zeros(x.shape[0], 2, hd, hd + 1)
+def _dense_delta(x, w, hd):
+    qkv = x @ w["qkv.weight"].T
+    windows = np.lib.stride_tricks.sliding_window_view(
+        np.pad(qkv, ((0, 0), (3, 0), (0, 0))), 4, axis=1)
+    conv = (windows * w["delta_conv.weight"].reshape(-1, 4)).sum(-1)
+    q, k, v = np.split(_silu(conv), [hd, 2 * hd], -1)
+    q, k = (t / np.sqrt((t*t).sum(-1, keepdims=True) + 1e-6) for t in (q, k))
+    v = v.reshape(*x.shape[:2], 2, hd + 1)
+    decay = np.exp(-np.exp(w["A_log"]) * np.logaddexp(0, x @ w["a.weight"].T + w["dt_bias"]))
+    beta = 1 / (1 + np.exp(-(x @ w["b.weight"].T)))
+    # Explicit transition matrices avoid the production residual-vector update.
+    state = np.zeros((x.shape[0], 2, hd, hd + 1))
     rows = []
     for i in range(x.shape[1]):
         key = k[:, i, None, :, None]
         write = key * beta[:, i, :, None, None]
-        transition = torch.eye(hd, dtype=x.dtype) - write @ key.mT
+        transition = np.eye(hd) - write @ key.swapaxes(-1, -2)
         state = decay[:, i, :, None, None] * (transition @ state) + write @ v[:, i, :, None]
-        rows.append((q[:, i, None, None] @ state).flatten(1) / np.sqrt(hd))
-    y = torch.stack(rows, 1).unflatten(-1, (2, hd + 1))
-    norm = F.rms_norm(y, (hd + 1,), w["delta_norm.weight"], 1e-6).flatten(2)
-    return F.linear(norm * F.linear(x, w["z.weight"]).sigmoid(), w["o_proj.weight"])
+        rows.append((q[:, i, None, None] @ state).squeeze(-2) / np.sqrt(hd))
+    norm = _rms(np.stack(rows, 1), w["delta_norm.weight"]).reshape(*x.shape[:2], -1)
+    return (norm / (1 + np.exp(-(x @ w["z.weight"].T)))) @ w["o_proj.weight"].T
 
 
-def _torch_training_loss(case, weights, tokens, labels):
-    import torch
-    from torch.nn import functional as F
-
-    x = F.embedding(torch.from_numpy(tokens), weights["embed_tokens"])
+def _dense_training_loss(case, weights, tokens, labels):
+    x = weights["embed_tokens"][tokens]
     for i, block in enumerate(case.blocks):
         prefix = f"l{i}."
         w = {k[len(prefix):]: v for k, v in weights.items() if k.startswith(prefix)}
-        y = F.rms_norm(x, (x.shape[-1],), w["norm.weight"], 1e-6)
+        y = _rms(x, w["norm.weight"])
         if block in ("attention", "window"):
             window = case.length if block == "attention" else max(1, case.length // 2)
-            y = _torch_training_attention(y, w, case.head_dim, window)
+            y = _dense_attention(y, w, case.head_dim, window)
         elif block == "moe":
-            logits = F.linear(y, w["router.weight"])
-            scores, idx = logits.topk(case.top_k)
-            mix = torch.zeros_like(logits).scatter(-1, idx, scores.softmax(-1))
-            # Dense evaluation includes unselected experts with zero mass.
-            gu = torch.einsum("btd,efd->btef", y, w["experts.gate_up_proj"])
-            gate, up = gu.chunk(2, -1)
-            y = torch.einsum("bte,btef,edf->btd", mix, F.silu(gate) * up, w["experts.down_proj"])
+            logits = y @ w["router.weight"].T
+            idx = np.argsort(-logits, axis=-1)[..., :case.top_k]
+            mix = np.zeros_like(logits)
+            np.put_along_axis(mix, idx, _softmax(np.take_along_axis(logits, idx, -1)), -1)
+            gu = np.einsum("btd,efd->btef", y, w["experts.gate_up_proj"])
+            gate, up = np.split(gu, 2, -1)
+            y = np.einsum("bte,btef,edf->btd", mix, _silu(gate) * up, w["experts.down_proj"])
         elif block == "delta":
-            y = _torch_training_delta(y, w, case.head_dim)
+            y = _dense_delta(y, w, case.head_dim)
         else:
-            gate = F.silu(F.linear(y, w["gate_proj.weight"]))
-            y = F.linear(gate * F.linear(y, w["up_proj.weight"]), w["down_proj.weight"])
+            gate = _silu(y @ w["gate_proj.weight"].T)
+            y = (gate * (y @ w["up_proj.weight"].T)) @ w["down_proj.weight"].T
         x = x + y
-    x = F.rms_norm(x, (x.shape[-1],), weights["final_norm.weight"], 1e-6)
-    head = torch.cat((weights["head0"], weights["head1"])) if case.split else weights["head0"]
-    return F.cross_entropy(F.linear(x, head, weights["bias"]).flatten(0, 1), torch.from_numpy(labels.ravel()))
+    x = _rms(x, weights["final_norm.weight"])
+    head = np.concatenate((weights["head0"], weights["head1"])) if case.split else weights["head0"]
+    valid = labels != -100
+    probs = _softmax(x[valid] @ head.T + weights["bias"])
+    return -np.log(probs[np.arange(len(probs)), labels[valid]]).mean()
 
 
 def _run_training_graph(case):
@@ -560,20 +556,20 @@ def _run_training_graph(case):
         labels[0, 1] = -100
     _training_gradients(rng, params,
                         lambda p: ad.eval_training_step_numpy(graph, p, tokens, labels),
-                        lambda p: _torch_training_loss(case, p, tokens, labels))
+                        lambda p: _dense_training_loss(case, p, tokens, labels))
 
 
 @pytest.mark.parametrize("seed", _SEEDS)
-def test_training_vjp_fuzz(seed, _tiny_tensor_threads):
+def test_training_vjp_fuzz(seed):
     _check(_training_case(seed, graph=False), _run_training_vjp)
 
 
 @pytest.mark.parametrize("seed", _SEEDS)
-def test_training_graph_fuzz(seed, _tiny_tensor_threads):
+def test_training_graph_fuzz(seed):
     _check(_training_case(seed, graph=True), _run_training_graph)
 
 
-def test_training_rejects_wrong_gradient(monkeypatch, _tiny_tensor_threads):
+def test_training_rejects_wrong_gradient(monkeypatch):
     from selkie import autodiff as ad
 
     evaluate = ad.eval_training_step_numpy
@@ -584,7 +580,7 @@ def test_training_rejects_wrong_gradient(monkeypatch, _tiny_tensor_threads):
         return value, grads
 
     monkeypatch.setattr(ad, "eval_training_step_numpy", wrong_sign)
-    with pytest.raises(_Mismatch, match="torch gradient bias"):
+    with pytest.raises(_Mismatch, match="reference gradient bias"):
         _check(_training_case(0, graph=True), _run_training_graph)
 
 
@@ -604,9 +600,7 @@ class _AttentionCase:
 
 def _run_attention(c):
     """Use a single query's cotangent to expose any off-mask Jacobian entries."""
-    import torch
     from selkie import autodiff as ad
-    from torch.nn.functional import scaled_dot_product_attention
 
     rng = np.random.default_rng(c.seed)
     h = c.kv * c.ratio
@@ -628,11 +622,13 @@ def _run_attention(c):
         # Physically slice the visible keys and values, so the oracle never
         # needs a mask or a full sequence of attention scores.
         def heads(name, start):
-            t = values[name][:, start:c.row + 1].unflatten(-1, (-1, c.width))
-            return t.transpose(1, 2).repeat_interleave(1 if name == "q" else c.ratio, dim=1)
+            t = values[name][:, start:c.row + 1]
+            rows = t.reshape(1, t.shape[1], -1, c.width).swapaxes(1, 2)
+            return np.repeat(rows, 1 if name == "q" else c.ratio, axis=1)
 
-        y = scaled_dot_product_attention(heads("q", c.row), heads("k", first), heads("v", first))
-        return y.flatten() @ torch.from_numpy(cotangent[0, c.row])
+        scores = heads("q", c.row) @ heads("k", first).swapaxes(-2, -1)
+        y = _softmax(scores / np.sqrt(c.width)) @ heads("v", first)
+        return y.flatten() @ cotangent[0, c.row]
 
     grads = _training_gradients(rng, params, evaluate, reference)
     for key, grad in grads.items():
@@ -643,7 +639,7 @@ def _run_attention(c):
 
 
 @pytest.mark.parametrize("seed", _SEEDS)
-def test_attention_vjp(seed, _tiny_tensor_threads):
+def test_attention_vjp(seed):
     rng = np.random.default_rng([seed, 3])
     length = _PANEL_EDGES[seed % len(_PANEL_EDGES)]
     window = int(rng.integers(1, length + 1)) if seed % 3 else 0

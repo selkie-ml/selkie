@@ -233,16 +233,13 @@ import sys
 
 class Guard(MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.partition(".")[0] == "torch" or fullname in (
-            "selkie.backends.cuda_cute.open_decode", "selkie.backends.cuda_cute.paired_base"
-        ):
+        if fullname.partition(".")[0] in ("torch", "mlx") or fullname == "selkie.backends.cuda_cute.open_decode":
             raise AssertionError(fullname)
 
 sys.meta_path.insert(0, Guard())
 {block}
-import selkie.backends.cuda_cute.paired
-from selkie.backends.cuda_cute.paired import child_plan, activity_intervals, graph_topology, abba
-import selkie.backends.cuda_cute.torch_ops as torch_ops
+import selkie.backends.cuda_cute.graph_planning
+from selkie.backends.cuda_cute.graph_planning import child_plan, activity_intervals, graph_topology, abba
 from selkie.models import llama3_8b
 
 plan, _ = child_plan(llama3_8b(codec="q4_g64"), 4)
@@ -252,16 +249,7 @@ row = dict()
 abba(row, lambda: 6, lambda: 3)
 assert row["speedup"] == 2
 
-assert "Partition" not in vars(torch_ops)
-assert not hasattr(torch_ops, "nonexistent")
-sys.modules["torch"] = None
-for use in (lambda: torch_ops.Partition, lambda: torch_ops.tiled_ce(None, 1)):
-    try:
-        use()
-    except ImportError as exc:
-        assert exc.name == "torch"
-    else:
-        raise AssertionError("expected missing torch")
+assert sys.modules.get("torch") is None
 """)
 
 

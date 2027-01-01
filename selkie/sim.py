@@ -1346,7 +1346,7 @@ class SelkieSim:
 
     def __init__(self, profile: TargetProfile, coeffs: CalibrationCoeffs | None = None, *,
                  moe_bytes=1., w27_lm_mlp_2stage: bool = False, w27_lm_head_m4_sg4: bool = False,
-                 runtime: Runtime = "mlx",
+                 runtime: Runtime = "auto",
                  metal4_overlay: dict | None = None,
                  moe_prune: str | MoePrunePolicy = "off",
                  split_ogate_parallel_attn: bool = False, sliding_tilem_s16: bool = False,
@@ -1363,9 +1363,9 @@ class SelkieSim:
         if not isfinite(moe_bytes) or moe_bytes <= 0:
             raise ValueError("invalid expert byte multiplier")
         self.moe_prune = resolve_moe_prune_policy(moe_prune)
-        self.runtime = "mlx" if runtime == "mlx" else _native_runtime(runtime)
+        self.runtime = runtime if runtime == "auto" else _native_runtime(runtime)
         self._native = None
-        if runtime != "mlx":
+        if runtime != "auto":
             profile, self._native, metal4_overlay = apply_metal4_overlay(
                 profile, self.runtime, metal4_overlay)
             self._removed = {(j.fanin, j.domains, j.partial_bytes): j.removed_us
@@ -1974,7 +1974,7 @@ class SelkieSim:
     def _shape_cost(self, phase, M, ctx, domain, flash_splits, capacity=None):
         """Sparse MoE verification geometry, grouped by visits as in the phase profiler.
 
-        MLX prices two dispatches, one RAW edge and the signed J-Q contrast.
+        The portable model prices two dispatches, one RAW edge and the signed J-Q contrast.
         Native runtimes price the surviving dispatch and only the winner body.
         """
         full = phase.startswith("full")
@@ -2357,7 +2357,7 @@ class SelkieSim:
     def _stream_stage(self, rows, occupancy, nv_visits, mx_visits):
         """Col-panel-64 and sorted ALU service, plus weight bytes.
 
-        MLX timings include Stage 1B per-op launch gaps; native Metal 4 tapes
+        Portable timings include Stage 1B per-op launch gaps; native Metal 4 tapes
         price all 833 dispatches and 832 barriers separately in simulate_tape_round.
         """
         p = self.profile
@@ -2605,7 +2605,7 @@ def fit_metal4_runtime_mape(observations, *, runtime, profile=None, overlay=None
     Each row supplies M and either ctx or payload_ms plus dispatches, barriers
     and segments. Missing clocks are excluded from their own means only.
     """
-    if runtime == "mlx":
+    if runtime == "auto":
         raise ValueError("three-clock evaluation requires a native runtime")
     sim = SelkieSim(profile or SYNTHETIC_M5U_PROFILE, runtime=runtime, metal4_overlay=overlay)
     clocks = {"hw": "hw_gpu_ms", "agx": "agx_gpu_ms", "wall": "wall_ms"}

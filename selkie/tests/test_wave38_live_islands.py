@@ -182,6 +182,36 @@ int main() {
     subprocess.run([str(exe)], check=True, timeout=15)
 
 
+@pytest.mark.parametrize("probe,library,query", [
+    (cu.probe_cuda_available, "libcuda.so.1", "cuDeviceGetCount"),
+    (hip.probe_hip_available, "libamdhip64.so", "hipGetDeviceCount"),
+])
+def test_native_device_discovery(monkeypatch, probe, library, query):
+    import ctypes as ct
+    from unittest.mock import Mock
+
+    driver = Mock()
+    load = Mock(return_value=driver)
+    monkeypatch.setattr(ct, "CDLL", load)
+    driver.cuInit.return_value = 0
+    count = getattr(driver, query)
+    for devices, status, expected in ((1, 0, True), (0, 0, False), (1, 1, False)):
+        def read(pointer):
+            pointer._obj.value = devices
+            return status
+
+        count.side_effect = read
+        assert probe() is expected
+        load.assert_called_with(library)
+    if probe is cu.probe_cuda_available:
+        driver.cuInit.return_value = 1
+        count.reset_mock()
+        assert not probe()
+        count.assert_not_called()
+    load.side_effect = OSError("unavailable")
+    assert not probe()
+
+
 @pytest.mark.skipif(not cu.probe_cuda_available(), reason="CUDA unavailable")
 def test_live_cuda(tmp_path):
     _live_exchange(tmp_path, "nvcc", "cuda", cu.emit_cuda_tier1_cu(replace(CUDA, grid=2), warp_skew_debug=True))

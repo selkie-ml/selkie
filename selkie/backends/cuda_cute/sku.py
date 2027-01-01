@@ -1,7 +1,6 @@
-"""Device discovery and isolated CUDA calibration checks for live certification."""
+"""Hardware discovery, SKU selection and calibration checks for CUDA."""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
 import csv
 import ctypes as ct
 import json
@@ -12,10 +11,9 @@ import platform
 import re
 import shutil
 import subprocess
-import tempfile
 
 from selkie.target import ProbeMeasurement, TargetProfile, nvidia_profile_from_table
-from . import nvcc_probe, probe_driver
+from . import nvcc_probe, cuda_driver
 
 
 _DEFAULT_SKU = {
@@ -109,77 +107,6 @@ def _nvrtc_version(compiler, version):
     return major.value, minor.value
 
 
-@contextmanager
-def _probe_storage():
-    """Retain newly allocated CUDA storages, including casts, reductions and scales.
-
-    Borrowed inputs and their views must never be wiped. Release trial temporaries
-    outside the event pair so repeated samples do not accumulate on the device.
-    """
-    import torch
-    from torch.utils._python_dispatch import TorchDispatchMode
-    from torch.utils._pytree import tree_leaves
-
-    owned = {}
-
-    class Register(TorchDispatchMode):
-        collecting = True
-
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            result = func(*args, **(kwargs or {}))
-            if self.collecting:
-                inputs = {x.untyped_storage().data_ptr() for x in tree_leaves((args, kwargs))
-                          if isinstance(x, torch.Tensor) and x.is_cuda}
-                for x in tree_leaves(result):
-                    if isinstance(x, torch.Tensor) and x.is_cuda:
-                        ptr = x.untyped_storage().data_ptr()
-                        if ptr and ptr not in inputs:
-                            owned.setdefault(ptr, x)
-            return result
-
-        def mark(self):
-            return len(owned)
-
-        def wipe(self, mark=0):
-            self.collecting = False
-            try:
-                tensors = [owned.popitem()[1] for _ in range(len(owned) - mark)]
-                if tensors:
-                    probe_driver.wipe_cuda_buffers(*tensors)
-            finally:
-                self.collecting = True
-                torch.cuda.synchronize()
-
-    registry = Register()
-    try:
-        with registry:
-            yield registry
-    finally:
-        registry.wipe()
-
-
-def _scaled_mm_check(report):
-    import torch
-
-    reason = probe_driver._fp8_skip_reason(report)
-    available = callable(getattr(torch, "_scaled_mm", None)) and hasattr(torch, "float8_e4m3fn")
-    if reason:
-        return dict(api_available=available, supported=False, skip_reason=reason)
-    if not available:
-        return dict(api_available=False, supported=False, skip_reason="unsupported FP8 GEMM API")
-    with torch.inference_mode(), _probe_storage():
-        x = torch.ones((16, 32), device="cuda", dtype=torch.float32).to(torch.float8_e4m3fn)
-        try:
-            result = probe_driver._make_fp8_op(torch)(x, x.t())
-        except (RuntimeError, TypeError, ValueError) as exc:
-            if not probe_driver._unsupported_precision(exc):
-                raise
-            return dict(api_available=True, supported=False, skip_reason=str(exc))
-        expected = torch.full((16, 16), 32., device="cuda", dtype=torch.float32)
-        torch.testing.assert_close(result.float(), expected, rtol=1e-5, atol=1e-5)
-    return dict(api_available=True, supported=True, output_dtype=str(result.dtype))
-
-
 def hardware_probe(arch: str | None, live: bool) -> dict:
     """Use the first visible CUDA device for all three sources of identity."""
     host = dict(platform=platform.platform(), machine=platform.machine(),
@@ -194,19 +121,20 @@ def hardware_probe(arch: str | None, live: bool) -> dict:
     actual = nvcc_probe._device_arch()
     if arch is not None and arch != actual:
         raise RuntimeError(f"requested {arch}, CUDA driver reports {actual}")
-    ordinal, (compiler, torch_arch, version, output) = probe_driver._toolchain(True)
-    if ordinal != 0 or torch_arch != actual:
-        raise RuntimeError("PyTorch and the CUDA driver must target the same first visible GPU")
-    report = probe_driver._identity(ordinal, actual, output)
-    dev = report["device"]
-    smi = _smi(dev["pci_bus_id"])
-    table = sku_profile(actual, dev["name"] if actual == "sm103" else smi["name"])
-    caps = nvcc_probe.arch_capabilities(actual, version)
-    info = dict(live=True, host=host, arch=actual,
-                name=dev["name"] if actual == "sm103" else smi["name"], capabilities=caps,
-                nvidia_smi=smi, driver_version=dev["driver_version"], torch=dev,
+    detector = nvcc_probe.NvccProbeDriver()
+    key = detector.device_key()
+    if key.arch != actual:
+        raise RuntimeError("CUDA device changed during discovery")
+    compiler = nvcc_probe.nvcc_path()
+    version = detector._toolkit_version
+    smi = _smi(key.partition)
+    name = key.sku if actual == "sm103" else smi["name"]
+    table = sku_profile(actual, name)
+    info = dict(live=True, host=host, arch=actual, name=name,
+                capabilities=nvcc_probe.arch_capabilities(actual, version),
+                nvidia_smi=smi, driver_version=key.driver,
                 nvcc_version=version, nvrtc_version=_nvrtc_version(compiler, version),
-                ncu=shutil.which("ncu"), fp8_scaled_mm=_scaled_mm_check(report),
+                ncu=shutil.which("ncu"),
                 sku=table.key.sku, nominal_hbm_gbs=table.dram_read_gbs,
                 nominal_l2_bytes=table.cache_bytes)
     json.dumps(info, allow_nan=False)
@@ -252,7 +180,7 @@ def _replay(arch, version):
         raise ValueError(f"{arch} CUDA {version} inconsistent measurement replay")
     report = dict(device=dict(sm=divmod(int(arch[2:]), 10)),
                   nvcc_version=f"release {version[0]}.{version[1]}")
-    reason = probe_driver._fp8_skip_reason(report)
+    reason = cuda_driver._fp8_skip_reason(report)
     if (arch == "sm80" and (not isinstance(reason, str) or not reason.strip())
             or arch == "sm89" and reason is not None):
         raise ValueError(f"incorrect FP8 precision guard for {arch}: {reason!r}")
@@ -278,7 +206,7 @@ def _stage1_fixture():
     return dict(
         mode="schema_fixture", verdict="✓", nvcc_version="fixture",
         device=dict(name="schema fixture", uuid="schema-fixture", sm=[7, 5], sm_count=40,
-                    memory_bytes=15 << 30, driver_version="fixture", torch_version="fixture",
+                    memory_bytes=15 << 30, driver_version="fixture", runtime_version="fixture",
                     cuda_version="fixture", attributes=dict(
                         warpSize=32, maxThreadsPerBlock=1024, maxThreadsPerMP=1024,
                         sharedMemPerBlock=65536, sharedMemPerMP=65536, regsPerMP=65536,
@@ -315,34 +243,14 @@ def _schema_check():
             os.set_blocking(writer, False)
             if stream.write(payload) != len(payload):
                 raise ValueError("Stage-1 schema fixture exceeds pipe capacity")
-        result = probe_driver.ingest_stage1_receipt(f"/dev/fd/{reader}")
+        result = cuda_driver.ingest_stage1_receipt(f"/dev/fd/{reader}")
     if result.key.device_uuid != "schema-fixture" or len(result.joins) != 1:
         raise ValueError("incorrect Stage-1 schema fixture roundtrip")
     return dict(source="schema_fixture", ingested=True, measured=False)
 
 
-def _fast_precision(arch):
-    import torch
-
-    ordinal, (compiler, actual, _, output) = probe_driver._toolchain(True)
-    if ordinal != 0 or actual != arch:
-        raise RuntimeError("active CUDA device changed before the precision probe")
-    with (torch.cuda.stream(torch.cuda.Stream()), torch.inference_mode(),
-          torch.autocast("cuda", enabled=False), torch.random.fork_rng(devices=[ordinal]),
-          _probe_storage() as storage):
-        report = probe_driver._identity(ordinal, arch, output)
-        report.update(failures=[], compilation={}, ptxas={})
-        torch.cuda.manual_seed(2026)
-        with closing(probe_driver.Bench(3, report)) as bench:
-            bench.trial_storage = storage
-            bench.load(*probe_driver.compile_cuda(probe_driver.bandwidth_source(), "alu", report, compiler))
-            report["alu_f32"] = probe_driver.alu_probe(bench, (2048, 16384))
-            report["precision_cliff"] = probe_driver._precision_cliff(bench)
-    return report
-
-
 def _fp8_summary(report):
-    reason = probe_driver._fp8_skip_reason(report)
+    reason = cuda_driver._fp8_skip_reason(report)
     rows = [row for row in report["precision_cliff"]["rows"] if row["dtype"] == "fp8"]
     if not rows or report.get("failures"):
         raise RuntimeError("missing or failed CUDA precision measurements")
@@ -364,38 +272,6 @@ def _fp8_summary(report):
     return dict(supported=True, rows=measured, skipped=skipped)
 
 
-def _full_stage1(key):
-    driver = probe_driver.CudaProbeDriver(mode="active")
-    profile, rows = driver.probe()
-    report = driver.last_report
-    if (profile.key.arch != key.arch or profile.key.backend != "cuda_cute"
-            or report.get("mode") == "schema_fixture" or profile.key.device_uuid == "schema-fixture"
-            or not _same_pci(report["device"]["pci_bus_id"], key.partition)
-            or not rows or any(r.synthetic or not r.valid for r in rows)):
-        raise RuntimeError("invalid active CUDA calibration")
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json",
-                                     dir=nvcc_probe.ram_cache_root("cert")) as receipt:
-        json.dump(report, receipt, allow_nan=False)
-        receipt.flush()
-        decoded = probe_driver.ingest_stage1_receipt(receipt.name)
-    if decoded != profile:
-        raise ValueError("active CUDA profile changed during Stage-1 receipt roundtrip")
-    return dict(
-        source="active", ingested=True, measured=True, measurements=len(rows),
-        dram_read_gbs=decoded.dram_read_gbs, dram_write_gbs=decoded.dram_write_gbs,
-        dram_rw_gbs=decoded.dram_rw_gbs, cache_bytes=decoded.cache_bytes,
-        cache_gbs=decoded.cache_gbs, alu_f32_tops=decoded.alu_f32_tops,
-        bw_coh_1tg_gbs=decoded.bw_coh_1tg_gbs, issue_us=decoded.issue_us,
-        serial_drain_us=decoded.serial_drain_us, graph_us=decoded.graph_us,
-        event_us=decoded.event_us, matrix_tops=dict(decoded.matrix_tops),
-        cache_sweep=[list(pair) for pair in decoded.cache_sweep],
-        precision_cliff=report.get("precision_cliff"),
-        graph_soak=report.get("graph_soak"), wipe=report.get("wipe"),
-        dvfs=report.get("dvfs"), joins=report.get("joins"),
-        fp8=_fp8_summary(report),
-    )
-
-
 def probe_check(arch: str, live: bool, profile: str, skip_stage1: bool) -> dict:
     """Exercise calibration independently of model sessions and profile caches."""
     if profile not in ("fast", "full"):
@@ -413,9 +289,12 @@ def probe_check(arch: str, live: bool, profile: str, skip_stage1: bool) -> dict:
     if skip_stage1:
         result["stage1"] = dict(skipped=True, reason="skip_stage1", measured=False)
     elif profile == "full":
-        result["stage1"] = _full_stage1(key)
+        measured, rows = nvcc_probe.NvccProbeDriver().probe()
+        if measured.key != key or not rows or any(r.synthetic or not r.valid for r in rows):
+            raise RuntimeError("invalid native CUDA calibration")
+        result["stage1"] = dict(source="nvcc", measured=True, measurements=len(rows),
+                                dram_read_gbs=measured.dram_read_gbs, matrix_tops=dict(measured.matrix_tops))
     else:
-        result["fp8"] = _fp8_summary(_fast_precision(arch))
         result["stage1"] = _schema_check()
     json.dumps(result, allow_nan=False)
     return result

@@ -17,7 +17,7 @@ from ...lower.counter_guided import _fits_capture_window
 from ...models.llama import decoder_fixture
 from ...ops import OpKind
 from .cert_parity import _bind, _call, device_arrays
-from .cert_probe import sku_profile
+from .sku import sku_profile
 from .graph_runner import compile_cuda_library
 from .train_emit import emit_cuda_training_plan, emit_cuda_training_source
 
@@ -200,7 +200,7 @@ def _counters(rows, pairs, elapsed_us, baseline_us, shape, parallel=True):
 
 
 def _cupti(lib):
-    from .probe_driver import nvcc_path
+    from .cuda_driver import nvcc_path
     toolkit = Path(nvcc_path()).resolve().parent.parent
     wheel_paths = [p for root in sys.path for package in ("cu13", "cuda_cupti")
                    for p in Path(root, "nvidia", package, "lib").glob("libcupti.so.*")]
@@ -298,8 +298,8 @@ _SHAPES = ((256, 128, 384), (8192, 512, 512), (2048, 4096, 512))
 
 
 def _worker(quick):
-    from .live_cert import _validate_live_path
-    from .probe_driver import nvcc_path
+    from .certification import _validate_live_path
+    from .cuda_driver import nvcc_path
     os.umask(0o077)
     stage = Path.cwd()
     marker = _validate_live_path(stage/".selkie_cuda_stage_marker")

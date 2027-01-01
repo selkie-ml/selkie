@@ -13,7 +13,7 @@ from selkie.algebra import fidelity as f
 from selkie.algebra.layout import Layout, ScaleLayout, Shape, Stride, Swizzle, TiledCopy
 from selkie.algebra.verify import check_stochastic_dag
 from selkie.backends.cuda_cute.causal_slice_lower import lower_cuda_work_window
-from selkie.backends.cuda_cute.real_cuda import split16_residual_bound
+from selkie.backends.cuda_cute.kernel_utils import split16_residual_bound
 from selkie.backends.metal4 import qwen4_kernels, registry
 from selkie.backends.metal4.inkling_ms_spec_moe_hybrid import build_map162_tables
 from selkie.backends.tpu_pallas.causal_slice_lower import lower_pallas_work_window

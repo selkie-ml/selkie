@@ -1,14 +1,11 @@
 """Local serving contracts. No checkpoint downloads or accelerator required."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
-from http.client import HTTPConnection
+from contextlib import nullcontext
 import importlib.util
 import json
-import os
 from pathlib import Path
 import platform
 import shutil
-import socket
 import sys
 import threading
 import time
@@ -20,12 +17,13 @@ import pytest
 
 import selkie
 from selkie import cli, hw_detect
+from selkie.tests._http_helpers import running as _running
 from selkie.backends.cuda_cute import serve_adapter as cuda
 from selkie.backends.metal4 import serve_adapter as metal
 from selkie.backends.rocm_hip import serve_adapter as hip
 from selkie.serve import (
     BackendUnavailableError, EchoServeEngine, EchoTokenizer, GenerationRequest, StreamDecoder,
-    Tokenizer, apply_chat_template, create_server, load_tokenizer, sample_next_token, server,
+    Tokenizer, apply_chat_template, load_tokenizer, sample_next_token, server,
 )
 
 
@@ -169,106 +167,6 @@ CHAT = "/v1/chat/completions"
 TEXT = "/v1/completions"
 MESSAGES = [dict(role="user", content="hello")]
 BODY = dict(model="test", prompt="Hi", temperature=0)
-
-
-class _Pipe:
-    """Duplex test transport for sandboxes without socket send or bind."""
-    def __init__(self, reader, writer):
-        self.reader = os.fdopen(reader, "rb")
-        self.writer = os.fdopen(writer, "wb", buffering=0)
-
-    def makefile(self, mode, buffering=-1):
-        return os.fdopen(os.dup(self.reader.fileno()), mode, buffering)
-
-    def sendall(self, data):
-        self.writer.write(data)
-
-    def close(self):
-        self.reader.close()
-        self.writer.close()
-
-    def shutdown(self, how):
-        self.writer.close()
-
-    def settimeout(self, timeout):
-        pass
-
-
-class _Client:
-    def __init__(self, httpd, paired):
-        self.server, self.paired = httpd, paired
-
-    def connect(self):
-        conn = HTTPConnection(*self.server.server_address, timeout=5)
-        if self.paired:
-            request, writer = os.pipe()
-            response, reply = os.pipe()
-            conn.sock, peer = _Pipe(response, writer), _Pipe(request, reply)
-            self.server.process_request(peer, ("localhost", 0))
-        return conn
-
-    def __call__(self, path, body=None, *, method=None, headers=None, status=200):
-        conn = self.connect()
-        try:
-            if body is not None and not isinstance(body, bytes):
-                body = json.dumps(body).encode()
-            conn.request(method or ("GET" if body is None else "POST"), path, body, headers or {})
-            resp = conn.getresponse()
-            raw = resp.read()
-            assert resp.status == status, raw
-            assert resp.headers["Access-Control-Allow-Origin"] == "*"
-            if resp.headers.get_content_type() == "text/event-stream":
-                assert resp.headers["Cache-Control"] == "no-cache"
-                assert resp.headers["X-Accel-Buffering"] == "no"
-                assert resp.headers["Connection"] == "close"
-                chunks = raw.decode().split("\n\n")
-                assert chunks[-2:] == ["data: [DONE]", ""]
-                assert all(chunk.startswith("data: ") for chunk in chunks[:-2])
-                return [json.loads(chunk[6:]) for chunk in chunks[:-2]]
-            if status == 204:
-                assert not raw
-                return resp.headers
-            if status == 405:
-                assert "OPTIONS" in resp.headers["Allow"]
-            obj = json.loads(raw)
-            if status == 503:
-                assert {"message", "type", "param", "code"} <= obj["error"].keys()
-            elif status >= 400:
-                assert set(obj["error"]) == {"message", "type", "param", "code"}
-            return obj
-        finally:
-            conn.close()
-
-
-@contextmanager
-def _running(engine=None, api_key=None):
-    engine = engine or EchoServeEngine("test", max_model_len=128)
-    try:
-        httpd = create_server(engine, port=0, api_key=api_key)
-    except PermissionError:
-        # Some sandboxes deny bind and AF_INET. Exercise the same threaded
-        # dispatch and HTTP wire protocol over a pair of local pipes.
-        class PairedServer(server._Server):
-            address_family = socket.AF_UNIX
-
-            def server_bind(self):
-                pass
-
-            def server_activate(self):
-                pass
-
-        httpd = PairedServer(("localhost", 0), engine, api_key)
-        with httpd:
-            yield _Client(httpd, True)
-    else:
-        with httpd:
-            thread = threading.Thread(target=httpd.serve_forever, args=(0.02,), daemon=True)
-            thread.start()
-            try:
-                yield _Client(httpd, False)
-            finally:
-                httpd.shutdown()
-                thread.join()
 
 
 @pytest.fixture
@@ -518,11 +416,12 @@ def test_auto_backend_blockers(tmp_path, monkeypatch):
     assert error.backend == "auto" and "Test CPU" in error.detected and "host_cpu" in error.detected
     assert "accelerator" in error.requirement
     assert [line.split(":")[0] for line in error.details] == ["metal4", "cuda_cute", "rocm_hip"]
-    for term in ("Apple Silicon", "torch", "nvidia-smi", "/dev/kfd", "/usr/bin/hipcc"):
+    for term in ("Apple Silicon", "nvidia-smi", "/dev/kfd", "/usr/bin/hipcc"):
         assert term in " ".join(error.details)
-    for term in ("selkie hw-detect", "selkie doctor", "selkie serve demo --backend echo",
-                 "selkie-ml[metal]", "selkie-ml[cuda]", "selkie-ml[rocm]"):
+    for term in ("selkie hw-detect", "selkie doctor", "selkie serve demo --backend echo"):
         assert term in error.hint
+    assert "pip install" not in error.hint
+    assert all(name not in str(error).lower() for name in ("torch", "mlx"))
 
     device = hw_detect.HardwareProbeResult(platform="amd_rocm", arch="gfx90a", detection_failed=True)
 
@@ -532,12 +431,12 @@ def test_auto_backend_blockers(tmp_path, monkeypatch):
     monkeypatch.setattr(importlib.util, "find_spec", broken_spec)
     with pytest.raises(BackendUnavailableError) as caught:
         selkie._resolve_serve_engine(tmp_path)
-    assert "torch" in caught.value.details[1] and "gfx90a" in caught.value.details[2]
+    assert "nvidia-smi" in caught.value.details[1] and "gfx90a" in caught.value.details[2]
     monkeypatch.setattr(platform, "system", lambda: "Darwin")
     monkeypatch.setattr(platform, "machine", lambda: "arm64")
     monkeypatch.setattr(platform, "mac_ver", lambda: ("15.0", (), ""))
     blocker = selkie._probe_backend_blocker("metal4", device)
-    assert all(term in blocker for term in ("macOS 26", "xcrun", "mlx"))
+    assert all(term in blocker for term in ("macOS 26", "xcrun"))
 
 
 def test_auto_adapter_failure(tmp_path, monkeypatch):

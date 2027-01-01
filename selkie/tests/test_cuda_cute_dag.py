@@ -6,7 +6,7 @@ import pytest
 
 from selkie.backends.cuda_cute import (
     CudaGraphSession, CudaKernelBinding, MockCudaGraphDriver, build_cuda_graph_plan,
-    dag_bench, graph_topology, real_decode,
+    graph_planning, graph_topology, decode_helpers,
 )
 from selkie.lower.execution_plan import BarrierKind, BufferBinding
 from selkie.lower.plan import lower
@@ -86,17 +86,17 @@ def test_llama_explicit_siblings_feed_only_their_own_rope():
 
 @pytest.mark.parametrize("m", [1, 4])
 def test_full_decode_children_and_scratch_order(m):
-    for spec in real_decode.models()[:2]:
-        receipt = dag_bench.topology(spec, m)
+    for spec in decode_helpers.models()[:2]:
+        receipt = graph_planning.topology(spec, m)
         assert receipt["baseline"]["concurrent_windows"] == 0 < receipt["concurrent_windows"]
         assert receipt["max_width"] == 2 and receipt["removed_join_edges"] > 0
-        graph, ops = dag_bench._decode_plan(spec, m, True)
+        graph, ops = graph_planning._decode_plan(spec, m, True)
         assert receipt["node_count"] == len(ops) + 1
         assert ops[-1].op_id == "logits"
         previous, producer = {}, {}
         for op in ops:
             parents = _parents(graph, op.op_id)
-            lane = dag_bench._lane(op)
+            lane = graph_planning._lane(op)
             if lane in previous:
                 assert previous[lane] in parents
             assert {producer[t] for t in op.inputs if t in producer} <= parents.keys()
@@ -112,6 +112,6 @@ def test_abba_uses_only_graph_replay_and_cuda_event_times():
             calls.append((label, rcb))
             return SimpleNamespace(gpu_us=us)
         return SimpleNamespace(launch_round=replay)
-    receipt = dag_bench._abba(session("A", 2000), session("B", 1000), b"controls", 2)
+    receipt = graph_planning._abba(session("A", 2000), session("B", 1000), b"controls", 2)
     assert calls == [(letter, b"controls") for letter in "ABBAABBA"]
     assert receipt["speedup"] == 2 and receipt["delta_pct"] == -50

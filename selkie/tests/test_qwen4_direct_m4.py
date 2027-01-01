@@ -610,7 +610,7 @@ def test_host_pipeline_and_chunk_boundaries(tiny):
     out = engine.generate_tree_mtp(prompt, 11, max_m=8, adaptive=False, profile=True)
     assert out.tokens == list(range(11, 22))
     assert ext.chunks == [(0, 8, 8), (8, 3, -1)]
-    assert out.telemetry["avg_mtp_calls"] > 0 and out.telemetry["mlx_queue_crossings"] == 0
+    assert out.telemetry["avg_mtp_calls"] > 0 and out.telemetry["external_queue_crossings"] == 0
     assert {slot for slot, busy in ext.specs if busy} == {0, 1, 2}
     assert engine.generate_ar(prompt, 11, pipelined=False).tokens == out.tokens
     assert engine.generate_mtp(prompt, 11, num_draft=3, eos_ids=[15]).tokens == list(range(11, 16))
@@ -674,15 +674,15 @@ def _assert_replayed_state(ep, expected):
             assert actual == raw, key
 
 
-class _NumpyQ4Dispatch(reference.MlxMetalDispatch):
-    """Match MLX's Q4 input and routed expert precision on the tiny NumPy fixture."""
+class _NumpyQ4Dispatch(reference.MetalDispatch):
+    """Match Native Q4 input and routed expert precision on the tiny NumPy fixture."""
 
     def linear_q4(self, xp, x, weight, act_dtype):
         rounded = x.astype(act_dtype).astype(np.float32)
         return super().linear_q4(xp, rounded, weight, act_dtype)
 
     def moe_grouped(self, xp, x, ids, probs, gu, down, act_dtype):
-        # MLX gather_qmm also rounds the projection output before SwiGLU or reduction.
+        # Grouped Q4 also rounds the projection output before SwiGLU or reduction.
         def gather(a, weight):
             rows = a.astype(act_dtype).astype(np.float32)
             out = np.einsum("...od,...d->...o", unpack_q4_g64(*weight)[ids], rows)
@@ -710,14 +710,9 @@ def test_numpy_q4_projection_precision():
     np.testing.assert_allclose(values, .5 * np.spacing(np.float16(.73)), rtol=1e-5)
 
 
-@pytest.mark.parametrize("backend", ["numpy", "mlx"])
-def test_native_logits_and_wipe(metal, tiny, engine, backend):
-    c, arrays, w = tiny
-    if backend == "mlx":
-        import mlx.core as mx
-        w = reference.load_qwen4_weights_from_mapping(c, *arrays, xp=mx)
-        engine = native.Qwen4NativeMetal4Engine(c, w, ext=metal)
-    dispatch = _NumpyQ4Dispatch() if backend == "numpy" and c.codec == "q4_g64" else None
+def test_native_logits_and_wipe(metal, tiny, engine):
+    c, _, w = tiny
+    dispatch = _NumpyQ4Dispatch() if c.codec == "q4_g64" else None
     ref = reference.Qwen4Engine(c, w, dispatch_hook=dispatch)
     with engine.open_episode() as ep, ref.open_episode() as old:
         actual = engine.prefill(ep, _PROMPT, capture_logits=True)
@@ -731,7 +726,7 @@ def test_native_logits_and_wipe(metal, tiny, engine, backend):
             np.testing.assert_allclose(actual.logits, logits, rtol=.02, atol=.02)
             np.testing.assert_array_equal(actual.logits.argmax(-1), logits.argmax(-1))
             assert actual.next_token == int(expected.next_token)
-        assert ep.session.mlx_queue_crossings == 0
+        assert ep.session.external_queue_crossings == 0
     _wipe(ep.wipe_receipt)
     with pytest.raises(RuntimeError):
         engine.step_ar(ep, 4)
@@ -773,7 +768,7 @@ def test_native_greedy_and_timing(engine):
     def run(fn, **kw):
         result = fn(_PROMPT, 14, profile="hw", eos_ids=[], **kw)
         _wipe(result.wipe_receipt)
-        assert result.telemetry["mlx_queue_crossings"] == 0
+        assert result.telemetry["external_queue_crossings"] == 0
         assert result.telemetry["gpu_ms_per_round"] > 0
         return result
 

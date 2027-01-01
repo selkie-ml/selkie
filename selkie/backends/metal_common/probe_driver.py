@@ -14,6 +14,7 @@ import tempfile
 from time import perf_counter
 
 from selkie.probe import join_delta
+from .optional_sdk import metal_available as available
 from selkie.target import (DeviceKey, ProbeMeasurement, TargetProfile,
                            cache_plateau_gbs, detect_cache_knee)
 
@@ -354,12 +355,7 @@ class _Trial(ct.Structure):
                 *((s, ct.c_uint64) for s in ("gpu", "wall", "checksum"))]
 
 
-# Own the command buffers from encoding through completion. There is no MLX
-# Python array ABI dependency, retained allocation or per-trial Python callback.
 _NATIVE = r"""
-#include <mlx/primitives.h>
-#include <mlx/allocator.h>
-#include <mlx/backend/metal/device.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -373,7 +369,6 @@ _NATIVE = r"""
 #include <string>
 #include <unordered_map>
 #include <vector>
-namespace m = mlx::core;
 using Buffer = id<MTLBuffer>;
 using Clock = std::chrono::steady_clock;
 struct Trial {
@@ -391,10 +386,8 @@ extern "C" int run(const char *source, Trial *cases, int count, const float *see
     @try {
       try {
         auto begin = Clock::now();
-        auto stream = m::default_stream(m::Device::gpu);
-        auto& enc = m::metal::get_command_encoder(stream);
-        enc.synchronize();
-        auto device = (__bridge id<MTLDevice>)m::metal::device(stream.device).mtl_device();
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        check(device != nil, @"no Metal device");
         id<MTLCommandQueue> queue = [device newCommandQueue];
         NSString *ns_source = [NSString stringWithUTF8String:source];
         check(ns_source != nil, @"MSL source is not valid UTF-8");
@@ -487,26 +480,13 @@ extern "C" int run(const char *source, Trial *cases, int count, const float *see
         memset((char*)i4.contents + 8192, 0x11, 8192);
         std::fill_n((uint16_t*)bf.contents, bf.length/2, uint16_t(0x3f80));
 
-        // Separate resources are essential for MLX's buffer-level dependency tracker.
-        std::vector<m::array> words;
         constexpr int cores = 80;
         constexpr int stride = 256;
-        for (int i=0; i<161; ++i) {
-            words.emplace_back(m::Shape{cores*stride}, m::uint32, nullptr, std::vector<m::array>{});
-            words.back().set_data(m::allocator::malloc(cores*stride*sizeof(uint32_t)));
-        }
-        // 160 MiB cold zero pool (32 slices x 5 MiB = 4 * 4*cores*256 uint4) for 4-wave DRAM dispatch calibration.
-        constexpr size_t pool_u32 = 32ull * 4ull * 4ull * cores * stride * 4ull;
-        m::array slc_pool(m::Shape{int(pool_u32)}, m::uint32, nullptr, std::vector<m::array>{});
-        slc_pool.set_data(m::allocator::malloc(pool_u32 * sizeof(uint32_t)));
-        memset(slc_pool.data<void>(), 0, pool_u32 * sizeof(uint32_t));
-        std::vector<m::array> slices;
-        for (uint32_t s=0; s<32; ++s) {
-            slices.emplace_back(m::Shape{1}, m::uint32, nullptr, std::vector<m::array>{});
-            slices.back().set_data(m::allocator::malloc(sizeof(uint32_t)));
-            *(uint32_t*)slices.back().data<void>() = s;
-        }
-        auto word = [&](int i) { return (__bridge Buffer)const_cast<void*>(words.at(i).buffer().ptr()); };
+        std::vector<Buffer> words;
+        for (int i=0; i<161; ++i) words.push_back(alloc(cores*stride*sizeof(uint32_t)));
+        auto slc_pool = alloc(32ull * 4 * 4 * cores * stride * 4 * sizeof(uint32_t));
+        memset(slc_pool.contents, 0, slc_pool.length);
+        auto word = [&](int i) { return words.at(i); };
         auto values = [&](int i) { return (uint32_t*)word(i).contents; };
         // Keep the low seven bits free for chain length, distinguishing
         // both the originating buffer and the originating threadgroup.
@@ -671,30 +651,30 @@ extern "C" int run(const char *source, Trial *cases, int count, const float *see
             auto start = Clock::now();
             id<MTLCommandBuffer> cb;
             if (managed) {
-                cb = (__bridge id<MTLCommandBuffer>)enc.get_command_buffer();
-                auto p0 = pipes[wide ? @"wide_word" : @"word"];
-                auto p1 = pipes[wide ? @"wide_word_alt" : @"word"];
-                auto dispatch = [&](int i) {
-                    auto pipeline = (wide && (i & 1)) ? p1 : p0;
-                    enc.set_compute_pipeline_state((__bridge MTL::ComputePipelineState*)pipeline);
-                    enc.set_input_array(words[raw && i ? 80+i : i], 0);
-                    enc.set_output_array(words[81+i], 1);
-                    if (wide) {
-                        enc.set_input_array(slc_pool, 2);
-                        enc.set_input_array(slices[i & 31], 3);
+                cb = [queue commandBuffer];
+                check(cb != nil, @"no command buffer");
+                auto type = raw ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent;
+                int step = name=="singleton" ? 1 : q.groups;
+                for (int start=0; start<q.groups; start+=step) {
+                    auto e = [cb computeCommandEncoderWithDispatchType:type];
+                    check(e != nil, @"encoder allocation");
+                    for (int i=start; i<start+step; ++i) {
+                        NSString *kernel = wide ? ((i & 1) ? @"wide_word_alt" : @"wide_word") : @"word";
+                        [e setComputePipelineState:pipes[kernel]];
+                        [e setBuffer:word(raw && i ? 80+i : i) offset:0 atIndex:0];
+                        [e setBuffer:word(81+i) offset:0 atIndex:1];
+                        if (wide) {
+                            uint32_t slice = i & 31;
+                            [e setBuffer:slc_pool offset:0 atIndex:2];
+                            [e setBytes:&slice length:sizeof(slice) atIndex:3];
+                        }
+                        [e dispatchThreadgroups:MTLSizeMake(wide ? 4u*width : width,1,1)
+                            threadsPerThreadgroup:MTLSizeMake(wide ? stride : 32,1,1)];
                     }
-                    enc.dispatch_threadgroups(MTL::Size(wide ? 4u*width : width,1,1), MTL::Size(wide ? stride : 32,1,1));
-                };
-                if (raw) {
-                    for (int i=0; i<q.groups; ++i) dispatch(i);
-                } else {
-                    int step = name=="singleton" ? 1 : q.groups;
-                    for (int i=0; i<q.groups; i+=step) {
-                        auto scope = enc.start_concurrent();
-                        for (int j=i; j<i+step; ++j) dispatch(j);
-                    }
+                    [e endEncoding];
                 }
-                enc.synchronize();
+                [cb commit];
+                [cb waitUntilCompleted];
             } else {
                 cb = [queue commandBuffer];
                 check(cb != nil, @"no isolated command buffer");
@@ -835,21 +815,15 @@ extern "C" int run(const char *source, Trial *cases, int count, const float *see
 
 
 @lru_cache(maxsize=1)
-def _helper(root: Path):
-    inc, lib = root / "include", root / "lib"
+def _helper(native, minimum):
     with tempfile.TemporaryDirectory(prefix="selkie_metal_") as tmp:
         os.chmod(tmp, 0o700)
         source = Path(tmp, "probe.mm")
-        selectors = Path(tmp, "selectors.cpp")
         dylib = Path(tmp, "probe.dylib")
-        source.write_text(_NATIVE)
-        # Keep metal-cpp's C declarations out of the Metal.h translation unit.
-        selectors.write_text("#define NS_PRIVATE_IMPLEMENTATION\n#define MTL_PRIVATE_IMPLEMENTATION\n"
-                             "#include <Metal/Metal.hpp>\n")
+        source.write_text(native)
         cmd = ["xcrun", "clang++", "-std=c++17", "-O3", "-DNDEBUG", "-dynamiclib",
-               "-DMETALCPP_SYMBOL_VISIBILITY_HIDDEN", "-fobjc-arc", "-fobjc-arc-exceptions",
-               "-fblocks", "-mmacosx-version-min=26.0", f"-I{inc}", f"-I{inc/'metal_cpp'}",
-               str(source), str(selectors), f"-L{lib}", f"-Wl,-rpath,{lib}", "-lmlx",
+               "-fobjc-arc", "-fobjc-arc-exceptions", "-fblocks",
+               f"-mmacosx-version-min={minimum}", str(source),
                "-framework", "Metal", "-framework", "Foundation", "-o", str(dylib)]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
                                 env=dict(os.environ, TMPDIR=tmp, CLANG_MODULE_CACHE_PATH=tmp))
@@ -1052,9 +1026,17 @@ def _query(*cmd):
     return subprocess.check_output(cmd, text=True, timeout=10).strip()
 
 
-def available():
-    import mlx.core as mx
-    return mx.metal.is_available()
+def _gpu_info():
+    if not available():
+        raise RuntimeError("Metal device unavailable")
+    name = _query("/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string")
+    registry = _query("/usr/sbin/ioreg", "-r", "-c", "AGXAccelerator", "-l")
+    device = re.search(r"\bid (0x[0-9a-fA-F]+),", registry)
+    count = re.search(r'"gpu-core-count"\s*=\s*(?:<([0-9a-fA-F]{8})>|(\d+))', registry)
+    if not device or not count:
+        raise RuntimeError("Unverified GPU registry entry")
+    cores = int.from_bytes(bytes.fromhex(count[1]), "little") if count[1] else int(count[2])
+    return name, device[1], cores
 
 
 class MetalProbeDriver:
@@ -1066,49 +1048,25 @@ class MetalProbeDriver:
     def device_key(self) -> DeviceKey:
         if sys.platform != "darwin":
             raise RuntimeError("Metal calibration requires macOS and Apple M5 Ultra")
-        import mlx.core as mx
-
-        info = mx.device_info()
-        if info.get("device_name") != "Apple M5 Ultra":
-            raise RuntimeError(f"unsupported Metal probe device: {info.get('device_name')}")
-        registry = _query("/usr/sbin/ioreg", "-r", "-c", "AGXAccelerator", "-l")
-        device = re.search(r"\bid (0x[0-9a-fA-F]+),", registry)
-        count = re.search(r'"gpu-core-count"\s*=\s*(?:<([0-9a-fA-F]{8})>|(\d+))', registry)
-        cores = info.get("gpu_core_count") or info.get("gpu_cores") or info.get("num_gpu_cores")
-        if not cores and count:
-            cores = int.from_bytes(bytes.fromhex(count[1]), "little") if count[1] else int(count[2])
-        if not device or int(cores or 0) != 80:
+        name, device, cores = _gpu_info()
+        if name != "Apple M5 Ultra" or cores != 80:
             raise RuntimeError("requires a verified 80-core Apple M5 Ultra registry entry")
         build = _query("/usr/bin/sw_vers", "-buildVersion")
         sdk = _query("xcrun", "--show-sdk-version")
         compiler = _query("xcrun", "clang++", "--version").splitlines()[0]
-        return DeviceKey("metal4_nax", device[1], "m5_ultra_80c", "apple10", 80, 2, "full",
-                         build, "Metal-"+build, "MLX-"+mx.__version__, sdk, compiler,
+        return DeviceKey("metal4_nax", device, "m5_ultra_80c", "apple10", 80, 2, "full",
+                         build, "Metal-"+build, "Metal", sdk, compiler,
                          ("metal4.1", "math-safe", "-O3"), 1, 4)
 
     def probe(self) -> tuple[TargetProfile, tuple[ProbeMeasurement, ...]]:
         key = self.device_key()
-        import mlx.core as mx
 
         ram = int(_query("/usr/sbin/sysctl", "-n", "hw.memsize"))
         start = perf_counter()
-        run = _helper(Path(mx.__file__).resolve().parent)
-        # Produce nonconstant FP32 seed, multiplier and bias values in MLX.
-        # Only this small numeric fixture crosses the native interface.
-        fixture = mx.fast.metal_kernel(
-            name="selkie_fma_seed", input_names=["base"], output_names=["values"],
-            source="""
-            uint i = thread_position_in_grid.x;
-            uint lane = i % 12u;
-            float u = (float(i % 127u) + base[0]) / 128.f;
-            values[i] = lane < 8u ? 0.25f + u : (lane < 10u ? 0.999f + u*0.0005f : 0.001f + u*0.001f);
-            """,
-        )
-        seeds, = fixture(inputs=[mx.array([0.5], mx.float32)], output_shapes=[(128*12,)],
-                         output_dtypes=[mx.float32], grid=(128*12, 1, 1), threadgroup=(128, 1, 1),
-                         stream=mx.gpu)
-        seed = (ct.c_float*(128*12))(*seeds.tolist())
-        mx.synchronize(mx.gpu)
+        run = _helper(_NATIVE, "26.0")
+        seed = (ct.c_float * (128*12))(*(
+            .25 + (i % 127)/128 if i % 12 < 8 else .999 if i % 12 < 10 else .001
+            for i in range(128*12)))
         self.compile_s = perf_counter()-start
         start = perf_counter()
         jobs, recipes = _plan(key.cores, include_nax_peak=True)

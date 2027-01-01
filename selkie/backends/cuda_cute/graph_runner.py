@@ -1229,7 +1229,7 @@ class MockCudaGraphDriver:
 def compile_cuda_library(source: str, arch: str) -> ct.CDLL:
     """Build and load from private tmpfs, including compiler intermediates."""
     from .nvcc_probe import ram_cache_root, ram_cuda_env
-    from .probe_driver import _check_toolkit, load_ram_cdll, nvcc_path, nvcc_version
+    from .cuda_driver import _check_toolkit, load_ram_cdll, nvcc_path, nvcc_version
 
     nvcc = nvcc_path()
     if not nvcc or arch not in _ARCHES:
@@ -1255,7 +1255,7 @@ def compile_cuda_library(source: str, arch: str) -> ct.CDLL:
 def _condition_image(arch):
     """Build the two control sites from the same trusted device entry point."""
     from .nvcc_probe import ram_cache_root, ram_cuda_env
-    from .probe_driver import nvcc_path
+    from .cuda_driver import nvcc_path
 
     nvcc = nvcc_path()
     if not nvcc or arch not in ("sm100", "sm103"):
@@ -1313,7 +1313,7 @@ class LiveCudaGraphDriver:
     def __init__(self, arch="sm89", *, library: ct.CDLL | None = None):
         arch = arch.replace("sm_", "sm")
         if library is None:
-            from .probe_driver import cuda_available
+            from .cuda_driver import cuda_available
 
             if not cuda_available():
                 raise RuntimeError("live CUDA graph execution requires nvcc and a CUDA device")

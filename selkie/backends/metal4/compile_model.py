@@ -1011,7 +1011,7 @@ class Metal4ModelEpisode(native.Qwen4NativeEpisode):
             _validate_wipe(receipt, sum(s.nbytes for s in self.bundle.slots
                                         if s.storage is not StorageClass.WEIGHT_RO))
             require(receipt.wiped_slots == self.bundle.execution_plan.wipe_slots
-                    and not self.session.mlx_queue_crossings, "Metal episode failed cleanup")
+                    and not self.session.external_queue_crossings, "Metal episode failed cleanup")
             self.engine.wipe_receipt = receipt
         return receipt
 
@@ -1150,7 +1150,7 @@ class Metal4ModelRunner:
                                       anticipate=ar if remaining > 1 else None)
                 tokens.append(result.next_token)
             wall = (perf_counter() - start) * 1000
-            crossings = ep.session.mlx_queue_crossings
+            crossings = ep.session.external_queue_crossings
         emitted = max(0, len(tokens) - 1)
         rounds = len(ep.receipts)
         n = max(1, rounds)
@@ -1165,7 +1165,7 @@ class Metal4ModelRunner:
                       mean_commit_cpu_us=ep.commit_us/n,
                       mean_cpu_encode_us=(ep.prepare_us+ep.commit_us)/n,
                       mean_host_gap_us=None if gpu is None else 1000*(wall-gpu)/n,
-                      mlx_queue_crossings=crossings, wipe_receipt=ep.wipe_receipt)
+                      external_queue_crossings=crossings, wipe_receipt=ep.wipe_receipt)
         return native.GenerationResult(tokens, timing)
 
     def read_state(self, ep, logical_name, **options):

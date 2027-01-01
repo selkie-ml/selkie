@@ -108,7 +108,7 @@ def _abi(spec, sched, *, profile=None):
     bindings = spec.inputs + spec.outputs
     count = len(bindings) + spec.injected_shape_stride_meta
     limit = 30 if spec.name_prefix == "proj6_post_qkv_n64" else 31
-    require(spec.injected_shape_stride_meta >= 0 and count <= limit, "MLX buffer limit")
+    require(spec.injected_shape_stride_meta >= 0 and count <= limit, "Metal buffer limit")
     require(len({t.name for t in bindings}) == len(bindings), "shadowed buffer")
     w4 = _arch_codec(spec.archetype) == "w4a8_nax"
     for t in bindings:
