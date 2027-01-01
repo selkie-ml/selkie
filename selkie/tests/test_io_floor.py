@@ -11,9 +11,9 @@ from selkie.lower import physical_pricing
 from selkie.lower.fusion_cost import load_fusion_cost_profile
 from selkie.lower.io_floor import (
     ClassicalGemm, IOAccess, IOAccounting, QuantizedGemm, account_io, attention_io_floor,
-    compute_io_floor, dram_cut_fast_memory_bytes, elementwise_chain_io_floor, hk_gemm_bytes,
-    hk_gemm_heterogeneous_bytes, moe_io_floor, packed_weight_bytes, quantized_gemm_io_floor,
-    remat_knapsack_io_floor,
+    compute_io_floor, dram_cut_fast_memory_bytes, elementwise_chain_io_floor, expected_active_experts,
+    hk_gemm_bytes, hk_gemm_heterogeneous_bytes, moe_io_floor, packed_weight_bytes,
+    quantized_gemm_io_floor, remat_knapsack_io_floor,
 )
 
 
@@ -182,6 +182,20 @@ def test_causal_pairs_sliding_union_and_capacity_minimum(window, distinct):
         assert floor.io_floor_bytes == max(floor.compulsory_bytes, floor.hk_bytes)
         values.append(floor.hk_bytes)
     assert values == sorted(values, reverse=True) and values[-1] == 0
+
+
+def test_empty_query_skips_past_kv_reads():
+    floor = attention_io_floor(batch=2, query_len=0, past_len=64, n_q_heads=4, n_kv_heads=2,
+                               head_dim_k=32, head_dim_v=16, fast_memory_bytes=1024)
+    assert floor.compulsory_read_bytes == 0
+
+
+def test_balanced_experts_exact_small_batches():
+    assert expected_active_experts(1, 9, 3) == 3.0
+    assert expected_active_experts(2, 256, 16) == 31.0
+    floor = moe_io_floor(tokens=2, hidden=8, expert_ffn_bytes=100, num_experts=256, top_k=16,
+                         fast_memory_bytes=64, mode="static_balanced")
+    assert floor.compulsory_read_bytes == 2 * 8 * 2 + 31 * 100
 
 
 def test_moe_all_small_routings_and_skewed_balanced_estimate():

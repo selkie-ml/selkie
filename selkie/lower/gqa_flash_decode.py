@@ -313,6 +313,17 @@ def compile_cache_key(ir: GQAFlashDecodeIR, schedule: SplitKVSchedule, *, arch: 
         has_gate=ir.gate is not None and ir.gate is not False, split_k=schedule.split_k,
         g_cta=schedule.g_cta, route=schedule.route, merge_order=schedule.merge_order,
         direct_write=schedule.direct_write)
+    prefix = ir.prefix_plan
+    if prefix is not None:
+        metadata.update(
+            prefix_abi_version=prefix.abi_version, prefix_mode=prefix.mode,
+            prefix_splits=prefix.splits, prefix_q_macro=prefix.q_macro,
+            prefix_bucket_m=prefix.bucket_m, prefix_batch_size=prefix.batch_size,
+            prefix_capacity=prefix.prefix, prefix_suffix_capacity=prefix.suffix_len,
+            prefix_cascade_levels=prefix.cascade_levels,
+            prefix_bands=[asdict(band) for band in prefix.bands],
+            prefix_canon_lo=prefix.canon_lo, prefix_window=prefix.window or 0,
+            prefix_policy=(prefix.policy.kernel_path, prefix.policy.workload) if prefix.policy else None)
     return sha256(json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -369,7 +380,9 @@ def select_split_kv(ir: GQAFlashDecodeIR, resources: DecodeResources, *, ctx: in
     prefix_bytes = max(cascade_prefix_bytes, int(getattr(prefix, "prefix_partial_bytes", 0)))
     if mode == "two_stage_cascade" and hasattr(prefix, "bucket_m"):
         rows = prefix.batch_size * prefix.bucket_m * prefix.n_heads
-        prefix_bytes = max(prefix_bytes, rows * prefix.splits * (prefix.head_dim + 2) * 4)
+        levels = max(1, getattr(prefix, "cascade_levels", 2) - 1)
+        pad = 4 if getattr(prefix, "abi_version", 2) >= 3 else 2
+        prefix_bytes = max(prefix_bytes, levels * rows * prefix.splits * (prefix.head_dim + pad) * 4)
     cascade = (prefix_bytes > 0 or mode == "two_stage_cascade"
                or getattr(prefix, "uses_two_stage", False) or getattr(prefix, "route", "") == "two_stage")
     if cascade:

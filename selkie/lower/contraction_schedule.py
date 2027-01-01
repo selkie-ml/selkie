@@ -7,6 +7,7 @@ from dataclasses import KW_ONLY, asdict, dataclass, field, replace
 from hashlib import sha256
 from itertools import product
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import re
@@ -15,8 +16,12 @@ import time
 
 from .async_pipeline import AsyncPipelinePlan, pipeline_digest, validate_pipeline
 from .contraction_ir import (
-    CodecKind, ContractionFamily, ContractionSchedule, ContractionSpec, EpilogueKind, FP8Format,
+    CodecKind, CoissueMode, ContractionFamily, ContractionSchedule, ContractionSpec, EpilogueKind, FP8Format,
 )
+from .hw_solver import evaluate_split_k_cost
+from .kink_detector import (KinkReport, ParetoPoint, RooflineParams, StructuralKnobs,
+                            Wave49KinkRecord, detect_pareto_kinks)
+from .physical_pricing import SplitCostOverlay
 from ..schedule import NVIDIA_ARCHES
 from .plan import CUDA_BLOCK_ARCHES
 
@@ -119,6 +124,7 @@ class TargetResourceDescriptor:
     residency_overrides: tuple[ResidencyOverride, ...] = ()
     eligible_families: tuple[ContractionFamily, ...] = (_VEC, _MMA)
     default_toolchain_id: str
+    registered_implementations: tuple[RegisteredImplementation, ...] = ()
 
 
 def _efficiency(limit: int) -> dict[int, float]:
@@ -192,6 +198,12 @@ def get_target_descriptor(name: str) -> TargetResourceDescriptor:
 
 def native_rejection(spec: ContractionSpec, schedule: ContractionSchedule, arch: str) -> str:
     """Shared eligibility for lazy backend delegates and timing candidates."""
+    if schedule.requires_matrix_features or schedule.cache_policy != "default":
+        return "unsupported_native_transformation"
+    try:
+        spec.validate_schedule(schedule, arch=arch)
+    except ValueError as exc:
+        return str(exc)
     layout = spec.rhs_layout
     codec = layout.codec
     cuda = arch.startswith("sm")
@@ -297,6 +309,32 @@ class ScheduleCandidate:
     @property
     def strict_ulp_safe(self) -> bool:
         return self.is_approximate is False and self.numerics_id == _STRICT_ID
+
+
+@dataclass(frozen=True, slots=True)
+class RegisteredImplementation:
+    """Opt in one exact kernel, including its transformations, for one target and spec."""
+    target_name: str
+    spec_digest: str
+    candidate: ScheduleCandidate
+    atom_tag: str
+    atom_mnk: tuple[int, int, int] | None = None
+    coissue_overlap_frac: float = 0.
+
+    def __post_init__(self):
+        if (not isinstance(self.candidate, ScheduleCandidate) or not _valid_id(self.spec_digest)
+                or not all(isinstance(s, str) and s.strip() for s in (
+                    self.target_name, self.atom_tag, self.candidate.implementation_id))):
+            raise ValueError("registration requires target, atom, implementation and spec identity")
+        if self.atom_mnk is not None:
+            if type(self.atom_mnk) is not tuple or len(self.atom_mnk) != 3:
+                raise ValueError("invalid atom shape")
+            for dim in self.atom_mnk:
+                _count(dim, "atom extent", 1)
+        if (type(self.coissue_overlap_frac) not in (float, int)
+                or not 0 <= self.coissue_overlap_frac <= 1
+                or (self.coissue_overlap_frac and self.candidate.schedule.coissue_mode == CoissueMode.NONE)):
+            raise ValueError("invalid co-issue evidence")
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,7 +448,9 @@ def _rhs_work(spec: ContractionSpec, target: TargetResourceDescriptor,
 
 
 def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
-              target: TargetResourceDescriptor, strict: bool, numerics_id: str | None = None
+              target: TargetResourceDescriptor, strict: bool, numerics_id: str | None = None, *,
+              registered: RegisteredImplementation | None = None,
+              split_overlay: SplitCostOverlay | None = None, working_set_bytes: float = 0.
               ) -> ScheduleCostEstimate:
     s, report = candidate.schedule, candidate.compiler_report
     family = s.dispatch_family
@@ -427,7 +467,7 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
     regs = report.regs if report else estimate_registers(s, spec, target)
     lds = report.lds_bytes if report else _align(staged, target.sram_quantum)
     overflow = max(0, regs - target.max_regs)
-    reason = ""
+    reason = s.dispatch_rejection
     plan = candidate.pipeline_plan
     if plan is not None:
         numerics_id = numerics_id or spec.digest()
@@ -456,7 +496,7 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
     if report and not reason:
         reason = check_compiler_report(report, target)[1]
     if not reason:
-        if strict and not candidate.strict_ulp_safe:
+        if strict and (not candidate.strict_ulp_safe or s.hoist_zero_point):
             reason = "strict_ulp_required"
         elif family not in target.eligible_families:
             reason = "ineligible_family"
@@ -464,7 +504,7 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
             reason = "register_overflow"
         elif lds > target.sram_cap_bytes - int(target.is_tpu):
             reason = "lds_exceeds_sram_cap"
-        elif family != _VEC:
+        elif registered is None and (family != _VEC or s.cache_policy != "default"):
             reason = native_rejection(spec, s, target.arch)
     occupancy = compute_residency(s, target, regs_per_thread=regs, lds_bytes=lds,
                                   variant_tag=candidate.variant_tag, compiler_report=report)
@@ -520,8 +560,31 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
         steps = q * _ceil(depth, s.bk)
         shared = steps * (2 * lds * target.active_cores / (1000 * target.lds_gbs) + target.bar_us)
         tile = max(math, deq) + (1 - target.overlap_pipe) * min(math, deq) + shared
-    merge = traffic / (1000 * target.dram_gbs) + (target.issue_us if traffic else 0.)
+    workspace_us = traffic / (1000 * target.dram_gbs)
+    merge = workspace_us + (target.issue_us if traffic else 0.)
+    if split_overlay:
+        # Service is measured per resident wave. The final grid tail and
+        # device-wide join are priced separately from in-group barriers.
+        service_factor = (full * service(resident) + service(rem)) / q
+        # The serial floor divides K by active. Price the longest padded-tree partition.
+        cost = evaluate_split_k_cost(
+            grid=grid // active, cores=target.active_cores, split_k=active, m=spec.m, n=spec.n, k=depth * active,
+            acc_bytes=4 * dual, weight_bytes=rhs * _ceil(spec.n, width) * active,
+            replicated_input_bytes=lhs * _ceil(spec.m, s.bm), output_bytes=output * grid,
+            t_tile_us=tile / q, dram_read_gbs=target.dram_gbs / service_factor,
+            l2_gbs=target.l2_gbs, l2_bytes=target.l2_bytes, working_set_bytes=working_set_bytes,
+            issue_us=target.issue_us, alu_tops=target.valu_tops_core * target.active_cores / dual,
+            rho=target.overlap_mem, split_overlay=split_overlay)
+        mem = max(cost.memory_us, (rhs + lhs + output) * grid / (1000 * target.l2_gbs))
+        tile, merge = cost.compute_us, cost.join_us
+        if active == 1 and traffic:
+            # A requested split still emits a reducer for the single partial.
+            issue = target.issue_us if split_overlay.issue_us is None else split_overlay.issue_us
+            merge = workspace_us + split_overlay.barrier_drain_us + issue
     total = target.issue_us + max(mem, tile) + (1 - target.overlap_mem) * min(mem, tile) + merge
+    if split_overlay and cost.serial_k_us:
+        # Preserve the per-threadgroup floor after accounting for repeated L2 reads.
+        total = max(total, target.issue_us + cost.serial_k_us + merge)
     return ScheduleCostEstimate(**common, full_waves=full, tail_tgs=rem, wave_tail_factor=padding,
                                 t_mem_us=mem, t_math_us=math, t_deq_us=deq,
                                 t_lds_us=shared, t_merge_us=merge, total_us=total)
@@ -532,13 +595,17 @@ def estimate_schedule_cost(spec: ContractionSpec, schedule: ContractionSchedule,
                            compiler_report: CompilerResourceReport | None = None,
                            pipeline_plan: AsyncPipelinePlan | None = None, atom_digest: str = "",
                            variant_tag: str = "default", is_approximate: bool = False,
-                           strict_ulp_safe: bool = True, strict_ulp: bool | None = None
+                           strict_ulp_safe: bool = True, strict_ulp: bool | None = None,
+                           split_overlay: SplitCostOverlay | None = None, working_set_bytes: int = 0
                            ) -> ScheduleCostEstimate:
-    spec.validate_schedule(schedule)
+    spec._validate_arithmetic(schedule, arch=target.arch)
+    if split_overlay:
+        split_overlay.validate_sku(target.name)
     candidate = ScheduleCandidate(schedule, compiler_report=compiler_report, variant_tag=variant_tag,
                                   pipeline_plan=pipeline_plan, atom_digest=atom_digest,
                                   is_approximate=is_approximate or not strict_ulp_safe)
-    return _estimate(spec, candidate, target, is_strict_ulp(spec, strict_ulp=strict_ulp))
+    return _estimate(spec, candidate, target, is_strict_ulp(spec, strict_ulp=strict_ulp),
+                     split_overlay=split_overlay, working_set_bytes=working_set_bytes)
 
 
 def enumerate_default_candidates(spec: ContractionSpec, target: TargetResourceDescriptor,
@@ -571,12 +638,15 @@ def _shape(estimate: ScheduleCostEstimate) -> tuple[int, int, int]:
 def build_stratified_shortlist(spec: ContractionSpec, target: TargetResourceDescriptor,
                                candidates: Iterable[ScheduleCandidate] | None = None, *,
                                max_candidates: int = 8, strict_ulp: bool | None = None,
-                               compiler_reports: dict[str, CompilerResourceReport] | None = None
+                               compiler_reports: dict[str, CompilerResourceReport] | None = None,
+                               split_overlay: SplitCostOverlay | None = None
                                ) -> list[ScheduleCostEstimate]:
     """Reserve family slots, diversify within 2% of the fastest, then anchor and refill."""
     _count(max_candidates, "max_candidates", 1)
     if max_candidates > 8:
         raise ValueError("max_candidates must be <= 8")
+    if split_overlay:
+        split_overlay.validate_sku(target.name)
     strict = is_strict_ulp(spec, strict_ulp=strict_ulp)
     if candidates is None:
         candidates = enumerate_default_candidates(spec, target, include_approximate=not strict)
@@ -601,7 +671,7 @@ def build_stratified_shortlist(spec: ContractionSpec, target: TargetResourceDesc
             spec.validate_schedule(candidate.schedule)
         except ValueError:
             continue
-        estimate = _estimate(spec, candidate, target, strict, numerics_id)
+        estimate = _estimate(spec, candidate, target, strict, numerics_id, split_overlay=split_overlay)
         if estimate.feasible:
             pools[estimate.schedule.dispatch_family].append(estimate)
 
@@ -659,6 +729,7 @@ def m_bucket(m: int) -> int:
 def build_cache_key(spec: ContractionSpec, target: TargetResourceDescriptor, *,
                     split_policy: str = "default_1248", toolchain_id: str | None = None,
                     atom_digest: str = "", pipeline_digest: str = "",
+                    split_overlay: SplitCostOverlay | None = None,
                     strict_ulp: bool | None = None) -> tuple[str, dict[str, object]]:
     fmt = spec.rhs_layout.fp8_format
     payload = dict(numerics_id=spec.digest(), arch=target.arch, active_cores=target.active_cores,
@@ -671,6 +742,10 @@ def build_cache_key(spec: ContractionSpec, target: TargetResourceDescriptor, *,
                    strict_ulp=is_strict_ulp(spec, strict_ulp=strict_ulp),
                    split_policy=split_policy,
                    toolchain_id=target.default_toolchain_id if toolchain_id is None else toolchain_id)
+    if split_overlay:
+        payload["split_overlay"] = asdict(split_overlay)
+    if target.registered_implementations:
+        payload["implementations"] = sorted(_digest(asdict(r)) for r in target.registered_implementations)
     return _digest(payload), payload
 
 
@@ -820,7 +895,8 @@ _Timer = Callable[[ScheduleCostEstimate], int | tuple[int, CompilerResourceRepor
 
 def _time_candidate(request_id: str, spec: ContractionSpec, target: TargetResourceDescriptor,
                     estimate: ScheduleCostEstimate, strict: bool, timer: _Timer,
-                    warmups: int, replays: int, deadline: int) -> tuple[TimingReceipt, ScheduleCostEstimate]:
+                    warmups: int, replays: int, deadline: int,
+                    split_overlay: SplitCostOverlay | None = None) -> tuple[TimingReceipt, ScheduleCostEstimate]:
     samples = []
     warmed = 0
     status, reason = "ok", ""
@@ -836,7 +912,7 @@ def _time_candidate(request_id: str, spec: ContractionSpec, target: TargetResour
                     raise ValueError("invalid compiler report")
                 if report != estimate.candidate.compiler_report:
                     candidate = replace(estimate.candidate, compiler_report=report)
-                    estimate = _estimate(spec, candidate, target, strict)
+                    estimate = _estimate(spec, candidate, target, strict, split_overlay=split_overlay)
                 if not estimate.feasible:
                     reason = estimate.reject_reason
                     status = {"spill_bytes_nonzero": "rejected_spill",
@@ -874,7 +950,8 @@ def _winner_record(winner: ScheduleCostEstimate, receipt: TimingReceipt, coverag
 
 def _restore(record: dict, spec: ContractionSpec, target: TargetResourceDescriptor, strict: bool,
              candidates: Iterable[ScheduleCandidate] | None,
-             reports: dict[str, CompilerResourceReport] | None
+             reports: dict[str, CompilerResourceReport] | None,
+             split_overlay: SplitCostOverlay | None = None
              ) -> tuple[ScheduleCostEstimate, TimingReceipt] | None:
     """Rebuild from the bound identity and recheck legality against this request."""
     try:
@@ -884,7 +961,7 @@ def _restore(record: dict, spec: ContractionSpec, target: TargetResourceDescript
         if data["compiler_report"] is not None:
             data["compiler_report"] = CompilerResourceReport(**data["compiler_report"])
         receipt = TimingReceipt(**data)
-        schedule = ContractionSchedule(**record["schedule"])
+        schedule = ContractionSchedule.from_dict(record["schedule"])
         spec.validate_schedule(schedule)
         current = None
         if candidates is not None:
@@ -913,7 +990,7 @@ def _restore(record: dict, spec: ContractionSpec, target: TargetResourceDescript
         # the updated register count would still allow it to run.
         if candidate.compiler_report != receipt.compiler_report:
             return None
-        winner = _estimate(spec, candidate, target, strict)
+        winner = _estimate(spec, candidate, target, strict, split_overlay=split_overlay)
         if winner.feasible:
             return winner, receipt
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
@@ -934,13 +1011,16 @@ def autotune_contraction(spec: ContractionSpec, target: TargetResourceDescriptor
                          budget_ms: float = 180., warmups: int = 2, replays: int = 5,
                          split_policy: str = "default_1248", toolchain_id: str | None = None,
                          strict_ulp: bool | None = None,
-                         compiler_reports: dict[str, CompilerResourceReport] | None = None
+                         compiler_reports: dict[str, CompilerResourceReport] | None = None,
+                         split_overlay: SplitCostOverlay | None = None
                          ) -> AutotuneResult:
     """Time individual launches cooperatively. An in-flight call must return to stop."""
     if type(budget_ms) not in (float, int) or not 0 < budget_ms <= 200:
         raise ValueError("budget_ms must be in (0, 200]")
     _count(warmups, "warmups")
     _count(replays, "replays", 1)
+    if split_overlay:
+        split_overlay.validate_sku(target.name)
     start = time.monotonic_ns()
     deadline = start + int(budget_ms * 1_000_000)
     strict = is_strict_ulp(spec, strict_ulp=strict_ulp)
@@ -950,6 +1030,7 @@ def autotune_contraction(spec: ContractionSpec, target: TargetResourceDescriptor
         candidates = tuple(candidates)
     key, _ = build_cache_key(
         spec, target, split_policy=split_policy, toolchain_id=toolchain_id, strict_ulp=strict,
+        split_overlay=split_overlay,
         atom_digest=_search_digest(c.atom_digest for c in candidates or ()),
         pipeline_digest=_search_digest(pipeline_digest(c.pipeline_plan) if c.pipeline_plan else ""
                                        for c in candidates or ()))
@@ -961,7 +1042,7 @@ def autotune_contraction(spec: ContractionSpec, target: TargetResourceDescriptor
         reports={k: asdict(v) for k, v in (compiler_reports or {}).items()}))
     record, source = cache._lookup(key, strict)
     if record and record.get("search_id") == search_id and record["coverage"] == "complete":
-        hit = _restore(record, spec, target, strict, candidates, compiler_reports)
+        hit = _restore(record, spec, target, strict, candidates, compiler_reports, split_overlay=split_overlay)
         if hit:
             winner, receipt = hit
             return AutotuneResult(key, True, source, record["coverage"],
@@ -969,7 +1050,7 @@ def autotune_contraction(spec: ContractionSpec, target: TargetResourceDescriptor
                                   winner, receipt, (receipt,))
 
     shortlist = build_stratified_shortlist(spec, target, candidates, strict_ulp=strict,
-                                            compiler_reports=compiler_reports)
+                                            compiler_reports=compiler_reports, split_overlay=split_overlay)
     coverage = "complete"
     receipts, estimates = [], {}
     for estimate in shortlist:
@@ -977,7 +1058,7 @@ def autotune_contraction(spec: ContractionSpec, target: TargetResourceDescriptor
             coverage = "partial"
             break
         receipt, updated = _time_candidate(key, spec, target, estimate, strict, timer_fn,
-                                           warmups, replays, deadline)
+                                           warmups, replays, deadline, split_overlay=split_overlay)
         receipts.append(receipt)
         estimates[receipt.schedule_id] = updated
         if receipt.status == "budget_exceeded" or time.monotonic_ns() >= deadline:
@@ -991,3 +1072,208 @@ def autotune_contraction(spec: ContractionSpec, target: TargetResourceDescriptor
         cache.store(key, record, strict_ulp=strict)
     return AutotuneResult(key, False, "tuned" if winner else "fallback", coverage,
                           (time.monotonic_ns() - start) / 1e6, budget_ms, winner, best, tuple(receipts))
+
+
+@dataclass(frozen=True, slots=True)
+class BatchEnvelopePoint:
+    batch: int
+    winner: ScheduleCostEstimate
+    fallbacks: tuple[ScheduleCostEstimate, ...]
+    rejected: tuple[tuple[str, str], ...]
+    receipt: TimingReceipt | None
+    traffic_bytes: float
+    roof_latency_ms: float
+    workspace_bytes: int
+    knobs: StructuralKnobs
+
+    @property
+    def predicted_us(self) -> float:
+        return self.winner.total_us
+
+    @property
+    def measured_us(self) -> float | None:
+        return self.receipt.median_ns / 1000 if self.receipt else None
+
+    @property
+    def latency_ms(self) -> float:
+        return (self.measured_us if self.receipt else self.predicted_us) / 1000
+
+    @property
+    def eff_bw_gbs(self) -> float:
+        return self.traffic_bytes / (1e6 * self.latency_ms)
+
+
+@dataclass(frozen=True, slots=True)
+class ParetoEnvelopeReport:
+    points: tuple[BatchEnvelopePoint, ...]
+    kink_report: KinkReport
+    continuity_ok: bool
+    wave49_record: Wave49KinkRecord
+    retried_batches: tuple[int, ...]
+
+
+def _expanded_candidates(target, registrations):
+    # Only registered implementations may add transposition, nondefault
+    # cache policy, hoisting, co-issue or fused prologue/epilogue operations.
+    for registration in registrations.values():
+        yield registration.candidate
+    for family in target.eligible_families:
+        vector = family == _VEC
+        rows = (1, 2, 4, 8) if vector else (4, 8, 16, 32, 64)
+        for bm, bn, bk, split in product(rows, (8, 16, 32, 64, 128), (32, 64), (1, 2, 4, 8)):
+            yield ScheduleCandidate(ContractionSchedule(
+                family, bm, bn, bk, split, 4, stage_b="reg" if vector else "sram"))
+
+
+def _envelope_point(spec, target, roofline, candidates, receipts, split_overlay, strict_ulp, expand):
+    strict = is_strict_ulp(spec, strict_ulp=strict_ulp)
+    digest = spec.digest()
+    traffic = roofline.traffic_bytes(spec.m)
+    roof = roofline.latency_ms(spec.m)
+    if not all(isfinite(v) and v > 0 for v in (traffic, roof)):
+        raise ValueError("the envelope requires positive finite traffic and roof latency")
+    registrations = {}
+    for r in target.registered_implementations:
+        if r.target_name == target.name and r.spec_digest == digest:
+            key = r.candidate.schedule_id
+            if key in registrations and registrations[key] != r:
+                raise ValueError("conflicting implementation registrations")
+            registrations[key] = r
+
+    pool = {}
+    rejected = {}
+    for c in candidates:
+        key = c.schedule_id
+        previous = pool.get(key)
+        if previous and previous.compiler_report:
+            if c.compiler_report and c.compiler_report != previous.compiler_report:
+                rejected[key] = "conflicting compiler reports"
+            continue
+        pool[key] = c
+    if expand:
+        for c in _expanded_candidates(target, registrations):
+            pool.setdefault(c.schedule_id, c)
+
+    request_id, _ = build_cache_key(
+        spec, target, strict_ulp=strict, split_overlay=split_overlay,
+        atom_digest=_search_digest(c.atom_digest for c in candidates),
+        pipeline_digest=_search_digest(pipeline_digest(c.pipeline_plan) if c.pipeline_plan else ""
+                                       for c in candidates))
+    measured = {}
+    for receipt in receipts:
+        key = receipt.schedule_id
+        if key not in pool:
+            continue
+        if receipt.request_id and receipt.request_id != request_id:
+            raise ValueError("timing receipt request mismatch")
+        if receipt.status != "ok":
+            rejected[key] = receipt.reason or receipt.status
+            continue
+        if not receipt.median_ns:
+            rejected[key] = "zero latency"
+            continue
+        if receipt.family != pool[key].schedule.family:
+            rejected[key] = "timing receipt family mismatch"
+            continue
+        if key in measured and measured[key] != receipt:
+            raise ValueError("ambiguous timing receipts")
+        measured[key] = receipt
+
+    estimates = {}
+    for key, c in pool.items():
+        if key in rejected:
+            continue
+        registration = registrations.get(key)
+        receipt = measured.get(key)
+        reports = {report for report in (
+            c.compiler_report, registration.candidate.compiler_report if registration else None,
+            receipt.compiler_report if receipt else None) if report is not None}
+        if len(reports) > 1:
+            rejected[key] = "conflicting compiler reports"
+            continue
+        if reports:
+            c = replace(c, compiler_report=reports.pop())
+        try:
+            spec.validate_schedule(c.schedule, arch=target.arch,
+                                   atom_mnk=registration.atom_mnk if registration else None)
+        except ValueError as exc:
+            rejected[key] = str(exc)
+            continue
+        estimate = _estimate(spec, c, target, strict, digest, registered=registration,
+                             split_overlay=split_overlay, working_set_bytes=traffic)
+        if estimate.feasible:
+            estimates[key] = estimate
+        else:
+            rejected[key] = estimate.reject_reason
+    if not estimates:
+        raise ValueError(f"no feasible schedule at batch {spec.m}: {sorted(set(rejected.values()))}")
+
+    def rank(e):
+        receipt = measured.get(e.schedule_id)
+        return (receipt is None, receipt.median_ns / 1000 if receipt else e.total_us,
+                spec.workspace_bytes(e.schedule), e.schedule_id)
+
+    winner, *fallbacks = sorted(estimates.values(), key=rank)
+    s = winner.schedule
+    registration = registrations.get(winner.schedule_id)
+    sync = "none"
+    if s.split_k > 1:
+        sync = "ltw_slab" if split_overlay and not split_overlay.two_stage else "two_stage"
+    knobs = StructuralKnobs(
+        registration.atom_tag if registration else winner.candidate.atom_digest or s.family.value,
+        s.family.value, s.bm, s.bn, s.bk, s.split_k, s.waves_tg, s.transpose_mn,
+        s.hoist_zero_point, s.cache_policy, sync, s.coissue_mode.value,
+        registration.coissue_overlap_frac if registration else 0.)
+    return BatchEnvelopePoint(spec.m, winner, tuple(fallbacks), tuple(sorted(rejected.items())),
+                              measured.get(winner.schedule_id), traffic, roof, spec.workspace_bytes(s), knobs)
+
+
+def evaluate_pareto_envelope(
+    specs: Iterable[ContractionSpec] | dict[int, ContractionSpec],
+    target: TargetResourceDescriptor, *, roofline: RooflineParams,
+    candidates_by_batch: dict[int, Iterable[ScheduleCandidate]] | None = None,
+    receipts_by_batch: dict[int, Iterable[TimingReceipt]] | None = None,
+    split_overlay: SplitCostOverlay | None = None, strict_ulp: bool | None = None,
+    sku_id: str = "",
+) -> ParetoEnvelopeReport:
+    """Choose each batch independently, then expand each anomalous endpoint once."""
+    sku_id = sku_id or target.name
+    if split_overlay:
+        split_overlay.validate_sku(sku_id)
+    pairs = specs.items() if isinstance(specs, dict) else ((s.m, s) for s in specs)
+    sweep = {}
+    for batch, spec in pairs:
+        if type(batch) is not int or batch != spec.m or batch in sweep:
+            raise ValueError("expected unique batch sizes matching spec.m")
+        sweep[batch] = spec
+    if len(sweep) < 2:
+        raise ValueError("at least two batches required")
+    candidates = {b: tuple(cs) for b, cs in (candidates_by_batch or {}).items()}
+    receipts = {b: tuple(rs) for b, rs in (receipts_by_batch or {}).items()}
+
+    def choose(b, expand):
+        if b not in candidates:
+            candidates[b] = tuple(enumerate_default_candidates(sweep[b], target))
+        return _envelope_point(sweep[b], target, roofline, candidates[b], receipts.get(b, ()),
+                               split_overlay, strict_ulp, expand)
+
+    points = {b: choose(b, False) for b in sorted(sweep)}
+    retried = set()
+    while True:
+        report = detect_pareto_kinks(
+            (ParetoPoint(p.batch, p.latency_ms, p.eff_bw_gbs, roof_latency_ms=p.roof_latency_ms,
+                         label=sku_id) for p in points.values()), roofline=roofline, policy="envelope")
+        pending = set(report.flagged_batches) - retried
+        if not pending:
+            break
+        for b in sorted(pending):
+            retry = choose(b, True)
+            if retry.latency_ms <= points[b].latency_ms:
+                points[b] = retry
+        retried.update(pending)
+
+    workload = _digest(dict(specs=[sweep[b].digest() for b in points], roofline=asdict(roofline)))
+    record = Wave49KinkRecord(sku_id, workload, report, tuple((b, p.knobs) for b, p in points.items()),
+                              tuple((f.batch, 1000 * max(0., f.delta_ms or 0.)) for f in report.findings))
+    return ParetoEnvelopeReport(tuple(points.values()), report, not report.flagged_batches,
+                                record, tuple(sorted(retried)))

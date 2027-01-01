@@ -131,10 +131,12 @@ def test_large_tile_delegate(backend):
         schedule = replace(VECTOR, bm=bm)
         matrix = replace(schedule, family=MMA)
         cost = cs.estimate_schedule_cost(spec, schedule, profile)
-        other = cs.estimate_schedule_cost(spec, matrix, profile)
-        assert cost.feasible and cost.total_us == other.total_us and cost.lds_bytes == other.lds_bytes
+        assert not cost.feasible and "REG_VEC" in cost.reject_reason
+        with pytest.raises(ValueError, match="REG_VEC"):
+            dispatch(spec, schedule, arch=profile.arch)
+        assert cs.estimate_schedule_cost(spec, matrix, profile).feasible
         result = cs.autotune_contraction(spec, profile, cache=cs.MicroAutotuneCache(),
-                                         candidates=[cs.ScheduleCandidate(schedule)], timer_fn=lambda e: 10)
+                                         candidates=[cs.ScheduleCandidate(matrix)], timer_fn=lambda e: 10)
         assert result.winner_receipt.family == MMA
         route = dispatch(spec, result.winner.schedule, arch=profile.arch)
         assert route == dispatch(spec, matrix, arch=profile.arch)

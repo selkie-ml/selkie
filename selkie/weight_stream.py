@@ -14,6 +14,7 @@ _DTYPES = {
     "U4": "u1", "U8": "u1", "I8": "i1", "U16": "<u2", "U32": "<u4",
     "F8_E4M3": "u1", "FP8": "u1", "BF16": "<u2", "F16": "<f2",
     "F32": "<f4", "I32": "<i4", "I64": "<i8",
+    "F8_E4M3FN": "u1", "F8_E8M0": "u1",
 }
 
 
@@ -123,6 +124,7 @@ class WeightStream:
         self.entries = {}
         self.peak_buffer_bytes = self.total_bytes_read = 0
         self.shard_stats = []
+        self.shard_headers = {}
         digest = sha256()
         if files is not None:
             digest.update(json.dumps(files, sort_keys=True, separators=(",", ":")).encode())
@@ -139,6 +141,9 @@ class WeightStream:
                     raise ValueError("invalid safetensors header length")
                 raw = f.read(size)
             self.shard_stats.append((name, stat.st_size, stat.st_mtime_ns))
+            shard_digest = sha256(prefix)
+            shard_digest.update(raw)
+            self.shard_headers[name] = shard_digest.hexdigest()
             digest.update(prefix)
             digest.update(raw)
             for entry in _entries(shard, size, raw, stat.st_size):
@@ -151,17 +156,28 @@ class WeightStream:
             raise ValueError("missing indexed tensor")
         self.header_sha256 = digest.hexdigest()
 
-    def stream_tensor_chunks(self, entry_or_name, *, chunk_bytes=4 << 20, alignment=256):
+    def stream_tensor_chunks(self, entry_or_name, *, chunk_bytes=4 << 20, alignment=256,
+                             dontneed: bool = True):
         entry = self.entries[entry_or_name] if isinstance(entry_or_name, str) else entry_or_name
         if entry != self.entries[entry.name]:
             raise ValueError("foreign tensor entry")
-        for offset, part, last in stream_tensor_chunks(entry, chunk_bytes=chunk_bytes, alignment=alignment):
+        for offset, part, last in stream_tensor_chunks(entry, chunk_bytes=chunk_bytes,
+                                                       alignment=alignment, dontneed=dontneed):
             self.peak_buffer_bytes = max(self.peak_buffer_bytes, part.nbytes)
             self.total_bytes_read += part.nbytes
             yield offset, part, last
 
 
-def stream_tensor_chunks(entry, *, chunk_bytes=4 << 20, alignment=256):
+def madvise_dontneed(mm, offset: int, length: int) -> None:
+    if length > 0 and hasattr(mm, "madvise") and hasattr(mmap, "MADV_DONTNEED"):
+        page = offset - offset % mmap.PAGESIZE
+        try:
+            mm.madvise(mmap.MADV_DONTNEED, page, offset + length - page)
+        except (OSError, ValueError):
+            pass
+
+
+def stream_tensor_chunks(entry, *, chunk_bytes=4 << 20, alignment=256, dontneed: bool = True):
     """Stream one TensorEntry. Use WeightStream.stream_tensor_chunks for names."""
     if type(chunk_bytes) is not int or not 64 <= chunk_bytes <= 64 << 20:
         raise ValueError("chunk size must be between 64 bytes and 64 MiB")
@@ -174,12 +190,8 @@ def stream_tensor_chunks(entry, *, chunk_bytes=4 << 20, alignment=256):
             length = min(chunk_bytes, entry.nbytes - offset)
             pos = start + offset
             buf[:length] = np.frombuffer(mm, np.uint8, length, pos)
-            if hasattr(mm, "madvise") and hasattr(mmap, "MADV_DONTNEED"):
-                page = pos - pos % mmap.PAGESIZE
-                try:
-                    mm.madvise(mmap.MADV_DONTNEED, page, pos + length - page)
-                except (OSError, ValueError):
-                    pass
+            if dontneed:
+                madvise_dontneed(mm, pos, length)
             yield offset, buf[:length], offset + length == entry.nbytes
 
 

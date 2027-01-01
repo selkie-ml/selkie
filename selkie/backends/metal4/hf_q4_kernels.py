@@ -11,6 +11,7 @@ FLAG_CAPTURE_LOGITS = 1
 FLAG_SKIP_HEAD = 2
 MAX_PREFILL_CHUNK = 1024
 DECODE_BUCKETS = ((1, 32), (4, 8), (16, 4), (32, 4), (64, 4))
+DENSE_NAX_BUCKETS = ((1, 32), (2, 8), (4, 8), (16, 4), (32, 4), (64, 4))
 MAX_BATCH = DECODE_BUCKETS[-1][0]
 BURST_SEED = struct.Struct("<10I88x")
 BURST_STATE = struct.Struct("<4I112x")
@@ -23,12 +24,20 @@ def burst_flash_splits(positions, k, capacity):
     return (min(capacity, max(positions) + k) + 255) // 256
 
 
-def decode_buckets(batch):
+def is_aligned_dense_nax(config, use_nax) -> bool:
+    """Whether dense decode uses the measured Apple10 width-32 / SK4 schedule."""
+    return (bool(use_nax) and config is not None and config.model_type == "qwen3"
+            and config.hidden_size % 1024 == 0 and config.hidden_size <= 4096
+            and config.hidden_size % 64 == config.q_dim % 256 == config.intermediate_size % 256 == 0)
+
+
+def decode_buckets(batch, *, config=None, use_nax=False):
     """Include the smallest bucket covering batch, even for partial capacities."""
-    for width, splits in DECODE_BUCKETS:
-        yield width, splits
+    buckets = DENSE_NAX_BUCKETS if is_aligned_dense_nax(config, use_nax) else DECODE_BUCKETS
+    for i, (width, _) in enumerate(buckets):
         if batch <= width:
-            break
+            return buckets[:i+1]
+    return buckets
 
 
 @lru_cache(maxsize=32)
@@ -790,14 +799,17 @@ _NAX_HEADER = """
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
-struct Q4WeightTiles {
-    alignas(16) bfloat ws[2*64*64];
+template <uint Width> struct Q4WeightTilesFor {
+    alignas(16) bfloat ws[2*64*Width];
 };
+using Q4WeightTiles = Q4WeightTilesFor<64>;
 static_assert(sizeof(Q4WeightTiles) == 16384);
+static_assert(sizeof(Q4WeightTilesFor<32>) == 8192);
 """
 
 _NAX_PRIME = """
-        constexpr uint PACKETS = SG/2, WORDS = 8/PACKETS;
+        constexpr uint THREADS = SG*32, PACKETS = THREADS/WIDTH, WORDS = 8/PACKETS;
+        static_assert(PACKETS*WIDTH == THREADS && sizeof(*words) == WORDS*sizeof(uint));
         ulong group = ulong(col0+plane*N+tid/PACKETS)*(K/64) + k_start/64;
         auto next_packet = words[group*PACKETS+tid%PACKETS];
         ushort next_scale = scales[group], next_bias = biases[group];
@@ -823,35 +835,36 @@ _NAX_Q4 = """
 """ + _NAX_UNPACK
 _NAX_DENSE = """
             #pragma unroll
-            for (uint i = tid; i < 64*16; i += SG*32)
+            for (uint i = tid; i < WIDTH*16; i += SG*32)
                 w4[i] = as_type<bfloat4>(words[ulong(col0+i/16)*(K/4)+k0/4+i%16]);
 """
 _NAX_BODY = """
     static_assert(sizeof(t) <= 24576);
     static_assert(K%64 == 0 && N%64 == 0);
-    uint col0 = tg.x*64, live = min(M, rows-row);
-    constexpr auto desc = matmul2d_descriptor(M, 64, 64, false, true, false,
+    uint col0 = tg.x*WIDTH, live = min(M, rows-row);
+    constexpr auto desc = matmul2d_descriptor(M, WIDTH, 64, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<SG>> op;
     threadgroup bfloat *ws = t.ws;
     auto xs = const_cast<device bfloat*>(
         reinterpret_cast<device const bfloat*>(x) + ulong(row)*K);
     using MatX = decltype(tensor(xs, dextents<int,2>{64,int(live)}, array<int,2>{1,K}));
-    using MatW = decltype(tensor(ws, dextents<int,2>{64,64}, array<int,2>{1,64}));
+    using MatW = decltype(tensor(ws, dextents<int,2>{64,int(WIDTH)}, array<int,2>{1,64}));
+    using Acc = decltype(op.template get_destination_cooperative_tensor<MatX,MatW,float>());
     @SAVED
     for (uint plane = tg.z/SK; plane < tg.z/SK+PLANES; ++plane) {
         @PRIME
-        auto acc = op.template get_destination_cooperative_tensor<MatX,MatW,float>();
+        Acc acc;
         #pragma unroll
         for (int j = 0; j < acc.get_capacity(); ++j)
             if (acc.is_valid_element(j)) acc[j] = 0.f;
         for (uint k0 = k_start; k0 < k_end; k0 += 64) {
-            auto tile = ws + ((k0/64)&1)*4096;
+            auto tile = ws + ((k0/64)&1)*(64*WIDTH);
             auto w4 = reinterpret_cast<threadgroup bfloat4 *>(tile);
             @WEIGHTS
             threadgroup_barrier(mem_flags::mem_threadgroup);
             auto lx = tensor(xs+k0, dextents<int,2>{64,int(live)}, array<int,2>{1,K});
-            auto rw = tensor(tile, dextents<int,2>{64,64}, array<int,2>{1,64});
+            auto rw = tensor(tile, dextents<int,2>{64,int(WIDTH)}, array<int,2>{1,64});
             op.run(lx, rw, acc);
         }
         @EPILOGUE
@@ -908,14 +921,20 @@ _NAX_REDUCE = """
 """
 
 
-def _nax_projection(kind, k, n, quantized, split_k=1, *, rows=16, fused_residual=False):
+def _nax_simdgroups(rows, width):
+    return 4 if rows == 64 or width == 32 else 8
+
+
+def _nax_projection(kind, k, n, quantized, split_k=1, *, rows=16, width=64,
+                    fused_residual=False):
     gate, head = kind == "gate_up", kind == "lm_head"
     barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);"
     planes = 2 if gate and split_k == 1 else 1
     prefix = f"""
     constexpr uint K = {k}, N = {n}, PLANES = {planes}, SK = {split_k}, M = {rows};
-    constexpr uint SG = {4 if rows == 64 else 8};
-    threadgroup Q4WeightTiles t;
+    constexpr uint SG = {_nax_simdgroups(rows, width)};
+    constexpr uint WIDTH = {width};
+    threadgroup Q4WeightTilesFor<WIDTH> t;
     uint k_start = SK > 1 ? (tg.z % SK) * (K / SK) : 0u;
     uint k_end = SK > 1 ? k_start + (K / SK) : K;
 """
@@ -927,11 +946,10 @@ def _nax_projection(kind, k, n, quantized, split_k=1, *, rows=16, fused_residual
                  "lm_head": _NAX_HEAD, "router": "y[dst] = v;"}.get(kind, residual)
     # An odd number of K groups can end and restart on the same buffer.
     sync = barrier if planes == 2 and k % 128 else ""
-    saved = "auto saved = op.template get_destination_cooperative_tensor<MatX,MatW,float>();"
     body = (_NAX_BODY.replace("@PRIME", _NAX_PRIME if quantized else "")
             .replace("@EPILOGUE", _NAX_HEAD_STAGE if head else "")
             .replace("@WEIGHTS", _NAX_Q4 if quantized else _NAX_DENSE)
-            .replace("@SAVED", saved if (planes == 2 and rows < 64) else "")
+            .replace("@SAVED", "Acc saved;" if planes == 2 and rows < 64 else "")
             .replace("@STORE", store).replace("@SYNC", sync))
     return prefix + body + (_NAX_REDUCE if head else "")
 
@@ -1299,7 +1317,7 @@ def _panel_width(kind, tile, k, n, use_nax=False, quantized=True):
         return 64
     if tile == 1:
         return 16 if kind == "lm_head" else 8 if kind == "gate_up" or n > 6144 else 4
-    if tile == 4:
+    if tile in (2, 4):
         return 16 if kind == "lm_head" else 8
     return 4
 
@@ -1314,6 +1332,7 @@ class _Program:
     def __init__(self, c, batch, capacity, chunk, use_nax=False, *, bursts=False, moe_dispatch="auto",
                  grouped_min_rows=None):
         self.use_nax = use_nax
+        self.dense_nax = is_aligned_dense_nax(c, use_nax)
         self.bursts, self.moe_dispatch = bursts, moe_dispatch
         self.grouped_min_rows = grouped_min_rows
         self.c = c
@@ -1373,7 +1392,7 @@ class _Program:
                                wipe_on_exit=bool(storage)))
 
     def decodes(self):
-        return list(decode_buckets(self.batch))
+        return decode_buckets(self.batch, config=self.c, use_nax=self.use_nax)
 
     @property
     def flash(self):
@@ -1441,6 +1460,7 @@ kernel void {name}(
 
     def project(self, kind, key, src, dst, k, n, quantized=True, *, norm=None):
         head, gate = kind == "lm_head", kind == "gate_up"
+        dense_decode = self.dense_nax and not self.prefill
         tile = 1 if head and self.prefill else self.tile
         wide = self.prefill and not head and k % 64 == n % 64 == 0
         panel = _panel_width(kind, tile, k, n, self.use_nax, quantized)
@@ -1449,20 +1469,38 @@ kernel void {name}(
         if wide:
             panel = 64
             tile = 128 if nax and self.rows >= 128 else 64
+        elif dense_decode and tile == 2:
+            # SIMT M4 bounds its loads and stores by the live row count.
+            tile = 4
+        elif dense_decode and nax:
+            # Live M5 Ultra cold-DRAM policy: W=32 SG=4 at B<=16 (body), W=64 SG=8 at B=32, W=64 SG=4 at B=64.
+            if self.rows <= 16:
+                panel = 64 if head else 32
+                tile = 16
+            else:
+                tile = 32 if self.rows == 32 else 64
         elif nax:
-            # B=4 and B=16 share a descriptor. Larger buckets use one
-            # full-width row tile, including the vocabulary projection.
             tile = max(16, tile)
         else:
             tile = min(tile, 16)
         groups = 1 if head and self.prefill else (self.rows + tile - 1)//tile
         split_k = 1
         if (nax or simd) and not self.prefill and not head and k % 256 == 0:
-            split_k = 2 if gate else 4
-        fuse_gate = gate and split_k == 1 and (tile == 1 or nax or simd)
+            if dense_decode and gate and self.rows <= 16:
+                split_k = 4
+            else:
+                split_k = 2 if gate else 4
+        fuse_gate = gate and split_k == 1 and (tile == 1 or dense_decode or nax or simd)
         planes = 2 if gate and not fuse_gate else 1
         reduce = split_k > 1 or planes == 2
-        packet = "uint" if simd or k % 32 else "uint2" if nax and tile != 64 else "uint4"
+        if nax:
+            sg = _nax_simdgroups(tile, panel)
+            # Each thread owns one packet of the eight Q4 words per column.
+            packets = sg*32//panel
+            packet = f"uint{8//packets}"
+        else:
+            sg = 8 if wide else 4
+            packet = "uint" if simd or k % 32 else "uint4"
         args = [("x", "ushort4", src)] + self.matrix(key, quantized, packet)
         if head:
             args.extend([("logits", "*float", "logits"), ("candidates", "*uint2", "candidates")])
@@ -1471,9 +1509,12 @@ kernel void {name}(
         else:
             args.append(("y", "*ushort4" if simd else "*ushort", dst))
         prefix = f"hf_{kind}_"
-        name = prefix + ("wide_nax" if wide and nax else "wide_simd" if wide else "m16_simd" if simd
-                         else f"m{tile}_nax" if nax and tile > 16
-                         else f"sk{split_k}_nax" if split_k > 1 else "nax" if nax else f"m{tile}")
+        if dense_decode and nax and panel == 32:
+            name = prefix + f"w32_sk{split_k}_nax"
+        else:
+            name = prefix + ("wide_nax" if wide and nax else "wide_simd" if wide else "m16_simd" if simd
+                             else f"m{tile}_nax" if nax and tile > 16
+                             else f"sk{split_k}_nax" if split_k > 1 else "nax" if nax else f"m{tile}")
         body = ""
         if name not in self.kernels:
             fused_residual = self.row_norm and self.c.model_type != "qwen3_moe"
@@ -1481,14 +1522,14 @@ kernel void {name}(
                 body = _simd_projection(kind, k, n, tile, fused_residual, split_k)
             elif nax:
                 body = _nax_projection(kind, k, n, quantized, split_k,
-                                       rows=tile, fused_residual=fused_residual and self.prefill)
+                                       rows=tile, width=panel,
+                                       fused_residual=fused_residual and self.prefill)
             else:
                 body = _projection(kind, k, n, tile, quantized, panel//4, fuse_gate=fuse_gate)
         # M=1 is shared with prefill (c.seq_len is always one on decode).
         row = "c.seq_len-1" if head and tile == 1 else f"tg.y*{tile}"
         panels = (n+panel-1)//panel
-        threads = (128 if tile == 64 else 256) if nax else (256 if wide else 128)
-        self.emit(name, (panels, groups, planes*split_k), threads,
+        self.emit(name, (panels, groups, planes*split_k), sg*32,
                   args, body, row, head=head, tiled=tile > 1 and not self.prefill)
         if reduce:
             sid, offset = self.locations["nax_sk"]
@@ -1581,7 +1622,7 @@ kernel void {name}(
         self.rows, self.prefill, self.tile = rows, prefill, 16 if prefill else rows
         c = self.c
         aligned = c.hidden_size % 1024 == 0 and c.hidden_size <= 4096
-        nax_dec = self.use_nax and not prefill and rows > 1 and c.hidden_size % 64 == 0
+        nax_dec = self.use_nax and not prefill and rows >= 4 and c.hidden_size % 64 == 0
         self.row_norm = (
             (prefill and aligned and c.q_dim % 64 == c.intermediate_size % 64 == 0)
             or (nax_dec and aligned and c.q_dim % 256 == c.intermediate_size % 256 == 0)

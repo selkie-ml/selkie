@@ -255,8 +255,8 @@ def numpy_schedule(ids, experts):
     return order, tiles
 
 
-def byte_counts(c, vocab):
-    """Top-k compulsory matrix bytes per token and resident model bytes before episode scratch."""
+def byte_counts(c, vocab, *, batch=1, positions=None, expert_counts=None):
+    """Model step traffic. The two-argument API retains its matrix-only receipt."""
     d = c.width
     attn = sum(n*k for _, n, k in _attention(c))
     # Attention includes one byte of zero metadata per output/group. Experts
@@ -264,12 +264,35 @@ def byte_counts(c, vocab):
     common = attn//2 + 3*attn//128 + 2*d*c.moe_experts
     expert = 3*d*c.moe_ffn
     expert = expert//2 + 2*expert//128
-    active = c.layers*(common + c.moe_top_k*expert) + 2*d*vocab
+    head = 2*d*vocab
     dense = sum(2*math.prod(shape) for name, shape in c.shapes.items()
                 if name.endswith((".weight", ".bias")) and not name.endswith("mlp.gate.weight"))
     total = c.layers*(common + c.moe_experts*expert) + dense
-    return dict(is_moe=True, num_experts=c.moe_experts, num_experts_per_tok=c.moe_top_k,
-                router_readbacks=0, active_bytes_per_step=active, total_weight_bytes=total)
+    e, k = c.moe_experts, c.moe_top_k
+    info = dict(is_moe=True, num_experts=e, num_experts_per_tok=k,
+                router_readbacks=0, total_weight_bytes=total)
+    if batch == 1 and positions is None and expert_counts is None:
+        return dict(info, active_bytes_per_step=c.layers*(common+k*expert)+head)
+    if positions is None:
+        positions = (0,)*batch
+    if batch < 1 or len(positions) != batch or any(
+            not isinstance(p, (int, np.integer)) or p < 0 for p in positions):
+        raise ValueError("expected one nonnegative position per sequence")
+    expected = float(e) if k == e else -e*math.expm1(batch*math.log1p(-k/e))
+    if expert_counts is None:
+        mode, active = "expected_unique", c.layers*expected
+    else:
+        if len(expert_counts) != c.layers or any(
+                not isinstance(u, (int, np.integer)) or not k <= u <= min(e, batch*k) for u in expert_counts):
+            raise ValueError("expected one feasible unique expert count per layer")
+        mode, active = "exact_traced", sum(map(int, expert_counts))
+    shared = c.layers*common
+    routed = expert*active
+    kv = 4*c.layers*c.kv_heads*c.head_dim*sum(int(p)+1 for p in positions)
+    step = shared+routed+head+kv
+    return dict(info, routing_mode=mode, expected_active_experts=expected,
+                common_bytes=shared, expert_bytes=routed, lm_head_bytes=head, kv_bytes=kv,
+                total_bytes=step, active_bytes_per_step=step)
 
 
 def attention_splits(batch, kv_heads, capacity):

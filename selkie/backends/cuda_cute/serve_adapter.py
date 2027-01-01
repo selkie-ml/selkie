@@ -111,13 +111,16 @@ _generation = ContextVar("cuda_generation", default=None)
 
 
 class _CudaEngine(LogitsEngine):
-    def __init__(self, tokenizer, model_path, driver, decoder, weights, resources, **options):
+    def __init__(self, tokenizer, model_path, driver, decoder, weights, resources,
+                 *, attn_splits_override=None, **options):
         super().__init__(tokenizer, model_path, backend="cuda_cute", **options)
         self._driver = driver
         self._decoder = decoder
         self._weights = weights
+        self._attn_splits_override = dict(attn_splits_override or {})
         self._resources = resources.pop_all()
         self._episodes: set[native.Episode] = set()
+        self._prefix_arenas = set()
         self._closed = False
         self._resources_closed = False
 
@@ -134,8 +137,19 @@ class _CudaEngine(LogitsEngine):
                 yield first
                 yield from events
 
+    def prefix_arena(self, **options):
+        from .pure_prefix import PrefixArena
+        with self._driver.lock:
+            if self._closed:
+                raise RuntimeError("CUDA engine is closed")
+            options.setdefault("max_prefix_len", self.info.max_model_len)
+            arena = PrefixArena(self._driver, self._decoder, self._weights, self.info.vocab_size, **options)
+            self._prefix_arenas.add(arena)
+            return arena
+
     @contextmanager
-    def episode(self, prompt_len: int, capacity: int, *, batch_size=None, **options):
+    def episode(self, prompt_len: int, capacity: int, *, batch_size=None, prefix_spec=None,
+                prefix_arena=None, **options):
         with self._driver.lock:
             if self._closed:
                 raise RuntimeError("CUDA engine is closed")
@@ -143,8 +157,16 @@ class _CudaEngine(LogitsEngine):
                 raise ValueError("invalid KV cache range")
             self._driver.bind()
             args = (self._driver, self._decoder, self._weights, capacity, prompt_len, self.info.vocab_size)
-            session = (native.Episode(*args, **options) if batch_size is None else
-                       native.BatchEpisode(*args, batch_size, **options))
+            options.setdefault("attn_splits_override", self._attn_splits_override)
+            if prefix_spec is not None:
+                from .pure_prefix import PrefixEpisode
+                if prefix_arena is None:
+                    raise ValueError("prefix_spec requires prefix_arena")
+                session = PrefixEpisode(self._driver, self._decoder, self._weights, self.info.vocab_size,
+                                        prefix_arena, prefix_spec, **options)
+            else:
+                session = (native.Episode(*args, **options) if batch_size is None else
+                           native.BatchEpisode(*args, batch_size, **options))
             self._episodes.add(session)
         try:
             yield session
@@ -195,6 +217,9 @@ class _CudaEngine(LogitsEngine):
                 raise errors[0]
             if self._episodes:
                 raise RuntimeError("CUDA episodes still open")
+            for arena in tuple(self._prefix_arenas):
+                arena.close()
+                self._prefix_arenas.discard(arena)
 
             self._driver.bind()
             try:
@@ -205,7 +230,7 @@ class _CudaEngine(LogitsEngine):
 
 
 def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
-                        served_model_name=None, tokenizer=None, kernel_profile=None):
+                        served_model_name=None, tokenizer=None, kernel_profile=None, attn_splits_override=None):
     if kernel_profile is not None:
         pure_decode.profile_config(kernel_profile)
     checks = BackendChecks("cuda_cute", "CUDA")
@@ -218,9 +243,6 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
         with checks.require("device unavailable", "libcuda.so.1 and an NVIDIA GPU with a working CUDA driver",
                             "Run `nvidia-smi` and check the NVIDIA driver and GPU access in Linux or WSL2."):
             driver = native.Driver(resources)
-            # AWQ repacking compiles the module before driver.prepare().
-            driver.kernel_profile = kernel_profile or pure_decode.device_profile(
-                driver.compute_major, driver.compute_minor)
         checks.detected += f", sm_{driver.compute_major}{driver.compute_minor}"
         config = checks.config(path, object_pairs_hook=_unique)
         with checks.require(
@@ -250,6 +272,8 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
             quant == "q4_g64" or (quant == "awq" and dtype == "bfloat16")))
         if bf16 and driver.compute_major < 8:
             raise checks.error("cannot use BF16", "a GPU with BF16 support", "Use --quant fp16.")
+        # AWQ repacking compiles the module before driver.prepare().
+        driver.kernel_profile = native.select_kernel_profile(driver, decoder, bf16, kernel_profile)
         if tokenizer is None:
             tokenizer = checks.tokenizer(path)
         checks.vocabulary(tokenizer, config["vocab_size"])
@@ -261,4 +285,5 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
                             "Check CUDA_HOME, toolkit headers and GPU architecture support."):
             driver.prepare(decoder, bf16)
         return _CudaEngine(tokenizer, model_path, driver, decoder, weights, resources, quant=quant,
+                           attn_splits_override=attn_splits_override,
                            max_model_len=max_model_len, served_model_name=served_model_name)
