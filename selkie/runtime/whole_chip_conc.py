@@ -10,6 +10,9 @@ from enum import Enum
 from math import ceil, floor, inf, isfinite
 from typing import TYPE_CHECKING, Iterable, Literal, Sequence
 
+from ..representation_contracts import TranslationHierarchy
+from .w69b_translation_model import TranslationDemand, price_translation, unique_pages
+
 if TYPE_CHECKING:
     from ..hw_knowledge import HardwareKnowledge
 
@@ -32,11 +35,15 @@ class EngineProfile:
     has_core_partitioning: bool = False
     slip_units: float = 10.0
     staging_cap_bytes: int = 0
+    translation: TranslationHierarchy | None = None
+    cache_bytes: int = 0
+    cache_bw_gbs: float = 0.
 
     def __post_init__(self):
         if (not self.engine_id or self.unit_cap < 1 or not 0 < self.port_bw_gbs < inf
                 or any(v < 0 or not isfinite(v) for v in (self.lat_sens_sigma, self.req_weight_theta,
-                                                          self.slip_units, self.staging_cap_bytes))):
+                                                          self.slip_units, self.staging_cap_bytes,
+                                                          self.cache_bytes, self.cache_bw_gbs))):
             raise ValueError("invalid engine profile")
 
 
@@ -54,6 +61,7 @@ class WorkloadDemand:
     cohort_key: str = ""
     is_primary_sla: bool = False
     max_stretch: float = 1.15
+    memory_demand: TranslationDemand | None = None
 
     def __post_init__(self):
         if (self.solo_ms <= 0 or self.threads_or_tgs < 1 or not self.max_stretch >= 1
@@ -76,6 +84,11 @@ class JointServiceRate:
     reason: str
     n_chunks_a: int
     n_chunks_b: int
+    s_cache_a: float = 1.
+    s_cache_b: float = 1.
+    s_walker_a: float = 1.
+    s_walker_b: float = 1.
+    cliff_guarded: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,10 +109,12 @@ class WholeChipFabric:
     handoff_spatial_us: float = 0.0
     handoff_timeslice_us: float = 25.0
     requires_explicit_staging: bool = False
+    translation_enabled: bool = False
+    walker_headroom_gamma: float = .9
 
     def __post_init__(self):
         if (not self.engines or len({e.engine_id for e in self.engines}) != len(self.engines)
-                or not 0 < self.chip_bw_gbs < inf
+                or not 0 < self.chip_bw_gbs < inf or not 0 < self.walker_headroom_gamma <= 1
                 or any(not 0 <= t < inf for t in (self.handoff_spatial_us, self.handoff_timeslice_us))):
             raise ValueError("invalid fabric or duplicate engine ID")
 
@@ -109,6 +124,7 @@ def fabric_from_hardware_knowledge(
     gpu_port_bw_gbs: float | None = None, gpu_units: int | None = None,
     has_core_partitioning: bool = False, handoff_spatial_us: float = 0.0,
     handoff_timeslice_us: float = 25.0,
+    translation: TranslationHierarchy | None = None, translation_enabled: bool = False,
 ) -> WholeChipFabric:
     """The primary engine keeps the ID 'gpu' even on a single matrix unit."""
     bw = hw.memory.main_level().read_gbs
@@ -117,9 +133,13 @@ def fabric_from_hardware_knowledge(
     scratch = hw.memory.scratchpad()
     cap = (scratch.alloc_cap_bytes or scratch.full_hit_bytes) if scratch else 0
     kind = EngineClass.MXU_SINGLE if staged and units == 1 else EngineClass.SIMT_GPU
+    cache = hw.memory.outer_cache()
     primary = EngineProfile("gpu", kind, units, bw if gpu_port_bw_gbs is None else gpu_port_bw_gbs,
-                            1., 1., has_core_partitioning, staging_cap_bytes=cap)
-    return WholeChipFabric(bw, (primary, *extra_engines), handoff_spatial_us, handoff_timeslice_us, staged)
+                            1., 1., has_core_partitioning, staging_cap_bytes=cap, translation=translation,
+                            cache_bytes=cache.full_hit_bytes if cache else 0,
+                            cache_bw_gbs=cache.read_gbs if cache else 0.)
+    return WholeChipFabric(bw, (primary, *extra_engines), handoff_spatial_us, handoff_timeslice_us,
+                           staged, translation_enabled)
 
 
 def attach_aux_engines(fabric: WholeChipFabric, cpu_bw_gbs: float = 0., cpu_units: int = 0,
@@ -186,34 +206,113 @@ def _dram_stretch(engines: Sequence[EngineProfile], injected: list[float], bw: f
     return [1. + s * hi if b else 1. for b, s in zip(injected, sigma)]
 
 
-def _service(fabric: WholeChipFabric, jobs: Sequence[WorkloadDemand]) -> tuple[list[float], list[float], str]:
+def max_bg_units_for_walker_headroom(capacity, primary, admitted, bg_per_unit, *, gamma=.9):
+    """All four arguments are simultaneous service demands (walks/ns × ns)."""
+    if min(capacity, primary, admitted) < 0 or bg_per_unit <= 0 or not 0 < gamma <= 1:
+        raise ValueError("invalid walker headroom")
+    return floor(max(0., gamma*capacity-primary-admitted)/bg_per_unit)
+
+
+def _memory_costs(fabric, jobs, engines):
+    """Price known participants by original job index, including solo guards."""
+    hier = [e.translation for e in engines]
+    demands = [j.memory_demand for j in jobs]
+    known = [i for i, (h, d) in enumerate(zip(hier, demands)) if h is not None and d is not None]
+    solo, joint, walkers, caches = {}, {}, {}, {}
+    for i in known:
+        e, h, d = engines[i], hier[i], demands[i]
+
+        def group(attr):
+            name = getattr(h, attr)
+            return [j for j in known if i == j or (name is not None and name == getattr(hier[j], attr))]
+
+        caches[i] = group("cache_domain")
+        walkers[i] = group("walker_domain")
+        params = dict(cache_bytes=e.cache_bytes or h.l2_bytes or 0, cache_gbs=e.cache_bw_gbs,
+                      dram_read_gbs=fabric.chip_bw_gbs, dram_write_gbs=fabric.chip_bw_gbs)
+        solo[i] = price_translation(h, (d,), **params)
+        peers = [(hier[j], demands[j]) for j in caches[i] if j != i]
+        walker_peers = [(hier[j], demands[j]) for j in walkers[i] if j not in caches[i]]
+        pages = unique_pages([demands[j] for j in group("tlb_domain")])
+        joint[i] = price_translation(h, (d,), cache_peers=peers, walker_peers=walker_peers,
+                                     shared_tlb_pages=pages, **params)
+    return solo, joint, walkers, caches
+
+
+def _service(fabric: WholeChipFabric, jobs: Sequence[WorkloadDemand], *, admission=False):
     profiles = {e.engine_id: e for e in fabric.engines}
     engines = [profiles[d.engine_id] for d in jobs]
     cores = [0.] * len(jobs)
+    dram = [1.] * len(jobs)
+    memory, walker = dram.copy(), dram.copy()
+
+    def result(reason="", rates=None):
+        return (rates if rates is not None else [0.] * len(jobs), cores, dram, memory, walker, reason)
+
     if fabric.requires_explicit_staging and sum(d.staging_bytes for d in jobs) > fabric.engines[0].staging_cap_bytes:
-        return cores, [1.] * len(jobs), "staging capacity exceeded"
+        return result("staging capacity exceeded")
     for engine in set(engines):
         ids = [i for i, e in enumerate(engines) if e == engine]
         for i, rate in zip(ids, _core_rates(engine, [jobs[i] for i in ids])):
             cores[i] = rate
     if not all(cores):
-        return cores, [1.] * len(jobs), "infeasible unit reservations"
+        return result("infeasible unit reservations")
     injected = [r * d.dram_gbs for r, d in zip(cores, jobs)]
-    stretch = _dram_stretch(engines, injected, fabric.chip_bw_gbs)
+    if fabric.translation_enabled:
+        solo, joint, walkers, caches = _memory_costs(fabric, jobs, engines)
+        duration = [d.solo_ms*1e6 for d in jobs]
+        for i, cost in joint.items():
+            s = solo[i]
+            limit = cost.safe_max_concurrency
+            if limit is not None:
+                level = sum(jobs[j].memory_demand.concurrency for j in walkers[i]
+                            if jobs[j].memory_demand.axis == jobs[i].memory_demand.axis)
+                if level > limit:
+                    return result(f"walker cliff exceeds safe concurrency {limit}")
+            injected[i] += cores[i]*max(0., cost.dram_bytes-s.dram_bytes)/duration[i]
+            if s.unqueued_ns:
+                memory[i] = max(1., cost.unqueued_ns/s.unqueued_ns)
+    dram = _dram_stretch(engines, injected, fabric.chip_bw_gbs)
     for engine in set(engines):
         ids = [i for i, e in enumerate(engines) if e == engine]
         port = _dram_stretch([engines[i] for i in ids], [injected[i] for i in ids], engine.port_bw_gbs)
         for i, s in zip(ids, port):
-            stretch[i] = max(stretch[i], s)
-    return cores, stretch, ""
+            dram[i] = max(dram[i], s)
+    rates = [c/max(s, m) for c, s, m in zip(cores, dram, memory)]
+    if not fabric.translation_enabled:
+        return result(rates=rates)
+
+    offered = {i: c.walks*c.walk_service_ns/duration[i] for i, c in joint.items()}
+    port = {i: c.cache_port_bytes/duration[i] for i, c in joint.items()}
+    final = rates.copy()
+    for i in joint:
+        wg, cg = walkers[i], caches[i]
+        capacity = min((joint[j].walker_capacity for j in wg if joint[j].walker_capacity),
+                       default=None)
+        bw = min((engines[j].cache_bw_gbs for j in cg if engines[j].cache_bw_gbs), default=None)
+        if capacity and offered[i]:
+            if admission and i == len(jobs)-1 and len(wg) > 1:
+                units = jobs[i].memory_demand.concurrency
+                allowed = max_bg_units_for_walker_headroom(
+                    capacity, offered[0] if 0 in wg else 0.,
+                    sum(offered[j] for j in wg if j not in (0, i)), offered[i]/units,
+                    gamma=fabric.walker_headroom_gamma)
+                if units > allowed:
+                    return result(f"walker headroom permits {allowed} background units")
+            walker[i] = max(1., sum(rates[j]*offered[j] for j in wg)/capacity)
+        port_scale = 1.
+        if bw and port[i] and max(solo[j].cache_port_bytes/duration[j] for j in cg) <= bw:
+            port_scale = max(1., sum(rates[j]*port[j] for j in cg)/bw)
+        memory[i] *= port_scale
+        final[i] /= max(port_scale, walker[i])
+    return result(rates=final)
 
 
 def predict_n_engine_rates(fabric: WholeChipFabric, demands: Sequence[WorkloadDemand]) -> tuple[float, ...]:
     """Instantaneous service fractions in input order."""
     if not demands:
         return ()
-    cores, stretch, blocked = _service(fabric, demands)
-    return (0.,) * len(demands) if blocked else tuple(c / s for c, s in zip(cores, stretch))
+    return tuple(_service(fabric, demands)[0])
 
 
 def _chunks(d: WorkloadDemand, work: float) -> tuple[int, float]:
@@ -233,13 +332,13 @@ def predict_joint_rates(fabric: WholeChipFabric, a: WorkloadDemand, b: WorkloadD
     return _joint_rates(fabric, a, b, _solo_scale(fabric, a), _solo_scale(fabric, b))
 
 
-def _joint_rates(fabric, a, b, scale_a, scale_b):
-    (cx, cy), (sa, sb), reason = _service(fabric, (a, b))
+def _joint_rates(fabric, a, b, scale_a, scale_b, *, admission=False):
+    (x, y), (cx, cy), (sa, sb), cache, walker, reason = _service(fabric, (a, b), admission=admission)
     hs, ht = fabric.handoff_spatial_us / 1000, fabric.handoff_timeslice_us / 1000
     solo_a, solo_b = a.solo_ms * scale_a, b.solo_ms * scale_b
     if reason:
-        return JointServiceRate(0., 0., cx, cy, sa, sb, solo_a + solo_b + ht, 0., False, reason, 0, 0)
-    x, y = cx / sa, cy / sb
+        return JointServiceRate(0., 0., cx, cy, sa, sb, solo_a + solo_b + ht, 0., False, reason,
+                                0, 0, *cache, *walker, reason.startswith("walker cliff"))
     overlap = min(a.solo_ms / x if x else inf, b.solo_ms / y if y else inf)
     tail_a = max(0., a.solo_ms - x * overlap) * scale_a
     tail_b = max(0., b.solo_ms - y * overlap) * scale_b
@@ -258,15 +357,20 @@ def _joint_rates(fabric, a, b, scale_a, scale_b):
              for d, tail in ((a, tail_a), (b, tail_b))):
         reason = "primary stretch limit exceeded"
     return JointServiceRate(x, y, cx, cy, sa, sb, union, overlap, not reason,
-                            reason or "profitable overlap", na, nb)
+                            reason or "profitable overlap", na, nb, *cache, *walker)
 
 
 def decide_whole_chip_schedule(fabric: WholeChipFabric, a: WorkloadDemand, b: WorkloadDemand, *,
                                mergeable: bool = False, merged_solo_ms: float | None = None) -> WholeChipDecision:
     scale_a, scale_b = _solo_scale(fabric, a), _solo_scale(fabric, b)
-    rates = _joint_rates(fabric, a, b, scale_a, scale_b)
+    rates = _joint_rates(fabric, a, b, scale_a, scale_b, admission=True)
     solo_a, solo_b = a.solo_ms * scale_a, b.solo_ms * scale_b
     serial = solo_a + solo_b + fabric.handoff_timeslice_us / 1000
+    if rates.cliff_guarded and not isfinite(serial):
+        return WholeChipDecision("reject", rates, (), rates.reason, inf, serial, 1.)
+    if fabric.translation_enabled and merged_solo_ms is None and (
+            a.memory_demand != b.memory_demand or rates.cliff_guarded):
+        mergeable = False
     if mergeable and (a.shares_cold_weights or b.shares_cold_weights):
         merged = max(solo_a, solo_b) if merged_solo_ms is None else merged_solo_ms
         if merged_solo_ms is not None and not 0 < merged < inf:
@@ -327,11 +431,15 @@ def admit_bg_engines(fabric: WholeChipFabric, primary: WorkloadDemand, bg_candid
     union = serial = primary.solo_ms * scales[0]
     hs, ht = fabric.handoff_spatial_us / 1000, fabric.handoff_timeslice_us / 1000
     exclusive = {e.engine_id for e in fabric.engines if e.unit_cap == 1}
+    rejection = "no safe overlap"
     for bg in bg_candidates:
         if bg.engine_id in exclusive and any(d.engine_id == bg.engine_id for d in jobs):
             continue
         trial = [*jobs, bg]
-        if not all(predict_n_engine_rates(fabric, trial)):
+        trial_rates, *_, reason = _service(fabric, trial, admission=True)
+        if not all(trial_rates):
+            if reason.startswith("walker"):
+                rejection = reason
             continue
         finish, cost, work, primary_work, overlap = _completion_with_overlap(fabric, trial)
         scale = _solo_scale(fabric, bg)
@@ -354,7 +462,7 @@ def admit_bg_engines(fabric: WholeChipFabric, primary: WorkloadDemand, bg_candid
         else:
             jobs, union, serial, scales = trial, cost, sequential, trial_scales
     if len(jobs) == 1:
-        return WholeChipDecision("reject", None, (), "no safe overlap", union, serial, 1.)
+        return WholeChipDecision("reject", None, (), rejection, union, serial, 1.)
     return WholeChipDecision("spatial", predict_n_engine_rates(fabric, jobs), tuple(d.engine_id for d in jobs[1:]),
                              "within primary stretch limit", union, serial, serial / union)
 

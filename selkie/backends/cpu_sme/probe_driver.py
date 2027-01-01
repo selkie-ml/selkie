@@ -20,6 +20,9 @@ import numpy as np
 
 from selkie.target import DeviceKey, ProbeMeasurement, TargetProfile
 from selkie.counters import timing_quality
+from selkie.runtime.w69b_cache import (
+    cache_geometry_detailed, parse_darwin_cache_sysctl, parse_linux_cache_sysfs,
+)
 from .cpu58_ops import pack_q4_nk
 from .runner import CpuSmeRunner
 
@@ -193,27 +196,12 @@ def detect_isa(info, last=None):
 
 def cache_geometry():
     """Only report levels exposed by the OS. Sizes are per sharing domain."""
+    detail = cache_geometry_detailed()
     sizes = {}
-    if platform.system() == "Darwin":
-        import ctypes
-        for level, name in enumerate(("l1dcachesize", "l2cachesize", "l3cachesize"), 1):
-            for prefix in ("hw.perflevel0.", "hw."):
-                value = ctypes.c_uint64()
-                length = ctypes.c_size_t(8)
-                if not ctypes.CDLL(None).sysctlbyname((prefix + name).encode(), ctypes.byref(value),
-                                                       ctypes.byref(length), None, 0) and value.value:
-                    sizes[level] = value.value
-                    break
-    else:
-        for path in Path("/sys/devices/system/cpu/cpu0/cache").glob("index*"):
-            try:
-                if (path / "type").read_text().strip() == "Instruction":
-                    continue
-                size = (path / "size").read_text().strip().upper()
-                level = int((path / "level").read_text())
-                sizes[level] = int(size.rstrip("KM")) * {"K": 1024, "M": 1 << 20}.get(size[-1:], 1)
-            except (OSError, ValueError):
-                continue
+    for key, size in detail.items():
+        level = key.removeprefix("l").removesuffix("_bytes").removesuffix("d")
+        if level.isdecimal():
+            sizes[int(level)] = size
     return sizes
 
 

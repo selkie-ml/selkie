@@ -1,5 +1,28 @@
 #include "cpu58_plans.h"
 
+#ifdef SELKIE_CPU58_PLANS
+#include "w69b_stream.h"
+namespace selkie::cpu58 {
+int run_kv_strided(const uint8_t* src, size_t bytes, const Layout69& l,
+                   const size_t* ids, size_t count, uint8_t* dst, size_t space, bool nt) {
+    // K and V form independent padded planes. Validate the entire descriptor
+    // and every index before either output plane is touched.
+    if (!l.blocks || !l.ks || !l.vs || l.page < 16 ||
+        l.ks != align_up(l.k,l.page) || l.vs != align_up(l.v,l.page) ||
+        uintptr_t(src)%l.page || l.blocks > bytes/l.ks || l.offset != l.blocks*l.ks ||
+        l.blocks > (bytes-l.offset)/l.vs || l.k > SIZE_MAX-l.v ||
+        count > space/(l.k+l.v)) return -1;
+    for (size_t i=0; i<count; ++i) if (ids[i] >= l.blocks) return -1;
+    for (size_t i=0; i<count; ++i) {
+        copy69(dst+i*l.k, kv_block_ptr(src,ids[i],l.ks,0), l.k, nt);
+        copy69(dst+count*l.k+i*l.v, kv_block_ptr(src,ids[i],l.vs,l.offset), l.v, nt);
+    }
+    publish69(nt);
+    return 0;
+}
+} // namespace selkie::cpu58
+#endif
+
 namespace selkie::cpu58 {
 int size_kv(const CpuCall& c, PlanHeader58& h) noexcept {
     const auto [t, d, p, l, ahead] = h.p;
