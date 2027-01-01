@@ -87,7 +87,7 @@ The compiler weighs the cost of moving data against the cost of recomputing it. 
   <img src="site/assets/charts/bench_multiplatform_kernels.png" alt="Cross-silicon kernel, quantization, and automatic fusion gains on AMD MI300X, NVIDIA B300 MIG, and Ada L4" width="840">
 </p>
 
-See the [benchmark data](site/data/benchmarks.json) and [interactive comparisons](https://selkie-ml.org/benchmarks.html) for hardware, precision and workload details.
+See the [benchmark data](site/data/benchmarks.json), [interactive comparisons](https://selkie-ml.org/benchmarks.html) and [hardware notes](docs/HARDWARE_NOTES.md) for hardware, precision and workload details.
 
 ## Plugins (`selkie.plugins`)
 
