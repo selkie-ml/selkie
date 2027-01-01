@@ -13,7 +13,7 @@ import mmap
 
 import numpy as np
 
-from . import pure_decode
+from . import pure_decode, tcgen05_w4a16
 
 
 def config_options(config, quant):
@@ -424,34 +424,42 @@ def workspace(ep, sizes, b4_mode):
     fast = 2*ep.batch_size*c.moe_top_k*(c.width+c.moe_ffn)
     ref = 4*min(64, ep.prompt_len)*c.moe_top_k*(c.width+c.moe_ffn)
     sizes["moe_scratch"] = max(sizes.pop("expanded"), fast, ref)
-    if ep.fast_path and ep.awq_mode == "mma" and ep.profile.direct_mma:
+    tc = getattr(ep, "use_tcgen05", False)
+    if tc or (ep.fast_path and ep.awq_mode == "mma" and ep.profile.direct_mma):
         # Never retain a second attention layout across episodes. On an L4
         # with 6 GiB of KV, stage one layer in the same scratch instead.
-        layer = sum(n*k//2 for _, n, k in _attention(c))
+        layer = sum(sum(_attention_sizes(n, k, tc).values()) for _, n, k in _attention(c))
         free = ep.driver.memory()[0] if hasattr(ep.driver, "memory") else float("inf")
         if sum(sizes.values()) + layer*c.layers + (128 << 20) <= free:
-            sizes["attention_mma"] = layer*c.layers
+            sizes["attention_tc" if tc else "attention_mma"] = layer*c.layers
         else:
             sizes["moe_scratch"] = max(sizes["moe_scratch"], layer)
+
+
+def _attention_sizes(n, k, tc):
+    return tcgen05_w4a16.tensor_sizes(n, k) if tc else {"w_mma": n*k//2}
 
 
 def prepare_attention(ep):
     if ep.prompt_len > 1:
         ep.buf["expanded"] = ep.buf["moe_scratch"]
-    if not (ep.fast_path and ep.awq_mode == "mma" and ep.profile.direct_mma):
+    tc = getattr(ep, "use_tcgen05", False)
+    if not tc and not (ep.fast_path and ep.awq_mode == "mma" and ep.profile.direct_mma):
         return
     ep.weights = ep.weights.copy()
-    cache = ep.buf.get("attention_mma")
+    cache = ep.buf.get("attention_tc" if tc else "attention_mma")
+    repack = _repack_attention_tc if tc else _repack_attention
     ptr = cache
     for i in range(ep.cfg.layers):
         if not cache:
             ptr = ep.buf["moe_scratch"]
         for proj, n, k in _attention(ep.cfg):
             key = f"model.layers.{i}.self_attn.{proj}_proj."
-            ep.weights[key+"w_mma"] = ptr
-            ptr += n*k//2
+            for suffix, size in _attention_sizes(n, k, tc).items():
+                ep.weights[key+suffix] = ptr
+                ptr += size
         if cache:
-            _repack_attention(ep, i)
+            repack(ep, i)
     if cache:
         ep.driver.sync()
 
@@ -459,6 +467,17 @@ def prepare_attention(ep):
 def stage_attention(ep, i):
     if "attention_mma" not in ep.buf:
         _repack_attention(ep, i)
+
+
+def stage_attention_tc(ep, i):
+    if "attention_tc" not in ep.buf:
+        _repack_attention_tc(ep, i)
+
+
+def _repack_attention_tc(ep, i):
+    for proj, n, k in _attention(ep.cfg):
+        key = f"model.layers.{i}.self_attn.{proj}_proj."
+        tcgen05_w4a16.repack(ep.driver, ep.weights, key, n, k)
 
 
 def _repack_attention(ep, i):
