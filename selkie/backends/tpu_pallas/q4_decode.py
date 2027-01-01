@@ -13,6 +13,8 @@ from jax import lax
 from ...lower.tpu_schedule import packed_panel_rows as packed_panel_rows
 from .kernels.flash_attn_fp8_kv import (
     DEFAULT_FAST_KV_DTYPE as DEFAULT_FAST_KV_DTYPE, FAST_KV_DTYPES, PIPELINED_DECODE,
+    INT4_KV_DTYPE, PackedInt4KvCache, _RingVmemError, _validate_int4_cache, _validate_ring_options,
+    append_kv_int4_g64, dequantize_kv_int4_g64,
     _block_width, _validate_num_splits, dequantize_kv, encode_kv, flash_attn_fp8_kv, flash_attn_fp8_kv_decode,
     probability_gain, quantize_query, resolve_kv_dtype,
 )
@@ -64,9 +66,15 @@ class DecodeSpec:
         expert = 4*(q4_packed_panel_rows(d, group_size)*2*f + q4_packed_panel_rows(f, group_size)*d)
         dense = sum(4*n*rows(k) for n, k in self.projections)
         fixed = dense + 2*d*e + 4*sum(self.norm_widths)
-        quantized = fp8 or (kv_dtype is not None and resolve_kv_dtype(kv_dtype) in FAST_KV_DTYPES)
-        kv = 2*batch*self.kv_heads*context*self.head_dim*(1 if quantized else 2)
-        scales = 2*batch*self.kv_heads*4 if quantized else 0
+        if kv_dtype == INT4_KV_DTYPE:
+            if type(context) is not int or context < 1 or context % 8 or self.head_dim % 64:
+                raise ValueError("int4_g64 requires context divisible by 8 and head_dim divisible by 64")
+            kv = 2*batch*self.kv_heads*(context//8)*self.head_dim*4
+            scales = 2*batch*self.kv_heads*(self.head_dim//64)*context*2
+        else:
+            quantized = fp8 or (kv_dtype is not None and resolve_kv_dtype(kv_dtype) in FAST_KV_DTYPES)
+            kv = 2*batch*self.kv_heads*context*self.head_dim*(1 if quantized else 2)
+            scales = 2*batch*self.kv_heads*4 if quantized else 0
         return dict(weight_bytes=self.layers*(fixed + expert*e), fixed_bytes_per_layer=fixed,
                     expert_panel_bytes=expert if e else 0, kv_bytes_per_layer=kv,
                     kv_bytes_total=self.layers*kv, kv_scale_bytes=self.layers*scales,
@@ -127,25 +135,70 @@ def recommended_tile_k(k_dim: int, *, group_size: int = 128, arch: str = "v6e", 
     raise ValueError("no aligned Q4 tile fits the VMEM budget")
 
 
+def recommended_tile_n(n_dim: int, *, batch: int = 64, arch: str = "v6e", group_size: int = 128,
+                       dma_slots: int = 4, tile_k: int | None = None,
+                       vmem_limit_bytes: int = 48 << 20) -> int:
+    """Pick an aligned N tile, reserving half of VMEM for the rest of the stream."""
+    if (type(n_dim) is not int or n_dim <= 0 or type(batch) is not int or not 1 <= batch <= 64
+            or arch not in ("v6e", "v5e") or type(group_size) is not int or group_size not in (64, 128, 256)
+            or type(dma_slots) is not int or not 2 <= dma_slots <= 6
+            or tile_k is not None and (type(tile_k) is not int or tile_k <= 0 or tile_k % 128 or tile_k % group_size)
+            or type(vmem_limit_bytes) is not int or vmem_limit_bytes <= 0):
+        raise ValueError("invalid Q4 tile dimensions, batch, architecture or VMEM budget")
+    rows = q4_packed_panel_rows(tile_k or max(group_size, 256), group_size)
+    candidates = (1024, 512, 256, 128)
+    if arch == "v6e" and batch >= 32:
+        candidates = (2048, *candidates)
+    for tn in candidates:
+        if n_dim % tn == 0 and dma_slots * rows * tn * 4 <= vmem_limit_bytes // 2:
+            return tn
+    raise ValueError("no aligned Q4 tile fits the VMEM budget")
+
+
+def recommended_decode_backend(context: int, *, batch: int = 64, arch: str = "v6e",
+                               kv_dtype: str = "e5m2", batch_ring: bool = True) -> str:
+    """Select attention for a layer-major bank with per-head or packed scales."""
+    if type(context) is not int or context <= 0:
+        raise ValueError("context must be a positive integer")
+    if type(batch) is not int or not 1 <= batch <= 64:
+        raise ValueError("expected 1..64 decode rows")
+    if arch not in ("v6e", "v5e") or type(batch_ring) is not bool:
+        raise ValueError("expected v6e or v5e and a boolean batch_ring")
+    if kv_dtype == INT4_KV_DTYPE:
+        if arch != "v6e":
+            raise ValueError("int4_g64 requires v6e")
+        return "v6e_batch_ring_decode" if batch_ring and context % 1024 == 0 else "xla_dequant_ref"
+    if resolve_kv_dtype(kv_dtype) not in FAST_KV_DTYPES:
+        raise ValueError("expected a one-byte KV dtype or int4_g64")
+    if context >= 2048:
+        if not batch_ring:
+            return "xla_folded_pmask_chunked"
+        if arch == "v6e":
+            return "v6e_batch_ring_decode"
+    return "xla_folded_pmask"
+
+
 def recommended_fuse_post_qkv() -> str:
     """Keep split writes until XProf confirms faster inplace updates without full-cache copies."""
     return "split"
 
 
 def recommended_decode_config(batch: int, *, kv_dtype: str = "e5m2", group_size: int = 128,
-                              layout: str = "byte_pair", parity_ok: bool = True) -> DecodeConfig:
-    """Phase B candidate for one-byte caches. Choose before packing the banks.
+                              layout: str = "byte_pair", parity_ok: bool = True,
+                              context: int | None = None, arch: str = "v6e",
+                              batch_ring: bool = True) -> DecodeConfig:
+    """Choose before packing the banks. Unknown context keeps the short-context policy.
 
     A failed parity gate or unsupported group selects the conservative G64
     factored path for the requested packing layout and cache format.
     """
     mode = recommended_dense_q4_mode(batch, layout=layout)
-    if resolve_kv_dtype(kv_dtype) not in FAST_KV_DTYPES:
-        raise ValueError("expected a one-byte KV dtype")
+    backend = recommended_decode_backend(1 if context is None else context, batch=batch, arch=arch,
+                                         kv_dtype=kv_dtype, batch_ring=batch_ring)
     if not parity_ok or type(group_size) is not int or group_size not in (64, 128, 256):
-        return DecodeConfig(recommended_dense_q4_mode(1, layout=layout), "xla_folded_pmask",
-                            64, kv_dtype, 512, None)
-    return DecodeConfig(mode, "xla_folded_pmask", group_size, kv_dtype, 512, None)
+        mode, group_size = recommended_dense_q4_mode(1, layout=layout), 64
+        backend = "xla_dequant_ref" if kv_dtype == INT4_KV_DTYPE else "xla_folded_pmask"
+    return DecodeConfig(mode, backend, group_size, kv_dtype, 512, None)
 
 
 class DecodeWeights(NamedTuple):
@@ -182,8 +235,14 @@ def rope_token(x, pos, spec, qk, *, interleaved=False):
     return rotate(q, 0).reshape(b, kv, -1, d), jnp.stack((rotate(k, 1), v.reshape(b, kv, d)))
 
 
-def append_kv(cache, layer, pos, pair, scales=None, *, block_size=None):
+def append_kv(cache, layer, pos, pair, scales=None, *, block_size=None, fwht_b64: bool = False):
     """Use calibrated scales for the current block. Never requantize prior tokens."""
+    if isinstance(cache, PackedInt4KvCache):
+        if scales is not None or block_size is not None:
+            raise ValueError("int4_g64 carries its own per-token scales")
+        return append_kv_int4_g64(cache, layer, pos, pair, fwht_b64=fwht_b64)
+    if fwht_b64:
+        raise ValueError("fwht_b64 requires int4_g64")
     if scales is not None:
         width = _block_width(scales[0], cache.shape[-4:], block_size)
         scale = lax.dynamic_index_in_dim(scales, pos // width, -2, keepdims=False)
@@ -194,19 +253,72 @@ def append_kv(cache, layer, pos, pair, scales=None, *, block_size=None):
     return lax.dynamic_update_slice(cache, token, (layer, 0, 0, 0, pos, 0))
 
 
+def _validate_batch_ring(backend, batch_ring):
+    if type(batch_ring) is not bool:
+        raise ValueError("batch_ring must be bool")
+    if backend == "v6e_batch_ring_decode" and not batch_ring:
+        raise ValueError("v6e_batch_ring_decode conflicts with batch_ring=False")
+
+
 def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
-                     tile_kv=512, layer_idx=None, block_size=None, num_splits: int | None = None):
-    """[B,KV,G,D] GQA with a shared scalar position and inclusive causal prefix."""
+                     tile_kv=512, layer_idx=None, block_size=None, num_splits: int | None = None,
+                     fwht_b64: bool = False, fp8_dot: bool | None = None,
+                     v_mask: str | bool = "auto", batch_ring: bool = True):
+    """[B,KV,G,D] GQA with a shared scalar position and inclusive causal prefix.
+
+    Auto uses the ring for aligned INT4 or long per-head one-byte banks
+    when the buffers fit in VMEM.
+    Native FP8 dots require explicit opt-in. Only pass v_mask=False when
+    unused V slots are finite. Packed scales always get a causal mask.
+    """
     _validate_num_splits(num_splits)
+    _validate_ring_options(fp8_dot, v_mask)
+    _validate_batch_ring(backend, batch_ring)
+    auto = backend == "auto"
     b, h, g, d = q.shape
-    length = kv.shape[-2]
+    packed = isinstance(kv, PackedInt4KvCache)
+    if fwht_b64 and not packed:
+        raise ValueError("fwht_b64 requires int4_g64")
+    if packed:
+        _validate_int4_cache(kv)
+        if scales is not None or block_size is not None or fp8_dot:
+            raise ValueError("int4_g64 carries its own per-token scales and does not support fp8_dot")
+        if (layer_idx is None or isinstance(layer_idx, int) and not 0 <= layer_idx < len(kv.codes)
+                or kv.codes.shape[2:4] != (b, h) or kv.codes.shape[-1] != d):
+            raise ValueError("invalid int4_g64 layer_idx or query shape")
+        length = kv.codes.shape[-2]*8
+        if auto:
+            backend = recommended_decode_backend(length, batch=b, kv_dtype=INT4_KV_DTYPE, batch_ring=batch_ring)
+        if backend not in ("xla", "xla_dequant_ref", "v6e_batch_ring_decode"):
+            raise ValueError("int4_g64 requires v6e_batch_ring_decode or xla_dequant_ref")
+    else:
+        length = kv.shape[-2]
+        if fp8_dot and kv.dtype not in (jnp.float8_e5m2, jnp.float8_e4m3fn):
+            raise ValueError("native FP8 dots require FP8 KV")
+        if auto:
+            backend = "xla"
+            if scales is not None and kv.dtype in FAST_KV_DTYPES:
+                backend = recommended_decode_backend(length, batch=b, kv_dtype=kv.dtype, batch_ring=batch_ring)
+                if backend == "v6e_batch_ring_decode" and (layer_idx is None or scales.shape[-2] != 1):
+                    backend = "xla_folded_pmask"
     if backend in ("pallas_decode", "pallas_decode_fp8_dot", *PIPELINED_DECODE):
         k, v = (kv, None) if layer_idx is not None else kv
         ks, vs = (None, None) if scales is None else scales
-        return flash_attn_fp8_kv_decode(
-            q, k, v, pos, k_scale=ks, v_scale=vs, layer_idx=layer_idx, tile_kv=tile_kv,
-            backend=backend if backend in PIPELINED_DECODE else "pallas_decode", num_splits=num_splits,
-            fp8_dot=backend.endswith("fp8_dot"), interpret=interpret, block_size=block_size).reshape(b, -1)
+        try:
+            return flash_attn_fp8_kv_decode(
+                q, k, v, pos, k_scale=ks, v_scale=vs, layer_idx=layer_idx, tile_kv=tile_kv,
+                backend=backend if backend in PIPELINED_DECODE else "pallas_decode", num_splits=num_splits,
+                fp8_dot=True if backend.endswith("fp8_dot") else fp8_dot, v_mask=v_mask, fwht_b64=fwht_b64,
+                interpret=interpret, block_size=block_size).reshape(b, -1)
+        except _RingVmemError:
+            if not auto:
+                raise
+            backend = "xla_dequant_ref" if packed else "xla_folded_pmask_chunked"
+    if packed:
+        # Slice only the active layer before expanding the reference bank.
+        layer = jax.tree.map(lambda a: lax.dynamic_slice_in_dim(a, layer_idx, 1), kv)
+        kv = dequantize_kv_int4_g64(layer, fwht_b64=fwht_b64)[0]
+        layer_idx, backend = None, "xla_dequant_ref"
     folded_chunk = backend == "xla_folded_pmask_chunked"
     if layer_idx is not None and not folded_chunk:
         kv = kv[layer_idx]
@@ -275,6 +387,10 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
         if native:
             logits = logits * unit
         if blocks > 1:
+            if not complete:
+                live_blocks = (jnp.arange(blocks, dtype=jnp.int32) * width <= pos)[None, None, :, None]
+                ks = jnp.where(live_blocks, ks, 0.)
+                vs = jnp.where(live_blocks, vs, 0.)
             logits = (logits.reshape(b, h, g, blocks, width) * ks[:, :, None]).reshape(logits.shape)
         if backend == "xla_bf16_scores":
             logits = logits.astype(bf)
@@ -390,8 +506,9 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                 symmetric_zero_bias: bool = False, vmem_resident: bool = False,
                 fuse_o_residual_norm: bool = False, group_size: int = 64, num_splits: int | None = None,
                 two_stage_moe: bool = False, moe_workers: int = 4,
-                expert_dma_slots: int | None = None):
-    """Build a stack over layer-major banks, with one carried [L,2,B,KV,S,D] cache.
+                expert_dma_slots: int | None = None, fwht_b64: bool = False,
+                fp8_dot: bool | None = None, v_mask: str | bool = "auto", batch_ring: bool = True):
+    """Build a stack carrying a layer-major array or PackedInt4KvCache.
 
     The optional trace returns per-layer residuals and selected expert IDs for
     accuracy and active-panel traffic accounting outside the timed execution.
@@ -401,12 +518,16 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
     fused stream. QKV may use a different tn from O and the FFN.
     fuse_post_qkv=True selects split KV writes. "inplace" instead updates
     aligned cache tiles through a Pallas input/output alias.
+    Packed INT4 uses split token output for either fused mode. Its scales
+    travel with the cache, so pass None for the external scales argument.
     For MoE, fuse_o_residual_norm returns both streams from the O kernel.
     vmem_resident mixes routes in the coarse expert kernel. two_stage_moe
     stages BF16 routes and reduces them in FP32. The optional zero-bias
     certification applies to both dense and expert banks.
     """
     _validate_num_splits(num_splits)
+    _validate_ring_options(fp8_dot, v_mask)
+    _validate_batch_ring(backend, batch_ring)
     if two_stage_moe and (not spec.experts or vmem_resident):
         raise ValueError("two_stage_moe requires experts and vmem_resident=False")
     if type(moe_workers) is not int or moe_workers < 1:
@@ -428,18 +549,25 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
     def decode(x, weights, pos, scales, cache, *, first_layer=0):
         # For contexts larger than HBM, the caller may stage consecutive
         # cache segments and feed each residual to the next segment.
-        if cache.shape[0] > spec.layers or weights.projections[0].shape[0] != spec.layers:
+        packed = isinstance(cache, PackedInt4KvCache)
+        if packed:
+            _validate_int4_cache(cache)
+            if (scales is not None or block_size is not None or cache.codes.shape[2:4] != (len(x), spec.kv_heads)
+                    or cache.codes.shape[-1] != spec.head_dim):
+                raise ValueError("invalid int4_g64 cache shape or external scales")
+        elif (scales is None) != (cache.dtype == jnp.bfloat16):
+            raise ValueError("expected BF16 cache or scaled one-byte cache")
+        elif scales is not None and (cache.dtype not in FAST_KV_DTYPES
+                                     or scales.shape[:-2] != cache.shape[:-2] or scales.shape[-1] != 1):
+            raise ValueError("invalid scaled one-byte cache")
+        layers = len(cache.codes) if packed else len(cache)
+        if layers > spec.layers or weights.projections[0].shape[0] != spec.layers:
             raise ValueError("inconsistent layer count")
-        if isinstance(first_layer, int) and not 0 <= first_layer <= spec.layers - cache.shape[0]:
+        if isinstance(first_layer, int) and not 0 <= first_layer <= spec.layers - layers:
             raise ValueError("invalid cache segment")
         if spec.experts and (weights.experts is None or weights.experts.q4_layout != layout
                              or weights.experts.group_size != group_size):
             raise ValueError("expert panels do not match decode layout")
-        if (scales is None) != (cache.dtype == jnp.bfloat16):
-            raise ValueError("expected BF16 cache or scaled one-byte cache")
-        if scales is not None and (cache.dtype not in FAST_KV_DTYPES
-                                   or scales.shape[:-2] != cache.shape[:-2] or scales.shape[-1] != 1):
-            raise ValueError("invalid scaled one-byte cache")
 
         if fuse_mode:
             cos_sin = _rope_tables(jnp.asarray(pos), spec.head_dim, spec.theta, 1.)
@@ -467,16 +595,23 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                    stream(rms_norm(x, n1, spec.eps), banks[:1]))
             scale = None if scales is None else scales[local]
             if fuse_mode:
-                q, cache = post_qkv_rope_kv_write(
+                q, result = post_qkv_rope_kv_write(
                     qkv, pos, n_heads=spec.n_heads, kv_heads=spec.kv_heads, head_dim=spec.head_dim,
                     theta=spec.theta, eps=spec.eps, q_norm=qk[0] if spec.qk_norm else None,
                     k_norm=qk[1] if spec.qk_norm else None, interleaved=interleaved_rope,
-                    cache=cache, layer_idx=local, scales=scale, block_size=block_size,
-                    fuse_kv_write=fuse_mode, cos_sin=cos_sin, interpret=interpret)
+                    cache=None if packed else cache, layer_idx=local, scales=scale, block_size=block_size,
+                    kv_dtype=jnp.bfloat16 if packed else None, fuse_kv_write="split" if packed else fuse_mode,
+                    cos_sin=cos_sin, interpret=interpret)
+                if packed:
+                    pair = result
+                else:
+                    cache = result
             else:
                 q, pair = rope_token(qkv, pos, spec, qk, interleaved=interleaved_rope)
-                cache = append_kv(cache, local, pos, pair, scale, block_size=block_size)
+            if packed or not fuse_mode:
+                cache = append_kv(cache, local, pos, pair, scale, block_size=block_size, fwht_b64=fwht_b64)
             a = decode_attention(q, cache, pos, scale, backend=backend, interpret=interpret,
+                                 fwht_b64=fwht_b64, fp8_dot=fp8_dot, v_mask=v_mask, batch_ring=batch_ring,
                                  tile_kv=tile_kv, layer_idx=local, block_size=block_size, num_splits=num_splits)
             ids = None
             if not spec.experts and fuse == 3:
@@ -511,7 +646,7 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
             return layer(i, state, mode, fusion)
 
         result, history = lax.scan(step, (x.astype(jnp.float32), cache),
-                                   jnp.arange(cache.shape[0], dtype=jnp.int32))
+                                   jnp.arange(layers, dtype=jnp.int32))
         if trace == "routes":
             return (result[0], history), result[1]
         return (history, result[1]) if trace else result
@@ -533,9 +668,10 @@ def make_decode_burst(spec, mode, *, burst_steps: int = 1, return_history: bool 
     decode = make_decode(spec, mode, num_splits=num_splits, **kwargs)
 
     def burst(x, weights, pos, scales, cache, *, first_layer=0):
-        if cache.shape[-2] < burst_steps:
+        cache_len = cache.codes.shape[-2]*8 if isinstance(cache, PackedInt4KvCache) else cache.shape[-2]
+        if cache_len < burst_steps:
             raise ValueError("cache shorter than burst_steps")
-        if isinstance(pos, int) and not 0 <= pos <= cache.shape[-2] - burst_steps:
+        if isinstance(pos, int) and not 0 <= pos <= cache_len - burst_steps:
             raise ValueError("burst position outside cache")
         if burst_steps == 1 and not return_history:
             return decode(x, weights, pos, scales, cache, first_layer=first_layer)
