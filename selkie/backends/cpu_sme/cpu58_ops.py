@@ -486,6 +486,8 @@ class Bf16DictPlan(_Plan):
 
     def evaluate_gate(self, raw_fn, x_packed: np.ndarray, *, rounds: int = 9) -> bool:
         """Benchmark paired raw vs dictionary latency and record gate verdict."""
+        self.gate_passed = False
+        self.gate_metrics = {}
         if rounds < 1:
             raise ValueError("Expected at least one benchmark round")
         out = np.empty((1, self.params[0]), np.float32)
@@ -512,6 +514,10 @@ class Bf16DictPlan(_Plan):
             "p95_dict_ns": dict_p95,
         }
         return passed
+
+    def admitted(self, n, k, workers):
+        return (self.enforce_gate and self.gate_passed is True and self.params[:2] == (n, k)
+                and workers == self.host.requested and should_enable_dict(**self.gate_metrics))
 
     def run(self, x_packed: np.ndarray, out=None) -> np.ndarray:
         if self.enforce_gate and self.gate_passed is not True:

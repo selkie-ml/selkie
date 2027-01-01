@@ -21,6 +21,15 @@ class TpuKernelLaunch:
     weight_layouts: tuple[tuple[str, str], ...] = ()
     budget: int | None = None
     live_outputs: tuple[tuple[str, int], ...] = ()  # External SSA name and logical bytes.
+    dense_shape: tuple[int, int, int] | None = None  # Logical M, N, K for the DMA projection.
+
+    @property
+    def dma_slots(self):
+        return self.schedule.dma_slots
+
+    @property
+    def implementation_id(self):
+        return self.schedule.implementation_id
 
 
 @dataclass(frozen=True, slots=True)

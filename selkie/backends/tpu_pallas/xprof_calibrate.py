@@ -12,11 +12,16 @@ from pathlib import Path
 import numpy as np
 
 from ...learn_math import check_digest, fit_affine
+from ...lower import tpu_schedule
+from ...target import TPU_HARDWARE_PROFILES
 
 
 STOCK = dict(bw_read_gbs=1440., peak_mxu_tflops=852.4, tau_launch_us=200.)
 _INT8_RATIO = 1478. / STOCK["peak_mxu_tflops"]
 _DELTA = .12
+# Pass 16 v6e fenced tile-byte slopes reached 1,569 GB/s with four DMA slots.
+# Match Wave 67A physical_bounds_v2. This is a sanity envelope, not a port spec.
+DMA4_LIMIT_GBS = 1.10 * 1440.
 
 
 def canonical_family(family, group_id):
@@ -50,7 +55,10 @@ def counter_summaries(receipt, *, peak_hbm_gbs=STOCK["bw_read_gbs"]):
                 visit(item)
         elif isinstance(node, dict):
             if "sustained_dram_bw_gbs" in node and "op_count" in node:
-                found.append(dict(node))
+                summary = dict(node)
+                if "mxu_pct" in node:
+                    summary.setdefault("weighted_tensor_unit_pct", node["mxu_pct"])
+                found.append(summary)
             else:
                 for item in node.values():
                     visit(item)
@@ -72,7 +80,7 @@ def _predict(work, params):
     return params[2] + np.max(work / params[:2], axis=1)
 
 
-def _fit(rows, prior, ridge, delta, variants=()):
+def _fit(rows, prior, ridge, delta, variants=(), *, live_anchors=None, limits=None, terms=None):
     """Projected Huber IRLS on log(tau + max(bytes/bw, flops/peak)).
 
     Run from both sides of the roofline kink. Counter rates supply weak
@@ -81,15 +89,16 @@ def _fit(rows, prior, ridge, delta, variants=()):
     work = _work(rows)
     log_y = np.log([1000*r["dev_ms"] for r in rows])
     anchors = []
-    for r in rows:
+    for r in rows if live_anchors is None else live_anchors:
         for i, key in enumerate(("sustained_dram_bw_gbs", "weighted_tensor_unit_pct")):
             value = r.get(key)
             if value is not None and value > 0 and np.isfinite(value):
-                rate = value if i == 0 else STOCK["peak_mxu_tflops"] * value / 100
-                anchors.append((i, np.log(rate)))
-    axes = np.array([i for i, _ in anchors], dtype=int)
-    targets = np.array([v for _, v in anchors])
-    weights = np.r_[np.ones(len(rows)), np.full(len(anchors), .03)]
+                peak = STOCK["peak_mxu_tflops"] if live_anchors is None else prior[1]
+                rate = value if i == 0 else peak * value / 100
+                anchors.append((i, np.log(rate), .03 if live_anchors is None else r["weight"]))
+    axes = np.array([i for i, _, _ in anchors], dtype=int)
+    targets = np.array([v for _, v, _ in anchors])
+    weights = np.r_[np.ones(len(rows)), [w for _, _, w in anchors]]
     # One log multiplier per schedule, shrunk toward the family roofline.
     # Its log-time derivative is service / (launch + service), so samples
     # dominated by launch have little leverage on the inferred work rate.
@@ -100,15 +109,28 @@ def _fit(rows, prior, ridge, delta, variants=()):
         design -= 1. / len(variants)
     center = np.r_[np.log(prior), np.zeros(len(variants))]
     eye = np.eye(len(center))
-    lo, hi = np.log([.01, .001, .001]), np.log([1441.5, 852.4, 1e5])
+    if limits is None:
+        limits = (DMA4_LIMIT_GBS if all(r.get("dma_slots") == 4 for r in rows) else 1441.5, 852.4)
+    lo, hi = np.log([.01, .001, .001]), np.log([*limits, 1e5])
 
     def evaluate(z):
         bw, mxu, tau = np.exp(z[:3])
-        mem, dot = (work / (bw, mxu)).T * np.exp(design @ z[3:])
-        service = np.maximum(mem, dot)
+        factor = np.exp(design @ z[3:])
+        if terms is None:
+            mem, dot = (work / (bw, mxu)).T * factor
+            service = np.maximum(mem, dot)
+            db, dp = -mem*(mem >= dot), -dot*(dot > mem)
+        else:
+            # Derivatives of the deployed directional, partially overlapped cost.
+            read, fixed, ops, vmem, overlap, reduction = terms
+            mem, dot = read/bw + fixed, ops/mxu
+            compute = np.maximum(dot, vmem)
+            service = factor * (mem + compute - overlap*np.minimum(mem, compute) + reduction)
+            db = -factor * read/bw * (1 - overlap*(mem < compute))
+            dp = -factor * dot * (dot >= vmem) * (1 - overlap*(compute <= mem))
         pred = service + tau
         residual = np.r_[np.log(pred) - log_y, z[axes] - targets]
-        jac = np.stack((-mem*(mem >= dot), -dot*(dot > mem), np.full_like(dot, tau)), 1)
+        jac = np.stack((db, dp, np.full_like(dot, tau)), 1)
         jac = np.column_stack((jac, design * service[:, None]))
         jac = np.vstack((jac/pred[:, None], eye[axes]))
         clipped = np.minimum(np.abs(residual), delta)
@@ -169,6 +191,10 @@ def predict_us(row, overlay):
     """Apply a fitted overlay using only static candidate information."""
     name = canonical_family(row["family"], row.get("group_id", ""))
     family = overlay["families"].get(name, overlay["families"].get(row["family"]))
+    if "physical" in overlay:
+        schedule, workload = _live_candidate(row)
+        return tpu_schedule.score_tpu_schedule(schedule, profile=_V6E, calibration=overlay,
+                                               workload=workload)
     work = _work([row])
     if family is None:
         params = [overlay["global_rates"][k] for k in STOCK]
@@ -185,18 +211,18 @@ def predict_us(row, overlay):
     return prediction
 
 
-def _logo_metrics(obs, stock, cv, groups):
-    def metrics(pred):
+def _logo_metrics(obs, stock, cv, groups, *, choices=None):
+    def metrics(pred, selected=None):
         regrets = []
-        for ids in groups:
-            chosen = ids[np.argmin(pred[ids])]
+        for i, ids in enumerate(groups):
+            chosen = ids[np.argmin(pred[ids]) if selected is None else selected[i]]
             regrets.append(obs[chosen] / obs[ids].min() - 1.)
         return (float(np.mean(np.abs(pred/obs - 1.))),
                 float(np.mean(2*np.abs(pred-obs)/(pred+obs))),
                 float(np.mean(regrets)), float(max(regrets)))
 
     bm, bs, before, worst_before = metrics(stock)
-    cm, cs, regret, worst = metrics(cv)
+    cm, cs, regret, worst = metrics(cv, choices)
     change = regret - before
     safe = change <= .002 and worst <= max(worst_before, .05)
     gain = change <= -.005 or (bs > 0 and (cs-bs)/bs <= -.02)
@@ -220,10 +246,12 @@ def fit_and_evaluate_logo_cv(records, *, ridge=.05, delta=_DELTA):
     return _evaluate(records, ridge, delta, _overlay)
 
 
-def _evaluate(records, ridge, delta, build):
+def _validated_rows(records, ridge, delta):
     rows = [dict(row) for row in records]
     groups = defaultdict(list)
     for i, row in enumerate(rows):
+        if row.get("provenance") == "diagnostic_only_synthetic_sync":
+            raise ValueError("expected unprofiled operational timings")
         if any(not isinstance(row.get(k), str) or not row[k] for k in ("family", "group_id", "variant")):
             raise ValueError("expected family, group_id and variant")
         row["family"] = canonical_family(row["family"], row["group_id"])
@@ -232,10 +260,17 @@ def _evaluate(records, ridge, delta, build):
                 or row.get("finite") is False):
             raise ValueError("invalid candidate timing, work or numerical result")
         groups[row["group_id"]].append(i)
-    if len(groups) < 2 or not np.isfinite([ridge, delta]).all() or ridge < 0 or delta <= 0:
-        raise ValueError("need at least two groups, nonnegative ridge and positive Huber delta")
+    if not np.isfinite([ridge, delta]).all() or ridge < 0 or delta <= 0:
+        raise ValueError("need nonnegative ridge and positive Huber delta")
     if any(len({rows[i]["family"] for i in ids}) != 1 for ids in groups.values()):
         raise ValueError("group_id must identify a single workload family")
+    return rows, groups
+
+
+def _evaluate(records, ridge, delta, build):
+    rows, groups = _validated_rows(records, ridge, delta)
+    if len(groups) < 2:
+        raise ValueError("need at least two groups, nonnegative ridge and positive Huber delta")
 
     stock = np.array(list(STOCK.values()))
     obs = np.array([r["dev_ms"]*1000 for r in rows], dtype=float)
@@ -247,6 +282,19 @@ def _evaluate(records, ridge, delta, build):
         folds[key] = build(train, stock, ridge, delta)
         cv[ids] = [predict_us(rows[i], folds[key]) for i in ids]
     overlay = build(rows, stock, ridge, delta)
+    choices = {}
+    if "physical" in overlay:
+        for group, ids in groups.items():
+            pairs = [_live_candidate(rows[i]) for i in ids]
+            candidates = [s for s, _ in pairs]
+            legal = [s for s, work in pairs if tpu_schedule.legal_tpu_schedule(
+                s, profile=_V6E, workload=work)]
+            # Only static validation metadata is attached, after fold prediction.
+            # Non-executable regimes can support predictions but cannot certify ranking.
+            folds[group].update(held_out_group=group, held_out_family=rows[ids[0]]["family"],
+                                legal_schedules=len(set(legal)), all_legal=len(legal) == len(pairs))
+            choices[group] = tpu_schedule.winning_schedule_index(
+                candidates, cv[ids], folds[group].get("uncertainty", .01))
     for name, family in overlay["families"].items():
         subset = [ids for ids in groups.values() if rows[ids[0]]["family"] == name]
         if not subset:
@@ -254,11 +302,13 @@ def _evaluate(records, ridge, delta, build):
             continue
         indices = np.concatenate(subset)
         local = np.split(np.arange(len(indices)), np.cumsum(list(map(len, subset)))[:-1])
-        m = _logo_metrics(obs[indices], baseline[indices], cv[indices], local)
+        selected = [choices[rows[ids[0]]["group_id"]] for ids in subset] if choices else None
+        m = _logo_metrics(obs[indices], baseline[indices], cv[indices], local, choices=selected)
         family.update(n_groups=len(subset), n_samples=len(indices), mape_before=m["baseline_mape"],
                       mape_after=m["cv_mape"], regret_before=m["baseline_logo_regret"],
                       regret_after=m["logo_regret"], decision=m["decision"])
-    return dict(**_logo_metrics(obs, baseline, cv, list(groups.values())), **overlay,
+    selected = list(choices.values()) if choices else None
+    return dict(**_logo_metrics(obs, baseline, cv, list(groups.values()), choices=selected), **overlay,
                 ridge=ridge, huber_delta=delta,
                 n_groups=len(groups), n_samples=len(rows), folds=folds, stock=STOCK.copy(),
                 baseline_us=baseline.tolist(), cv_us=cv.tolist())
@@ -364,3 +414,105 @@ def fit_local_logo_cv(records, *, physical_rates=None, physical_digest=None,
                     families=families)
 
     return _evaluate(records, ridge, delta, build)
+
+
+_V6E = TPU_HARDWARE_PROFILES["tpu_v6e_1"]
+
+
+def _live_candidate(row):
+    """Use recorded geometry when available, otherwise explicit issued work."""
+    family = canonical_family(row["family"], row.get("group_id", ""))
+    precision = row.get("precision", "int8" if family == "w8a8_dense" else "bf16")
+    slots = row.get("dma_slots")
+    if slots is not None and (type(slots) is not int or slots not in (2, 4)):
+        raise ValueError("missing physical DMA regime")
+    impl = row.get("implementation_id", "dma_dense" if slots else "legacy")
+    split = row.get("split_k", 1)
+    schedule = tpu_schedule.TpuSchedule(
+        family, row.get("tile_m", 8), row.get("tile_n", 256), row.get("tile_k", 256),
+        row.get("buffers", 2), split, _V6E.tpu.mosaic_limit_bytes,
+        "int32" if precision in ("int8", "s8") else "float32",
+        "ordered" if split == 1 else "two_stage", ("tpu_pipeline",), slots, impl)
+    write = row.get("write_bytes", 0)
+    work = dict(row)
+    work.setdefault("read_bytes", row["bytes_accessed"] - write)
+    return schedule, work
+
+
+def _regime(schedule):
+    return str(schedule.dma_slots or "legacy") + (
+        "/int8" if schedule.accumulate_dtype == "int32" else "/bf16")
+
+
+def _center(physical, key):
+    slots, precision = key.split("/")
+    bw = (physical.get("hbm_read_gbs", _V6E.dram_read_gbs) if slots == "legacy"
+          else physical["dma_read_gbs"][slots])
+    peak = physical["mxu_int8_tops" if precision == "int8" else "mxu_bf16_tflops"]
+    return bw, peak, physical["step_overhead_us"]
+
+
+def fit_live_logo_cv(records, *, physical, anchors=(), ridge=.05, delta=_DELTA):
+    """Refit family/precision/depth effects inside LOGO. Physical probes stay independent."""
+    from .counter_capture import extract_xprof_anchors
+
+    rows, groups = _validated_rows(records, ridge, delta)
+    if tpu_schedule.diagnostic_evidence(physical) or any(
+            tpu_schedule.diagnostic_evidence(r) or r.get("parity_ok") is False or
+            r.get("legal") is False for r in rows):
+        raise ValueError("expected unprofiled legal operational timings")
+    physical = dict(physical, dma_read_gbs={str(k): v for k, v in physical["dma_read_gbs"].items()})
+    rates = (*_center(physical, "2/bf16"), *_center(physical, "4/int8"), *_center(physical, "legacy/bf16"))
+    if not physical.get("dispatch_diagnostic_only"):
+        rates += (physical["dispatch_us"],)
+    if (not np.isfinite(rates).all() or min(rates) <= 0 or
+            physical["dma_read_gbs"]["4"] > DMA4_LIMIT_GBS or
+            physical["dma_read_gbs"]["2"] > 1440*1.03):
+        raise ValueError("invalid physical TPU center")
+    diagnostics = extract_xprof_anchors(anchors)
+
+    def build(train, stock, ridge, delta):
+        # Assign a group-level counter once, even if its variants span regimes.
+        partitions, owners = defaultdict(list), {}
+        for row in train:
+            schedule, workload = _live_candidate(row)
+            pair = row["family"], _regime(schedule)
+            terms = tpu_schedule.pricing_terms(schedule, profile=_V6E, calibration=physical, workload=workload)
+            variant = f"dma{schedule.dma_slots}" if schedule.dma_slots else schedule.implementation_id
+            partitions[pair].append(dict(row, variant=variant, terms=terms))
+            owners.setdefault(row["group_id"], pair)
+        weak = extract_xprof_anchors([*train, *(a for a in diagnostics if a["group_id"] in owners)])
+        families = {}
+        for (name, key), subset in sorted(partitions.items()):
+            center = _center(physical, key)
+            variants = sorted({r["variant"] for r in subset})
+            local = [a for a in weak if owners[a["group_id"]] == (name, key)]
+            limit = DMA4_LIMIT_GBS if key.startswith("4/") else 1440*1.03
+            p = _fit(subset, center, ridge, delta, variants, live_anchors=local,
+                     limits=(min(limit, center[0]*1.05), center[1]*1.05),
+                     terms=np.asarray([r["terms"] for r in subset]).T)
+            family = families.setdefault(name, dict(regimes={}))
+            family["regimes"][key] = dict(effective_hbm_gbs=float(p[0]), effective_mxu_tflops=float(p[1]),
+                launch_overhead_us=float(p[2]), variant_work_factors=dict(zip(variants, p[3:].tolist())))
+        return dict(physical, physical=physical, families=families, anchors=weak,
+                    provenance=tpu_schedule.LOGO_PROVENANCE)
+
+    if len(groups) < 2:
+        report = dict(build(rows, None, ridge, delta), decision="prediction_only", folds={},
+                      n_groups=len(groups), n_samples=len(rows))
+    else:
+        report = _evaluate(rows, ridge, delta, build)
+    legal = all(fold["all_legal"] for fold in report["folds"].values())
+    enabled = False
+    for name, family in report["families"].items():
+        ids = sorted(g for g, fold in report["folds"].items()
+                     if fold["held_out_family"] == name and fold["legal_schedules"] >= 2)
+        count = len(ids)
+        rank = legal and count >= 4 and family.get("decision") == report["decision"] == "enabled"
+        family.update(competing_groups=count, competing_group_ids=ids, provenance=tpu_schedule.LOGO_PROVENANCE,
+                      ranking="enabled" if rank else "prediction_only")
+        enabled |= rank
+    report["ranking"] = "enabled" if enabled else "prediction_only"
+    if not enabled and report["decision"] == "enabled":
+        report["decision"] = "prediction_only"
+    return report

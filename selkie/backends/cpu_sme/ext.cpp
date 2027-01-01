@@ -166,11 +166,37 @@ PyObject *info(PyObject *module, PyObject *) {
 
 // Process counters include all worker threads. Never sample inside a kernel.
 PyObject *rusage_snapshot(PyObject *, PyObject *) {
-    unsigned long long cycles = 0, instructions = 0, ticks = 0, hz = 0;
-#if defined(__APPLE__) && defined(RUSAGE_INFO_V6)
-    struct rusage_info_v6 usage{};
-    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V6,
-                        reinterpret_cast<rusage_info_t *>(&usage)) == 0) {
+    unsigned long long cycles = 0, instructions = 0, energy = 0, ticks = 0, hz = 0;
+    const char *source = "fallback";
+#if defined(__APPLE__) && defined(RUSAGE_INFO_V2)
+    bool sampled = false;
+#ifdef RUSAGE_INFO_V6
+    struct rusage_info_v6 v6{};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V6, reinterpret_cast<rusage_info_t *>(&v6)) == 0) {
+        cycles = v6.ri_cycles;
+        instructions = v6.ri_instructions;
+        energy = v6.ri_energy_nj;
+        source = "proc_pid_rusage_v6";
+        sampled = true;
+    }
+#endif
+#ifdef RUSAGE_INFO_V4
+    // The running kernel may predate the build SDK. Never use a partial V6 result.
+    struct rusage_info_v4 v4{};
+    if (!sampled && proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t *>(&v4)) == 0) {
+        cycles = v4.ri_cycles;
+        instructions = v4.ri_instructions;
+        source = "proc_pid_rusage_v4";
+        sampled = true;
+    }
+#else
+    struct rusage_info_v2 v2{};
+    if (!sampled && proc_pid_rusage(getpid(), RUSAGE_INFO_V2, reinterpret_cast<rusage_info_t *>(&v2)) == 0) {
+        source = "proc_pid_rusage_v2";  // No retired instruction or cycle fields.
+        sampled = true;
+    }
+#endif
+    if (sampled) {
 #if defined(__arm64__) || defined(__aarch64__)
         __asm__ volatile("isb\n\tmrs %0, CNTVCT_EL0" : "=r"(ticks) :: "memory");
         __asm__ volatile("mrs %0, CNTFRQ_EL0" : "=r"(hz));
@@ -181,17 +207,20 @@ PyObject *rusage_snapshot(PyObject *, PyObject *) {
             hz = 1000000000ULL * scale.denom / scale.numer;
         }
 #endif
-        if (hz) {
-            cycles = usage.ri_cycles;
-            instructions = usage.ri_instructions;
-        }
     }
 #endif
     const unsigned long long wall = timestamp_ns();
-    return Py_BuildValue("{s:O,s:K,s:K,s:K,s:K,s:d,s:d,s:K,s:s}",
-        "supported", hz ? Py_True : Py_False, "cycles", cycles, "instructions", instructions,
-        "cntvct", hz ? ticks : 0ULL, "cntfrq_hz", hz, "cntvct_ns", hz ? ticks * (1e9 / hz) : 0.,
-        "freq_ghz", hz / 1e9, "wall_ns", wall, "source", hz ? "proc_pid_rusage_v6" : "fallback");
+    const bool ok = cycles && instructions;
+    auto number = [](unsigned long long value) {
+        return value ? PyLong_FromUnsignedLongLong(value) : Py_NewRef(Py_None);
+    };
+    return Py_BuildValue("{s:O,s:O,s:N,s:N,s:N,s:N,s:N,s:N,s:N,s:K,s:s}",
+        "supported", ok ? Py_True : Py_False, "available", ok ? Py_True : Py_False, "cycles", number(cycles),
+        "instructions", number(instructions), "energy_nj", number(energy),
+        "cntvct", number(ticks), "cntfrq_hz", number(hz),
+        "cntvct_ns", hz ? PyFloat_FromDouble(ticks * (1e9 / hz)) : Py_NewRef(Py_None),
+        "freq_ghz", hz ? PyFloat_FromDouble(hz / 1e9) : Py_NewRef(Py_None),
+        "wall_ns", wall, "source", source);
 }
 
 PyObject *invalid(const char *message) {
@@ -1043,19 +1072,22 @@ PyObject *barrier(PyObject *module, PyObject *args) {
     if (!PyArg_ParseTuple(args, "ip|ip", &repeats, &wide, &workers, &full)) return nullptr;
     if (workers < 0 || repeats <= 0 || repeats > 100000) return invalid("invalid repetition count");
     std::vector<uint64_t> samples(repeats);
+    int batch = 1;
     submit(module, [&](Pools &p) {
         workers = p.target(workers ? workers : wide ? p.cap(full) : int(p.profile.fast_cap), !wide, full);
+        // A single-owner call can be shorter than one timer tick.
+        if (workers == 1) batch = 64;
         auto &pool = p.select(workers,full);
         pool.dispatch(noop, nullptr, workers);
         for (auto &sample : samples) {
             const auto start = timestamp_ns();
-            pool.dispatch(noop, nullptr, workers);
+            for (int i = 0; i < batch; ++i) pool.dispatch(noop, nullptr, workers);
             sample = timestamp_ns() - start;
         }
     });
     auto mid = samples.begin() + repeats / 2;
     std::nth_element(samples.begin(), mid, samples.end());
-    return PyFloat_FromDouble(*mid / 1000.);
+    return PyFloat_FromDouble(*mid / (1000. * batch));
 }
 
 PyObject *calibrate(PyObject *module, PyObject *args) {
@@ -1083,29 +1115,48 @@ struct Sweep {
     uint8_t *dst;
     size_t bytes;
     int mode;
+    int repeats;
     uint64_t sums[max_workers]{};
 };
 void sweep(void *ctx, int tid, int workers) noexcept {
     auto &s = *static_cast<Sweep *>(ctx);
     size_t start = s.bytes * tid / workers, end = s.bytes * (tid + 1) / workers;
-    if (s.mode == 2) std::memcpy(s.dst + start, s.src + start, end - start);
-    else if (s.mode == 1) std::memset(s.dst + start, 1, end - start);
-    else {
-        uint64_t sum = 0;
-        for (size_t j = start; j < end; ++j) sum += s.src[j];
-        s.sums[tid] = sum;
+    uint64_t sum = 0;
+    for (int i = 0; i < s.repeats; ++i) {
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        if (s.mode >= 3) {
+            // Word streams use the same checksum and store width as NumPy.
+            // Partition whole words, including when the team size is odd.
+            const size_t first = s.bytes / 8 * tid / workers * 8;
+            const size_t last = s.bytes / 8 * (tid + 1) / workers * 8;
+            if (s.mode == 3) {
+                for (size_t j = first; j < last; j += 8) {
+                    uint64_t word;
+                    std::memcpy(&word, s.src + j, 8);
+                    sum += word;
+                }
+            } else {
+                const uint64_t one = 1;
+                for (size_t j = first; j < last; j += 8) std::memcpy(s.dst + j, &one, 8);
+            }
+        } else if (s.mode == 2) std::memcpy(s.dst + start, s.src + start, end - start);
+        else if (s.mode == 1) std::memset(s.dst + start, 1, end - start);
+        else for (size_t j = start; j < end; ++j) sum += s.src[j];
     }
+    s.sums[tid] = sum;
 }
 
 PyObject *memory(PyObject *module, PyObject *args) {
     PyObject *src, *dst;
     int mode, workers;
     int fast_only = 0, full = 0;
-    if (!PyArg_ParseTuple(args, "OOii|pp", &src, &dst, &mode, &workers, &fast_only, &full)) return nullptr;
+    int repeats = 1;
+    if (!PyArg_ParseTuple(args, "OOii|ppi", &src, &dst, &mode, &workers, &fast_only, &full, &repeats)) return nullptr;
     View a, b;
-    if (workers < 0 || mode < 0 || mode > 2 || !a.get(src, "B", 1) || !b.get(dst, "B", 1, true) ||
-        a[0] != b[0] || b.overlaps(a)) return invalid("invalid sweep storage");
-    Sweep job{a.ptr<uint8_t>(), b.ptr<uint8_t>(), a[0], mode};
+    if (workers < 0 || mode < 0 || mode > 4 || !a.get(src, "B", 1) || !b.get(dst, "B", 1, true) ||
+        a[0] != b[0] || (mode >= 3 && a[0] % 8) || b.overlaps(a)) return invalid("invalid sweep storage");
+    if (repeats < 1) return invalid("invalid sweep repeat count");
+    Sweep job{a.ptr<uint8_t>(), b.ptr<uint8_t>(), a[0], mode, repeats};
     launch(module, a[0], workers, sweep, &job, fast_only, full);
     uint64_t total = 0;
     for (auto sum : job.sums) total += sum;

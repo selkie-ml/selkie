@@ -22,7 +22,8 @@ from ...target import CounterSample, SkuFingerprint, SkuFingerprintMismatch
 __all__ = ("normalize_xprof_op", "parse_xprof_trace", "decode_xspace_pb",
            "capture_live_xprof_trace", "extract_host_stall_summary", "deduplicate_xprof_events",
            "xprof_non_overlapping_us", "xprof_to_counter_samples", "tpu_compiled_sample",
-           "MIN_RATE_DEVICE_DURATION_PS", "summarize_sustained_xprof_metrics", "sku_calibration_summary")
+           "MIN_RATE_DEVICE_DURATION_PS", "summarize_sustained_xprof_metrics", "sku_calibration_summary",
+           "extract_xprof_anchors")
 
 MIN_RATE_DEVICE_DURATION_PS = 1_000.
 
@@ -166,7 +167,8 @@ def normalize_xprof_op(
     accessed = _count(entry, "bytes_accessed", "total_bytes_accessed")
     if accessed is None and read_bytes is not None and write_bytes is not None:
         accessed = _count(entry, "hbm_bytes_read", "read_bytes") + _count(entry, "hbm_bytes_written", "write_bytes")
-    mxu = _percent(entry, "mxu_utilization_pct", "flop_utilization_pct", "tensor_unit_pct")
+    mxu = _percent(entry, "weighted_tensor_unit_pct", "mxu_pct", "mxu_utilization_pct",
+                   "flop_utilization_pct", "tensor_unit_pct")
     peak = _number(entry, "peak_teraflops_per_second")
     derive = ps >= MIN_RATE_DEVICE_DURATION_PS and not _async_marker(name)
     if derive and mxu is None and peak and peak > 0 and work:
@@ -240,6 +242,7 @@ def summarize_sustained_xprof_metrics(records, *, min_duration_us=1., peak_hbm_g
     floor = max(min_duration_us, MIN_RATE_DEVICE_DURATION_PS / 1e6)
     count = short = markers = above = total_bytes = 0
     durations, active, bandwidth, mxu = [], [], [], []
+    intervals = []
     coverage = {}
     for op in records:
         count += 1
@@ -282,14 +285,24 @@ def summarize_sustained_xprof_metrics(records, *, min_duration_us=1., peak_hbm_g
             durations.append(us)
             if op.bytes_accessed > 0:
                 active.append(us)
+                if op.start_us is not None:
+                    intervals.append((op.start_us, op.start_us + us))
     duration = fsum(durations)
     active_us = fsum(active)
+    # Leaf duration sums can double-count simultaneous cores. For duty, use
+    # the interval union and only a lower bound for leaves without timestamps.
+    covered = 0.
+    end = -float("inf")
+    for start, stop in sorted(intervals):
+        covered += max(0., stop-max(start, end))
+        end = max(end, stop)
+    leaf_active_us = max(covered, max(active)) if active else None
     mxu_us = fsum(x["duration_us"] for x in mxu)
     bandwidth.sort(key=lambda x: -x["dram_bw_gbs"])
     mxu.sort(key=lambda x: -x["tensor_unit_pct"])
     return dict(op_count=count, filtered_sub_floor_count=short, filtered_async_count=markers,
                 above_peak_count=above, byte_coverage=coverage, min_duration_us=floor, total_duration_us=duration,
-                total_bytes_accessed=total_bytes,
+                total_bytes_accessed=total_bytes, leaf_active_us=leaf_active_us,
                 sustained_dram_bw_gbs=total_bytes / (duration * 1000) if duration else None,
                 leaf_active_dram_bw_gbs=total_bytes / (active_us * 1000) if active_us else None,
                 duration_filtered_peak_dram_bw_gbs=bandwidth[0]["dram_bw_gbs"] if bandwidth else None,
@@ -297,6 +310,44 @@ def summarize_sustained_xprof_metrics(records, *, min_duration_us=1., peak_hbm_g
                                               for x in mxu) / mxu_us if mxu else None,
                 max_tensor_unit_pct=mxu[0]["tensor_unit_pct"] if mxu else None,
                 top_bw_ops=bandwidth[:top_n], top_mxu_ops=mxu[:top_n])
+
+
+def extract_xprof_anchors(records=(), *, group_id=None):
+    """Collapse trace summaries to at most one weak observation per group and metric."""
+    if isinstance(records, Mapping):
+        records = (records,)
+    groups = defaultdict(list)
+    for row in records:
+        group = row.get("group_id", group_id or row.get("workload"))
+        if not group:
+            continue
+        duty = _number(row, "duty_cycle")
+        if duty is None:
+            active, wall = _number(row, "leaf_active_us"), _number(row, "wall_us")
+            if wall is None:
+                wall = 1000 * (_number(row, "wall_dev_ms") or 0) * row.get("profile_iters", 1)
+            overhead = _number(row, "copy_overhead")
+            if overhead is None:
+                overhead = (_number(row, "copy_overhead_pct") or 0)/100
+            if active is None or wall <= 0 or overhead < 0:
+                continue
+            duty = active / (wall * (1 + overhead))
+        if duty <= 0:
+            continue
+        duty = min(1., max(0., duty))
+        for metric, value in (
+                ("sustained_dram_bw_gbs", _number(row, "sustained_dram_bw_gbs")),
+                ("weighted_tensor_unit_pct", _percent(row, "weighted_tensor_unit_pct", "mxu_pct"))):
+            if value and value > 0:
+                groups[group, metric].append((value, duty))
+    result = []
+    for (group, metric), values in sorted(groups.items()):
+        duty = fsum(d for _, d in values) / len(values)
+        value = fsum(v for v, _ in values) / len(values)
+        result.append(dict(group_id=group, metric=metric, value=value, duty_cycle=duty,
+                           weight=.03 * min(1., duty**4), tier="tier1_diagnostic",
+                           diagnostic_only=True, **{metric: value}))
+    return tuple(result)
 
 
 def sku_calibration_summary(capture, *, workload, device, wall_dev_ms, logical_bytes_per_step,
@@ -311,7 +362,9 @@ def sku_calibration_summary(capture, *, workload, device, wall_dev_ms, logical_b
         raise ValueError("invalid calibration interval or traffic")
     metrics = summarize_sustained_xprof_metrics(capture["records"], peak_hbm_gbs=peak_hbm_gbs,
                                                 min_duration_us=min_duration_us)
+    # Both *_us fields span the entire capture. wall_dev_ms is per step.
     return dict(workload=workload, device=device, wall_dev_ms=wall_dev_ms,
+                wall_us=1000*wall_dev_ms*profile_iters,
                 logical_bytes_per_step=logical_bytes_per_step,
                 logical_bw_gbs=logical_bytes_per_step / (wall_dev_ms * 1e6),
                 profile_iters=profile_iters, leaf_bytes_per_step=metrics["total_bytes_accessed"]/profile_iters,
@@ -548,16 +601,14 @@ def xprof_to_counter_samples(
 ) -> list[CounterSample]:
     samples = []
     for record in records:
-        diagnostic = (diagnostic_only or record.capture_source == "xprof"
-                      or record.capture_mode == "hot_isolated_invalid")
         attrs = dict(tpu_core_id=dict(record.extra_vendor_metrics).get("tpu_core_id"),
                      start_us=record.start_us, end_us=record.end_us,
                      memory_analysis=memory_analysis, cost_analysis=cost_analysis)
         samples.append(CounterSample(
-            "tier1_diagnostic" if diagnostic else "tier0_calibration",
+            "tier1_diagnostic",
             sku, kernel_class, group_id, candidate_id or record.op_name,
             duration_us=record.gpu_us, perturbation_pct=record.perturbation_pct,
-            diagnostic_only=diagnostic, static_attrs=attrs, record=record,
+            diagnostic_only=True, static_attrs=attrs, record=record,
         ))
     return samples
 

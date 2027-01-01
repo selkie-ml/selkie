@@ -1,17 +1,21 @@
 """Episode-scoped execution of the closed TPU kernel catalog."""
+from __future__ import annotations
+
 from contextlib import contextmanager
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
-import jax
 import numpy as np
 
 from ...lower.tpu_plan import verify_tpu_execution_plan
 from ...lower.tpu_schedule import load_tpu_v1
 from ...verifier import build_episode_storage_plan
 from .emit import emit
-from .host_ple import HostPleTable
-from .kernels.primitives import lower_to_tpu_mlir
-from .wipe import TpuEpisodeWiper
+
+if TYPE_CHECKING:
+    from .host_ple import HostPleTable
+
+jax = None
 
 
 def _compile_kernel(launch, arch, interpret, static):
@@ -23,7 +27,7 @@ def _compile_kernel(launch, arch, interpret, static):
 
 def _host_indices(x):
     # Keep invalid host paths and expert IDs invalid when jit narrows to i32.
-    if isinstance(x, jax.Array):
+    if jax is not None and isinstance(x, jax.Array):
         return x
     x = np.asarray(x)
     if not x.size:
@@ -43,6 +47,13 @@ class TpuBackendRunner:
     mutable input state with own(), leaving immutable weight trees unregistered.
     """
     def __init__(self, profile, *, interpret=False, host_ple: HostPleTable | None = None):
+        # Keep the runtime bindings injectable and the launch metadata SDK-free.
+        global jax, TpuEpisodeWiper, lower_to_tpu_mlir
+        if jax is None:
+            from .kernels.primitives import lower_to_tpu_mlir
+            from .wipe import TpuEpisodeWiper
+            import jax
+
         self.arch = load_tpu_v1(profile).arch
         if not interpret and jax.default_backend() != "tpu":
             raise RuntimeError("TPU execution requires a live TPU or explicit interpret=True")
@@ -107,6 +118,9 @@ class TpuBackendRunner:
 
     def run(self, launch, *args, **options):
         self._require_active()
+        if getattr(launch, "dma_slots", None) is not None:
+            if launch.schedule.vmem_limit_bytes > self.profile.tpu.mosaic_limit_bytes:
+                raise ValueError("DMA schedule exceeds runtime VMEM limit")
         # A pre-repeat journal may return the original input key. Preserve
         # borrowed inputs, including those already registered by the caller.
         borrowed = {id(x) for x in jax.tree.leaves((args, options))}

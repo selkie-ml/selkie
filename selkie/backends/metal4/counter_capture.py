@@ -9,10 +9,12 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+import ctypes as ct
 from dataclasses import replace
 import datetime as dt
 import io
 import math
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -21,6 +23,7 @@ from statistics import fmean, median
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, Literal
 import xml.etree.ElementTree as ET
 
@@ -35,8 +38,117 @@ __all__ = (
     "aggregate_dispatch_windows", "capture_session_dispatch_windows",
     "run_xctrace_profile13", "run_cold_flushed_micro_probe",
     "profile13_to_counter_sample", "dispatch_windows_to_counter_samples",
-    "stage_timestamp_to_counter_sample",
+    "stage_timestamp_to_counter_sample", "timestamp_us", "collect_xctrace_diagnostic",
+    "process_usage_v6", "process_usage_interval",
+    "parse_apple_silicon_plist", "sample_apple_silicon_telemetry",
 )
+
+
+def parse_apple_silicon_plist(raw_bytes: bytes) -> dict | None:
+    """Decode the read-only helper's system sample, preserving the GPU's MHz units."""
+    try:
+        data = plistlib.loads(raw_bytes)
+    except Exception:
+        # The XML and binary plist readers raise several different decoding errors.
+        return None
+    if not isinstance(data, dict):
+        return None
+    pressure = data.get("thermal_pressure")
+    gpu, processor = data.get("gpu", {}), data.get("processor", {})
+    if (not isinstance(pressure, str) or not pressure.strip()
+            or not isinstance(gpu, dict) or not isinstance(processor, dict)):
+        return None
+
+    def number(value):
+        if type(value) in (int, float) and 0 <= value <= sys.float_info.max:
+            return float(value)
+        return None
+
+    clusters = processor.get("clusters", [])
+    states = gpu.get("dvfm_states", [])
+    if not isinstance(clusters, list) or not isinstance(states, list):
+        return None
+    cluster_freq_mhz = {}
+    for cluster in clusters:
+        if not isinstance(cluster, dict):
+            return None
+        name = cluster.get("name") or cluster.get("cluster_name")
+        hz = number(cluster.get("freq_hz"))
+        if isinstance(name, str) and name and hz is not None:
+            cluster_freq_mhz[name] = hz / 1e6
+
+    dvfm_states = []
+    for state in states:
+        if not isinstance(state, dict):
+            return None
+        freq, used, ratio = (number(state.get(k)) for k in ("freq", "used_ns", "used_ratio"))
+        if None not in (freq, used, ratio) and ratio <= 1:
+            dvfm_states.append(dict(freq=freq, used_ns=state["used_ns"], used_ratio=ratio))
+    idle = number(gpu.get("idle_ratio"))
+    return dict(thermal_pressure=pressure, throttled=pressure != "Nominal",
+                gpu_freq_mhz=number(gpu.get("freq_hz")) or None,
+                gpu_idle_ratio=idle if idle is not None and idle <= 1 else None,
+                gpu_dvfm_states=dvfm_states, cluster_freq_mhz=cluster_freq_mhz,
+                gpu_power_mw=number(processor.get("gpu_power")),
+                cpu_power_mw=number(processor.get("cpu_power")),
+                ane_power_mw=number(processor.get("ane_power")),
+                combined_power_mw=number(processor.get("combined_power")),
+                gpu_energy_mj=number(processor.get("gpu_energy")))
+
+
+def sample_apple_silicon_telemetry(*, helper_path="/usr/local/libexec/selkie-powermetrics-ro",
+                                   timeout_s=3.0, runner=None) -> dict | None:
+    """Sample the optional zero-argument helper without prompting or emitting output."""
+    try:
+        path = os.fspath(helper_path)
+        if (not isinstance(path, str) or not os.path.isabs(path) or os.path.basename(path) == "powermetrics"
+                or not math.isfinite(timeout_s) or timeout_s <= 0):
+            return None
+        if runner is None:
+            if sys.platform != "darwin" or not os.path.isfile(path) or not os.access(path, os.X_OK):
+                return None
+            runner = subprocess.run
+        result = runner(["sudo", "-n", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL, check=False, timeout=timeout_s)
+        return parse_apple_silicon_plist(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def process_usage_v6(lib):
+    """Sample our process through the SDK-compiled bridge, if supported."""
+    if sys.platform != "darwin" or lib is None:
+        return None
+    values = [ct.c_uint64() for _ in range(3)]
+    try:
+        if lib.selkie_process_usage_v6(*(ct.byref(v) for v in values)):
+            return None
+    except (AttributeError, OSError):
+        return None
+    return tuple(v.value for v in values)
+
+
+def process_usage_interval(before, after):
+    """Process-wide CPU and energy deltas. Never GPU counter evidence."""
+    if before is None or after is None:
+        return None
+    instructions, cycles, energy = (b - a for a, b in zip(before, after, strict=True))
+    if min(instructions, cycles, energy) < 0:
+        return None
+    return dict(source="proc_pid_rusage_v6", scope="process", instructions=instructions,
+                cycles=cycles, ipc=instructions / cycles if cycles else None, energy_mj=energy / 1e6)
+
+
+def timestamp_us(start_ticks, end_ticks, frequency_hz, *, inner_rows=1, previous_end=0):
+    """Normalize a fresh Metal timestamp window without rounding absolute ticks."""
+    if (type(frequency_hz) not in (float, int) or not math.isfinite(frequency_hz) or frequency_hz <= 0
+            or type(inner_rows) is not int or inner_rows < 1
+            or type(start_ticks) is not int or type(end_ticks) is not int
+            or not 0 <= previous_end < start_ticks < end_ticks < (1 << 64) - 1):
+        raise ValueError("expected fresh positive finite tick span and frequency")
+    delta_ticks = end_ticks - start_ticks
+    elapsed_ns = delta_ticks * 1_000_000_000 / frequency_hz
+    return elapsed_ns / (1000.0 * inner_rows)
 
 
 def build_profile13_template_plist(sample_interval_ns: int = 100_000) -> bytes:
@@ -55,7 +167,8 @@ def build_profile13_template_plist(sample_interval_ns: int = 100_000) -> bytes:
         raise RuntimeError("no default Metal device")
     settings.update(counterdevice=registry, counterdeviceinternal=registry,
                     counterscounterdevice=registry)
-    developer = Path(subprocess.check_output(["xcode-select", "-p"], text=True).strip())
+    developer = Path(subprocess.check_output(["xcode-select", "-p"], text=True, timeout=5,
+                                             stderr=subprocess.PIPE).strip())
     rel = Path("Applications/Instruments.app/Contents/Packages/"
                "GPU.instrdst/Contents/Templates/Metal System Trace.tracetemplate")
     template = developer.parent / rel
@@ -431,24 +544,30 @@ def parse_xctrace_gpu_counters_xml(xml_text: str, *, active_bw_threshold_gbs: fl
 
 def run_xctrace_profile13(
     cmd: Sequence[str], *, output_dir, time_limit_s: float = 15.0, sample_interval_ns: int = 100_000,
-    keep_trace: bool = False, env=None,
+    keep_trace: bool = False, env=None, timeout_s: float | None = None,
 ) -> dict[str, Any]:
     """Launch a command under Instruments and stream the exported XML from disk."""
     if sys.platform != "darwin":
         raise RuntimeError("live xctrace capture requires macOS")
     if not cmd or isinstance(cmd, str) or not math.isfinite(time_limit_s) or time_limit_s <= 0:
         raise ValueError("expected an argument vector and a positive time limit")
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
     template_data = build_profile13_template_plist(sample_interval_ns)
     Path(output_dir).mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="profile13-", dir=output_dir)).resolve()
     template, trace, xml = root / "p13.tracetemplate", root / "p13.trace", root / "gpu-counters.xml"
     template.write_bytes(template_data)
+
+    def options():
+        return dict(env=env, stderr=subprocess.PIPE,
+                    timeout=None if deadline is None else max(0., deadline - time.monotonic()))
+
     try:
         subprocess.run(["xcrun", "xctrace", "record", "--template", str(template), "--no-prompt",
                         "--time-limit", f"{math.ceil(time_limit_s * 1000)}ms", "--output", str(trace),
-                        "--launch", "--", *cmd], check=True, env=env)
+                        "--launch", "--", *cmd], check=True, **options())
         export = ["xcrun", "xctrace", "export", "--input", str(trace)]
-        toc = ET.fromstring(subprocess.check_output([*export, "--toc"], env=env))
+        toc = ET.fromstring(subprocess.check_output([*export, "--toc"], **options()))
         origin_ns = _toc_origin_ns(toc)
         schemas = {t.get("schema") for t in toc.iter("table")}
         schema = next((s for s in ("metal-gpu-counter-intervals", "gpu-counters") if s in schemas), None)
@@ -456,10 +575,10 @@ def run_xctrace_profile13(
             raise RuntimeError("trace contains no GPU counters")
         xpath = f'/trace-toc/run[@number="1"]/data/table[@schema="{schema}"]'
         with xml.open("wb") as output:
-            subprocess.run([*export, "--xpath", xpath], stdout=output, check=True, env=env)
+            subprocess.run([*export, "--xpath", xpath], stdout=output, check=True, **options())
         with xml.open("rb") as stream:
             result = _parse_samples(stream, 1.)
-        return dict(result, origin_ns=origin_ns, xml_path=str(xml), diagnostic_only=True,
+        return dict(result, schema=schema, origin_ns=origin_ns, xml_path=str(xml), diagnostic_only=True,
                     tier="tier1_diagnostic",
                     trace_path=str(trace) if keep_trace else None)
     finally:
@@ -468,6 +587,42 @@ def run_xctrace_profile13(
                 shutil.rmtree(trace)
             else:
                 trace.unlink()
+
+
+def collect_xctrace_diagnostic(cmd, *, enabled=False, output_dir=None, timeout_s=30., **options):
+    """Explicit opt-in only. Table presence alone cannot establish counter availability."""
+    def status(reason, **details):
+        return dict(status=reason, available=reason == "ok", diagnostic_only=True,
+                    tier="tier1_diagnostic", **details)
+
+    if not enabled:
+        return status("disabled")
+    if sys.platform != "darwin" or not shutil.which("xcrun"):
+        return status("missing_xcode")
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError("expected positive timeout")
+    try:
+        result = run_xctrace_profile13(cmd, output_dir=output_dir or tempfile.gettempdir(),
+                                       timeout_s=timeout_s, **options)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return status("timeout")
+    except FileNotFoundError:
+        return status("missing_xcode")
+    except (OSError, RuntimeError, subprocess.CalledProcessError, ET.ParseError, ValueError) as exc:
+        message = f"{exc} {getattr(exc, 'stderr', '')}".lower()
+        if isinstance(exc, PermissionError) or any(s in message for s in (
+                "permission", "not permitted", "not authorized", "denied")):
+            return status("permission_denied")
+        if "no gpu counters" in message or "no gpu counter profile" in message:
+            return status("missing_schema")
+        if any(s in message for s in ("unable to find", "developer path", "requires xcode", "xcode-select")):
+            return status("missing_xcode")
+        return status("capture_failed")
+    if result.get("schema") not in ("metal-gpu-counter-intervals", "gpu-counters"):
+        return status("missing_schema")
+    if not result.get("rows") or not result.get("sample_count") or not result.get("active_span_ns"):
+        return status("empty_intervals")
+    return status("ok", result=result)
 
 
 def profile13_to_counter_sample(
@@ -506,10 +661,7 @@ def stage_timestamp_to_counter_sample(
     """Convert a pair of stage-boundary GPUTimestamps using the device tick rate."""
     if sku.vendor != "apple":
         raise SkuFingerprintMismatch("Metal timestamps require an Apple SKU")
-    if (not math.isfinite(tick_freq_hz) or tick_freq_hz <= 0 or type(start_ticks) is not int
-            or type(end_ticks) is not int or end_ticks <= start_ticks):
-        raise ValueError("expected positive finite tick span and frequency")
-    duration_us = (end_ticks - start_ticks) * 1e6 / tick_freq_hz
+    duration_us = timestamp_us(start_ticks, end_ticks, tick_freq_hz)
     raw_us = tuple(raw_us)
     attrs = dict(pipeline_attrs or {})
     for key, native in (("thread_execution_width", "threadExecutionWidth"),
