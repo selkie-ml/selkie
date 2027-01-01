@@ -584,10 +584,10 @@ def _coherence(outputs, cfg):
 
 def _isolation_prompt(i, tag, shared, instruct):
     if instruct:
-        verb = ("Quote", "Print", "Copy", "Spell")[i % 4]
-        prefix = ("Shared notebook entry. Repeat only this identifier" if shared
-                  else f"{verb} the label for item {i}")
-        return f"{prefix}: {tag}"
+        # Vary the context length for BPE as well as byte tokenizers.
+        label = ("Item", "Record", "Notebook entry", "Catalog entry")[i % 4]
+        prefix = "Shared notebook entry" if shared else f"{label} {i}"
+        return f"{prefix}. Repeat only this identifier: {tag}"
     label = ("Label", "Tag", "Code", "ID")[i % 4]
     prefix = "Shared notebook entry.\nLabel" if shared else f"{label} {i}"
     return f"{prefix}: {tag}\nRepeat label: "

@@ -126,8 +126,9 @@ def test_full_tapes(nax, monkeypatch):
                 assert epoch["pre_barrier"] == 2 and ref["producer_op_id"] in producers
                 assert ref["slot_id"] == ids["indirect_grids"] and ref["byte_offset"] == indirect % 2 * 12
                 indirect += 1
-            if kernel.startswith("hf_moe_grids"):
-                assert kernel == "hf_moe_grids" + (f"_tm{tm}" if tm != 4 else "")
+            if kernel.startswith(("hf_moe_grids", "hf_moe_compact_1blk")):
+                prefix_prod = "hf_moe_grids" if name.startswith("prefill") else "hf_moe_compact_1blk"
+                assert kernel == prefix_prod + (f"_tm{tm}" if tm != 4 else "")
                 producers.add(op["op_id"])
         assert indirect == (96 if name.endswith("_grouped") else 0)
     assert select_dispatch("auto", 0, 64) == select_dispatch("auto", 1) == select_dispatch("auto", 3) == "gather"

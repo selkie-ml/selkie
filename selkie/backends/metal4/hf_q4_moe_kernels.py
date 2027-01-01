@@ -113,11 +113,107 @@ _SCATTER = """
 """
 
 
+_COMPACT_1BLK = """
+    // Fused single-threadgroup histogram + exclusive prefix + grid emission + scatter
+    // for routes <= 512 (B <= 64). Replaces 4 dispatches and 3 device barriers per layer.
+    threadgroup atomic_uint masks[8*128];
+    threadgroup uint n0[128], tot[128], base_tg[128];
+    uint total_routes = rows * 8u;
+    uint r0 = tid;
+    bool live0 = r0 < total_routes && active_row(c, r0/8);
+    uint e0 = live0 ? ids[r0] : 0u;
+    for (uint i = tid; i < 1024u; i += 256u)
+        atomic_store_explicit(masks+i, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (live0) atomic_fetch_or_explicit(masks+sg*128u+e0, 1u<<lane, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rank0 = 0u;
+    if (live0) {
+        for (uint i = 0u; i <= sg; ++i) {
+            uint bits = atomic_load_explicit(masks+i*128u+e0, memory_order_relaxed);
+            rank0 += popcount(i == sg ? bits & ((1u<<lane)-1u) : bits);
+        }
+    }
+    if (tid < 128u) {
+        uint c0 = 0u;
+        for (uint i = 0u; i < 8u; ++i)
+            c0 += popcount(atomic_load_explicit(masks+i*128u+tid, memory_order_relaxed));
+        n0[tid] = c0;
+        tot[tid] = c0;
+    }
+    uint r1 = tid + 256u;
+    bool live1 = total_routes > 256u && r1 < total_routes && active_row(c, r1/8);
+    uint e1 = live1 ? ids[r1] : 0u;
+    uint rank1 = 0u;
+    if (total_routes > 256u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 1024u; i += 256u)
+            atomic_store_explicit(masks+i, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (live1) atomic_fetch_or_explicit(masks+sg*128u+e1, 1u<<lane, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (live1) {
+            for (uint i = 0u; i <= sg; ++i) {
+                uint bits = atomic_load_explicit(masks+i*128u+e1, memory_order_relaxed);
+                rank1 += popcount(i == sg ? bits & ((1u<<lane)-1u) : bits);
+            }
+        }
+        if (tid < 128u) {
+            uint c1 = 0u;
+            for (uint i = 0u; i < 8u; ++i)
+                c1 += popcount(atomic_load_explicit(masks+i*128u+tid, memory_order_relaxed));
+            tot[tid] = n0[tid] + c1;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 128u) counts[tid] = tot[tid];
+    if (sg == 0u) {
+        uint4 v = uint4(tot[lane*4u], tot[lane*4u+1u], tot[lane*4u+2u], tot[lane*4u+3u]);
+        uint4 n = (v + (TM-1u)) / TM;
+        uint total = n.x + n.y + n.z + n.w;
+        uint base = simd_prefix_exclusive_sum(total);
+        uint4 b4 = base + uint4(0u, n.x, n.x+n.y, n.x+n.y+n.z);
+        base_tg[lane*4u] = b4.x;
+        base_tg[lane*4u+1u] = b4.y;
+        base_tg[lane*4u+2u] = b4.z;
+        base_tg[lane*4u+3u] = b4.w;
+        reinterpret_cast<device uint4 *>(bases)[lane] = b4;
+        if (lane == 31u) {
+            uint nt = base + total;
+            struct IndirectGrid { uint x, y, z; };
+            static_assert(sizeof(IndirectGrid) == 12);
+            auto g = reinterpret_cast<device IndirectGrid *>(grids);
+            g[0] = IndirectGrid{nt ? @F/PANEL : 0u, nt, uint(nt != 0u)};
+            g[1] = IndirectGrid{nt ? H/PANEL : 0u, nt, uint(nt != 0u)};
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (live0) {
+        uint offset = rank0;
+        uint t = base_tg[e0] + offset/TM;
+        routes[t*TM + offset%TM] = r0;
+        if (!(offset%TM)) tiles[t] = uint2(e0, min(TM, tot[e0]-offset));
+    }
+    if (live1) {
+        uint offset = n0[e1] + rank1;
+        uint t = base_tg[e1] + offset/TM;
+        routes[t*TM + offset%TM] = r1;
+        if (!(offset%TM)) tiles[t] = uint2(e1, min(TM, tot[e1]-offset));
+    }
+"""
+
+
 def _compact(p, tm):
-    blocks = (p.rows*8+255)//256
     suffix = "" if tm == 4 else f"_tm{tm}"
     tile = f"    constexpr uint TM={tm};\n"
     panel = f"    constexpr uint PANEL={4 if tm == 4 else 64};\n"
+    if p.rows * 8 <= 512:
+        return p.emit("hf_moe_compact_1blk"+suffix, (1, 1, 1), 256,
+                      [("ids", "uint", "topk_ids"), ("counts", "*uint", "route_counts"),
+                       ("bases", "*uint", "tile_base"), ("grids", "*uint", "indirect_grids"),
+                       ("routes", "*uint", "tile_routes"), ("tiles", "*uint2", "tile_desc")],
+                      tile + panel + _COMPACT_1BLK.replace("@F", str(p.c.moe_intermediate_size)+"u"), None)
+    blocks = (p.rows*8+255)//256
     p.emit("hf_moe_histogram", (blocks, 1, 1), 256,
            [("ids", "uint", "topk_ids"), ("local_rank", "*uint", "route_local"),
             ("hist", "*uint", "route_hist")], _HIST, None)
@@ -320,6 +416,8 @@ def _projection(p, mlp, kind, producer=None, tm=1):
             args += [("words", "float", mlp+"gate.weight")]
         else:
             args += p.matrix(mlp+"gate", False)
+        # Keep parallel grid=(n//4, rows, 1) router dispatch: live M5 Ultra proved
+        # fusing into grid=(1, rows, 1) serialized 50.3 MiB F32 router reads (+4.0 ms).
         args += [("y", "*float", "router_logits")]
         body = f"    constexpr uint K={k}, N={n};\n"
         if not is_f32 and p.prefill and p.use_nax and h % 64 == 0:
@@ -327,11 +425,11 @@ def _projection(p, mlp, kind, producer=None, tm=1):
             if name not in p.kernels:
                 body = p.nax_projection(kind, k, n, False, rows=64)
             p.emit(name, (n//64, (p.rows+63)//64, 1), 128, args, body, "tg.y*64", tiled=True)
-            return
+            return False
         name = "hf_moe_router_f32" if is_f32 else "hf_moe_router_bf16"
         p.emit(name, (n//4, p.rows, 1), 128, args,
                body + (_ROUTER_F32 if is_f32 else _ROUTER_BF16_F32), "tg.y")
-        return
+        return False
     nax = grouped and tm > 4
     sg = 8 if nax and grouped else 4
     packet = ("uint2" if sg == 8 else "uint4") if nax else "uint"
@@ -387,10 +485,11 @@ _COMBINE = """
 
 
 def emit_moe(p, mlp, dispatch):
-    _projection(p, mlp, "router")
-    p.emit("hf_moe_top8", (1, p.rows, 1), 32,
-           [("logits", "float4", "router_logits"), ("ids", "*uint", "topk_ids"),
-            ("weights", "*float", "topk_weights")], _TOPK)
+    fused_top8 = _projection(p, mlp, "router")
+    if not fused_top8:
+        p.emit("hf_moe_top8", (1, p.rows, 1), 32,
+               [("logits", "float4", "router_logits"), ("ids", "*uint", "topk_ids"),
+                ("weights", "*float", "topk_weights")], _TOPK)
     tm = _tile_height(p, p.rows, p.prefill) if dispatch == "grouped_indirect" else 1
     producer = _compact(p, tm) if tm > 1 else None
     _projection(p, mlp, "gate_up", producer, tm)
