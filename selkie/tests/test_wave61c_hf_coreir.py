@@ -853,6 +853,9 @@ def test_weight_map_validation_and_format_selection():
 
 def test_ssd_clipping_and_grouped_norm():
     assert default_hf_config("mamba2")["norm_before_gate"] is False
+    assert parse_hf_config(dict(model_type="mamba2", architectures=["Mamba2ForCausalLM"],
+                                norm_before_gate=True)).params["norm_before_gate"] is False
+    assert parse_hf_config(dict(model_type="mamba2", norm_before_gate=True)).params["norm_before_gate"] is True
     for before in (True, False):
         _parity("mamba2", seq=8, norm_before_gate=before, time_step_limit=[.68, .7])
     for limits in ((1, 0), (-1, 1), (0,), (0, "bad")):

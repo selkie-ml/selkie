@@ -651,6 +651,12 @@ def parse_hf_config(raw: Mapping[str, object] | str | Path, *, max_layers: int |
     if p.get("layer_types") is not None and not isinstance(p["layer_types"], (tuple, list)):
         raise ValueError("invalid layer_types")
     _validate(f, p)
+    if f == "mamba2":
+        archs = data.get("architectures") or raw.get("architectures") or ()
+        if isinstance(archs, (tuple, list)) and "Mamba2ForCausalLM" in archs:
+            # HF Mamba2Mixer ignores config.norm_before_gate and always applies
+            # SiLU(gate) before grouped RMSNorm (norm_before_gate=False).
+            p["norm_before_gate"] = False
     if tiny:
         _tiny(f, p)
     if max_layers is not None:

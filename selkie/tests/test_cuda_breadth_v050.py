@@ -13,9 +13,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-# This top-level test directory is outside the installed selkie package.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
 from selkie.backends.cuda_cute import (
     core_ir_shadow, cuda_driver, cuda_libs, graph_runner, numcheck, nvcc_probe,
     pure_batch, pure_deepseek_v2 as lite, pure_gguf as gg, pure_gpt_oss as oss,
