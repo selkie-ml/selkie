@@ -13,6 +13,7 @@ from math import isfinite, prod
 import mmap
 import os
 from pathlib import Path
+import re
 import struct
 from types import MappingProxyType
 from typing import Any, ContextManager, Mapping
@@ -86,6 +87,7 @@ class TensorSliceEntry:
     shape: tuple[int, ...]
     scheme: QuantSchemeSpec
     parts: tuple[Part, ...]
+    role: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +113,179 @@ class TargetSlotSpec:
 
 
 _DENSE = {"bf16": np.uint16, "fp16": np.float16, "f32": np.float32}
+_ROUTER_SLICE_RE = re.compile(r"\[\d+:\d+\]\Z")
+_ROUTER_RE = re.compile(
+    r"(?:^|\.)(?:"
+    r"(?:(?:mlp|block_sparse_moe|feed_forward|moe)\.gate|router(?:\.classifier|\.gate)?)"
+    r"\.(weight|bias|e_score_correction_bias)"
+    r"|gate\.e_score_correction_bias"
+    r"|(?:p\d+|layers\.\d+|layer\.\d+)\.(router|router_bias)"
+    r"|blk\.\d+\.ffn_gate_inp\.(weight|bias)"
+    r")\Z"
+)
+_ROUTER_POSITIVE_ROLES = frozenset({"moe_router", "moe_router_bias", "moe_router_correction"})
+_ROUTER_NEGATIVE_ROLES = frozenset({"swiglu", "expert", "attention", "lm_head", "shared_expert_gate"})
+_ROUTER_EXCLUDED_SEGMENTS = frozenset({
+    "attn", "attention", "experts", "shared_expert", "shared_experts", "lm_head",
+})
+
+
+def _strip_router_slice(name: str) -> str:
+    return _ROUTER_SLICE_RE.sub("", name)
+
+
+def _router_name_match(name: str) -> tuple[bool, bool]:
+    """Return (matched, is_bias) strictly from tensor name."""
+    if not isinstance(name, str) or not name:
+        return False, False
+    logical = _strip_router_slice(name)
+    for part in logical.split("."):
+        if part in _ROUTER_EXCLUDED_SEGMENTS or part.endswith(("_attn", "_attention")):
+            return False, False
+    m = _ROUTER_RE.search(logical)
+    if not m:
+        return False, False
+    tok = next((g for g in m.groups() if g is not None), "")
+    is_bias = (tok in ("bias", "router_bias", "e_score_correction_bias")
+               or logical.endswith((".bias", ".router_bias", ".e_score_correction_bias")))
+    return True, is_bias
+
+
+def _validate_router_shape(name: str, shape, is_bias: bool) -> None:
+    if shape is None:
+        return
+    dims = tuple(shape)
+    valid = (len(dims) == 1 or (len(dims) == 2 and dims[0] == 1)) if is_bias else len(dims) == 2
+    if not valid or any(type(d) is not int or d <= 0 for d in dims):
+        raise ValueError(f"invalid router shape: {name} {dims}")
+
+
+def is_moe_router_tensor(name: str, shape=None, role: str | None = None) -> bool:
+    """Classify MoE router gate weights/biases strictly, excluding SwiGLU and shared_expert_gate."""
+    matched, name_is_bias = _router_name_match(name)
+    if role in _ROUTER_NEGATIVE_ROLES:
+        if matched:
+            raise ValueError(
+                f"contradictory role={role!r} for canonical MoE router tensor {name!r}"
+            )
+        return False
+    if role in _ROUTER_POSITIVE_ROLES:
+        is_bias = role != "moe_router"
+        _validate_router_shape(name, shape, is_bias)
+        return True
+    if not matched:
+        return False
+    _validate_router_shape(name, shape, name_is_bias)
+    return True
+
+
+def _stack_member_names(name: str) -> tuple[str, ...]:
+    if isinstance(name, str) and name.startswith("stack(") and name.endswith(")"):
+        inner = name[6:-1]
+        if inner:
+            return tuple(part.strip() for part in inner.split(",") if part.strip())
+    return ()
+
+
+def find_moe_router_tensors(tensors, *, num_moe_layers: int | None = None,
+                            include_biases: bool = False) -> tuple[str, ...]:
+    """Return detected MoE router tensor names and optionally validate count == num_moe_layers."""
+    found_all = []
+    found_weights = []
+    seen_all = set()
+    seen_weights = set()
+    items = tensors.items() if isinstance(tensors, Mapping) else ((n, None) for n in tensors)
+    for name, info in items:
+        if isinstance(info, TensorSliceEntry):
+            shape, role = info.shape, info.role
+        elif isinstance(info, (tuple, list)):
+            shape, role = tuple(info), None
+        else:
+            shape, role = None, None
+        if not is_moe_router_tensor(name, shape=shape, role=role):
+            continue
+        logical = _strip_router_slice(name)
+        _, name_is_bias = _router_name_match(logical)
+        is_bias = role in ("moe_router_bias", "moe_router_correction") or name_is_bias
+        if logical not in seen_all:
+            seen_all.add(logical)
+            found_all.append(name)
+        if not is_bias and logical not in seen_weights:
+            seen_weights.add(logical)
+            found_weights.append(name)
+    if num_moe_layers is not None:
+        if type(num_moe_layers) is not int or num_moe_layers < 0:
+            raise ValueError("num_moe_layers must be a nonnegative integer")
+        if len(found_weights) != num_moe_layers:
+            raise ValueError(
+                f"expected {num_moe_layers} MoE router weight tensors, detected {len(found_weights)}: "
+                f"{found_weights}"
+            )
+    return tuple(found_all if include_biases else found_weights)
+
+
+def _canonical_dense_router_pair(scheme: QuantSchemeSpec) -> tuple[str, int] | None:
+    if (scheme.group_size != 1 or scheme.group_axis != 1 or scheme.weight_axis != 0
+            or scheme.group_order != "seq" or scheme.g_idx_mode != "none"
+            or scheme.packing_order != "row_major"
+            or scheme.zero_mode is not None or scheme.scale_dtype is not None
+            or scheme.bias_dtype is not None or scheme.global_gain != 1.0):
+        return None
+    return (_fmt(scheme.format), scheme.bits)
+
+
+def validate_moe_router_storage(name: str, src: QuantSchemeSpec, dst: TargetSlotSpec, *,
+                                shape=None, role: str | None = None,
+                                parts=None,
+                                allow_bf16_router_weights: bool = False) -> None:
+    """Enforce unquantized dense FP32 (or explicit opt-in BF16) storage on MoE router tensors."""
+    if type(allow_bf16_router_weights) is not bool:
+        raise ValueError("allow_bf16_router_weights must be a boolean")
+    members = _stack_member_names(name)
+    if members:
+        member_router = [is_moe_router_tensor(m) for m in members]
+        if any(member_router):
+            raise ValueError(f"MoE router tensor(s) cannot be stacked as experts: {members}")
+    if not is_moe_router_tensor(name, shape=shape, role=role):
+        return
+    src_pair = _canonical_dense_router_pair(src)
+    if src_pair not in (("f32", 32), ("bf16", 16)):
+        raise ValueError(
+            f"MoE router tensor {name!r} has forbidden quantized/non-canonical source "
+            f"({src.format}, {src.bits}b); widening cannot restore discarded precision"
+        )
+    if parts is not None:
+        expected_phys = {"F32", "f32"} if src_pair == ("f32", 32) else {"BF16", "bf16"}
+        for _, _, _, roles in parts:
+            role_map = dict(roles)
+            if tuple(role_map.keys()) != ("codes",):
+                raise ValueError(
+                    f"MoE router tensor {name!r} has unexpected auxiliary planes "
+                    f"{sorted(role_map.keys())}"
+                )
+            phys = role_map["codes"]
+            phys_dtype = getattr(phys, "dtype", None)
+            if phys_dtype is not None and phys_dtype not in expected_phys:
+                raise ValueError(
+                    f"MoE router tensor {name!r} physical dtype {phys_dtype!r} conflicts with "
+                    f"declared source scheme {src.format!r}"
+                )
+    t = dst.scheme
+    dst_pair = _canonical_dense_router_pair(t)
+    allowed = {("f32", 32)}
+    if allow_bf16_router_weights:
+        allowed.add(("bf16", 16))
+    if dst_pair not in allowed:
+        if dst_pair == ("bf16", 16):
+            raise ValueError(
+                f"MoE router tensor {name!r} BF16 storage requires explicit "
+                "allow_bf16_router_weights=True (default FP32)"
+            )
+        raise ValueError(
+            f"MoE router tensor {name!r} forbids destination ({t.format}, {t.bits}b, "
+            f"zero_mode={t.zero_mode!r}); MoE routers require unquantized FP32 "
+            "(or explicit opt-in BF16)"
+        )
 _FLOATS = {"F16": "fp16", "BF16": "bf16", "F32": "f32"}
 _Q4 = {"awq_g128", "gptq_sym", "gptq_asym", "ct_sym_g128", "ct_asym_g128",
        "mlx_affine_g64", "mlx_affine_g128", "q4_g64", "q4_g128"}
@@ -1349,28 +1524,37 @@ class WeightBundle:
             stop = start + size
             parts = tuple((expert, start, stop, roles) for expert, _, _, roles in e.parts)
             out.append(TensorSliceEntry(f"{name}[{start}:{stop}]", (*e.shape[:-2], size, e.shape[-1]),
-                                        e.scheme, parts))
+                                        e.scheme, parts, role=e.role))
             start = stop
         return tuple(out)
 
     def stack_experts(self, names: tuple[str, ...]) -> TensorSliceEntry:
         _check(names, "empty expert stack")
         entries = [self[name] for name in names]
+        for e in entries:
+            if is_moe_router_tensor(e.name, shape=e.shape, role=e.role):
+                raise ValueError(f"cannot stack MoE router tensor {e.name!r} as an expert")
         first = entries[0]
         parts = []
+        roles = {e.role for e in entries}
         for i, e in enumerate(entries):
             _check(len(e.shape) == 2 and e.shape == first.shape and
                    replace(e.scheme, global_gain=first.scheme.global_gain) == first.scheme,
                    "incompatible expert schemes or shapes")
             parts.append((i, 0, e.shape[0], e.parts[0][3]))
         return TensorSliceEntry("stack(" + ",".join(names) + ")", (len(names), *first.shape),
-                                first.scheme, tuple(parts))
+                                first.scheme, tuple(parts),
+                                role=first.role if len(roles) == 1 else None)
 
     def stream_repack(self, entry: TensorSliceEntry, dst: TargetSlotSpec, arena: StreamingArena,
                       *, allow_requant: bool = False, allow_rounding_widen: bool = True,
-                      chunk_rows: int = 128) -> RepackRoute:
+                      chunk_rows: int = 128,
+                      allow_bf16_router_weights: bool = False) -> RepackRoute:
         _check(type(chunk_rows) is int and chunk_rows > 0, "invalid chunk_rows")
         s, t, name = entry.scheme, dst.scheme, entry.name
+        validate_moe_router_storage(name, s, dst, shape=entry.shape, role=entry.role,
+                                    parts=entry.parts,
+                                    allow_bf16_router_weights=allow_bf16_router_weights)
         route = plan_repack_route(s, dst, allow_requant=allow_requant,
                                   allow_rounding_widen=allow_rounding_widen)
         n, k = entry.shape[-2:]

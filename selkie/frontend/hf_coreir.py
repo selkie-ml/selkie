@@ -220,13 +220,14 @@ _FENCE = CoreMeta(rounding_fence=True)
 
 class _Builder:
     """Local SSA namespace. Every helper supplies the result type at definition."""
-    def __init__(self, shapes=None, config=None, cap=None, state=False):
+    def __init__(self, shapes=None, config=None, cap=None, state=False, router_dtype="f32"):
         self.values, self.inputs, self.nodes, self.guards = [], [], [], []
         self.slots, self.entry, self.exit = [], [], []
         self.shapes = shapes or {}
         self.params = config.params if config else {}
         self.family = config.model_type if config else ""
         self.cap, self.state = cap, state
+        self.router_dtype = router_dtype
         self.named = {}
 
     def finish(self, *outputs):
@@ -247,8 +248,8 @@ class _Builder:
             self.named[name] = v
         return self.named[name]
 
-    def weight(self, name):
-        w = self.arg(name, self.shapes[name])
+    def weight(self, name, dtype=None):
+        w = self.arg(name, self.shapes[name], _F if dtype is None else dtype)
         if self.params.get("mxfp4") and ".experts." in name and name.endswith(".weight"):
             # The loader supplies decoded planes. MXFP4 is opaque to the IR codec set.
             w = self.emit(CoreOp.QuantDequant, (w,), w.shape, codec="identity", group_size=32,
@@ -259,9 +260,9 @@ class _Builder:
         self.nodes.append(CoreNode(operation, tuple(x.id for x in args), tuple(x.id for x in results),
                                    tuple(sorted(params.items())), regions, effects, meta))
 
-    def emit(self, kind, args, shape, dtype=_F, **params):
+    def emit(self, kind, args, shape, dtype=_F, meta=CoreMeta(), **params):
         out = self.tensor(shape, dtype)
-        self.node(kind, args, (out,), **params)
+        self.node(kind, args, (out,), meta=meta, **params)
         return out
 
     def const(self, value, shape=(), dtype=_F):
@@ -294,7 +295,7 @@ class _Builder:
             shape[axis] = sym_add(shape[axis], x.shape[axis])
         return self.emit(CoreOp.Concat, xs, tuple(shape), xs[0].dtype, axis=axis)
 
-    def map(self, fn, *args, **params):
+    def map(self, fn, *args, dtype=None, meta=CoreMeta(), **params):
         xs = tuple(x if isinstance(x, CoreTensor) else self.const(x) for x in args)
         shape = xs[0].shape
         for x in xs[1:]:
@@ -302,17 +303,18 @@ class _Builder:
                 n = max(len(shape), len(x.shape))
                 a, b = (1,)*(n-len(shape))+shape, (1,)*(n-len(x.shape))+x.shape
                 shape = tuple(j if i == 1 else i for i, j in zip(a, b))
-        dtype = "bool" if fn in ("eq", "lt", "le", "ge", "gt", "and", "or") else _F
-        return self.emit(CoreOp.SemiringMap, xs, shape, dtype, op=fn, **params)
+        if dtype is None:
+            dtype = "bool" if fn in ("eq", "lt", "le", "ge", "gt", "and", "or") else _F
+        return self.emit(CoreOp.SemiringMap, xs, shape, dtype, meta=meta, op=fn, **params)
 
-    def affine(self, x, scale=1., bias=0.):
+    def affine(self, x, scale=1., bias=0., dtype=None, meta=CoreMeta(), **params):
         if scale == 1.:
-            return self.map("affine", x, bias=bias)
+            return self.map("affine", x, dtype=dtype, meta=meta, bias=bias, **params)
         if bias == 0.:
-            return self.map("affine", x, scale=scale)
-        return self.map("affine", x, scale=scale, bias=bias)
+            return self.map("affine", x, dtype=dtype, meta=meta, scale=scale, **params)
+        return self.map("affine", x, dtype=dtype, meta=meta, scale=scale, bias=bias, **params)
 
-    def reduce(self, fn, x, axis=-1, keep=False):
+    def reduce(self, fn, x, axis=-1, keep=False, dtype=None, meta=CoreMeta(), **extra):
         i = axis % len(x.shape)
         shape = x.shape[:i]+((1,) if keep else ())+x.shape[i+1:]
         params = {"op": fn}
@@ -320,23 +322,32 @@ class _Builder:
             params["axis"] = axis
         if keep:
             params["keepdims"] = True
-        return self.emit(CoreOp.Reduce, (x,), x.shape if fn == "softmax" else shape, **params)
+        params.update(extra)
+        return self.emit(CoreOp.Reduce, (x,), x.shape if fn == "softmax" else shape,
+                         dtype=_F if dtype is None else dtype, meta=meta, **params)
 
-    def dot(self, equation, *xs):
+    def dot(self, equation, *xs, dtype=None, meta=CoreMeta(), **params):
         terms, result = equation.split("->")
         dims = {k: n for term, x in zip(terms.split(","), xs) for k, n in zip(term, x.shape)}
-        return self.emit(CoreOp.IndexedContraction, xs, tuple(dims[i] for i in result), equation=equation)
+        return self.emit(CoreOp.IndexedContraction, xs, tuple(dims[i] for i in result),
+                         dtype=_F if dtype is None else dtype, meta=meta, equation=equation, **params)
 
-    def linear(self, x, label, suffix=".weight"):
-        w = self.weight(label+suffix)
+    def linear(self, x, label, suffix=".weight", dtype=None, weight_dtype=None,
+               meta=CoreMeta(), **params):
+        w = self.weight(label+suffix, dtype=weight_dtype)
+        out_dtype = _F if dtype is None else dtype
         y = self.emit(CoreOp.IndexedContraction, (x, w), x.shape[:-1]+(w.shape[0],),
-                      equation="...i,oi->...o")
-        return self.map("add", y, self.weight(label+".bias")) if label+".bias" in self.shapes else y
+                      dtype=out_dtype, meta=meta, equation="...i,oi->...o", **params)
+        if label+".bias" in self.shapes:
+            b = self.weight(label+".bias", dtype=weight_dtype)
+            map_params = {"out_dtype": params["out_dtype"]} if "out_dtype" in params else {}
+            return self.map("add", y, b, dtype=out_dtype, meta=meta, **map_params)
+        return y
 
-    def top(self, x, k):
+    def top(self, x, k, dtype=None, meta=CoreMeta(), **params):
         shape = x.shape[:-1]+(k,)
-        vals, ids = self.tensor(shape), self.tensor(shape, _I)
-        self.node(CoreOp.TopK, (x,), (vals, ids), k=k)
+        vals, ids = self.tensor(shape, _F if dtype is None else dtype), self.tensor(shape, _I)
+        self.node(CoreOp.TopK, (x,), (vals, ids), meta=meta, k=k, **params)
         return vals, ids
 
     def ragged(self, base, index, axis=0, updates=None, mask=None):
@@ -440,30 +451,67 @@ def _ff(g, x, experts):
     k = p["num_experts_per_tok"]
     ds = g.family == "deepseek_v3"
     ink = g.family == _INK
-    logits = g.linear(x, "mlp.gate") if not ink else g.dot("bti,ei->bte", x, g.weight("mlp.gate.weight"))
+    rdt = g.router_dtype
+    exec_f32 = rdt in ("f32", "fp32", "float32")
+    r_dot_p = dict(accum_dtype="f32", out_dtype="f32") if exec_f32 else {}
+    r_op_p = dict(out_dtype="f32") if exec_f32 else {}
+    router_meta = CoreMeta(
+        source_op_kind="moe_router",
+        attrs=(
+            ("accum_dtype", rdt),
+            ("compute_dtype", rdt),
+            ("logits_dtype", rdt),
+            ("role", "moe_router"),
+            ("score_dtype", rdt),
+            ("topk_dtype", rdt),
+        ),
+    )
+    corr_meta = CoreMeta(
+        source_op_kind="moe_router",
+        attrs=(
+            ("accum_dtype", rdt),
+            ("compute_dtype", rdt),
+            ("logits_dtype", rdt),
+            ("role", "moe_router_correction" if ds else "moe_router_bias"),
+            ("score_dtype", rdt),
+            ("topk_dtype", rdt),
+        ),
+    )
+    logits = (g.linear(x, "mlp.gate", dtype=rdt, weight_dtype=rdt, meta=router_meta, **r_dot_p)
+              if not ink else g.dot("bti,ei->bte", x, g.weight("mlp.gate.weight", dtype=rdt),
+                                    dtype=rdt, meta=router_meta, **r_dot_p))
     if ds or ink:
-        prob = m("sigmoid", logits)
+        prob = m("sigmoid", logits, dtype=rdt, meta=router_meta, **r_op_p)
         bias = "mlp.gate.e_score_correction_bias" if ds else "mlp.gate.bias"
-        scores = m("add", prob, g.weight(bias))
+        scores = m("add", prob, g.weight(bias, dtype=rdt), dtype=rdt, meta=corr_meta, **r_op_p)
         if ds:
             groups, take = p["n_group"], p["topk_group"]
             grouped = g.view(scores, *x.shape[:2], groups, experts//groups)
-            best = g.reduce("sum", g.top(grouped, 2)[0])
-            chosen = _selected(g, g.top(best, take)[1], groups)
+            best = g.reduce("sum", g.top(grouped, 2, dtype=rdt, meta=router_meta, **r_op_p)[0],
+                            dtype=rdt, meta=router_meta, **r_op_p)
+            chosen = _selected(g, g.top(best, take, dtype=rdt, meta=router_meta, **r_op_p)[1], groups)
             active = m("gt", g.reduce("sum", chosen, -2), 0.)
-            masked = m("where", g.view(active, *active.shape, 1), grouped, _NEG)
+            masked = m("where", g.view(active, *active.shape, 1), grouped,
+                       -3.4028234663852886e38 if exec_f32 else _NEG,
+                       dtype=rdt, meta=router_meta, **r_op_p)
             scores = g.view(masked, *scores.shape)
-        ids = g.top(scores, k)[1]
-        coef = g.dot("btke,bte->btk", _selected(g, ids, experts), prob)
+        ids = g.top(scores, k, dtype=rdt, meta=router_meta, **r_op_p)[1]
+        coef = g.dot("btke,bte->btk", _selected(g, ids, experts), prob,
+                     dtype=rdt, meta=router_meta, **r_dot_p)
         if p.get("norm_topk_prob", True):
-            coef = m("div", coef, g.affine(g.reduce("sum", coef, keep=True), bias=1e-20))
-        coef = g.affine(coef, p["routed_scaling_factor"])
+            coef = m("div", coef,
+                     g.affine(g.reduce("sum", coef, keep=True, dtype=rdt, meta=router_meta, **r_op_p),
+                              bias=1e-20, dtype=rdt, meta=router_meta, **r_op_p),
+                     dtype=rdt, meta=router_meta, **r_op_p)
+        coef = g.affine(coef, p["routed_scaling_factor"], dtype=rdt, meta=router_meta, **r_op_p)
     else:
-        vals, ids = g.top(logits, k)
+        vals, ids = g.top(logits, k, dtype=rdt, meta=router_meta, **r_op_p)
         if p.get("norm_topk_prob", True):
-            coef = g.reduce("softmax", vals)
+            coef = g.reduce("softmax", vals, dtype=rdt, meta=router_meta, **r_op_p)
         else:
-            coef = g.dot("btke,bte->btk", _selected(g, ids, experts), g.reduce("softmax", logits))
+            coef = g.dot("btke,bte->btk", _selected(g, ids, experts),
+                         g.reduce("softmax", logits, dtype=rdt, meta=router_meta, **r_op_p),
+                         dtype=rdt, meta=router_meta, **r_dot_p)
 
     def project(label, arg, eq):
         key = "mlp.experts."+label+"_proj."
@@ -477,7 +525,8 @@ def _ff(g, x, experts):
     if ds and p["n_shared_experts"]:
         y = m("add", y, dense("mlp.shared_experts."))
     if g.family in ("qwen3_next", _Q4) and p.get("shared_expert_intermediate_size"):
-        gate = m("sigmoid", g.linear(x, "mlp.shared_expert_gate"))
+        shared_meta = CoreMeta(attrs=(("role", "shared_expert_gate"),))
+        gate = m("sigmoid", g.linear(x, "mlp.shared_expert_gate", meta=shared_meta), meta=shared_meta)
         y = m("add", y, m("mul", gate, dense("mlp.shared_expert.")))
     return y
 
@@ -1206,7 +1255,7 @@ def _mechanics(c):
 
 
 @lru_cache(maxsize=8)
-def _recipes(c, b, t, cap, state):
+def _recipes(c, b, t, cap, state, router_dtype="f32"):
     """Intern immutable layer recipes and their typed pack descriptors."""
     p, f = c.params, c.model_type
     simple = f in ("llama", "gemma2")
@@ -1249,7 +1298,7 @@ def _recipes(c, b, t, cap, state):
                 # The visit binds the mask. One-token prefill needs no mask.
                 template = replace(templates[0], template_id=tid)
             else:
-                g = _Builder(by_layer[i], c, cap, state)
+                g = _Builder(by_layer[i], c, cap, state, router_dtype=router_dtype)
                 output = _block(g, b, t, kind, window, e, sources, i in seen, shared)
                 if p.get("rounding_dtype"):
                     output = g.cast(g.cast(output, p["rounding_dtype"]), _F)
@@ -1288,7 +1337,10 @@ def _recipes(c, b, t, cap, state):
 
 def lower_hf_config_to_coreir(c: HFTextConfig | Mapping[str, object], w: HFWeightMap | None = None,
                               *, batch: D = 1, seq: D = 1, ring_cap: int | None = None,
-                              include_state: bool = True, verify: bool = True) -> LoweredHFModel:
+                              include_state: bool = True, verify: bool = True,
+                              router_dtype: str = "f32") -> LoweredHFModel:
+    if router_dtype not in ("f32", "float64"):
+        raise ValueError(f"unsupported router_dtype {router_dtype!r}; expected 'f32' or 'float64'")
     if not isinstance(c, HFTextConfig):
         c = parse_hf_config(c)
     if ring_cap is not None and (type(ring_cap) is not int or ring_cap < 1 or not include_state):
@@ -1305,7 +1357,9 @@ def lower_hf_config_to_coreir(c: HFTextConfig | Mapping[str, object], w: HFWeigh
                 raise ValueError("expected finite nonnegative bounds")
     if w is not None:
         c = _validate_bindings(c, w)
-    default, stack, outer, templates, slots, plan, features = _recipes(c, batch, seq, ring_cap, include_state)
+    default, stack, outer, templates, slots, plan, features = _recipes(
+        c, batch, seq, ring_cap, include_state, router_dtype
+    )
     table = VisitTemplateTable(len(plan), templates, plan)
     graph = replace(outer, state_slots=slots, visit_templates=table)
     report = verify_graph(graph, allow_boundary=False) if verify else None

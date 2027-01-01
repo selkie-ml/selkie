@@ -53,16 +53,23 @@ void scan(void* ctx, int id, int workers) noexcept {
 
 int size_dfa(const CpuCall& c, PlanHeader58& h) noexcept {
     auto states = h.p[0], vocab = h.p[1];
+    uint64_t offs_len = 0;
     h.edges = c.in[2].dim[0];
-    if (!states || !vocab || (h.dtype != C58_F32 && h.dtype != C58_BF16) ||
+    if (!states || !vocab || !add(states, 1, offs_len) ||
+        (h.dtype != C58_F32 && h.dtype != C58_BF16) ||
         !shape(c.in[0], h.dtype, {vocab}) ||
-        !shape(c.in[1], C58_U32, {states + 1}) ||
+        !shape(c.in[1], C58_U32, {offs_len}) ||
         !shape(c.in[2], C58_I32, {h.edges}) ||
         !shape(c.in[3], C58_I32, {h.edges}) ||
         !shape(c.out[0], C58_I32, {2})) return C58_EINVAL;
+    const uint64_t risk_bytes = dfa_risk_bytes(states);
+    if (c.nin == 5 && !shape(c.in[4], C58_U8, {risk_bytes})) return C58_EINVAL;
     if (h.p[2] >= states) return C58_EBOUNDS;
-    if (h.edges > UINT32_MAX || !add(h.plan_bytes, c.in[1].bytes, h.plan_bytes) ||
-        !add(h.plan_bytes, h.edges * sizeof(Edge), h.plan_bytes)) return C58_EOVERFLOW;
+    uint64_t edge_bytes = 0;
+    if (h.edges > UINT32_MAX || !mul(h.edges, sizeof(Edge), edge_bytes) ||
+        !add(h.plan_bytes, c.in[1].bytes, h.plan_bytes) ||
+        !add(h.plan_bytes, edge_bytes, h.plan_bytes) ||
+        !add(h.plan_bytes, risk_bytes, h.plan_bytes)) return C58_EOVERFLOW;
     return C58_OK;
 }
 
@@ -73,6 +80,15 @@ int init_dfa(const CpuCall& c, PlanHeader58& h) noexcept {
     auto edges = reinterpret_cast<Edge*>(offsets + states + 1);
     auto tokens = static_cast<const int32_t*>(c.in[2].data);
     auto dests = static_cast<const int32_t*>(c.in[3].data);
+    const uint64_t risk_bytes = dfa_risk_bytes(states);
+    auto risk = reinterpret_cast<uint8_t*>(edges + h.edges);
+    if (c.nin == 5) {
+        std::memcpy(risk, c.in[4].data, risk_bytes);
+        if ((states & 3u) != 0 && (risk[risk_bytes - 1] >> (2u * (states & 3u))) != 0)
+            return C58_EINVAL;
+    } else {
+        std::memset(risk, 0, risk_bytes);
+    }
     for (uint64_t s = 0; s < states; ++s) {
         uint32_t first = offsets[s], end = offsets[s + 1];
         if (end < first || end > h.edges) return C58_EINVAL;
@@ -86,6 +102,14 @@ int init_dfa(const CpuCall& c, PlanHeader58& h) noexcept {
                   [](Edge a, Edge b) { return a.token < b.token; });
         for (uint32_t i = first; i < end; ++i)
             if (i != first && edges[i - 1].token == edges[i].token) return C58_EINVAL;
+        const uint32_t deg = end - first;
+        if (c.nin == 5) {
+            const uint8_t r = dfa_get_risk(risk, s);
+            if ((r == C58_DFA_RISK_FORCED) != (deg == 1)) return C58_EINVAL;
+            if (deg == 0 && r != C58_DFA_RISK_ENUM) return C58_EINVAL;
+        } else {
+            dfa_set_risk(risk, s, deg == 1 ? C58_DFA_RISK_FORCED : C58_DFA_RISK_ENUM);
+        }
     }
     return C58_OK;
 }
@@ -93,6 +117,7 @@ int init_dfa(const CpuCall& c, PlanHeader58& h) noexcept {
 int run_dfa(const CpuHost& host, const CpuCall& c, PlanHeader58& h) noexcept {
     auto offsets = reinterpret_cast<const uint32_t*>(&h + 1);
     auto edges = reinterpret_cast<const Edge*>(offsets + h.p[0] + 1);
+    if (offsets[0] || offsets[h.p[0]] != h.edges) return C58_EINVAL;
     auto first = offsets[c.p[2]], end = offsets[c.p[2] + 1];
     if (end < first || end > h.edges) return C58_EINVAL;
     if (first == end) return C58_EEMPTY;

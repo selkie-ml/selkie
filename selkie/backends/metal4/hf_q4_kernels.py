@@ -74,11 +74,16 @@ class HFQ4Config:
     norm_topk_prob: bool = False
     shared_expert: bool = False
     eos_token_ids: tuple[int, ...] = ()
+    router_dtype: str = "F32"
 
     def __post_init__(self):
         if (self.model_type not in ("qwen3", "qwen3_moe", "qwen2", "llama")
                 or self.has_qk_norm != self.model_type.startswith("qwen3")):
             raise ValueError("Expected Qwen3 with QK norm or Qwen2/Llama without QK norm")
+        if self.router_dtype not in ("F32", "BF16"):
+            raise ValueError(
+                f"MoE router_dtype={self.router_dtype!r} forbidden; expected 'F32' (or opt-in 'BF16')"
+            )
         if self.model_type == "qwen3_moe":
             from .hf_q4_moe import validate_moe
             validate_moe(self)
@@ -172,7 +177,7 @@ def weight_layout(c):
         offset = _align(sizes.get(family, 0))
         for name, shape in entries:
             tensors[name] = (family, offset, dtype, shape)
-            offset += math.prod(shape) * (4 if dtype == "U32" else 2)
+            offset += math.prod(shape) * (4 if dtype in ("U32", "F32") else 2)
         sizes[family] = _align(offset)
 
     def matrix(family, columns, rows, quantized=True):
@@ -203,7 +208,9 @@ def weight_layout(c):
         matrix("o_proj", c.q_dim, [(attn + "o_proj", h)])
         if c.model_type == "qwen3_moe":
             from .hf_q4_moe import expert_layout
-            matrix("router", h, [(mlp + "gate", c.num_experts)])
+            if c.router_dtype not in ("F32", "BF16"):
+                raise ValueError(f"Q4/quantized MoE router forbidden: router_dtype={c.router_dtype!r}")
+            plane("router", c.router_dtype, [(mlp + "gate.weight", (c.num_experts, h))])
             expert_layout(c, mlp, plane)
         else:
             matrix("gate_up", h, [(mlp + "gate_proj", f), (mlp + "up_proj", f)])

@@ -173,20 +173,21 @@ class _Builder:
     def const(self, value, shape=(), dtype="f64"):
         return self.one(O.Const, (), shape, dtype, value=value)
 
-    def map(self, fn, *xs, **params):
+    def map(self, fn, *xs, dtype=None, **params):
         shape = xs[0].shape
         for x in xs[1:]:
             if shape != x.shape:
                 shape = _broadcast(shape, x.shape)
         if fn in ("swiglu", "geglu") and len(xs) == 1:
             shape = shape[:-1] + (shape[-1] // 2,)
-        dtype = (
-            "bool"
-            if fn in ("gt", "lt", "le", "ge", "eq", "ne", "or", "and", "not")
-            else xs[1].dtype
-            if fn == "where"
-            else xs[0].dtype
-        )
+        if dtype is None:
+            dtype = (
+                "bool"
+                if fn in ("gt", "lt", "le", "ge", "eq", "ne", "or", "and", "not")
+                else xs[1].dtype
+                if fn == "where"
+                else xs[0].dtype
+            )
         if params:
             result = self.one(O.SemiringMap, xs, shape, dtype, op=fn, **params)
         else:
@@ -200,8 +201,8 @@ class _Builder:
             return self.cast(result, dtype)
         return result
 
-    def affine(self, x, scale=1.0, bias=0.0):
-        return self.map("affine", x, scale=scale, bias=bias)
+    def affine(self, x, scale=1.0, bias=0.0, dtype=None, **params):
+        return self.map("affine", x, dtype=dtype, scale=scale, bias=bias, **params)
 
     def view(self, x, shape):
         return x if x.shape == shape else self.one(O.View, (x,), shape)
@@ -225,7 +226,7 @@ class _Builder:
         shape[axis] = size
         return self.one(O.Concat, xs, tuple(shape), axis=axis)
 
-    def reduce(self, fn, x, axis=-1, keep=False, **params):
+    def reduce(self, fn, x, axis=-1, keep=False, dtype=None, **params):
         axes = (axis,) if isinstance(axis, int) else axis
         axes = tuple(i % len(x.shape) for i in axes)
         shape = (
@@ -235,6 +236,8 @@ class _Builder:
         )
         if fn in ("argmax_pair", "max_abs_bits"):
             params.update(meta=replace(self.meta, order_policy=OrderPolicy.EXACT), dtype="i32")
+        elif dtype is not None:
+            params["dtype"] = dtype
         return self.one(O.Reduce, (x,), shape, op=fn, axes=axes, keepdims=keep, **params)
 
     def cast(self, x, dtype, **params):
@@ -259,11 +262,11 @@ class _Builder:
             **params,
         )
 
-    def contract(self, eq, xs, shape, **params):
-        return self.one(O.IndexedContraction, xs, shape, equation=eq, **params)
+    def contract(self, eq, xs, shape, dtype=None, **params):
+        return self.one(O.IndexedContraction, xs, shape, dtype=dtype, equation=eq, **params)
 
-    def linear(self, x, w):
-        return self.contract("...i,oi->...o", (x, w), x.shape[:-1] + w.shape[:1])
+    def linear(self, x, w, dtype=None, **params):
+        return self.contract("...i,oi->...o", (x, w), x.shape[:-1] + w.shape[:1], dtype=dtype, **params)
 
     def gather(self, x, idx, axis=0, mask=(), **params):
         axis %= len(x.shape)
@@ -276,9 +279,10 @@ class _Builder:
         xs = (x, idx) if base is None else (base, idx, x, *mask)
         return self.one(O.RaggedScatter, xs, shape, axis=axis, collision_policy=collision_policy, **params)
 
-    def top(self, x, k):
+    def top(self, x, k, dtype=None, **params):
         shape = x.shape[:-1] + (k,)
-        return self.emit(O.TopK, (x,), (self.value(shape, x.dtype), self.value(shape, "i32")), k=k)
+        return self.emit(O.TopK, (x,), (self.value(shape, dtype or x.dtype), self.value(shape, "i32")),
+                         k=k, **params)
 
     def owner(self, name, phase):
         s = self.slots[name]
@@ -978,18 +982,41 @@ def _expand(b, o, xs, ws, reads, a, custom):
             return (b.map("add", x, b.map("mul", gate, b.map("sub", xs[1], x))),)
         return (b.map("mul", gate, xs[1]),)
     if kind is K.TopKRouter:
-        logits = b.linear(x, ws[0]) if ws and len(ws[0].shape) == 2 else x
-        if a["norm"] == "sigmoid_bias":
-            logits = b.map("sigmoid", logits)
-            _, ids = b.top(b.map("add", logits, ws[-1]), a["K"])
-            offsets = b.one(O.Iota, (), (prod(shape[:-1]), 1), "int64", step=a["E"])
-            indices = b.map("add", ids, b.view(offsets, shape[:-1] + (1,)))
-            scores = b.gather(b.view(logits, (prod(logits.shape),)), indices)
-            scores = b.map("div", scores, b.affine(b.reduce("sum", scores, keep=True), bias=1e-20))
-        else:
-            scores, ids = b.top(logits, a["K"])
-            scores = b.reduce("softmax", scores)
-        return ids, b.affine(scores, a["scale"]) if a["scale"] != 1 else scores
+        prev_meta = b.meta
+        router_attrs = make_params(dict(
+            prev_meta.attrs,
+            role="moe_router",
+            compute_dtype="f32",
+            accum_dtype="f32",
+            logits_dtype="f32",
+            score_dtype="f32",
+            topk_dtype="f32",
+        ))
+        b.meta = replace(prev_meta, attrs=router_attrs)
+        try:
+            rx = x if x.dtype in ("f32", "fp32", "float32") else b.cast(x, "f32")
+            if ws and len(ws[0].shape) == 2:
+                rw = ws[0] if ws[0].dtype in ("f32", "fp32", "float32") else b.cast(ws[0], "f32")
+                logits = b.linear(rx, rw, dtype="f32", out_dtype="f32", accum_dtype="f32")
+            else:
+                logits = rx
+            if a["norm"] == "sigmoid_bias":
+                logits = b.map("sigmoid", logits, dtype="f32", out_dtype="f32")
+                rbias = ws[-1] if ws[-1].dtype in ("f32", "fp32", "float32") else b.cast(ws[-1], "f32")
+                _, ids = b.top(b.map("add", logits, rbias, dtype="f32", out_dtype="f32"), a["K"],
+                               dtype="f32", out_dtype="f32")
+                offsets = b.one(O.Iota, (), (prod(shape[:-1]), 1), "int64", step=a["E"])
+                indices = b.map("add", ids, b.view(offsets, shape[:-1] + (1,)))
+                scores = b.gather(b.view(logits, (prod(logits.shape),)), indices)
+                denom = b.affine(b.reduce("sum", scores, keep=True, dtype="f32", out_dtype="f32"),
+                                 bias=1e-20, dtype="f32", out_dtype="f32")
+                scores = b.map("div", scores, denom, dtype="f32", out_dtype="f32")
+            else:
+                scores, ids = b.top(logits, a["K"], dtype="f32", out_dtype="f32")
+                scores = b.reduce("softmax", scores, dtype="f32", out_dtype="f32")
+            return ids, b.affine(scores, a["scale"], dtype="f32", out_dtype="f32") if a["scale"] != 1 else scores
+        finally:
+            b.meta = prev_meta
     if kind is K.GroupedMoE:
         y = _moe(b, *xs[:3], *ws[:2], a)
         if a["fused_conv"]:
@@ -1396,6 +1423,21 @@ class _Scope(_Builder):
                     else:
                         self.env[key] = self.input(key, shape, dtype)
                 xs.append(self.env[key])
+            if o.op is K.TopKRouter:
+                for key in o.weights:
+                    w = self.weights[key]
+                    if w.codec in _CODECS or w.codec.lower() not in (
+                        "f32", "fp32", "float32", "bf16", "bfloat16"
+                    ):
+                        raise ValueError(
+                            f"MoE router weight {key!r} forbids quantized/non-canonical codec "
+                            f"{w.codec!r}; expected 'f32' (or opt-in 'bf16')"
+                        )
+                if len(o.outputs) >= 2 and o.outputs[1].dtype.lower() not in ("f32", "fp32", "float32"):
+                    raise ValueError(
+                        f"MoE router score output {o.outputs[1].name!r} requires f32, "
+                        f"got {o.outputs[1].dtype!r}"
+                    )
             for key in o.weights:
                 w = self.weights[key]
                 if key not in self.env:

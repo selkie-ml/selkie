@@ -32,6 +32,7 @@ C58_U8, C58_I8, C58_U16, C58_BF16, C58_F16, C58_F32, C58_I32, C58_U32, C58_U64 =
 C58_MASKED_LINEAR, C58_KV_GATHER, C58_DFA_GREEDY, C58_BF16_DICT = range(32, 36)
 C58_KN, C58_BLOCK16, C58_Q4, C58_FROZEN = 1, 2, 4, 8
 C58_PREFETCH, C58_ALLOW_DICT, C58_BENCH_FULL, C58_FORCE_DENSE = 16, 32, 64, 128
+C58_DFA_RISK_FORCED, C58_DFA_RISK_PROSE, C58_DFA_RISK_STRUCT, C58_DFA_RISK_ENUM = range(4)
 MODE_RAW, MODE_TOP15, MODE_ROW_LOCAL_K256 = range(3)
 
 _U32, _U64, _Ptr = ct.c_uint32, ct.c_uint64, ct.c_void_p
@@ -315,14 +316,89 @@ class KvGatherPlan(_Plan):
         return k_out, v_out
 
 
+def pack_risk_bits(risks: np.ndarray) -> np.ndarray:
+    """Pack per-state 2-bit risk classes (0..3) into uint8[ceil(S/4)] LSB-first."""
+    if isinstance(risks, np.ma.MaskedArray):
+        raise ValueError("Masked arrays are not supported for risk_bits")
+    r = np.asarray(risks)
+    if r.ndim != 1 or r.dtype.kind not in "iu" or r.size == 0:
+        raise ValueError("Expected nonempty 1-D integer risk array")
+    if int(r.min()) < 0 or int(r.max()) > 3:
+        raise ValueError("Risk classes must be in 0..3")
+    r_u8 = np.ascontiguousarray(r, dtype=np.uint8)
+    packed = np.zeros((r_u8.size + 3) // 4, dtype=np.uint8)
+    for slot in range(4):
+        vals = r_u8[slot::4]
+        packed[:vals.size] |= vals << (2 * slot)
+    return packed
+
+
+def classify_csr_risk_bits(offsets: np.ndarray, legal_ids: np.ndarray, vocab_size: int,
+                           token_risk_classes: np.ndarray | None = None) -> np.ndarray:
+    """Compute packed uint8[ceil(S/4)] risk sidecar for a CSR DFA.
+
+    00 (forced) strictly for out-degree == 1 (overrides semantic labels).
+    11 (enum/copy) for dead states (deg == 0) or unlabeled deg >= 2.
+    For deg >= 2 with token_risk_classes[V] in {1, 2, 3}, takes max (3 > 2 > 1).
+    """
+    vocab = index(vocab_size)
+    if vocab < 1:
+        raise ValueError("vocab_size must be positive")
+    offs = np.asarray(offsets)
+    ids = np.asarray(legal_ids)
+    if offs.ndim != 1 or offs.size < 2 or offs.dtype != np.uint32:
+        raise ValueError("Expected uint32 CSR offsets of length >= 2")
+    if ids.ndim != 1 or ids.dtype != np.int32:
+        raise ValueError("Expected int32 legal token IDs")
+    labels = None
+    if token_risk_classes is not None:
+        if (type(token_risk_classes) is not np.ndarray or token_risk_classes.ndim != 1
+                or token_risk_classes.shape != (vocab,) or not token_risk_classes.flags.c_contiguous
+                or token_risk_classes.dtype.kind not in "iu"):
+            raise ValueError("token_risk_classes must be contiguous integer[vocab_size]")
+        if int(token_risk_classes.min()) < 1 or int(token_risk_classes.max()) > 3:
+            raise ValueError("token_risk_classes values must be in 1..3 (0 is reserved for deg==1)")
+        labels = token_risk_classes
+    states = offs.size - 1
+    edges = ids.size
+    if int(offs[0]) != 0 or int(offs[states]) != edges:
+        raise ValueError("Malformed CSR offsets")
+    if edges and (int(ids.min()) < 0 or int(ids.max()) >= vocab):
+        raise ValueError("Token ID outside vocabulary")
+    risks = np.full(states, C58_DFA_RISK_ENUM, dtype=np.uint8)
+    for s in range(states):
+        first = int(offs[s])
+        end = int(offs[s + 1])
+        if end < first or end > edges:
+            raise ValueError("Malformed CSR offsets")
+        deg = end - first
+        if deg == 1:
+            risks[s] = C58_DFA_RISK_FORCED
+        elif deg >= 2 and labels is not None:
+            risks[s] = np.uint8(int(labels[ids[first:end]].max()))
+    return pack_risk_bits(risks)
+
+
 class DfaGreedyPlan(_Plan):
     def __init__(self, offsets: np.ndarray, legal_ids: np.ndarray, destinations: np.ndarray,
-                 vocab_size: int, *, dtype=np.float32, workers=1):
+                 vocab_size: int, *, dtype=np.float32, workers=1,
+                 risk_bits: np.ndarray | None = None,
+                 token_risk_classes: np.ndarray | None = None):
         super().__init__(workers)
+        if risk_bits is not None and token_risk_classes is not None:
+            raise ValueError("Specify at most one of risk_bits and token_risk_classes")
         self.states = len(offsets) - 1
         self.vocab_size = index(vocab_size)
         self._out = np.empty(2, np.int32)
-        self._tables = offsets, legal_ids, destinations
+        risk_arr = None
+        if token_risk_classes is not None:
+            risk_arr = classify_csr_risk_bits(offsets, legal_ids, self.vocab_size, token_risk_classes)
+        elif risk_bits is not None:
+            if (type(risk_bits) is not np.ndarray or risk_bits.ndim != 1
+                    or risk_bits.dtype != np.uint8 or not risk_bits.flags.c_contiguous):
+                raise ValueError("risk_bits must be a contiguous 1-D uint8 array")
+            risk_arr = risk_bits
+        self._tables = (offsets, legal_ids, destinations) + ((risk_arr,) if risk_arr is not None else ())
         self._init(self._spec(np.empty(self.vocab_size, dtype), 0))
         # Run only needs table descriptors. Back them with owned plan storage
         # so the original CSR can be freed immediately after preparation.
@@ -331,11 +407,50 @@ class DfaGreedyPlan(_Plan):
         self.offsets = np.frombuffer(owned, np.uint32, self.states + 1, off)
         self.edges = np.frombuffer(owned, np.int32, len(legal_ids) * 2,
                                    off + self.offsets.nbytes).reshape(-1, 2)
-        self._tables = (self.offsets, *self.edges.reshape(2, -1))
+        risk_off = off + self.offsets.nbytes + self.edges.nbytes
+        self.risk_bits = np.frombuffer(owned, np.uint8, (self.states + 3) // 4, risk_off)
+        self._tables = (self.offsets, *self.edges.reshape(2, -1)) + (
+            (self.risk_bits,) if risk_arr is not None else ())
 
     def _spec(self, logits, state):
         return _call(C58_DFA_GREEDY, C58_FROZEN, (self.states, self.vocab_size, state),
                      [logits, *self._tables], [self._out])
+
+    def row_bounds(self, state: int) -> tuple[int, int]:
+        s = index(state)
+        if not 0 <= s < self.states:
+            raise Cpu58Error(C58_EBOUNDS)
+        if int(self.offsets[0]) != 0 or int(self.offsets[self.states]) != len(self.edges):
+            raise Cpu58Error(C58_EINVAL)
+        first = int(self.offsets[s])
+        end = int(self.offsets[s + 1])
+        if end < first or end > len(self.edges):
+            raise Cpu58Error(C58_EINVAL)
+        return first, end
+
+    def probe_risk(self, state: int) -> int:
+        """Pure O(1) risk-class lookup (0..3) with structural consistency validation."""
+        s = index(state)
+        first, end = self.row_bounds(s)
+        if (self.states & 3) and (int(self.risk_bits[-1]) >> (2 * (self.states & 3))):
+            raise Cpu58Error(C58_EINVAL)
+        risk = (int(self.risk_bits[s >> 2]) >> (2 * (s & 3))) & 3
+        deg = end - first
+        if (risk == C58_DFA_RISK_FORCED) != (deg == 1) or (deg == 0 and risk != C58_DFA_RISK_ENUM):
+            raise Cpu58Error(C58_EINVAL)
+        return risk
+
+    def forced_token(self, state: int) -> int | None:
+        """Pure O(1) forced token ID lookup when risk == 00 (deg == 1), else None."""
+        s = index(state)
+        if self.probe_risk(s) != C58_DFA_RISK_FORCED:
+            return None
+        first, _ = self.row_bounds(s)
+        tok = int(self.edges[first, 0])
+        dest = int(self.edges[first, 1])
+        if not 0 <= tok < self.vocab_size or not 0 <= dest < self.states:
+            raise Cpu58Error(C58_EBOUNDS)
+        return tok
 
     def run(self, logits: np.ndarray, state: int) -> tuple[int, int]:
         self._run(self._spec(logits, state))

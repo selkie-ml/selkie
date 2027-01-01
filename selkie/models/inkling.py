@@ -319,7 +319,7 @@ def _build(order, batch, length, m, *, tiny, draft=None, config=None):
             z = draft.mlp(emit, linear, y, d)
         else:
             route = emit("TopKRouter", (y,), (("experts", top_k, "i32"), ("scores", top_k, "f32")),
-                         (weight("router", (experts, d)), weight("router_bias", (experts,), "f32")),
+                         (weight("router", (experts, d), "f32"), weight("router_bias", (experts,), "f32")),
                          E=experts, K=top_k, norm="sigmoid_bias", scale=cfg.route_scale, lpt=False)
             codec = "nvfp4" if pack_id < 20 else "mxfp8"
             weights = (weight("gu", (experts, 2 * f, d), codec, f"moe_{codec}_gu"),

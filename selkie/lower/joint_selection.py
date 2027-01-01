@@ -302,12 +302,16 @@ def _edge(stages, index, split, p):
 
 def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pressure, *,
                  cost_profile: cost.FusionCostProfile | None = None,
-                 workload: FusionWorkload | None = None) -> Choice | None:
+                 workload: FusionWorkload | None = None, quality_plan=None) -> Choice | None:
     """Choose a shared split factor for eligible regions and a sync for their reduction.
 
     Unsplit templates consider the first dependent edge. Other ordered boundaries
     retain their drains. Independent runs may occupy a single concurrent epoch.
     """
+    if quality_plan is not None:
+        from .quality_plan import validate_quality_plan
+        validate_quality_plan(quality_plan)
+        extra_us = quality_plan.cost.total_extra_us
     if not regions:
         return None
     require(len(regions) <= MAX_NODES, "too many regions in template")
@@ -411,4 +415,7 @@ def select_joint(regions: tuple, profile: TargetProfile | HardwareKnowledge, pre
                 if isfinite(price) and price >= 0 and (best is None or price < best.estimated_us):
                     sync = _CONCURRENT if epochs != sequential and split == 1 else strategy
                     best = Choice(split, sync, epochs, price)
+    if best is not None and quality_plan is not None:
+        # Epilogues run once outside the split and synchronization search.
+        return replace(best, estimated_us=best.estimated_us + extra_us)
     return best

@@ -91,6 +91,9 @@ def test_full_llama_and_qwen3():
         if w.codec == "q4_g64":
             assert w.scale_dtype == "float16"
             size += prod(w.shape) // 64 * 36
+        elif w.name.endswith("router.weight"):
+            assert w.codec == "f32"
+            size += prod(w.shape) * 4
         else:
             assert w.codec == "bf16"
             size += prod(w.shape) * 2

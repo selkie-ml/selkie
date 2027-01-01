@@ -60,6 +60,18 @@ inline int dispatch(const CpuHost& h, CpuTask task, void* ctx) noexcept {
 inline uint64_t split(uint64_t n, int i, int count) noexcept {
     return n / count * i + std::min<uint64_t>(i, n % count);
 }
+// Unified 2-bit/state DFA risk sidecar helpers (ceil(S/4) bytes, LSB-first).
+inline uint64_t dfa_risk_bytes(uint64_t states) noexcept {
+    return ceil_div(states, 4);
+}
+inline uint8_t dfa_get_risk(const uint8_t* sidecar, uint64_t state) noexcept {
+    return static_cast<uint8_t>((sidecar[state >> 2] >> (2u * (state & 3u))) & 3u);
+}
+inline void dfa_set_risk(uint8_t* sidecar, uint64_t state, uint8_t risk) noexcept {
+    const uint64_t shift = 2u * (state & 3u);
+    sidecar[state >> 2] = static_cast<uint8_t>(
+        (sidecar[state >> 2] & ~(3u << shift)) | ((risk & 3u) << shift));
+}
 
 int size_sparse(const CpuCall&, PlanHeader58&) noexcept;
 int size_kv(const CpuCall&, PlanHeader58&) noexcept;

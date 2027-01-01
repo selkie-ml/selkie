@@ -103,6 +103,12 @@ enum Cpu58Flags {
     C58_ALLOW_DICT = 32u, C58_BENCH_FULL = 64u,
     C58_FORCE_DENSE = 128u
 };
+enum Cpu58DfaRisk {
+    C58_DFA_RISK_FORCED = 0,
+    C58_DFA_RISK_PROSE  = 1,
+    C58_DFA_RISK_STRUCT = 2,
+    C58_DFA_RISK_ENUM   = 3
+};
 
 typedef struct CpuTier {
     uint32_t tag, cores, per_cluster, l1d_kib;

@@ -53,13 +53,20 @@ def test_layout():
     c = _moe()
     assert c.has_qk_norm and c.q_dim == 8*c.kv_dim == 4096 and not c.shared_expert
     sizes, tensors = weight_layout(c)
-    assert len(tensors) == 1351 and sum(sizes.values()) == 17174622208
+    assert len(tensors) == 1255 and sum(sizes.values()) == 17217875968
+    assert sizes["router"] == 48 * 128 * 2048 * 4 == 50331648
     assert sum(v for k, v in sizes.items() if k.startswith("experts")) == 48*339738624
-    assert sum(v[2] == "BF16" for v in tensors.values()) == 965
+    assert sum(v[2] == "BF16" for v in tensors.values()) == 869
+    assert sum(v[2] == "F32" for v in tensors.values()) == 48
     assert len(sizes) <= 31
     for layer in range(48):
         prefix = f"model.layers.{layer}."
-        shapes = {"mlp.gate": (128, 2048), "self_attn.q_proj": (4096, 2048),
+        family, offset, dtype, shape = tensors[prefix + "mlp.gate.weight"]
+        assert (family, dtype, shape) == ("router", "F32", (128, 2048))
+        assert offset % 128 == 0 and offset < sizes[family]
+        assert prefix + "mlp.gate.scales" not in tensors
+        assert prefix + "mlp.gate.biases" not in tensors
+        shapes = {"self_attn.q_proj": (4096, 2048),
                   "self_attn.k_proj": (512, 2048), "self_attn.v_proj": (512, 2048),
                   "self_attn.o_proj": (2048, 4096), "mlp.switch_mlp.gate_proj": (128, 768, 2048),
                   "mlp.switch_mlp.up_proj": (128, 768, 2048), "mlp.switch_mlp.down_proj": (128, 2048, 768)}
@@ -81,9 +88,10 @@ def test_full_tapes(nax, monkeypatch):
         _moe(), max_batch=64, prefill_chunk=1024, bursts=True, grouped_min_rows=4, use_nax=nax)
     assert ("hf_gqa_split_1_nax" in kernels) == nax
     moe_nax = {k for k in kernels if k.startswith("hf_moe_") and k.endswith("_nax")}
-    expected_nax = {"hf_moe_router_nax"} | {
+    expected_nax = {
         f"hf_moe_{kind}_grouped_tm{tm}_nax" for kind in ("gate_up", "down") for tm in (16, 32)}
     assert moe_nax == (expected_nax if nax else set())
+    assert "hf_moe_router_f32" in kernels and "hf_moe_router_q4" not in kernels
     assert all(("matmul2d" in spec["source"]) == k.endswith("_nax") for k, spec in kernels.items())
     for src in {k["source"] for k in kernels.values()}:
         assert "@" not in src and src.count("{") == src.count("}")
@@ -106,7 +114,7 @@ def test_full_tapes(nax, monkeypatch):
             kernel = op["kernel_id"]
             assert len(op["bindings"]) <= 30
             if kernel.startswith("hf_moe_router_"):
-                assert kernel == ("hf_moe_router_nax" if nax and name.startswith("prefill") else "hf_moe_router_q4")
+                assert kernel == "hf_moe_router_f32"
             if name == "decode_b1" and kernel.startswith(("hf_moe_gate_up_", "hf_moe_down_")):
                 assert kernel.endswith("_gather_q4")
             if "indirect_grid" in op:
@@ -406,7 +414,8 @@ def _probe_weights(c):
     sizes, layout = weight_layout(c)
     buffers = {k: np.zeros(size, np.uint8) for k, size in sizes.items()}
     for name, (key, offset, dtype, shape) in layout.items():
-        a = np.ndarray(shape, "<u4" if dtype == "U32" else "<u2", buffer=buffers[key], offset=offset)
+        np_dtype = "<u4" if dtype == "U32" else "<f4" if dtype == "F32" else "<u2"
+        a = np.ndarray(shape, np_dtype, buffer=buffers[key], offset=offset)
         if key.startswith("experts"):
             if dtype == "U32":
                 a[:] = np.arange(1, 129, dtype=np.uint32)[:, None, None] % 16 * 0x11111111
@@ -421,10 +430,14 @@ def _probe_weights(c):
                     a[:] = _bf16(np.arange(1, 5)/1024)
                 else:
                     a[:] = _bf16(np.arange(4)/2048)
-        elif key == "router" and name.endswith("biases"):
+        elif key == "router" and name.endswith("gate.weight"):
             # Positive rows select 0..7, negative rows select 120..127.
-            a[8:, 1] = _bf16(-1/128)
-            a[120:, 1] = _bf16(-2/128)
+            if dtype == "F32":
+                a[8:, 0] = -0.5
+                a[120:, 0] = -1.0
+            else:
+                a[8:, 0] = _bf16(-0.5)
+                a[120:, 0] = _bf16(-1.0)
         elif key == "norms":
             a[:] = _bf16(1.)
     return HFQ4Weights(c, buffers, None)
@@ -442,7 +455,7 @@ def test_four_shard_upload(tmp_path):
         data, header = bytearray(), {}
         for key, (family, off, dtype, shape) in list(layout.items())[i::4]:
             index[key] = path.name
-            length = math.prod(shape)*(4 if dtype == "U32" else 2)
+            length = math.prod(shape)*(4 if dtype in ("U32", "F32") else 2)
             header[key] = dict(dtype=dtype, shape=shape, data_offsets=[len(data), len(data)+length])
             data.extend(weights.buffers[family][off:off+length].tobytes())
         meta = json.dumps(header).encode()

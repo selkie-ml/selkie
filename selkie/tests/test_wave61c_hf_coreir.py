@@ -610,12 +610,12 @@ class _Reference:
 def _feeds(graph):
     rng = np.random.default_rng(6103)
     return {v.name: rng.normal(0, .19, v.shape) for v in (graph.values[i] for i in graph.inputs)
-            if v.dtype == "float64"}
+            if v.dtype in ("float64", "f32")}
 
 
 def _parity(family, seq=9, **overrides):
     c = dict(default_hf_config(family, tiny=True), **overrides)
-    graph = lower_hf_config_to_coreir(c, seq=seq).expand()
+    graph = lower_hf_config_to_coreir(c, seq=seq, router_dtype="float64").expand()
     feed = _feeds(graph)
     tokens = np.arange(seq)[None]
     got = run_graph(graph, dict(feed, tokens=tokens)).outputs[0]
@@ -754,7 +754,7 @@ def test_episode_partition_invariance(family):
         c["rope_scaling"]["original_max_position_embeddings"] = 5
     else:
         c.update(loop_start=0, loop_end=2, loop_passes=3)
-    model = lower_hf_config_to_coreir(c, seq=SymVar("T", 1, 10), ring_cap=10)
+    model = lower_hf_config_to_coreir(c, seq=SymVar("T", 1, 10), ring_cap=10, router_dtype="float64")
     graph = model.expand()
     feed = _feeds(graph)
 

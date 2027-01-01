@@ -1,6 +1,7 @@
 """Static device selection and decode workspace admission. No device discovery."""
 from dataclasses import dataclass
-from math import prod
+from math import isfinite, prod
+from typing import TYPE_CHECKING
 
 from ..contracts import require
 from ..dsl import weight_spec_nbytes
@@ -11,9 +12,18 @@ from ..target import (load_nvidia_sku as load_nvidia_sku,
                       nvidia_profile_from_table as nvidia_profile_from_table)
 from .counters import BACKING_WORDS
 
+if TYPE_CHECKING:
+    from .quality_plan import Tier0QualityPlan
+
 
 @dataclass(frozen=True, slots=True)
 class SKUExecutionPlan:
+    """One decode batch. Scratch includes the FP32 master and all active R1 rows.
+
+    Peak RAM also includes additional resident R1 weights, which stay on device
+    during layer offload. Set r1_extra_resident_bytes only for weights absent
+    from model_bytes. Include allocated variant weights in model_bytes.
+    """
     backend: str
     sku: str
     model_name: str
@@ -31,6 +41,11 @@ class SKUExecutionPlan:
     fp8_tensor_cores: bool = False
     layer_streamed: bool = False
     offload_bytes: int = 0
+    quality_plan: "Tier0QualityPlan | None" = None
+    quality_scratch_bytes: int = 0
+    quality_extra_us: float = 0.0
+    r1_topk_read_bytes: int = 0
+    r1_extra_resident_bytes: int = 0
 
 
 def select_backend_for_profile(profile) -> str:
@@ -87,7 +102,8 @@ def _scratch_bytes(name, m, q, o, flash, max_batch=1):
 
 
 def plan_sku_execution(profile, *, model_name, model_bytes, kv_bytes, ctx=2048, m=4,
-                       max_batch=1, allow_layer_offload: bool = False) -> SKUExecutionPlan:
+                       max_batch=1, allow_layer_offload: bool = False,
+                       quality_plan: "Tier0QualityPlan | None" = None) -> SKUExecutionPlan:
     """Plan one decode batch. The caller supplies resident weight and state bytes."""
     require(all(type(v) is int and v >= 0 for v in (model_bytes, kv_bytes)), "invalid resident bytes")
     require(type(ctx) is int and ctx > 0 and type(m) is int and 1 <= m <= 8, "invalid context or rows")
@@ -109,13 +125,28 @@ def plan_sku_execution(profile, *, model_name, model_bytes, kv_bytes, ctx=2048, 
     # TPU keeps unsplit projections and never allocates an LTW slab.
     global_splits = 0 if ctx <= 1024 else flash
     scratch = _scratch_bytes(name, m, q, o, flash, max_batch)
-    peak = model_bytes + kv_bytes + scratch
+    quality_scratch = r1_read = r1_resident = 0
+    quality_extra_us = 0.0
+    if quality_plan is not None:
+        from .quality_plan import validate_quality_plan
+        validate_quality_plan(quality_plan)
+        cost = quality_plan.cost
+        rows = max_batch * m
+        quality_scratch = cost.res_fp32_scratch_bytes
+        r1_read = rows * cost.r1_topk_read_bytes
+        r1_resident = cost.r1_extra_resident_bytes
+        quality_extra_us = cost.kv_epilogue_latency_us + rows * cost.r1_topk_latency_us
+        require(all(type(n) is int and n >= 0 for n in (quality_scratch, r1_read, r1_resident)),
+                "invalid quality workspace or resident bytes")
+        require(isfinite(quality_extra_us) and quality_extra_us >= 0, "invalid quality epilogue latency")
+        scratch += quality_scratch + r1_read
+    peak = model_bytes + kv_bytes + scratch + r1_resident
     budget = 9 * profile.ram_bytes // 10
     offload = 0
     if peak > budget and allow_layer_offload and backend == "cuda_cute":
         # Keep state and scratch resident. Estimate a fixed 2 GiB weight reserve
         # plus up to four average layers, counting shared blocks only once.
-        available = budget - kv_bytes - scratch
+        available = budget - kv_bytes - scratch - r1_resident
         floor = min(model_bytes, 2 << 30)
         require(available >= floor, "OOM: state, scratch and minimum weight window exceed RAM budget")
         layers = _WORKSPACE[name].weight_layers
@@ -128,6 +159,9 @@ def plan_sku_execution(profile, *, model_name, model_bytes, kv_bytes, ctx=2048, 
         standalone_gemv=m == 1, ballot_moe=bool(_WORKSPACE[name].experts) and backend != "tpu_pallas",
         greedy_head=name != "draft", scratch_bytes=scratch, peak_ram_bytes=peak, ram_budget_bytes=budget,
         has_pdl=has_pdl, fp8_tensor_cores=fp8, layer_streamed=offload > 0, offload_bytes=offload,
+        quality_plan=quality_plan, quality_scratch_bytes=quality_scratch,
+        quality_extra_us=quality_extra_us, r1_topk_read_bytes=r1_read,
+        r1_extra_resident_bytes=r1_resident,
     )
 
 
@@ -166,8 +200,12 @@ def estimate_model_resident_bytes(model_spec: ModelSpec, *,
 
 
 def plan_model_on_sku(profile, model_spec: ModelSpec, *, ctx: int | None = None,
-                      m: int | None = None, allow_layer_offload: bool = False) -> SKUExecutionPlan:
+                      m: int | None = None, allow_layer_offload: bool = False,
+                      quality_plan: "Tier0QualityPlan | None" = None) -> SKUExecutionPlan:
     """Use the model's allocation sizes even when planning a shorter decode."""
+    if quality_plan is not None:
+        from .quality_plan import validate_quality_plan
+        validate_quality_plan(quality_plan, model_spec=model_spec)
     resolved_ctx = model_spec.max_len if ctx is None else ctx
     resolved_m = model_spec.max_verify_m if m is None else m
     require(type(resolved_ctx) is int and resolved_ctx <= model_spec.max_len,
@@ -179,5 +217,5 @@ def plan_model_on_sku(profile, model_spec: ModelSpec, *, ctx: int | None = None,
     return plan_sku_execution(
         profile, model_name=model_spec.name, model_bytes=weights, kv_bytes=state,
         ctx=resolved_ctx, m=resolved_m, max_batch=model_spec.max_batch,
-        allow_layer_offload=allow_layer_offload,
+        allow_layer_offload=allow_layer_offload, quality_plan=quality_plan,
     )

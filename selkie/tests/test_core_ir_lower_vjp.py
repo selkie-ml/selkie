@@ -38,10 +38,10 @@ from selkie.verifier_core import derive_commit_bindings
 
 O = ir.CoreOp
 MODELS = (
-    (qwen3_30b_a3b, 773, 17192710144, 48, 48, "CanonicalTarget"),
+    (qwen3_30b_a3b, 773, 17217875968, 48, 48, "CanonicalTarget"),
     (llama3_8b, 517, 16060522496, 32, 32, "CanonicalTarget"),
     (dspark, 55, 1226044916, 0, 7, "DraftKLNeutral"),
-    (inkling_2_mini, 805, 17775178984, 0, 240, "CanonicalTarget"),
+    (inkling_2_mini, 805, 17789334760, 0, 240, "CanonicalTarget"),
 )
 
 
