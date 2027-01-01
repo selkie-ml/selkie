@@ -18,7 +18,7 @@ __all__ = (
     "dram_cut_fast_memory_bytes", "packed_weight_bytes", "hk_gemm_bytes",
     "hk_gemm_heterogeneous_bytes", "quantized_gemm_io_floor", "attention_io_floor",
     "tree_attention_io_floor", "moe_io_floor", "elementwise_chain_io_floor", "remat_knapsack_io_floor",
-    "compute_io_floor", "account_io",
+    "compute_io_floor", "account_io", "revolve_min_repetitions", "revolve_min_fwd_steps",
 )
 
 
@@ -511,51 +511,108 @@ class RematIOFloor:
     revolve_extra_fwds: int
     tier: str
     reason: str | None = None
+    revolve_slots: int = 0
+    revolve_fwd_steps: int = 0
+    revolve_excess_read_bytes: int = 0
+
+
+def revolve_min_repetitions(n: int, c: int) -> int:
+    """Least binomial repetition depth covering n layers with c slots."""
+    _counts(n, c)
+    if n <= 1:
+        return 0
+    _counts(c, minimum=1)
+    lo, hi = 0, 1
+    while comb(c + hi, c) < n:
+        lo, hi = hi, 2 * hi
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if comb(c + mid, c) < n:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def revolve_min_fwd_steps(n: int, c: int) -> int:
+    """Griewank–Walther optimal additional forward steps."""
+    _counts(n, c)
+    if n <= 1:
+        return 0
+    if c <= 1:
+        return n * (n - 1) // 2
+    r = revolve_min_repetitions(n, c)
+    return r * n - comb(c + r, c + 1)
 
 
 def remat_knapsack_io_floor(
     layer_weight_bytes: Sequence[int], layer_save_bytes: Sequence[int], *,
     activation_budget_bytes: int, grad_accum_extra: bool = False, tier: str = "dram",
+    layer_grad_bytes: Sequence[int] | None = None,
 ) -> RematIOFloor:
     """Fractional checkpoint relaxation for forward and backward passes.
 
     Saving s bytes avoids a weight reread of w bytes at a cost of 2s.
     Rank profitable saves by w/s (equivalently (w-2s)/s), excluding the
-    final layer. Only the last fractional reread needs a byte ceiling.
-    Revolve estimates extra forward sweeps as the smallest r for which
-    comb(k+r, k) covers all layers, using minimum-size checkpoint slots.
-    This depth estimate does not add a second replay charge to the floor.
+    final layer. Round the aggregate reread once. For compatibility,
+    revolve_extra_fwds retains the legacy uniform-minimum-slot depth r
+    including the terminal save. Heterogeneous capacity and optimal steps
+    are separate. io_floor_bytes excludes revolve_excess_read_bytes since
+    this model cannot prove that every replay crosses the memory boundary.
     """
     layers = len(layer_weight_bytes)
     if len(layer_save_bytes) != layers:
         raise ValueError("expected one checkpoint size per layer")
     _counts(activation_budget_bytes, *layer_weight_bytes, *layer_save_bytes)
+    gradients = layer_weight_bytes if layer_grad_bytes is None else layer_grad_bytes
+    if len(gradients) != layers:
+        raise ValueError("expected one gradient size per layer")
+    _counts(*gradients)
     if type(grad_accum_extra) is not bool:
         raise ValueError("expected a boolean gradient accumulation flag")
-    if layers and activation_budget_bytes < min(layer_save_bytes):
-        return RematIOFloor(False, 0, 0, 0, 0, 0, 0, tier,
-                            "activation_budget_below_single_layer_checkpoint")
+    if not layers:
+        return RematIOFloor(True, 0, 0, 0, 0, 0, 0, tier)
+    eligible_saves = layer_save_bytes[:-1]
+    nonzero = sorted(s for s in eligible_saves if s)
+    slots = used = depth = steps = excess = 0
+    for size in nonzero:
+        if used + size > activation_budget_bytes:
+            break
+        used += size
+        slots += 1
+    legacy_size = min((s for s in layer_save_bytes if s), default=0)
+    if legacy_size and activation_budget_bytes < sum(layer_save_bytes):
+        depth = revolve_min_repetitions(layers, max(1, activation_budget_bytes // legacy_size))
+    if activation_budget_bytes < sum(eligible_saves):
+        steps = revolve_min_fwd_steps(layers, slots)
+        if slots:
+            excess = max(0, steps - (layers - 1 - slots)) * min(layer_weight_bytes)
+    if layers > 1 and activation_budget_bytes < min(eligible_saves):
+        return RematIOFloor(False, 0, 0, 0, 0, 0, depth, tier,
+                            "activation_budget_below_single_layer_checkpoint",
+                            revolve_fwd_steps=steps)
 
     remaining = activation_budget_bytes
-    rereads = saved = 0
-    candidates = [(Fraction(w, s), s) for w, s in zip(layer_weight_bytes[:-1], layer_save_bytes[:-1])
-                  if s > 0]
+    saved = 0
+    reread_exact = Fraction(0)
+    candidates = []
+    for w, s in zip(layer_weight_bytes[:-1], eligible_saves):
+        if s:
+            candidates.append((Fraction(w, s), s))
+        else:
+            reread_exact += w
     for density, size in sorted(candidates, reverse=True):
         take = min(remaining, size) if density > 2 else 0
         saved += take
         remaining -= take
-        rereads += ceil(density * (size - take))
+        reread_exact += density * (size - take)
 
-    depth = 0
-    if activation_budget_bytes < sum(layer_save_bytes):
-        slot_size = min(s for s in layer_save_bytes if s)
-        slots = max(1, activation_budget_bytes // slot_size)
-        while comb(slots + depth, slots) < layers:
-            depth += 1
+    rereads = ceil(reread_exact)
     weights = sum(layer_weight_bytes)
-    grad = weights * (2 if grad_accum_extra else 1)
+    grad = sum(gradients) * (2 if grad_accum_extra else 1)
     total = 2 * weights + grad + 2 * saved + rereads
-    return RematIOFloor(True, total, 2 * weights, grad, 2 * saved, rereads, depth, tier)
+    return RematIOFloor(True, total, 2 * weights, grad, 2 * saved, rereads, depth, tier,
+                        revolve_slots=slots, revolve_fwd_steps=steps, revolve_excess_read_bytes=excess)
 
 
 def compute_io_floor(accesses: tuple[IOAccess, ...], *, fast_memory_bytes: int,
