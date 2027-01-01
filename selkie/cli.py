@@ -91,15 +91,28 @@ def _run_numcheck(args):
 
 
 def _serve(args):
+    from inspect import signature
+    from .lower.execution_policy import policy_config_from_args
     from .serve.server import run_server
 
+    policy_cfg = policy_config_from_args(args)
     resolver = getattr(sys.modules.get("selkie"), "_resolve_serve_engine", None)
     if not callable(resolver):
         raise RuntimeError("Serving requires the selkie package entry point")
     if not 0 <= args.port <= 65535:
         raise ValueError("--port must be between 0 and 65535")
-    engine = resolver(args.model, backend=args.backend, quant=args.quant,
-                      max_model_len=args.max_model_len, served_model_name=args.served_model_name)
+    options = dict(backend=args.backend, quant=args.quant, max_model_len=args.max_model_len,
+                   served_model_name=args.served_model_name)
+    if args.execution_policy is not None and args.backend != "echo":
+        # The current resolver passes arbitrary kwargs through to strict adapters.
+        if "execution_policy" in signature(resolver).parameters:
+            options["execution_policy"] = policy_cfg.policy.value
+        else:
+            raise ValueError(
+                f"Serving backend {args.backend!r} does not support "
+                f"--execution-policy {policy_cfg.policy.value}"
+            )
+    engine = resolver(args.model, **options)
     return run_server(engine, host=args.host, port=args.port, api_key=args.api_key,
                       json_output=args.json)
 
@@ -446,6 +459,12 @@ def _optimize(args):
     learn = getattr(args, "learn", False)
     if learn and args.physical_overlay is not None:
         raise ValueError("--learn cannot be combined with --physical-overlay")
+    from .lower.execution_policy import ExecutionPolicy, policy_config_from_args
+
+    policy_cfg = policy_config_from_args(args)
+    if policy_cfg.forbid_fp_reassociation and args.allow_bounded:
+        raise ValueError("--execution-policy exact forbids --allow-bounded reassociation")
+    allow_bounded = args.allow_bounded or policy_cfg.policy is ExecutionPolicy.FAST
     pkg = sys.modules.get("selkie")
     opt_fn = getattr(pkg, "optimize", None)
     if not callable(opt_fn):
@@ -458,18 +477,21 @@ def _optimize(args):
         target = apply_tier_b_overlay(profile, physical, expected_sku=physical.sku)
     if learn:
         with pkg.open_learning(target) as session:
-            learning = session.optimize(spec, max_ram_bytes=cap, allow_bounded_reassoc=args.allow_bounded,
+            learning = session.optimize(spec, max_ram_bytes=cap, allow_bounded_reassoc=allow_bounded,
                                         top_k=args.top_k, m=args.m, ctx=args.ctx, e_l=args.el,
                                         allow_codec_search=not args.no_codec_search)
         result = learning.optimize_result
         if result is None:
             if args.json:
-                _json(dict(model=args.model, target=target, learning=learning.to_learning_dict()))
+                payload = dict(model=args.model, target=target, learning=learning.to_learning_dict())
+                if args.execution_policy is not None:
+                    payload["execution_policy"] = policy_cfg.policy.value
+                _json(payload)
             else:
                 _learning_summary(learning)
             return 1
     else:
-        result = opt_fn(spec, target, max_ram_bytes=cap, allow_bounded_reassoc=args.allow_bounded,
+        result = opt_fn(spec, target, max_ram_bytes=cap, allow_bounded_reassoc=allow_bounded,
                         top_k=args.top_k, m=args.m, ctx=args.ctx, e_l=args.el,
                         allow_codec_search=not args.no_codec_search)
     default_m = args.m or spec.max_verify_m
@@ -478,6 +500,8 @@ def _optimize(args):
     if args.json:
         payload = dict(model=args.model, target=result.profile.key.sku, incumbent=incumbent,
                        best=best, pareto_frontier=frontier, search_ms=result.search_ms)
+        if args.execution_policy is not None:
+            payload["execution_policy"] = policy_cfg.policy.value
         if learn:
             payload["learning"] = learning.to_learning_dict()
         return _json(payload)
@@ -1128,6 +1152,7 @@ def _tune(args):
 
 def main(argv: list[str] | None = None, *, registry=None) -> int:
     from importlib.metadata import PackageNotFoundError, version as _pkg_version
+    from .lower.execution_policy import register_execution_policy_args
     from .numcheck.command import register_subparser
     from .serve.engine import BackendUnavailableError
 
@@ -1181,6 +1206,8 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
         if learn_opt_in and name in {"optimize", "sim", "profile"}:
             cmd.add_argument("--learn", action="store_true", default=False, help="Enable local learning")
         cmd.add_argument("--json", action="store_true", help="Write machine-readable JSON")
+        if name in {"serve", "optimize"}:
+            register_execution_policy_args(cmd)
         if name in {"models", "doctor"}:
             continue
         if name == "serve":

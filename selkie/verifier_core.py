@@ -56,7 +56,13 @@ def _name(s):
 
 
 def _names(items):
-    return type(items) is tuple and (not items or all(map(_name, items)))
+    if type(items) is not tuple:
+        return False
+    valid = _valid_name
+    for s in items:
+        if type(s) is not str or not valid(s):
+            return False
+    return True
 
 
 def _positive(x):
@@ -64,13 +70,33 @@ def _positive(x):
 
 
 def _shape(shape):
-    return type(shape) is tuple and bool(shape) and all(map(_positive, shape))
+    if type(shape) is not tuple or not shape:
+        return False
+    for x in shape:
+        if type(x) is not int or x <= 0:
+            return False
+    return True
 
 
 def nonoverlapping_strides(shape, strides, itemsize=1):
     """Prove disjoint elements in stride order, allowing padding and permutation."""
-    if len(shape) != len(strides):
+    ndim = len(shape)
+    if ndim != len(strides):
         return False
+    # Fast path for standard descending non-negative contiguous/padded row-major layouts.
+    span = itemsize
+    descending = True
+    for i in range(ndim - 1, -1, -1):
+        n = shape[i]
+        if n <= 1:
+            continue
+        s = strides[i]
+        if s < span:
+            descending = False
+            break
+        span += (n - 1) * s
+    if descending:
+        return True
     span = itemsize
     axes = [(abs(s), n) for n, s in zip(shape, strides) if n > 1]
     axes.sort()
@@ -170,10 +196,11 @@ def _check_pure_descriptor(obj, _seen=None, _snapshot=None, _schemas=None):
 
 
 def _check_value(obj, seen, snapshot, schemas):
+    leaves = _LEAVES
     cls = type(obj)
     if cls is tuple:
         for item in obj:
-            if type(item) not in _LEAVES and item is not None:
+            if type(item) not in leaves and item is not None:
                 _check_value(item, seen, snapshot, schemas)
         return
     if cls is float:
@@ -204,17 +231,25 @@ def _check_value(obj, seen, snapshot, schemas):
         else:
             schemas[_NEEDS_HASH] = None
     declared, names, getter = schema
-    if names is not None and hasattr(obj, "__dict__"):
-        attrs = vars(obj)
-        if len(attrs) != len(declared) or attrs.keys() != names:
-            # An unexpected attribute can itself shadow dataclass metadata.
-            _descriptor_schema(obj)
-            extra = set(attrs.keys()) - names
-            raise VerificationError(f"undeclared attributes on {cls.__name__}: {sorted(extra)}")
-        if snapshot is not None:
-            # Keep the items of a private copy, without allocating one tuple per key.
-            items = attrs.copy().items() if type(attrs) is dict else tuple(attrs.items())
-            snapshot.dictionaries.append((obj, items))
+    if names is not None:
+        if (type(cls) is type and cls.__getattribute__ is object.__getattribute__
+                and not any("__getattr__" in base.__dict__ for base in cls.__mro__)):
+            try:
+                attrs = object.__getattribute__(obj, "__dict__")
+            except AttributeError:
+                attrs = None
+        else:
+            attrs = vars(obj) if hasattr(obj, "__dict__") else None
+        if attrs is not None:
+            if len(attrs) != len(declared) or attrs.keys() != names:
+                # An unexpected attribute can itself shadow dataclass metadata.
+                _descriptor_schema(obj)
+                extra = set(attrs.keys()) - names
+                raise VerificationError(f"undeclared attributes on {cls.__name__}: {sorted(extra)}")
+            if snapshot is not None:
+                # Keep the items of a private copy, without allocating one tuple per key.
+                items = attrs.copy().items() if type(attrs) is dict else tuple(attrs.items())
+                snapshot.dictionaries.append((obj, items))
     try:
         values = getter(obj)
     except AttributeError:
@@ -224,21 +259,25 @@ def _check_value(obj, seen, snapshot, schemas):
                 value = getattr(obj, name)
             except AttributeError:
                 raise VerificationError(f"missing field on {cls.__name__}: {name}") from None
-            if value is not None and type(value) not in _LEAVES:
+            if value is not None and type(value) not in leaves:
                 _check_value(value, seen, snapshot, schemas)
         raise
     if snapshot is not None:
         snapshot.fields.extend((obj, getter, values))
     for value in values:
+        vt = type(value)
+        if vt in leaves or value is None:
+            continue
         # Tuple fields (shapes, operands, attributes) are predominantly leaves.
-        if type(value) is tuple:
+        if vt is tuple:
             for item in value:
-                # Attribute and inventory pairs have a primitive name.
-                if type(item) is tuple and len(item) == 2 and type(item[0]) is str:
+                it = type(item)
+                if it is tuple and len(item) == 2 and type(item[0]) is str:
                     item = item[1]
-                if type(item) not in _LEAVES and item is not None:
+                    it = type(item)
+                if it not in leaves and item is not None:
                     _check_value(item, seen, snapshot, schemas)
-        elif type(value) not in _LEAVES and value is not None:
+        else:
             _check_value(value, seen, snapshot, schemas)
 
 
@@ -443,10 +482,14 @@ def _node_attributes(node, spec, cache):
         return _attributes(node, spec)
     # Ordinary tuple equality conflates 1, True and 1.0, including in nested
     # segments. Version 2 preserves their exact types without reference IDs.
-    try:
-        key = kind, node.order, dumps(node.attrs, 2)
-    except (ValueError, TypeError, OverflowError):
-        return _attributes(node, spec)
+    raw = node.attrs
+    if not raw:
+        key = id(kind), id(node.order), b""
+    else:
+        try:
+            key = id(kind), id(node.order), dumps(raw, 2)
+        except (ValueError, TypeError, OverflowError):
+            return _attributes(node, spec)
     attrs = cache.get(key)
     if attrs is None:
         attrs = cache[key] = _attributes(node, spec)
@@ -952,8 +995,10 @@ def _verify(spec, registry, policy, *, _snapshot=None):
             and 0 <= spec.eos_token_id < spec.vocab), "invalid EOS token")
     require(type(spec.contract) in (PrefixInvariant, CanonicalTarget, DraftKLNeutral), "unknown prefix contract")
     spec.contract.validate()
-    require(all(type(t) is tuple for t in (spec.weight_packs, spec.state_slots, spec.pre_ops,
-            spec.visits, spec.post_ops, spec.commit_bindings)), "model descriptors must be immutable tuples")
+    require(type(spec.commit_bindings) is tuple and type(spec.weight_packs) is tuple
+            and type(spec.state_slots) is tuple and type(spec.pre_ops) is tuple
+            and type(spec.visits) is tuple and type(spec.post_ops) is tuple,
+            "model descriptors must be immutable tuples")
     scopes, owners, reserved, weights = _weights(spec.weight_packs)
     slots, allocations = _slots(spec.state_slots, reserved)
     ids = set()
@@ -976,13 +1021,25 @@ def _verify(spec, registry, policy, *, _snapshot=None):
                 and _names(node.state_reads) and _names(node.state_writes)
                 and type(node.outputs) is tuple, "invalid operation bindings")
         attrs = _node_attributes(node, spec, attr_cache)
-        require(set(node.inputs) <= defined, "undefined input or SSA dominance failure")
+        for x in node.inputs:
+            if x not in defined:
+                raise VerificationError("undefined input or SSA dominance failure")
         if node.weights:
-            require(set(node.weights) <= weight_names, "undeclared weight")
+            for w in node.weights:
+                if w not in weight_names:
+                    raise VerificationError("undeclared weight")
         if node.state_reads or node.state_writes:
-            require(reserved.isdisjoint(node.state_writes), "write to read-only weight")
-            require(set(node.state_reads + node.state_writes) <= slot_names, "undeclared state")
-            require(len(set(node.state_writes)) == len(node.state_writes), "duplicate state writes")
+            for sw in node.state_writes:
+                if sw in reserved:
+                    raise VerificationError("write to read-only weight")
+            for sr in node.state_reads:
+                if sr not in slot_names:
+                    raise VerificationError("undeclared state")
+            for sw in node.state_writes:
+                if sw not in slot_names:
+                    raise VerificationError("undeclared state")
+            if len(node.state_writes) > 1 and len(set(node.state_writes)) != len(node.state_writes):
+                raise VerificationError("duplicate state writes")
         if node.op is OpKind.Linear:
             _linear(node, attrs, weights, spec.vocab)
         if node.op in _FEATURE_OPS:
