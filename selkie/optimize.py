@@ -67,6 +67,11 @@ class BackendRunner(Protocol):
 
 
 _runners: dict[str, BackendRunner] = {}
+_PREDICT_ONLY = object()
+
+
+def _plan_for_learning(model_spec, profile, **options):
+    return optimize(model_spec, profile, runner=_PREDICT_ONLY, **options)
 
 
 def _validate_runner(runner):
@@ -735,7 +740,9 @@ def optimize(model_spec, target="auto", *, max_ram_bytes: int | None = None,
     start = perf_counter()
     profile = model_sim.resolve_profile(target, probe_fn=probe)
     probe_s = perf_counter() - start
-    if runner is None:
+    if runner is _PREDICT_ONLY:
+        runner = None
+    elif runner is None:
         runner = _runners.get(profile.key.backend)
     if runner is not None:
         _validate_runner(runner)
