@@ -51,16 +51,38 @@ __device__ __forceinline__ Word fold_vec(uint4 v) {
     return (Word(v.x) | (Word(v.y) << 32)) + v.z + v.w;
 }
 
-// Keep four independent transactions in flight. The tail also covers non-grid multiples.
+__device__ __forceinline__ uint4 nt_load_u4(const uint4 *p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    using Words = unsigned int __attribute__((ext_vector_type(4)));
+    Words v = __builtin_nontemporal_load(reinterpret_cast<const Words *>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ void nt_store_u4(uint4 *p, uint4 val) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    using Words = unsigned int __attribute__((ext_vector_type(4)));
+    Words v = {val.x, val.y, val.z, val.w};
+    __builtin_nontemporal_store(v, reinterpret_cast<Words *>(p));
+#else
+    *p = val;
+#endif
+}
+
+// Keep four independent non-temporal HBM transactions in flight, bypassing
+// MALL write-allocate/writeback knees across 32-96 MiB rotating sweeps.
 __device__ __forceinline__ void stream_read(const uint4 *src, Word *sink, Word n) {
     Word i = Word(blockIdx.x) * Word(blockDim.x) + Word(threadIdx.x);
     Word stride = Word(gridDim.x) * Word(blockDim.x);
     Word acc = 0;
     for (; i + 3 * stride < n; i += 4 * stride) {
-        uint4 a = src[i], b = src[i + stride], c = src[i + 2 * stride], d = src[i + 3 * stride];
+        uint4 a = nt_load_u4(src + i), b = nt_load_u4(src + i + stride);
+        uint4 c = nt_load_u4(src + i + 2 * stride), d = nt_load_u4(src + i + 3 * stride);
         acc ^= fold_vec(a) ^ fold_vec(b) ^ fold_vec(c) ^ fold_vec(d);
     }
-    for (; i < n; i += stride) acc ^= fold_vec(src[i]);
+    for (; i < n; i += stride) acc ^= fold_vec(nt_load_u4(src + i));
     for (int delta = 32; delta; delta >>= 1)
         acc ^= __shfl_down(acc, delta, 64);
     if (!(threadIdx.x & 63)) sink[(Word(blockIdx.x) * Word(blockDim.x) + Word(threadIdx.x)) / 64] = acc;
@@ -72,25 +94,26 @@ __device__ __forceinline__ void stream_write(uint4 *dst, unsigned seed, Word n) 
     unsigned s = seed ^ unsigned(i);
     uint4 value = make_uint4(s, s + 1, s + 2, s + 3);
     for (; i + 3 * stride < n; i += 4 * stride) {
-        dst[i] = value;
-        dst[i + stride] = value;
-        dst[i + 2 * stride] = value;
-        dst[i + 3 * stride] = value;
+        nt_store_u4(dst + i, value);
+        nt_store_u4(dst + i + stride, value);
+        nt_store_u4(dst + i + 2 * stride, value);
+        nt_store_u4(dst + i + 3 * stride, value);
     }
-    for (; i < n; i += stride) dst[i] = value;
+    for (; i < n; i += stride) nt_store_u4(dst + i, value);
 }
 
 __device__ __forceinline__ void stream_copy(const uint4 *src, uint4 *dst, Word n) {
     Word i = Word(blockIdx.x) * Word(blockDim.x) + Word(threadIdx.x);
     Word stride = Word(gridDim.x) * Word(blockDim.x);
     for (; i + 3 * stride < n; i += 4 * stride) {
-        uint4 a = src[i], b = src[i + stride], c = src[i + 2 * stride], d = src[i + 3 * stride];
-        dst[i] = a;
-        dst[i + stride] = b;
-        dst[i + 2 * stride] = c;
-        dst[i + 3 * stride] = d;
+        uint4 a = nt_load_u4(src + i), b = nt_load_u4(src + i + stride);
+        uint4 c = nt_load_u4(src + i + 2 * stride), d = nt_load_u4(src + i + 3 * stride);
+        nt_store_u4(dst + i, a);
+        nt_store_u4(dst + i + stride, b);
+        nt_store_u4(dst + i + 2 * stride, c);
+        nt_store_u4(dst + i + 3 * stride, d);
     }
-    for (; i < n; i += stride) dst[i] = src[i];
+    for (; i < n; i += stride) nt_store_u4(dst + i, nt_load_u4(src + i));
 }
 
 __global__ void selkie_hip_stream_read(const uint4 *src, Word *sink, Word n_vec4) {
@@ -105,6 +128,51 @@ __global__ void selkie_hip_stream_copy(const uint4 *src, uint4 *dst, Word n_vec4
 __global__ void selkie_hip_stream_mixed(const uint4 *src, uint4 *dst, Word *sink,
                                                     Word nr, Word nw, unsigned seed) {
     Word common = nr < nw ? nr : nw;
+    Word i = Word(blockIdx.x) * Word(blockDim.x) + Word(threadIdx.x);
+    Word stride = Word(gridDim.x) * Word(blockDim.x);
+    if (nr == 2 * common && nw == common) {
+        Word acc = 0;
+        for (; i + 3 * stride < common; i += 4 * stride) {
+            uint4 a = nt_load_u4(src + i), b = nt_load_u4(src + i + stride);
+            uint4 c = nt_load_u4(src + i + 2 * stride), d = nt_load_u4(src + i + 3 * stride);
+            uint4 ra = nt_load_u4(src + common + i), rb = nt_load_u4(src + common + i + stride);
+            uint4 rc = nt_load_u4(src + common + i + 2 * stride), rd = nt_load_u4(src + common + i + 3 * stride);
+            nt_store_u4(dst + i, a);
+            nt_store_u4(dst + i + stride, b);
+            nt_store_u4(dst + i + 2 * stride, c);
+            nt_store_u4(dst + i + 3 * stride, d);
+            acc ^= fold_vec(ra) ^ fold_vec(rb) ^ fold_vec(rc) ^ fold_vec(rd);
+        }
+        for (; i < common; i += stride) {
+            nt_store_u4(dst + i, nt_load_u4(src + i));
+            acc ^= fold_vec(nt_load_u4(src + common + i));
+        }
+        for (int delta = 32; delta; delta >>= 1)
+            acc ^= __shfl_down(acc, delta, 64);
+        if (!(threadIdx.x & 63)) sink[(Word(blockIdx.x) * Word(blockDim.x) + Word(threadIdx.x)) / 64] = acc;
+        return;
+    }
+    if (nw == 2 * common && nr == common) {
+        unsigned s = seed ^ unsigned(i);
+        uint4 value = make_uint4(s, s + 1, s + 2, s + 3);
+        for (; i + 3 * stride < common; i += 4 * stride) {
+            uint4 a = nt_load_u4(src + i), b = nt_load_u4(src + i + stride);
+            uint4 c = nt_load_u4(src + i + 2 * stride), d = nt_load_u4(src + i + 3 * stride);
+            nt_store_u4(dst + i, a);
+            nt_store_u4(dst + i + stride, b);
+            nt_store_u4(dst + i + 2 * stride, c);
+            nt_store_u4(dst + i + 3 * stride, d);
+            nt_store_u4(dst + common + i, value);
+            nt_store_u4(dst + common + i + stride, value);
+            nt_store_u4(dst + common + i + 2 * stride, value);
+            nt_store_u4(dst + common + i + 3 * stride, value);
+        }
+        for (; i < common; i += stride) {
+            nt_store_u4(dst + i, nt_load_u4(src + i));
+            nt_store_u4(dst + common + i, value);
+        }
+        return;
+    }
     stream_copy(src, dst, common);
     if (nr > common) stream_read(src + common, sink, nr - common);
     if (nw > common) stream_write(dst + common, seed, nw - common);
@@ -455,7 +523,7 @@ ROCM_BW_ROTATING_INNER = 4
 
 @lru_cache(maxsize=1)
 def rocm_probe_source_digest():
-    return sha256((ROCM_LEARN_PROBES_SOURCE + "\n// wave71b.hip.v4").encode()).hexdigest()
+    return sha256((ROCM_LEARN_PROBES_SOURCE + "\n// wave71b.hip.v5").encode()).hexdigest()
 
 
 VALID_LOCAL, VALID_SMEM, VALID_REGS, VALID_MAX_THREADS, VALID_OCC = 1, 2, 4, 8, 16
