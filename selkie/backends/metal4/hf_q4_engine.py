@@ -287,7 +287,8 @@ class HFQ4Metal4Engine:
     """Cache native programs by capacity and share only immutable weight buffers."""
 
     def __init__(self, weights, *, ext=None, max_batch=16, max_seq_len=2048, prefill_chunk=None,
-                 use_nax: bool | None = None, shared_kv=False, moe_dispatch="auto", grouped_min_rows=DEFAULT_GROUPED_MIN_ROWS):
+                 use_nax: bool | None = None, shared_kv=False,
+                 moe_dispatch="auto", grouped_min_rows=DEFAULT_GROUPED_MIN_ROWS):
         if ext is None:
             from .build_ext import load_metal4_ext
             ext = load_metal4_ext()
@@ -371,7 +372,9 @@ class HFQ4Episode:
         self._vocab = engine.config.vocab_size
         self._chunk = engine.prefill_chunk
         self.max_batch, self.max_len = batch, length
-        self._widths = tuple(width for width, _ in decode_buckets(batch))
+        buckets = decode_buckets(batch, config=getattr(engine, "config", None),
+                                 use_nax=getattr(engine, "use_nax", False))
+        self._widths = tuple(width for width, _ in buckets)
         self._positions = [0] * batch
         self.wipe_receipt = None
         program, bindings, self._slots, self._wipe_slots, self._wipe_bytes = spec
@@ -483,17 +486,20 @@ class HFQ4Episode:
             return None
         return self._read(1, capture_logits, started)
 
+    def _decode_width(self, rows, bucket=None):
+        if bucket is None:
+            return next(w for w in self._widths if w >= rows)
+        width = _integer(bucket, rows, self._widths[-1], "bucket")
+        if width not in self._widths:
+            raise ValueError("unsupported decode bucket")
+        return width
+
     @_exclusive
     def step_decode(self, tokens, *, positions=None, capture_logits=True, bucket=None) -> HFQ4StepResult:
         started = perf_counter()
         values = self._tokens(tokens)
         rows = _integer(len(values), 1, self.max_batch, "batch size")
-        if bucket is None:
-            width = next(w for w in self._widths if w >= rows)
-        else:
-            width = _integer(bucket, rows, self._widths[-1], "bucket")
-            if width not in self._widths:
-                raise ValueError("unsupported decode bucket")
+        width = self._decode_width(rows, bucket)
         if positions is None:
             pos = tuple(self._positions[:rows])
             if max(pos) >= self.max_len:
@@ -527,7 +533,7 @@ class HFQ4Episode:
             token_ids = (token_ids,)
         tokens = self._tokens(token_ids)
         rows = _integer(len(tokens), 1, self.max_batch, "batch size")
-        width = next(w for w in self._widths if w >= rows)
+        width = self._decode_width(rows)
         positions = tuple(self._positions[:rows])
         stops = tuple(dict.fromkeys(_integer(i, 0, self._vocab-1, "stop token") for i in stop_token_ids))
         eos = () if ignore_eos else self._engine.config.eos_token_ids

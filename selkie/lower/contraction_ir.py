@@ -5,9 +5,11 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from hashlib import sha256
 import json
+import math
 
 import numpy as np
 
+from ..contracts import OrderPolicy
 from ..numeric import bf16_fence_np, swar_e4m3fn_unpack, swar_e4m3fnuz_unpack
 from .subgraph_ir import NumericContract
 
@@ -38,6 +40,17 @@ class ContractionFamily(str, Enum):
     REG_VEC = "REG_VEC"
     MMA_MFMA = "MMA_MFMA"
     NAX_TCGEN05 = "NAX_TCGEN05"
+
+
+class CoissueMode(str, Enum):
+    NONE = "none"
+    SAME_TG_SIMT_EPILOGUE = "same_tg_simt_epilogue"
+    SAME_TG_HYBRID = "same_tg_hybrid"
+
+
+def uses_mpp(target: str) -> bool:
+    """Recognize the matrix execution ABI in a target or atom descriptor."""
+    return any(tag in target.lower() for tag in ("apple10", "metal4", "mpp"))
 
 
 _FLOAT = ("f32", "bf16", "f16", "fp16")
@@ -173,6 +186,14 @@ class ContractionSchedule:
     waves_tg: int
     stage_b: str = "reg"
     dequant_site: str = "reg"
+    transpose_mn: bool = False
+    hoist_zero_point: bool = False
+    hoist_bias: float = 0.0
+    hoist_scope: str = "group"
+    cache_policy: str = "default"
+    coissue_mode: CoissueMode = CoissueMode.NONE
+    prologue_ops: tuple[str, ...] = ()
+    epilogue_ops: tuple[str, ...] = ()
 
     def __post_init__(self):
         object.__setattr__(self, "family", ContractionFamily(self.family))
@@ -185,12 +206,46 @@ class ContractionSchedule:
             raise ValueError("bk must be a multiple of 32")
         if self.split_k not in _SPLITS:
             raise ValueError("split_k must be 1, 2, 4 or 8")
+        if type(self.transpose_mn) is not bool or type(self.hoist_zero_point) is not bool:
+            raise ValueError("transpose_mn and hoist_zero_point must be booleans")
+        if (type(self.hoist_bias) not in (int, float) or not math.isfinite(self.hoist_bias)
+                or self.hoist_bias < 0 or self.hoist_scope not in ("none", "group")):
+            raise ValueError("invalid hoist_bias or hoist_scope")
+        if self.cache_policy not in ("default", "cs_nc") or not isinstance(self.coissue_mode, CoissueMode):
+            raise ValueError("invalid cache_policy or coissue_mode")
+        for ops in (self.prologue_ops, self.epilogue_ops):
+            if type(ops) is not tuple or any(type(op) is not str or not op.strip() for op in ops):
+                raise ValueError("expected a tuple of nonempty operation names")
+
+    @classmethod
+    def from_dict(cls, data: dict) -> ContractionSchedule:
+        """Restore enum and tuple types lost in a JSON round trip."""
+        data = data.copy()
+        for key in ("prologue_ops", "epilogue_ops"):
+            if isinstance(data.get(key), list):
+                data[key] = tuple(data[key])
+        if "coissue_mode" in data:
+            data["coissue_mode"] = CoissueMode(data["coissue_mode"])
+        return cls(**data)
+
+    @property
+    def physical_mn(self) -> tuple[int, int]:
+        return (self.bn, self.bm) if self.transpose_mn else (self.bm, self.bn)
+
+    @property
+    def requires_matrix_features(self) -> bool:
+        return (self.transpose_mn or self.hoist_zero_point or self.coissue_mode != CoissueMode.NONE
+                or bool(self.prologue_ops or self.epilogue_ops))
 
     @property
     def dispatch_family(self) -> ContractionFamily:
-        if self.family == ContractionFamily.REG_VEC and self.bm >= 16:
-            return ContractionFamily.MMA_MFMA
         return self.family
+
+    @property
+    def dispatch_rejection(self) -> str:
+        if self.family == ContractionFamily.REG_VEC and self.bm > 8:
+            return "REG_VEC requires bm <= 8. Select a matrix family for contraction_dispatch"
+        return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,14 +285,65 @@ class ContractionSpec:
         if self.approx_firewall and self.numeric != _STRICT:
             raise ValueError("strict FP32 and zero tolerances required by approx_firewall")
 
-    def validate_schedule(self, schedule: ContractionSchedule) -> None:
+    def validate_schedule(self, schedule: ContractionSchedule, *, order: OrderPolicy | None = None,
+                          arch: str | None = None, atom_mnk: tuple[int, int, int] | None = None) -> None:
+        self._validate_arithmetic(schedule, order, arch, atom_mnk)
+        if schedule.dispatch_rejection:
+            raise ValueError(schedule.dispatch_rejection)
+
+    def _validate_arithmetic(self, schedule, order=None, arch=None, atom_mnk=None):
+        """The CPU oracle supports arbitrary row tiles independently of the emitter ABI."""
         if not isinstance(schedule, ContractionSchedule):
             raise ValueError("expected a ContractionSchedule")
+        if order is not None and not isinstance(order, OrderPolicy):
+            raise ValueError("invalid order policy")
+        vector = schedule.family == ContractionFamily.REG_VEC
+        if vector and schedule.requires_matrix_features:
+            raise ValueError("REG_VEC does not support matrix transformations")
+        pm, pn = schedule.physical_mn
+        if atom_mnk is not None:
+            am, an, ak = atom_mnk
+            _positive(am=am, an=an, ak=ak)
+            if pm % am or pn % an or schedule.bk % ak:
+                raise ValueError("physical tile is not atom aligned")
+        if not vector and uses_mpp(arch or "") and pm % 16 and pn % 16:
+            raise ValueError("MPP requires a multiple of 16 on at least one axis")
+        for layout in (self.rhs_layout, self.rhs_up_layout):
+            if layout is None:
+                continue
+            if schedule.transpose_mn:
+                lhs = "fp16" if self.lhs_dtype == "f16" else self.lhs_dtype
+                if layout.codec in (CodecKind.AWQ_U4, CodecKind.Q4_G64):
+                    symmetric = lhs in ("fp16", "bf16") or lhs == layout.scale_dtype
+                else:
+                    symmetric = lhs == layout.codec.value
+                if not symmetric:
+                    raise ValueError("transpose_mn requires symmetric unpacked operands")
+            if schedule.hoist_zero_point:
+                self._validate_hoist(schedule, order, layout)
         if self.epilogue.kind == EpilogueKind.ARGMAX_PARTIAL:
             if schedule.split_k > 1 and self.epilogue.stage != "stage1":
                 raise ValueError("argmax_partial with split_k > 1 requires stage1")
             if schedule.bn % self.epilogue.argmax_tile_n:
                 raise ValueError("argmax_partial requires bn aligned to 32")
+
+    def _validate_hoist(self, schedule, order, layout):
+        if self.approx_firewall or order is OrderPolicy.EXACT:
+            raise ValueError("zero-point hoisting requires approximate arithmetic")
+        if self.numeric.acc_dtype != "f32" or self.numeric.reduce_dtype != "f32":
+            raise ValueError("zero-point hoisting requires FP32 accumulation and reduction")
+        if schedule.hoist_scope != "group" or self.epilogue.kind == EpilogueKind.ARGMAX_PARTIAL:
+            raise ValueError("hoisting requires group scope and a non-argmax epilogue")
+        group = layout.group_size
+        if layout.codec != CodecKind.AWQ_U4 or not group or self.k % group:
+            raise ValueError("hoisting requires whole AWQ groups")
+        bias = schedule.hoist_bias
+        if not (bias == 0 or (bias == 128 and self.lhs_dtype == "bf16")
+                or (bias == 1024 and self.lhs_dtype in ("fp16", "f16"))):
+            raise ValueError("invalid hoist_bias for operand dtype")
+        error = (bias + 15) * (6 + group / 16) * 2**-24 * math.sqrt(group)
+        if error > self.numeric.rtol:
+            raise ValueError("hoisting error exceeds numeric.rtol")
 
     def digest(self) -> str:
         data = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -481,7 +587,7 @@ def reference_contract(spec: ContractionSpec, x, w, *, schedule: ContractionSche
     for the output fence. All epilogues run once after the split merge, including
     stage1 argmax, which returns FP32 maxima and global int32 indices per tile.
     """
-    spec.validate_schedule(schedule)
+    spec._validate_arithmetic(schedule)
     x = _operand("x", x, (spec.m, spec.k))
     w = _operand("w", w, (spec.n, spec.k))
     y = _contract(x, w, schedule)

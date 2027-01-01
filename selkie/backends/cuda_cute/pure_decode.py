@@ -1,6 +1,8 @@
 """NVRTC decode specializations. All pointers, including scratch, are graph arguments."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+
+from . import pure_wave48
 
 BATCHES = (1, 4, 16, 64)
 AWQ_MODES = ("baseline", "fp32_hoist", "h2_w", "h2", "h2_row", "mma")
@@ -21,9 +23,10 @@ class Profile:
     b64_geo: tuple | None = None
     direct_mma: bool = False
     fused_b64: bool = False
+    fused_tiles: tuple[int, ...] = ()
 
     def separate_gate_up(self, mode, tile):
-        fused = self.fused_gate_up or (tile == 64 and self.fused_b64)
+        fused = tile in self.fused_tiles or self.fused_gate_up or (tile == 64 and self.fused_b64)
         return mode is not None and tile > 1 and not (mode == "mma" and fused)
 
 
@@ -49,6 +52,13 @@ PROFILES = {
                      b64_geo=(8, 2, 1, 1), direct_mma=True, fused_b64=False),
 }
 PROFILES["p4_wm1"] = PROFILES["v_wm1_fused"]
+# Split-K fuses the activation in the mandatory reduction. Direct writes
+# retain the corresponding device's legacy fusion policy. The co-compiled
+# B64 fallback also stages just one group to stay within 34,816 bytes.
+for _profile, _base in (("p48_mig", "p4"), ("p48_l4", "p4_l4")):
+    PROFILES[_profile] = replace(PROFILES[_base], b64_geo=(8, 1, 1, 1), fused_tiles=tuple(
+        b for b in pure_wave48.EXTENDED_BATCHES
+        if pure_wave48.dispatch(_profile, b, "gate_up_swiglu").split_k > 1))
 
 
 def device_profile(major, minor):
@@ -77,6 +87,10 @@ def _variants(profile):
                 if epilogue == "gate_up_swiglu" and config.separate_gate_up(mode, tile):
                     epilogue = "gate_up"
                 yield linear_name(mode, epilogue, tile), tile, mode, epilogue
+    if profile in pure_wave48.DEVICES.values():
+        yield linear_name("h2_w", "gate_up", 1), 1, "h2_w", "gate_up"
+        for epilogue in ("qkv", "gate_up", "residual"):
+            yield linear_name("h2_w", epilogue, 2), 2, "h2_w", epilogue
 
 
 def kernel_names(profile):
@@ -84,12 +98,23 @@ def kernel_names(profile):
     extra = (("attention_decode_grouped",) if cfg.grouped_attn else ()) + (
         ("repack_pair_to_mma",) if cfg.direct_mma else ()
     )
+    if profile in pure_wave48.DEVICES.values():
+        extra += ("rmsnorm", *pure_wave48.kernel_names(profile))
     return ("embed_lookup_batch", "angles_batch", "rmsnorm_fast", "qknorm_rope_kv_append", "attention_decode_fast",
             "merge_fast", "argmax_fast", "argmax_finish", "gemv_batch_b4", "gemv_batch_b16",
-            *extra, *(name for name, *_ in _variants(profile)))
+            "gemv_batch_tail", *extra, *(name for name, *_ in _variants(profile)))
 
 
 KERNELS = kernel_names("p3")
+
+
+def head_geometry(batch):
+    """Return the logits kernel, CTA tiles per column and final ABI argument."""
+    if batch % 16 == 0:
+        return "gemv_batch_b16", batch // 16, batch // 16
+    if batch % 4 == 0:
+        return "gemv_batch_b4", batch // 4, batch // 4
+    return "gemv_batch_tail", (batch + 3) // 4, batch
 
 
 def mma_geometry(batch, epilogue):
@@ -150,7 +175,8 @@ def source(bf16, pair_packed=False, profile=DEFAULT_PROFILE):
              f"#define GROUPED_THREADS {GROUPED_THREADS}\n")
     return (flags + _LOAD + _DOT + _PROJECTION + _MMA_PTX + _MMA +
             "\n".join(kernels) + _POINTWISE + _ATTENTION + (_GROUPED if config.grouped_attn else "")
-            + (_REPACK_DIRECT_MMA if config.direct_mma else ""))
+            + (_REPACK_DIRECT_MMA if config.direct_mma else "")
+            + (pure_wave48.source(profile) if profile in pure_wave48.DEVICES.values() else ""))
 
 
 _LOAD = r"""
@@ -294,7 +320,7 @@ __device__ __forceinline__ void flush_group(unsigned zero, uint2 scales, float (
 
 template<int BM, int MODE, int P=1>
 __device__ __forceinline__ void multiply(const uint4* x, const Matrix (&mat)[P], int p, int K,
-        int split, int splits, float (&sum)[P][BM][MODE==DENSE ? 1 : 4]) {
+        int split, int splits, float (&sum)[P][BM][MODE==DENSE ? 1 : 4], int rows=BM) {
     constexpr bool c4=MODE==H2_W;
     constexpr int chunks=c4 ? 4 : (MODE==H2_ROW ? 16 : 1);
     constexpr bool group_reduce=MODE==H2 || (MODE==FP32_HOIST && AWQ_GROUP==128);
@@ -366,7 +392,7 @@ __device__ __forceinline__ void multiply(const uint4* x, const Matrix (&mat)[P],
             uint4 a[BM];
             #pragma unroll
             for(int m=0;m<BM;++m)
-                a[m]=valid ? x[m*cols+j+u] : uint4{};
+                a[m]=valid && m<rows ? x[m*cols+j+u] : uint4{};
             // Gate and up share the same loaded activation tile.
             #pragma unroll
             for(int i=0;i<P;++i) {
@@ -495,15 +521,16 @@ __device__ __forceinline__ void project(const uint4* x, Matrix a, Matrix b, Matr
 
 template<int BM>
 __device__ __forceinline__ void head_batch(const uint4* x, const uint4* w, float* logits,
-                                           int N, int K, int tiles) {
+                                           int N, int K, int tiles, int batch=0) {
     int tile=blockIdx.x%tiles, p=(blockIdx.x/tiles)*4+threadIdx.x/32;
     if(p>=N) return;
     float s[1][BM][1]={};
     Matrix mat[1]={{w,nullptr,nullptr,nullptr}};
-    multiply<BM,DENSE>(x+tile*BM*(K/8),mat,p,K,0,1,s);
+    int rows=batch ? min(BM,batch-tile*BM) : BM;
+    multiply<BM,DENSE>(x+tile*BM*(K/8),mat,p,K,0,1,s,rows);
     if(!(threadIdx.x&31)) {
         #pragma unroll
-        for(int m=0;m<BM;++m) logits[(tile*BM+m)*N+p]=s[0][m][0];
+        for(int m=0;m<BM;++m) if(m<rows) logits[(tile*BM+m)*N+p]=s[0][m][0];
     }
 }
 #define HEAD_KERNEL(bm) extern "C" __global__ void gemv_batch_b##bm( \
@@ -511,6 +538,10 @@ __device__ __forceinline__ void head_batch(const uint4* x, const uint4* w, float
     head_batch<bm>(x,w,logits,N,K,tiles); }
 HEAD_KERNEL(4)
 HEAD_KERNEL(16)
+extern "C" __global__ void gemv_batch_tail(const uint4* x, const uint4* w, float* logits,
+                                           int N, int K, int batch) {
+    head_batch<4>(x,w,logits,N,K,(batch+3)/4,batch);
+}
 """
 
 _MMA_PTX = r"""
@@ -924,10 +955,11 @@ struct SoftmaxPart { float num[128], peak, mass, pad[2]; };
 
 __device__ __forceinline__ void combine(const SoftmaxPart* in, int count, int lane,
                                          SoftmaxPart* part, uint4* out) {
+    const unsigned mask=0xffffu<<(threadIdx.x&16);
     float peak=-3.402823466e38f, mass=0.f, num[8]={};
     for(int s=lane;s<count;s+=16) peak=fmaxf(peak,in[s].peak);
     #pragma unroll
-    for(int i=8;i;i>>=1) peak=fmaxf(peak,__shfl_xor_sync(0xffff,peak,i,16));
+    for(int i=8;i;i>>=1) peak=fmaxf(peak,__shfl_xor_sync(mask,peak,i,16));
     for(int base=0;base<count;base+=16) {
         int idx=base+lane;
         float weight=0.f;
@@ -936,7 +968,7 @@ __device__ __forceinline__ void combine(const SoftmaxPart* in, int count, int la
             mass=fmaf(weight,in[idx].mass,mass);
         }
         for(int s=0;s<min(16,count-base);++s) {
-            float w=__shfl_sync(0xffff,weight,s,16);
+            float w=__shfl_sync(mask,weight,s,16);
             #pragma unroll
             for(int j=0;j<8;++j) num[j]=fmaf(in[base+s].num[lane*8+j],w,num[j]);
         }

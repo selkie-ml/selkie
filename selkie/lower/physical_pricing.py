@@ -6,11 +6,49 @@ from ..hw_knowledge import harmonic_cache_hit_rate
 from ..ir import DTYPE_BYTES
 from ..ops import OpKind
 from .io_floor import (IOAccess, IOAccounting, _counts, account_io, compute_io_floor,
-                       dram_cut_fast_memory_bytes)
+                       dram_cut_fast_memory_bytes, expected_active_experts)
 
 
 @dataclass(frozen=True, slots=True)
-class FusionWorkload:
+class SplitCostOverlay:
+    """Calibrated boundary costs and optional memory service measurements."""
+    barrier_drain_us: float
+    sku_fingerprint: str = ""
+    issue_us: float | None = None
+    coherent_1tg_gbs: float | None = None
+    cache_hit_override: float | None = None
+    wave_eff_override: float | None = None
+    two_stage: bool = True
+    cache_regime: str = "auto"
+
+    def __post_init__(self):
+        for name in ("barrier_drain_us", "issue_us", "coherent_1tg_gbs",
+                     "cache_hit_override", "wave_eff_override"):
+            value = getattr(self, name)
+            if value is None and name != "barrier_drain_us":
+                continue
+            if (type(value) not in (int, float) or not isfinite(value) or value < 0
+                    or (name in ("coherent_1tg_gbs", "wave_eff_override") and not value)
+                    or (name.endswith("_override") and value > 1)):
+                raise ValueError(f"invalid {name}")
+        if (type(self.two_stage) is not bool or not isinstance(self.sku_fingerprint, str)
+                or not isinstance(self.cache_regime, str) or not self.cache_regime):
+            raise ValueError("invalid split overlay metadata")
+
+    def validate_sku(self, expected_sku: str) -> None:
+        if self.sku_fingerprint and expected_sku and self.sku_fingerprint != expected_sku:
+            raise ValueError("split overlay SKU mismatch")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ExpertRouting:
+    """Routing metadata is independent of the positional launch dimensions."""
+    expert_mode: str = "upper_bound"
+    expert_counts: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class FusionWorkload(_ExpertRouting):
     batch: int = 1
     active_m: int = 1
     capacity_m: int = 1
@@ -22,6 +60,11 @@ class FusionWorkload:
     def __post_init__(self):
         _counts(self.batch, self.active_m, self.capacity_m, self.streams, minimum=1)
         _counts(self.context, self.external_pressure_bytes)
+        if self.expert_mode not in ("upper_bound", "static_balanced", "exact_routed"):
+            raise ValueError("invalid expert_mode")
+        if type(self.expert_counts) is not tuple:
+            raise ValueError("expected an immutable routing histogram")
+        _counts(*self.expert_counts)
         if not isinstance(self.phase, str) or not self.phase:
             raise ValueError("expected workload phase")
 
@@ -183,10 +226,16 @@ def kernel_schedule(ops, outputs, weight_cost, workload, profile, input_row_byte
                 reuse = rows * (grid[0] - 1) * width * DTYPE_BYTES[op.outputs[0].dtype]
     output = sum(prod(t.shape[2:]) * DTYPE_BYTES[t.dtype] for t in outputs)
     weights, weight_flops = weight_cost
-    # Replace the single-token bank reads with the same distinct-expert
-    # upper bound as TPU lowering. Shared projections remain a single read.
+    # Replace only the routed reads. Shared projections remain a single read.
     for size, experts, top_k in expert_banks:
         active = min(experts, rows * top_k)
+        if workload and workload.expert_mode == "static_balanced":
+            active = expected_active_experts(rows, experts, top_k)
+        elif workload and workload.expert_mode == "exact_routed":
+            counts = workload.expert_counts
+            if len(counts) != experts or sum(counts) != rows * top_k or any(c > rows for c in counts):
+                raise ValueError("invalid expert routing histogram")
+            active = sum(c > 0 for c in counts)
         weights += ceil(size * active / experts) - ceil(size * top_k / experts)
     vector = 4 * sum(prod(t.shape[2:]) for o in ops for t in o.outputs)
     fp = option("footprint", explicit)
@@ -239,13 +288,19 @@ class FusionCostDelta:
 
 
 def price_realizations(baseline, candidate, profile, *, noise_us=0., pressure_bytes=0,
-                       candidate_extra_us=0.):
+                       candidate_extra_us=0., split_overlay: SplitCostOverlay | None = None):
     """Price normalized bodies plus each schedule's surviving materializations once."""
+    if split_overlay:
+        split_overlay.validate_sku(profile.sku)
+
     def price(s):
         bodies = fsum(profile.body_us(fp) for fp in s.kernels)
-        latency = (len(s.kernels) - 1) * profile.issue_us
+        issue = profile.issue_us
+        if s.intermediate_bytes and split_overlay and split_overlay.issue_us is not None:
+            issue = split_overlay.issue_us
+        latency = (len(s.kernels) - 1) * issue
         if s.intermediate_bytes:
-            latency += profile.raw_barrier_us
+            latency += split_overlay.barrier_drain_us if split_overlay else profile.raw_barrier_us
         return bodies + latency + roundtrip_us(s.intermediate_bytes, profile, pressure_bytes=pressure_bytes)
 
     before, after = price(baseline), price(candidate) + candidate_extra_us

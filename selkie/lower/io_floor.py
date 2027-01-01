@@ -8,7 +8,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from math import ceil, comb, isfinite, isqrt
+from math import ceil, comb, expm1, isfinite, isqrt, log1p
 from typing import Literal
 
 from ..contracts import require
@@ -329,6 +329,19 @@ def attention_io_floor(
     return _floor(read, write, min(flash, materialized), model, tier, certified, fast)
 
 
+def expected_active_experts(tokens: int, num_experts: int, top_k: int) -> float:
+    """Expected distinct experts for independent, uniform top-k token routes."""
+    _counts(tokens, top_k)
+    _counts(num_experts, minimum=1)
+    if top_k > num_experts:
+        raise ValueError("top_k exceeds the expert count")
+    if not tokens or not top_k:
+        return 0.0
+    if top_k == num_experts:
+        return float(num_experts)
+    return -num_experts * expm1(tokens * log1p(-top_k / num_experts))
+
+
 def moe_io_floor(
     *, tokens: int, hidden: int, expert_ffn_bytes: int, num_experts: int, top_k: int,
     fast_memory_bytes: int,
@@ -354,9 +367,7 @@ def moe_io_floor(
             raise ValueError("invalid without-replacement routing histogram")
         active = sum(c > 0 for c in expert_counts)
     elif mode == "static_balanced":
-        if top_k > num_experts:
-            raise ValueError("top_k exceeds the expert count")
-        expected = num_experts * (1.0 - (1.0 - top_k / num_experts) ** tokens)
+        expected = expected_active_experts(tokens, num_experts, top_k)
         active = min(num_experts, tokens * top_k, ceil(expected))
         certified = False
     else:
