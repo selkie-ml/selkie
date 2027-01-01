@@ -43,6 +43,14 @@ def _rates(*values):
         raise ValueError("rates and durations must be positive")
 
 
+def directional_memory_us(read_bytes, write_bytes, read_gbs, write_gbs, turnaround=None, *, efficiency=1.):
+    """Directional service time plus one mixed-traffic turnaround charge."""
+    service = (read_bytes / read_gbs + write_bytes / write_gbs) / (1000 * efficiency)
+    if turnaround is not None and read_bytes > 0 and write_bytes > 0:
+        service += min(read_bytes, write_bytes) / 1e9 * turnaround
+    return service
+
+
 def flat_drain_us(issue_us: float, raw_us: float) -> float:
     """Expose a positive drain duration while the hardware retains the RAW contrast."""
     _numbers(issue_us, raw_us)
@@ -294,10 +302,21 @@ class TargetProfile(_Record):
     schedule_arch: str | None = None
     has_graph: bool | None = None
     projection_fixture: str | None = None
+    direct_launch_us: float | None = field(default=None, kw_only=True)
+    rw_turnaround_us_per_gb: float | None = field(default=None, kw_only=True)
+    direct_serial_drain_us: float | None = field(default=None, kw_only=True)
+    graphed_serial_drain_us: float | None = field(default=None, kw_only=True)
+
+    @property
+    def graphed_issue_us(self) -> float:
+        return self.issue_us
 
     @property
     def knowledge(self) -> HardwareKnowledge:
-        return self.hw if self.hw is not None else _legacy_knowledge(self)
+        hw = self.hw if self.hw is not None else _legacy_knowledge(self)
+        if self.direct_launch_us is not None and hw.sync.eager_dispatch_us != self.direct_launch_us:
+            return replace(hw, sync=replace(hw.sync, eager_dispatch_us=self.direct_launch_us))
+        return hw
 
     @property
     def resolved_schedule_arch(self) -> str:
@@ -310,6 +329,14 @@ class TargetProfile(_Record):
 
     def to_dict(self):
         data = super(TargetProfile, self).to_dict()
+        if self.direct_launch_us is None:
+            del data["direct_launch_us"]
+        if self.rw_turnaround_us_per_gb is None:
+            del data["rw_turnaround_us_per_gb"]
+        if self.direct_serial_drain_us is None:
+            del data["direct_serial_drain_us"]
+        if self.graphed_serial_drain_us is None:
+            del data["graphed_serial_drain_us"]
         if self.tpu is None:
             del data["tpu"]
         if self.hw is None:
@@ -322,7 +349,8 @@ class TargetProfile(_Record):
             raise ValueError("incorrect TargetProfile fields")
         caps = TpuCapabilities.from_dict(data["tpu"]) if "tpu" in data else None
         hw = HardwareKnowledge.from_dict(data["hw"]) if "hw" in data else None
-        defaults = dict(schedule_arch=None, has_graph=None, projection_fixture=None)
+        defaults = dict(schedule_arch=None, has_graph=None, projection_fixture=None, direct_launch_us=None,
+                        rw_turnaround_us_per_gb=None, direct_serial_drain_us=None, graphed_serial_drain_us=None)
         profile = super(TargetProfile, cls).from_dict({**defaults, **data, "tpu": caps, "hw": hw})
         # Only the containing profile has enough geometry to migrate legacy
         # memory records. An explicitly serialized false always takes priority.
@@ -391,6 +419,14 @@ class TargetProfile(_Record):
         _rates(self.dram_read_gbs, self.dram_write_gbs, self.dram_rw_gbs, self.alu_f32_tops,
                self.bw_coh_1tg_gbs, self.issue_us, self.serial_drain_us)
         _numbers(self.scope_us, self.graph_us, self.event_us, lower=0)
+        if self.direct_launch_us is not None:
+            _rates(self.direct_launch_us)
+        if self.rw_turnaround_us_per_gb is not None:
+            _numbers(self.rw_turnaround_us_per_gb, lower=0.)
+        if self.direct_serial_drain_us is not None:
+            _rates(self.direct_serial_drain_us)
+        if self.graphed_serial_drain_us is not None:
+            _rates(self.graphed_serial_drain_us)
         if self.enc_switch_us is not None:
             _numbers(self.enc_switch_us, lower=0)
         if self.cache_bytes is not None:
@@ -596,8 +632,33 @@ def _profile_atoms(profile, changes):
                 yield atom
 
 
-def replace_profile_consistent(profile: TargetProfile, **changes) -> TargetProfile:
+def replace_profile_consistent(profile: TargetProfile, *, direct_launch_us: float | None = None,
+                               update_eager_dispatch: bool | None = None,
+                               drain_kind: str | None = None, drain_mode: str | None = None,
+                               **changes) -> TargetProfile:
     """Apply flat edits and their hardware counterparts in one validated replacement."""
+    if drain_kind not in (None, "incremental", "total_step"):
+        raise ValueError("unknown drain kind")
+    if direct_launch_us is not None:
+        changes["direct_launch_us"] = direct_launch_us
+    if profile.hw is None and (direct_launch_us is not None or update_eager_dispatch is False):
+        profile = replace(profile, hw=profile.knowledge)
+    if drain_kind and profile.hw and profile.hw.sync.serial_drain_us <= 0:
+        # The nested value is a signed RAW contrast. Neither an absolute
+        # duration nor a contrast from another dispatch scope can replace it.
+        changes.pop("serial_drain_us", None)
+    elif drain_kind == "total_step" and "serial_drain_us" in changes:
+        _rates(changes["serial_drain_us"])
+        issue = changes.get("issue_us", profile.issue_us)
+        if drain_mode == "direct":
+            issue = direct_launch_us or profile.knowledge.sync.eager_dispatch_us
+        if changes["serial_drain_us"] > issue:
+            changes["serial_drain_us"] -= issue
+        else:
+            changes.pop("serial_drain_us")
+    if (update_eager_dispatch is False and "issue_us" in changes and
+            changes["issue_us"] + profile.knowledge.sync.serial_drain_us <= 0):
+        changes.pop("issue_us")
     _normalize_tpu_changes(profile, changes)
     hw = changes.get("hw", profile.hw)
     caps = changes.get("tpu", profile.tpu)
@@ -635,13 +696,22 @@ def replace_profile_consistent(profile: TargetProfile, **changes) -> TargetProfi
 
     sync = {k: changes[k] for k in ("issue_us", "scope_us", "event_us", "has_pdl", "has_graph")
             if k in changes}
-    if "serial_drain_us" in changes and changes["serial_drain_us"] != profile.serial_drain_us:
+    if "issue_us" in changes and update_eager_dispatch is False:
+        sync["graph_node_us"] = changes["issue_us"]
+    if "serial_drain_us" in changes and drain_kind:
+        # v2 measurements are absolute centers, converted above to incremental cost.
+        sync["serial_drain_us"] = changes["serial_drain_us"]
+    elif "serial_drain_us" in changes and changes["serial_drain_us"] != profile.serial_drain_us:
         # A positive flat duration can represent a signed RAW contrast. The
         # measured offset survives edits, including profiles from older probes.
         _rates(changes["serial_drain_us"])
         delta = changes["serial_drain_us"] - profile.serial_drain_us
         sync["serial_drain_us"] = hw.sync.serial_drain_us + delta
-    if "issue_us" in changes and hw.sync.eager_dispatch_us == hw.sync.issue_us:
+    if direct_launch_us is not None:
+        sync["eager_dispatch_us"] = direct_launch_us
+    elif "issue_us" in changes and (update_eager_dispatch is True or (
+            update_eager_dispatch is None and profile.direct_launch_us is None
+            and hw.sync.eager_dispatch_us == hw.sync.issue_us)):
         sync["eager_dispatch_us"] = changes["issue_us"]
     if "enc_switch_us" in changes:
         sync["enc_switch_us"] = changes["enc_switch_us"] or 0.

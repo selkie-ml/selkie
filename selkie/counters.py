@@ -8,6 +8,7 @@ from statistics import fmean, median, quantiles
 from typing import Any, Literal
 
 from .hw_knowledge import HardwareKnowledge
+from .hw_catalog import exact_dram_ceiling
 from .sim import MultiStreamSpec, SelkieSim
 from .target import CalibrationCoeffs, CounterSample, CusumDriftState, SkuFingerprint, TargetProfile
 from .train_sim import (RAW_COLLECTIVE_SCOPES, TRAINING_OP_FAMILIES, TrainingConfig,
@@ -114,6 +115,12 @@ class KernelCounterRecord:
     host_enqueue_us: float | None = None
     ane_sram_spill: bool | None = None
     capture_source: str | None = None
+    local_bytes: int | None = None
+    scratch_bytes: int | None = None
+    static_smem_bytes: int | None = None
+    dispatch_mode: Literal["graphed", "direct", "device"] | None = None
+    capture_backend: str | None = None
+    executable_digest: str | None = None
 
     def __post_init__(self):
         if type(self.op_ids) is not tuple or type(self.extra_vendor_metrics) is not tuple:
@@ -122,6 +129,13 @@ class KernelCounterRecord:
             _name(value)
         if self.capture_source is not None:
             _name(self.capture_source)
+        if self.capture_backend is not None:
+            _canonical_backend(self.capture_backend)
+        if self.executable_digest is not None:
+            from .learn_math import check_digest
+            check_digest(self.executable_digest)
+        if self.dispatch_mode not in (None, "direct", "graphed", "device"):
+            raise ValueError("unknown dispatch mode")
         if (type(self.capture_mode) is not str or self.capture_mode not in CAPTURE_MODES
                 or type(self.granularity) is not str or self.granularity not in GRANULARITIES):
             raise ValueError("invalid capture_mode or granularity")
@@ -238,8 +252,8 @@ def _validate_bound(value):
 
 
 _COUNTER_FIELDS = frozenset(f.name for f in fields(KernelCounterRecord))
-_COUNT_FIELDS = ("bytes_accessed", "raw_bytes_accessed", "model_flops",
-                 "registers_per_thread", "cycles", "instructions")
+_STATIC_FIELDS = frozenset(("local_bytes", "scratch_bytes", "static_smem_bytes", "registers_per_thread"))
+_COUNT_FIELDS = ("bytes_accessed", "raw_bytes_accessed", "model_flops", "cycles", "instructions", *_STATIC_FIELDS)
 
 
 def resolve_counter_metric(record: KernelCounterRecord, name: str,
@@ -260,7 +274,8 @@ _ALIASES = {
     "hw_exec_us": ("ane.hw_exec_us",),
     "host_enqueue_us": ("ane.host_enqueue_us",),
     "occupancy_pct": ("sm__warps_active.avg.pct_of_peak_sustained_active",),
-    "registers_per_thread": ("launch__registers_per_thread",),
+    "registers_per_thread": ("launch__registers_per_thread", "VGPR_Count"),
+    "scratch_bytes": ("SCRATCH_SIZE",),
     "copy_overhead_pct": ("hlo_copy_overhead_pct", "copy_pct"),
     "mem_stall_pct": ("dma_stall_pct",),
     **{f"stall_{kind}_pct": (f"smsp__warp_issue_stalled_{kind}_per_warp_active.pct",)
@@ -282,7 +297,7 @@ _VENDOR_NAMES = {
 
 _BACKEND_VENDORS = {
     "metal4": "apple", "cuda_cute": "nvidia", "rocm_hip": "amd",
-    "tpu_pallas": "google", "cpu_sme": "apple", "apple_ane": "apple",
+    "tpu_pallas": "google", "cpu_sme": "generic_cpu", "host_cpu": "generic_cpu", "apple_ane": "apple",
 }
 _BACKEND_ALIASES = {
     "metal": "metal4", "cuda": "cuda_cute", "rocm": "rocm_hip",
@@ -303,9 +318,29 @@ def _canonical_backend(backend):
     return key
 
 
-def normalize_record(backend: str, **fields) -> KernelCounterRecord:
+def _cpu_vendor(arch, target, platform, *, default="generic_cpu"):
+    if arch is None and target is None and platform is None:
+        return default
+    text = " ".join(str(v).casefold() for v in (arch, target, platform) if v is not None)
+    for vendor, tokens in (("apple", ("apple", "darwin", "macos")), ("intel", ("intel", "xeon")),
+                           ("amd", ("amd", "epyc", "ryzen")), ("arm", ("arm", "aarch64", "grace"))):
+        if any(token in text for token in tokens):
+            return vendor
+    return "generic_cpu"
+
+
+def normalize_record(backend: str, *, arch=None, target=None, platform=None, **fields) -> KernelCounterRecord:
     """Validate a capture at ingestion. Raw provenance never fills missing measurements."""
     backend = _canonical_backend(backend)
+    if backend in ("cpu_sme", "host_cpu"):
+        default = "apple" if backend == "cpu_sme" else "generic_cpu"
+        fields.setdefault("vendor", _cpu_vendor(arch, target, platform, default=default))
+        fields["capture_backend"] = backend
+    for name in ("SCRATCH_SIZE", "Scratch_Size"):
+        if name in fields:
+            value = fields.pop(name)
+            if fields.setdefault("scratch_bytes", value) != value:
+                raise ValueError("conflicting scratch size")
     fields.setdefault("vendor", _BACKEND_VENDORS[backend])
     record = KernelCounterRecord(**fields)
     seen = {}
@@ -321,6 +356,8 @@ def normalize_record(backend: str, **fields) -> KernelCounterRecord:
         typed = getattr(record, name)
         if (typed is not None and typed != value) or seen.setdefault(name, value) != value:
             raise ValueError(f"conflicting counter values for {name} and {key}")
+    if "scratch_bytes" in seen:
+        record = replace(record, scratch_bytes=seen["scratch_bytes"])
     return record
 
 
@@ -341,7 +378,8 @@ _SUPPORTED_METRICS = {
         "smem_bank_conflict_pct", "stall_mio_throttle_pct", "stall_wait_pct",
         "stall_barrier_pct", "stall_short_scoreboard_pct",
     },
-    "rocm_hip": _MEMORY_METRICS | {
+    "rocm_hip": _PIPE_METRICS | {
+        "reg_spill_gbs", "stack_spill_gbs", "combined_spill_gbs",
         "cycles", "registers_per_thread", "bytes_accessed", "smem_bank_conflict_pct",
     },
     "tpu_pallas": _PIPE_METRICS | {
@@ -354,6 +392,7 @@ _SUPPORTED_METRICS = {
     )),
     "apple_ane": frozenset(("hw_exec_us", "host_enqueue_us", "ane_sram_spill")),
 }
+_SUPPORTED_METRICS["host_cpu"] = _SUPPORTED_METRICS["cpu_sme"]
 _METRIC_NAMES = frozenset().union(*_SUPPORTED_METRICS.values())
 
 
@@ -365,8 +404,8 @@ def counter_availability(record: KernelCounterRecord, backend: str | None = None
     measurements Apple defaults to Metal. The required duration is metadata.
     """
     observed = frozenset(name for name in _METRIC_NAMES if getattr(record, name) is not None)
-    if backend is not None:
-        backend = _canonical_backend(backend)
+    if backend is not None or record.capture_backend is not None:
+        backend = _canonical_backend(backend or record.capture_backend)
     elif observed & _SUPPORTED_METRICS["apple_ane"]:
         backend = "apple_ane"
     elif record.vendor.casefold() == "apple" and observed & _SUPPORTED_METRICS["cpu_sme"]:
@@ -402,7 +441,9 @@ def counter_availability(record: KernelCounterRecord, backend: str | None = None
         "locality_miss_pressure": miss / 100. if miss is not None else None,
         "occupancy_deficit": max(0., (goal - occ) / goal) if occ is not None else None,
     }
+    static = frozenset(n for n in _STATIC_FIELDS if getattr(record, n) is not None)
     return dict(backend=backend, supported=supported, observed=observed,
+                static_resources=static, pmu_observed=observed - _STATIC_FIELDS,
                 missing=supported - observed, normalized_pressures=pressures)
 
 
@@ -476,8 +517,13 @@ def _platform_triggers(r, hw):
                     dram = r.dram_rw_gbs
                     triggered |= value >= 5 and dram is not None and value > .10 * dram
                 elif target == "mem_stall_pct":
-                    triggered &= r.vendor.casefold() == "google"
+                    # A trace from a different device cannot establish TPU DMA pressure.
+                    triggered &= not ((hw.schedule_arch or "").startswith("v") and
+                                      r.vendor.casefold() in ("amd", "nvidia", "apple"))
                 elif target == "registers_per_thread" and triggered:
+                    if (r.vendor.casefold() not in ("nvidia", "generic", "cuda", "cuda_cute")
+                            or (hw.schedule_arch or "").startswith(("gfx", "cdna"))):
+                        continue
                     occ = _platform_metric(r, "occupancy_pct")
                     triggered = occ is None or occ < 35 or is_occ_collapse(r, hw)
             if triggered:
@@ -521,6 +567,7 @@ class MirageCheckResult:
 def detect_hot_cache_mirage(
     record: KernelCounterRecord, hw_or_profile: TargetProfile | HardwareKnowledge, *,
     full_graph_working_set_bytes: int | None = None, max_perturbation_pct: float = 2.0,
+    spec_ceiling: float | None = None, ceilings=None,
 ) -> MirageCheckResult:
     """Check provenance, timing disturbance and observable violations of cold traffic."""
     _number("max_perturbation_pct", max_perturbation_pct)
@@ -567,9 +614,19 @@ def detect_hot_cache_mirage(
         )
         if hit > limit and (isolated or (record.working_set_bytes > 2 * capacity and not whole_graph_slc_reuse)):
             reasons.append("cache_hit_pct exceeds cold working set limit")
-    if (isolated and hit is None and compulsory > 2 * capacity
-            and compulsory / (1000. * record.gpu_us) > 1.05 * memory.main_level().rw_gbs):
-        reasons.append("effective bandwidth exceeds 105% of peak DRAM bandwidth")
+    if spec_ceiling is not None:
+        _number("spec_ceiling", spec_ceiling)
+    if isolated and hit is None and compulsory > 2 * capacity:
+        read = write = spec_ceiling
+        if ceilings is not None:
+            read, write = ceilings.dram_read_gbs, ceilings.dram_write_gbs
+        elif spec_ceiling is None and isinstance(hw_or_profile, TargetProfile):
+            key = hw_or_profile.key
+            read, write, _ = exact_dram_ceiling(key.sku, key.partition)
+        if read and write:
+            service = record.compulsory_read_bytes / read + record.compulsory_write_bytes / write
+            if service > 1.03 * 1000 * record.gpu_us * (1.0 + 1e-12):
+                reasons.append("effective bandwidth exceeds 103% of verified DRAM ceiling")
     return MirageCheckResult(bool(reasons), tuple(reasons), expected, hit)
 
 
@@ -597,12 +654,11 @@ def validate_counter_records(
     records: Iterable[KernelCounterRecord], hw_or_profile: TargetProfile | HardwareKnowledge, *,
     full_graph_working_set_bytes: int | None = None, max_perturbation_pct: float = 2.0,
 ) -> tuple[tuple[ValidatedCounterRecord, ...], tuple[tuple[KernelCounterRecord, MirageCheckResult], ...]]:
-    hw = extract_hw_knowledge(hw_or_profile)
     _number("max_perturbation_pct", max_perturbation_pct)
     accepted, rejected = [], []
     for record in records:
         check = detect_hot_cache_mirage(
-            record, hw, full_graph_working_set_bytes=full_graph_working_set_bytes,
+            record, hw_or_profile, full_graph_working_set_bytes=full_graph_working_set_bytes,
             max_perturbation_pct=min(2., max_perturbation_pct))
         if check.is_mirage:
             rejected.append((record, check))
@@ -660,6 +716,44 @@ def is_occ_collapse(record: KernelCounterRecord, hw_or_profile: TargetProfile | 
     return record.occupancy_pct < .45 * target
 
 
+def relative_dram_amplification(kernel_amp, probe_amp):
+    _number("kernel_amp", kernel_amp)
+    _number("probe_amp", probe_amp)
+    if not probe_amp:
+        raise ValueError("missing probe traffic")
+    return kernel_amp / probe_amp
+
+
+def tier1_duty_weight(rho_duty, *, kappa_1=1.0) -> float:
+    _number("rho_duty", rho_duty, lo=None)
+    _number("kappa_1", kappa_1)
+    return min(1., kappa_1 * min(1., max(0., rho_duty))**4)
+
+
+def traffic_diagnostics(record):
+    """Use matched probe traffic and measured duty only when supplied."""
+    metrics = {}
+    probe = resolve_counter_metric(record, "probe_dram_amplification")
+    kernel = resolve_counter_metric(record, "kernel_dram_amplification")
+    compulsory = record.compulsory_read_bytes + record.compulsory_write_bytes
+    if kernel is None and compulsory and record.dram_rw_gbs is not None:
+        kernel = record.dram_rw_gbs * record.gpu_us * 1000 / compulsory
+    if kernel is not None and probe:
+        metrics["relative_dram_amplification"] = relative_dram_amplification(kernel, probe)
+    duty = resolve_counter_metric(record, "rho_duty")
+    if duty is not None:
+        metrics["tier1_duty_weight"] = tier1_duty_weight(duty)
+    return metrics
+
+
+def dispatch_cost_us(record, hw):
+    if record.dispatch_mode == "direct":
+        return hw.sync.eager_dispatch_us
+    if record.dispatch_mode == "graphed":
+        return hw.sync.issue_us + hw.sync.graph_launch_us / record.dispatch_count
+    return hw.sync.issue_us
+
+
 def pathology_flags(
     record: KernelCounterRecord, hw_or_profile: TargetProfile | HardwareKnowledge,
 ) -> tuple[str, ...]:
@@ -679,7 +773,7 @@ def pathology_flags(
     dispatch_us = record.gpu_us / record.dispatch_count
     if ((record.launch_limiter_pct is not None and record.launch_limiter_pct >= 30.)
             or (record.empty_tg_fraction is not None and record.empty_tg_fraction >= .25)
-            or (record.dispatch_count >= 16 and dispatch_us < 3. * hw.sync.issue_us)):
+            or (record.dispatch_count >= 16 and dispatch_us < 3. * dispatch_cost_us(record, hw))):
         flags.append("launch_frag")
     if record.mmu_limiter_pct is not None and record.mmu_limiter_pct >= 25.:
         flags.append("mmu_thrash")
@@ -1017,7 +1111,7 @@ class ResidualCalibrator:
         hw = self.profile.knowledge
         checks = [
             detect_hot_cache_mirage(
-                r, hw, full_graph_working_set_bytes=full_graph_working_set_bytes,
+                r, self.profile, full_graph_working_set_bytes=full_graph_working_set_bytes,
                 max_perturbation_pct=max_perturbation_pct)
             for r in records
         ]

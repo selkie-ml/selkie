@@ -175,7 +175,8 @@ def get_or_compile(request: CompileRequest, *, cache: ArtifactCache, deadline_ns
     if hit is not None:
         manifest, payload = hit
         try:
-            valid = manifest.format == format_name and (verify_fn is None or verify_fn(manifest, payload))
+            valid = (manifest.backend == request.backend and manifest.format == format_name
+                     and (verify_fn is None or verify_fn(manifest, payload)))
         except ValueError:
             valid = False
         if valid:
@@ -252,6 +253,13 @@ class BoundLearningBackend:
     def roof_packet(self, request: RoofRequest, *, deadline_ns: int) -> RoofPacket:
         _deadline(deadline_ns, self._clock)
         return self._require(self._roof)(request, deadline_ns=deadline_ns)
+
+    def calibration_packet(self, request: RoofRequest, *, deadline_ns: int) -> RoofPacket:
+        """Adapt existing provider overrides without bypassing their proof checks."""
+        return self.roof_packet(request, deadline_ns=deadline_ns)
+
+    def fit_calibration(self, packet: RoofPacket, *, records=(), anchors=()) -> dict:
+        return {}
 
     def compile_group(self, request: CompileRequest, *, deadline_ns: int) -> CompiledGroup:
         if request.backend != self.backend or (self._identity and self._identity.key != request.key):

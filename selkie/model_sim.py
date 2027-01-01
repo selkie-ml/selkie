@@ -1677,6 +1677,7 @@ class ModelSimReport:
     g9_passed: bool = True
     g10_passed: bool = True
     extrapolated: bool = False
+    calibration_provenance: object | None = None
 
     dense_ms = property(lambda self: self.dense)
     moe_ms = property(lambda self: self.moe)
@@ -1688,7 +1689,10 @@ class ModelSimReport:
     overheads_ms = property(lambda self: self.overheads)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        if self.calibration_provenance is None:
+            del data["calibration_provenance"]
+        return data
 
 
 @lru_cache(maxsize=64)
@@ -1801,6 +1805,7 @@ def simulate_model(
     expected_sku: SkuFingerprint | None = None,
     moe_prune: str | MoePrunePolicy = "off",
     _summary_token: tuple[int, int] | None = None,
+    calibration_provenance=None,
 ) -> ModelSimReport:
     """Price a round. Mean acceptance e_l is per stream, throughput is aggregate."""
     if not isinstance(spec, ModelSpec):
@@ -1988,7 +1993,7 @@ def simulate_model(
         peak, device, host, state, scratch, budget, fits,
         gpu, wall, 1000.*accepted/wall, 1000.*accepted/gpu, tuple(zip(OP_FAMILIES, times)),
         q, o, flash, concurrent_pairs, host_us, calibrated, weight_layout, operand_staging,
-        swizzle_2d, guards.checks[0][1], guards.checks[1][1], extrapolated)
+        swizzle_2d, guards.checks[0][1], guards.checks[1][1], extrapolated, calibration_provenance)
 
 
 # The composition root supplies the lowering pass. Model pricing stays independent

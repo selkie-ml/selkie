@@ -1,5 +1,6 @@
 """Pure roof admission and frozen-center, family-local affine Huber inference."""
 from collections import defaultdict
+from functools import lru_cache
 import math
 from typing import Mapping
 
@@ -11,7 +12,7 @@ from ..learn_math import (Design, Evidence, Observation, PHYSICAL_LOG_BOUNDS, PH
                           PHYSICAL_PRIOR_SIGMA, W_SCALE, Y_SCALE, canonical_row_sort_key, check_digest,
                           digest_json, evidence_to_dict, fit_affine)
 from ..target import LearnKey, SkuFingerprint, TargetProfile, replace_profile_consistent
-from .learn_contracts import (Admission, FamilyFit, GaussianBlock, Posterior, RoofPacket,
+from .learn_contracts import (Admission, DispatchMode, FamilyFit, GaussianBlock, PhysicalFit, Posterior, RoofPacket,
                               SafetyProof, StaticDesignRow)
 
 
@@ -96,6 +97,37 @@ def _safe(proof):
                                         proof.isolation_ok, proof.coverage_ok, proof.real_bindings)))
 
 
+def roof_environment(packet):
+    """Classify transient conditions before either estimator emits durable evidence."""
+    return sample_environment(packet.training + packet.validation,
+                              packet.throttled or bool((packet.regime_payload or {}).get("contention")))
+
+
+def sample_environment(samples, contention=False):
+    def active(value):
+        if isinstance(value, str):
+            try:
+                return int(value, 0) != 0
+            except ValueError:
+                return True
+        return bool(value)
+
+    drift = False
+    for sample in samples:
+        drift |= abs(sample.anchor_drift_pct or 0.) > 2
+        attrs = sample.static_attrs
+        for source in (attrs, attrs.get("nvml"), attrs.get("rocm"), attrs.get("rocm_smi"),
+                       attrs.get("amdsmi"), attrs.get("amd_smi")):
+            if source is None:
+                continue
+            if not isinstance(source, Mapping) or any(active(source.get(key)) for key in (
+                    "contention", "throttled", "throttle_reasons", "throttle_status", "throttle_flags",
+                    "rocm_throttled", "rocm_throttle_status", "rocm_throttle_flags", "rocm_throttle_reasons",
+                    "thermal_throttle", "indep_throttle_status", "throttle_status_bits")):
+                contention = True
+    return drift, contention
+
+
 def _roof_id(design, j):
     return digest_json(("physical", design.design_digest, PHYSICAL_PARAM_NAMES[j]))
 
@@ -118,6 +150,10 @@ def admit_roof_packet(packet: RoofPacket, *, design: Design,
         return reject("IDENTITY_MISMATCH")
     if not _safe(packet.safety):
         return reject("SAFETY_FAILED")
+    if any(roof_environment(packet)):
+        return reject("UNSTABLE_ENVIRONMENT")
+    if packet.schema != "selkie.learn.roof.v1":
+        return reject("UNSUPPORTED_ROOF_SCHEMA")
     if (not design.key_digest or packet.key_digest != design.key_digest
             or packet.design_digest != design.design_digest or not design.physical_priors):
         return reject("IDENTITY_MISMATCH")
@@ -299,7 +335,59 @@ def fit_posterior(evidence: Evidence, *, profile: TargetProfile, key: LearnKey, 
                      accepted, tuple(sorted(reasons)))
 
 
-def apply_physical(profile: TargetProfile, posterior: Posterior) -> TargetProfile:
+@lru_cache(64)
+def stock_digest(profile):
+    return digest_json(profile.to_dict())
+
+
+def apply_physical(profile: TargetProfile, posterior: Posterior | PhysicalFit, *,
+                   mode: DispatchMode | None = None, stock_profile: TargetProfile | None = None) -> TargetProfile:
+    if isinstance(posterior, PhysicalFit):
+        changes = {}
+        if posterior.bw_accepted:
+            changes.update(dram_read_gbs=posterior.dram_read_gbs, dram_write_gbs=posterior.dram_write_gbs,
+                           rw_turnaround_us_per_gb=posterior.rw_turnaround_us_per_gb)
+            if posterior.rw_turnaround_us_per_gb is not None:
+                changes["dram_rw_gbs"] = 2.0 / (
+                    1.0 / posterior.dram_read_gbs + 1.0 / posterior.dram_write_gbs
+                    + posterior.rw_turnaround_us_per_gb / 1e6
+                )
+        if (posterior.graphed_issue_accepted and
+                posterior.graphed_issue_us + profile.knowledge.sync.serial_drain_us > 0):
+            changes["issue_us"] = posterior.graphed_issue_us
+        if posterior.direct_launch_accepted:
+            changes["direct_launch_us"] = posterior.direct_launch_us
+        if (posterior.drain_accepted and mode in (None, posterior.drain_mode) and
+                profile.knowledge.sync.serial_drain_us > 0):
+            stock_drain = profile.knowledge.sync.serial_drain_us
+            effective_drain = posterior.serial_drain_us
+            if posterior.drain_kind == "total_step":
+                issue_ref = (changes.get("direct_launch_us", profile.knowledge.sync.eager_dispatch_us)
+                             if posterior.drain_mode == "direct"
+                             else changes.get("issue_us", profile.issue_us))
+                effective_drain = effective_drain - issue_ref if effective_drain > issue_ref else None
+            if effective_drain is not None:
+                changes["serial_drain_us"] = posterior.serial_drain_us
+                if posterior.drain_mode == "graphed":
+                    changes["graphed_serial_drain_us"] = effective_drain
+                    changes["direct_serial_drain_us"] = (profile.direct_serial_drain_us
+                                                         if profile.direct_serial_drain_us is not None
+                                                         else stock_drain)
+                elif posterior.drain_mode == "direct":
+                    changes["direct_serial_drain_us"] = effective_drain
+                    changes["graphed_serial_drain_us"] = (profile.graphed_serial_drain_us
+                                                          if profile.graphed_serial_drain_us is not None
+                                                          else stock_drain)
+        if not changes:
+            return profile
+        updated = replace_profile_consistent(profile, **changes, drain_kind=posterior.drain_kind,
+                                             drain_mode=posterior.drain_mode, update_eager_dispatch=False)
+        if updated == profile:
+            return profile
+        stock = stock_profile or profile
+        if profile.key != stock.key or stock_digest(stock) != posterior.stock_profile_digest:
+            raise ValueError("physical stock profile mismatch")
+        return updated
     if not posterior.physical_accepted:
         return profile
     changes = {field: getattr(profile, field)*math.exp(u)
@@ -308,11 +396,11 @@ def apply_physical(profile: TargetProfile, posterior: Posterior) -> TargetProfil
 
 
 def predict_local_us(stock_us: float, row: StaticDesignRow, posterior: Posterior, *,
-                     scheduling: bool = True) -> float:
+                     scheduling: bool = True, physical_applied: bool = False) -> float:
     if not math.isfinite(stock_us) or stock_us <= 0:
         raise ValueError("invalid stock timing")
     shift = 0.
-    if posterior.physical_accepted:
+    if posterior.physical_accepted and not physical_applied:
         shift = math.fsum(a*b for a, b in zip(row.physical, posterior.physical.mean, strict=True))
     for f in posterior.families:
         if f.family == row.family and (f.decision == "enabled" or

@@ -136,6 +136,10 @@ class Bucket:
     base_q: int
     cells: tuple[Cell, ...]
 
+    @property
+    def n_eff(self) -> float:
+        return sum(c.moments.W for c in self.cells) / W_SCALE
+
 
 @dataclass(frozen=True, slots=True)
 class Observation:
@@ -355,6 +359,7 @@ def summarize(rows: Iterable[Observation], *, design: Design, key_digest: str = 
         if type(row) is not Observation:
             raise ValueError("expected a numeric Observation")
         desc, y, w = row._fixed
+        # v1 counts contributions per cell. Bucket.n_eff counts observation mass.
         for i, mass in split_mass(y, w):
             _accumulate(parts[desc], i, Moments(1, mass, mass*y, mass*y*y))
         totals[row.family] += w

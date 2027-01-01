@@ -521,11 +521,15 @@ def _regime_model(kind, attrs, tier_b, profile):
     # Tier B stores the two profile fields separately. A dependent launch
     # pays both issue and RAW drain, as in the live decode measurements.
     fixed = launches * (tier_b["tau_launch_us"] + tier_b["raw_barrier_us"])
+    direct = np.array([row.get("dispatch_mode") == "direct" for row in attrs])
+    if profile.direct_launch_us is not None:
+        fixed = np.where(direct, launches * profile.direct_launch_us, fixed)
     if kind in _GATHER:
         size = _column(attrs, "kv_bytes", "gather_bytes", "read_bytes", "bytes") / 1000
         blocks = waves * _column(attrs, "ctx_per_split", default=0.) / 1000
         merge = _column(attrs, "partial_rw_bytes", default=0.) / (1000 * (profile.cache_gbs or bw))
-        stock = size / profile.dram_read_gbs + merge + launches * profile.issue_us
+        issue = np.where(direct, profile.direct_launch_us or profile.issue_us, profile.issue_us)
+        stock = size / profile.dram_read_gbs + merge + launches * issue
         # The live decode envelope permits multi-wave tails beyond 4 x 1.5 µs.
         return _PhysicalModel([
             ("bw_gather_read_gbs", size, -1, .55*bw, .60, .15*bw, 1.05*bw),

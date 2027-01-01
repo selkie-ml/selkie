@@ -4,15 +4,35 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields
 import json
 import math
+import time
 from types import MappingProxyType
-from typing import Literal, Mapping, Protocol
+from typing import Any, Literal, Mapping, Protocol
 
 import numpy as np
 
 from ..learn_math import (FAMILIES, Observation, canonical_json, check_digest,
                           closed, digest_json)
 from ..target import (CounterSample, LearnKey, PhysicalCalibrationOverlay, SkuFingerprint,
-                      TargetProfile)
+                      TargetProfile, CusumDriftState, _json_tree)
+
+Channel = Literal["bw", "graphed_issue", "direct_launch", "drain"]
+CHANNELS: tuple[Channel, ...] = ("bw", "graphed_issue", "direct_launch", "drain")
+DAY_NS = 86_400_000_000_000
+EXPIRE_NS = 7 * DAY_NS
+CHANNEL_FIELDS = {
+    "bw": ("dram_read_gbs", "dram_write_gbs", "rw_turnaround_us_per_gb"),
+    "graphed_issue": ("graphed_issue_us",),
+    "direct_launch": ("direct_launch_us",),
+    "drain": ("serial_drain_us",),
+}
+DispatchMode = Literal["graphed", "direct", "device"]
+DrainKind = Literal["total_step", "incremental"]
+CalibrationState = Literal["FULL_CALIBRATED", "PARTIAL_CALIBRATED", "STALE_CACHED",
+                           "PRIOR_FALLBACK_DEGRADED"]
+
+
+class CalibrationDegradedError(RuntimeError):
+    """Live calibration was required and no usable channel was available."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +105,44 @@ class RoofPacket:
     training: tuple[CounterSample, ...]
     validation: tuple[CounterSample, ...]
     safety: SafetyProof
+    schema: str = "selkie.learn.roof.v1"
+    channels: tuple[Channel, ...] = ()
+    regime_digest: str | None = None
+    regime_payload: dict[str, Any] | None = None
+    ceilings: PhysicalCeilings | None = None
+    launch_diagnostics: LaunchDiagnosticsV1 | None = None
+    clock_core_mhz: float | None = None
+    clock_memory_mhz: float | None = None
+    temperature_c: float | None = None
+    power_limit_w: float | None = None
+    throttled: bool = False
+
+    def __post_init__(self):
+        _roof_metadata(self)
+        _telemetry(self)
+        _freeze_payload(self)
+        if (type(self.throttled) is not bool or
+                self.ceilings is not None and type(self.ceilings) is not PhysicalCeilings or
+                self.launch_diagnostics is not None and type(self.launch_diagnostics) is not LaunchDiagnosticsV1):
+            raise ValueError("invalid roof metadata")
+
+    def to_dict(self):
+        return {f.name: _wire(getattr(self, f.name)) for f in fields(self)}
+
+    @classmethod
+    def from_dict(cls, data):
+        closed(data, " ".join(f.name for f in fields(cls)))
+        values = dict(data)
+        values["channels"] = _tuple(values["channels"])
+        for name in ("training", "validation"):
+            values[name] = tuple(CounterSample.from_dict(v) for v in _tuple(values[name]))
+        proof = values["safety"]
+        closed(proof, " ".join(f.name for f in fields(SafetyProof)))
+        values["safety"] = SafetyProof(**proof)
+        for name, kind in (("ceilings", PhysicalCeilings), ("launch_diagnostics", LaunchDiagnosticsV1)):
+            if values[name] is not None:
+                values[name] = kind.from_dict(values[name])
+        return cls(**values)
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,8 +218,11 @@ class ArtifactManifest:
                       self.executable_digest):
             check_digest(value)
         _uint(self.byte_count)
-        if self.backend not in ("cuda_cute", "metal4", "metal4_nax", "metal3_simdgroup", "tpu_pallas") or self.format not in (
-                "cubin", "metallib", "metal_archive", "xla", "xla_cache"):
+        formats = {"cuda_cute": ("cubin",), "rocm_hip": ("hip_so",),
+                   "tpu_pallas": ("xla", "xla_cache"),
+                   **dict.fromkeys(("host_cpu", "cpu_sme"), ("cpu_so", "shared_lib")),
+                   **dict.fromkeys(("metal4", "metal4_nax", "metal3_simdgroup"), ("metallib", "metal_archive"))}
+        if self.format not in formats.get(self.backend, ()):
             raise ValueError("unsupported learning artifact")
 
     def to_dict(self):
@@ -182,13 +243,22 @@ class KinkRecordLike(Protocol):
     excess_us_by_batch: tuple[tuple[int, float], ...]
 
 
-class LearningBackend(Protocol):
+class CalibrationBackend(Protocol):
+    """Common lifetime. Providers implement calibration_packet or legacy roof_packet."""
     def identity(self) -> LiveIdentity: ...
+    def roof_packet(self, request: RoofRequest, *, deadline_ns: int) -> RoofPacket | None: ...
 
-    def roof_packet(
-        self, request: RoofRequest, *, deadline_ns: int,
-    ) -> RoofPacket: ...
+    def calibration_packet(self, request: RoofRequest, *, deadline_ns: int) -> RoofPacket | None:
+        return self.roof_packet(request, deadline_ns=deadline_ns)
 
+    def fit_calibration(self, packet: RoofPacket, *, records=(), anchors=()) -> dict:
+        """Optional provider diagnostics. Core admission remains authoritative."""
+        return {}
+
+    def close(self) -> None: ...
+
+
+class LearningBackend(CalibrationBackend, Protocol):
     def compile_group(
         self, request: CompileRequest, *, deadline_ns: int,
     ) -> CompiledGroup: ...
@@ -238,6 +308,33 @@ class RoofRequest:
     key_digest: str
     design_digest: str
     implementation_digest: str
+    schema: str = "selkie.learn.roof.v1"
+    channels: tuple[Channel, ...] = ()
+    regime_digest: str | None = None
+    cold_proof: Literal["flush", "rotating_arena", "streaming"] = "flush"
+    arena_bytes: int | None = None
+    rotation_slots: int | None = None
+
+    def __post_init__(self):
+        _roof_metadata(self)
+        if self.cold_proof not in ("flush", "rotating_arena", "streaming"):
+            raise ValueError("unknown cold proof")
+        if self.cold_proof == "rotating_arena":
+            if (type(self.arena_bytes) is not int or self.arena_bytes < 1 or
+                    self.rotation_slots is not None and
+                    (type(self.rotation_slots) is not int or self.rotation_slots < 2)):
+                raise ValueError("invalid rotation geometry")
+        elif self.arena_bytes is not None or self.rotation_slots is not None:
+            raise ValueError("unexpected rotation geometry")
+
+    def to_dict(self):
+        return {f.name: _wire(getattr(self, f.name)) for f in fields(self)}
+
+    @classmethod
+    def from_dict(cls, data):
+        data = dict({"cold_proof": "flush", "arena_bytes": None, "rotation_slots": None}, **data)
+        closed(data, " ".join(f.name for f in fields(cls)))
+        return cls(**dict(data, channels=_tuple(data["channels"])))
 
 
 @dataclass(frozen=True, slots=True)
@@ -627,7 +724,7 @@ class MonitorRecord(Monitor, _Record):
             raise ValueError("invalid monitor")
 
 
-REASON_CODES = frozenset(("CORRUPT_EVIDENCE", "CORRUPT_CONTROL", "CHECKSUM_MISMATCH", "INVALID_CHECKPOINT",
+REASON_CODES = frozenset(("CORRUPT_EVIDENCE", "CORRUPT_CONTROL", "CORRUPT_PHYSICAL", "CHECKSUM_MISMATCH", "INVALID_CHECKPOINT",
                           "INVALID_EVIDENCE", "INVALID_CONTROL", "SAFETY_FAILED", "PARITY_FAILED",
                           "WIPE_FAILED", "RESOURCE_FAILURE", "TELEMETRY_FAILED", "STATE_MISMATCH",
                           "CONTEXT_MISMATCH", "DRIFT", "ROLLBACK", "CAMPAIGN_ABORTED", "FIT_UNCERTIFIED"))
@@ -695,3 +792,542 @@ class LifetimeLedger:
     def from_dict(cls, data):
         _checked(data, "selkie.learn.lifetime.v1", "last_reserved policy_revision")
         return cls(data["last_reserved"], data["policy_revision"])
+
+
+# Physical calibration is a separate wire contract from the four-axis posterior.
+def _tokens(*values):
+    if any(type(x) is not str or not x.strip() for x in values):
+        raise ValueError("expected nonempty tokens")
+
+
+def _positive_values(*values):
+    for value in values:
+        if value is not None:
+            _finite(value)
+            if value <= 0:
+                raise ValueError("expected positive measurement")
+
+
+def _strings_tuple(values):
+    if type(values) is not tuple or any(type(x) is not str for x in values) or len(set(values)) != len(values):
+        raise ValueError("expected unique tuple")
+    _tokens(*values)
+
+
+def _channels(values):
+    _strings_tuple(values)
+    if not set(values) <= set(CHANNELS):
+        raise ValueError("unknown channel")
+
+
+def _roof_metadata(record):
+    if record.schema not in ("selkie.learn.roof.v1", "selkie.learn.roof.v2"):
+        raise ValueError("unsupported roof schema")
+    _channels(record.channels)
+    if record.regime_digest is not None:
+        check_digest(record.regime_digest)
+
+
+def _telemetry(record):
+    _positive_values(record.clock_core_mhz, record.clock_memory_mhz, record.power_limit_w)
+    if record.temperature_c is not None:
+        _finite(record.temperature_c)
+
+
+def validate_regime_payload(payload, backend=None):
+    common = {"implementation_digest", "contention", "clock_policy", "power_limit_bucket", "timer_domain"}
+    allowed = {"cuda_cute": {"dma_slots", "graph_kind", "dispatch_mode", "mig_uuid", "parent_uuid"},
+               "rocm_hip": {"dispatch_mode", "graph_kind", "wave_size"},
+               "tpu_pallas": {"dma_slots", "double_buffer", "mesh", "vmem_bytes"},
+               "metal4": {"dispatch_mode", "graph_kind", "storage_mode"},
+               "cpu_sme": {"threads", "numa_node", "affinity"}}
+    aliases = {"metal4_nax": "metal4", "metal3_simdgroup": "metal4", "host_cpu": "cpu_sme"}
+    extra = (set.union(*allowed.values()) if backend is None else
+             allowed.get(aliases.get(backend, backend), set()))
+    if not isinstance(payload, Mapping) or set(payload) - common - extra:
+        raise ValueError("invalid regime payload")
+    for k, v in payload.items():
+        if k == "implementation_digest":
+            check_digest(v)
+        elif k in ("contention", "double_buffer"):
+            if type(v) is not bool:
+                raise ValueError("invalid regime flag")
+        elif k in ("dma_slots", "threads", "numa_node", "wave_size", "vmem_bytes"):
+            if type(v) is not int or v < (0 if k == "numa_node" else 1) or k == "dma_slots" and v not in (1, 2, 4):
+                raise ValueError("invalid regime dimensions")
+        elif k == "power_limit_bucket" and type(v) in (int, float):
+            _positive_values(v)
+        else:
+            _tokens(v)
+    return _json_tree(payload, freeze=False)
+
+
+def physical_regime_digest(key, sku_digest, stock, ceiling, implementation, payload):
+    attrs = validate_regime_payload(payload or {})
+    if attrs.pop("implementation_digest", implementation) != check_digest(implementation):
+        raise ValueError("IMPLEMENTATION_MISMATCH")
+    return digest_json(("wave67.physical.v2", key, sku_digest, stock, ceiling.to_dict(), implementation, attrs))
+
+
+def _freeze_payload(record):
+    if record.regime_payload is not None:
+        validate_regime_payload(record.regime_payload)
+        object.__setattr__(record, "regime_payload", _json_tree(record.regime_payload, freeze=True))
+
+
+def _wire(value):
+    if isinstance(value, SafetyProof):
+        return asdict(value)
+    if isinstance(value, _PhysicalRecord | CusumDriftState | CounterSample):
+        return value.to_dict()
+    if isinstance(value, (tuple, list, frozenset)):
+        return [_wire(v) for v in (sorted(value) if isinstance(value, frozenset) else value)]
+    if isinstance(value, Mapping):
+        return _json_tree(value, freeze=False)
+    return value
+
+
+class _PhysicalRecord:
+    __slots__ = ()
+    _arrays = ()
+    _records = {}
+
+    def to_dict(self):
+        return {f.name: _wire(getattr(self, f.name)) for f in fields(self)}
+
+    @classmethod
+    def from_dict(cls, data):
+        closed(data, " ".join(f.name for f in fields(cls)))
+        values = dict(data)
+        for name in cls._arrays:
+            values[name] = _tuple(values[name])
+        for name, kind in cls._records.items():
+            if values[name] is not None:
+                values[name] = kind.from_dict(values[name])
+        return cls(**values)
+
+
+@dataclass(frozen=True, slots=True)
+class CalibrationProvenance(_PhysicalRecord):
+    state: CalibrationState
+    channels: tuple[Channel, ...]
+    env_flags: tuple[str, ...]
+    namespace_digest: str
+    reasons: tuple[str, ...] = ()
+    _arrays = ("channels", "env_flags", "reasons")
+
+    def __post_init__(self):
+        _channels(self.channels)
+        _strings_tuple(self.env_flags)
+        _strings_tuple(self.reasons)
+        check_digest(self.namespace_digest)
+        if self.state not in ("FULL_CALIBRATED", "PARTIAL_CALIBRATED", "STALE_CACHED",
+                              "PRIOR_FALLBACK_DEGRADED") or (
+                (self.state == "PRIOR_FALLBACK_DEGRADED") != (not self.channels)):
+            raise ValueError("inconsistent calibration provenance")
+
+
+@dataclass(frozen=True, slots=True)
+class PhysicalCeilings(_PhysicalRecord):
+    dram_read_gbs: float | None
+    dram_write_gbs: float | None
+    source: Literal["device", "catalog_exact", "partition_exact", "documented_port", "unknown"]
+    topology_digest: str
+    source_digest: str
+
+    def __post_init__(self):
+        check_digest(self.topology_digest)
+        check_digest(self.source_digest)
+        _positive_values(self.dram_read_gbs, self.dram_write_gbs)
+        if (self.source not in ("device", "catalog_exact", "partition_exact", "documented_port", "unknown")
+                or any((x is None) != (self.source == "unknown")
+                       for x in (self.dram_read_gbs, self.dram_write_gbs))):
+            raise ValueError("invalid ceiling provenance")
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelDecision(_PhysicalRecord):
+    channel: Channel
+    accepted: bool
+    reasons: tuple[str, ...]
+    training_groups: int
+    validation_groups: int
+    information_min: float | None
+    stock_mape: float | None
+    incumbent_mape: float | None
+    candidate_mape: float | None
+    worst_group_error: float | None
+    evidence_digest: str | None
+    acquired_unix_ns: int | None = None
+    expires_unix_ns: int | None = None
+    clock_core_mhz: float | None = None
+    clock_memory_mhz: float | None = None
+    incumbent_digest: str | None = None
+    validated_model_digest: str | None = None
+    _arrays = ("reasons",)
+
+    def __post_init__(self):
+        _channels((self.channel,))
+        _strings_tuple(self.reasons)
+        _uint(self.training_groups, self.validation_groups)
+        if type(self.accepted) is not bool:
+            raise ValueError("invalid acceptance")
+        _positive_values(self.clock_core_mhz, self.clock_memory_mhz)
+        if self.incumbent_digest is not None:
+            check_digest(self.incumbent_digest)
+        if self.validated_model_digest is not None:
+            check_digest(self.validated_model_digest)
+        if self.accepted and (not self.validation_groups or self.information_min is None or
+                              self.information_min < 1 or self.candidate_mape is None or
+                              self.candidate_mape > .03 or self.worst_group_error is None or
+                              self.worst_group_error > .05 or self.stock_mape is not None and
+                              self.candidate_mape >= self.stock_mape):
+            raise ValueError("unvalidated channel")
+        if self.evidence_digest is not None:
+            check_digest(self.evidence_digest)
+        for value in (self.information_min, self.stock_mape, self.incumbent_mape,
+                      self.candidate_mape, self.worst_group_error):
+            if value is not None:
+                _finite(value)
+                if value < 0:
+                    raise ValueError("negative fit metric")
+        if self.acquired_unix_ns is not None or self.expires_unix_ns is not None:
+            _uint(self.acquired_unix_ns, self.expires_unix_ns)
+            if self.acquired_unix_ns >= self.expires_unix_ns:
+                raise ValueError("invalid channel lifetime")
+
+    @classmethod
+    def from_dict(cls, data):
+        return super(ChannelDecision, cls).from_dict(
+            dict({"clock_core_mhz": None, "clock_memory_mhz": None, "incumbent_digest": None,
+                  "validated_model_digest": None}, **data))
+
+
+@dataclass(frozen=True, slots=True)
+class PhysicalFit(_PhysicalRecord):
+    key_digest: str
+    design_digest: str
+    stock_profile_digest: str
+    regime_digest: str
+    evidence_digest: str
+    dram_read_gbs: float | None
+    dram_write_gbs: float | None
+    graphed_issue_us: float | None
+    direct_launch_us: float | None
+    serial_drain_us: float | None
+    drain_mode: DispatchMode | None
+    drain_kind: DrainKind | None
+    bw_accepted: bool
+    graphed_issue_accepted: bool
+    direct_launch_accepted: bool
+    drain_accepted: bool
+    decisions: tuple[ChannelDecision, ...]
+    regime_payload: dict[str, Any] | None = None
+    provenance: CalibrationProvenance | None = None
+    schema: str = "selkie.learn.physical.v2"
+    persistable: bool = True
+    rw_turnaround_us_per_gb: float | None = None
+    ceilings: PhysicalCeilings | None = None
+    regime_identity_digest: str | None = None
+    _records = {"provenance": CalibrationProvenance, "ceilings": PhysicalCeilings}
+
+    def __post_init__(self):
+        for value in (self.key_digest, self.design_digest, self.stock_profile_digest,
+                      self.regime_digest, self.evidence_digest):
+            check_digest(value)
+        if (self.schema != "selkie.learn.physical.v2" or type(self.persistable) is not bool or
+                type(self.decisions) is not tuple or any(type(d) is not ChannelDecision for d in self.decisions)
+                or tuple(d.channel for d in self.decisions) != CHANNELS):
+            raise ValueError("invalid physical schema or decision order")
+        for d, values in zip(self.decisions, ((self.dram_read_gbs, self.dram_write_gbs),
+                                             (self.graphed_issue_us,), (self.direct_launch_us,),
+                                             (self.serial_drain_us,)), strict=True):
+            _positive_values(*values)
+            if (d.accepted is not getattr(self, d.channel + "_accepted")
+                    or any((v is not None) != d.accepted for v in values)):
+                raise ValueError("inconsistent active channel")
+        if self.rw_turnaround_us_per_gb is not None:
+            _finite(self.rw_turnaround_us_per_gb)
+            if not self.bw_accepted or self.rw_turnaround_us_per_gb < 0:
+                raise ValueError("invalid read/write turnaround")
+        if self.drain_accepted:
+            if self.drain_mode not in ("direct", "graphed", "device") or self.drain_kind not in (
+                    "incremental", "total_step"):
+                raise ValueError("missing drain convention")
+        elif self.drain_mode is not None or self.drain_kind is not None:
+            raise ValueError("inactive drain")
+        if self.provenance is not None and (type(self.provenance) is not CalibrationProvenance or
+                self.provenance.channels != self.channels or self.provenance.namespace_digest != self.key_digest):
+            raise ValueError("inconsistent provenance")
+        _freeze_payload(self)
+        if self.regime_identity_digest is not None:
+            check_digest(self.regime_identity_digest)
+        if self.persistable and (any(d.accepted and d.reasons for d in self.decisions) or
+                                 (self.regime_payload or {}).get("contention")):
+            raise ValueError("nonpersistent calibration evidence")
+
+    @property
+    def channels(self):
+        return tuple(d.channel for d in self.decisions if d.accepted)
+
+    @classmethod
+    def from_dict(cls, data):
+        values = dict(data)
+        values.setdefault("rw_turnaround_us_per_gb", None)  # Initial v2 snapshots.
+        values.setdefault("ceilings", None)
+        values.setdefault("regime_identity_digest", None)
+        values["decisions"] = tuple(ChannelDecision.from_dict(d) for d in _tuple(values.get("decisions")))
+        return super(PhysicalFit, cls).from_dict(values)
+
+
+def model_digest(decision, values):
+    """Bind the channel's validation and incumbent to the coefficients actually scored."""
+    metrics = decision.to_dict()
+    del metrics["validated_model_digest"]
+    return digest_json((metrics, values))
+
+
+def channel_digest(fit, channel):
+    decision = next(d for d in fit.decisions if d.channel == channel)
+    values = {field: getattr(fit, field) for field in CHANNEL_FIELDS[channel]}
+    if channel == "drain":
+        values.update(drain_kind=fit.drain_kind, drain_mode=fit.drain_mode)
+    return model_digest(decision, values)
+
+
+def channel_freshness(generation, *, now_ns=None, clock_core_mhz=None, clock_memory_mhz=None):
+    """Clock inputs must be sustained active measurements, never idle samples."""
+    now = time.time_ns() if now_ns is None else now_ns
+    result = {}
+    fit = generation if isinstance(generation, PhysicalFit) else generation.fit
+    for decision in fit.decisions:
+        c = decision.channel
+        start = decision.acquired_unix_ns
+        expiry = decision.expires_unix_ns
+        cur, old, threshold = ((clock_memory_mhz, decision.clock_memory_mhz, .05) if c == "bw" else
+                               (clock_core_mhz, decision.clock_core_mhz, .10))
+        shifted = cur is not None and old and abs(cur / old - 1) > threshold + 1e-12
+        if (not decision.accepted or start is None or expiry is None or now < start or
+                now >= min(expiry, start + EXPIRE_NS) or shifted):
+            result[c] = "expired"
+        else:
+            result[c] = "stale" if now - start >= DAY_NS else "fresh"
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class PhysicalGeneration(_PhysicalRecord):
+    generation: int
+    fit: PhysicalFit
+    created_unix_ns: int
+    expires_unix_ns: int
+    clock_core_mhz: float | None
+    clock_memory_mhz: float | None
+    temperature_c: float | None
+    power_limit_w: float | None
+    validation_digest: str
+    measurement_contract_digest: str
+    _records = {"fit": PhysicalFit}
+
+    def __post_init__(self):
+        _uint(self.generation, self.created_unix_ns, self.expires_unix_ns)
+        if (not self.generation or self.created_unix_ns >= self.expires_unix_ns or
+                type(self.fit) is not PhysicalFit or not self.fit.persistable or not self.fit.channels):
+            raise ValueError("invalid physical generation")
+        check_digest(self.validation_digest)
+        check_digest(self.measurement_contract_digest)
+        _telemetry(self)
+
+
+@dataclass(frozen=True, slots=True)
+class PhysicalCache(_PhysicalRecord):
+    key_digest: str
+    generation: int
+    current: PhysicalGeneration | None
+    previous: PhysicalGeneration | None = None
+    quarantined_digests: tuple[str, ...] = ()
+    drift: tuple[tuple[Channel, CusumDriftState], ...] = ()
+    schema: str = "selkie.learn.physical_cache.v2"
+    previous_drift: tuple[tuple[Channel, CusumDriftState], ...] = ()
+    _arrays = ("quarantined_digests",)
+    _records = {"current": PhysicalGeneration, "previous": PhysicalGeneration}
+
+    def __post_init__(self):
+        check_digest(self.key_digest)
+        _uint(self.generation)
+        _strings_tuple(self.quarantined_digests)
+        for digest in self.quarantined_digests:
+            check_digest(digest)
+        if self.schema != "selkie.learn.physical_cache.v2" or type(self.drift) is not tuple:
+            raise ValueError("invalid cache schema")
+        for states in (self.drift, self.previous_drift):
+            if type(states) is not tuple or any(type(pair) is not tuple or len(pair) != 2 or
+                                               type(pair[1]) is not CusumDriftState for pair in states):
+                raise ValueError("invalid drift")
+            _channels(tuple(c for c, _ in states))
+        for item in (self.current, self.previous):
+            if item is not None and (type(item) is not PhysicalGeneration or item.fit.key_digest != self.key_digest
+                                     or item.fit.evidence_digest in self.quarantined_digests):
+                raise ValueError("invalid physical cache identity")
+        if (self.current and self.current.generation != self.generation or
+                self.previous and self.previous.generation >= self.generation):
+            raise ValueError("invalid generation ordering")
+
+    def to_dict(self):
+        return _seal(**super(PhysicalCache, self).to_dict())
+
+    @classmethod
+    def from_dict(cls, data):
+        _checked(data, "selkie.learn.physical_cache.v2",
+                 "key_digest generation current previous quarantined_digests drift" +
+                 (" previous_drift" if "previous_drift" in data else ""))
+        values = dict(data)
+        del values["payload_sha256"]
+        for name in ("drift", "previous_drift"):
+            values[name] = tuple((c, CusumDriftState.from_dict(state))
+                                 for c, state in map(_tuple, _tuple(values.get(name, []))))
+        return super(PhysicalCache, cls).from_dict(values)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class KernelResourceFacts(_PhysicalRecord):
+    key_digest: str
+    schedule_digest: str
+    executable_digest: str
+    threads_per_group: int
+    registers_per_thread: int | None = None
+    local_bytes_per_thread: int | None = None
+    scratch_bytes_per_thread: int | None = None
+    shared_bytes_per_group: int | None = None
+    resident_groups_per_core: int | None = None
+    theoretical_occupancy: float | None = None
+    source: Literal["compiler", "driver", "runtime"]
+
+    def __post_init__(self):
+        for digest in (self.key_digest, self.schedule_digest, self.executable_digest):
+            check_digest(digest)
+        _uint(self.threads_per_group, *(v for v in (self.registers_per_thread, self.local_bytes_per_thread,
+              self.scratch_bytes_per_thread, self.shared_bytes_per_group, self.resident_groups_per_core)
+              if v is not None))
+        if not self.threads_per_group or self.source not in ("compiler", "driver", "runtime"):
+            raise ValueError("invalid kernel resource source or geometry")
+        if self.theoretical_occupancy is not None:
+            _finite(self.theoretical_occupancy)
+            if not 0 <= self.theoretical_occupancy <= 1:
+                raise ValueError("invalid occupancy")
+
+
+@dataclass(frozen=True, slots=True)
+class KernelAttrsV1(_PhysicalRecord):
+    backend: str
+    symbol: str
+    image_digest: str
+    block_threads: int
+    dynamic_smem_bytes: int
+    regs: int | None
+    local_bytes: int | None
+    static_smem_bytes: int | None
+    max_threads_per_block: int | None
+    occupancy_blocks_per_sm: int | None
+    max_threads_per_sm: int | None
+    warp_size: int
+    core_kind: Literal["sm", "cu", "apple_gpu_core"]
+
+    def __post_init__(self):
+        _tokens(self.backend, self.symbol)
+        check_digest(self.image_digest)
+        _uint(self.block_threads, self.dynamic_smem_bytes, self.warp_size,
+              *(v for v in (self.regs, self.local_bytes, self.static_smem_bytes, self.max_threads_per_block,
+                             self.occupancy_blocks_per_sm, self.max_threads_per_sm) if v is not None))
+        if (self.core_kind not in ("sm", "cu", "apple_gpu_core") or not self.warp_size or
+                not self.block_threads or self.max_threads_per_sm == 0 or
+                self.max_threads_per_block is not None and self.block_threads > self.max_threads_per_block):
+            raise ValueError("invalid kernel geometry")
+
+    def to_resource_facts(self, *, key_digest, schedule_digest, source="driver"):
+        occ = None
+        if self.occupancy_blocks_per_sm is not None and self.max_threads_per_sm:
+            occ = self.block_threads * self.occupancy_blocks_per_sm / self.max_threads_per_sm
+        return KernelResourceFacts(key_digest=key_digest, schedule_digest=schedule_digest,
+            executable_digest=self.image_digest, threads_per_group=self.block_threads,
+            registers_per_thread=self.regs, local_bytes_per_thread=self.local_bytes,
+            shared_bytes_per_group=(None if self.static_smem_bytes is None else
+                                    self.static_smem_bytes + self.dynamic_smem_bytes),
+            resident_groups_per_core=self.occupancy_blocks_per_sm, theoretical_occupancy=occ, source=source)
+
+
+def to_resource_facts(attrs: KernelAttrsV1, *, key_digest: str, schedule_digest: str,
+                      source="driver") -> KernelResourceFacts:
+    return attrs.to_resource_facts(key_digest=key_digest, schedule_digest=schedule_digest, source=source)
+
+
+@dataclass(frozen=True, slots=True)
+class BatchTimingV1(_PhysicalRecord):
+    timer: Literal["cuda_event", "hip_event", "metal4_timestamp"]
+    mode: Literal["graph_chain", "graph_parallel", "metal_batch"]
+    inner_rows: int
+    launches_per_row: int
+    batch_us: tuple[float, ...]
+    raw_us: tuple[float, ...]
+    perturbation_pct: float | None
+    anchor_drift_pct: float | None
+    _arrays = ("batch_us", "raw_us")
+
+    def __post_init__(self):
+        _uint(self.inner_rows, self.launches_per_row)
+        if (self.timer not in ("cuda_event", "hip_event", "metal4_timestamp") or
+                self.mode not in ("graph_chain", "graph_parallel", "metal_batch") or
+                not self.inner_rows or not self.launches_per_row or type(self.batch_us) is not tuple or
+                type(self.raw_us) is not tuple or not self.raw_us or len(self.batch_us) != len(self.raw_us)):
+            raise ValueError("invalid batch timing")
+        _finite(*self.batch_us, *self.raw_us, *(v for v in (self.perturbation_pct, self.anchor_drift_pct)
+                                             if v is not None))
+        if any(r <= 0 or not math.isclose(b / self.inner_rows, r, rel_tol=1e-6)
+               for b, r in zip(self.batch_us, self.raw_us)):
+            raise ValueError("inconsistent normalization")
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchDiagnosticsV1(_PhysicalRecord):
+    direct_launch_us: float | None
+    graphed_issue_us: float | None
+    serial_step_us: float | None
+    serial_drain_us: float | None
+    graph_launch_us: float | None
+    raw_barrier_us: float | None
+    drain_kind: DrainKind | None
+
+    def __post_init__(self):
+        _positive_values(self.direct_launch_us, self.graphed_issue_us, self.serial_step_us,
+                         self.serial_drain_us, self.graph_launch_us)
+        if self.raw_barrier_us is not None:
+            _finite(self.raw_barrier_us)
+        if self.drain_kind not in ("incremental", "total_step", None) or (
+                self.serial_drain_us is not None and self.drain_kind is None):
+            raise ValueError("invalid drain convention")
+
+
+@dataclass(frozen=True, slots=True)
+class LearningCapabilities(_PhysicalRecord):
+    roof_channels: frozenset[Channel]
+    workload_compile: bool
+    workload_verify: bool
+    matched_measurement: bool
+    activation: bool
+    rollback: bool
+    static_resources: bool
+    diagnostics: bool
+
+    def __post_init__(self):
+        if type(self.roof_channels) is not frozenset or any(type(getattr(self, f.name)) is not bool
+                for f in fields(self) if f.name != "roof_channels"):
+            raise ValueError("invalid capability declaration")
+        _channels(tuple(self.roof_channels))
+
+    @classmethod
+    def from_dict(cls, data):
+        values = dict(data)
+        channels = _tuple(values.get("roof_channels"))
+        _channels(channels)
+        values["roof_channels"] = frozenset(channels)
+        return super(LearningCapabilities, cls).from_dict(values)

@@ -397,3 +397,33 @@ def match_hardware(probe: HardwareProbeResult, catalog: HardwareCatalog | None =
         return CatalogMatch(_adjust(nearest, 2.), "structural", .6 * probe.confidence, 1., None,
                             ("Nearest same-architecture device by compute and memory",))
     return None
+
+
+# Active-port ceilings (decimal GB/s), independent of realized table priors.
+M5_ULTRA_CHIP_GBS = 1228.8
+M5_ULTRA_GPU_PORT_GBS = 1111.552
+VERIFIED_DRAM_CEILINGS = {
+    "b300_mig1g_sm103": 917.1, "b300_mig_1g_34gb": 917.1,
+    "l4_24gb_sm89": 300., "l4_sm89": 300., "l4": 300.,
+    "tpu_v6e": 1440., "tpu_v6e_1": 1440., "tpu_v6e_4": 1440.,
+    **dict.fromkeys(("m5_ultra", "m5_ultra_64c", "m5_ultra_80c"), M5_ULTRA_GPU_PORT_GBS),
+}
+
+
+def exact_dram_ceiling(sku, partition):
+    """Return directional rates and provenance, never a scaled partition estimate."""
+    name, part = sku.lower(), partition.lower()
+    value = VERIFIED_DRAM_CEILINGS.get(name)
+    if name in ("b300_mig1g_sm103", "b300_mig_1g_34gb"):
+        if part in ("1g.34gb", "mig 1g.34gb", "mig_1g_34gb", "mig"):
+            return value, value, "partition_exact"
+    elif part in ("full", "none", "whole", "full_device") or (
+            name.startswith("tpu_") and part.endswith("-chip")):
+        if value:
+            return value, value, "documented_port" if name.startswith("m5_ultra") else "catalog_exact"
+        for prior in HardwareCatalog.load_default().priors:
+            if prior.id == name:
+                read, write = (prior.params[k] for k in ("dram_read_gbs", "dram_write_gbs"))
+                if read and write and read.spec_ceiling and write.spec_ceiling:
+                    return read.spec_ceiling, write.spec_ceiling, "catalog_exact"
+    return None, None, "unknown"
