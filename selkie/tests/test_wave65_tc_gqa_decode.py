@@ -407,4 +407,3 @@ def test_bench_profile_beta_one_and_launch_grid():
     assert rep["non_zero_local_bytes"] == 0
     assert rep["kernel_attributes"]["attention_decode_gqa_tc_swz_w4_g4"]["dynamic_smem_bytes"] == 65536
     assert called == []  # enabled=False traces without executing
-

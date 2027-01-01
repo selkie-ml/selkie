@@ -261,4 +261,3 @@ def test_illegal_legacy_tile_rejected_by_legality_and_logo():
                             bytes_accessed=n*4096*2, flops=16*n*4096, dev_ms=1.0))
     report = fit_live_logo_cv(records, physical=RATES)
     assert not ranking_enabled(report, "dense")
-
