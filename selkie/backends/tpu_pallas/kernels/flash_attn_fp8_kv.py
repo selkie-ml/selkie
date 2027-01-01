@@ -979,12 +979,23 @@ class _RingVmemError(ValueError):
     """Even a single head cannot fit alongside the ring's input and output buffers."""
 
 
+def _interleave_matrix_2():
+    """Exact [256, 256] BF16 2-way interleave permutation: M[128*j + r, 2*r + j] = 1."""
+    rows = jnp.arange(256, dtype=jnp.int32)[:, None]
+    cols = jnp.arange(256, dtype=jnp.int32)[None, :]
+    r = rows & 127
+    j = rows >> 7
+    return (cols == (2 * r + j)).astype(jnp.bfloat16)
+
+
 def _batch_ring_decode(q, arrays, control, ks, vs, interpret, complete, *,
                        fp8_dot: bool | None = None, v_mask: str | bool = "auto"):
     """One persistent four-slot ring, with full-sequence FP32 softmax in VMEM.
 
-    Packed K/V and scales travel together. Both contractions use the same
-    slab-major token order so no token permutation is needed inside the ring.
+    Packed K/V and scales travel together. For aligned int4_g64 banks
+    (seq_rows % 128 == 0), unpack uses 2-nibble BF16 magic bitcasts paired with
+    a hoisted MXU 2-way scale interleave to eliminate int32->bf16 VPU stalls
+    while keeping PackedInt4KvCache layout and VMEM footprint unchanged.
     """
     b, h, g, d = q.shape
     packed = isinstance(arrays, PackedInt4KvCache)
@@ -995,6 +1006,8 @@ def _batch_ring_decode(q, arrays, control, ks, vs, interpret, complete, *,
     seq_rows = s//8 if packed else s
     if packed and not interpret and seq_rows % 128:
         raise ValueError("int4_g64 v6e_batch_ring_decode requires S divisible by 1024 for TPU alignment")
+    fast_bf16_pair = packed and (seq_rows % 128 == 0)
+    n_blk = seq_rows // 128 if fast_bf16_pair else 0
     rows = 16 if packed else 8
     dtype = kv.dtype if fp8_dot else jnp.bfloat16
     scaled = bool(fp8_dot)
@@ -1045,8 +1058,31 @@ def _batch_ring_decode(q, arrays, control, ks, vs, interpret, complete, *,
     gain = probability_gain(dtype) if fp8_dot else 1.
 
     def unpack(words):
+        if fast_bf16_pair:
+            # Flip nibble MSBs (signed [-8,7] -> unsigned u in [0,15]), then pack two
+            # exact BF16 values 33+2*u per uint32 via 0x42044204 and subtract 48 -> 2*q+1.
+            wu = words ^ jnp.uint32(0x88888888)
+            shifts = (wu << 3, wu >> 1, wu >> 5, wu >> 9)
+            return jnp.concatenate([
+                pltpu.bitcast((x & jnp.uint32(0x00780078)) | jnp.uint32(0x42044204), jnp.bfloat16)
+                - jnp.bfloat16(48.0)
+                for x in shifts
+            ], axis=0)
         w = words.astype(jnp.int32)
         return jnp.concatenate([_int4_level(w, k).astype(jnp.bfloat16) for k in range(8)], axis=0)
+
+    def interleave_group_scales(sc_grp, m2, live_slab=None):
+        # Vectorized 2-way interleave across all gh heads in one MXU dot:
+        # (gh, 2, 8, seq_rows) -> (gh, 2, 4, 2*seq_rows) matching unpack() pair order.
+        # Zero inactive slab entries BEFORE the permutation dot so 0 * NaN from
+        # poisoned tail slots can never bleed across interleaved outputs.
+        if live_slab is not None:
+            sc_grp = jnp.where(live_slab[None, None, :, :], sc_grp, jnp.bfloat16(0.0))
+        s6 = sc_grp.reshape(gh, 2, 2, 4, n_blk, 128)
+        mat = jnp.concatenate((s6[:, :, 0], s6[:, :, 1]), axis=-1).reshape(gh * 8 * n_blk, 256)
+        out = lax.dot_general(mat, m2, (((1,), (0,)), ((), ())),
+                              precision=lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
+        return out.reshape(gh, 2, s)
 
     def kernel(ctl_ref, q_ref, kv_ref, *refs):
         length, li = ctl_ref[0], ctl_ref[1]
@@ -1057,6 +1093,7 @@ def _batch_ring_decode(q, arrays, control, ks, vs, interpret, complete, *,
             scale_ref, o_ref, buf, sem, sbuf, ssem = refs
         else:
             o_ref, buf, sem = refs
+        m2 = _interleave_matrix_2() if fast_bf16_pair else None
 
         def copy_seq(seq, wait):
             slot = seq & (slots-1)
@@ -1069,9 +1106,20 @@ def _batch_ring_decode(q, arrays, control, ks, vs, interpret, complete, *,
 
         for j in range(min(ahead, total_dma)):
             copy_seq(jnp.int32(j), False)
+        live_slab = None
         if not complete:
-            ids = (8*jnp.arange(seq_rows)[None, :] + jnp.arange(8)[:, None] if packed
-                   else jnp.arange(s))
+            if fast_bf16_pair:
+                slab_ids = 8 * jnp.arange(seq_rows, dtype=jnp.int32)[None, :] + jnp.arange(8, dtype=jnp.int32)[:, None]
+                live_slab = slab_ids <= pv
+                pair_len = jnp.int32(2 * seq_rows)
+                idx = jnp.arange(s, dtype=jnp.int32)[None, :]
+                p_idx = lax.div(idx, pair_len)
+                rem = idx - p_idx * pair_len
+                ids = ((rem >> 1) << 3) + p_idx + ((rem & 1) << 2)
+            elif packed:
+                ids = 8*jnp.arange(seq_rows)[None, :] + jnp.arange(8)[:, None]
+            else:
+                ids = jnp.arange(s)
             live = ids.reshape(1, s) <= pv
         live_col = jnp.arange(s)[:, None] <= pv if mask_v else None
 
@@ -1089,7 +1137,8 @@ def _batch_ring_decode(q, arrays, control, ks, vs, interpret, complete, *,
             copy_seq(seq_k, True)
             kb = buf[seq_k & (slots-1)]
             if packed:
-                k_scales = sbuf[seq_k & (slots-1)]
+                k_scales = (interleave_group_scales(sbuf[seq_k & (slots-1)], m2, live_slab)
+                            if fast_bf16_pair else sbuf[seq_k & (slots-1)])
             probs, denoms = [], []
             for i in range(gh):
                 kh = kb[i]
@@ -1102,7 +1151,10 @@ def _batch_ring_decode(q, arrays, control, ks, vs, interpret, complete, *,
                 if scaled:
                     sc *= q_unit[i, :, :1]
                 if packed:
-                    ks0, ks1 = k_scales[i].reshape(2, s).astype(jnp.float32)
+                    if fast_bf16_pair:
+                        ks0, ks1 = k_scales[i, 0:1], k_scales[i, 1:2]
+                    else:
+                        ks0, ks1 = k_scales[i].reshape(2, s).astype(jnp.float32)
                     sc = sc[:8]*ks0 + sc[8:]*ks1
                 if not complete:
                     sc = jnp.where(live, sc, -jnp.inf)
@@ -1121,12 +1173,13 @@ def _batch_ring_decode(q, arrays, control, ks, vs, interpret, complete, *,
             copy_seq(seq_v, True)
             vb = buf[seq_v & (slots-1)]
             if packed:
-                v_scales = sbuf[seq_v & (slots-1)]
+                v_scales = (interleave_group_scales(sbuf[seq_v & (slots-1)], m2, live_slab)
+                            if fast_bf16_pair else sbuf[seq_v & (slots-1)])
             outs = []
             for i in range(gh):
                 ph = probs[i]
                 if packed:
-                    factors = v_scales[i].reshape(2, s).astype(jnp.float32)
+                    factors = v_scales[i] if fast_bf16_pair else v_scales[i].reshape(2, s).astype(jnp.float32)
                     if not complete:
                         factors = jnp.where(live, factors, 0.)
                     p_both = jnp.concatenate((ph*factors[:1], ph*factors[1:]), axis=0)

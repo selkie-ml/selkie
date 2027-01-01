@@ -803,6 +803,37 @@ def ragged_dot_moe(x, gate_up, ids, probabilities, *, down=None, shared=None,
     return _mix(ordered, probabilities, valid, shared, down is not None)
 
 
+def _direct_routes(safe, experts):
+    """Direct O(r^2) unique-expert routing for small decode batches (B <= 4).
+
+    Avoids the O(r * E) indicator matrix and E-wide prefix scans of
+    _compact_routes when only a handful of experts are active, while preserving
+    disjoint chunk ownership and bit-exact MoE outputs (including duplicate
+    expert IDs). Note: active `owners` are emitted in first-appearance order
+    rather than ascending expert-ID order.
+    """
+    flat = safe.ravel()
+    r = flat.size
+    m_e = min(r, experts)
+    eq = flat[:, None] == flat[None, :]
+    tri = jnp.tril(eq)
+    rank = jnp.sum(tri, axis=1, dtype=jnp.int32) - 1
+    is_first = rank == 0
+    exp_slot = jnp.cumsum(is_first, dtype=jnp.int32) - 1
+    total = jnp.sum(is_first, dtype=jnp.int32)[None]
+    counts = jnp.sum(eq, axis=1, dtype=jnp.int32)
+    slot_match = (jnp.arange(m_e, dtype=jnp.int32)[:, None] == exp_slot[None, :]) & is_first[None, :]
+    owners = jnp.sum(jnp.where(slot_match, flat[None, :], 0), axis=1, dtype=jnp.int32)
+    slot_counts = jnp.sum(jnp.where(slot_match, counts[None, :], 0), axis=1, dtype=jnp.int32)
+    slot_chunks = (slot_counts + 7) // 8
+    ends = jnp.cumsum(slot_chunks, dtype=jnp.int32)
+    starts = ends - slot_chunks
+    owner_slot = jnp.sum(jnp.where(tri & is_first[None, :], exp_slot[None, :], 0), axis=1, dtype=jnp.int32)
+    positions = starts[owner_slot] * 8 + rank
+    r_pad = capacity_tiles(r, experts, 8) * 8
+    return total, owners, starts, ends, positions, r_pad
+
+
 def _compact_routes(safe, experts, *, by_expert=False):
     """Stable 8-row microtiles for decode. Trade a small [routes,E] prefix
     scan for argsort, inverse permutation and binary-search gathers.
@@ -2143,8 +2174,12 @@ def _project_two_stage_moe(x, safe, probabilities, weights, interpret, q4_decode
     d_pad = _round_up(d, 128)
     bf = jnp.bfloat16
     gu, dn = weights.gu_panels, weights.dn_panels
-    total, owners, starts, ends, positions, capacity = _compact_routes(
-        safe, weights.gu_shape[0], by_expert=True)
+    if m <= 4 and safe.size <= 32:
+        total, owners, starts, ends, positions, capacity = _direct_routes(
+            safe, weights.gu_shape[0])
+    else:
+        total, owners, starts, ends, positions, capacity = _compact_routes(
+            safe, weights.gu_shape[0], by_expert=True)
     workers = min(workers, owners.size)
     rows = jnp.broadcast_to(jnp.asarray(x, bf)[:, None, :], (*safe.shape, d)).reshape(-1, d)
     routed = jnp.zeros((capacity, d_pad), bf).at[positions, :d].set(rows, unique_indices=True)
@@ -2159,16 +2194,19 @@ def _project_two_stage_moe(x, safe, probabilities, weights, interpret, q4_decode
         def slot(i):
             return _ring_slot(i, dma_slots)
 
-        def copies(i):
+        def gu_copy(i):
             s, e = slot(i), ids[worker + i*workers]
-            return (pltpu.make_async_copy(gate_up.at[e, zero, zero], gu_buf.at[s], gu_sem.at[s]),
-                    pltpu.make_async_copy(down.at[e, zero, zero], dn_buf.at[s], dn_sem.at[s]))
+            return pltpu.make_async_copy(gate_up.at[e, zero, zero], gu_buf.at[s], gu_sem.at[s])
+
+        def dn_copy(i):
+            s, e = slot(i), ids[worker + i*workers]
+            return pltpu.make_async_copy(down.at[e, zero, zero], dn_buf.at[s], dn_sem.at[s])
 
         def start(i):
             @pl.when(i < size)
             def prefetch():
-                for op in copies(i):
-                    op.start()
+                gu_copy(i).start()
+                dn_copy(i).start()
 
         def load(c):
             s = slot(c)
@@ -2187,21 +2225,22 @@ def _project_two_stage_moe(x, safe, probabilities, weights, interpret, q4_decode
             start(jnp.int32(i))
 
         def expert(i, previous):
+            # Prefetch the 4th in-flight expert ahead of waiting so all dma_slots
+            # overlap simultaneously while preserving exact 2*dma_slots+2 dma_start count.
             start(i + (dma_slots-1))
             owner = worker + i*workers
             first, stop = begin[owner], end[owner]
 
             def chunk(next_c, pending):
-                # Prime the input before waiting for the panels. Thereafter
-                # load one chunk ahead, with a final compute-only iteration.
+                # Prime the input before waiting for the gate/up panel. Defer
+                # down-panel wait into _coarse_swiglu so down DMA overlaps gate/up + SwiGLU.
                 @pl.when(next_c < stop)
                 def prefetch():
                     load(next_c).start()
 
                 @pl.when(next_c == first)
-                def wait_panels():
-                    for op in copies(i):
-                        op.wait()
+                def wait_gu():
+                    gu_copy(i).wait()
 
                 c = next_c - 1
 
@@ -2209,8 +2248,15 @@ def _project_two_stage_moe(x, safe, probabilities, weights, interpret, q4_decode
                 def compute():
                     load(c).wait()
                     s = slot(c)
+
+                    def wait_down():
+                        @pl.when(c == first)
+                        def wait_dn():
+                            dn_copy(i).wait()
+
                     result = _coarse_swiglu(x_buf[s, :, :d], gu_buf, dn_buf, slot(i), weights.tile_n,
-                                            q4_decode, k_chunk, symmetric_zero_bias, group_size=weights.group_size)
+                                            q4_decode, k_chunk, symmetric_zero_bias,
+                                            wait_down=wait_down, group_size=weights.group_size)
                     # One outstanding store overlaps the entire next projection.
                     # Its exact chunk can jump across experts assigned to other workers.
                     retire(pending)
