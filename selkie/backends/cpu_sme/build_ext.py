@@ -359,7 +359,7 @@ _X86_FEATURES = ("AVX2", "FMA", "F16C", "AVX512F", "AVX512BW", "AVX512VL", "AVX5
 _INSPECTION_POLICY = 4
 _SOURCES = ("build_ext.py", "hot_pool.h", "wipe.h", "cpu58_win.h", "ext.cpp", "portable_kernels.cpp",
             "../selkie_rt/rt_engine_vtable.h", "neon_moe_kernels.cpp", "sme2_kernels.cpp",
-            "cpu58_core.h", "cpu58_lut.h", "cpu58_lut.cpp", "cpu58_ragged.cpp",
+            "cpu58_core.h", "cpu58_lut.h", "cpu58_lut.cpp", "cpu58_ragged.cpp", "cpu58_ops.cpp",
             "cpu58_ordered_arm.cpp", "cpu58_ordered_x86.cpp", "cpu58_arm_dot.cpp",
             "cpu58_x86_dot.cpp", "cpu58_amx.cpp", "cpu58_sme_micro.cpp", "cpu58_sme_lut.S",
             "cpu58_abi.h", "cpu58_internal.h", "cpu58_profile.cpp", "cpu58_pick.cpp",
@@ -550,7 +550,7 @@ def _build(neon, digest):
         probe_path = (cache / exe.name if win else exe).as_posix()
         common.append(f'-DCPU58_EXE="{probe_path}"' if mode != "-DSELKIE_PORTABLE" else "-DCPU58_EXE=nullptr")
         common.append("-DSELKIE_CPU58_PLANS")
-        sources = [_ROOT / "ext.cpp", _ROOT / "portable_kernels.cpp", profile,
+        sources = [_ROOT / "ext.cpp", _ROOT / "portable_kernels.cpp", _ROOT / "cpu58_ops.cpp", profile,
                    _ROOT / "cpu58_pick.cpp", _ROOT / "cpu58_lut.cpp", _ROOT / "cpu58_ragged.cpp",
                    _ROOT / "cpu58_plans.cpp", _ROOT / "cpu58_sparse.cpp", _ROOT / "cpu58_kv.cpp",
                    _ROOT / "cpu58_dfa.cpp", _ROOT / "cpu58_dict.cpp", _ROOT / "w69b_stream.cpp"]
@@ -562,7 +562,8 @@ def _build(neon, digest):
             if sys.platform in ("linux", "win32") and all("-DCPU58_HAS_" + f in features for f in
                     ("AMX_TILE", "AMX_INT8", "AMX_BF16", "AVX512F", "AVX512BW", "AVX512VL")):
                 obj = Path(tmp, "cpu58_amx.o")
-                amx = ["-mamx-tile", "-mamx-bf16", "-mamx-int8", "-mavx512f", "-mavx512bw", "-mavx512vl"]
+                amx = ["-DSELKIE_AMX", "-mamx-tile", "-mamx-bf16", "-mamx-int8",
+                       "-mavx512f", "-mavx512bw", "-mavx512vl"]
                 if not _run([*common, *amx, "-c", _ROOT / "cpu58_amx.cpp", "-o", obj],
                             tmp, probe=True).returncode:
                     common.append("-DSELKIE_AMX")

@@ -7,6 +7,7 @@ are separate, since two models in the same family may require different kernels.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from importlib import import_module
 from inspect import signature
@@ -29,7 +30,7 @@ from .engine import BackendChecks, BackendUnavailableError, ServeEngine
 from .tokenizer import Tokenizer
 
 __all__ = [
-    "BackendCapability", "LoadedHFModel", "backend_family_matrix", "load_hf_model",
+    "BackendCapability", "LoadedHFModel", "backend_family_matrix", "load_hf_model", "gguf_metadata_to_hf_config",
     "normalize_backend_name", "resolve_backend_adapter", "validate_qwen4_ple_config", "load_checkpoint_tokenizer",
 ]
 
@@ -399,15 +400,195 @@ def _select(backend, family, quant, source, strict, directory, raw, names, *, us
                                   backend=backend, requirement=requirement, hint=hint)
 
 
+_GG_ARCH = dict(llama="llama", qwen2="qwen2", qwen3="qwen3", qwen3moe="qwen3_moe",
+                mistral="mistral", gemma2="gemma2", gemma3="gemma3_text", phi3="phi3",
+                deepseek2="deepseek_v2", mixtral="mixtral")
+_GG_ROPE = {"short_factor": "rope_factors_short.weight", "long_factor": "rope_factors_long.weight"}
+
+
+def _check_gg_geometry(layers, experts, shapes):
+    if type(layers) is not int or not 1 <= layers <= 1024:
+        raise ValueError("GGUF block_count must be between 1 and 1024")
+    if type(experts) is not int or not 0 <= experts <= 4096:
+        raise ValueError("GGUF expert_count must be between 0 and 4096")
+    if shapes is None:
+        return
+    if layers > len(shapes):
+        raise ValueError("GGUF block_count exceeds tensor inventory")
+    stacked = False
+    for name, shape in shapes.items():
+        if len(shape) == 3 and ("_exps." in name or ".experts." in name):
+            if shape[0] != experts:
+                raise ValueError(f"GGUF expert_count disagrees with {name}")
+            stacked = True
+    if not stacked and experts > len(shapes):
+        raise ValueError("GGUF expert_count exceeds tensor inventory")
+
+
+def _gg_phi_rope(text, bundle):
+    scaling = dict(text.get("rope_scaling") or {})
+    names = set(bundle.list_logical_tensors())
+    missing = {k: v for k, v in _GG_ROPE.items() if k not in scaling and v in names}
+    if not missing:
+        return
+    if not (scaling.get("type") or scaling.get("rope_type")):
+        scaling["rope_type"] = "longrope"
+    with bundle.mapped(names=missing.values()) as planes:
+        for key, name in missing.items():
+            entry = bundle[name]
+            if len(entry.shape) != 2 or entry.shape[0] != 1 or entry.shape[1] > 65536:
+                raise ValueError(f"Invalid GGUF rotary vector {name}")
+            scaling[key] = decode_packed(entry.scheme, planes[name]).reshape(-1).tolist()
+    text["rope_scaling"] = scaling
+
+
+def gguf_metadata_to_hf_config(meta: Mapping[str, object],
+                               tensor_shapes: Mapping[str, tuple[int, ...]] | None = None) -> dict[str, object]:
+    """Translate GGUF v3 text metadata and logical (rows, columns) tensor shapes."""
+    arch = meta.get("general.architecture")
+    if not isinstance(arch, str) or arch not in _GG_ARCH:
+        raise ValueError(f"Unsupported GGUF general.architecture {arch!r}")
+    fields = {k.removeprefix(arch+"."): v for k, v in meta.items() if k.startswith(arch+".")}
+    experts = fields.get("expert_count", 0)
+    _check_gg_geometry(fields.get("block_count", 1), experts, tensor_shapes)
+    family = "mixtral" if arch == "llama" and experts else _GG_ARCH[arch]
+    expert_key = {"deepseek_v2": "n_routed_experts", "mixtral": "num_local_experts"}.get(family, "num_experts")
+    names = {
+        "block_count": "num_hidden_layers", "embedding_length": "hidden_size",
+        "attention.head_count": "num_attention_heads", "attention.head_count_kv": "num_key_value_heads",
+        "attention.key_length": "head_dim", "feed_forward_length": "intermediate_size",
+        "context_length": "max_position_embeddings", "attention.layer_norm_rms_epsilon": "rms_norm_eps",
+        "rope.freq_base": "rope_theta", "rope.dimension_count": "rope_dim",
+        "attention.sliding_window": "sliding_window", "attn_logit_softcapping": "attn_logit_softcapping",
+        "final_logit_softcapping": "final_logit_softcapping", "vocab_size": "vocab_size",
+        "expert_count": expert_key, "expert_used_count": "num_experts_per_tok",
+        "expert_feed_forward_length": "moe_intermediate_size", "expert_shared_count": "n_shared_experts",
+        "expert_weights_norm": "norm_topk_prob", "expert_weights_scale": "routed_scaling_factor",
+        "leading_dense_block_count": "first_k_dense_replace", "attention.kv_lora_rank": "kv_lora_rank",
+        "attention.q_lora_rank": "q_lora_rank", "attention.value_length": "v_head_dim",
+    }
+    raw = {dest: fields[key] for key, dest in names.items() if key in fields}
+    raw["model_type"] = family
+    heads = raw.get("num_attention_heads")
+    if heads:
+        raw.setdefault("num_key_value_heads", heads)
+        if "hidden_size" in raw:
+            raw.setdefault("head_dim", raw["hidden_size"] // heads)
+    if "rope_dim" in raw and raw.get("head_dim"):
+        if arch == "deepseek2":
+            raw["qk_rope_head_dim"] = raw["rope_dim"]
+            if "attention.key_length" in fields:
+                raw["qk_nope_head_dim"] = raw["head_dim"] - raw["rope_dim"]
+        else:
+            raw["partial_rotary_factor"] = raw["rope_dim"] / raw["head_dim"]
+    if family in ("qwen2", "qwen3", "qwen3_moe") and raw.get("sliding_window"):
+        raw["use_sliding_window"] = True
+        if "num_hidden_layers" in raw:
+            raw["max_window_layers"] = raw["num_hidden_layers"]
+            # GGUF's global window applies to every layer, independent of
+            # HF's version-dependent interpretation of max_window_layers.
+            raw["layer_types"] = ["sliding_attention"] * raw["num_hidden_layers"]
+    if arch == "mixtral" and "moe_intermediate_size" in raw:
+        raw["intermediate_size"] = raw["moe_intermediate_size"]
+    scaling = {k.removeprefix("rope.scaling."): v for k, v in fields.items() if k.startswith("rope.scaling.")}
+    if "original_context_length" in scaling:
+        scaling["original_max_position_embeddings"] = scaling.pop("original_context_length")
+    if scaling.get("type") == "none":
+        scaling.clear()
+    raw["rope_scaling"] = scaling or None
+    raw.setdefault("rope_theta", 10000.)
+    for key in ("bos_token_id", "eos_token_id"):
+        if "tokenizer.ggml."+key in meta:
+            raw[key] = meta["tokenizer.ggml."+key]
+    tokens = meta.get("tokenizer.ggml.tokens")
+    if isinstance(tokens, (tuple, list)) and tokens:
+        raw["vocab_size"] = len(tokens)
+    if tensor_shapes is not None:
+        if "token_embd.weight" in tensor_shapes:
+            raw.setdefault("vocab_size", tensor_shapes["token_embd.weight"][0])
+        raw["tie_word_embeddings"] = "output.weight" not in tensor_shapes
+        raw["attention_bias"] = any(f"blk.0.attn_{k}.bias" in tensor_shapes for k in ("q", "k", "v", "qkv", "output"))
+        raw["mlp_bias"] = any(f"blk.0.ffn_{k}.bias" in tensor_shapes for k in ("gate", "up", "down", "gate_up"))
+    return raw
+
+
+def _gg_tokenizer(meta, raw):
+    fields = {k.removeprefix("tokenizer.ggml."): v for k, v in meta.items() if k.startswith("tokenizer.ggml.")}
+    tokens = fields.get("tokens")
+    if not isinstance(tokens, list) or not tokens or not all(isinstance(t, str) and t for t in tokens):
+        raise ValueError("Expected GGUF tokenizer.ggml.tokens or an adjacent tokenizer.json or tokenizer.model")
+    types = fields.get("token_type", [1] * len(tokens))
+    scores = fields.get("scores", [0.] * len(tokens))
+    if (not isinstance(types, list) or not isinstance(scores, list) or len(types) != len(tokens)
+            or len(scores) != len(tokens) or any(k not in range(1, 7) for k in types)):
+        raise ValueError("Invalid GGUF vocabulary, token types or scores")
+    unused = {i: t for i, t in enumerate(tokens) if types[i] == 5}
+    vocab = {word: i for i, word in enumerate(tokens) if i not in unused}
+    if len(vocab)+len(unused) != len(tokens):
+        raise ValueError("Duplicate GGUF vocabulary entry")
+    model = dict(type="BPE", vocab=vocab, merges=fields.get("merges", []), unused_tokens=unused)
+    kind = fields.get("model", "gpt2")
+    pre = fields.get("pre")
+    modern = pre in ("llama-bpe", "llama3", "qwen2", "deepseek-llm", "deepseek-r1-qwen")
+    sp = kind in ("t5", "spm", "unigram", "llama") and not modern and not model["merges"]
+    if sp:
+        normal = {t: scores[i] for t, i in vocab.items() if types[i] == 1}
+        byte_ids = {t: i for t, i in vocab.items() if types[i] == 6}
+        model.update(byte_ids=byte_ids, byte_fallback=bool(byte_ids),
+                     unk_id=types.index(2) if 2 in types else None)
+        if kind == "llama":
+            model["sp_scores"] = normal
+        else:
+            model.update(type="Unigram", vocab=[(i, t, scores[i]) for t, i in vocab.items()],
+                         normal_tokens=set(normal))
+    added = [dict(content=t, id=i, special=types[i] == 3) for t, i in vocab.items() if types[i] in (3, 4)]
+    options = {k: fields[k] for k in ("bos_token_id", "eos_token_id", "add_bos_token", "add_eos_token")
+               if k in fields}
+    for key, dest in (("unknown_token_id", "unk_token_id"), ("padding_token_id", "pad_token_id")):
+        if key in fields:
+            options[dest] = fields[key]
+    options["chat_template"] = meta.get("tokenizer.chat_template")
+    data = dict(model=model, added_tokens=added)
+    if modern:
+        pattern = r"\d{1,3}" if pre in ("llama-bpe", "llama3") else r"\d"
+        data["pre_tokenizer"] = dict(type="Sequence", pretokenizers=[
+            dict(type="Split", pattern=pattern), dict(type="ByteLevel", add_prefix_space=fields.get("add_space_prefix", False))])
+    elif "add_space_prefix" in fields or sp:
+        data["pre_tokenizer"] = dict(type="Metaspace" if sp else "ByteLevel",
+                                     add_prefix_space=fields.get("add_space_prefix", any(t.startswith("▁") for t in vocab)))
+    tokenizer = Tokenizer(data, options, raw)
+    stops = list(tokenizer.eos_token_ids)
+    for key in ("eos_token_id", "eot_token_id", "eom_token_id", "eos_token_ids"):
+        ids = fields.get(key, [])
+        for i in ids if isinstance(ids, list) else [ids]:
+            if type(i) is not int or not 0 <= i < len(tokens) or i in unused:
+                raise ValueError(f"Invalid GGUF {key}")
+            stops.append(i)
+    tokenizer.eos_token_ids = tuple(dict.fromkeys(stops))
+    return tokenizer
+
+
 _GG_NAMES = {"token_embd": "embed_tokens", "output_norm": "norm", "output": "lm_head",
              "attn_norm": "input_layernorm", "ffn_norm": "post_attention_layernorm",
              "attn_q": "self_attn.q_proj", "attn_k": "self_attn.k_proj",
              "attn_v": "self_attn.v_proj", "attn_output": "self_attn.o_proj",
              "attn_q_norm": "self_attn.q_norm", "attn_k_norm": "self_attn.k_norm",
-             "ffn_up": "mlp.up_proj", "ffn_down": "mlp.down_proj", "ffn_gate": "mlp.gate_proj"}
+             "post_attention_norm": "post_attention_layernorm", "attn_post_norm": "post_attention_layernorm",
+             "ffn_post_norm": "post_feedforward_layernorm", "ffn_gate_inp": "mlp.gate",
+             "attn_qkv": "self_attn.qkv_proj", "ffn_gate_up": "mlp.gate_up_proj",
+             "attn_q_a": "self_attn.q_a_proj", "attn_q_b": "self_attn.q_b_proj",
+             "attn_q_a_norm": "self_attn.q_a_layernorm", "attn_kv_a_norm": "self_attn.kv_a_layernorm",
+             "attn_kv_a_mqa": "self_attn.kv_a_proj_with_mqa", "attn_kv_b": "self_attn.kv_b_proj",
+             "ffn_gate_inp_shexp": "mlp.shared_expert_gate",
+             **{f"ffn_{proj}{suffix}": f"mlp.{base}{proj}_proj"
+                for proj in ("gate", "up", "down")
+                for suffix, base in (("", ""), ("_exps", "experts."), ("_shexp", "shared_expert."))}}
 
 
 def _gg_name(name):
+    expert = re.fullmatch(r"blk\.(\d+)\.ffn_(gate|up|down)\.(\d+)\.weight", name)
+    if expert:
+        return f"layers.{expert[1]}.mlp.experts.{expert[3]}.{expert[2]}_proj.weight"
     root, _, suffix = name.rpartition(".")
     layer = re.fullmatch(r"blk\.(\d+)\.(\w+)", root)
     label = layer[2] if layer else root
@@ -475,11 +656,17 @@ def _inventory(bundle, config):
     shapes, sources, sizes = {}, {}, {}
 
     def add(key, shape, name, expert=None, rows=None):
+        if gguf and config.model_type == "mixtral":
+            key = key.replace(".mlp.", ".block_sparse_moe.")
+            for proj, label in (("gate_proj", "w1"), ("down_proj", "w2"), ("up_proj", "w3")):
+                key = key.replace("."+proj+".", "."+label+".")
         if key in shapes:
             raise ValueError(f"Duplicate tensor {key}")
         shapes[key], sources[key] = shape, _Source(name, expert, rows)
 
     for name, entry in bundle.entries.items():
+        if gguf and (name == "rope_freqs.weight" or name in _GG_ROPE.values()):
+            continue
         roles = dict(entry.parts[0][3])
         codes = roles["codes"]
         fmt = entry.scheme.format
@@ -491,11 +678,17 @@ def _inventory(bundle, config):
         else:
             key = _gg_name(name) if gguf else name
             shape = entry.shape
+            if gguf and config.model_type.startswith("gemma") and ".ffn_norm." in name:
+                key = key.replace("post_attention_layernorm", "pre_feedforward_layernorm")
+            if gguf and config.model_type == "deepseek_v3":
+                key = key.replace(".shared_expert.", ".shared_experts.")
+            if gguf and config.model_type == "phi3" and ".ffn_up." in name:
+                key = key.replace(".up_proj.", ".gate_up_proj.")
             if config.model_type == "qwen4_35b_a3b":
                 key = _qwen4_key(key, config.params["layer_types"])
             # Stacked exporters supply one physical tensor for all the
             # per-expert HF keys. Gate and up occupy consecutive row ranges.
-            if len(shape) == 3 and config.model_type in ("qwen3_moe", "qwen4_35b_a3b"):
+            if len(shape) == 3 and config.model_type in ("qwen3_moe", "qwen4_35b_a3b", "deepseek_v3", "mixtral"):
                 match = re.fullmatch(r"(.+\.mlp\.)(?:switch_mlp|experts)\.(gate_up|gate|up|down)_proj(?:\.weight)?", key)
                 if match:
                     labels = match[2].split("_")
@@ -573,7 +766,7 @@ class LoadedHFModel:
 
     def _layout(self, name, array):
         # GGML interleaves the two rotary halves for Llama-family Q/K.
-        if self.family in ("llama", "mistral") and re.fullmatch(r"blk\.\d+\.attn_[qk]\.weight", name):
+        if self.family in ("llama", "mistral", "mixtral") and re.fullmatch(r"blk\.\d+\.attn_[qk]\.weight", name):
             d = self.hf_config.params["head_dim"]
             array = array.reshape(-1, d//2, 2, array.shape[-1]).swapaxes(1, 2).reshape(array.shape)
         return array
@@ -613,6 +806,11 @@ class LoadedHFModel:
                 if decoded is None:
                     raw = (planes.codes if dtype is None and scheme.format in _DENSE
                            else self._decode(name, scheme, planes))
+                    if (self.source_format == "gguf" and self.family in ("gemma2", "gemma3_text")
+                            and key.endswith("norm.weight")):
+                        # GGML stores the effective gain. CoreIR adds the HF unit offset.
+                        raw = decode_bf16(raw) if raw.dtype == np.uint16 else raw
+                        raw = raw.astype(dtype or np.float32, copy=False) - 1.
                     decoded = self._layout(name, np.asarray(raw, dtype=dtype))
                 array = decoded
                 if source.expert is not None:
@@ -698,21 +896,45 @@ def load_hf_model(model_dir: str | Path, backend: str = "auto", dtype: str = "au
                   served_model_name: str | None = None, tokenizer: Tokenizer | None = None,
                   instantiate_engine: bool = False, strict_backend: bool = True,
                   **engine_kwargs) -> LoadedHFModel | ServeEngine:
-    """Load a local directory or file with adjacent HF config and tokenizer.
+    """Load a local HF checkpoint or standalone GGUF with embedded metadata.
 
     Return a verified LoadedHFModel by default, or an independently owned
     ServeEngine with instantiate_engine=True. For offline inspection of a
     named backend strict_backend=False skips hardware discovery only.
     """
     path = Path(model_dir)
-    directory = path if path.is_dir() else path.parent
+    is_directory = path.is_dir()
+    directory = path if is_directory else path.parent
     backend = normalize_backend_name(backend)
     checks = BackendChecks(backend, "HF")
-    raw = checks.config(directory)
+    if is_directory and not any(path.glob("*.safetensors")):
+        files = [f for f in path.iterdir() if f.is_file() and f.suffix.lower() == ".gguf"]
+        if len(files) > 1:
+            raise ValueError("Multiple GGUF files. Select a single checkpoint file.")
+        if files:
+            path = files[0]
+    gguf = path.is_file() and path.suffix.lower() == ".gguf"
+    bundle = WeightBundle(path, include=_text_tensor) if gguf else None
+    # An explicitly selected GGUF describes itself. Keep sidecars for older
+    # exports without architecture metadata and HF directories with a config.
+    embedded = gguf and (not (directory / "config.json").is_file()
+                         or (not is_directory and "general.architecture" in bundle.gguf_metadata))
+    if embedded:
+        raw = gguf_metadata_to_hf_config(bundle.gguf_metadata, {k: e.shape for k, e in bundle.entries.items()})
+        if "num_hidden_layers" not in raw:
+            raise ValueError("Missing GGUF block_count")
+    else:
+        raw = checks.config(directory)
     text = raw.get("text_config", raw)
     if not isinstance(text, dict):
         raise ValueError("expected a text configuration")
     text = normalized_text_config(raw)
+    if gguf:
+        if not embedded:
+            experts = text.get("num_local_experts", text.get("n_routed_experts", text.get("num_experts", 0)))
+            _check_gg_geometry(text.get("num_hidden_layers"), experts, {k: e.shape for k, e in bundle.entries.items()})
+        if text.get("model_type") == "phi3":
+            _gg_phi_rope(text, bundle)
     ple = None
     use_mtp = engine_kwargs.get("use_mtp", True)
     if is_qwen4_config(raw):
@@ -736,12 +958,6 @@ def load_hf_model(model_dir: str | Path, backend: str = "auto", dtype: str = "au
             text["layer_types"] = [aliases.get(k, k) for k in text["layer_types"]]
     config = parse_hf_config(dict(raw, text_config=text))
     family = config.model_type
-    if path.is_dir() and not any(path.glob("*.safetensors")):
-        files = list(path.glob("*.gguf"))
-        if len(files) > 1:
-            raise ValueError("Multiple GGUF files. Select a single checkpoint file.")
-        if files:
-            path = files[0]
 
     def include(name):
         if family == "qwen4_35b_a3b" and _ple_tensor(name):
@@ -750,7 +966,8 @@ def load_hf_model(model_dir: str | Path, backend: str = "auto", dtype: str = "au
             return False
         return _text_tensor(name)
 
-    bundle = WeightBundle(path, include=include)
+    if bundle is None:
+        bundle = WeightBundle(path, include=include)
     shapes, sources, source = _inventory(bundle, config)
     if family == "qwen4_35b_a3b":
         check_qwen4_ple(raw, backend, quant, names=bundle.list_logical_tensors(), source=source,
@@ -764,7 +981,8 @@ def load_hf_model(model_dir: str | Path, backend: str = "auto", dtype: str = "au
     checks = BackendChecks(backend, "HF")
     _check_codec(backend, family, source, quant)
     limit = config.params.get("max_position_embeddings", config.params.get("max_len"))
-    length = min(4096, limit or 4096) if max_model_len is None else max_model_len
+    use_default = max_model_len is None or (gguf and max_model_len == 4096)
+    length = min(4096, limit or 4096) if use_default else max_model_len
     checks.model_len(length, limit)
     weights = canonicalize_weight_keys(config, shapes)
     has_ple = ple is not None
@@ -772,10 +990,17 @@ def load_hf_model(model_dir: str | Path, backend: str = "auto", dtype: str = "au
         lowered = None
         mechanics = frozenset({"qwen4_ple"})
     else:
-        lowered = lower_hf_config_to_coreir(config, weights, ring_cap=length, verify=True)
+        entries = bundle.entries
+        nvfp4 = frozenset(key for key, parts in weights.parts.items()
+                          if any(entries[sources[part.source].name].scheme.format == "nvfp4_g16" for part in parts))
+        lowered = lower_hf_config_to_coreir(config, weights, ring_cap=length, verify=True, nvfp4_weights=nvfp4)
         config, mechanics = lowered.config, lowered.mechanics
     if tokenizer is None:
-        tokenizer = load_checkpoint_tokenizer(directory, checks)
+        if gguf and not any((directory / f).is_file() for f in ("tokenizer.json", "tokenizer.model",
+                                                                "tokenizer-compat/tokenizer.json")):
+            tokenizer = _gg_tokenizer(bundle.gguf_metadata, raw)
+        else:
+            tokenizer = load_checkpoint_tokenizer(directory, checks)
     checks.vocabulary(tokenizer, config.params.get("unpadded_vocab_size") or config.params["vocab_size"])
     loaded = LoadedHFModel(path, raw, config, family, quant, lowered, bundle, tokenizer,
                            backend, dtype, length, mechanics, source, served_model_name, sources,

@@ -23,6 +23,7 @@ static inline pid_t process_id() noexcept { return getpid(); }
 // Keep the scalar leaves available in that two-source embedding as well.
 #include "cpu58_lut.cpp"
 #include "cpu58_ragged.cpp"
+#include "cpu58_ops.cpp"
 #endif
 #ifdef SELKIE_NEON
 #include <arm_neon.h>
@@ -244,6 +245,7 @@ PyObject *worker_count(PyObject *module, PyObject *args) {
     return PyLong_FromLong(get_pools(module)->target(workers, fast_only, full));
 }
 inline char canonical_buffer_format(char fmt, Py_ssize_t itemsize) noexcept {
+    if (fmt == 'l' && itemsize == 8) return 'q';
     if (sizeof(long) == 4 && itemsize == 4) {
         if (fmt == 'l') return 'i';
         if (fmt == 'L') return 'I';
@@ -260,11 +262,13 @@ struct View {
     bool get(PyObject *obj, const char *formats, int dims, bool write = false) {
         if (PyObject_GetBuffer(obj, &v, PyBUF_C_CONTIGUOUS | PyBUF_FORMAT |
                                (write ? PyBUF_WRITABLE : 0))) return false;
-        if (!v.buf || !v.shape || v.ndim != dims || !v.format || !v.format[0] || v.format[1])
+        if (dims == -1) dims = v.ndim;
+        if (!v.buf || !v.shape || dims < 1 || v.ndim != dims || !v.format || !v.format[0] || v.format[1])
             return false;
         const char fmt = format();
         if (!strchr(formats, fmt)) return false;
-        auto item = fmt == 'B' || fmt == 'b' ? 1 : fmt == 'e' || fmt == 'H' ? 2 : 4;
+        auto item = fmt == 'B' || fmt == 'b' ? 1 : fmt == 'e' || fmt == 'H' ? 2 :
+                    fmt == 'd' || fmt == 'q' ? 8 : 4;
         if (v.itemsize != item || uintptr_t(v.buf) % item) return false;
         Py_ssize_t bytes = item;
         for (int i = 0; i < dims; ++i) {
@@ -274,6 +278,12 @@ struct View {
         return bytes == v.len && uintptr_t(v.buf) <= UINTPTR_MAX - size_t(bytes);
     }
     size_t operator[](int i) const { return size_t(v.shape[i]); }
+    size_t size() const { return size_t(v.len/v.itemsize); }
+    bool same(const View &other, int start = 0) const {
+        return format() == other.format() && v.ndim == other.v.ndim &&
+               std::equal(v.shape+start,v.shape+v.ndim,other.v.shape+start);
+    }
+    decode58::Input input() const { return {v.buf,v.obj ? format() : char(0)}; }
     template<class T> T *ptr() const { return static_cast<T *>(v.buf); }
     bool overlaps(const View &other) const {
         if (!other.v.obj) return false;
@@ -486,6 +496,14 @@ Choice gemm_kernel(Pools &p, const Gemm &g, size_t ab, size_t bb,
         has58(mask,C58_SME2|needs[g.kind]) && sme_svl() == 64) {
         c.fn = checked_sme;
         c.cleanup = sme_zero;
+        c.kernel = g.full_k ? C58_TILE_FULL : C58_TILE_BLOCKED;
+        return c;
+    }
+#endif
+#ifdef SELKIE_AMX
+    if (contract != C58_ORDERED && amx_ready58(p,g.kind)) {
+        c.fn = c58_amx_gemm;
+        c.cleanup = c58_amx_release;
         c.kernel = g.full_k ? C58_TILE_FULL : C58_TILE_BLOCKED;
         return c;
     }
@@ -1515,12 +1533,8 @@ PyObject *micro_run(PyObject *module, PyObject *args, PyObject *kwargs) {
         auto &pool = p.select(1);
         auto mask = p.profile.usable;
 #ifdef SELKIE_AMX
-        int error = 0;
         const bool amx = !scalar && !vector && !resident && strcmp(variant,"sme") &&
-            p.profile.tile == C58_AMX && p.profile.amx_tile_cfg_supported &&
-            has58(mask,C58_AMX_TILE|C58_AVX512F|C58_AVX512BW|C58_AVX512VL|
-                  (kind ? C58_AMX_INT8 : C58_AMX_BF16)) && c58_x86_request_amx_perm(&error);
-        if (error) p.probe.permission_errno = error;
+            amx_ready58(p,kind);
 #endif
         const auto start = timestamp_ns();
         auto *data = pack ? packed.data : a.v.buf;
@@ -1592,6 +1606,218 @@ PyObject *micro_run(PyObject *module, PyObject *args, PyObject *kwargs) {
     return PyFloat_FromDouble(average);
 }
 
+struct DecodeTeam {
+    int workers = 0, fast = 0, full = 0;
+
+    template<class Job>
+    PyObject *run(PyObject *module, char fmt, Job &job) const {
+        if (workers < 0) return invalid("negative worker count");
+        Task task = fmt == 'f' ? decode58::execute<float,Job> : decode58::execute<double,Job>;
+        submit(module,[&](Pools &p) {
+            int count = p.target(workers,fast,full);
+            PrivateBuffer scratch;
+            if constexpr (std::is_same_v<Job,decode58::Attention>) {
+                count = int(std::min<size_t>(count,job.batch*job.time*job.heads));
+                const size_t keys = (job.window && (job.causal || job.ring || job.cap))
+                    ? std::min(job.length,job.window) : job.length;
+                job.stride = (keys+job.context+7)/8*8;
+                if (job.stride > SIZE_MAX/sizeof(double)/count) throw std::bad_alloc();
+                scratch.allocate(job.stride*count*sizeof(double));
+                job.scratch = static_cast<double *>(scratch.data);
+            } else if constexpr (std::is_same_v<Job,decode58::Softmax>) {
+                count = int(std::min<size_t>(count,job.a.rows));
+                job.stride = (job.a.width+7)/8*8;
+                if (job.stride > SIZE_MAX/sizeof(double)/count) throw std::bad_alloc();
+                scratch.allocate(job.stride*count*sizeof(double));
+                job.scratch = static_cast<double *>(scratch.data);
+            } else if constexpr (!std::is_same_v<Job,decode58::Pointwise>) {
+                count = int(std::min<size_t>(count,job.a.rows));
+            }
+            p.select(count,full).dispatch(task,&job,count);
+        });
+        Py_RETURN_NONE;
+    }
+};
+
+bool output58(View &y, PyObject *obj, const View &x) {
+    return y.get(obj,"fd",x.v.ndim,true) && y.same(x) && !y.overlaps(x);
+}
+
+PyObject *ops_rmsnorm(PyObject *module, PyObject *args, PyObject *kwargs) {
+    static const char *names[] = {"x","weight","out","eps","weight_offset","subtract_mean",
+                                  "workers","fast_only","full",nullptr};
+    PyObject *px, *pw, *py;
+    double eps, offset = 0;
+    int center = 0;
+    DecodeTeam team;
+    if (!PyArg_ParseTupleAndKeywords(args,kwargs,"OOOd|dpipp",const_cast<char **>(names),
+        &px,&pw,&py,&eps,&offset,&center,&team.workers,&team.fast,&team.full)) return nullptr;
+    View x, weight, y;
+    if (!x.get(px,"fd",2) || !output58(y,py,x) || !(eps >= 0) ||
+        (pw != Py_None && (!weight.get(pw,"fd",1) || weight[0] != x[1] || y.overlaps(weight))))
+        return invalid("invalid RMSNorm operands");
+    decode58::Norm job{{x.v.buf,y.v.buf,x[0],x[1]},weight.input(),eps,offset,bool(center)};
+    return team.run(module,x.format(),job);
+}
+
+PyObject *ops_rope(PyObject *module, PyObject *args, PyObject *kwargs) {
+    static const char *names[] = {"x","pos","freqs","out","rot_dim","amp","paired","interleaved",
+                                  "workers","fast_only","full",nullptr};
+    PyObject *px, *pp, *pf, *py;
+    Py_ssize_t dim;
+    double amp = 1;
+    int paired = 0, interleaved = 0;
+    DecodeTeam team;
+    if (!PyArg_ParseTupleAndKeywords(args,kwargs,"OOOOn|dppipp",const_cast<char **>(names),
+        &px,&pp,&pf,&py,&dim,&amp,&paired,&interleaved,&team.workers,&team.fast,&team.full)) return nullptr;
+    View x, pos, freq, y;
+    if (!x.get(px,"fd",4) || !output58(y,py,x) || !pos.get(pp,"qifd",1) || !freq.get(pf,"fd",1) ||
+        dim <= 0 || dim%2 || size_t(dim) > x[3] || pos[0] != x[1] || freq[0] != size_t(dim)/2 ||
+        y.overlaps(pos) || y.overlaps(freq)) return invalid("invalid RoPE operands");
+    decode58::Rope job{{x.v.buf,y.v.buf,x.size()/x[3],x[3]},pos.input(),freq.input(),
+                        x[1],x[2],size_t(dim),amp,paired || interleaved,bool(interleaved)};
+    return team.run(module,x.format(),job);
+}
+
+PyObject *ops_kv_commit(PyObject *module, PyObject *args, PyObject *kwargs) {
+    static const char *names[] = {"ring","new_kv","out","logical_pos","workers","fast_only","full",nullptr};
+    PyObject *pr, *px, *py;
+    Py_ssize_t pos;
+    DecodeTeam team;
+    if (!PyArg_ParseTupleAndKeywords(args,kwargs,"OOOn|ipp",const_cast<char **>(names),
+        &pr,&px,&py,&pos,&team.workers,&team.fast,&team.full)) return nullptr;
+    View ring, x, y;
+    if (pos < 0 || team.workers < 0 || !ring.get(pr,"fd",-1,true) || ring.v.ndim < 2 ||
+        !x.get(px,"fd",ring.v.ndim) || !x.same(ring,2) || ring[1] != x[0] || ring.overlaps(x) ||
+        (py != Py_None && (!y.get(py,"fd",ring.v.ndim,true) || !y.same(x,2) || y[0] != x[0] ||
+                           y[1] != ring[0]+x[1] || y.overlaps(x) || y.overlaps(ring))))
+        return invalid("invalid KV commit operands");
+    decode58::Commit job{ring.ptr<uint8_t>(),x.ptr<uint8_t>(),y.ptr<uint8_t>(),ring[0],x[0],x[1],
+                          size_t(x.v.len)/x[0]/x[1],size_t(pos)%ring[0]};
+    launch(module,x.v.len,team.workers,decode58::commit,&job,team.fast,team.full);
+    Py_RETURN_NONE;
+}
+
+template<bool MLA>
+PyObject *attention58(PyObject *module, PyObject *args, PyObject *kwargs) {
+    PyObject *pq, *pk, *py, *pv = Py_None, *pr = Py_None, *pu = Py_None, *ps = Py_None;
+    Py_ssize_t pos = 0, window = 0, cap = 0, rank = 0;
+    double scale, softcap = 0;
+    int causal = 1;
+    DecodeTeam team;
+    if constexpr (MLA) {
+        static const char *names[] = {"q","kv","out","rank","scale","logical_pos","window","softcap",
+                                      "causal","ring_cap","ring_kv","uv","workers","fast_only","full",nullptr};
+        if (!PyArg_ParseTupleAndKeywords(args,kwargs,"OOOnd|nndpnOOipp",const_cast<char **>(names),
+            &pq,&pk,&py,&rank,&scale,&pos,&window,&softcap,&causal,&cap,&pr,&pu,
+            &team.workers,&team.fast,&team.full)) return nullptr;
+    } else {
+        static const char *names[] = {"q","k","v","out","scale","logical_pos","window","softcap","sinks",
+                                      "causal","ring_cap","ring_kv","workers","fast_only","full",nullptr};
+        if (!PyArg_ParseTupleAndKeywords(args,kwargs,"OOOOd|nndOpnOipp",const_cast<char **>(names),
+            &pq,&pk,&pv,&py,&scale,&pos,&window,&softcap,&ps,&causal,&cap,&pr,
+            &team.workers,&team.fast,&team.full)) return nullptr;
+    }
+    View q, k, v, y, uv, sinks;
+    const bool ring = pr != Py_None;
+    if (pos < 0 || window < 0 || cap < 0 || !(softcap >= 0) || !q.get(pq,"fd",4) ||
+        !y.get(py,"fd",4,true) || y.format() != q.format() || y[0] != q[0] || y[1] != q[1] ||
+        y[2] != q[2] || !k.get(ring ? pr : pk,"fd",MLA ? 3 : 4) || k.format() != q.format() ||
+        (ring && (pk != Py_None || pv != Py_None || (cap && size_t(cap) != k[0]))) ||
+        k[ring ? 1 : 0] != q[0]) return invalid("invalid attention layout");
+    const size_t length = k[ring ? 0 : 1], heads = MLA ? 1 : k[2];
+    if (ring) cap = Py_ssize_t(length);
+    if (cap && (!window || window > cap)) window = cap;
+    if constexpr (MLA) {
+        if (rank <= 0 || size_t(rank) > q[3] || k[2] != q[3] ||
+            (pu == Py_None ? y[3] != size_t(rank) :
+                !uv.get(pu,"fd",3) || uv.format() != q.format() || uv[0] != q[2] ||
+                uv[1] != y[3] || uv[2] != size_t(rank))) return invalid("invalid MLA operands");
+    } else {
+        if (q[2]%heads || k[3] != q[3]+(ring ? y[3] : 0) ||
+            (!ring && (!v.get(pv,"fd",4) || v.format() != q.format() || v[0] != q[0] ||
+                       v[1] != length || v[2] != heads || v[3] != y[3])) ||
+            (ps != Py_None && (!sinks.get(ps,"fd",1) || sinks[0] != q[2])))
+            return invalid("invalid GQA operands");
+    }
+    for (const auto src : {&q,&k,&v,&uv,&sinks})
+        if (y.overlaps(*src)) return invalid("aliased attention output");
+    decode58::Attention job{q.v.buf,k.v.buf,v.v.buf,uv.v.buf,y.v.buf,sinks.input(),
+        q[0],q[1],q[2],q[3],heads,length,MLA ? size_t(rank) : y[3],y[3],
+        size_t(pos),size_t(window),size_t(cap),scale,softcap,bool(causal),ring,MLA};
+    return team.run(module,q.format(),job);
+}
+constexpr auto ops_attention = attention58<false>;
+constexpr auto ops_mla_attention = attention58<true>;
+
+PyObject *ops_activation(PyObject *module, PyObject *args, PyObject *kwargs) {
+    static const char *names[] = {"kind","a","b","out","p","q","workers","fast_only","full",nullptr};
+    PyObject *pa, *pb, *py;
+    int kind;
+    double p = 0, q = 0;
+    DecodeTeam team;
+    if (!PyArg_ParseTupleAndKeywords(args,kwargs,"iOOO|ddipp",const_cast<char **>(names),
+        &kind,&pa,&pb,&py,&p,&q,&team.workers,&team.fast,&team.full)) return nullptr;
+    View a, b, y;
+    if (kind < 0 || kind > 5 || (kind == 2 && !(p >= 0)) || !a.get(pa,"fd",-1) || !output58(y,py,a) ||
+        (kind == 0 || kind == 3 ? pb != Py_None :
+         !b.get(pb,"fd",a.v.ndim) || !a.same(b) || y.overlaps(b)))
+        return invalid("invalid activation operands");
+    decode58::Pointwise job{{a.v.buf,y.v.buf,1,a.size()},b.v.buf,0,kind,p,q};
+    return team.run(module,a.format(),job);
+}
+
+PyObject *ops_residual_add(PyObject *module, PyObject *args, PyObject *kwargs) {
+    static const char *names[] = {"a","b","out","scale","workers","fast_only","full",nullptr};
+    PyObject *pa, *pb, *py;
+    double scale = 1;
+    DecodeTeam team;
+    if (!PyArg_ParseTupleAndKeywords(args,kwargs,"OOO|dipp",const_cast<char **>(names),
+        &pa,&pb,&py,&scale,&team.workers,&team.fast,&team.full)) return nullptr;
+    View a, b, y;
+    if (!a.get(pa,"fd",-1) || !output58(y,py,a) || !b.get(pb,"fd",-1) || y.overlaps(b) ||
+        a.format() != b.format()) return invalid("invalid residual operands");
+    size_t stride = 0;
+    if (!a.same(b)) {
+        stride = a[a.v.ndim-1];
+        if (b.size() != stride) return invalid("invalid bias length");
+        for (int i = 0; i < b.v.ndim; ++i)
+            if (b[i] != 1 && b[i] != stride) return invalid("invalid bias shape");
+    }
+    decode58::Pointwise job{{a.v.buf,y.v.buf,1,a.size()},b.v.buf,stride,-1,scale,0};
+    return team.run(module,a.format(),job);
+}
+
+PyObject *ops_softmax(PyObject *module, PyObject *args, PyObject *kwargs) {
+    static const char *names[] = {"x","out","safe","workers","fast_only","full",nullptr};
+    PyObject *px, *py;
+    int safe = 1;
+    DecodeTeam team;
+    if (!PyArg_ParseTupleAndKeywords(args,kwargs,"OO|pipp",const_cast<char **>(names),
+        &px,&py,&safe,&team.workers,&team.fast,&team.full)) return nullptr;
+    View x, y;
+    if (!x.get(px,"fd",2) || !output58(y,py,x)) return invalid("invalid softmax operands");
+    decode58::Softmax job{{x.v.buf,y.v.buf,x[0],x[1]},bool(safe)};
+    return team.run(module,x.format(),job);
+}
+
+PyObject *ops_topk(PyObject *module, PyObject *args, PyObject *kwargs) {
+    static const char *names[] = {"x","vals_out","ids_out","k","largest","workers","fast_only","full",nullptr};
+    PyObject *px, *py, *pi;
+    Py_ssize_t k;
+    int largest = 1;
+    DecodeTeam team;
+    if (!PyArg_ParseTupleAndKeywords(args,kwargs,"OOOn|pipp",const_cast<char **>(names),
+        &px,&py,&pi,&k,&largest,&team.workers,&team.fast,&team.full)) return nullptr;
+    View x, y, ids;
+    if (!x.get(px,"fd",2) || k <= 0 || size_t(k) > x[1] || !y.get(py,"fd",2,true) ||
+        y.format() != x.format() || !ids.get(pi,"q",2,true) || y[0] != x[0] || y[1] != size_t(k) ||
+        ids[0] != x[0] || ids[1] != size_t(k) || y.overlaps(x) || ids.overlaps(x) || ids.overlaps(y))
+        return invalid("invalid top-k operands");
+    decode58::Selection job{{x.v.buf,y.v.buf,x[0],x[1]},ids.ptr<int64_t>(),size_t(k),bool(largest)};
+    return team.run(module,x.format(),job);
+}
+
 template<auto F, typename... Extra>
 PyObject *checked(PyObject *module, PyObject *args, Extra... extra) {
     if (static_cast<State *>(PyModule_GetState(module))->owner != process_id()) {
@@ -1605,7 +1831,12 @@ PyObject *checked(PyObject *module, PyObject *args, Extra... extra) {
         return nullptr;
     }
 }
+#define OPS58(fn) {#fn, _PyCFunction_CAST((checked<fn, PyObject *>)), METH_VARARGS | METH_KEYWORDS, nullptr}
 PyMethodDef methods[] = {
+    OPS58(ops_rmsnorm), OPS58(ops_rope), OPS58(ops_kv_commit),
+    OPS58(ops_attention), OPS58(ops_mla_attention), OPS58(ops_activation),
+    OPS58(ops_residual_add), OPS58(ops_softmax), OPS58(ops_topk),
+#undef OPS58
     {"prepare58", _PyCFunction_CAST((checked<prepare58, PyObject *>)), METH_VARARGS | METH_KEYWORDS, nullptr},
     {"run58", _PyCFunction_CAST((checked<run58, PyObject *>)), METH_VARARGS | METH_KEYWORDS, nullptr},
     {"lut58_info", checked<lut_info>, METH_NOARGS, nullptr},

@@ -30,6 +30,7 @@ struct Schedule {
     const size_t *routes = nullptr;
     const Chunk *jobs = nullptr;
     size_t count = 0;
+    Task cleanup = nullptr;
 
     void range(size_t route, size_t begin, size_t end) const noexcept {
         if (m.kind != 3) return project(m,route,begin,end);
@@ -64,9 +65,15 @@ struct Schedule {
         }
         for (size_t j = 0; j < s.count; ++j) {
             const auto &job = s.jobs[j];
-            if (job.owner == tid)
-                for (size_t i = job.first; i < job.last; ++i)
-                    s.range(s.routes[i],job.begin,job.end);
+            if (job.owner != tid) continue;
+#ifdef SELKIE_AMX
+            if (s.cleanup) {
+                c58_amx_moe_chunk(s.m,s.routes,job.first,job.last,job.begin,job.end);
+                continue;
+            }
+#endif
+            for (size_t i = job.first; i < job.last; ++i)
+                s.range(s.routes[i],job.begin,job.end);
         }
     }
 };
@@ -85,6 +92,12 @@ void ragged58(Pools &p, Moe &m, int w, bool full, int mode) {
     if (has58(p.profile.usable,C58_AVX512F|C58_AVX512BW|C58_VNNI)) s.dot = x86_a8;
 #endif
     const size_t nr = m.m*m.top;
+#ifdef SELKIE_AMX
+    if (m.kind == 2 && amx_ready58(p,m.kind)) {
+        s.cleanup = c58_amx_release;
+        mode = 2;
+    }
+#endif
     Scratch<size_t> order(mode ? nr : 0);
     Scratch<Chunk> jobs;
     if (mode) {
@@ -92,16 +105,21 @@ void ragged58(Pools &p, Moe &m, int w, bool full, int mode) {
         std::sort(order.begin(),order.end(),[&](size_t a, size_t b) {
             return m.ids[a] != m.ids[b] ? m.ids[a] < m.ids[b] : a < b;
         });
-        const size_t step = mode == 1 ? m.n : 64;
+        const size_t step = s.cleanup ? 16 : mode == 1 ? m.n : 64;
         const size_t chunks = (m.n+step-1)/step;
-        jobs.reserve(std::min(nr,m.experts)*chunks);
+        const size_t groups = std::min(nr,m.experts);
+        jobs.reserve((s.cleanup ? std::min(nr,groups+nr/16) : groups)*chunks);
         for (size_t first = 0, last; first < nr; first = last) {
             const auto id = m.expert(order[first]);
             last = first+1;
             while (last < nr && m.expert(order[last]) == id) ++last;
-            for (size_t col = 0; col < m.n; col += step) {
-                const auto end = std::min(col+step,m.n);
-                jobs.push_back({first,last,col,end,double(last-first)*m.k*(end-col),0});
+            for (size_t r = first; r < last;) {
+                const size_t next = s.cleanup ? std::min(last,r+16) : last;
+                for (size_t col = 0; col < m.n; col += step) {
+                    const auto end = std::min(col+step,m.n);
+                    jobs.push_back({r,next,col,end,double(next-r)*m.k*(end-col),0});
+                }
+                r = next;
             }
         }
         std::sort(jobs.begin(),jobs.end(),[](const Chunk &a, const Chunk &b) {
@@ -118,8 +136,9 @@ void ragged58(Pools &p, Moe &m, int w, bool full, int mode) {
         s.jobs = jobs.data();
         s.count = jobs.size();
     }
-    p.select(w,full).dispatch(Schedule::execute,&s,w);
-    const int kernel = m.kind == 3 ? (s.dot == scalar_a8 ? C58_SCALAR : C58_DOT_GROUPED) :
+    p.select(w,full).dispatch(Schedule::execute,&s,w,s.cleanup);
+    const int kernel = s.cleanup ? C58_TILE_BLOCKED :
+                       m.kind == 3 ? (s.dot == scalar_a8 ? C58_SCALAR : C58_DOT_GROUPED) :
                        (s.project == portable_range58 ? C58_SCALAR : C58_VECTOR);
     record58(p,C58_MOE,kernel,m.kind == 3 ? C58_A8 : m.kind == 2 ? C58_INT_EXACT : C58_ORDERED,
              w,start,nr*m.n*(m.kind == 2 ? m.k : m.k/2)+nr*m.n*4);

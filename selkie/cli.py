@@ -91,20 +91,17 @@ def _run_numcheck(args):
     return run_numcheck(args, backend_dispatch=dispatch, registry=registry)
 
 
-def _serve(args):
+def _serving_engine(args):
     from inspect import signature
-    from .lower.execution_policy import policy_config_from_args
-    from .serve.server import run_server
 
-    policy_cfg = policy_config_from_args(args)
     resolver = getattr(sys.modules.get("selkie"), "_resolve_serve_engine", None)
     if not callable(resolver):
         raise RuntimeError("Serving requires the selkie package entry point")
-    if not 0 <= args.port <= 65535:
-        raise ValueError("--port must be between 0 and 65535")
     options = dict(backend=args.backend, quant=args.quant, max_model_len=args.max_model_len,
                    served_model_name=args.served_model_name)
-    if args.execution_policy is not None and args.backend != "echo":
+    if getattr(args, "execution_policy", None) is not None and args.backend != "echo":
+        from .lower.execution_policy import policy_config_from_args
+        policy_cfg = policy_config_from_args(args)
         # The current resolver passes arbitrary kwargs through to strict adapters.
         if "execution_policy" in signature(resolver).parameters:
             options["execution_policy"] = policy_cfg.policy.value
@@ -113,9 +110,38 @@ def _serve(args):
                 f"Serving backend {args.backend!r} does not support "
                 f"--execution-policy {policy_cfg.policy.value}"
             )
-    engine = resolver(args.model, **options)
+    return resolver(args.model, **options)
+
+
+def _serve(args):
+    from .serve.server import run_server
+
+    if not 0 <= args.port <= 65535:
+        raise ValueError("--port must be between 0 and 65535")
+    engine = _serving_engine(args)
     return run_server(engine, host=args.host, port=args.port, api_key=args.api_key,
                       json_output=args.json)
+
+
+def _run(args):
+    from contextlib import closing
+    from .serve.engine import GenerationRequest
+
+    with closing(_serving_engine(args)) as engine:
+        request = GenerationRequest(engine.tokenizer.encode(args.prompt), args.max_tokens, args.temperature)
+        pieces = []
+        for event in engine.generate(request):
+            pieces.append(event.text_delta)
+        if not pieces:
+            raise RuntimeError("Generation ended without a completion event")
+        text = "".join(pieces)
+        if args.json:
+            _json(dict(model=engine.info.model_name, backend=engine.info.backend, prompt=args.prompt,
+                       text=text, prompt_tokens=event.prompt_tokens, completion_tokens=event.completion_tokens,
+                       finish_reason=event.finish_reason))
+        else:
+            print(text)
+    return 0
 
 
 def _probe_fn():
@@ -1241,7 +1267,8 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
         ("hw-detect", _hw_detect, "Detect hardware and estimate sustained performance"),
         ("profile", _profile, "Attribute hardware counters, calibrate physics residuals and diagnose rewrites"),
         ("doctor", _doctor, "Check the environment, import graph and model specifications"),
-        ("serve", _serve, "Serve a local model with the OpenAI HTTP API"),
+        ("serve", _serve, "Serve a model with the OpenAI HTTP API"),
+        ("run", _run, "Generate a completion for one prompt"),
     ):
         cmd = commands.add_parser(name, help=help_text, description=help_text, json_errors=json_errors)
         cmd.set_defaults(run=handler)
@@ -1252,17 +1279,24 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
             register_execution_policy_args(cmd)
         if name in {"models", "doctor"}:
             continue
-        if name == "serve":
-            cmd.add_argument("model", help="Local model directory, or a name for the echo backend")
-            cmd.add_argument("--host", default="127.0.0.1")
-            cmd.add_argument("--port", type=int, default=8000)
-            cmd.add_argument("--backend", choices=("auto", "rocm_hip", "cuda_cute", "metal4", "echo"),
+        if name in ("serve", "run"):
+            cmd.add_argument("model", help="Local directory, GGUF file, Hub org/repo, or echo model name")
+            cmd.add_argument("--backend", choices=("auto", "rocm_hip", "cuda_cute", "metal4",
+                                                   "cpu_sme", "tpu_pallas", "echo"),
                              default="auto", help="Use echo only for testing")
-            cmd.add_argument("--quant", choices=("auto", "bf16", "fp16", "q4", "q4_g64", "nvfp4"),
+            cmd.add_argument("--quant", choices=("auto", "bf16", "fp16", "q4", "q4_g64", "q8",
+                                                 "mxfp4", "nvfp4", "gguf", "awq"),
                              default="auto")
             cmd.add_argument("--max-model-len", type=int, default=4096)
             cmd.add_argument("--served-model-name")
-            cmd.add_argument("--api-key", help="Require a Bearer token on /v1/*")
+            if name == "run":
+                cmd.add_argument("prompt")
+                cmd.add_argument("--max-tokens", type=int, default=128)
+                cmd.add_argument("--temperature", type=float, default=0.)
+            else:
+                cmd.add_argument("--host", default="127.0.0.1")
+                cmd.add_argument("--port", type=int, default=8000)
+                cmd.add_argument("--api-key", help="Require a Bearer token on /v1/*")
             continue
         if name == "hw-detect":
             cmd.add_argument("--probe", action="store_true", help="Check estimates against a live sample")

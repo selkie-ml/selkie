@@ -77,5 +77,83 @@ inline void top8_58(const float *scores, int32_t *ids, size_t rows) noexcept {
     }
 }
 extern "C" void c58_sme_micro(Micro58 *) noexcept;
+#ifdef SELKIE_AMX
+inline bool amx_ready58(Pools &p, int kind) noexcept {
+    int error = 0;
+    const bool ready = (kind == 0 || kind == 2) && p.profile.tile == C58_AMX &&
+        p.profile.amx_tile_cfg_supported &&
+        has58(p.profile.usable,C58_AMX_TILE|C58_AVX512F|C58_AVX512BW|C58_AVX512VL|
+              (kind ? C58_AMX_INT8 : C58_AMX_BF16)) && c58_x86_request_amx_perm(&error);
+    if (error) p.probe.permission_errno = error;
+    return ready;
+}
 void c58_amx(Micro58 &) noexcept;
+void c58_amx_gemm(void *, int, int) noexcept;
+void c58_amx_moe_chunk(Moe &, const size_t *, size_t, size_t, size_t, size_t) noexcept;
 void c58_amx_release(void *, int, int) noexcept;
+#endif
+
+// Pinned, validated operands. No Python objects are accessed by pool workers.
+namespace decode58 {
+struct Input {
+    const void *data = nullptr;
+    char format = 0;
+    double at(size_t i) const noexcept;
+};
+struct Rows {
+    const void *x;
+    void *out;
+    size_t rows, width;
+};
+struct Norm {
+    Rows a;
+    Input weight;
+    double eps, offset;
+    bool center;
+};
+struct Rope {
+    Rows a;
+    Input pos, freq;
+    size_t time, heads, dim;
+    double amp;
+    bool paired, interleaved;
+};
+struct Commit {
+    uint8_t *ring;
+    const uint8_t *added;
+    uint8_t *out;
+    size_t cap, batch, time, bytes, pos;
+};
+struct Pointwise {
+    Rows a;
+    const void *b;
+    size_t stride;
+    int kind;
+    double p, q;
+};
+struct Selection {
+    Rows a;
+    int64_t *ids;
+    size_t k;
+    bool largest;
+};
+struct Softmax {
+    Rows a;
+    bool safe;
+    double *scratch = nullptr;
+    size_t stride = 0;
+};
+struct Attention {
+    const void *q, *k, *v, *uv;
+    void *out;
+    Input sinks;
+    size_t batch, time, heads, dim, kv_heads, length, context, dv;
+    size_t pos, window, cap;
+    double scale, softcap;
+    bool causal, ring, mla;
+    double *scratch = nullptr;
+    size_t stride = 0;
+};
+void commit(void *, int, int) noexcept;
+template<class T, class Job> void execute(void *, int, int) noexcept;
+} // namespace decode58
