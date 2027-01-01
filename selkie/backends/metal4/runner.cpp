@@ -1060,6 +1060,8 @@ struct BoundEpisode {
     using Tape = std::vector<BoundSegment>;
     void encodeBurst(Encoder enc, const Tape &body, unsigned steps, const Tape *init,
                      const Tape *advance, const Tape *publish) const {
+        require(steps >= 1 && steps <= 16 && !body.empty() && (!init || !init->empty()) &&
+                (!advance || !advance->empty()) && (!publish || !publish->empty()), "invalid burst");
         auto run = [&](const Tape &tape) {
             for (const auto &seg : tape) launch(enc, seg, {});
             barrier(enc, DEVICE_RAW);
@@ -1131,11 +1133,13 @@ struct BoundEpisode {
         require(program->mode == "direct_m4" && next_ticket == completed_ticket && !burst_ticket,
                 "burst requires idle direct episode");
         auto tape = [&](const char *name, bool optional) -> const Tape * {
-            if (optional && !*name) return nullptr;
+            if (optional && (!name || !*name)) return nullptr;
+            require(name && *name, "missing burst body");
             auto it = tapes.find({name, m});
-            require(it != tapes.end(), "unknown burst plan");
+            require(it != tapes.end() && !it->second.empty(), "unknown burst plan");
             for (const auto &seg : it->second)
-                require(!seg.icb && seg.plan->ops.front().kind == Kind::Launch, "burst requires direct compute");
+                require(!seg.icb && seg.plan && !seg.plan->ops.empty() &&
+                        seg.plan->ops.front().kind == Kind::Launch, "burst requires direct compute");
             return &it->second;
         };
         tape(kind, false);
@@ -1152,6 +1156,11 @@ struct BoundEpisode {
             require(s.owned && s.storage_class && i != program->rcb_slot && i != program->out_slot &&
                     s.buffer.storageMode == MTLStorageModeShared && PyBytes_Check(data) &&
                     NSUInteger(PyBytes_GET_SIZE(data)) <= s.nbytes, "invalid burst input");
+        }
+        // Do not partially initialize the episode on a later invalid input.
+        pos = 0;
+        while (PyDict_Next(inputs, &pos, &key, &data)) {
+            const auto &s = leases[program->slot(indexOf(key))];
             memcpy(static_cast<char *>(s.buffer.contents) + s.offset, PyBytes_AS_STRING(data), PyBytes_GET_SIZE(data));
         }
         int slot = next_ticket % ringDepth;
@@ -1783,6 +1792,7 @@ PyObject *submit_burst(PyObject *args, PyObject *kw) {
     if (!parse(args, kw, "OiOOO|ssssO", {"episode_capsule", "bucket_m", "rcb_bytes", "k", "inputs",
                "plan_kind", "init_kind", "advance_kind", "publish_kind", "profile"},
                &cap, &m, &bytes, &steps, &inputs, &kind, &init, &advance, &publish, &profile)) return nullptr;
+    require(PyLong_CheckExact(steps), "expected integer burst steps");
     return session(cap).get().submitBurst(m, rcbBytes(bytes), number(steps, 16), inputs,
                                          kind, init, advance, publish, profileMode(profile)).dict(false);
 }

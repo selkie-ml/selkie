@@ -16,11 +16,29 @@ __device__ inline void store(void *p, size_t i, float value, bool fp32) {
     else static_cast<bf *>(p)[i] = mat_bf16(value);
 }
 
+struct HipLoopState {
+    int cursor, steps, done, nonfinite;
+};
+struct HipLoopConfig {
+    int rows, vocab, capacity, max_steps, eos;
+};
+static_assert(sizeof(HipLoopState) == 16);
+
+__global__ void hip_loop_init(HipLoopState *state, const int *cursor, const int *tokens,
+                              HipLoopConfig cfg) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= cfg.rows) return;
+    int pos = *cursor;
+    state[r] = {pos, 0, pos < 0 || pos >= cfg.capacity || !cfg.max_steps ||
+                tokens[r] == cfg.eos || unsigned(tokens[r]) >= unsigned(cfg.vocab), 0};
+}
+
 // A null metadata pointer selects BF16. Q4 accepts separate or interleaved halves.
 template<bool RowsX>
 __global__ void embed(const int *ids, const bf *table, void *y, int vocab, int dim, bool fp32,
-                      const __half *meta, const __half *bias) {
+                      const __half *meta, const __half *bias, const HipLoopState *state = nullptr) {
     int row = RowsX ? blockIdx.x : blockIdx.y;
+    if (state && state[row].done) return;
     int col = (RowsX ? blockIdx.y : blockIdx.x) * blockDim.x + threadIdx.x, token = ids[row];
     if (col >= dim) return;
     float value = NAN;
@@ -78,10 +96,12 @@ __global__ void silu_mul(const void *gate, const void *up, void *y, int n, bool 
 struct Context {
     int tokens, heads, kv, capacity, base;
     const int *cursor;
+    const HipLoopState *state = nullptr;
 
     __device__ int position(int row) const {
         if (tokens < 1) return -1;
-        int start = cursor ? *cursor : base;
+        if (state && state[row / tokens].done) return -1;
+        int start = state ? state[row / tokens].cursor : (cursor ? *cursor : base);
         int offset = row % tokens;
         if (offset < 0 || start < 0 || offset >= capacity || start >= capacity - offset)
             return -1;
@@ -1245,6 +1265,47 @@ __global__ void advance(const Chunk *tmp, int *out, int *input, int *cursor, int
     }
 }
 
+// Selection finishes across all rows before the independent publication kernel.
+__global__ void hip_loop_select(const Chunk *tmp, int *selected, int *bad, int chunks,
+                                const HipLoopState *state) {
+    int row = blockIdx.x;
+    if (state[row].done) return;
+    Candidate pick = {-INFINITY, 0};
+    int count = 0;
+    for (int j = threadIdx.x; j < chunks; j += 64) {
+        Chunk x = tmp[row * chunks + j];
+        pick = best(pick, x.pick);
+        count += x.bad;
+    }
+    pick = wave_best(pick);
+    count = int(sum_lanes(float(count)));
+    if (!threadIdx.x) {
+        selected[row] = pick.id;
+        bad[row] = count;
+    }
+}
+
+__global__ void hip_loop_advance(HipLoopState *state, const int *selected, const int *bad,
+                                 int *tokens, int *out, int *history, HipLoopConfig cfg) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= cfg.rows) return;
+    HipLoopState &s = state[r];
+    if (s.done) return;
+    if (unsigned(s.cursor) >= unsigned(cfg.capacity) ||
+        unsigned(s.steps) >= unsigned(cfg.max_steps) || bad[r] ||
+        unsigned(selected[r]) >= unsigned(cfg.vocab)) {
+        s.done = 1;
+        s.nonfinite = bad[r];
+        return;
+    }
+    int token = selected[r];
+    history[size_t(s.steps) * cfg.rows + r] = token;
+    out[r] = tokens[r] = token;
+    ++s.cursor;
+    ++s.steps;
+    s.done = token == cfg.eos || s.cursor >= cfg.capacity || s.steps >= cfg.max_steps;
+}
+
 // Diagnostic path: compute the full log normalizer, retaining five IDs.
 __global__ void log_top5(const float *logits, int *ids, float *logp, int vocab) {
     logits += size_t(blockIdx.x) * vocab;
@@ -1319,11 +1380,31 @@ int launch_transformer(const char *op, hipStream_t stream, void **p, const int *
     auto fp = [p](int i) { return static_cast<float *>(p[i]); };
     auto vec = [p](int i) { return static_cast<uint4 *>(p[i]); };
     auto basic = [&]() { return d[0] > 0 && d[1] > 0 && p[0] && p[1] && p[2]; };
-    if (is("embed_bf16")) {
+    if (is("hip_loop_init") || is("hip_loop_advance")) {
+        HipLoopConfig cfg{d[0], d[1], d[2], d[3], d[4]};
+        if (!basic() || cfg.capacity <= 0 || cfg.max_steps < 0 ||
+            cfg.eos < -1 || cfg.eos >= cfg.vocab) return hipErrorInvalidValue;
+        auto state = static_cast<HipLoopState *>(p[0]);
+        if (is("hip_loop_init")) {
+            RUN(hip_loop_init, blocks(cfg.rows), 256, state, i32(1), i32(2), cfg);
+        } else {
+            if (!p[3] || !p[4] || !p[5]) return hipErrorInvalidValue;
+            RUN(hip_loop_advance, blocks(cfg.rows), 256, state, i32(1), i32(2),
+                i32(3), i32(4), i32(5), cfg);
+        }
+    } else if (is("hip_loop_select")) {
+        if (!basic() || !p[3] || !p[4]) return hipErrorInvalidValue;
+        auto tmp = static_cast<Chunk *>(p[3]);
+        int chunks = blocks(d[1], 1024);
+        RUN(select_chunks, dim3(chunks, d[0]), 256, fp(0), tmp, d[1]);
+        RUN(hip_loop_select, d[0], 64, tmp, i32(1), i32(2), chunks,
+            static_cast<HipLoopState *>(p[4]));
+    } else if (is("embed_bf16") || is("hip_loop_embed")) {
         if (!basic() || d[2] < 1 || (p[3] && d[2] % 64)) return hipErrorInvalidValue;
         dim3 grid = RowsX ? dim3(d[0], blocks(d[2])) : dim3(blocks(d[2]), d[0]);
         RUN(embed<RowsX>, grid, 256, i32(0), b(1), p[2], d[1], d[2], d[3],
-            static_cast<__half *>(p[3]), static_cast<__half *>(p[4]));
+            static_cast<__half *>(p[3]), static_cast<__half *>(p[4]),
+            is("hip_loop_embed") ? static_cast<HipLoopState *>(p[5]) : nullptr);
     } else if (is("rmsnorm_bf16")) {
         if (d[0] < 1 || d[1] < 1 || !p[0] || !p[2] || !f || !(f[0] > 0))
             return hipErrorInvalidValue;
@@ -1344,11 +1425,17 @@ int launch_transformer(const char *op, hipStream_t stream, void **p, const int *
             return hipSuccess;
         }
         RUN(silu_mul, blocks(d[0]), 256, p[0], p[1], p[2], d[0], d[1], d[2]);
-    } else if (is("qk_norm_rope_kv_bf16") || (Fast && is("qk_norm_rope_kv_table_bf16")) ||
+    } else if (is("hip_loop_rope") || is("hip_loop_attention") || (Fast && is("hip_loop_rope_table")) ||
+               is("qk_norm_rope_kv_bf16") || (Fast && is("qk_norm_rope_kv_table_bf16")) ||
                is("gqa_decode_attn_bf16") || (Fast && is("gqa_prefill_attn_bf16"))) {
-        bool rope_table = Fast && is("qk_norm_rope_kv_table_bf16");
-        bool rope = rope_table || is("qk_norm_rope_kv_bf16");
+        bool rope_table = Fast && (is("qk_norm_rope_kv_table_bf16") || is("hip_loop_rope_table"));
+        bool rope = rope_table || is("qk_norm_rope_kv_bf16") || is("hip_loop_rope");
         Context ctx{d[1], d[2], d[3], d[5], d[6], i32(rope ? 7 : 4)};
+        if (is("hip_loop_rope") || is("hip_loop_rope_table") || is("hip_loop_attention")) {
+            if (!ctx.cursor || ctx.tokens != 1) return hipErrorInvalidValue;
+            ctx.state = reinterpret_cast<const HipLoopState *>(ctx.cursor);
+            ctx.cursor = nullptr;
+        }
         if (!basic() || ctx.heads < 1 || ctx.kv < 1 || ctx.heads % ctx.kv ||
             d[4] != 128 || ctx.capacity < ctx.tokens ||
             (!ctx.cursor && (ctx.base < 0 || ctx.base > ctx.capacity - ctx.tokens)))

@@ -288,8 +288,16 @@ class MaskedLinearPlan(_Plan):
         return self.stats()
 
 
+def compile_gather_reduce(indices, **options):
+    """Explicit stationary reduction only. KV copies keep their native semantics."""
+    from selkie.jit.micro_ops import GatherReducePlan
+    return GatherReducePlan.compile(indices, **options)
+
+
 class KvGatherPlan(_Plan):
-    def __init__(self, page_size: int = 1, *, ahead: int = 8, prefetch=True, workers=1):
+    def __init__(self, page_size: int = 1, *, ahead: int = 8, prefetch=True, workers=1,
+                 specialized=False):
+        self.specialized = specialized
         super().__init__(workers)
         self.page_size, self.ahead = index(page_size), index(ahead)
         if self.page_size < 1 or self.ahead < 0:
@@ -309,6 +317,8 @@ class KvGatherPlan(_Plan):
         params = t, d, p, length, self.ahead
         call = _call(C58_KV_GATHER, self.flags, params, [k, v, page_ids], [k_out, v_out])
         key = params, k.dtype, self.flags
+        if self.specialized:
+            key += (page_ids.dtype, page_ids.tobytes())
         if self._key != key:
             self._init(call)
             self._key = key

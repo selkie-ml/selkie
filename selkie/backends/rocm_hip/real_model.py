@@ -17,8 +17,16 @@ import numpy as np
 from ...weight_residency import (
     QuantizedResidencyPlanner, WeightResidencyCandidate, WeightUse, direct_packed,
 )
-from .graph_runner import LiveHipGraphDriver
+from .graph_runner import LiveHipGraphDriver, capture_guarded_loop
 from .kernels import CODECS, selections
+
+try:
+    from ...representation_contracts import Q4LaunchV1, digest_json
+except ModuleNotFoundError as error:
+    # The frozen standalone Wave 66 archive omits Wave 69 wire contracts.
+    if error.name != "selkie.representation_contracts":
+        raise
+    Q4LaunchV1 = None
 
 ROOT = Path("/home/hotaisle/hf_models")
 HBM_GBS = 4524.866499920121
@@ -444,15 +452,65 @@ class Weights:
 MI300X_CUS = 304
 
 
-def q4_decode_unsplit_blocks(m: int, n: int) -> int:
-    """Count unsplit CTAs for the default HIP q4_tile_hint(m, n, 0)."""
+def _tile(m, n):
     if m <= 16:
-        bm, bn = 16, 16 if n <= 4096 else 32
-    elif m >= 128 and n >= 128:
-        bm, bn = 64, 128
-    else:
-        bm, bn = 64, 64 if n >= 16384 else 32 if n > 4096 else 16
+        return 16, 16 if n <= 4096 else 32
+    if m >= 128 and n >= 128:
+        return 64, 128
+    return 64, 64 if n >= 16384 else 32 if n > 4096 else 16
+
+
+def q4_decode_unsplit_blocks(m, n):
+    bm, bn = _tile(m, n)
     return ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
+
+
+def build_q4_launch(op, kernel, m, n, k, *, variant, model_dim, m4_splits=None,
+                    experts=0, expert_projection=False, split_moe_o=False,
+                    m4_mode=None, m4_stream=None):
+    """Workspace here is FP32 split partials. Routing and residency own separate arenas."""
+    split, hint = 1, 0
+    grouped = kernel == "moe_bf16_grouped"
+    if op.startswith("decode.") and variant == 2 and n == model_dim:
+        if (kernel == "q4_g64_gemv_bf16" and m == 4 and m4_splits in (2, 4)
+                and n <= 4096 and k >= 4096 and k % (64*m4_splits) == 0):
+            kernel, split = "q4_g64_gemv_m4_split", m4_splits
+        # Wave 66A certifies unsplit MoE O. A split changes its rounding.
+        elif (kernel == "q4_g64_mfma_gemm" and 16 <= m <= 64 and k % 256 == 0
+              and (not experts or (split_moe_o and op.endswith(".o")))
+              and q4_decode_unsplit_blocks(m, n) < MI300X_CUS):
+            kernel = "q4_g64_mfma_split"
+            split = 8 if k >= 8192 and k % 512 == 0 else 4
+            hint = 32 if m <= 16 else 6432
+    if "mfma" in kernel:
+        bm, bn = _tile(m, n)
+        if hint or kernel.endswith("_dual"):
+            bn = 32
+        elif kernel.endswith("_qkv"):
+            bn = 16
+        bk = (512 if bn == 16 else 256) if bm == 16 else (32 if bn == 128 else 64)
+    elif kernel == "bf16_matmul_bf16w":
+        bm, bn, bk = 16, 16, 32
+    elif grouped:
+        bm, bn, bk = 16, 16 if n % 32 else 32, 64
+    else:
+        bm, bk = (4 if m == 4 else 1), 64
+        if m == 4 and variant == 2 and m4_mode == "2col":
+            bn = 4 if (not kernel.endswith("_dual") and k >= 8192 and n % 4 == 0) else (2 if n % 2 == 0 else 1)
+        else:
+            bn = 1
+    fields = dict(
+        op=op, kernel_key=kernel, m=m, n=n, k=k, bm=bm, bn=bn, bk=bk,
+        tile_hint=hint, split_k=split, workspace_bytes=4*m*n*split if split > 1 else 0,
+        weight_layout="interleaved_fp16", quant_codec="q4_g64",
+        expert_count=experts if expert_projection else 0, grouped=grouped)
+    if Q4LaunchV1 is None:
+        from types import SimpleNamespace
+        return SimpleNamespace(**fields)
+    policy = (m4_mode, m4_stream) if m == 4 and variant == 2 else ()
+    launch = Q4LaunchV1(**fields, bindings_digest=digest_json(("gfx942", variant, fields, policy)))
+    launch.to_dict()
+    return launch
 
 
 def moe_group_workspace_bytes(routes: int, experts: int) -> int:
@@ -473,8 +531,9 @@ def moe_group_workspace_bytes(routes: int, experts: int) -> int:
 class Session:
     """A fixed batch and cache capacity. Decode reads the current position from device RAM."""
 
-    def __init__(self, driver, alloc, weights, batch, prefix, capacity=None):
+    def __init__(self, driver, alloc, weights, batch, prefix, capacity=None, *, split_moe_o=False):
         self.driver = driver
+        self._alloc = alloc
         self.w = weights
         c = weights.shape
         self.batch, self.prefix = batch, prefix
@@ -517,8 +576,10 @@ class Session:
         self.q, self.attn = alloc(2 * rows * q), alloc(2 * rows * q)
         self.k, self.v = alloc(2 * rows * kv), alloc(2 * rows * kv)
         self.split_tmp = alloc(4 * batch * c.heads * self.splits * 132) if self.splits > 1 else None
-        self.q4_partial = None
+        self.split_moe_o = split_moe_o
         self.m4_splits = None
+        self.m4_mode = None
+        self.m4_stream = None
         if weights.variant == 2 and weights.q4 and batch == 4 and not self.pad_decode:
             # Mode and load policy are consumed by HIP at capture. Reject
             # misspelled sweep settings before timing a different configuration.
@@ -529,16 +590,13 @@ class Session:
             ):
                 if os.getenv(option, choices[0]) not in choices:
                     raise ValueError(f"{option} must be one of {choices}")
+            self.m4_mode = os.getenv("GFX942_Q4_M4_MODE", "2col")
+            self.m4_stream = os.getenv("GFX942_Q4_M4_STREAM", "1")
             override = os.getenv("GFX942_Q4_M4_SPLITS")
             if override is not None:
                 if override not in ("1", "2", "4"):
                     raise ValueError("GFX942_Q4_M4_SPLITS must be 1, 2 or 4")
                 self.m4_splits = int(override)
-            if self.m4_splits and self.m4_splits > 1 and c.d <= 4096:
-                self.q4_partial = alloc(4 * self.m4_splits * batch * c.d)
-        if weights.variant == 2 and weights.q4 and 16 <= batch <= 64 and not c.experts:
-            if q4_decode_unsplit_blocks(batch, c.d) < MI300X_CUS:
-                self.q4_partial = alloc(4 * 8 * batch * c.d)
         self.rope_cos = self.rope_sin = None
         if weights.variant == 2 and c.hd == 128 and hasattr(driver, "write"):
             # Match transformer.hip's FP32 powf/phase precision (see selkie/rope.py:106).
@@ -570,6 +628,8 @@ class Session:
             self.gate, self.up = (alloc(2 * rows * c.f) for _ in range(2))
         self._planned_variant = weights.variant
         self.residency_plan, self._dispatch = self._plan_residency()
+        self.q4_partial_bytes = max((launch.workspace_bytes for launch in self.q4_launches.values()), default=0)
+        self.q4_partial = alloc(self.q4_partial_bytes) if self.q4_partial_bytes else None
         self.expanded_bytes = self.residency_plan.workspace_bytes
         self.expanded = alloc(self.expanded_bytes) if self.expanded_bytes else None
         self.logits = alloc(4 * batch * c.vocab)
@@ -595,7 +655,15 @@ class Session:
 
     def _plan_residency(self):
         """Inventory the two fixed passes. All generic projections share one stream."""
-        uses, candidates, keys = [], {}, {}
+        uses, candidates, keys, launches = [], {}, {}, {}
+
+        def describe(key, kernel, m, matrix, expert=False):
+            launches[key] = build_q4_launch(
+                key, kernel, m, matrix.n, matrix.k, variant=self.w.variant,
+                model_dim=self.w.shape.d, m4_splits=self.m4_splits,
+                experts=self.w.shape.experts, expert_projection=expert, split_moe_o=self.split_moe_o,
+                m4_mode=self.m4_mode, m4_stream=self.m4_stream)
+            return launches[key].kernel_key
 
         def add(phase, name, matrix, m, fused=None):
             if not matrix.meta:  # A BF16 vocabulary head needs no Q4 workspace.
@@ -614,14 +682,7 @@ class Session:
             force_vec = not fused and not mfma and self.w.variant == 2 and m >= 16
             if force_vec:
                 kernel = "q4_g64_2col"
-            elif not fused and self.batch == 4 and self.w.variant == 2 and not self.pad_decode:
-                if (phase == "decode" and self.q4_partial and n == self.w.shape.d
-                        and k >= 4096 and k % (64 * self.m4_splits) == 0):
-                    kernel = "q4_g64_gemv_m4_split"
-            elif (not fused and phase == "decode" and self.q4_partial
-                  and n == self.w.shape.d and k % 256 == 0
-                  and q4_decode_unsplit_blocks(m, n) < MI300X_CUS):
-                kernel = "q4_g64_mfma_split"
+            kernel = describe(key, kernel, m, matrix)
             tile = (16 if m <= 16 else 64) if mfma else 1
             options = []
             if fused or mfma or force_vec or m < 64:
@@ -644,7 +705,13 @@ class Session:
                 for i, layer in enumerate(self.w.layers):
                     for name in ("q", "k", "v", "o"):
                         add(phase, f"{i}.{name}", layer[name], m, qkv if name != "o" else None)
-                    if not self.w.shape.experts:
+                    if self.w.shape.experts:
+                        grouped = self.moe_work is not None and m >= 16
+                        for name in ("gate", "up", "down"):
+                            describe(f"{phase}.{i}.{name}",
+                                     "moe_bf16_grouped" if grouped else "moe_bf16_decode",
+                                     m, layer[name], True)
+                    else:
                         for name in ("gate", "up", "down"):
                             fused = f"q4_g64_{family}_dual" if dual and name != "down" else None
                             add(phase, f"{i}.{name}", layer[name], m, fused)
@@ -652,7 +719,15 @@ class Session:
             add("logits", "head", self.w.head, self.batch)
         plan = QuantizedResidencyPlanner.inventory(uses, candidate_fn=lambda u: candidates[u.weight_id])
         selected = dict(plan.realizations)
-        return plan, MappingProxyType({key: selected[name] for key, name in keys.items()})
+        for name, choice in selected.items():
+            if choice.mode == "transient_expanded":
+                old = launches[name]
+                launches[name] = build_q4_launch(
+                    name, choice.kernel_key, old.m, old.n, old.k,
+                    variant=self.w.variant, model_dim=self.w.shape.d)
+        self.q4_launches = MappingProxyType(launches)
+        return plan, MappingProxyType({key: (selected[name], launches[name])
+                                       for key, name in keys.items()})
 
     def linear(self, x, matrix, y, rows, residual=None, logits=False, *, prefill=False):
         w, meta, n, k = matrix.data, matrix.meta, matrix.n, matrix.k
@@ -661,35 +736,22 @@ class Session:
         if self.w.variant != self._planned_variant:
             raise ValueError("projection variant changed since residency planning")
         if meta:
-            choice = self._dispatch.get((prefill and not logits, id(matrix), rows, n, k, logits))
-            if choice is None:
+            entry = self._dispatch.get((prefill and not logits, id(matrix), rows, n, k, logits))
+            if entry is None:
                 raise ValueError("Q4 projection or shape absent from residency plan")
+            choice, launch = entry
             expand = choice.mode == "transient_expanded"
         dims = [rows, n, k, 1, *flags]
-        if meta and choice.kernel_key == "q4_g64_2col":
-            self.op(choice.kernel_key, [x, w, meta, None, y, residual], dims)
-            return
-        if meta and choice.kernel_key == "q4_g64_gemv_m4_split":
-            self.op(choice.kernel_key, [x, w, meta, None, y, residual, self.q4_partial],
-                    [*dims, self.m4_splits])
-            return
-        if meta and choice.kernel_key == "q4_g64_mfma_split":
-            splits = 8 if k >= 8192 and k % 512 == 0 else 4
-            self.op(
-                choice.kernel_key,
-                [x, w, meta, None, y, residual, self.q4_partial],
-                [rows, n, k, 2, *flags, 6432 if rows > 16 else 32, splits],
-            )
-            return
-        if meta and choice.kernel_key == "q4_g64_mfma_gemm":
-            self.op(
-                choice.kernel_key,
-                [x, w, meta, None, y, residual],
-                [rows, n, k, 2, *flags, 0],
-            )
-            return
-        if meta and rows < 64:
-            self.op("q4_g64_gemv_bf16", [x, w, meta, None, y, residual], dims)
+        if meta and not expand:
+            ptrs = [x, w, meta, None, y, residual]
+            if launch.kernel_key in ("q4_g64_mfma_gemm", "q4_g64_mfma_split"):
+                dims = [rows, n, k, 2, *flags, launch.tile_hint]
+            if launch.split_k > 1:
+                if not self.q4_partial or not 0 < launch.workspace_bytes <= self.q4_partial_bytes:
+                    raise ValueError("missing or undersized planned split workspace")
+                ptrs.append(self.q4_partial)
+                dims.append(launch.split_k)
+            self.op(launch.kernel_key, ptrs, dims)
         else:
             if meta:
                 if (not expand or not self.expanded or self.expanded_bytes < 2 * n * k
@@ -697,21 +759,56 @@ class Session:
                     raise ValueError("missing or undersized planned Q4 expansion workspace")
                 self.op("dequantize_q4_g64_to_bf16", [w, meta, self.expanded], [n, k])
                 w = self.expanded
-            name = "bf16_gemv_vec" if rows <= 8 else "bf16_matmul_bf16w"
+            name = launch.kernel_key if meta else ("bf16_gemv_vec" if rows <= 8 else "bf16_matmul_bf16w")
             self.op(name, [x, w, y, residual], dims)
 
-    def forward(self, prefill):
+    def capture_guarded_loop(self, *, k, max_steps, eos=-1, enabled=False):
+        """Start after prefill and close the graph inside the owning storage scope.
+
+        Guarded decode owns per-row cursors in loop_state and step-major loop_history.
+        The scalar prefill cursor is a read-only seed for this path.
+        """
+        if (type(k) is not int or not 1 <= k <= 16 or type(max_steps) is not int
+                or not 0 <= max_steps <= self.capacity or type(eos) is not int
+                or not -1 <= eos < self.w.shape.vocab):
+            raise ValueError("invalid guarded loop bounds")
+        def fallback():
+            self.forward(False)
+
+        if not enabled or self.w.variant != 2 or self.batch > 65535:
+            budget = min(max_steps, max(0, self.capacity - self.prefix))
+            if budget < k or eos >= 0:
+                raise ValueError("unguarded fallback cannot enforce device EOS, max_steps, or capacity")
+            return capture_guarded_loop(self.driver, fallback, k=k, max_steps=budget)
+        b = self.batch
+        state = self.loop_state = self._alloc(16*b)
+        history = self.loop_history = self._alloc(4*b*max(1, max_steps))
+        selected, bad = self._alloc(4*b), self._alloc(4*b)
+        cfg = [b, self.w.shape.vocab, self.capacity, max_steps, eos]
+        self.op("hip_loop_init", [state, self.pos, self.tokens], cfg)
+
+        def forward():
+            self.forward(False, loop=(state, selected, bad))
+
+        def advance():
+            self.op("hip_loop_advance", [state, selected, bad, self.tokens, self.out, history], cfg)
+
+        return capture_guarded_loop(self.driver, forward, advance, k=k, enabled=True)
+
+    def forward(self, prefill, *, loop=None):
         c = self.w.shape
         b, t = self.batch, self.prefix if prefill else 1
         m = b * t
-        pos = None if prefill else self.pos
+        pos = loop[0] if loop else None if prefill else self.pos
         attn_dims = [b, t, c.heads, c.kv, c.hd, self.capacity, 0]
         self.op(
-            "embed_bf16",
-            [self.prompt if prefill else self.tokens, self.w.embed, self.x],
+            "hip_loop_embed" if loop else "embed_bf16",
+            [self.prompt if prefill else self.tokens, self.w.embed, self.x]
+            + ([None, None, pos] if loop else []),
             [m, c.vocab, c.d, 0],
         )
         for i, layer in enumerate(self.w.layers):
+            scope = f"{'prefill' if prefill else 'decode'}.{i}."
             self.op("rmsnorm_bf16", [self.x, layer["pre"], self.norm, None], [m, c.d, 0, 0, 0], [c.eps])
             q, k, v = layer["q"], layer["k"], layer["v"]
             if prefill:
@@ -720,7 +817,7 @@ class Session:
                 self.linear(self.norm, v, self.v, m, prefill=prefill)
             elif self.w.q4:
                 self.op(
-                    "q4_g64_mfma_qkv" if self._use_q4_mfma(m) else "q4_g64_gemv_qkv",
+                    self.q4_launches[scope+"q"].kernel_key,
                     [self.norm, q.data, q.meta, k.data, k.meta, v.data, v.meta, self.q, self.k, self.v],
                     [m, q.n, k.n, c.d],
                 )
@@ -733,6 +830,7 @@ class Session:
             kc = self.cache + i * 2 * self.cache_stride
             vc = kc + self.cache_stride
             self.op(
+                ("hip_loop_rope_table" if self.rope_cos is not None else "hip_loop_rope") if loop else
                 "qk_norm_rope_kv_table_bf16" if self.rope_cos is not None else "qk_norm_rope_kv_bf16",
                 [self.q, self.k, self.v, layer["qw"], layer["kw"], kc, vc, pos]
                 + ([self.rope_cos, self.rope_sin] if self.rope_cos is not None else []),
@@ -740,6 +838,7 @@ class Session:
                 [c.theta, c.eps],
             )
             self.op(
+                "hip_loop_attention" if loop else
                 "gqa_prefill_attn_bf16" if self.w.variant == 2 and prefill and t >= 64
                 else "gqa_decode_attn_bf16",
                 [self.q, kc, vc, self.attn, pos, None if prefill else self.split_tmp],
@@ -756,7 +855,7 @@ class Session:
                         layer["router"],
                         self.ids,
                         self.probs,
-                        None if prefill else self.routes,
+                        None if prefill or loop else self.routes,
                         pos,
                         self.router_logits,
                     ],
@@ -778,16 +877,17 @@ class Session:
                     down.meta,
                 ]
                 moe_dims = [m, c.experts, c.top, c.d, c.f, int(self.w.q4)]
-                if self.moe_work is not None and m >= 16:
+                if self.w.q4 and self.q4_launches[scope+"gate"].grouped:
                     moe_ptrs.append(self.moe_work)
                     moe_dims = [m, c.experts, c.top, c.d, c.f, 2, self.moe_work_bytes]
-                    self.op("moe_bf16_grouped", moe_ptrs, moe_dims)
+                    self.op(self.q4_launches[scope+"gate"].kernel_key, moe_ptrs, moe_dims)
                 else:
-                    self.op("moe_bf16_decode", moe_ptrs, moe_dims)
+                    kernel = self.q4_launches[scope+"gate"].kernel_key if self.w.q4 else "moe_bf16_decode"
+                    self.op(kernel, moe_ptrs, moe_dims)
             else:
-                if self.w.q4 and self._dual_q4(m, prefill):
+                if self.w.q4 and self.q4_launches[scope+"gate"].kernel_key.endswith("_dual"):
                     self.op(
-                        "q4_g64_mfma_dual" if self._use_q4_mfma(m, prefill=prefill) else "q4_g64_gemv_dual",
+                        self.q4_launches[scope+"gate"].kernel_key,
                         [self.norm, gate.data, gate.meta, None, up.data, up.meta, None, self.gate],
                         [m, c.f, c.d, 1, 1],
                     )
@@ -815,6 +915,11 @@ class Session:
         else:
             self.op("rmsnorm_bf16", [self.x, self.w.norm, self.norm, None], [b, c.d, 0, 0, 0], [c.eps])
         self.linear(self.norm, self.w.head, self.logits, b, logits=True)
+        if loop:
+            state, selected, bad = loop
+            self.op("hip_loop_select", [self.logits, selected, bad, self.argmax_tmp, state],
+                    [b, c.vocab])
+            return
         self.op(
             "argmax_advance",
             [self.logits, self.out, self.tokens, self.pos, self.nf, self.argmax_tmp],

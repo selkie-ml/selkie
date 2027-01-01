@@ -1,7 +1,7 @@
 """Translate verified whole-round tapes and lease Metal storage for one episode."""
 from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from math import isfinite
 from statistics import median
 import struct
@@ -237,6 +237,11 @@ def _close_single(ext, capsule, compiled):
     return _validate_wipe(receipt, mutable_bytes)
 
 
+@dataclass(frozen=True, slots=True)
+class _MetalBuckets(CompiledBuckets):
+    direct_kinds: frozenset = frozenset()
+
+
 class Metal4EpisodeSession:
     """An episode owns all live bindings. Tickets are local to this session."""
 
@@ -298,11 +303,31 @@ class Metal4EpisodeSession:
 
     def submit_burst(self, bucket_m, rcb, *, k=8, plan_kind="", inputs=None,
                      init_kind="", advance_kind="", publish_kind="", profile=False):
+        episode = self._live()
+        require(type(k) is int and 1 <= k <= 16, "expected 1..16 burst steps")
+        require(self.compiled.mode == "direct_m4" and not self._pending and not self._collecting,
+                "burst requires idle exclusive direct episode")
+        _round_options(bucket_m, profile, None, plan_kind)
+        require(plan_kind.strip(), "missing burst plan")
+        for kind in (plan_kind, init_kind, advance_kind, publish_kind):
+            _check_kind(kind)
+            require(not kind or (kind.strip() and (kind, bucket_m) in getattr(self.compiled, "direct_kinds", ())),
+                    "unknown or non-compute burst plan")
+        plan = self.compiled.plans[0]
+        require(inputs is None or (type(inputs) is dict and all(
+            type(i) is int and 0 <= i < len(plan.slots) and i not in (plan.out_slot, plan.rcb_slot)
+            and plan.slots[i].storage != StorageClass.WEIGHT_RO and type(v) is bytes
+            and len(v) <= plan.slots[i].nbytes for i, v in inputs.items())), "invalid burst inputs")
         control_m, data = _pack_control(rcb)
         require(control_m == bucket_m, "RCB bucket_M disagrees with bucket_m")
         start = perf_counter_ns()
-        result = self.ext.submit_burst(self._live(), bucket_m, data, k, inputs or {},
-                                       plan_kind, init_kind, advance_kind, publish_kind, profile)
+        self._burst = True  # Exclude reentrant submission while native code releases the GIL.
+        try:
+            result = self.ext.submit_burst(episode, bucket_m, data, k, inputs or {},
+                                           plan_kind, init_kind, advance_kind, publish_kind, profile)
+        except BaseException:
+            self._burst = None
+            raise
         self._burst = self._record(bucket_m, result, start)
         return self._burst
 
@@ -432,7 +457,9 @@ class Metal4Runner(BackendRunnerBase):
         if key not in self._programs:
             specs = _specs(buckets)
             self._programs[key] = self.ext.compile_program(*specs, mode=mode)
-        return CompiledBuckets(tuple(buckets.values()), mode, self._programs[key])
+        direct = frozenset(k for k, p in buckets.items() if isinstance(k, tuple)
+                           and all(isinstance(op, LaunchNode) for e in p.epochs for op in e.ops))
+        return _MetalBuckets(tuple(buckets.values()), mode, self._programs[key], direct)
 
     @contextmanager
     def open_episode(self, compiled: CompiledBuckets, bindings: EpisodeBindings):

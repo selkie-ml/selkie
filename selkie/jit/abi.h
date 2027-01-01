@@ -90,6 +90,17 @@ int32_t sjb_drained(SjPlan *, uint64_t ticket);
 int32_t sjb_counts(SjPlan *, uint64_t *calls, uint64_t *hits);
 int32_t sjb_destroy(SjPlan *);
 
+typedef struct SjGatherPlan SjGatherPlan;
+int32_t sjg_create(uint32_t abi, const uint32_t *indices, size_t count,
+                   size_t source_blocks, uint32_t block_bytes, size_t code_budget,
+                   SjGatherPlan **out);
+int32_t sjg_run(SjGatherPlan *, const SjArgs *, uint64_t *result, uint64_t *ticket);
+int32_t sjg_info(SjGatherPlan *, size_t *emitted_bytes, uint32_t *using_jit);
+int32_t sjg_destroy(SjGatherPlan *);
+/* Policy fallback. Never requests executable memory. */
+int32_t sjg_create_aot(uint32_t abi, const uint32_t *indices, size_t count,
+                      size_t source_blocks, uint32_t block_bytes, SjGatherPlan **out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -63,6 +63,8 @@ class Qwen4Ctrl:
     verify_preds: tuple = (0,) * 8
     verify_probs: tuple = (0.,) * 8
     ctrl_flags: int = 0
+    max_emit: int | None = None
+    eos_ids: tuple = ()
 
     def pack(self) -> bytes:
         if (any(len(x) != 8 for x in (self.accept_path, self.emitted_tokens, self.mtp_top2_id,
@@ -70,19 +72,24 @@ class Qwen4Ctrl:
                 or len(self.mtp_wave_src) != 4 or self.accepted_len > 8
                 or self.ctrl_flags & ~15 or self.mtp_wave_depth > 1 or self.mtp_wave_b > 4):
             raise ValueError("Invalid Qwen4 control fields")
+        if ((self.max_emit is not None and (type(self.max_emit) is not int or not 0 <= self.max_emit <= 8))
+                or len(self.eos_ids) > 4 or any(not 0 <= v < 2**31 for v in self.eos_ids)):
+            raise ValueError("Invalid Qwen4 output bounds")
         return _CTRL_STRUCT.pack(
             self.accepted_len, *self.accept_path, *self.emitted_tokens, self.bonus_token,
             self.target_p_top1, *self.mtp_top2_id, *self.mtp_top2_p, self.fifo_len,
             self.mtp_wave_b, self.mtp_wave_depth, *self.mtp_wave_src, *self.verify_preds,
-            *self.verify_probs, self.ctrl_flags, *(0,) * 5)
+            *self.verify_probs, self.ctrl_flags, 0 if self.max_emit is None else self.max_emit+1,
+            *(v+1 for v in self.eos_ids), *(0,)*(4-len(self.eos_ids)))
 
     @classmethod
     def unpack(cls, data: bytes) -> Qwen4Ctrl:
         a = _CTRL_STRUCT.unpack(data)
-        if any(a[59:]):
+        if a[59] > 9 or any(a[i] and not a[i-1] for i in range(61, 64)):
             raise ValueError("Nonzero Qwen4 control padding")
         return cls(a[0], a[1:9], a[9:17], a[17], a[18], a[19:27], a[27:35],
-                   *a[35:38], a[38:42], a[42:50], a[50:58], a[58])
+                   *a[35:38], a[38:42], a[42:50], a[50:58], a[58],
+                   a[59]-1 if a[59] else None, tuple(v-1 for v in a[60:] if v))
 
 
 @dataclass(frozen=True, slots=True)
@@ -684,7 +691,8 @@ class _Layout:
 
 def build_qwen4_execution_plans(config, weights=None, *, max_len=4096, mode="direct_m4",
                                 draft_shortlist_size=32768, draft_fifo_cap=2048,
-                                schedule_dag_opt: bool = False, eliminate_war_aliases: bool = True):
+                                schedule_dag_opt: bool = False, eliminate_war_aliases: bool = True,
+                                guarded_burst=False):
     """Build all tapes without importing an accelerator SDK. None selects a shape-only pair."""
     c = config
     if (mode not in ("direct_m4", "hybrid_icb4") or not 1 <= max_len <= 4096
@@ -701,6 +709,12 @@ def build_qwen4_execution_plans(config, weights=None, *, max_len=4096, mode="dir
             raise ValueError("Model and weights disagree")
     layout = _Layout(c, weights, max_len, draft_shortlist_size, draft_fifo_cap)
     widths = dict(target_ar=(1,), target_vacr=(4, 8), target_verify=(4, 8), target_commit=(4, 8))
+    if guarded_burst:
+        if mode != "direct_m4" or layout.ple is not None:
+            raise ValueError("guarded AR requires direct execution without host PLE")
+        layout.add("loop_rcb", (256,), "uint8", StorageClass.CTRL_IO)
+        layout.add("loop_state", (24,), "uint32", StorageClass.CTRL_IO)
+        widths.update(loop_init=(1,), loop_body=(1,), loop_advance=(1,))
     if layout.draft:
         widths["mtp_wave"] = (4,)
     tapes = {(kind, m): kernels.make_tape(layout, kind, m)
@@ -1152,7 +1166,7 @@ class Qwen4NativeMetal4Engine:
     """Single-sequence greedy inference with resident target and optional one-layer draft."""
 
     def __init__(self, config, weights=None, *, ext=None, runner=None, mode="direct_m4",
-                 pipelined=True, draft_shortlist_size=32768, draft_fifo_cap=2048):
+                 pipelined=True, draft_shortlist_size=32768, draft_fifo_cap=2048, guarded_burst=False):
         _flags(pipelined=pipelined)
         if weights is None:
             weights, config = config, config.config
@@ -1162,7 +1176,7 @@ class Qwen4NativeMetal4Engine:
         self.weights = pack_qwen4_native_weights(weights, ext=ext)
         self.config, self.mode, self.pipelined = config, mode, pipelined
         self.options = dict(mode=mode, draft_shortlist_size=draft_shortlist_size,
-                            draft_fifo_cap=draft_fifo_cap)
+                            draft_fifo_cap=draft_fifo_cap, guarded_burst=guarded_burst)
         self._programs = {}
 
     def open_episode(self, max_len=None) -> Qwen4NativeEpisode:
@@ -1181,13 +1195,15 @@ class Qwen4NativeMetal4Engine:
             raise RuntimeError("Foreign or closed Qwen4 episode")
 
     def _target(self, ep, kind, tokens, *, parents=None, capture=False, profile=False,
-                prompt=False, lookahead=-1, repair=False, shortlist=False, anticipate=None):
+                prompt=False, lookahead=-1, repair=False, shortlist=False, anticipate=None,
+                max_emit=None, eos_ids=()):
         self._check(ep)
         _flags(capture_logits=capture, prompt=prompt, repair=repair, use_shortlist=shortlist)
         rcb = _control(ep, tokens, parents, ar=kind=="target_ar", capture=capture, prefill=prompt)
         flags = ((_LOGITS if capture else 0) | (_PREFILL if prompt else 0)
                  | (_REPAIR if repair else 0) | (_SHORTLIST if shortlist else 0))
-        ctrl = Qwen4Ctrl(fifo_len=ep.ctrl.fifo_len, bonus_token=lookahead, ctrl_flags=flags)
+        ctrl = Qwen4Ctrl(fifo_len=ep.ctrl.fifo_len, bonus_token=lookahead, ctrl_flags=flags,
+                         max_emit=max_emit, eos_ids=eos_ids)
         receipt = ep.dispatch(kind, rcb, ctrl, profile, anticipate)
         with ep._submitted():
             ctrl = ep.ctrl
@@ -1220,7 +1236,7 @@ class Qwen4NativeMetal4Engine:
     def prefill(self, ep, prompt_ids, *, init_mtp=True, capture_logits=False):
         return self._prefill(ep, prompt_ids, init_mtp, capture_logits, False)
 
-    def _prefill(self, ep, prompt_ids, init_mtp, capture, shortlist):
+    def _prefill(self, ep, prompt_ids, init_mtp, capture, shortlist, publish_bonus=True):
         self._check(ep)
         _flags(init_mtp=init_mtp, capture_logits=capture, use_shortlist=shortlist)
         ids = _ids(prompt_ids, self.config.vocab)
@@ -1236,6 +1252,7 @@ class Qwen4NativeMetal4Engine:
                 more = i+8 < len(ids)
                 result = self._target(ep, "target_vacr", ids[i:i+8], capture=capture, prompt=True,
                                       lookahead=ids[i+8] if more else -1, repair=repair,
+                                      max_emit=0 if more or not publish_bonus else None,
                                       shortlist=shortlist, anticipate=("target_vacr", 8) if more else None)
                 started = True
                 if capture:
@@ -1246,6 +1263,38 @@ class Qwen4NativeMetal4Engine:
                 ep.pending = ep.prepared = None
                 ep.close()
             raise
+
+    def step_guarded_burst(self, ep, token_id, *, k, eos_id=None, eos_ids=None):
+        """Greedy AR only, returning the pending final token as the last element."""
+        self._check(ep)
+        if ("loop_state" not in ep.bundle.slot_ids or ep.prepared or ep.pending
+                or type(k) is not int or not 1 <= k <= 16):
+            raise ValueError("requires an idle guarded AR episode and 1..16 steps")
+        if eos_ids is not None:
+            stop = tuple(sorted({index(v) for v in eos_ids if 0 <= v < self.config.vocab}))
+        elif eos_id is not None:
+            stop = (_ids([eos_id], self.config.vocab)[0],)
+        else:
+            raw = self.weights.generation_eos_ids or (self.config.eos,)
+            stop = tuple(sorted({index(v) for v in raw if 0 <= v < self.config.vocab}))
+        if len(stop) > 4:
+            raise ValueError("guarded AR supports at most 4 EOS IDs; use single-token AR")
+        encoded_eos = tuple(v + 1 for v in stop) + (0,) * (4 - len(stop))
+        rcb = _control(ep, _ids([token_id], self.config.vocab), ar=True)
+        slot = ep.bundle.slot_ids["loop_state"]
+        with ep._submitted():
+            ticket = ep.session.submit_burst(1, rcb, k=k, plan_kind="loop_body",
+                init_kind="loop_init", advance_kind="loop_advance",
+                inputs={slot: struct.pack("<24I", k, *encoded_eos, *(0,)*19)})
+            ep.receipts.append(ep.session.wait_burst(ticket))
+            _, _, _, _, _, n, error, _, *tokens = struct.unpack("<24I", ep.read("loop_state"))
+            if error or not 1 <= n <= min(k, ep.max_len-ep.pos):
+                raise RuntimeError("invalid guarded AR completion")
+            ep.ctrl = Qwen4Ctrl.unpack(ep.session.read_output())
+            ep.pos += n
+            ep.seed = ep.expected_root = None
+            ep.wave_rows = 0
+            return _ids(tokens[:n], self.config.vocab)
 
     def step_ar(self, ep, token_id, *, profile=False, capture_logits=False):
         return self._target(ep, "target_ar", _ids([token_id], self.config.vocab),
@@ -1365,12 +1414,15 @@ class Qwen4NativeMetal4Engine:
             return "target_vacr", 4
 
         stop = set(self.weights.generation_eos_ids or (self.config.eos,)) if eos is None else set(eos)
+        stop = {index(v) for v in stop if 0 <= v < self.config.vocab}
+        if len(stop) > 4:
+            width = 1  # More stops than fit the companion control. Host checks each token.
         tokens = []
         rounds = calls = verified = 0
         with self.open_episode(length) as ep:
             if pipeline is not None:
                 ep.pipelined = pipeline
-            first = self._prefill(ep, prompt, width>1, False, shortlist)
+            first = self._prefill(ep, prompt, width>1, False, shortlist, publish_bonus=bool(count))
             if count:
                 tokens.append(first.next_token)
             ep.receipts.clear()
@@ -1395,7 +1447,8 @@ class Qwen4NativeMetal4Engine:
                         upcoming = None
                     result = self._target(ep, "target_vacr", _ids(ids, self.config.vocab),
                                           parents=parents, shortlist=shortlist, repair=True,
-                                          profile=profile, anticipate=upcoming)
+                                          profile=profile, anticipate=upcoming, max_emit=min(remaining, 8),
+                                          eos_ids=tuple(sorted(stop)))
                 rounds += 1
                 for token in result.emitted_tokens:
                     tokens.append(token)
@@ -1757,3 +1810,58 @@ class Qwen4BatchedEpisode:
             gpu = self._submit(f"decode_b{width}", ctrl)
             self._positions[:n] = [p+1 for p in pos]
             return self._read(0, n, capture_logits, started, gpu)
+
+
+@dataclass(frozen=True, slots=True)
+class DraftFIFO:
+    ids: tuple[int, ...] = ()
+    cursor: int = 0
+
+    @property
+    def bitmap(self):
+        return frozenset(self.ids)
+
+
+def accept_fifo_reference(tokens, preds, *, vocab, capacity, fifo=DraftFIFO(), fixed=(),
+                          parents=None, prompt=False, lookahead=None, eos_ids=(),
+                          max_emit=None, context_left=8, commit=True):
+    """Pure mirror of connected-path resolution and post-commit ring insertion."""
+    m = len(tokens)
+    parents = tuple(range(-1, m-1)) if parents is None else parents
+    if (not 1 <= m <= 8 or len(preds) != m or len(parents) != m or capacity < 1
+            or len(fifo.ids) > capacity or len(fifo.bitmap) != len(fifo.ids)
+            or not 0 <= fifo.cursor < capacity
+            or (len(fifo.ids) < capacity and fifo.cursor != 0)
+            or (max_emit is not None and max_emit < 0)):
+        raise ValueError("invalid FIFO or candidate geometry")
+    if not commit or any(not 0 <= v < vocab for v in (*tokens, *preds, *fifo.ids)):
+        return (), (), fifo
+    path = [0]
+    for i in range(1, m):
+        if prompt or (parents[i] == path[-1] and tokens[i] == preds[path[-1]]):
+            path.append(i)
+    if prompt:
+        last = preds[-1] if lookahead is None else lookahead
+        if not 0 <= last < vocab:
+            return (), (), fifo
+        emitted = (*tokens[1:], last)
+        publish = (*tokens, last) if lookahead is None and max_emit != 0 else tokens
+    else:
+        path = path[:max_emit]
+        for i, row in enumerate(path):
+            if preds[row] in eos_ids:
+                path = path[:i+1]
+                break
+        publish = emitted = tuple(preds[i] for i in path)
+    if not path or len(path) > context_left:
+        return (), (), fifo
+    ids, cursor = list(fifo.ids), fifo.cursor
+    for v in publish:
+        if v in fixed or v in ids:
+            continue
+        if len(ids) < capacity:
+            ids.append(v)
+        else:
+            ids[cursor] = v
+            cursor = (cursor+1) % capacity
+    return tuple(path), emitted, DraftFIFO(tuple(ids), cursor)
