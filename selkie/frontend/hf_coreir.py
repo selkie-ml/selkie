@@ -78,6 +78,7 @@ class LoweredHFModel:
     graph: CoreGraph
     mechanics: frozenset[str]
     report: VerificationReport | None
+    nvfp4_weights: frozenset[str] | None = None
 
     def expand(self) -> CoreGraph:
         return _expand(self.stack, self.weights.aliases)
@@ -220,7 +221,8 @@ _FENCE = CoreMeta(rounding_fence=True)
 
 class _Builder:
     """Local SSA namespace. Every helper supplies the result type at definition."""
-    def __init__(self, shapes=None, config=None, cap=None, state=False, router_dtype="f32"):
+    def __init__(self, shapes=None, config=None, cap=None, state=False, router_dtype="f32", mla_absorb=False,
+                 nvfp4_weights=None):
         self.values, self.inputs, self.nodes, self.guards = [], [], [], []
         self.slots, self.entry, self.exit = [], [], []
         self.shapes = shapes or {}
@@ -228,6 +230,8 @@ class _Builder:
         self.family = config.model_type if config else ""
         self.cap, self.state = cap, state
         self.router_dtype = router_dtype
+        self.mla_absorb = mla_absorb
+        self.nvfp4_weights = nvfp4_weights
         self.named = {}
 
     def finish(self, *outputs):
@@ -248,9 +252,19 @@ class _Builder:
             self.named[name] = v
         return self.named[name]
 
-    def weight(self, name, dtype=None):
+    def weight(self, name, dtype=None, *, projection=False):
         w = self.arg(name, self.shapes[name], _F if dtype is None else dtype)
-        if self.params.get("mxfp4") and ".experts." in name and name.endswith(".weight"):
+        mx = self.params.get("mxfp4") and ".experts." in name and name.endswith(".weight")
+        if self.nvfp4_weights is not None:
+            nv = name in self.nvfp4_weights
+        else:
+            nv = (self.params.get("nvfp4") and projection and not mx and name.endswith(".weight")
+                  and name not in ("embed_tokens.weight", "lm_head.weight", "mlp.gate.weight",
+                                   "mlp.router.weight", "self_attn.relative.weight", "self_attn.kv_taps.weight"))
+        if nv and len(w.shape) >= 2 and w.shape[-1] % 16 == 0:
+            w = self.emit(CoreOp.QuantDequant, (w,), w.shape, dtype=w.dtype, codec="identity", group_size=16,
+                          meta=CoreMeta(rounding_fence=True, attrs=(("format", "nvfp4"),)))
+        elif mx:
             # The loader supplies decoded planes. MXFP4 is opaque to the IR codec set.
             w = self.emit(CoreOp.QuantDequant, (w,), w.shape, codec="identity", group_size=32,
                           meta=CoreMeta(rounding_fence=True, attrs=(("format", "mxfp4"),)))
@@ -334,7 +348,7 @@ class _Builder:
 
     def linear(self, x, label, suffix=".weight", dtype=None, weight_dtype=None,
                meta=CoreMeta(), **params):
-        w = self.weight(label+suffix, dtype=weight_dtype)
+        w = self.weight(label+suffix, dtype=weight_dtype, projection=True)
         out_dtype = _F if dtype is None else dtype
         y = self.emit(CoreOp.IndexedContraction, (x, w), x.shape[:-1]+(w.shape[0],),
                       dtype=out_dtype, meta=meta, equation="...i,oi->...o", **params)
@@ -481,14 +495,23 @@ def _ff(g, x, experts):
               if not ink else g.dot("bti,ei->bte", x, g.weight("mlp.gate.weight", dtype=rdt),
                                     dtype=rdt, meta=router_meta, **r_dot_p))
     if ds or ink:
-        prob = m("sigmoid", logits, dtype=rdt, meta=router_meta, **r_op_p)
-        bias = "mlp.gate.e_score_correction_bias" if ds else "mlp.gate.bias"
-        scores = m("add", prob, g.weight(bias, dtype=rdt), dtype=rdt, meta=corr_meta, **r_op_p)
-        if ds:
+        method = p.get("topk_method") if ds else None
+        if ds and p["scoring_func"] == "softmax":
+            prob = g.reduce("softmax", logits, dtype=rdt, meta=router_meta, **r_op_p)
+        else:
+            prob = m("sigmoid", logits, dtype=rdt, meta=router_meta, **r_op_p)
+        scores = prob
+        if ink or method == "noaux_tc":
+            bias = "mlp.gate.e_score_correction_bias" if ds else "mlp.gate.bias"
+            scores = m("add", prob, g.weight(bias, dtype=rdt), dtype=rdt, meta=corr_meta, **r_op_p)
+        if ds and method != "greedy":
             groups, take = p["n_group"], p["topk_group"]
             grouped = g.view(scores, *x.shape[:2], groups, experts//groups)
-            best = g.reduce("sum", g.top(grouped, 2, dtype=rdt, meta=router_meta, **r_op_p)[0],
-                            dtype=rdt, meta=router_meta, **r_op_p)
+            if method == "noaux_tc":
+                best = g.reduce("sum", g.top(grouped, 2, dtype=rdt, meta=router_meta, **r_op_p)[0],
+                                dtype=rdt, meta=router_meta, **r_op_p)
+            else:
+                best = g.reduce("max", grouped, dtype=rdt, meta=router_meta, **r_op_p)
             chosen = _selected(g, g.top(best, take, dtype=rdt, meta=router_meta, **r_op_p)[1], groups)
             active = m("gt", g.reduce("sum", chosen, -2), 0.)
             masked = m("where", g.view(active, *active.shape, 1), grouped,
@@ -498,12 +521,15 @@ def _ff(g, x, experts):
         ids = g.top(scores, k, dtype=rdt, meta=router_meta, **r_op_p)[1]
         coef = g.dot("btke,bte->btk", _selected(g, ids, experts), prob,
                      dtype=rdt, meta=router_meta, **r_dot_p)
-        if p.get("norm_topk_prob", True):
+        v2 = ds and p["scoring_func"] == "softmax"
+        normalize = (k > 1 and p.get("norm_topk_prob", False)) if v2 else p.get("norm_topk_prob", True)
+        if normalize:
             coef = m("div", coef,
                      g.affine(g.reduce("sum", coef, keep=True, dtype=rdt, meta=router_meta, **r_op_p),
                               bias=1e-20, dtype=rdt, meta=router_meta, **r_op_p),
                      dtype=rdt, meta=router_meta, **r_op_p)
-        coef = g.affine(coef, p["routed_scaling_factor"], dtype=rdt, meta=router_meta, **r_op_p)
+        if not (v2 and normalize):
+            coef = g.affine(coef, p["routed_scaling_factor"], dtype=rdt, meta=router_meta, **r_op_p)
     else:
         vals, ids = g.top(logits, k, dtype=rdt, meta=router_meta, **r_op_p)
         if p.get("norm_topk_prob", True):
@@ -515,7 +541,7 @@ def _ff(g, x, experts):
 
     def project(label, arg, eq):
         key = "mlp.experts."+label+"_proj."
-        out = g.dot(eq, arg, g.ragged(g.weight(key+"weight"), ids))
+        out = g.dot(eq, arg, g.ragged(g.weight(key+"weight", projection=True), ids))
         if key+"bias" in g.shapes:
             out = m("add", out, g.ragged(g.weight(key+"bias"), ids))
         return out
@@ -703,19 +729,32 @@ def _attention(g, x, window):
     h, kv, d = p["num_attention_heads"], p["num_key_value_heads"], p["head_dim"]
     a = "self_attn."
     gate = sink = rel = None
+    absorbed = f == "deepseek_v3" and g.mla_absorb
     pos = _positions(g, t)
     scale = p.get("attention_multiplier", p.get("query_pre_attn_scalar", d)**-.5)
     if f == "deepseek_v3":
         nr, ro, dv, rank = (p[k] for k in ("qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim", "kv_lora_rank"))
         kv, d = h, nr+ro
-        qa = g.norm(g.linear(x, a+"q_a_proj"), a+"q_a_layernorm")
-        qn, qr = g.split(g.view(g.linear(qa, a+"q_b_proj"), b, t, h, d), nr, ro)
+        if p["q_lora_rank"] is None:
+            query = g.linear(x, a+"q_proj")
+        else:
+            qa = g.norm(g.linear(x, a+"q_a_proj"), a+"q_a_layernorm")
+            query = g.linear(qa, a+"q_b_proj")
+        qn, qr = g.split(g.view(query, b, t, h, d), nr, ro)
         low, kr = g.split(g.linear(x, a+"kv_a_proj_with_mqa"), rank, ro)
-        high = g.linear(g.norm(low, a+"kv_a_layernorm"), a+"kv_b_proj")
-        kn, v = g.split(g.view(high, b, t, h, nr+dv), nr, dv)
-        q = g.cat(qn, _rotate(g, qr, pos, ro, paired=True))
+        latent = g.norm(low, a+"kv_a_layernorm")
+        qr = _rotate(g, qr, pos, ro, paired=True)
         kr = _rotate(g, g.view(kr, b, t, 1, ro), pos, ro, paired=True)
-        k = g.cat(kn, g.broadcast(kr, b, t, h, ro))
+        if absorbed:
+            # Move both expansions out of the sequence axis. The rotated key is shared by all heads.
+            k = _cache(g, "kv", g.cat(latent, g.view(kr, b, t, ro)), pos)
+            expansion = g.weight(a+"kv_b_proj.weight", projection=True)
+            uk, uv = g.split(g.view(expansion, h, nr+dv, rank), nr, dv, axis=1)
+            q = g.cat(g.dot("bthn,hnr->bthr", qn, uk), qr)
+        else:
+            high = g.linear(latent, a+"kv_b_proj")
+            kn, v = g.split(g.view(high, b, t, h, nr+dv), nr, dv)
+            q, k = g.cat(qn, qr), g.cat(kn, g.broadcast(kr, b, t, h, ro))
         r = p.get("rope_scaling") or {}
         scale = (1+.1*r.get("mscale_all_dim", 0.)*math.log(r.get("factor", 1.)))**2 / math.sqrt(d)
     elif f == _INK:
@@ -745,11 +784,12 @@ def _attention(g, x, window):
         q, k = prepare(q, "q", h), prepare(k, "k", kv)
         if f == "gpt_oss":
             sink = g.weight(a+"sinks")
-    dv = v.shape[-1]
-    if g.state:
-        data = _cache(g, "kv", g.cat(k, v), pos)
-        if g.cap:
-            k, v = g.split(data, d, dv)
+    if not absorbed:
+        dv = v.shape[-1]
+        if g.state:
+            data = _cache(g, "kv", g.cat(k, v), pos)
+            if g.cap:
+                k, v = g.split(data, d, dv)
     s = k.shape[1]
     keys = pos if not g.cap else m("add", g.iota(s, -g.cap), g.arg("logical_pos", (), _I))
     age = m("sub", g.view(pos, t, 1), keys)
@@ -760,9 +800,12 @@ def _attention(g, x, window):
         visible = m("and", visible, m("lt", age, min(window or g.cap, g.cap or window)))
     if f == _Q4:
         visible = _sparse(g, x, pos, keys, visible)
-    q = g.view(q, b, t, kv, h//kv, d)
-    scores = g.dot("btknd,bskd->btkns", q, k)
-    scores = g.affine(g.view(scores, b, t, h, s), scale)
+    if absorbed:
+        scores = g.affine(g.dot("bthd,bsd->bths", q, k), scale)
+    else:
+        q = g.view(q, b, t, kv, h//kv, d)
+        scores = g.dot("btknd,bskd->btkns", q, k)
+        scores = g.affine(g.view(scores, b, t, h, s), scale)
     if rel is not None:
         ages = m("eq", g.view(age, t, s, 1), g.iota(rel.shape[-1]))
         scores = m("add", scores, g.dot("bthw,tsw->bths", rel, ages))
@@ -773,6 +816,11 @@ def _attention(g, x, window):
         sink = g.broadcast(sink, b, t, h)
         scores = g.cat(scores, g.view(sink, b, t, h, 1))
     prob = g.reduce("softmax", scores)
+    if absorbed:
+        context = g.dot("bths,bsr->bthr", prob, g.split(k, rank, ro)[0])
+        # Expand only the attended activations, never a hidden_size x heads x rank weight.
+        values = g.dot("bthr,hvr->bthv", context, uv)
+        return g.linear(g.view(values, b, t, h*dv), a+"o_proj")
     if sink is not None:
         prob, _ = g.split(prob, s, 1)
     y = g.dot("btkns,bskv->btknv", g.view(prob, b, t, kv, h//kv, s), v)
@@ -1050,9 +1098,9 @@ def _block(g, b, t, kind, window, experts, sources, repeated, shared):
     return residual(mid, _ff(g, u, experts), "post_feedforward_layernorm")
 
 
-def _ends(c, shapes, b, t, cap, shared):
+def _ends(c, shapes, b, t, cap, shared, nvfp4_weights=None):
     p, f = c.params, c.model_type
-    g = _Builder(shapes, c)
+    g = _Builder(shapes, c, nvfp4_weights=nvfp4_weights)
     tokens = g.arg("tokens", (b, t), _I)
     if cap:
         start = g.arg("logical_pos", (), _I)
@@ -1080,7 +1128,7 @@ def _ends(c, shapes, b, t, cap, shared):
         x = g.affine(x, p.get("embedding_multiplier", math.sqrt(h)))
     tables = _prefill_tables(g, t) if shared else ()
     pre = g.finish(x, *tables)
-    g = _Builder(shapes, c)
+    g = _Builder(shapes, c, nvfp4_weights=nvfp4_weights)
     x = g.arg("hidden", x.shape)
     x = _hc(g, x, "mixer")[0] if f == _Q4 else g.norm(x, "norm")
     logits = g.linear(x, "embed_tokens" if p["tie_word_embeddings"] else "lm_head")
@@ -1242,7 +1290,10 @@ def _mechanics(c):
         if p["mxfp4"]:
             result.add("MXFP4")
     elif f == "deepseek_v3":
-        result.update(("MLA", "grouped sigmoid TopK", "shared experts"))
+        grouped = "" if p["topk_method"] == "greedy" else "grouped "
+        result.update(("MLA", grouped+p["scoring_func"]+" TopK"))
+        if p["n_shared_experts"]:
+            result.add("shared experts")
     elif f == "mamba2":
         result.update(("causal depthwise convolution", "SSD", "diagonal skip"))
     elif f == "olmo2":
@@ -1255,7 +1306,7 @@ def _mechanics(c):
 
 
 @lru_cache(maxsize=8)
-def _recipes(c, b, t, cap, state, router_dtype="f32"):
+def _recipes(c, b, t, cap, state, router_dtype="f32", mla_absorb=False, nvfp4_weights=None):
     """Intern immutable layer recipes and their typed pack descriptors."""
     p, f = c.params, c.model_type
     simple = f in ("llama", "gemma2")
@@ -1273,7 +1324,14 @@ def _recipes(c, b, t, cap, state, router_dtype="f32"):
               and not p.get("rope_dim") and not p["attention_bias"]
               and _recipe(c, 0)[2] not in ("longrope", "su")
               and (t > 1 or scaling.get("attention_factor", 1.) == 1. and _recipe(c, 0)[2] != "yarn"))
-    pre, post = _ends(c, shapes, b, t, cap, shared and t > 1)
+    # Template bodies use local names. Equal architectures can have different
+    # precision assignments in different layers of the same checkpoint.
+    nv_by_layer = defaultdict(set)
+    for name in nvfp4_weights or ():
+        if name.startswith("layers."):
+            _, index, local = name.split(".", 2)
+            nv_by_layer[int(index)].add(local)
+    pre, post = _ends(c, shapes, b, t, cap, shared and t > 1, nvfp4_weights)
     # The immutable stem is a separate producer. Verify it when compiling
     # the recipe, and expose its outputs as the compact stack's input ABI.
     # The table runs before the head, replacing the hidden input in place.
@@ -1287,18 +1345,22 @@ def _recipes(c, b, t, cap, state, router_dtype="f32"):
                     annotations=(("visit_after", 0),))
     templates, visits, actual, bindings = [], [], [], []
     interned, seen, features = {}, set(), _mechanics(c)
+    if nvfp4_weights or (nvfp4_weights is None and p.get("nvfp4")):
+        features.add("NVFP4")
     for v, i in enumerate(_order(p)):
         kind, window, rope = _recipe(c, i)
         e = expert_count(p, i)
         sources = min(v+1, 4) if f == _INK else 0
-        recipe = (kind, window, rope, e, sources, i in seen)
+        local_nv = None if nvfp4_weights is None else frozenset(nv_by_layer[i])
+        recipe = (kind, window, rope, e, sources, i in seen, local_nv)
         if recipe not in interned:
             tid = len(templates)
-            if shared and templates:
+            if shared and templates and (local_nv is None or local_nv == nv_by_layer[0]):
                 # The visit binds the mask. One-token prefill needs no mask.
                 template = replace(templates[0], template_id=tid)
             else:
-                g = _Builder(by_layer[i], c, cap, state, router_dtype=router_dtype)
+                g = _Builder(by_layer[i], c, cap, state, router_dtype=router_dtype, mla_absorb=mla_absorb,
+                             nvfp4_weights=local_nv)
                 output = _block(g, b, t, kind, window, e, sources, i in seen, shared)
                 if p.get("rounding_dtype"):
                     output = g.cast(g.cast(output, p["rounding_dtype"]), _F)
@@ -1338,7 +1400,8 @@ def _recipes(c, b, t, cap, state, router_dtype="f32"):
 def lower_hf_config_to_coreir(c: HFTextConfig | Mapping[str, object], w: HFWeightMap | None = None,
                               *, batch: D = 1, seq: D = 1, ring_cap: int | None = None,
                               include_state: bool = True, verify: bool = True,
-                              router_dtype: str = "f32") -> LoweredHFModel:
+                              router_dtype: str = "f32", mla_absorb: bool | str = "auto",
+                              nvfp4_weights: frozenset[str] | None = None) -> LoweredHFModel:
     if router_dtype not in ("f32", "float64"):
         raise ValueError(f"unsupported router_dtype {router_dtype!r}; expected 'f32' or 'float64'")
     if not isinstance(c, HFTextConfig):
@@ -1357,13 +1420,21 @@ def lower_hf_config_to_coreir(c: HFTextConfig | Mapping[str, object], w: HFWeigh
                 raise ValueError("expected finite nonnegative bounds")
     if w is not None:
         c = _validate_bindings(c, w)
+    if type(mla_absorb) is not bool and mla_absorb != "auto":
+        raise ValueError("mla_absorb must be True, False or 'auto'")
+    if mla_absorb == "auto":
+        p = c.params
+        mla_absorb = (c.model_type == "deepseek_v3" and
+                      p["kv_lora_rank"] + p["qk_rope_head_dim"] < p["num_attention_heads"] *
+                      (p["qk_nope_head_dim"] + p["qk_rope_head_dim"] + p["v_head_dim"]))
     default, stack, outer, templates, slots, plan, features = _recipes(
-        c, batch, seq, ring_cap, include_state, router_dtype
+        c, batch, seq, ring_cap, include_state, router_dtype, mla_absorb,
+        None if nvfp4_weights is None else tuple(sorted(nvfp4_weights))
     )
     table = VisitTemplateTable(len(plan), templates, plan)
     graph = replace(outer, state_slots=slots, visit_templates=table)
     report = verify_graph(graph, allow_boundary=False) if verify else None
-    return LoweredHFModel(c, w or default, stack, graph, features, report)
+    return LoweredHFModel(c, w or default, stack, graph, features, report, nvfp4_weights)
 
 
 def structural_sha256(graph: CoreGraph) -> str:
