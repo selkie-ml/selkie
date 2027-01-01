@@ -102,6 +102,15 @@ class DecodeConfig(NamedTuple):
     num_splits: int | None
 
 
+def recommended_dma_slots(arch: str = "v6e") -> int:
+    """Default ring depth for pipelined Q4 decode (Pass 16 live v6e sweep)."""
+    if arch == "v6e":
+        return 4
+    if arch == "v5e":
+        return 2
+    raise ValueError("expected v6e or v5e")
+
+
 def recommended_decode_config(batch: int, *, kv_dtype: str = "e5m2", group_size: int = 128,
                               layout: str = "byte_pair", parity_ok: bool = True) -> DecodeConfig:
     """Phase B candidate for one-byte caches. Choose before packing the banks.
@@ -337,7 +346,7 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
 def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256, interpret=False,
                 trace=False, mxu_prefix=0, expert_mode=None, uniform_symmetric_scale=None,
                 compact_routes=False, expert_chunk=128, fuse_qkv_norm=False, block_size=None,
-                fuse_post_qkv=False, dma_slots=2, interleaved_rope=False,
+                fuse_post_qkv=False, dma_slots: int = 4, interleaved_rope=False,
                 symmetric_zero_bias: bool = False, vmem_resident: bool = False,
                 fuse_o_residual_norm: bool = False, group_size: int = 64, num_splits: int | None = None,
                 two_stage_moe: bool = False, moe_workers: int = 4,
