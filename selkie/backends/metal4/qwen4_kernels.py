@@ -55,6 +55,7 @@ class Tape:
         self.batched = False
         self.has_draft = layout.draft
         self.max_len = layout.max_len
+        self.valid_vocab_size = getattr(layout, "valid_vocab_size", getattr(layout.c, "vocab", None))
         self.shortlist_size, self.fifo_cap = layout.shortlist_size, layout.fifo_cap
         self.ids = layout.ids
         self.ops, self.artifacts, self.sizes = [], {}, {}
@@ -765,8 +766,10 @@ def lm_head(t):
     args = [("src", "bfloat", "x"), *w, ("panels", "Qwen4Top2", "lm.panels", True)]
     shape = f"""
     constexpr uint CAP = {cap}, P = {panels}, V = {c.vocab}, PANEL = {LM_PANEL_ROWS};
+    constexpr uint V_VALID = {t.valid_vocab_size};
+    constexpr bool target = {"false" if draft else "true"};
     uint count = {"1u" if repair else "M"};
-    uint length = V;"""
+    uint length = V_VALID;"""
     gather = "uint wr = index;"
     score = "float(bfloat(acc[r]))"
     debug = ""
@@ -778,7 +781,7 @@ def lm_head(t):
             shape += f"""
     constexpr uint S = {t.shortlist_size};
     bool shortlist = (ctrl->ctrl_flags & 1u) != 0;
-    if (shortlist) length = min(V,S+min(ctrl->fifo_len,{t.fifo_cap}u));"""
+    if (shortlist) length = min(V_VALID,S+min(ctrl->fifo_len,{t.fifo_cap}u));"""
             gather = """
         uint wr = shortlist ? uint(index<S ? fixed_ids[index] : fifo[index-S]) : index;"""
             if t.q4("lm_head"):
@@ -795,8 +798,8 @@ def lm_head(t):
         args.append(("debug", "bfloat", "debug_logits", True))
         debug = "if (ctrl->ctrl_flags & 4u) debug[r*V+wr] = bfloat(logit);"
         publish = """
-        ctrl->verify_preds[m] = p.first < int(V) && p.mass>0.f ? p.first : -1;
-        ctrl->verify_probs[m] = p.mass>0.f ? 1.f/p.mass : 0.f;
+        ctrl->verify_preds[m] = !poisoned && p.first < int(V_VALID) && p.mass>0.f ? p.first : -1;
+        ctrl->verify_probs[m] = poisoned ? NAN : (p.mass>0.f ? 1.f/p.mass : 0.f);
         """
         if t.mode == "ar":
             publish += """
@@ -808,12 +811,14 @@ def lm_head(t):
         """
     t.emit(panel_name, (panels, 1, 1), (32, 4, 1), args, shape + f"""
     uint begin = tg.x*PANEL;
-    if (begin>=length) return;
+    // Debug capture retains the physical row stride, including padding.
+    uint scored = target && (ctrl->ctrl_flags & 4u) ? V : length;
+    if (begin>=scored) return;
     threadgroup float values[CAP][PANEL];
     threadgroup int ids[PANEL];
     for (uint i=sg; i<PANEL; i+=4) {{
         uint index = begin+i;
-        if (index>=length) break;
+        if (index>=scored) break;
         {gather}
         float acc[CAP] = {{}};
         {dot}
@@ -829,11 +834,13 @@ def lm_head(t):
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint r=sg; r<count; r+=4) {{
         Qwen4Top2 p = q4_empty();
-        if (begin+lane<length) q4_offer(p,values[r][lane],ids[lane]);
+        bool valid = begin+lane < length;
+        bool bad = valid && (as_type<uint>(values[r][lane]) & 0x7fffffffu) >= 0x7f800000u;
+        if (valid) q4_offer(p,values[r][lane],ids[lane]);
         p = q4_simd_top2(p);
-        float mass = begin+lane<length && (as_type<uint>(values[r][lane])&0x7fffffffu)<0x7f800000u
-                     ? exp(values[r][lane]-p.a) : 0.f;
+        float mass = valid && !bad ? exp(values[r][lane]-p.a) : 0.f;
         p.mass = simd_sum(mass);
+        if (target && simd_any(bad)) p.mass = -1.f;
         if (!lane) panels[r*P+tg.x] = p;
     }}
     """, helpers=_LM_HELPERS)
@@ -842,8 +849,10 @@ def lm_head(t):
     uint m = tg.x, end = (length+PANEL-1)/PANEL;
     if (m>=count) return;
     Qwen4Top2 p = q4_empty();
+    bool poisoned = false;
     for (uint i=li; i<end; i+=256) {{
         Qwen4Top2 q = panels[m*P+i];
+        if (target && q.mass < 0.f) {{ poisoned = true; continue; }}
         if (q.mass==0.f) continue;
         float prev = p.a;
         q4_offer(p,q.a,q.first);
@@ -852,11 +861,13 @@ def lm_head(t):
     }}
     threadgroup Qwen4Top2 partial[8];
     p = q4_simd_top2(p);
+    if (target && simd_any(poisoned)) p.mass = -1.f;
     if (!lane) partial[sg] = p;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg) return;
+    if (target) poisoned = simd_any(lane < 8 && partial[lane].mass < 0.f);
     p = q4_empty();
-    if (lane<8) p = partial[lane];
+    if (lane<8 && !poisoned) p = partial[lane];
     p = q4_simd_top2(p);
     if (!lane) {{
         {publish}
@@ -1643,9 +1654,10 @@ def commits(t):
 def _prediction_guard(t):
     return f"""
         for (uint i=0; i<M; ++i) {{
-            if (uint(ctrl->verify_preds[i]) >= {t.c.vocab}u) {{
+            if (uint(ctrl->verify_preds[i]) >= {t.valid_vocab_size}u) {{
                 ctrl->accepted_len=0;
                 ctrl->bonus_token=-1;
+                ctrl->target_p_top1=NAN;
                 return;
             }}
         }}

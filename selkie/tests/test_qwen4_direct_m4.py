@@ -144,10 +144,10 @@ def test_streaming_uploads(tiny, tmp_path, monkeypatch):
     events = []
     encode, seal = native._encode_tensor, _Buffer.seal
 
-    def record_encode(c, name, value, xp, quantize_lm_head):
+    def record_encode(c, name, value, xp, quantize_lm_head, **kwargs):
         assert xp is np
         events.append(name)
-        return encode(c, name, value, xp, quantize_lm_head)
+        return encode(c, name, value, xp, quantize_lm_head, **kwargs)
 
     def record_seal(buf):
         seal(buf)
@@ -158,12 +158,10 @@ def test_streaming_uploads(tiny, tmp_path, monkeypatch):
     weights = native.load_qwen4_native_weights(tmp_path, ext=_Allocator(), codec=c.codec)
     assert "mlx" not in sys.modules and "torch" not in sys.modules
     # Each completed binding must be sealed before encoding the next tensor.
-    for key, members in (("l0.A_log", ("l0.A_log",)),
-                         ("l0.ab", ("l0.a.weight", "l0.b.weight")),
-                         ("l0.qkvz", ("l0.qkv.weight", "l0.z.weight"))):
-        *pending, last = sorted(events.index(name) for name in members)
-        for pos in pending:
-            assert isinstance(events[pos + 1], str)
+    assert not any(k in events for k in ("l0.a.weight", "l0.b.weight", "l0.qkv.weight", "l0.z.weight"))
+    for key in ("l0.A_log", "l0.ab", "l0.qkvz"):
+        last = events.index(key)
+        assert events.count(key) == 1
         value = weights.target[key]
         for i, buf in enumerate(value if isinstance(value, tuple) else (value,), 1):
             assert events[last + i] is buf

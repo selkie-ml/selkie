@@ -396,7 +396,10 @@ def test_qwen4_rejects_ple_before_binding(tmp_path, evidence):
         adapter = resolve_backend_adapter(backend)
         for options in (dict(ple_layer_ids=[2]), dict(tensor_names=[tensor])):
             verdict = adapter.supports_hf_family(family, "q4_g64", **options)
-            assert not verdict and "PLE" in verdict.missing_ops and "PLE-capable" in verdict.hint
+            if backend == "metal" and "ple_layer_ids" in options:
+                assert verdict and verdict.quant_format == "q4_g64"
+            else:
+                assert not verdict and "PLE" in verdict.missing_ops and "PLE-capable" in verdict.hint
         with pytest.raises(BackendUnavailableError, match="PLE") as err:
             load_hf_model(tmp_path, backend, quant="q4_g64")
         assert ("[2]" if evidence == "config" else tensor) in str(err.value)

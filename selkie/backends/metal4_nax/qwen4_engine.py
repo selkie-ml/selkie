@@ -1212,8 +1212,8 @@ def _use_q4(name, shape, codec, quantize_lm_head, expert_codec=None):
     eff = (expert_codec or codec) if ".experts." in name else codec
     return (eff == "q4_g64" and len(shape) >= 2 and shape[-1] % 64 == 0
             and name != "embed_tokens" and (name != "lm_head" or quantize_lm_head)
-            and "norm" not in name
-            and not name.endswith((".a.weight", ".b.weight", ".router.weight",
+            and ".ple." not in name and "norm" not in name
+            and not name.endswith((".a.weight", ".b.weight", ".ab", ".router.weight",
                                    ".shared_expert_gate.weight", ".block_inject", "_conv.weight")))
 
 

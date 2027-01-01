@@ -200,23 +200,36 @@ def _round_options(bucket_m, profile, grid_overrides, plan_kind):
 
 def _pack_control(rcb):
     """Validate both submission paths against the same packed control fields."""
-    if type(rcb) is not bytes:
-        control = rcb if isinstance(rcb, RoundControlBlock) else RoundControlBlock.unpack(rcb)
-        rcb = control.pack()
-    require(len(rcb) == RCB_SIZE, "RCB must be exactly 256 bytes")
-    vals = _RCB_STRUCT.unpack(rcb)
-    pos, active_m, control_m = vals[0], vals[3], vals[4]
-    ring_cursor, kv_span, flash_splits, flags, max_ctx, rsv0 = vals[7:13]
+    if isinstance(rcb, RoundControlBlock):
+        require(len(rcb.tokens) == len(rcb.anc) == len(rcb.row_pos) == len(rcb.tree_mask) == 8,
+                "RCB vectors require eight rows")
+        data = rcb.pack()
+    else:
+        data = rcb
+    if type(rcb) is RoundControlBlock:
+        # Only the canonical encoder guarantees the field layout and zero padding.
+        pos, active_m, control_m = rcb.pos, rcb.active_M, rcb.bucket_M
+        ring_cursor, kv_span, flash_splits = rcb.ring_cursor, rcb.kv_span, rcb.flash_splits
+        flags, max_ctx, rsv0 = rcb.flags, rcb.max_ctx, rcb._rsv0
+        tokens, anc, padding = rcb.tokens, rcb.anc, ()
+    else:
+        if type(data) is not bytes:
+            data = RoundControlBlock.unpack(data).pack()
+        require(len(data) == RCB_SIZE, "RCB must be exactly 256 bytes")
+        vals = _RCB_STRUCT.unpack(data)
+        pos, active_m, control_m = vals[0], vals[3], vals[4]
+        ring_cursor, kv_span, flash_splits, flags, max_ctx, rsv0 = vals[7:13]
+        tokens, anc, padding = vals[13:21], vals[21:29], vals[45:]
     require(control_m in (1, 4, 8) and 1 <= active_m <= control_m
             and ring_cursor < 1024 and ring_cursor == (pos & 1023)
             and 0 < max_ctx <= (1 << 29) and kv_span <= max_ctx
             and flash_splits <= 1024 and rsv0 == 0 and (flags & ~0x0f) == 0,
             "invalid RCB control fields")
-    require(all(x == RCB_INACTIVE_TOKEN for x in vals[13 + active_m:21])
-            and all(x == RCB_INACTIVE_ANC for x in vals[21 + active_m:29])
-            and not any(vals[45:]),
+    require(all(x == RCB_INACTIVE_TOKEN for x in tokens[active_m:])
+            and all(x == RCB_INACTIVE_ANC for x in anc[active_m:])
+            and not any(padding),
             "invalid inactive RCB lane or padding")
-    return control_m, rcb
+    return control_m, data
 
 
 def _close_single(ext, capsule, compiled):
@@ -389,7 +402,7 @@ class Metal4EpisodeSession:
     def read_slot_range(self, slot_id: int, offset: int, nbytes: int) -> bytes:
         return self.ext.read_slot_range(self._live(), slot_id, offset, nbytes)
 
-    def write_slot_range(self, slot_id: int, offset: int, data: bytes) -> None:
+    def write_slot_range(self, slot_id: int, offset: int, data: bytes | memoryview) -> None:
         self.ext.write_slot_range(self._live(), slot_id, offset, data)
 
     def stats(self) -> dict:

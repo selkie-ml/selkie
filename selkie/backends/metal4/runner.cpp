@@ -5,8 +5,10 @@
 #include <dispatch/dispatch.h>
 #include <algorithm>
 #include <atomic>
+#include <cfenv>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -592,6 +594,7 @@ struct BoundEpisode {
     std::vector<SlotLease> leases;
     std::map<TapeKey, std::vector<BoundSegment>> tapes;
     id<MTLDevice> device;
+    double timestamp_hz = 0.0;
     id<MTL4CommandQueue> q4;
     id<MTL4CommandAllocator> allocators[ringDepth];
     id<MTL4CommandBuffer> cbs[ringDepth];
@@ -611,6 +614,7 @@ struct BoundEpisode {
     std::unordered_map<uint64_t, Receipt> pending;
     uint64_t next_ticket = 0, completed_ticket = 0, aux_ticket = 0;
     uint64_t burst_ticket = 0;
+    int retiring = 0;
     bool collecting = false;
     NSUInteger icb_count = 0;
     bool resident = false, attached = false, wipe_required = false, uncertain = false;
@@ -731,10 +735,24 @@ struct BoundEpisode {
     void fence(id<MTLSharedEvent> ev, uint64_t ticket) {
         uncertain = true;
         @try {
-            BOOL ok;
+            if ([ev signaledValue] >= ticket) {
+                uncertain = false;
+                return;
+            }
+            BOOL ok = NO;
             {
                 GilRelease gil;
-                ok = [ev waitUntilSignaledValue:ticket timeoutMS:5000];
+                auto deadline = Clock::now() + std::chrono::microseconds(150);
+                while (Clock::now() < deadline) {
+                    if (ev.signaledValue >= ticket) {
+                        ok = YES;
+                        break;
+                    }
+#if defined(__aarch64__)
+                    asm volatile("yield" ::: "memory");
+#endif
+                }
+                if (!ok) ok = [ev waitUntilSignaledValue:ticket timeoutMS:5000];
             }
             ensure(ok, "Metal shared event timeout");
             uncertain = false;
@@ -754,6 +772,7 @@ struct BoundEpisode {
     }
 
     void open(PyObject *bindings) {
+        timestamp_hz = [device queryTimestampFrequency];
         const auto &slots = program->slots;
         require(PyDict_Check(bindings) && size_t(PyDict_Size(bindings)) == slots.size(),
                 "expected one binding per slot");
@@ -910,6 +929,13 @@ struct BoundEpisode {
         throw std::invalid_argument("receipt already consumed");
     }
     void retire(uint64_t ticket, bool already_signaled = false) {
+        // Both fence and feedback can drop the GIL. Keep the episode alive
+        // through receipt publication, including the gap after the fence.
+        struct RetireGuard {
+            int &n;
+            explicit RetireGuard(int &counter) : n(counter) { ++n; }
+            ~RetireGuard() { --n; }
+        } guard(retiring);
         if (ticket <= completed_ticket) return;
         if (!already_signaled) fence(event, ticket);
         while (completed_ticket < ticket) {
@@ -930,7 +956,7 @@ struct BoundEpisode {
                 profile_failed = true;
                 NSData *raw = [heaps[i] resolveCounterRange:NSMakeRange(0, 2)];
                 auto *samples = static_cast<const MTL4TimestampHeapEntry *>(raw.bytes);
-                double hz = [device queryTimestampFrequency];
+                double hz = timestamp_hz;
                 ensure(raw.length >= 2*sizeof(*samples) && hz > 0 &&
                        samples[1].timestamp != UINT64_MAX && samples[1].timestamp >= samples[0].timestamp,
                        "invalid Metal timestamp pair");
@@ -1320,7 +1346,7 @@ struct BoundEpisode {
 
         NSData *raw = [window_heap resolveCounterRange:NSMakeRange(0, needed)];
         auto *samples = static_cast<const MTL4TimestampHeapEntry *>(raw.bytes);
-        double hz = [device queryTimestampFrequency];
+        double hz = timestamp_hz;
         ensure(raw != nil && raw.length >= needed * sizeof(*samples) && hz > 0 &&
                samples[0].timestamp != UINT64_MAX && samples[1].timestamp != UINT64_MAX &&
                samples[1].timestamp >= samples[0].timestamp,
@@ -1692,12 +1718,7 @@ PyObject *is_quarantined(PyObject *args, PyObject *kw) {
     if (!parse(args, kw, "", {})) return nullptr;
     return PyBool_FromLong(g_quarantined.load());
 }
-PyObject *alloc_weight_buffer(PyObject *args, PyObject *kw) {
-    PyObject *size;
-    if (!parse(args, kw, "O", {"nbytes"}, &size)) return nullptr;
-    healthy();
-    auto device = MTLCreateSystemDefaultDevice();
-    auto nbytes = number(size);
+PyObject *newWeightBuffer(id<MTLDevice> device, NSUInteger nbytes) {
     require(nbytes && nbytes <= device.maxBufferLength, "invalid WeightBuffer size");
     auto lease = alloc_owned_slot(device, 0, 0, nbytes, 1, true);
     auto *data = static_cast<char *>(lease.buffer.contents);
@@ -1709,6 +1730,179 @@ PyObject *alloc_weight_buffer(PyObject *args, PyObject *kw) {
     w->writable_exports = 0;
     w->sealed = false;
     return reinterpret_cast<PyObject *>(w);
+}
+PyObject *alloc_weight_buffer(PyObject *args, PyObject *kw) {
+    PyObject *size;
+    if (!parse(args, kw, "O", {"nbytes"}, &size)) return nullptr;
+    healthy();
+    return newWeightBuffer(MTLCreateSystemDefaultDevice(), number(size));
+}
+
+namespace q4 {
+// Use memcpy for unaligned buffer exports and bit reinterpretation.
+inline float bf16(const char *src) {
+    uint16_t raw;
+    memcpy(&raw, src, sizeof(raw));
+    uint32_t bits = uint32_t(raw) << 16;
+    float x;
+    memcpy(&x, &bits, sizeof(x));
+    return x;
+}
+inline float neighbor(float x, bool upward) {
+    __fp16 h = x;
+    uint16_t bits;
+    memcpy(&bits, &h, sizeof(bits));
+    if (!x) bits = upward ? 1 : 0x8001;
+    else if (std::isfinite(x) || (x < 0) == upward)
+        bits += (x > 0) == upward ? 1 : -1;
+    memcpy(&h, &bits, sizeof(h));
+    return h;
+}
+inline uint32_t code(float x, float b, float s) {
+    return uint32_t(std::clamp(std::nearbyintf((x-b)/s), 0.f, 15.f));
+}
+
+// Mirror pack._recover_half_grid. Each candidate code constrains the scale
+// to an interval that rounds to the input in FP32. Accept only exact replay.
+void recover(const char *src, uint32_t *words, __fp16 &scale, __fp16 &bias) {
+    float x[64], high = -INFINITY;
+    for (int i = 0; i < 64; ++i) {
+        x[i] = bf16(src + 2*i);
+        high = std::max(high, x[i]);
+    }
+    for (float b : {float(bias), neighbor(bias, false)}) {
+        for (int end = 15; end > 0; --end) {
+            float step = (high-b)/end;
+            if (!(step > 0 && std::isfinite(step))) continue;
+            uint32_t q[64];
+            double lo = 0, hi = INFINITY;
+            for (int i = 0; i < 64; ++i) {
+                q[i] = code(x[i], b, step);
+                if (!q[i]) continue;
+                float a = std::fabs(x[i]);
+                double radius = (std::nextafterf(a, INFINITY)-a)*0.5;
+                double delta = double(x[i])-b;
+                lo = std::max(lo, (delta-radius)/q[i]);
+                hi = std::min(hi, (delta+radius)/q[i]);
+            }
+            float mid = static_cast<__fp16>((lo+hi)*0.5);
+            float found = 0;
+            for (float s : {mid, neighbor(mid, false), neighbor(mid, true)}) {
+                if (!(s > 0 && std::isfinite(s))) continue;
+                int i = 0;
+                while (i < 64 && q[i]*s+b == x[i]) ++i;
+                if (i == 64) found = s;  // Last matching neighbor wins.
+            }
+            if (!found) continue;
+            scale = found;
+            bias = b;
+            std::fill_n(words, 8, 0u);
+            for (int i = 0; i < 64; ++i) words[i/8] |= q[i] << (4*(i%8));
+            return;
+        }
+    }
+}
+
+enum Status { Ok, Recover, Nonfinite, Overflow };
+Status encode(const char *src, uint32_t *words, __fp16 &scale, __fp16 &bias) {
+    float x[64], low = INFINITY, high = -INFINITY;
+    bool finite = true;
+    for (int i = 0; i < 64; ++i) {
+        x[i] = bf16(src + 2*i);
+        finite &= std::isfinite(x[i]);
+        low = std::min(low, x[i]);
+        high = std::max(high, x[i]);
+    }
+    if (!finite) return Nonfinite;
+    if (low == 0.f) {
+        // Preserve the sign of a negative zero minimum in a mixed-zero group.
+        for (float v : x) if (v == 0.f && std::signbit(v)) low = v;
+    }
+    scale = (high-low)/15.f;
+    bias = low;
+    if (scale == 0 && high > low) scale = 0x1p-24f;
+    float s = scale, b = bias;
+    if (!std::isfinite(s) || !std::isfinite(b)) return Overflow;
+    if (!s) {
+        std::fill_n(words, 8, 0u);
+        return Ok;
+    }
+    for (int j = 0; j < 8; ++j) {
+        uint32_t word = 0;
+        for (int k = 0; k < 8; ++k) word |= code(x[8*j+k], b, s) << (4*k);
+        words[j] = word;
+    }
+    if (s <= std::fabs(b)*0x1p-10f) {
+        for (int i = 0; i < 64; ++i)
+            if (((words[i/8] >> (4*(i%8))) & 15)*s+b != x[i]) return Recover;
+    }
+    return Ok;
+}
+struct Nearest {
+    int saved = std::fegetround();
+    Nearest() { if (saved != FE_TONEAREST) std::fesetround(FE_TONEAREST); }
+    ~Nearest() { if (saved != FE_TONEAREST) std::fesetround(saved); }
+};
+} // namespace q4
+
+PyObject *pack_q4_g64_bf16_weights(PyObject *args, PyObject *kw) {
+    PyObject *input;
+    if (!parse(args, kw, "O", {"bf16_buf"}, &input)) return nullptr;
+    healthy();
+    Py_buffer view{};
+    if (PyObject_GetBuffer(input, &view, PyBUF_FORMAT | PyBUF_C_CONTIGUOUS) != 0) return nullptr;
+    struct Release { Py_buffer *v; ~Release() { PyBuffer_Release(v); } } guard{&view};
+    const char *fmt = view.format;
+    if (fmt && (*fmt == '@' || *fmt == '=' || *fmt == '<')) ++fmt;
+    require(fmt && !strcmp(fmt, "H") && view.itemsize == 2 && view.len > 0 && view.len % 128 == 0,
+            "expected a contiguous uint16 buffer of whole BF16 groups of 64");
+    const size_t groups = size_t(view.len)/128;
+    auto device = MTLCreateSystemDefaultDevice();
+    OwnedPy result(PyTuple_New(3), Py_DecRef);
+    if (!result) return nullptr;
+    WeightBuffer *buffers[3];
+    for (int i = 0; i < 3; ++i) {
+        auto *obj = newWeightBuffer(device, groups*(i ? 2 : 32));
+        if (!obj) return nullptr;
+        PyTuple_SET_ITEM(result.get(), i, obj);
+        buffers[i] = reinterpret_cast<WeightBuffer *>(obj);
+    }
+    auto *words = reinterpret_cast<uint32_t *>(buffers[0]->backing->data);
+    auto *scales = reinterpret_cast<__fp16 *>(buffers[1]->backing->data);
+    auto *biases = reinterpret_cast<__fp16 *>(buffers[2]->backing->data);
+    auto *src = static_cast<const char *>(view.buf);
+    {
+        GilRelease gil;
+        // Group-aligned chunks own disjoint bitmap words. No allocation,
+        // Python calls or exceptions inside the dispatch block.
+        std::vector<uint64_t> pending((groups+63)/64);
+        auto *retry = pending.data();
+        std::atomic<int> error{q4::Ok};
+        auto *status = &error;
+        dispatch_apply((groups+255)/256, DISPATCH_APPLY_AUTO, ^(size_t chunk) {
+            q4::Nearest rounding;
+            size_t stop = std::min(groups, (chunk+1)*256);
+            for (size_t g = chunk*256; g < stop; ++g) {
+                auto rc = q4::encode(src+128*g, words+8*g, scales[g], biases[g]);
+                if (rc == q4::Recover) retry[g/64] |= uint64_t(1) << (g%64);
+                else if (rc != q4::Ok) {
+                    status->store(rc);
+                    return;
+                }
+            }
+        });
+        require(error.load() != q4::Nonfinite, "nonfinite Q4 weights");
+        require(error.load() != q4::Overflow, "Q4 parameter overflow");
+        q4::Nearest rounding;
+        for (size_t i = 0; i < pending.size(); ++i) {
+            for (auto mask = retry[i]; mask; mask &= mask-1) {
+                size_t g = 64*i + __builtin_ctzll(mask);
+                q4::recover(src+128*g, words+8*g, scales[g], biases[g]);
+            }
+        }
+    }
+    for (auto *w : buffers) w->sealed = true;  // Never exported while writable.
+    return result.release();
 }
 PyObject *seal_weight_buffer(PyObject *args, PyObject *kw) {
     PyObject *obj;
@@ -1945,7 +2139,8 @@ PyObject *close_episode(PyObject *args, PyObject *kw) {
     PyObject *cap;
     if (!parse(args, kw, "O", {"episode_capsule"}, &cap)) return nullptr;
     auto &s = session(cap);
-    ensure(!s.bound || (!s.bound->burst_ticket && (!s.bound->uncertain || g_quarantined.load())), "episode busy");
+    ensure(!s.bound || (!s.bound->burst_ticket && !s.bound->retiring &&
+                        (!s.bound->uncertain || g_quarantined.load())), "episode busy");
     s.close();
     return s.receipt.dict();
 }
@@ -1960,6 +2155,7 @@ PyMethodDef methods[] = {
     {"wait", (PyCFunction)(void(*)(void))entry<wait_ticket>, METH_VARARGS | METH_KEYWORDS, nullptr},
     METHOD(episode_stats), METHOD(read_output), METHOD(read_slot_bytes), METHOD(write_slot_bytes),
     METHOD(read_slot_range), METHOD(write_slot_range), METHOD(alloc_weight_buffer), METHOD(seal_weight_buffer),
+    METHOD(pack_q4_g64_bf16_weights),
     METHOD(_verify_slot_for_test), METHOD(close_episode), {nullptr, nullptr, 0, nullptr}
 };
 #undef METHOD
