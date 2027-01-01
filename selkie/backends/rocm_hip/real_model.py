@@ -8,7 +8,7 @@ import mmap
 import os
 import struct
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 
@@ -29,10 +29,37 @@ except ModuleNotFoundError as error:
         raise
     Q4LaunchV1 = None
 
+try:
+    from ...lower.w71c_binding import (
+        W71BindingConfig, bind_dense_q4_launch, bind_flash_decode_launch,
+        bind_moe_grouped_launch, resolve_cu_count, verify_bf16_pack_finite_endpoints,
+    )
+except ModuleNotFoundError as error:
+    if error.name not in ("selkie.lower.w71c_binding", "selkie.lower.launch_geometry",
+                          "selkie.representation_contracts"):
+        raise
+    W71BindingConfig = None
+
 ROOT = Path("/home/hotaisle/hf_models")
 HBM_GBS = 4524.866499920121
 STEPS, WARMUP = 64, 20
 CHECKS = (0, 1, 2, 4)
+
+
+def resolve_models_root(models_root=None, *, model_folder: str | None = None) -> Path:
+    if models_root is not None:
+        return Path(models_root)
+    configured = os.getenv("SELKIE_HF_MODELS_ROOT") or os.getenv("HF_MODELS_ROOT")
+    if configured:
+        return Path(configured)
+    local = Path("/var/tmp/hf_models")
+    if local.is_dir():
+        if model_folder is not None:
+            if (local / model_folder).is_dir():
+                return local
+        elif any(local.iterdir()):
+            return local
+    return ROOT
 
 
 @dataclass(frozen=True)
@@ -361,6 +388,8 @@ class Matrix:
     meta: int | None
     n: int
     k: int
+    finite_certified: bool = False
+    finite_max_endpoint: float | None = None
 
 
 class Weights:
@@ -369,6 +398,11 @@ class Weights:
     def __init__(self, driver, alloc, reader, shape, codec, variant, receipt, *, lm_head_bf16=False):
         self.shape, self.variant = shape, variant
         self.q4 = codec == "q4_g64"
+        certify = self.q4 and W71BindingConfig is not None
+        if certify:
+            summary = receipt["q4_finite_cert"] = dict(
+                certified=True, matrices=0, certified_matrices=0, group_count=0,
+                max_endpoint_magnitude=0., failures=[])
         c = shape
         q, kv = c.heads * c.hd, c.kv * c.hd
 
@@ -393,6 +427,7 @@ class Weights:
             staging = temp(2 * c.d * largest) if self.q4 else None
 
             def matrix(name, n, k, count=1):
+                finite, peak = certify, 0.
                 size = n * k
                 stride = size // 2 if self.q4 else 2 * size
                 data = alloc(count * stride)
@@ -405,6 +440,11 @@ class Weights:
                              for i in range(first, min(count, first + chunk))]
                     try:
                         for i, arr in enumerate(views, first):
+                            if certify:
+                                proof = verify_bf16_pack_finite_endpoints(arr)
+                                finite &= proof.certified
+                                peak = max(peak, proof.max_endpoint_magnitude)
+                                summary["group_count"] += proof.group_count
                             dest = data + i * stride
                             driver.call(
                                 "hipMemcpyAsync", staging or dest, arr.ctypes.data,
@@ -418,7 +458,16 @@ class Weights:
                                 )
                     finally:
                         driver.sync()
-                return Matrix(data, meta, n, k)
+                if certify:
+                    summary["matrices"] += 1
+                    summary["certified_matrices"] += int(finite)
+                    if not finite:
+                        summary["certified"] = False
+                        summary["failures"].append(name)
+                    if summary["max_endpoint_magnitude"] is not None:
+                        summary["max_endpoint_magnitude"] = (
+                            max(summary["max_endpoint_magnitude"], peak) if math.isfinite(peak) else None)
+                return Matrix(data, meta, n, k, finite, peak if certify and math.isfinite(peak) else None)
 
             if self.q4 and lm_head_bf16:
                 self.head = Matrix(raw("lm_head", c.vocab, c.d), None, c.vocab, c.d)
@@ -470,7 +519,8 @@ def q4_decode_unsplit_blocks(m, n):
 
 def build_q4_launch(op, kernel, m, n, k, *, variant, model_dim, m4_splits=None,
                     experts=0, expert_projection=False, split_moe_o=False,
-                    m4_mode=None, m4_stream=None, top=1, bindings_digest=None):
+                    m4_mode=None, m4_stream=None, top=1, bindings_digest=None,
+                    cu_count=MI300X_CUS, unified_split_k=False):
     """Resolve the incumbent dispatch before creating its canonical launch receipt."""
     split, hint = 1, 0
     grouped = kernel == "moe_bf16_grouped"
@@ -478,10 +528,10 @@ def build_q4_launch(op, kernel, m, n, k, *, variant, model_dim, m4_splits=None,
         if (kernel == "q4_g64_gemv_bf16" and m == 4 and m4_splits in (2, 4)
                 and n <= 4096 and k >= 4096 and k % (64*m4_splits) == 0):
             kernel, split = "q4_g64_gemv_m4_split", m4_splits
-        # Only the attention output may split on MoE models. Disable for Wave 66A rounding.
+        # Decide the split before hashing the launch and allocating its scratch.
         elif (kernel == "q4_g64_mfma_gemm" and 16 <= m <= 64 and k % 256 == 0
-              and (not experts or (split_moe_o and op.endswith(".o")))
-              and q4_decode_unsplit_blocks(m, n) < MI300X_CUS):
+              and (unified_split_k or not experts or (split_moe_o and op.endswith(".o")))
+              and q4_decode_unsplit_blocks(m, n) < cu_count):
             kernel = "q4_g64_mfma_split"
             split = 8 if k >= 8192 and k % 512 == 0 else 4
             hint = 32 if m <= 16 else 6432
@@ -512,9 +562,11 @@ def build_q4_launch(op, kernel, m, n, k, *, variant, model_dim, m4_splits=None,
             bn = 4 if (not kernel.endswith("_dual") and k >= 8192 and n % 4 == 0) else (2 if n % 2 == 0 else 1)
         else:
             bn = 1
+    workspace_bytes = (moe_group_workspace_bytes(m * top, experts) if grouped
+                       else 4 * m * n * split if split > 1 else 0)
     fields = dict(
         op=op, kernel_key=kernel, m=m, n=n, k=k, bm=bm, bn=bn, bk=bk,
-        tile_hint=hint, split_k=split, workspace_bytes=4*m*n*split if split > 1 else 0,
+        tile_hint=hint, split_k=split, workspace_bytes=workspace_bytes,
         weight_layout="interleaved_fp16", quant_codec="q4_g64",
         expert_count=experts if expert_projection else 0, grouped=grouped)
     if Q4LaunchV1 is None:
@@ -537,11 +589,29 @@ if Q4LaunchV1 is None:  # Frozen Wave 66 archive
 class Session:
     """A fixed batch and cache capacity. Decode reads the current position from device RAM."""
 
-    def __init__(self, driver, alloc, weights, batch, prefix, capacity=None, *, split_moe_o=True):
+    def __init__(self, driver, alloc, weights, batch, prefix, capacity=None, *, split_moe_o=True,
+                 w71_config: W71BindingConfig | None = None, w71_binding: bool | None = None,
+                 capabilities: frozenset[str] | None = None, trace_routes: bool | None = None):
         self.driver = driver
         self._alloc = alloc
         self.w = weights
         c = weights.shape
+        self.trace_routes = bool(c.experts) if trace_routes is None else trace_routes
+        self.routes = None
+        self.w71_config = None
+        if W71BindingConfig:
+            cfg = w71_config or W71BindingConfig()
+            enabled = (cfg.enabled or os.getenv("SELKIE_W71_BINDING") == "1"
+                       if w71_binding is None else w71_binding)
+            self.w71_config = replace(cfg, enabled=enabled)
+        self.w71_binding = bool(self.w71_config and self.w71_config.enabled)
+        self.cu_count = (resolve_cu_count(driver) if (W71BindingConfig and self.w71_binding)
+                         else MI300X_CUS)
+        if capabilities is None and self.w71_binding:
+            query = getattr(driver, "w71b_capabilities", None)
+            capabilities = query() if callable(query) else query
+        self.capabilities = (frozenset(capabilities or ())
+                             if self.w71_binding and weights.variant == 2 else frozenset())
         self.batch, self.prefix = batch, prefix
         self.capacity = prefix + WARMUP + STEPS if capacity is None else capacity
         if batch < 1 or prefix < 1 or self.capacity < prefix:
@@ -581,7 +651,18 @@ class Session:
         self.x, self.norm, self.mid = (alloc(2 * rows * c.d) for _ in range(3))
         self.q, self.attn = alloc(2 * rows * q), alloc(2 * rows * q)
         self.k, self.v = alloc(2 * rows * kv), alloc(2 * rows * kv)
-        self.split_tmp = alloc(4 * batch * c.heads * self.splits * 132) if self.splits > 1 else None
+        self.attn_binding = None
+        # Legacy sweeps allow arbitrary split counts outside the gfx942 contract.
+        if self.w71_config and (self.w71_binding or not self.splits & (self.splits - 1)):
+            self.attn_binding = bind_flash_decode_launch(
+                "decode.attn", batch=batch, heads=c.heads, kv_heads=c.kv, head_dim=c.hd,
+                prefix=prefix, capacity=self.capacity, experts=c.experts, cu_count=self.cu_count,
+                variant=weights.variant, default_splits=self.splits, default_gqa_heads=self.gqa_heads,
+                config=self.w71_config, capabilities=self.capabilities)
+            self.gqa_heads, self.splits = self.attn_binding.gqa_heads, self.attn_binding.split_kv
+        split_bytes = (self.attn_binding.workspace_bytes if self.attn_binding
+                       else 4 * batch * c.heads * self.splits * 132)
+        self.split_tmp = alloc(split_bytes) if self.splits > 1 else None
         self.split_moe_o = split_moe_o
         self.m4_splits = None
         self.m4_mode = None
@@ -623,20 +704,22 @@ class Session:
         if c.experts:
             if weights.variant == 2:
                 self.router_logits = alloc(4 * rows * c.experts)
-                if weights.q4 and rows >= 16:
-                    self.moe_work_bytes = moe_group_workspace_bytes(rows * c.top, c.experts)
-                    self.moe_work = alloc(self.moe_work_bytes)
             self.ids, self.probs = (alloc(4 * rows * c.top) for _ in range(2))
             self.active = alloc(2 * rows * c.top * c.f)
             self.partial = alloc(4 * rows * c.top * c.d)
-            self.routes = alloc(4 * c.layers * self.capacity * batch * c.top)
+            if self.trace_routes:
+                self.routes = alloc(4 * c.layers * self.capacity * batch * c.top)
         else:
             self.gate, self.up = (alloc(2 * rows * c.f) for _ in range(2))
         self._planned_variant = weights.variant
         self.residency_plan, self._dispatch = self._plan_residency()
+        self.moe_work_bytes = max((q.workspace_bytes for q in self.q4_launches.values()
+                                   if q.grouped), default=0)
+        if self.moe_work_bytes:
+            self.moe_work = alloc(self.moe_work_bytes)
         self.q4_partial_bytes = max((launch.workspace_bytes for launch in self.q4_launches.values() if launch.split_k > 1), default=0)
         # Preserve the eight-way MoE output scratch capacity for split decode.
-        if c.experts and batch >= 16 and self.q4_partial_bytes:
+        if not self.w71_binding and c.experts and batch >= 16 and self.q4_partial_bytes:
             self.q4_partial_bytes = max(self.q4_partial_bytes, 4 * 8 * batch * c.d)
         self.q4_partial = alloc(self.q4_partial_bytes) if self.q4_partial_bytes else None
         self.expanded_bytes = self.residency_plan.workspace_bytes
@@ -647,6 +730,128 @@ class Session:
 
     def op(self, name, ptrs, dims, floats=()):
         self.driver.launch(name, ptrs, dims, floats, self.w.variant)
+
+    def _bind_projections(self, matrices):
+        c = self.w.shape
+        dense, moe, geometries, operands = {}, {}, {}, {}
+        if self.attn_binding:
+            geometries[self.attn_binding.op] = self.attn_binding.geometry
+        for key, q in self.q4_launches.items():
+            scope, _, name = key.rpartition(".")
+            # One native dispatch reads all members of each fused projection.
+            members = (name,)
+            if q.expert_count:
+                members = ("gate", "up", "down")
+            elif q.kernel_key.endswith("_qkv"):
+                members = ("q", "k", "v")
+            elif q.kernel_key.endswith("_dual"):
+                members = ("gate", "up")
+            group = tuple(matrices[f"{scope}.{part}"] for part in members)
+            operands[key] = group
+            if self.w71_config:
+                finite = all(mat.finite_certified for mat in group)
+                options = dict(cu_count=self.cu_count, config=self.w71_config,
+                               capabilities=self.capabilities, finite_certified=finite)
+                if q.expert_count:
+                    bound = moe[key] = bind_moe_grouped_launch(
+                        key, q, batch=q.m // c.top, experts=c.experts, top=c.top,
+                        d_model=c.d, f_dim=c.f, **options)
+                else:
+                    extra_n = sum(mat.n for mat in group[1:]) if q.kernel_key.endswith("_qkv") else 0
+                    bound = dense[key] = bind_dense_q4_launch(
+                        key, q, batch=q.m, extra_n=extra_n, **options)
+                geometries[key] = bound.geometry
+        self._planned_operands = MappingProxyType(operands)
+        self.q4_bindings = MappingProxyType(dense)
+        self.moe_bindings = MappingProxyType(moe)
+        self.launch_geometries = MappingProxyType(geometries)
+
+    def _projection(self, key, ptrs, dims, *, operands=None):
+        if self.w.variant != self._planned_variant:
+            raise ValueError("projection variant changed since residency planning")
+        planned = self._planned_operands.get(key)
+        if operands is not None:
+            if planned is None or len(operands) != len(planned):
+                raise ValueError("projection operands absent from residency plan")
+            for actual, expected in zip(operands, planned, strict=True):
+                if (actual.data != expected.data or actual.meta != expected.meta
+                        or actual.n != expected.n or actual.k != expected.k
+                        or actual.finite_certified != expected.finite_certified):
+                    raise ValueError("projection operands changed since residency planning")
+        launch = self.q4_launches[key]
+        if any(type(d) is not int or not 0 <= d < 2**31 for d in dims):
+            raise ValueError("invalid projection dimensions")
+        if launch.kernel_key.endswith("_qkv"):
+            if len(ptrs) != 10 or not all(ptrs) or len(dims) != 4:
+                raise ValueError("invalid fused QKV arguments")
+        elif launch.kernel_key.endswith("_dual"):
+            if (len(ptrs) != 8 or not all(ptrs[i] for i in (0, 1, 2, 4, 5, 7))
+                    or ptrs[3] is not None or ptrs[6] is not None or len(dims) != 5):
+                raise ValueError("invalid dual Q4 arguments")
+        elif launch.kernel_key in ("q4_g64_gemv_bf16", "q4_g64_gemv_m4_split", "q4_g64_2col"):
+            split = launch.split_k > 1
+            if (len(ptrs) != 6 + split or not all(ptrs[i] for i in (0, 1, 2, 4))
+                    or ptrs[3] is not None or (split and not ptrs[6]) or len(dims) != 6 + split):
+                raise ValueError("invalid Q4 GEMV arguments")
+        binding = self.q4_bindings.get(key) or self.moe_bindings.get(key)
+        if binding is None:
+            self.op(launch.kernel_key, ptrs, dims)
+            return
+        # Optional parent-launch controls follow the eight legacy dimension words.
+        parallel = key in self.moe_bindings and binding.group_build_kernel == "moe_group_build_warp_lds"
+        if binding.finite_dequant_active or parallel:
+            dims = [*dims, *([0] * (8 - len(dims))), int(binding.finite_dequant_active), int(parallel)]
+        self.op(binding.dispatch_kernel, ptrs, dims)
+
+    def geometry_receipt(self) -> dict:
+        summaries = {}
+        for key, geom in sorted(self.launch_geometries.items()):
+            row = summaries[key] = dict(geom.to_dict(), digest=geom.canonical_digest())
+            bound = self.q4_bindings.get(key) or self.moe_bindings.get(key)
+            if bound:
+                row.update(dispatch_kernel=bound.dispatch_kernel, dispatch_flags=sorted(bound.dispatch_flags),
+                           workspace_bytes=bound.workspace_bytes, finite_dequant_active=bound.finite_dequant_active)
+                if key in self.moe_bindings:
+                    row.update(router_kernel=bound.router_kernel, group_build_kernel=bound.group_build_kernel,
+                               fusion=bound.fusion.to_dict())
+            else:
+                attn = self.attn_binding
+                row.update(attn_kernel=attn.attn_kernel, reduce_kernel=attn.reduce_kernel,
+                           dispatch_kernel=attn.dispatch_kernel, dispatch_flags=attn.dispatch_flags,
+                           gqa_heads=attn.gqa_heads, workspace_bytes=attn.workspace_bytes)
+        return dict(enabled=self.w71_binding, cu_count=self.cu_count, capabilities=sorted(self.capabilities),
+                    geometries=summaries, geometry_digest=digest_json(summaries) if summaries else None)
+
+    def route_trace_summary(self, start=None, steps=None) -> dict:
+        if self.routes is None or not self.trace_routes:
+            raise ValueError("route tracing disabled")
+        start = self.prefix if start is None else start
+        if steps is None:
+            end = self.capacity
+            if hasattr(self.driver, "download"):
+                try:
+                    pos = self.integer(self.pos)
+                    if self.prefix < pos <= self.capacity:
+                        end = pos
+                except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
+                    pass
+            steps = end - start
+        if start < self.prefix or steps < 1 or start + steps > self.capacity:
+            raise ValueError("invalid decode trace window")
+        c = self.w.shape
+        shape = (c.layers, self.capacity, self.batch * c.top)
+        ids = self.driver.download(self.routes, shape, np.int32)[:, start:start + steps]
+        if W71BindingConfig is None:
+            # Older archives include only the traffic measurement.
+            if ids.min() < 0 or ids.max() >= c.experts:
+                raise RuntimeError("invalid expert trace")
+            unique = 1 + np.count_nonzero(np.diff(np.sort(ids, axis=-1), axis=-1), axis=-1)
+            expert_bytes = 3 * c.d * c.f * (9 / 16 if self.w.q4 else 2)
+            return dict(compulsory_moe_bytes_per_step=float(unique.mean()) * c.layers * expert_bytes)
+        from .w71c_cert import summarize_moe_route_trace
+        return summarize_moe_route_trace(
+            ids, experts=c.experts, layers=c.layers, d_model=c.d, f_dim=c.f, q4=self.w.q4,
+            batch=self.batch, top=c.top).to_dict()
 
     def _use_q4_mfma(self, rows, *, prefill=False):
         # Match solo prefill, including its padded four-token prompt. MFMA
@@ -664,13 +869,15 @@ class Session:
 
     def _plan_residency(self):
         """Inventory the two fixed passes. All generic projections share one stream."""
-        uses, candidates, keys, launches = [], {}, {}, {}
+        uses, candidates, keys, launches, matrices = [], {}, {}, {}, {}
 
         def describe(key, kernel, m, matrix, expert=False):
+            matrices[key] = matrix
             launches[key] = build_q4_launch(
                 key, kernel, m, matrix.n, matrix.k, variant=self.w.variant,
                 model_dim=self.w.shape.d, m4_splits=self.m4_splits,
                 experts=self.w.shape.experts, expert_projection=expert, split_moe_o=self.split_moe_o,
+                cu_count=self.cu_count, unified_split_k=self.w71_binding and self.w71_config.use_unified_split_k,
                 m4_mode=self.m4_mode, m4_stream=self.m4_stream, top=self.w.shape.top if expert else 1)
             return launches[key].kernel_key
 
@@ -716,7 +923,7 @@ class Session:
                     for name in ("q", "k", "v", "o"):
                         add(phase, f"{i}.{name}", layer[name], m, qkv if name != "o" else None)
                     if self.w.shape.experts:
-                        grouped = self.moe_work is not None and m >= 16
+                        grouped = self.w.variant == 2 and m >= 16
                         for name in ("gate", "up", "down"):
                             describe(f"{phase}.{i}.{name}",
                                      "moe_bf16_grouped" if grouped else "moe_bf16_decode",
@@ -736,7 +943,8 @@ class Session:
                     name, choice.kernel_key, old.m, old.n, old.k,
                     variant=self.w.variant, model_dim=self.w.shape.d)
         self.q4_launches = MappingProxyType(launches)
-        return plan, MappingProxyType({key: (selected[name], launches[name])
+        self._bind_projections(matrices)
+        return plan, MappingProxyType({key: (selected[name], launches[name], name)
                                        for key, name in keys.items()})
 
     def linear(self, x, matrix, y, rows, residual=None, logits=False, *, prefill=False):
@@ -749,7 +957,7 @@ class Session:
             entry = self._dispatch.get((prefill and not logits, id(matrix), rows, n, k, logits))
             if entry is None:
                 raise ValueError("Q4 projection or shape absent from residency plan")
-            choice, launch = entry
+            choice, launch, key = entry
             expand = choice.mode == "transient_expanded"
         dims = [rows, n, k, 1, *flags]
         if meta and not expand:
@@ -764,7 +972,7 @@ class Session:
                 dims.append(launch.split_k)
             if Q4LaunchV1 is not None and launch.kernel_key in ("q4_g64_mfma_gemm", "q4_g64_mfma_split"):
                 validate_q4_arguments(launch, ptrs, dims, workspace_bytes=self.q4_partial_bytes)
-            self.op(launch.kernel_key, ptrs, dims)
+            self._projection(key, ptrs, dims, operands=(matrix,))
         else:
             if meta:
                 if (not expand or not self.expanded or self.expanded_bytes < 2 * n * k
@@ -829,10 +1037,11 @@ class Session:
                 self.linear(self.norm, k, self.k, m, prefill=prefill)
                 self.linear(self.norm, v, self.v, m, prefill=prefill)
             elif self.w.q4:
-                self.op(
-                    self.q4_launches[scope+"q"].kernel_key,
+                self._projection(
+                    scope+"q",
                     [self.norm, q.data, q.meta, k.data, k.meta, v.data, v.meta, self.q, self.k, self.v],
                     [m, q.n, k.n, c.d],
+                    operands=(q, k, v),
                 )
             else:
                 self.op(
@@ -850,25 +1059,39 @@ class Session:
                 attn_dims,
                 [c.theta, c.eps],
             )
-            self.op(
-                "hip_loop_attention" if loop else
-                "gqa_prefill_attn_bf16" if self.w.variant == 2 and prefill and t >= 64
-                else "gqa_decode_attn_bf16",
-                [self.q, kc, vc, self.attn, pos, None if prefill else self.split_tmp],
-                [*attn_dims, 1 if prefill else self.splits],
-            )
+            attention = "gqa_decode_attn_bf16"
+            dims = [*attn_dims, 1 if prefill else self.splits]
+            if loop:
+                attention = "hip_loop_attention"
+                if ("hip_loop_attention_w71b" in self.capabilities and
+                        self.attn_binding.dispatch_kernel == "gqa_decode_attn_w71b_bf16"):
+                    attention = "hip_loop_attention_w71b"
+                    dims.append(self.attn_binding.dispatch_flags)
+            elif prefill:
+                if self.w.variant == 2 and t >= 64:
+                    attention = "gqa_prefill_attn_bf16"
+            elif self.w71_binding:
+                attention = self.attn_binding.dispatch_kernel
+                fast = self.attn_binding.reduce_kernel == "attn_reduce_fast"
+                v2h4_active = b == 16 and self.gqa_heads == 4 and "gqa_v2h4_s8" in self.capabilities
+                if attention == "gqa_decode_attn_w71b_bf16":
+                    dims.append(self.attn_binding.dispatch_flags)
+                elif fast or v2h4_active:
+                    dims.extend((self.gqa_heads, int(fast)))
+            self.op(attention, [self.q, kc, vc, self.attn, pos, None if prefill else self.split_tmp], dims)
             self.linear(self.attn, layer["o"], self.mid, m, self.x, prefill=prefill)
             self.op("rmsnorm_bf16", [self.mid, layer["post"], self.norm, None], [m, c.d, 0, 0, 0], [c.eps])
             gate, up, down = layer["gate"], layer["up"], layer["down"]
             if c.experts:
+                moe = self.moe_bindings.get(scope+"gate")
                 self.op(
-                    "moe_router_topk",
+                    moe.router_kernel if moe else "moe_router_topk",
                     [
                         self.norm,
                         layer["router"],
                         self.ids,
                         self.probs,
-                        None if prefill or loop else self.routes,
+                        None if prefill or loop or not self.trace_routes else self.routes,
                         pos,
                         self.router_logits,
                     ],
@@ -897,16 +1120,17 @@ class Session:
                     if Q4LaunchV1 is not None:
                         validate_q4_arguments(launch, moe_ptrs, moe_dims, workspace_bytes=self.moe_work_bytes,
                                               op=scope+"gate", variant=self.w.variant, batch=m, top=c.top)
-                    self.op(launch.kernel_key, moe_ptrs, moe_dims)
+                if self.w.q4:
+                    self._projection(scope+"gate", moe_ptrs, moe_dims, operands=(gate, up, down))
                 else:
-                    kernel = self.q4_launches[scope+"gate"].kernel_key if self.w.q4 else "moe_bf16_decode"
-                    self.op(kernel, moe_ptrs, moe_dims)
+                    self.op("moe_bf16_decode", moe_ptrs, moe_dims)
             else:
                 if self.w.q4 and self.q4_launches[scope+"gate"].kernel_key.endswith("_dual"):
-                    self.op(
-                        self.q4_launches[scope+"gate"].kernel_key,
+                    self._projection(
+                        scope+"gate",
                         [self.norm, gate.data, gate.meta, None, up.data, up.meta, None, self.gate],
                         [m, c.f, c.d, 1, 1],
+                        operands=(gate, up),
                     )
                 elif not prefill and not self.w.q4:
                     self.op(
@@ -970,21 +1194,17 @@ class Session:
                 logits[step] = self.driver.download(self.logits, c.vocab)
         return {"generated_ids": generated, "top5": top5}, logits
 
-    def traffic(self, resident):
+    def traffic(self, resident, *, route_trace=None):
         """Minimum logical reads per step. Weights shared across batch, KV private per sequence."""
         c = self.w.shape
         b = self.batch
         weights = resident - 2 * c.d * (c.vocab - b)
         if c.experts:
-            start = self.prefix + WARMUP
-            ids = self.driver.download(self.routes, (c.layers, self.capacity, b * c.top), np.int32)[
-                :, start : start + STEPS
-            ]
-            if ids.min() < 0 or ids.max() >= c.experts:
-                raise RuntimeError("invalid expert trace")
-            unique = 1 + np.count_nonzero(np.diff(np.sort(ids, axis=-1), axis=-1), axis=-1)
+            if route_trace is None:
+                route_trace = self.route_trace_summary(self.prefix + WARMUP, STEPS)
             expert_bytes = 3 * c.d * c.f * (9 / 16 if self.w.q4 else 2)
-            weights -= (c.experts - float(unique.mean())) * c.layers * expert_bytes
+            weights -= c.experts * c.layers * expert_bytes
+            weights += route_trace["compulsory_moe_bytes_per_step"]
         # Read both caches through the current position, inclusive.
         avg_len = self.prefix + WARMUP + (STEPS + 1) / 2
         return weights + 4 * b * c.layers * c.kv * c.hd * avg_len
@@ -1045,6 +1265,8 @@ def _episode(driver, weights, prompt, resident, target=None, *, capacity=None, b
     with _storage(driver, receipt) as (alloc, capture):
         session = Session(driver, alloc, weights, b, prefix, capacity)
         receipt.update(batch=b, prefix=prefix, capacity=session.capacity)
+        if session.w71_binding:
+            receipt["geometry"] = session.geometry_receipt()
         session.begin(prompt)
         if target is not None and (b, prefix) == (1, 512):
             # Warm the GPU on the same stream before TTFT without advancing the KV cache.
@@ -1067,7 +1289,9 @@ def _episode(driver, weights, prompt, resident, target=None, *, capacity=None, b
                 raise RuntimeError("invalid decode timing")
             tpot = elapsed / STEPS
             rate = b * 1000 / tpot
-            compulsory = session.traffic(resident)
+            if weights.shape.experts:
+                receipt["route_trace"] = session.route_trace_summary(prefix + WARMUP, STEPS)
+            compulsory = session.traffic(resident, route_trace=receipt.get("route_trace"))
             bandwidth = compulsory / tpot / 1e6
             receipt.update(
                 tpot_ms=tpot,
@@ -1105,7 +1329,7 @@ def _loaded_weights(reader, shape, codec, variant, receipt, *, lm_head_bf16=Fals
             raise RuntimeError("unclean model teardown")
 
 
-def run_real_models(models=tuple(MODELS), codecs=CODECS, variant=0):
+def run_real_models(models=tuple(MODELS), codecs=CODECS, variant=0, models_root=None):
     """Always obtain a BF16 parity reference before Q4, even for Q4-only timing."""
     models, codecs = selections(models, MODELS), selections(codecs, CODECS)
     if type(variant) is not int or variant not in (0, 1, 2):
@@ -1124,7 +1348,7 @@ def run_real_models(models=tuple(MODELS), codecs=CODECS, variant=0):
         c, ref = MODELS[name], REFERENCES[name]
         prompt = np.array([ref["prompt_ids"]], np.int32)
         runs = result["models"][name] = {}
-        with SafetensorsShardReader(ROOT / c.folder) as reader:
+        with SafetensorsShardReader(resolve_models_root(models_root, model_folder=c.folder) / c.folder) as reader:
             for codec in CODECS:
                 if codec == "q4_g64" and codec not in codecs:
                     continue
@@ -1221,7 +1445,7 @@ def _compare_q4_variants(record, prior):
     record["exact_match_vs_v1"] = record["exact_match"] = record["matches_vs_v1"] == 16
 
 
-def _llama_q4_b1(storage, lm_head_bf16):
+def _llama_q4_b1(storage, lm_head_bf16, models_root=None):
     """Measure the matched Q4 reference locally. The vLLM timing is a separate comparison."""
     name = "Llama-3-8B"
     shape, ref = MODELS[name], REFERENCES[name]
@@ -1232,7 +1456,7 @@ def _llama_q4_b1(storage, lm_head_bf16):
         "prompt_ids": ref["prompt_ids"],
         "reference": "Matched Q4 variant 1 with the same output head, prompts and replay window",
     }
-    with SafetensorsShardReader(ROOT / shape.folder) as reader:
+    with SafetensorsShardReader(resolve_models_root(models_root, model_folder=shape.folder) / shape.folder) as reader:
         for variant in (1, 2):
             key = f"llama_q4_v{variant}"
             storage[key] = {}
@@ -1289,14 +1513,14 @@ def _check_batched_parity(parity):
     )
 
 
-def run_pass4_cert(lm_head_bf16=False, include_8k1k=False):
+def run_pass4_cert(lm_head_bf16=False, include_8k1k=False, models_root=None):
     """Certify greedy tokens and measure a fixed decode window with 1,024 output slots."""
     name = "Qwen3-8B"
     c, ref = MODELS[name], REFERENCES[name]
     prompt = np.array([ref["prompt_ids"]], np.int32)
     parity = {"prompt_ids": ref["prompt_ids"], "reference": "vLLM 0.32.1", "batched": {}}
     storage = {}
-    with SafetensorsShardReader(ROOT / c.folder) as reader:
+    with SafetensorsShardReader(resolve_models_root(models_root) / c.folder) as reader:
         for key, codec, variant in (("bf16", "bf16", 2), ("q4_v1", "q4_g64", 1), ("q4_v2", "q4_g64", 2)):
             storage[key] = {}
             with _loaded_weights(
@@ -1328,7 +1552,7 @@ def run_pass4_cert(lm_head_bf16=False, include_8k1k=False):
     moe_name = "Qwen3-30B-A3B"
     c = MODELS[moe_name]
     storage["moe"] = {}
-    with SafetensorsShardReader(ROOT / c.folder) as reader:
+    with SafetensorsShardReader(resolve_models_root(models_root) / c.folder) as reader:
         with _loaded_weights(
             reader, c, "q4_g64", 2, storage["moe"], lm_head_bf16=lm_head_bf16
         ) as (driver, weights, resident):
@@ -1342,7 +1566,7 @@ def run_pass4_cert(lm_head_bf16=False, include_8k1k=False):
         parity["bf16"]["exact_match_vs_vllm"] and parity["q4_v2"]["exact_match_vs_v1"]
         and all(row["ok"] for row in parity["batched"].values())
     )
-    llama = _llama_q4_b1(storage, lm_head_bf16)
+    llama = _llama_q4_b1(storage, lm_head_bf16, models_root=models_root)
     result = {
         "ok": parity["ok"] and moe["ok"] and llama["ok"],
         "model": name,
