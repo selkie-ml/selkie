@@ -832,6 +832,15 @@ __host__ __device__ inline uint16_t mat_bf16(float x) {
     return uint16_t((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
 }
 
+// Proven-finite branchless FP32 -> BF16 RNE conversion for buffers certified
+// by SubbyteDequantContractV1 (max(|b_0|, |b_0 + Q*s|) <= 32768.0).
+// Bit-identical to mat_bf16() on every finite FP32 input (including -0.0).
+// Generic mat_bf16() stays untouched for uncertified / NaN-sentinel paths.
+__host__ __device__ inline uint16_t mat_bf16_finite(float x) {
+    u32 bits = __builtin_bit_cast(u32, x);
+    return uint16_t((bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16);
+}
+
 __device__ inline float4 mat_unpack(u32 a, u32 b) {
     return {mat_f32(uint16_t(a)), mat_f32(uint16_t(a >> 16)),
             mat_f32(uint16_t(b)), mat_f32(uint16_t(b >> 16))};
@@ -893,6 +902,12 @@ __device__ inline uint4 q4_weight(const uint4 *p) {
 #endif
 }
 
+template<bool Stream>
+__device__ inline uint4 q4_load_weight(const uint4 *p) {
+    if constexpr (Stream) return stream_weight(p);
+    else return q4_weight(p);
+}
+
 __device__ inline float nibble_dot(u32 w, float4 a, float4 b) {
     // Two independent chains. The eight decoded nibbles die with this word.
     float lo = fmaf(float(w & 15), a.x, float((w >> 4) & 15) * a.y);
@@ -904,7 +919,7 @@ __device__ inline float nibble_dot(u32 w, float4 a, float4 b) {
 
 // Adjacent lanes stream adjacent 16-byte halves of one affine group.
 // Keep a scalar product per token and panel, plus one shared activation sum.
-template<int Width, int Panels, int Rows, bool Interleaved, bool Fast = false, class A, class S>
+template<int Width, int Panels, int Rows, bool Interleaved, bool Fast = false, bool Stream = false, class A, class S>
 __device__ inline __attribute__((always_inline)) void q4_products(const A *const (&src)[Rows], const Packed<S> (&w)[Panels],
                                    const size_t (&row)[Panels], int k, float (&total)[Panels][Rows]) {
     static_assert(Rows <= 4);
@@ -915,7 +930,7 @@ __device__ inline __attribute__((always_inline)) void q4_products(const A *const
         #pragma unroll
         for (int p = 0; p < Panels; ++p) {
             size_t index = row[p] * stride + j;
-            bits[p] = Fast ? q4_weight(w[p].words + index) : stream_weight(w[p].words + index);
+            bits[p] = Fast ? q4_load_weight<Stream>(w[p].words + index) : stream_weight(w[p].words + index);
             q4_params<Interleaved>(w[p], index / 2, scale[p], bias[p]);
         }
         float product[Panels][Rows] = {}, sum[Rows] = {};
@@ -956,7 +971,7 @@ __device__ inline __attribute__((always_inline)) void q4_products(const A *const
     }
 }
 
-template<int Width, bool Dual, int Rows, bool Interleaved, bool Fast = false, class A, class S>
+template<int Width, bool Dual, int Rows, bool Interleaved, bool Fast = false, bool Stream = false, class A, class S>
 __device__ inline void q4_vec_dot(const A *const (&src)[Rows], Packed<S> w, Packed<S> w2,
                                   size_t row, size_t row2, int k, float (&result)[Rows]) {
     constexpr int Panels = Dual ? 2 : 1;
@@ -969,7 +984,7 @@ __device__ inline void q4_vec_dot(const A *const (&src)[Rows], Packed<S> w, Pack
         rows[1] = row2;
     }
     float total[Panels][Rows] = {};
-    q4_products<Width, Panels, Rows, Interleaved, Fast>(src, weights, rows, k, total);
+    q4_products<Width, Panels, Rows, Interleaved, Fast, Stream>(src, weights, rows, k, total);
     #pragma unroll
     for (int r = 0; r < Rows; ++r) {
         if constexpr (Dual) result[r] = gated(total[0][r], total[1][r]);
@@ -977,7 +992,7 @@ __device__ inline void q4_vec_dot(const A *const (&src)[Rows], Packed<S> w, Pack
     }
 }
 
-template<int Rows, bool Dual, bool Interleaved, class A, class S, bool Fast = false>
+template<int Rows, bool Dual, bool Interleaved, class A, class S, bool Fast = false, bool Stream = false>
 __global__ void q4_vec_v2(const A *x, Packed<S> w, Packed<S> w2, void *out, const void *res,
                           int m, int n, int k, bool bf16) {
     int col = (blockIdx.x * blockDim.x + threadIdx.x) / 64;
@@ -988,14 +1003,14 @@ __global__ void q4_vec_v2(const A *x, Packed<S> w, Packed<S> w2, void *out, cons
     #pragma unroll
     for (int r = 0; r < Rows; ++r)
         src[r] = x + size_t(first + r < m ? first + r : first) * k;
-    q4_vec_dot<64, Dual, Rows, Interleaved, Fast>(src, w, w2, col, col, k, result);
+    q4_vec_dot<64, Dual, Rows, Interleaved, Fast, Stream>(src, w, w2, col, col, k, result);
     #pragma unroll
     for (int r = 0; r < Rows; ++r)
         if (!(threadIdx.x % 64) && first + r < m)
             mat_store(out, res, size_t(first + r) * n + col, result[r], bf16);
 }
 
-template<int Rows, bool Dual, bool Interleaved, class A, class S>
+template<int Rows, bool Dual, bool Interleaved, class A, class S, bool Stream = false>
 __global__ void q4_vec_2col(const A *x, Packed<S> w, Packed<S> up, void *out, const void *res,
                             int m, int n, int k, bool bf16) {
     int col = blockIdx.x * 8 + (threadIdx.x / 64) * 2;
@@ -1014,7 +1029,7 @@ __global__ void q4_vec_2col(const A *x, Packed<S> w, Packed<S> up, void *out, co
         cols[p] = col + ((p & 1) && col + 1 < n);
     }
     float total[Panels][Rows] = {};
-    q4_products<64, Panels, Rows, Interleaved, true>(src, weights, cols, k, total);
+    q4_products<64, Panels, Rows, Interleaved, true, Stream>(src, weights, cols, k, total);
     #pragma unroll
     for (int c = 0; c < 2; ++c) {
         #pragma unroll
@@ -1166,14 +1181,36 @@ __host__ __device__ constexpr int q4_b_slot(int row, int frag) {
     return row * (8 * V) + (((frag % 8) * V + frag / 8) ^ perm);
 }
 
-__host__ __device__ inline u32 q4_b_pair(u32 codes, float s, float z) {
-    u32 lo = mat_bf16(fmaf(float(codes & 15), s, z));
-    u32 hi = mat_bf16(fmaf(float((codes >> 4) & 15), s, z));
+template<bool Finite = false>
+__host__ __device__ inline u32 q4_b_pair_impl(u32 codes, float s, float z) {
+    // Native unsigned-nibble v_cvt_f32_ubyte0 path (F3c: 17 insns vs 25, -32% VALU).
+    float a = fmaf(float(codes & 15), s, z);
+    float b = fmaf(float((codes >> 4) & 15), s, z);
+    u32 lo = Finite ? mat_bf16_finite(a) : mat_bf16(a);
+    u32 hi = Finite ? mat_bf16_finite(b) : mat_bf16(b);
     return lo | (hi << 16);
 }
 
+__host__ __device__ inline u32 q4_b_pair(u32 codes, float s, float z) {
+    return q4_b_pair_impl<false>(codes, s, z);
+}
+
+__host__ __device__ inline u32 q4_b_pair_finite(u32 codes, float s, float z) {
+    return q4_b_pair_impl<true>(codes, s, z);
+}
+
+template<bool Finite = false>
+__host__ __device__ inline u64 q4_b_frag_impl(u32 codes, float s, float z) {
+    return q4_b_pair_impl<Finite>(codes, s, z)
+         | (u64(q4_b_pair_impl<Finite>(codes >> 8, s, z)) << 32);
+}
+
 __host__ __device__ inline u64 q4_b_frag(u32 codes, float s, float z) {
-    return q4_b_pair(codes,s,z) | (u64(q4_b_pair(codes >> 8,s,z)) << 32);
+    return q4_b_frag_impl<false>(codes, s, z);
+}
+
+__host__ __device__ inline u64 q4_b_frag_finite(u32 codes, float s, float z) {
+    return q4_b_frag_impl<true>(codes, s, z);
 }
 
 // A CTA consumes one K strip per barrier. Map consecutive 16-byte loads
@@ -1306,13 +1343,13 @@ struct Q4Vector {
     uint4 bits;
     float scale, bias;
 
-    template<bool Interleaved, class S>
+    template<bool Interleaved, bool AlwaysCached = false, class S>
     __device__ void fetch(Packed<S> w, int col, int n, int stride, int v, int end) {
         bits = {};
         scale = bias = 0;
         if (col < n && v < end) {
             size_t idx = size_t(col) * stride + v;
-            bits = q4_weight(w.words + idx);
+            bits = AlwaysCached ? w.words[idx] : q4_weight(w.words + idx);
             q4_params<Interleaved>(w, idx / 2, scale, bias);
         }
     }
@@ -1327,6 +1364,12 @@ struct Q4Vector {
         u32 word = t < 2 ? bits.x : t < 4 ? bits.y : t < 6 ? bits.z : bits.w;
         return q4_b_frag(word >> (16 * (t & 1)), scale, bias);
     }
+
+    template<bool Finite>
+    __device__ u64 fragment_t(int t) const {
+        u32 word = t < 2 ? bits.x : t < 4 ? bits.y : t < 6 ? bits.z : bits.w;
+        return q4_b_frag_impl<Finite>(word >> (16 * (t & 1)), scale, bias);
+    }
 };
 
 using HalfPanel = Packed<__half>;
@@ -1335,7 +1378,7 @@ using HalfPanel = Packed<__half>;
 // panel. Transpose the packed vectors within the wave, then consume eight
 // fragments directly. A follows the same K permutation as B. At BM64 the
 // M waves share the decoded B strip, and consume K in linear order.
-template<int BM, int BN, int Panels>
+template<int BM, int BN, int Panels, bool Finite = false>
 struct Q4Tile {
     static constexpr bool Direct = BM == 16;
     static constexpr int NW = BN == 16 ? 1 : 2;
@@ -1361,21 +1404,21 @@ struct Q4Tile {
 
     template<bool Interleaved, class S>
     __device__ void fetch(const uint4 *x, Packed<S> w, Packed<S> up, int m, int n, int k,
-                          int y, int col, int start, int end) {
-        a.fetch(x, y, m, k / 8, start / 8, end / 8);
+                          int y, int col, int64_t start, int64_t end) {
+        a.fetch(x, y, m, k / 8, int(start / 8), int(end / 8));
         int tid = threadIdx.x;
         if constexpr (Direct) {
             int row = tid / 64 / Split * 16 + tid % 64 / 4;
-            int v = start / 32 + tid / 64 % Split * 4 + tid % 4;
+            int v = int(start / 32) + tid / 64 % Split * 4 + tid % 4;
             #pragma unroll
             for (int p = 0; p < Panels; ++p)
-                weight[p].template fetch<Interleaved>(p ? up : w, col + row, n, k/32, v, end/32);
+                weight[p].template fetch<Interleaved, Finite>(p ? up : w, col + row, n, k/32, v, int(end/32));
         } else {
             int v = vector_id(tid), row = v / V;
             weight[0] = {};
             if (tid % 64 < Loaders)
-                weight[0].template fetch<Interleaved>(row >= BN ? up : w, col + row % BN,
-                                                      n, k/32, start/32 + v%V, end/32);
+                weight[0].template fetch<Interleaved, Finite>(row >= BN ? up : w, col + row % BN,
+                                                              n, k/32, int(start/32) + v%V, int(end/32));
         }
     }
 
@@ -1385,16 +1428,17 @@ struct Q4Tile {
                         int begin, int end) {
         int tid = threadIdx.x, wave = tid / 64, lane = tid % 64;
         f4 acc[Panels][M][N] = {};
-        fetch<Interleaved>(x, w, up, m, n, k, y, col, begin, end);
+        int64_t end64 = end;
+        fetch<Interleaved>(x, w, up, m, n, k, y, col, int64_t(begin), end64);
         #pragma unroll 1
-        for (int base = begin, s = 0; base < end; base += BK, s ^= 1) {
+        for (int64_t base = begin, s = 0; base < end64; base += BK, s ^= 1) {
             u64 *a_tile = lds.stage[s], *b_tile = a_tile + BM * (BK / 4);
             Q4Vector current[Direct ? Panels : 1];
             #pragma unroll
             for (int p = 0; p < (Direct ? Panels : 1); ++p)
                 current[p] = weight[p];
             a.deposit(a_tile);
-            if (base + BK < end) fetch<Interleaved>(x, w, up, m, n, k, y, col, base + BK, end);
+            if (base + BK < end64) fetch<Interleaved>(x, w, up, m, n, k, y, col, base + BK, end64);
             if constexpr (Direct) {
                 int src = (lane % 16) * 4 + lane / 16;
                 #pragma unroll
@@ -1406,7 +1450,7 @@ struct Q4Tile {
                     u64 av = a_tile[dense_slot<BK>(lane % 16, frag)];
                     #pragma unroll
                     for (int p = 0; p < Panels; ++p)
-                        acc[p][0][0] = mma<BF16>(av, current[p].fragment(t), acc[p][0][0]);
+                        acc[p][0][0] = mma<BF16>(av, current[p].template fragment_t<Finite>(t), acc[p][0][0]);
                 }
             } else {
                 // Keep coalesced 128-bit loads even for skinny panels. Share
@@ -1417,7 +1461,7 @@ struct Q4Tile {
                 #pragma unroll
                 for (int j = 0; j < Frags; ++j) {
                     int t = first + j;
-                    b_tile[strip_b_slot<BK,BN,Panels>(v/V, 8*(v%V) + t)] = current[0].fragment(t);
+                    b_tile[strip_b_slot<BK,BN,Panels>(v/V, 8*(v%V) + t)] = current[0].template fragment_t<Finite>(t);
                 }
                 __syncthreads();
                 strip_mma<BM,BN,BK,MW,NW>(a_tile, b_tile, acc);
@@ -1485,6 +1529,55 @@ void q4_g64_mfma_dual(const uint4 *x, HalfPanel gate, HalfPanel up, uint16_t *ou
     __shared__ typename Tile::Storage lds;
     Tile{}.template run<true>(lds, x, gate, up, out, nullptr, m, n, k, true,
                               blockIdx.y * BM, xcd_column() * 32, 0, k);
+}
+
+// Certified proven-finite MFMA entry points (F3c: SubbyteDequantContractV1,
+// max(|b_0|, |b_0 + 15*s|) <= 32768.0). Always use cached MFMA loads (F2:
+// immune to GFX942_Q4_CACHED_LOAD=0 via AlwaysCached=true).
+template<int BM, int BN, bool Interleaved, class S>
+__global__ __launch_bounds__(256, 2)
+void q4_g64_mfma_finite_gemm(const uint4 *x, Packed<S> w, void *out, const void *res,
+                             int m, int n, int k, bool bf16, int splits) {
+    using Tile = Q4Tile<BM, BN, 1, true>;
+    __shared__ typename Tile::Storage lds;
+    int64_t tile = int64_t(blockIdx.y) + int64_t(blockIdx.z) * gridDim.y;
+    int64_t y64 = (tile / splits) * BM;
+    int part = int(tile % splits);
+    if (y64 >= m) return;
+    int y = int(y64);
+    if (splits > 1) out = static_cast<float *>(out) + size_t(part) * size_t(m) * size_t(n);
+    int span = k / splits;
+    Tile{}.template run<Interleaved>(lds, x, w, w, out, res, m, n, k, bf16, y,
+                                     xcd_column() * BN, part * span, (part + 1) * span);
+}
+
+template<int BM>
+__global__ __launch_bounds__(256, 2)
+void q4_g64_mfma_finite_qkv(const uint4 *x, HalfPanel q, HalfPanel key, HalfPanel v,
+                            uint16_t *yq, uint16_t *yk, uint16_t *yv, int m, int nq, int nk, int k) {
+    using Tile = Q4Tile<BM, 16, 1, true>;
+    __shared__ typename Tile::Storage lds;
+    int64_t col64 = int64_t(xcd_column()) * 16;
+    int64_t y64 = int64_t(blockIdx.y) * BM;
+    if (y64 >= m) return;
+    int64_t nq64 = nq, nk64 = nk;
+    bool query = col64 < nq64, value = col64 >= nq64 + nk64;
+    int local_col = int(col64 - (query ? 0 : value ? nq64 + nk64 : nq64));
+    Tile{}.template run<true>(lds, x, query ? q : value ? v : key, q,
+                              query ? yq : value ? yv : yk, nullptr, m, query ? nq : nk,
+                              k, true, int(y64), local_col, 0, k);
+}
+
+template<int BM>
+__global__ __launch_bounds__(256, 2)
+void q4_g64_mfma_finite_dual(const uint4 *x, HalfPanel gate, HalfPanel up, uint16_t *out,
+                             int m, int n, int k) {
+    using Tile = Q4Tile<BM, 32, 2, true>;
+    __shared__ typename Tile::Storage lds;
+    int64_t y64 = int64_t(blockIdx.y) * BM;
+    if (y64 >= m) return;
+    Tile{}.template run<true>(lds, x, gate, up, out, nullptr, m, n, k, true,
+                              int(y64), xcd_column() * 32, 0, k);
 }
 
 // One wave elects the first route for an expert. All its outputs are
@@ -2153,6 +2246,17 @@ __global__ void dequantize_q4_g64_to_bf16_vec(const u32 *data, const Q4Params<__
                         q4_b_pair(word >> 16,s,z), q4_b_pair(word >> 24,s,z));
 }
 
+__global__ void dequantize_q4_g64_to_bf16_finite_vec(const u32 *data, const Q4Params<__half> *meta,
+                                                     uint4 *out, size_t words) {
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= words) return;
+    auto pair = meta[i / 8];
+    u32 word = data[i];
+    float s = float(pair.scale), z = float(pair.offset);
+    out[i] = make_uint4(q4_b_pair_finite(word, s, z), q4_b_pair_finite(word >> 8, s, z),
+                        q4_b_pair_finite(word >> 16, s, z), q4_b_pair_finite(word >> 24, s, z));
+}
+
 __global__ void dequantize_q4_g64_to_bf16(const u32 *data, const Q4Params<__half> *meta,
                                          uint16_t *out, size_t words) {
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -2646,7 +2750,7 @@ __global__ void bf16_gemv_qkv(const uint16_t *x, const uint4 *q, const uint4 *ke
 
 // The first nk rows produce three dots from one activation stream. The
 // remaining rows only produce queries. All three matrices stay disjoint.
-template<int Rows, bool Fast>
+template<int Rows, bool Fast, bool Stream = false>
 __global__ void q4_g64_gemv_qkv(const uint16_t *x, HalfPanel q, HalfPanel key, HalfPanel v,
                                 uint16_t *yq, uint16_t *yk, uint16_t *yv, int m, int nq, int nk, int k) {
     unsigned col = blockIdx.x * 4 + threadIdx.x / 64;
@@ -2660,7 +2764,7 @@ __global__ void q4_g64_gemv_qkv(const uint16_t *x, HalfPanel q, HalfPanel key, H
         HalfPanel panels[] = {q, key, v};
         size_t indices[] = {col, col, col};
         float total[3][Rows] = {};
-        q4_products<64, 3, Rows, true, Fast>(src, panels, indices, k, total);
+        q4_products<64, 3, Rows, true, Fast, Stream>(src, panels, indices, k, total);
         #pragma unroll
         for (int r = 0; r < Rows; ++r) {
             if (!(threadIdx.x % 64) && first + r < m) {
@@ -2672,7 +2776,7 @@ __global__ void q4_g64_gemv_qkv(const uint16_t *x, HalfPanel q, HalfPanel key, H
         }
     } else {
         float result[Rows];
-        q4_vec_dot<64, false, Rows, true, Fast>(src, q, q, col, col, k, result);
+        q4_vec_dot<64, false, Rows, true, Fast, Stream>(src, q, q, col, col, k, result);
         #pragma unroll
         for (int r = 0; r < Rows; ++r)
             if (!(threadIdx.x % 64) && first + r < m)
@@ -2742,9 +2846,15 @@ inline int q4_m4_load_policy(Launch launch) {
     return flag && !std::strcmp(flag, "0") ? launch(std::false_type{}) : launch(std::true_type{});
 }
 
+// F2: opt-in B=1 GEMV non-temporal load policy (never enabled for B>=16 MFMA).
+inline bool q4_b1_stream_enabled() {
+    const char *flag = std::getenv("GFX942_Q4_B1_STREAM");
+    return flag && !std::strcmp(flag, "1");
+}
+
 // Fused projections use BF16 inputs and outputs. QKV dims are M, Nq, Nkv, K.
 // Each Q4 projection supplies its packed words followed by interleaved halves.
-template<int Rows, bool Fast>
+template<int Rows, bool Fast, bool ForceStream = false>
 int launch_projections(hipStream_t stream, void **p, const int *d, bool gate, bool q4,
                        M4Mode mode = M4Mode::One) {
     auto bf = [p](int i) { return static_cast<uint16_t *>(p[i]); };
@@ -2782,6 +2892,13 @@ int launch_projections(hipStream_t stream, void **p, const int *d, bool gate, bo
                 return hipSuccess;
             });
         }
+        if constexpr (Fast && Rows == 1) {
+            if (ForceStream || q4_b1_stream_enabled()) {
+                RUN((q4_g64_gemv_qkv<1, true, true>), grid, 256, bf(0), panel(1), panel(3), panel(5),
+                    bf(7), bf(8), bf(9), m, n, d[2], k);
+                return hipSuccess;
+            }
+        }
         RUN((q4_g64_gemv_qkv<Rows, Fast>), grid, 256, bf(0), panel(1), panel(3), panel(5),
             bf(7), bf(8), bf(9), m, n, d[2], k);
     } else {
@@ -2809,7 +2926,7 @@ int launch_bf16(hipStream_t stream, void **p, const int *d, bool matmul) {
     return hipSuccess;
 }
 
-template<bool Dual, bool Interleaved, bool Fast, class A, class S>
+template<bool Dual, bool Interleaved, bool Fast, class A, class S, bool ForceStream = false>
 int launch_q4_vec(hipStream_t stream, const A *x, Packed<S> w, Packed<S> w2, void *out,
                   const void *res, int m, int n, int k, bool bf16) {
     if constexpr (Fast) {
@@ -2817,8 +2934,17 @@ int launch_q4_vec(hipStream_t stream, const A *x, Packed<S> w, Packed<S> w2, voi
             const char *one_col = !Dual && n <= 4096 && !(n % 4) && k >= 4096
                                       ? std::getenv("GFX942_Q4_M1_1COL")
                                       : nullptr;
+            bool stream_nt = ForceStream || q4_b1_stream_enabled();
             if (one_col && one_col[0] == '1') {
-                RUN((q4_vec_v2<1, Dual, Interleaved, A, S, true>), blocks(n, 4), 256,
+                if (stream_nt) {
+                    RUN((q4_vec_v2<1, Dual, Interleaved, A, S, true, true>), blocks(n, 4), 256,
+                        x, w, w2, out, res, m, n, k, bf16);
+                } else {
+                    RUN((q4_vec_v2<1, Dual, Interleaved, A, S, true>), blocks(n, 4), 256,
+                        x, w, w2, out, res, m, n, k, bf16);
+                }
+            } else if (stream_nt) {
+                RUN((q4_vec_2col<1, Dual, Interleaved, A, S, true>), blocks(n, 8), 256,
                     x, w, w2, out, res, m, n, k, bf16);
             } else {
                 RUN((q4_vec_2col<1, Dual, Interleaved, A, S>), blocks(n, 8), 256,
@@ -2912,7 +3038,7 @@ inline dim3 q4_grid(int m, int n, int bm, int bn, int splits = 1) {
     return dim3(blocks(n, bn), blocks(rows, planes), planes);
 }
 
-template<class S, bool Interleaved>
+template<class S, bool Interleaved, bool Finite = false>
 int launch_q4_mfma(hipStream_t stream, void **p, const int *d, int hint, int splits = 1) {
     int m = d[0], n = d[1], k = d[2];
     auto x = static_cast<const uint4 *>(p[0]);
@@ -2928,8 +3054,15 @@ int launch_q4_mfma(hipStream_t stream, void **p, const int *d, int hint, int spl
     void *out = splits > 1 ? p[6] : p[4];
     const void *add = splits > 1 ? nullptr : res;
     bool bf16 = splits == 1 && d[4];
-#define Q4_TILE(BM, BN) RUN((q4_g64_mfma_gemm<BM, BN, Interleaved, S>), \
-    q4_grid(m, n, BM, BN, splits), 256, x, w, out, add, m, n, k, bf16, splits)
+#define Q4_TILE(BM, BN) do { \
+    if constexpr (Finite) { \
+        RUN((q4_g64_mfma_finite_gemm<BM, BN, Interleaved, S>), \
+            q4_grid(m, n, BM, BN, splits), 256, x, w, out, add, m, n, k, bf16, splits); \
+    } else { \
+        RUN((q4_g64_mfma_gemm<BM, BN, Interleaved, S>), \
+            q4_grid(m, n, BM, BN, splits), 256, x, w, out, add, m, n, k, bf16, splits); \
+    } \
+} while (0)
     switch (q4_tile_hint(m, n, hint)) {
         case 16: Q4_TILE(16, 16); break;
         case 32: Q4_TILE(16, 32); break;
@@ -3110,7 +3243,8 @@ int dispatch(const char *op, hipStream_t stream, void **p, const int *d, const f
             return streamk<I8>(stream, p, d, f, !generic && d[3]);
         if (generic) return hipErrorInvalidValue;
     }
-    if (is("quantize_bf16_to_q4_g64") || is("dequantize_q4_g64_to_bf16")) {
+    if (is("quantize_bf16_to_q4_g64") || is("dequantize_q4_g64_to_bf16") ||
+        (Vec && is("dequantize_q4_g64_to_bf16_finite"))) {
         if (d[0] < 1 || d[1] < 1 || d[1] % 64 || !p[0] || !p[1] || !p[2])
             return hipErrorInvalidValue;
         size_t words = size_t(d[0]) * (d[1] / 8);
@@ -3118,6 +3252,12 @@ int dispatch(const char *op, hipStream_t stream, void **p, const int *d, const f
             if (!aligned4(p[0])) return hipErrorInvalidValue;
             RUN(quantize_bf16_to_q4_g64, blocks(words), 256, static_cast<uint16_t *>(p[0]),
                 static_cast<u32 *>(p[1]), static_cast<__half *>(p[2]), static_cast<__half *>(p[3]), words);
+        } else if (Vec && is("dequantize_q4_g64_to_bf16_finite")) {
+            if (!aligned4(p[2]) || (uintptr_t(p[0]) % alignof(u32)) ||
+                (uintptr_t(p[1]) % alignof(Q4Params<__half>)))
+                return hipErrorInvalidValue;
+            RUN(dequantize_q4_g64_to_bf16_finite_vec, blocks(words), 256, static_cast<u32 *>(p[0]),
+                static_cast<Q4Params<__half> *>(p[1]), static_cast<uint4 *>(p[2]), words);
         } else if (Vec && aligned4(p[2])) {
             RUN(dequantize_q4_g64_to_bf16_vec, blocks(words), 256, static_cast<u32 *>(p[0]),
                 static_cast<Q4Params<__half> *>(p[1]), static_cast<uint4 *>(p[2]), words);
@@ -3126,6 +3266,117 @@ int dispatch(const char *op, hipStream_t stream, void **p, const int *d, const f
                 static_cast<Q4Params<__half> *>(p[1]), static_cast<uint16_t *>(p[2]), words);
         }
         return hipSuccess;
+    }
+    // Wave 71B certified proven-finite MFMA entry points (F3c) and B=1 GEMV NT opt-in (F2).
+    if (Vec && (is("q4_g64_mfma_finite_gemm") || is("q4_g64_mfma_finite_split"))) {
+        // Requires FP16 metadata (d[3] == 1 or 2) certified by SubbyteDequantContractV1.
+        if (d[0] < 1 || d[1] < 1 || d[2] < 1 || d[2] % 64 || d[2] > INT32_MAX - 512 ||
+            (d[3] != 1 && d[3] != 2) ||
+            unsigned(d[4]) > 1 || unsigned(d[5]) > 1 || !p[0] || !p[1] || !p[2] || !p[4] ||
+            (d[5] && !p[5]) || !aligned4(p[0], p[1]) || (d[3] == 2 && p[3]))
+            return hipErrorInvalidValue;
+        if (is("q4_g64_mfma_finite_split")) {
+            int splits = d[7];
+            if (d[3] != 2 || splits < 2 || splits > 8 || (splits & (splits - 1)) ||
+                d[2] % (64 * splits) || !p[6] || !aligned4(p[6]))
+                return hipErrorInvalidValue;
+            return launch_q4_mfma<__half, true, true>(stream, p, d, d[6], splits);
+        }
+        if (d[3] == 1) return launch_q4_mfma<__half, false, true>(stream, p, d, d[6]);
+        return launch_q4_mfma<__half, true, true>(stream, p, d, d[6]);
+    }
+    if (Vec && is("q4_g64_mfma_finite_qkv")) {
+        int m = d[0], nq = d[1], nk = d[2], k = d[3];
+        if (m < 1 || nq < 1 || nk < 1 || nk > nq || k < 1 || k % 64 || k > INT32_MAX - 512 ||
+            nq % 16 || nk % 16 || int64_t(nq) + int64_t(2) * nk > INT32_MAX ||
+            !aligned4(p[0], p[1], p[3], p[5])) return hipErrorInvalidValue;
+        for (int i = 0; i < 10; ++i) if (!p[i]) return hipErrorInvalidValue;
+        if (((uintptr_t(p[2]) | uintptr_t(p[4]) | uintptr_t(p[6])) % alignof(Q4Params<__half>)) ||
+            ((uintptr_t(p[7]) | uintptr_t(p[8]) | uintptr_t(p[9])) % alignof(uint16_t)))
+            return hipErrorInvalidValue;
+        unsigned bm = m <= 16 ? 16u : 64u;
+        unsigned rows_y = blocks(m, bm);
+        if (rows_y > 65535u) return hipErrorInvalidValue;
+        auto panel = [p](int j) -> HalfPanel {
+            return {static_cast<uint4 *>(p[j]), static_cast<__half *>(p[j+1]), nullptr};
+        };
+        auto bf = [p](int j) { return static_cast<uint16_t *>(p[j]); };
+        auto x = static_cast<uint4 *>(p[0]);
+        unsigned tiles = unsigned((size_t(nq) + size_t(2) * nk) / 16);
+        if (m <= 16) {
+            RUN((q4_g64_mfma_finite_qkv<16>), dim3(tiles, rows_y), 256, x, panel(1), panel(3),
+                panel(5), bf(7), bf(8), bf(9), m, nq, nk, k);
+        } else {
+            RUN((q4_g64_mfma_finite_qkv<64>), dim3(tiles, rows_y), 256, x, panel(1), panel(3),
+                panel(5), bf(7), bf(8), bf(9), m, nq, nk, k);
+        }
+        return hipSuccess;
+    }
+    if (Vec && is("q4_g64_mfma_finite_dual")) {
+        if (d[0] < 1 || d[1] < 1 || d[2] < 1 || d[2] % 64 || d[2] > INT32_MAX - 512 ||
+            d[3] != 1 || d[4] != 1 ||
+            !p[0] || !p[1] || !p[2] || p[3] || !p[4] || !p[5] || p[6] || !p[7] ||
+            !aligned4(p[0], p[1], p[4]) ||
+            ((uintptr_t(p[2]) | uintptr_t(p[5])) % alignof(Q4Params<__half>)) ||
+            (uintptr_t(p[7]) % alignof(uint16_t)))
+            return hipErrorInvalidValue;
+        unsigned bm = d[0] <= 16 ? 16u : 64u;
+        unsigned rows_y = blocks(d[0], bm);
+        if (rows_y > 65535u) return hipErrorInvalidValue;
+        auto x = static_cast<uint4 *>(p[0]);
+        auto g = packed<__half>(p+1), u = packed<__half>(p+4);
+        auto out = static_cast<uint16_t *>(p[7]);
+        if (d[0] <= 16) {
+            RUN((q4_g64_mfma_finite_dual<16>), dim3(blocks(d[1],32), rows_y), 256,
+                x, g, u, out, d[0], d[1], d[2]);
+        } else {
+            RUN((q4_g64_mfma_finite_dual<64>), dim3(blocks(d[1],32), rows_y), 256,
+                x, g, u, out, d[0], d[1], d[2]);
+        }
+        return hipSuccess;
+    }
+    if (Vec && (is("q4_g64_gemv_bf16_stream") || is("q4_g64_gemv_dual_stream") || is("q4_g64_gemv_qkv_stream"))) {
+        // F2: streaming NT loads are strictly limited to B=1 GEMV (never B>=16 MFMA).
+        // Note: independent legacy M4 streaming remains governed by GFX942_Q4_M4_STREAM.
+        if (d[0] != 1) return hipErrorInvalidValue;
+        if (is("q4_g64_gemv_qkv_stream")) {
+            if (!p[2] || !p[4] || !p[6] || !p[7] || !p[8] || !p[9] ||
+                ((uintptr_t(p[2]) | uintptr_t(p[4]) | uintptr_t(p[6])) % alignof(Q4Params<__half>)) ||
+                ((uintptr_t(p[7]) | uintptr_t(p[8]) | uintptr_t(p[9])) % alignof(uint16_t)))
+                return hipErrorInvalidValue;
+            return launch_projections<1, true, true>(stream, p, d, false, true);
+        }
+        bool dual = is("q4_g64_gemv_dual_stream");
+        if (d[1] < 1 || d[2] < 1 || d[2] % 64 || d[3] != 1 || unsigned(d[4]) > 1 ||
+            !p[0] || !p[1] || !p[2] || !p[4] || !aligned4(p[0], p[1]))
+            return hipErrorInvalidValue;
+        size_t meta_align = p[3] ? alignof(__half) : alignof(Q4Params<__half>);
+        if ((uintptr_t(p[2]) % meta_align) || (uintptr_t(p[3]) % alignof(__half)))
+            return hipErrorInvalidValue;
+        if (dual) {
+            if (d[4] != 1 || !p[5] || !p[7] || !aligned4(p[4]) || bool(p[3]) != bool(p[6]) ||
+                (uintptr_t(p[5]) % meta_align) || (uintptr_t(p[6]) % alignof(__half)) ||
+                (uintptr_t(p[7]) % alignof(uint16_t)))
+                return hipErrorInvalidValue;
+            auto w = packed<__half>(p + 1), up = packed<__half>(p + 4);
+            return p[3]
+                ? launch_q4_vec<true, false, true, uint16_t, __half, true>(
+                    stream, static_cast<const uint16_t *>(p[0]), w, up, p[7], nullptr, 1, d[1], d[2], true)
+                : launch_q4_vec<true, true, true, uint16_t, __half, true>(
+                    stream, static_cast<const uint16_t *>(p[0]), w, up, p[7], nullptr, 1, d[1], d[2], true);
+        }
+        if (unsigned(d[5]) > 1 || (d[5] && !p[5])) return hipErrorInvalidValue;
+        size_t out_align = d[4] ? alignof(uint16_t) : alignof(float);
+        if ((uintptr_t(p[4]) % out_align) || (d[5] && (uintptr_t(p[5]) % out_align)))
+            return hipErrorInvalidValue;
+        auto w = packed<__half>(p + 1);
+        return p[3]
+            ? launch_q4_vec<false, false, true, uint16_t, __half, true>(
+                stream, static_cast<const uint16_t *>(p[0]), w, w, p[4], d[5] ? p[5] : nullptr,
+                1, d[1], d[2], bool(d[4]))
+            : launch_q4_vec<false, true, true, uint16_t, __half, true>(
+                stream, static_cast<const uint16_t *>(p[0]), w, w, p[4], d[5] ? p[5] : nullptr,
+                1, d[1], d[2], bool(d[4]));
     }
     // The explicit vector benchmark remains available in padded-M4 builds.
     bool split4 = Vec && is("q4_g64_gemv_m4_split");

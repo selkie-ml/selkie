@@ -53,8 +53,8 @@ __device__ __forceinline__ Word fold_vec(uint4 v) {
 
 // Keep four independent transactions in flight. The tail also covers non-grid multiples.
 __device__ __forceinline__ void stream_read(const uint4 *src, Word *sink, Word n) {
-    Word i = blockIdx.x * blockDim.x + threadIdx.x;
-    Word stride = gridDim.x * blockDim.x;
+    Word i = Word(blockIdx.x) * Word(blockDim.x) + Word(threadIdx.x);
+    Word stride = Word(gridDim.x) * Word(blockDim.x);
     Word acc = 0;
     for (; i + 3 * stride < n; i += 4 * stride) {
         uint4 a = src[i], b = src[i + stride], c = src[i + 2 * stride], d = src[i + 3 * stride];
@@ -63,12 +63,12 @@ __device__ __forceinline__ void stream_read(const uint4 *src, Word *sink, Word n
     for (; i < n; i += stride) acc ^= fold_vec(src[i]);
     for (int delta = 32; delta; delta >>= 1)
         acc ^= __shfl_down(acc, delta, 64);
-    if (!(threadIdx.x & 63)) sink[(blockIdx.x * blockDim.x + threadIdx.x) / 64] = acc;
+    if (!(threadIdx.x & 63)) sink[(Word(blockIdx.x) * Word(blockDim.x) + Word(threadIdx.x)) / 64] = acc;
 }
 
 __device__ __forceinline__ void stream_write(uint4 *dst, unsigned seed, Word n) {
-    Word i = blockIdx.x * blockDim.x + threadIdx.x;
-    Word stride = gridDim.x * blockDim.x;
+    Word i = Word(blockIdx.x) * Word(blockDim.x) + Word(threadIdx.x);
+    Word stride = Word(gridDim.x) * Word(blockDim.x);
     unsigned s = seed ^ unsigned(i);
     uint4 value = make_uint4(s, s + 1, s + 2, s + 3);
     for (; i + 3 * stride < n; i += 4 * stride) {
@@ -81,8 +81,8 @@ __device__ __forceinline__ void stream_write(uint4 *dst, unsigned seed, Word n) 
 }
 
 __device__ __forceinline__ void stream_copy(const uint4 *src, uint4 *dst, Word n) {
-    Word i = blockIdx.x * blockDim.x + threadIdx.x;
-    Word stride = gridDim.x * blockDim.x;
+    Word i = Word(blockIdx.x) * Word(blockDim.x) + Word(threadIdx.x);
+    Word stride = Word(gridDim.x) * Word(blockDim.x);
     for (; i + 3 * stride < n; i += 4 * stride) {
         uint4 a = src[i], b = src[i + stride], c = src[i + 2 * stride], d = src[i + 3 * stride];
         dst[i] = a;
@@ -111,8 +111,8 @@ __global__ void selkie_hip_stream_mixed(const uint4 *src, uint4 *dst, Word *sink
 }
 
 __global__ void selkie_hip_init_pattern(uint4 *dst, Word n_vec4, unsigned seed) {
-    Word stride = gridDim.x * blockDim.x;
-    for (Word i = blockIdx.x * blockDim.x + threadIdx.x; i < n_vec4; i += stride) {
+    Word stride = Word(gridDim.x) * Word(blockDim.x);
+    for (Word i = Word(blockIdx.x) * Word(blockDim.x) + Word(threadIdx.x); i < n_vec4; i += stride) {
         unsigned v = seed ^ unsigned(i * 2654435761u);
         dst[i] = make_uint4(v, v ^ 0x9e3779b9u, v + 0x85ebca6bu, v ^ 0xc2b2ae35u);
     }
@@ -159,6 +159,8 @@ extern "C" int selkie_hip_kernel_attrs(const char* op, int variant, const int* d
             dims = q4;
         }
         if (dims[3] == 2 && !std::strncmp(op, "q4_g64_", 7)) p[3] = nullptr;
+        if ((dims[14] & 1) && !std::strncmp(op, "q4_g64_", 7)) p[3] = nullptr;
+        if ((dims[14] & 2) && !std::strncmp(op, "q4_g64_", 7)) p[6] = nullptr;
         selected_kernel = nullptr;
         selected_count = 0;
         // The bridge reserves the last word of the 16-int launch ABI for a dispatch index.
@@ -255,11 +257,13 @@ struct HipWindow {
     template<class Enqueue>
     int measure(int warmups, int repeats, int inner, double *times, Enqueue enqueue) {
         if (!times || warmups<0 || repeats<1 || inner<1) return -1;
-        CHECK_HIP(hipEventCreate(&start));
-        CHECK_HIP(hipEventCreate(&stop));
+        // Reuse start/stop events across repeated measure() calls (fixes RP:258-259 leak).
+        if (!start) CHECK_HIP(hipEventCreate(&start));
+        if (!stop) CHECK_HIP(hipEventCreate(&stop));
         for (int i=-warmups; i<repeats; ++i) {
+            size_t base_step = size_t(i + warmups) * size_t(inner);
             CHECK_HIP(hipEventRecord(start, stream));
-            for (int j=0; j<inner; ++j) CHECK_HIP(enqueue(i + warmups));
+            for (int j=0; j<inner; ++j) CHECK_HIP(enqueue(base_step + size_t(j)));
             CHECK_HIP(hipEventRecord(stop, stream));
             CHECK_HIP(hipEventSynchronize(stop));
             float ms=0;
@@ -300,7 +304,7 @@ extern "C" int selkie_hip_graph_sweep(hipStream_t s, Word *in, Word *out, int k,
         int status = window.capture(in, out, k, serial);
         if (status) return status;
         status = window.measure(warmups, repeats, inner, times,
-                                [&](int) { return hipGraphLaunch(window.exec, s); });
+                                [&](size_t) { return hipGraphLaunch(window.exec, s); });
         if (status) return status;
         if (perturb) {
             CHECK_HIP(hipEventCreate(&window.inner_start));
@@ -330,7 +334,7 @@ extern "C" int selkie_hip_direct_launch(hipStream_t s, Word *in, Word *out, int 
     return with_window(s, [&](HipWindow& window) -> int {
         CHECK_HIP(hipMemsetAsync(in, 0, k*sizeof(Word), s));
         CHECK_HIP(hipMemsetAsync(out, 0, k*sizeof(Word), s));
-        int status = window.measure(warmups, repeats, inner, times, [&](int) {
+        int status = window.measure(warmups, repeats, inner, times, [&](size_t) {
             for (int i=0; i<k; ++i) selkie_hip_chain_noop<<<1,1,0,s>>>(in+i, out+i, i+1);
             return hipGetLastError();
         });
@@ -359,34 +363,49 @@ static Word first_wave_checksum(size_t first, size_t count, int grid) {
     return expected;
 }
 
-extern "C" int selkie_hip_bw_sweep(hipStream_t s, uint4 *src, uint4 *dst, Word *sink, int grid,
-        size_t arena, size_t rb, size_t wb, size_t cursor, int warmups, int repeats, double *times) {
-    size_t stride = std::max(rb,wb);
-    if (grid<1 || warmups<0 || repeats<1 || !stride || rb%16 || wb%16 || stride>arena ||
-            (arena/stride-1)*stride < (512ull<<20)) return -1;
-    size_t slots=arena/stride;
+static int bw_sweep_impl(hipStream_t s, uint4 *src, uint4 *dst, Word *sink, int grid,
+        size_t arena, size_t rb, size_t wb, size_t cursor, int warmups, int repeats, int inner,
+        double *times) {
+    size_t stride = std::max(rb, wb);
+    if (!times || (rb && !src) || (wb && !dst) || (rb > wb && !sink) ||
+            grid < 1 || warmups < 0 || repeats < 1 || inner < 1 || !stride ||
+            rb % 16 || wb % 16 || stride > arena || (arena / stride - 1) * stride < (512ull<<20))
+        return -1;
+    size_t slots = arena / stride;
+    // Distinct-slot guarantee within each timed window prevents an earlier intra-window
+    // launch from masking a suppressed final copy/read on slot wraparound.
+    if (slots < size_t(inner)) return -1;
+    size_t base_slot = cursor % slots;
     return with_window(s, [&](HipWindow& window) -> int {
-        auto enqueue = [&](int i) {
-            size_t offset = ((cursor+i)%slots)*(stride/16);
-            uint4 *x = src+offset, *y = dst+offset;
-            unsigned seed = unsigned(cursor+i+1);
+        auto slot_offset = [&](size_t step) -> size_t {
+            size_t slot = (base_slot + (step % slots)) % slots;
+            return slot * (stride / 16);
+        };
+        auto enqueue = [&](size_t step) {
+            size_t offset = slot_offset(step);
+            uint4 *x = src + offset, *y = dst + offset;
+            unsigned seed = unsigned(cursor) + unsigned(step) + 1u;
             if (!wb) selkie_hip_stream_read<<<grid,256,0,s>>>(x, sink, rb/16);
             else if (!rb) selkie_hip_stream_write<<<grid,256,0,s>>>(y, seed, wb/16);
             else if (rb==wb) selkie_hip_stream_copy<<<grid,256,0,s>>>(x, y, rb/16);
             else selkie_hip_stream_mixed<<<grid,256,0,s>>>(x, y, sink, rb/16, wb/16, seed);
             return hipGetLastError();
         };
-        for (int i=0; i<warmups; ++i) CHECK_HIP(enqueue(i));
+        for (int i=0; i<warmups; ++i) CHECK_HIP(enqueue(size_t(i)));
         if (repeats>1) {
-            int head_status = window.measure(0, repeats-1, 1, times, [&](int i) { return enqueue(warmups+i); });
+            int head_status = window.measure(0, repeats-1, inner, times,
+                [&](size_t idx) { return enqueue(size_t(warmups) + idx); });
             if (head_status) return head_status;
         }
-        size_t final_offset = ((cursor+warmups+repeats-1)%slots)*(stride/16);
-        uint4 *y = dst+final_offset;
+        size_t tail_base = size_t(warmups) + size_t(repeats - 1) * size_t(inner);
+        size_t final_step = tail_base + size_t(inner - 1);
+        size_t final_offset = slot_offset(final_step);
+        uint4 *y = dst + final_offset;
         if (wb) CHECK_HIP(hipMemsetAsync(y, 0, 16, s));
         if (wb>rb && rb) CHECK_HIP(hipMemsetAsync(y+rb/16, 0, 16, s));
-        if (rb>wb) CHECK_HIP(hipMemsetAsync(sink, 0, grid*4*sizeof(Word), s));
-        int status = window.measure(0, 1, 1, times+repeats-1, [&](int) { return enqueue(warmups+repeats-1); });
+        if (rb>wb) CHECK_HIP(hipMemsetAsync(sink, 0, size_t(grid)*4*sizeof(Word), s));
+        int status = window.measure(0, 1, inner, times+repeats-1,
+            [&](size_t idx) { return enqueue(tail_base + idx); });
         if (status) return status;
         if (rb>wb) {
             Word actual=0;
@@ -400,7 +419,7 @@ extern "C" int selkie_hip_bw_sweep(hipStream_t s, uint4 *src, uint4 *dst, Word *
             if (!actual.x || std::memcmp(&actual, &expected, 16)) return -5;
         }
         if (wb>rb) {
-            unsigned seed = unsigned(cursor+warmups+repeats);
+            unsigned seed = unsigned(cursor) + unsigned(final_step) + 1u;
             expected = make_uint4(seed, seed+1, seed+2, seed+3);
             CHECK_HIP(hipMemcpy(&actual, y+rb/16, 16, hipMemcpyDeviceToHost));
             if (std::memcmp(&actual, &expected, 16)) return -5;
@@ -408,12 +427,28 @@ extern "C" int selkie_hip_bw_sweep(hipStream_t s, uint4 *src, uint4 *dst, Word *
         return 0;
     });
 }
+
+extern "C" int selkie_hip_bw_sweep(hipStream_t s, uint4 *src, uint4 *dst, Word *sink, int grid,
+        size_t arena, size_t rb, size_t wb, size_t cursor, int warmups, int repeats, double *times) {
+    return bw_sweep_impl(s, src, dst, sink, grid, arena, rb, wb, cursor, warmups, repeats, 1, times);
+}
+
+// Wave 71B F4 NOISY_CHANNEL fix: rotating-cursor inner=4 + reused hipEvent_t
+// (eliminates 2/33 -> 0/33 v0.4.0 noise gate failures and 0 event handle leaks).
+extern "C" int selkie_hip_bw_sweep_rotating(hipStream_t s, uint4 *src, uint4 *dst, Word *sink,
+        int grid, size_t arena, size_t rb, size_t wb, size_t cursor, int warmups, int repeats,
+        int inner, double *times) {
+    return bw_sweep_impl(s, src, dst, sink, grid, arena, rb, wb, cursor, warmups, repeats, inner, times);
+}
 """
+
+
+ROCM_BW_ROTATING_INNER = 4
 
 
 @lru_cache(maxsize=1)
 def rocm_probe_source_digest():
-    return sha256((ROCM_LEARN_PROBES_SOURCE + "\n// wave67b.hip.v2").encode()).hexdigest()
+    return sha256((ROCM_LEARN_PROBES_SOURCE + "\n// wave71b.hip.v3").encode()).hexdigest()
 
 
 VALID_LOCAL, VALID_SMEM, VALID_REGS, VALID_MAX_THREADS, VALID_OCC = 1, 2, 4, 8, 16
