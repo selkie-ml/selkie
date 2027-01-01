@@ -304,6 +304,22 @@ def test_invalid_overlay(field, value):
         replace(SplitCostOverlay(0), **{field: value})
 
 
+@pytest.mark.parametrize("value", [-1., math.nan, math.inf, True, None])
+def test_invalid_serial_k_rate(value):
+    with pytest.raises(ValueError):
+        SplitCostOverlay(0., serial_k_us_per_4k=value)
+    with pytest.raises(ValueError):
+        hw.evaluate_split_k_cost(grid=1, cores=1, split_k=1, m=1, n=1, weight_bytes=1,
+                                 t_tile_us=1., dram_read_gbs=1., serial_k_us_per_4k=value)
+
+
+@pytest.mark.parametrize("k", [-1, True, 4096.])
+def test_invalid_split_k_depth(k):
+    with pytest.raises(ValueError):
+        hw.evaluate_split_k_cost(grid=1, cores=1, split_k=1, m=1, n=1, weight_bytes=1,
+                                 t_tile_us=1., dram_read_gbs=1., k=k)
+
+
 def test_barrier_replacement():
     profile = load_fusion_cost_profile(resolve_profile("h100_sm90"))
     model = sparse_decoder(tiny=True, experts=64, max_batch=1, max_verify_m=1)
@@ -332,7 +348,7 @@ def test_split_sweep(cores, dram, l2, capacity, one_tg, alu, barrier, small_spli
     for b in range(1, 65):
         warps = min(8, max(4, 2 ** (b - 1).bit_length() // 4))
         costs = {s: hw.evaluate_split_k_cost(
-            grid=64, cores=cores, split_k=s, m=b, n=4096, alu_tops=alu,
+            grid=64, cores=cores, split_k=s, m=b, n=4096, k=4096, alu_tops=alu,
             weight_bytes=4096**2 * (.5 + 2.5 / 128), replicated_input_bytes=8192*b,
             output_bytes=8192*b, working_set_bytes=4_900_000_000, l2_bytes=capacity,
             dram_read_gbs=dram, l2_gbs=l2, t_tile_us=96 / (warps*s) + .25,
@@ -342,10 +358,52 @@ def test_split_sweep(cores, dram, l2, capacity, one_tg, alu, barrier, small_spli
             assert min(costs, key=lambda s: costs[s].total_us) == (small_split if b <= 16 else 1)
         hit = capacity / 4.9e9
         for s, cost in costs.items():
+            assert cost.serial_k_us == 0.
             assert cost.memory_gbs == pytest.approx(1 / (hit/l2 + (1-hit)/dram))
             assert cost.eta_wave == pytest.approx(64*s / (cores * math.ceil(64*s/cores)))
             assert cost.compute_us == pytest.approx(cost.waves * (96 / (warps*s) + .25))
             assert cost.barrier_us == (barrier if s > 1 else 0.)
+
+
+# Stage 3 M5 Ultra, 36-layer cold replay. Estimate effective Q4 bandwidth
+# independently from the two gate_up weights and the profiled body time.
+@pytest.mark.parametrize("b,drain,rate,gate_up_us", [
+    (4, .6, 62., 92.24), (16, .6, 62., 99.45),
+    (32, 1.7, 69., 134.24), (64, 2., 96., 178.63),
+])
+def test_cold_dram_split_sweep(b, drain, rate, gate_up_us):
+    target = cs.get_target_descriptor("m5_ultra_apple10")
+    bm, bn = (16, 32) if b <= 16 else (b, 64)
+    q4_bytes = .5 + 4 / 64
+    dram = 2 * 4096 * 12288 * q4_bytes / (1000 * gate_up_us)
+    for k, barrier, winner in ((4096, drain, 4), (12288, drain, 4), (256, 7.82, 1)):
+        overlay = SplitCostOverlay(barrier, coherent_1tg_gbs=35., serial_k_us_per_4k=rate)
+        costs = {}
+        for s in (1, 2, 4, 8):
+            cost = hw.evaluate_split_k_cost(
+                grid=4096 // bn, cores=target.active_cores, split_k=s, m=b, n=4096, k=k,
+                weight_bytes=k * 4096 * q4_bytes, replicated_input_bytes=2 * b * k,
+                output_bytes=2 * b * 4096, working_set_bytes=4_900_000_000,
+                dram_read_gbs=dram, l2_bytes=128 << 20, l2_gbs=target.l2_gbs,
+                t_tile_us=2 * bm * bn * k / (s * target.matrix_tops_core * 1e6),
+                alu_tops=target.valu_tops_core * target.active_cores, split_overlay=overlay)
+            assert cost.serial_k_us == (k / 4096) * rate / s
+            assert cost.body_us == max(cost.compute_us, cost.memory_us, cost.serial_k_us)
+            costs[s] = cost.total_us
+        assert all(costs[winner] < costs[s] for s in costs if s != winner)
+
+
+def test_serial_k_floor_and_overlay_precedence():
+    common = dict(grid=4, cores=1, split_k=2, m=4, n=64, weight_bytes=1000,
+                  dram_read_gbs=1., t_tile_us=1., rho=.5)
+    base = hw.evaluate_split_k_cost(**common)
+    assert hw.evaluate_split_k_cost(**common, k=4096) == base
+    assert hw.evaluate_split_k_cost(**common, serial_k_us_per_4k=62.) == base
+    for rate, expected in ((0., 31.), (96., 48.)):
+        cost = hw.evaluate_split_k_cost(**common, k=4096, serial_k_us_per_4k=62.,
+                                        split_overlay=SplitCostOverlay(2., serial_k_us_per_4k=rate))
+        assert cost.body_us == cost.serial_k_us == expected
+        assert cost.total_us == expected + cost.join_us
 
 
 def test_ltw_flip():
@@ -374,7 +432,7 @@ def test_ltw_flip():
 def test_solver_panels_and_overlay(monkeypatch):
     profile = REFERENCE_TARGET_PROFILES["m4_max_40c"]
     query = hw.WorkloadQuery(M=8, N=4096, K=4096, allowed_dtypes=("s8",), split_k_candidates=(2,))
-    overlay = SplitCostOverlay(3., issue_us=.5)
+    overlay = SplitCostOverlay(3., issue_us=.5, serial_k_us_per_4k=62.)
     widths = []
     candidate = hw._candidate
 
@@ -387,6 +445,7 @@ def test_solver_panels_and_overlay(monkeypatch):
     assert widths[:5] == [64, 32, 16, 8, 128]
     assert plan.tile_n < 64
     assert plan.sync_mode == "two_stage" and dict(plan.rationale)["barrier_us"] == 3.5
+    assert dict(plan.rationale)["serial_k_us"] == 31.
     changed = replace(profile.hw, sync=replace(profile.hw.sync, serial_drain_us=100., issue_us=99.))
     assert hw.solve_hardware_plan(changed, query, split_overlay=overlay).estimated_op_us == plan.estimated_op_us
     with pytest.raises(ValueError, match="SKU"):
@@ -404,6 +463,12 @@ def test_schedule_merge_overlay():
     assert after.total_us - before.total_us == pytest.approx(7.82)
     single = cs.estimate_schedule_cost(SPEC, replace(vector, split_k=1), target, split_overlay=overlay)
     assert single.t_merge_us == 0
+    # Force the serial floor above the existing memory and compute estimates.
+    slow = replace(overlay, serial_k_us_per_4k=1000.)
+    limited = cs.estimate_schedule_cost(SPEC, vector, target, split_overlay=slow)
+    assert limited.total_us == pytest.approx(target.issue_us + 250. + before.t_merge_us)
+    assert cs.build_cache_key(SPEC, target, split_overlay=slow)[0] != cs.build_cache_key(
+        SPEC, target, split_overlay=overlay)[0]
 
 
 def test_cache_and_wave_overrides():

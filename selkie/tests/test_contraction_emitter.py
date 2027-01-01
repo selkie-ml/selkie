@@ -149,7 +149,13 @@ def test_dispatch(target, backend):
     result = dispatch(_spec(), SCHEDULE)
     assert result.mode == "reg_vec" and result.program == emit_contraction(_spec(), SCHEDULE, target)
     assert result.delegate_ref is None
-    for schedule in (replace(SCHEDULE, bm=16), replace(SCHEDULE, family=ContractionFamily.MMA_MFMA),
+    oversized = replace(SCHEDULE, bm=16)
+    with pytest.raises(ValueError, match="REG_VEC.*bm <= 8"):
+        emit_contraction(_spec(), oversized, target)
+    with pytest.raises(ValueError, match="REG_VEC.*bm <= 8"):
+        dispatch(_spec(), oversized)
+    for schedule in (replace(oversized, family=ContractionFamily.MMA_MFMA),
+                     replace(SCHEDULE, family=ContractionFamily.MMA_MFMA),
                      replace(SCHEDULE, family=ContractionFamily.NAX_TCGEN05)):
         with pytest.raises(ValueError, match="contraction_dispatch"):
             emit_contraction(_spec(), schedule, target)

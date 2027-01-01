@@ -819,6 +819,7 @@ class SplitKCost:
     eta_mem: float
     memory_gbs: float
     waves: int
+    serial_k_us: float = 0.0
 
 
 def evaluate_split_k_cost(*, grid: int, cores: int, split_k: int, m: int, n: int,
@@ -828,16 +829,19 @@ def evaluate_split_k_cost(*, grid: int, cores: int, split_k: int, m: int, n: int
                           coherent_1tg_gbs: float | None = None, acc_bytes: int = 4,
                           alu_tops: float = 1., clock: float = 1., rho: float = 1.,
                           serial_drain_us: float = 0., issue_us: float = 0., join: str | None = None,
-                          split_overlay: SplitCostOverlay | None = None, expected_sku: str = ""
+                          split_overlay: SplitCostOverlay | None = None, expected_sku: str = "",
+                          k: int = 0, serial_k_us_per_4k: float = 0.0
                           ) -> SplitKCost:
     """Price a split on an unsplit grid. t_tile_us is *per partition*, including padding.
 
     Working-set pressure applies to the body. Partial buffers have their own
     reuse distance. A coherent join only transfers the non-local partials.
+    The serial loop bounds one threadgroup's latency over its share of the full K.
     """
     _ints(grid, cores, split_k, m, n, acc_bytes)
+    _ints(k, minimum=0)
     _numbers(working_set_bytes, l2_bytes, weight_bytes, replicated_input_bytes, output_bytes,
-             t_tile_us, issue_us)
+             t_tile_us, issue_us, serial_k_us_per_4k)
     _numbers(rho, maximum=1.)
     # Some measured drains are signed residuals after subtracting issue time.
     _numbers(serial_drain_us, minimum=None)
@@ -848,6 +852,8 @@ def evaluate_split_k_cost(*, grid: int, cores: int, split_k: int, m: int, n: int
         hit_override, wave_override = overlay.cache_hit_override, overlay.wave_eff_override
         coherent_1tg_gbs = overlay.coherent_1tg_gbs or coherent_1tg_gbs
         serial_drain_us = overlay.barrier_drain_us
+        if overlay.serial_k_us_per_4k > 0:
+            serial_k_us_per_4k = overlay.serial_k_us_per_4k
         if overlay.issue_us is not None:
             issue_us = overlay.issue_us
     if join is None:
@@ -878,6 +884,10 @@ def evaluate_split_k_cost(*, grid: int, cores: int, split_k: int, m: int, n: int
     memory = (weight_bytes + split_k * replicated_input_bytes + output_bytes) / (bw * eta_mem * 1000)
     compute = groups * t_tile_us / (cores * eta_wave)
     body = max(memory, compute) + (1 - rho) * min(memory, compute)
+    serial_k_us = 0.0
+    if k > 0 and serial_k_us_per_4k > 0:
+        serial_k_us = (k / 4096.0) * (serial_k_us_per_4k / split_k)
+        body = max(body, serial_k_us)
     partials = split_k * m * n * acc_bytes if split_k > 1 else 0
     barrier = serial_drain_us + issue_us if partials and join == "two_stage" else 0.
     alpha = 2. if join == "two_stage" else (split_k - 1) / split_k
@@ -885,7 +895,7 @@ def evaluate_split_k_cost(*, grid: int, cores: int, split_k: int, m: int, n: int
     reduction = m * n * (split_k - 1) / (1e6 * alu_tops * clock)
     join_us = barrier + workspace + reduction
     return SplitKCost(body + join_us, body, memory, compute, join_us, barrier, workspace,
-                      reduction, partials, eta_wave, eta_mem, bw, waves)
+                      reduction, partials, eta_wave, eta_mem, bw, waves, serial_k_us)
 
 
 def _cost(hw, q, a, law, n, grid, split, join, rho, *, split_overlay: SplitCostOverlay | None = None,
@@ -912,7 +922,8 @@ def _cost(hw, q, a, law, n, grid, split, join, rho, *, split_overlay: SplitCostO
         tile_ops = 2 * tile_m * n * _round_up(ceil(q.K / split), a.atom_k)
         lhs = ceil(_round_up(max(q.M, a.min_gemm_m), a.small_m_tile_m) * q.K * a.a_bits / 8)
         cost = evaluate_split_k_cost(
-            grid=grid, cores=cores, split_k=split, m=q.M, n=q.N, weight_bytes=reads - lhs + coalescing,
+            grid=grid, cores=cores, split_k=split, m=q.M, n=q.N, k=q.K,
+            weight_bytes=reads - lhs + coalescing,
             replicated_input_bytes=lhs, output_bytes=writes, acc_bytes=ceil(a.acc_bits / 8),
             working_set_bytes=working_set_bytes, dram_read_gbs=main.read_gbs,
             l2_bytes=cache.full_hit_bytes if cache else 0, l2_gbs=cache.read_gbs if cache else None,
@@ -921,7 +932,8 @@ def _cost(hw, q, a, law, n, grid, split, join, rho, *, split_overlay: SplitCostO
             serial_drain_us=hw.sync.serial_drain_us, issue_us=hw.sync.issue_us, join=join,
             split_overlay=split_overlay)
         return cost.total_us + epilogue, dict(
-            memory_us=cost.memory_us, compute_us=cost.compute_us, epilogue_us=epilogue,
+            memory_us=cost.memory_us, compute_us=cost.compute_us, serial_k_us=cost.serial_k_us,
+            epilogue_us=epilogue,
             overlap_us=rho * min(cost.compute_us, cost.memory_us), occupancy=cost.eta_wave,
             effective_tops=throughput * cost.eta_wave, workspace_bytes=cost.workspace_bytes,
             coalescing_bytes=coalescing, workspace_us=cost.workspace_us, reduction_us=cost.reduction_us,

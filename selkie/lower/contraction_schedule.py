@@ -566,7 +566,7 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
         # device-wide join are priced separately from in-group barriers.
         service_factor = (full * service(resident) + service(rem)) / q
         cost = evaluate_split_k_cost(
-            grid=grid // active, cores=target.active_cores, split_k=active, m=spec.m, n=spec.n,
+            grid=grid // active, cores=target.active_cores, split_k=active, m=spec.m, n=spec.n, k=spec.k,
             acc_bytes=4 * dual, weight_bytes=rhs * _ceil(spec.n, width) * active,
             replicated_input_bytes=lhs * _ceil(spec.m, s.bm), output_bytes=output * grid,
             t_tile_us=tile / q, dram_read_gbs=target.dram_gbs / service_factor,
@@ -576,6 +576,9 @@ def _estimate(spec: ContractionSpec, candidate: ScheduleCandidate,
         mem = max(cost.memory_us, (rhs + lhs + output) * grid / (1000 * target.l2_gbs))
         tile, merge = cost.compute_us, cost.join_us
     total = target.issue_us + max(mem, tile) + (1 - target.overlap_mem) * min(mem, tile) + merge
+    if split_overlay and cost.serial_k_us:
+        # Preserve the per-threadgroup floor after accounting for repeated L2 reads.
+        total = max(total, target.issue_us + cost.serial_k_us + merge)
     return ScheduleCostEstimate(**common, full_waves=full, tail_tgs=rem, wave_tail_factor=padding,
                                 t_mem_us=mem, t_math_us=math, t_deq_us=deq,
                                 t_lds_us=shared, t_merge_us=merge, total_us=total)

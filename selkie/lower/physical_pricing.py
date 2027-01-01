@@ -11,7 +11,7 @@ from .io_floor import (IOAccess, IOAccounting, _counts, account_io, compute_io_f
 
 @dataclass(frozen=True, slots=True)
 class SplitCostOverlay:
-    """Calibrated boundary costs and optional memory service measurements."""
+    """Calibrated boundary costs, memory service and per-threadgroup K-loop latency."""
     barrier_drain_us: float
     sku_fingerprint: str = ""
     issue_us: float | None = None
@@ -20,12 +20,13 @@ class SplitCostOverlay:
     wave_eff_override: float | None = None
     two_stage: bool = True
     cache_regime: str = "auto"
+    serial_k_us_per_4k: float = 0.0
 
     def __post_init__(self):
         for name in ("barrier_drain_us", "issue_us", "coherent_1tg_gbs",
-                     "cache_hit_override", "wave_eff_override"):
+                     "cache_hit_override", "wave_eff_override", "serial_k_us_per_4k"):
             value = getattr(self, name)
-            if value is None and name != "barrier_drain_us":
+            if value is None and name not in ("barrier_drain_us", "serial_k_us_per_4k"):
                 continue
             if (type(value) not in (int, float) or not isfinite(value) or value < 0
                     or (name in ("coherent_1tg_gbs", "wave_eff_override") and not value)
