@@ -3,18 +3,25 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+import ctypes
+import errno
+import fcntl
+from functools import lru_cache
 import json
 from math import isfinite
 from numbers import Real
 import os
 from pathlib import Path
+import platform
 import re
 import resource
 import sys
 import stat
+import struct
 import subprocess
 import tempfile
+from time import perf_counter_ns
 from typing import Any, Protocol, TypeVar
 import xml.etree.ElementTree as ET
 
@@ -25,6 +32,7 @@ from .runner import rusage_delta
 __all__ = (
     "COUNTING_MODES", "build_recording_options", "rusage_delta", "measure_with_rusage",
     "parse_xctrace_xml", "normalize_cpu_sme_record", "capture_xctrace_cpu_counters",
+    "PerfCounterProvider", "try_open_perf", "measure_with_perf", "cpu_vendor",
 )
 
 COUNTING_MODES = (
@@ -71,7 +79,7 @@ def measure_with_rusage(fn: Callable[[], _T], runner: _Runner | None = None) -> 
         from .runner import CpuSmeRunner
         runner = CpuSmeRunner()
     before = runner.rusage_snapshot()
-    linux = sys.platform.startswith("linux") and not before.get("supported")
+    linux = sys.platform.startswith("linux") and not before.get("available", before.get("supported"))
     if linux:
         start = resource.getrusage(resource.RUSAGE_SELF)
     result = fn()
@@ -81,6 +89,120 @@ def measure_with_rusage(fn: Callable[[], _T], runner: _Runner | None = None) -> 
         delta.update(d_user_ns=round((end.ru_utime-start.ru_utime)*1e9),
                      d_system_ns=round((end.ru_stime-start.ru_stime)*1e9))
     return result, delta
+
+
+@lru_cache(maxsize=1)
+def cpu_vendor():
+    machine = platform.machine().lower()
+    if machine in ("arm64", "aarch64") or machine.startswith("arm"):
+        return "apple" if sys.platform == "darwin" else "arm"
+    if machine in ("x86_64", "amd64", "i386", "i686"):
+        if sys.platform == "darwin":
+            return "intel"
+        try:
+            with open("/proc/cpuinfo", encoding="ascii", errors="replace") as f:
+                info = f.read(4096)
+        except OSError:
+            info = platform.processor()
+        if "AuthenticAMD" in info:
+            return "amd"
+        if "GenuineIntel" in info:
+            return "intel"
+    return "generic"
+
+
+_OPTIONAL_PERF_ERRORS = {errno.EACCES, errno.EPERM, errno.ENOSYS, errno.ENODEV, errno.EOPNOTSUPP}
+_denied_pid = None
+
+
+def _perf_event_open(event, leader):
+    nr = {"x86_64": 298, "aarch64": 241, "arm64": 241, "riscv64": 241}.get(platform.machine())
+    if sys.platform != "linux" or nr is None:
+        raise OSError(errno.ENOSYS, "perf_event_open")
+    # PERF_ATTR_SIZE_VER0, PERF_TYPE_HARDWARE. Start disabled, EL0 only.
+    attr = ctypes.create_string_buffer(64)
+    struct.pack_into("=IIQ", attr, 0, 0, len(attr), event)
+    struct.pack_into("=Q", attr, 40, 1 | 1 << 5 | 1 << 6)
+    syscall = ctypes.CDLL(None, use_errno=True).syscall
+    syscall.restype = ctypes.c_long
+    return syscall(nr, ctypes.byref(attr), 0, -1, leader, 8)  # PERF_FLAG_FD_CLOEXEC
+
+
+def _checked(value):
+    if value == -1:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    return value
+
+
+class PerfCounterProvider:
+    """One calling-thread event group. Worker-pool IPC is not implied."""
+
+    def __init__(self, opener=None):
+        self.available = False
+        self._stack = ExitStack()
+        self._opener = opener or _perf_event_open
+
+    def close(self):
+        self.available = False
+        self._stack.close()
+
+    def _optional(self, operation):
+        global _denied_pid
+        try:
+            return operation()
+        except OSError as exc:
+            if not isinstance(exc, PermissionError) and exc.errno not in _OPTIONAL_PERF_ERRORS:
+                raise
+            _denied_pid = os.getpid()
+            self.close()
+
+    def _open(self):
+        self.cycles = _checked(self._opener(0, -1))
+        self._stack.callback(os.close, self.cycles)
+        self.instructions = _checked(self._opener(1, self.cycles))
+        self._stack.callback(os.close, self.instructions)
+        self.available = True
+        self._stack.callback(setattr, self, "available", False)
+
+    def open(self):
+        if not self.available and _denied_pid != os.getpid():
+            try:
+                self._optional(self._open)
+            except BaseException:
+                self.close()
+                raise
+        return self
+
+    def _read(self):
+        _checked(fcntl.ioctl(self.cycles, 0x2401, 1))  # DISABLE, GROUP
+        data = [_checked(os.read(fd, 8)) for fd in (self.cycles, self.instructions)]
+        if all(len(item) == 8 for item in data):
+            cycles, instructions = (int.from_bytes(item, sys.byteorder) for item in data)
+            if cycles:
+                return dict(available=True, d_cycles=cycles, d_instructions=instructions,
+                            ipc=instructions / cycles)
+
+    def measure(self, fn):
+        with self._stack:
+            self.open()
+            if self.available:
+                self._optional(lambda: _checked(fcntl.ioctl(self.cycles, 0x2400, 1)))  # ENABLE, GROUP
+            start = perf_counter_ns()
+            result = fn()
+            elapsed = perf_counter_ns() - start
+            delta = self._optional(self._read) if self.available else None
+            if delta is None:
+                delta = dict(available=False, d_cycles=None, d_instructions=None, ipc=None)
+            return result, dict(delta, d_wall_ns=elapsed)
+
+
+def try_open_perf(opener=None):
+    return PerfCounterProvider(opener).open()
+
+
+def measure_with_perf(fn, provider=None, *, opener=None):
+    return (provider or PerfCounterProvider(opener)).measure(fn)
 
 
 def _xml(xml: str) -> ET.Element:
@@ -240,17 +362,26 @@ def normalize_cpu_sme_record(
     counting_mode: str | None = None, capture_mode: CaptureMode = "in_situ_whole_graph",
     granularity: CounterGranularity = "family", expected_ops: int = 0,
     working_set_bytes: int = 0, dispatch_count: int = 1, workers: int = 1,
-    extra_metrics: Mapping[str, float] | None = None,
+    extra_metrics: Mapping[str, float] | None = None, vendor: str | None = None,
 ) -> KernelCounterRecord:
     """Use wall time for the shared duration field and preserve raw CPU units."""
     metrics: dict[str, Any] = {f"cpu_sme.{k.removeprefix('cpu_sme.')}": v
                                for k, v in (extra_metrics or {}).items()
                                if isinstance(k, str) and k.strip()}
     metrics.update({"cpu_sme.wall_us": wall_us, "cpu_sme.workers": workers})
+    cycles = instructions = ipc = None
     if rusage:
-        for key in ("ipc", "d_cycles", "d_instructions", "freq_ghz", "d_cntvct_ns",
-                    "d_user_ns", "d_system_ns", "d_wall_ns"):
+        for key in ("d_user_ns", "d_system_ns", "d_wall_ns"):
             metrics["cpu_sme." + key.removeprefix("d_")] = rusage.get(key)
+        if (rusage.get("available", rusage.get("supported", True)) and
+                (rusage.get("d_cycles") or 0) > 0 and rusage.get("d_instructions") is not None
+                and rusage["d_instructions"] >= 0):
+            cycles, instructions = rusage["d_cycles"], rusage["d_instructions"]
+            ipc = instructions / cycles
+            metrics.update({"cpu_sme.ipc": ipc, "cpu_sme.cycles": cycles,
+                            "cpu_sme.instructions": instructions})
+            for key in ("freq_ghz", "d_cntvct_ns", "energy_mj"):
+                metrics["cpu_sme." + key.removeprefix("d_")] = rusage.get(key)
     if xctrace:
         for key in ("super_core_pct", "perf_core_pct"):
             metrics["cpu_sme." + key] = xctrace.get("core_type_ns", {}).get(key)
@@ -265,7 +396,8 @@ def normalize_cpu_sme_record(
         "cpu_sme", op_name=op_name, kernel_family=kernel_family or op_name, capture_mode=capture_mode,
         granularity=granularity, gpu_us=max(float(wall_us), 1e-6),
         expected_ops=expected_ops, working_set_bytes=working_set_bytes, dispatch_count=dispatch_count,
-        extra_vendor_metrics=pairs,
+        extra_vendor_metrics=pairs, vendor=vendor or cpu_vendor(),
+        ipc=ipc, cycles=cycles, instructions=instructions,
     )
 
 

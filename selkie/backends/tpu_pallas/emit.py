@@ -10,7 +10,8 @@ from ...contracts import require
 from ...dsl import MoeRoutingContract
 from ...lower.physical_ir import LaunchPolicy
 from ...lower.tpu_ir import TpuKernelLaunch
-from ...lower.tpu_schedule import load_tpu_v1, resident_moe_buffers, resident_moe_bytes
+from ...lower.tpu_schedule import (dma_dense_vmem_bytes, load_tpu_v1, resident_moe_buffers,
+                                   resident_moe_bytes)
 from ...segmented_work import raw_tiles
 
 
@@ -121,9 +122,7 @@ class _BoundKernel:
 
 def emit(launch: TpuKernelLaunch | str, *, arch="v6e", interpret=False, **options):
     """Bind static options. Operands and weight arrays are supplied at invocation."""
-    from .kernels.primitives import tile_size
-
-    tile_size(arch)
+    require(arch in ("v6e", "v5e"), "expected v6e or v5e")
     routing = None
     resident = None
     family = launch
@@ -153,6 +152,24 @@ def emit(launch: TpuKernelLaunch | str, *, arch="v6e", interpret=False, **option
         routing = policy.routing
         require(routing is None or family == "ragged_gmm_moe",
                 "routing requires a ragged expert kernel")
+        if schedule.implementation_id == "dma_dense":
+            from .dma_dense import build_dma_dense
+
+            require(arch == "v6e" and family == "dense" and schedule.split_k == 1
+                    and schedule.accumulate_dtype == "float32" and schedule.reduction == "ordered"
+                    and launch.dense_shape is not None and len(launch.weight_layouts) == 1
+                    and launch.weight_layouts[0][0] == "bf16"
+                    and schedule.dma_slots in (2, 4) and
+                    launch.vmem_bytes >= dma_dense_vmem_bytes(schedule.tile_m, schedule.tile_n,
+                        schedule.tile_k, schedule.buffers, schedule.dma_slots),
+                    "invalid DMA dense launch")
+            _bind(options, dict(tile_m=schedule.tile_m, tile_n=schedule.tile_n, tile_k=schedule.tile_k,
+                                buffers=schedule.buffers, dma_slots=schedule.dma_slots,
+                                vmem_limit_bytes=schedule.vmem_limit_bytes, fp32_activations=False,
+                                dense_shape=launch.dense_shape))
+            return build_dma_dense(interpret=interpret, **options)
+        require(schedule.implementation_id == "legacy" and schedule.dma_slots is None,
+                "unsupported TPU implementation or DMA depth")
         if family == "w8a8_dense":
             tiles = (schedule.tile_m, schedule.tile_n, schedule.tile_k)
             require(type(schedule.split_k) is int and schedule.split_k in table.split_k

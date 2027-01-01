@@ -9,19 +9,12 @@ import os
 from pathlib import Path
 import platform
 from statistics import median
-from time import perf_counter_ns
+from time import monotonic_ns, perf_counter_ns
 
-import jax
-from jax import lax
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
-import jax.numpy as jnp
-import jaxlib
 import numpy as np
 
 from selkie.target import DeviceKey, ProbeMeasurement, TargetProfile, TPU_HARDWARE_PROFILES
 
-BF, FP = jnp.bfloat16, jnp.float32
 MIB = 1 << 20
 _IDENTITY = ("device_kind", "num_devices", "TPU_ACCELERATOR_TYPE", "jaxlib_version", "libtpu_version")
 _RECEIPT = Path(os.environ.get("SELKIE_TPU_RECEIPT", "/dev/shm/selkie_tpu_probe/summary.json"))
@@ -150,28 +143,36 @@ _TILE = (256, 256)
 def _hbm_read(count, source):
     # Mix the low mantissa bits before widening. A floating-point transform
     # can let XLA hoist the conversion and stream FP32 on every pass.
+    from jax import lax
+    import jax.numpy as jnp
     bits = lax.bitcast_convert_type(source, jnp.uint16)
 
     def read(i, acc):
-        values = lax.bitcast_convert_type(bits ^ i.astype(jnp.uint16), BF)
-        return acc + jnp.sum(values, dtype=FP)
+        values = lax.bitcast_convert_type(bits ^ i.astype(jnp.uint16), jnp.bfloat16)
+        return acc + jnp.sum(values, dtype=jnp.float32)
     return lax.fori_loop(0, count[0], read, jnp.float32(0))
 
 
-def _hbm_write(count, source):
+def _hbm_write(count, source, *, checksum=True):
+    from jax import lax
+    import jax.numpy as jnp
     def write(i, prev):
         # Only one word feeds back. The materialization barrier prevents
         # fusion with this gather or with the fixed final checksum.
         seed = prev[i, 0] + jnp.bfloat16(1)
-        lanes = jnp.arange(source.shape[1], dtype=BF) + seed
+        lanes = jnp.arange(source.shape[1], dtype=jnp.bfloat16) + seed
         return lax.optimization_barrier(jnp.broadcast_to(lanes, source.shape))
-    return jnp.sum(lax.fori_loop(0, count[0], write, source), dtype=FP)
+    result = lax.fori_loop(0, count[0], write, source)
+    return jnp.sum(result, dtype=jnp.float32) if checksum else result
 
 
-def _hbm_rw(count, source):
+def _hbm_rw(count, source, *, checksum=True):
+    from jax import lax
+    import jax.numpy as jnp
     def update(_, x):
         return x + jnp.bfloat16(0.0625)
-    return jnp.sum(lax.fori_loop(0, count[0], update, source), dtype=FP)
+    result = lax.fori_loop(0, count[0], update, source)
+    return jnp.sum(result, dtype=jnp.float32) if checksum else result
 
 
 def _vmem_sweeps(size):
@@ -185,6 +186,11 @@ def _vmem_limit(size):
 
 
 def _vmem_case(size, *, interpret=False):
+    import jax
+    from jax import lax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
     rows = size // (128 * 4)
     tile = (128, 128)
     chunks = rows // tile[0]
@@ -209,37 +215,46 @@ def _vmem_case(size, *, interpret=False):
 
         def checksum(i, total):
             return total + acc[section(i)]
-        out[...] = lax.fori_loop(0, chunks, checksum, jnp.zeros(tile, FP))
+        out[...] = lax.fori_loop(0, chunks, checksum, jnp.zeros(tile, jnp.float32))
 
     spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=1, scratch_shapes=(pltpu.VMEM((rows, 128), FP),))
-    out = jax.ShapeDtypeStruct(tile, FP)
+        num_scalar_prefetch=1, scratch_shapes=(pltpu.VMEM((rows, 128), jnp.float32),))
+    out = jax.ShapeDtypeStruct(tile, jnp.float32)
     call = pl.pallas_call(kernel, out_shape=out, grid_spec=spec, interpret=interpret,
                           compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_vmem_limit(size)))
-    return lambda n, x: jnp.sum(call(n, x), dtype=FP)
+    return lambda n, x: jnp.sum(call(n, x), dtype=jnp.float32)
 
 
 def _matmul(a, b):
+    from jax import lax
+    import jax.numpy as jnp
     if a.dtype == jnp.int8:
         return lax.dot_general(
             a, b, (((1,), (0,)), ((), ())),
             precision=lax.Precision.DEFAULT,
             preferred_element_type=jnp.int32,
         )
-    return jnp.dot(a, b, precision=lax.Precision.DEFAULT, preferred_element_type=FP)
+    return jnp.dot(a, b, precision=lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
 
 
 def _xla_mxu(count, a, b):
     # Alternate two dynamic lhs slices to defeat loop-invariant dot hoisting.
+    from jax import lax
+    import jax.numpy as jnp
     def step(i, acc):
         return acc + _matmul(a[i & 1], b)
-    dtype = jnp.int32 if b.dtype == jnp.int8 else FP
+    dtype = jnp.int32 if b.dtype == jnp.int8 else jnp.float32
     out = jnp.zeros((a.shape[1], b.shape[1]), dtype)
-    return jnp.sum(lax.fori_loop(0, count[0], step, out), dtype=FP)
+    return jnp.sum(lax.fori_loop(0, count[0], step, out), dtype=jnp.float32)
 
 
 def _mxu_case(dtype, n, *, interpret=False):
-    accum = jnp.int32 if dtype == jnp.int8 else FP
+    import jax
+    from jax import lax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    accum = jnp.int32 if dtype == jnp.int8 else jnp.float32
 
     def kernel(count, a, b, out):
         def step(i, acc):
@@ -249,27 +264,59 @@ def _mxu_case(dtype, n, *, interpret=False):
     spec = pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=1)
     out = jax.ShapeDtypeStruct((n, n), accum)
     call = pl.pallas_call(kernel, out_shape=out, grid_spec=spec, interpret=interpret)
-    return lambda n, a, b: jnp.sum(call(n, a, b), dtype=FP)
+    return lambda n, a, b: jnp.sum(call(n, a, b), dtype=jnp.float32)
 
 
-def _dma_case(mode, tiles, *, interpret=False, repeats=1):
-    slots = 2 if mode == "double_buffered" else 1
-    out_shape = (16, 128) if mode == "dma_only" else _TILE
+def simulate_dma_ring_schedule(total_tiles, dma_slots):
+    """Yield (event, absolute tile, slot), including the final drain waits."""
+    if (type(total_tiles) is not int or total_tiles < 0 or
+            type(dma_slots) is not int or dma_slots not in (1, 2, 4)):
+        raise ValueError("invalid DMA ring")
+    events = [("start", i, i) for i in range(min(total_tiles, dma_slots))]
+    for i in range(total_tiles):
+        slot = i % dma_slots
+        events.extend((("wait", i, slot), ("consume", i, slot)))
+        if i + dma_slots < total_tiles:
+            events.append(("start", i + dma_slots, slot))
+    return tuple(events)
 
-    def kernel(source, rhs, out, buffer, sem):
+
+def dma_ring_vmem_bytes(tile, dma_slots):
+    if (type(tile) is not tuple or len(tile) != 2 or
+            any(type(d) is not int or d <= 0 for d in tile) or
+            tile[0] < 16 or tile[0] % 8 or tile[1] % 128 or
+            type(dma_slots) is not int or dma_slots not in (1, 2, 4)):
+        raise ValueError("invalid DMA geometry")
+    return 2 * math.prod(tile) * dma_slots
+
+
+def _dma_case(mode, tiles, *, interpret=False, repeats=1, dma_slots: int | None = None, tile=_TILE):
+    slots = (2 if mode == "double_buffered" else 1) if dma_slots is None else dma_slots
+    if dma_ring_vmem_bytes(tile, slots) >= 16*MIB or tiles < 1 or repeats < 1:
+        raise ValueError("invalid DMA geometry")
+    import jax
+    from jax import lax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from .dma_dense import dma_ring
+
+    out_shape = (16, 128) if mode == "dma_only" else tile
+
+    def kernel(count, source, rhs, out, buffer, sem):
+        total_steps = count[0] * tiles
         def copy(i, slot):
-            return pltpu.make_async_copy(source.at[i], buffer.at[slot], sem.at[slot])
+            return pltpu.make_async_copy(source.at[lax.rem(i, jnp.int32(tiles))], buffer.at[slot], sem.at[slot])
 
         def transform(x):
             for _ in range(3):
-                x = _matmul(x, rhs[...]).astype(BF)
+                x = _matmul(x, rhs[...]).astype(jnp.bfloat16)
             return _matmul(x, rhs[...])
 
         zero = np.int32(0)
-        initial = jnp.zeros(out_shape, FP)
-        if slots == 2 or mode == "compute_only":
-            copy(zero, zero).start()
+        initial = jnp.zeros(out_shape, jnp.float32)
         if mode == "compute_only":
+            copy(zero, zero).start()
             copy(zero, zero).wait()
 
             def reuse(_, state):
@@ -277,42 +324,29 @@ def _dma_case(mode, tiles, *, interpret=False, repeats=1):
                 # reinjecting buffer[zero] under contraction to stay O(1) finite.
                 x, acc = state
                 y = transform(x)
-                return (y + buffer[zero]).astype(BF), acc + y
+                return (y + buffer[zero]).astype(jnp.bfloat16), acc + y
 
-            _, total = lax.fori_loop(0, tiles * repeats, reuse, (buffer[zero], initial))
+            _, total = lax.fori_loop(0, total_steps, reuse, (buffer[zero], initial))
             out[...] = total
             return
 
-        total_steps = tiles * repeats
-
-        def step(step_idx, acc):
-            i = lax.rem(step_idx, jnp.int32(tiles))
-            slot = step_idx & 1 if slots == 2 else zero
-            if slots == 2:
-                @pl.when(step_idx + 1 < total_steps)
-                def prefetch():
-                    nxt = lax.rem(step_idx + 1, jnp.int32(tiles))
-                    copy(nxt, slot ^ 1).start()
-            else:
-                copy(i, slot).start()
-            copy(i, slot).wait()
+        def consume(i, acc):
+            slot = i & (slots - 1)
             if mode == "dma_only":
-                # Consume a vector slice from every transfer, with no dot.
-                return acc + buffer[slot, :16, :128].astype(FP)
+                return acc + buffer[slot, :16, :128].astype(jnp.float32)
             return acc + transform(buffer[slot])
 
-        out[...] = lax.fori_loop(jnp.int32(0), total_steps, step, initial)
+        out[...] = dma_ring(total_steps, ((slots, copy),), consume, initial)
 
-    call = pl.pallas_call(
-        kernel, out_shape=jax.ShapeDtypeStruct(out_shape, FP),
-        in_specs=(pl.BlockSpec(memory_space=getattr(pltpu, "ANY", pl.ANY)), pl.BlockSpec()),
-        scratch_shapes=(pltpu.VMEM((slots, *_TILE), BF), pltpu.SemaphoreType.DMA((slots,))),
-        interpret=interpret,
-    )
+    spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1, in_specs=(pl.BlockSpec(memory_space=pl.ANY), pl.BlockSpec()),
+        scratch_shapes=(pltpu.VMEM((slots, *tile), jnp.bfloat16), pltpu.SemaphoreType.DMA((slots,))))
+    call = pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct(out_shape, jnp.float32),
+                          grid_spec=spec, interpret=interpret)
 
-    def run(src, rhs):
-        y = call(src, rhs)
-        return y, jnp.sum(y, dtype=FP)
+    def run(src, rhs, repeat_count=repeats):
+        y = call(jnp.asarray(repeat_count, jnp.int32).reshape((1,)), src, rhs)
+        return y, jnp.sum(y, dtype=jnp.float32)
     return run
 
 
@@ -330,33 +364,40 @@ def _routes(m, e, k):
 
 
 def _expert_forward(grouped_dot):
+    import jax
+    import jax.numpy as jnp
     def forward(x, gate_up, down, sizes, order, mix):
         k = mix.shape[1]
         rows = x[order // k]
-        gate, up = jnp.split(grouped_dot(rows, gate_up, sizes, preferred_element_type=FP), 2, axis=-1)
-        hidden = (jax.nn.silu(gate) * up).astype(BF)
-        projected = grouped_dot(hidden, down, sizes, preferred_element_type=FP)
+        gate, up = jnp.split(grouped_dot(rows, gate_up, sizes, preferred_element_type=jnp.float32), 2, axis=-1)
+        hidden = (jax.nn.silu(gate) * up).astype(jnp.bfloat16)
+        projected = grouped_dot(hidden, down, sizes, preferred_element_type=jnp.float32)
         routed = jnp.zeros_like(projected).at[order].set(projected, unique_indices=True)
-        y = (routed.reshape(*mix.shape, -1) * mix[..., None]).sum(axis=1).astype(BF)
-        return y, y.sum(dtype=FP)
+        y = (routed.reshape(*mix.shape, -1) * mix[..., None]).sum(axis=1).astype(jnp.bfloat16)
+        return y, y.sum(dtype=jnp.float32)
     return forward
 
 
 def _dense_experts(x, gate_up, down, ids, mix):
     # Original token order and individual expert matrices, independent of
     # both the sorted row permutation and ragged group boundaries.
-    pair = jnp.einsum("md,mkdf->mkf", x, gate_up[ids], preferred_element_type=FP)
+    import jax
+    from jax import lax
+    import jax.numpy as jnp
+    pair = jnp.einsum("md,mkdf->mkf", x, gate_up[ids], preferred_element_type=jnp.float32)
     g, u = jnp.split(pair, 2, axis=-1)
-    hidden = (jax.nn.silu(g) * u).astype(BF)
-    projected = jnp.einsum("mkf,mkfd->mkd", hidden, down[ids], preferred_element_type=FP)
-    return jnp.einsum("mkd,mk->md", projected, mix, precision=lax.Precision.HIGHEST).astype(BF)
+    hidden = (jax.nn.silu(g) * u).astype(jnp.bfloat16)
+    projected = jnp.einsum("mkf,mkfd->mkd", hidden, down[ids], preferred_element_type=jnp.float32)
+    return jnp.einsum("mkd,mk->md", projected, mix, precision=lax.Precision.HIGHEST).astype(jnp.bfloat16)
 
 
 def _expert_params(e, d, f):
     # Generate the large arrays on device once per geometry, outside timing.
+    import jax
+    import jax.numpy as jnp
     def weights(key, shape, fan_in):
         scale = math.sqrt(3 / fan_in)
-        return jax.random.uniform(key, shape, BF, minval=-scale, maxval=scale)
+        return jax.random.uniform(key, shape, jnp.bfloat16, minval=-scale, maxval=scale)
 
     def init(key):
         a, b = jax.random.split(key)
@@ -365,13 +406,15 @@ def _expert_params(e, d, f):
 
 
 def _delta_inputs():
+    import jax
+    import jax.numpy as jnp
     rng = np.random.default_rng(281)
 
     def normal(heads, width):
         return rng.standard_normal((512, 1, heads, width), dtype=np.float32)
 
     state = rng.standard_normal((1, 32, 128, 128), dtype=np.float32) * .05
-    q, k, v = (jnp.asarray(normal(h, 128), BF) for h in (16, 16, 32))
+    q, k, v = (jnp.asarray(normal(h, 128), jnp.bfloat16) for h in (16, 16, 32))
     # Include slowly decaying heads, so that errors across chunk boundaries
     # remain visible. The scan and chunked path share identical raw inputs.
     a_log = np.linspace(-1, 1, 32, dtype=np.float32)[:, None]
@@ -380,16 +423,20 @@ def _delta_inputs():
 
 
 def _delta_features(a_log, bias, q, k, v, a, b):
+    import jax
+    from jax import lax
+    import jax.numpy as jnp
     def normalized(x):
-        x = x.astype(FP)
+        x = x.astype(jnp.float32)
         x = x * lax.rsqrt(jnp.sum(x * x, axis=-1, keepdims=True) + 1e-6)
         return jnp.repeat(x, 2, axis=-2)
 
     log_g = -jnp.exp(a_log) * jax.nn.softplus(a + bias)
-    return normalized(q) * 128**-.5, normalized(k), v.astype(FP), log_g, jax.nn.sigmoid(b)
+    return normalized(q) * 128**-.5, normalized(k), v.astype(jnp.float32), log_g, jax.nn.sigmoid(b)
 
 
 def _delta_step(state, features):
+    import jax.numpy as jnp
     q, k, v, log_g, beta = features
     prior = state * jnp.exp(log_g)[..., None]
     delta = beta * (v - jnp.sum(prior * k[..., None, :], axis=-1))
@@ -400,17 +447,20 @@ def _delta_step(state, features):
 def _delta_decode(state, a_log, bias, *tokens):
     # Sixteen independent inputs with a strict recurrent state dependency.
     # Retain every output so all query projections survive optimization.
+    from jax import lax
+    import jax.numpy as jnp
     def body(i, carry):
         state, y = carry
         features = _delta_features(a_log, bias, *(x[i] for x in tokens))
         state, out = _delta_step(state, features)
         return state, y.at[i].set(out)
 
-    state, y = lax.fori_loop(0, 16, body, (state, jnp.zeros_like(tokens[2], dtype=FP)))
+    state, y = lax.fori_loop(0, 16, body, (state, jnp.zeros_like(tokens[2], dtype=jnp.float32)))
     return y, state, y.sum()
 
 
 def _delta_recurrent(state, a_log, bias, *tokens):
+    from jax import lax
     state, y = lax.scan(_delta_step, state, _delta_features(a_log, bias, *tokens))
     return y, state, y.sum()
 
@@ -418,6 +468,8 @@ def _delta_recurrent(state, a_log, bias, *tokens):
 def _delta_chunked(state, a_log, bias, *tokens):
     # WY form. Solve all independent chunks together, leaving only eight
     # inter-chunk state updates on the serial path. [chunks,B,H,C,width]
+    from jax import lax
+    import jax.numpy as jnp
     c = 64
 
     def chunks(x):
@@ -463,6 +515,7 @@ class _Probes:
                 read=0, write=0, ops=0, dispatches=1):
         # JAX has no portable TPU event timer. Use fenced completion for
         # both timing vectors and do the checksum transfer outside timing.
+        import jax
         out = jax.block_until_ready(fn(*args))
         times = []
         if self.synthetic:
@@ -482,6 +535,9 @@ class _Probes:
         return median(times), out
 
     def slope(self, kind, variant, shape, fn, args, first, *, read=0, write=0, ops=0, batch=1):
+        import jax
+        from jax import lax
+        import jax.numpy as jnp
         def group(bound, *inputs):
             def step(i, total):
                 count, _ = lax.optimization_barrier((bound, i))
@@ -504,11 +560,13 @@ class _Probes:
             step_p *= 4
 
     def ceilings(self):
+        import jax
+        import jax.numpy as jnp
         rates = {}
         rng = np.random.default_rng(21)
         for size in (256 * MIB, 512 * MIB):
             shape = size // 256, 128
-            src = jax.device_put(rng.integers(0, 8, shape, dtype=np.int8).astype(BF))
+            src = jax.device_put(rng.integers(0, 8, shape, dtype=np.int8).astype(jnp.bfloat16))
             for kind, fn in (("read", _hbm_read), ("write", _hbm_write), ("rw", _hbm_rw)):
                 read = size if kind != "write" else 0
                 write = size if kind != "read" else 0
@@ -533,12 +591,12 @@ class _Probes:
             # Keep sweeps inside one Pallas launch so delta is multi-ms above fence jitter.
             sweeps = _vmem_sweeps(size)
             ns = self.slope("vmem", "fma", (size,), _vmem_case(size),
-                            (jnp.ones((128, 128), FP),), sweeps,
+                            (jnp.ones((128, 128), jnp.float32),), sweeps,
                             read=size, write=size, batch=1)
             bandwidth.append(2 * size / ns)
         rates["vmem_bw_gbs"] = max(bandwidth)
         small = []
-        for tag, dtype, unit in (("bf16", BF, "bf16_tflops"), ("s8", jnp.int8, "i8_tops")):
+        for tag, dtype, unit in (("bf16", jnp.bfloat16, "bf16_tflops"), ("s8", jnp.int8, "i8_tops")):
             for m, n in ((4096, 4096), (d, d), *((m, 2048) for m in (1, 2, 3, 4, 8, 16, 32, 64, 128, 256))):
                 lhs = rng.integers(-4, 5, (2, m, n), dtype=np.int8).astype(dtype)
                 rhs = rng.integers(-4, 5, (n, n), dtype=np.int8).astype(dtype)
@@ -561,8 +619,10 @@ class _Probes:
         return rates, drain, tuple(small)
 
     def fixtures(self):
+        import jax
+        import jax.numpy as jnp
         p = self.profile
-        src = jnp.full((128, 128), 2, BF)
+        src = jnp.full((128, 128), 2, jnp.bfloat16)
         count = jnp.array([4], jnp.int32)
         for label, fn, rate in (("read", _hbm_read, p.dram_read_gbs),
                                 ("write", _hbm_write, p.dram_write_gbs),
@@ -574,11 +634,11 @@ class _Probes:
                          fixture_ns=(read+write)/rate, read=read, write=write)
         size = MIB//4
         _, value = self.measure("vmem", "fma", (size,), jax.jit(_vmem_case(size, interpret=True)),
-                                (count, src.astype(FP)), passes=4, read=4*size, write=4*size,
+                                (count, src.astype(jnp.float32)), passes=4, read=4*size, write=4*size,
                                 fixture_ns=8*size/p.tpu.vmem_gbs)
         np.testing.assert_allclose(value, (10 - 8 * .999**4) * size/4, rtol=1e-4)
         n = p.tpu.mxu_dim
-        for tag, dtype in (("bf16", BF), ("s8", jnp.int8)):
+        for tag, dtype in (("bf16", jnp.bfloat16), ("s8", jnp.int8)):
             args = count, jnp.ones((2, n, n), dtype), jnp.ones((n, n), dtype)
             ops = 8*n**3
             rate = p.matrix_rate(f"{tag}_issued_{n}x{n}x{n}")
@@ -587,12 +647,14 @@ class _Probes:
             np.testing.assert_allclose(value, 4*n**3, rtol=1e-5)
 
     def dma(self):
+        import jax
+        import jax.numpy as jnp
         rng = np.random.default_rng(23)
         tile_counts = (16, 32) if self.synthetic else (512, 1024)
         repeats = 1 if self.synthetic else 4
         max_tiles = tile_counts[-1]
-        src = jax.device_put(rng.standard_normal((max_tiles, *_TILE), dtype=np.float32).astype(BF))
-        rhs = jax.device_put((rng.standard_normal(_TILE, dtype=np.float32)/32).astype(BF))
+        src = jax.device_put(rng.standard_normal((max_tiles, *_TILE), dtype=np.float32).astype(jnp.bfloat16))
+        rhs = jax.device_put((rng.standard_normal(_TILE, dtype=np.float32)/32).astype(jnp.bfloat16))
         times = []
         for tiles in tile_counts:
             sample = []
@@ -613,6 +675,9 @@ class _Probes:
         return _checked("dma_overlap_eff", (serial-buffered)/min(dma, compute))
 
     def moe(self):
+        import jax
+        from jax import lax
+        import jax.numpy as jnp
         ragged = jax.jit(_expert_forward(lax.ragged_dot))
         for e, f, fixtures in ((128, 768, (.12, .32, .50, 1.36)), (256, 512, (.10, .27, .44, 1.65))):
             d, k = 2048, 8
@@ -623,16 +688,17 @@ class _Probes:
                 if self.synthetic and m != 4:
                     continue
                 sizes, order, mix, ids = _routes(m, e, k)
-                args = jnp.asarray(x[:m], BF), *weights, *jax.device_put((sizes, order, mix))
+                args = jnp.asarray(x[:m], jnp.bfloat16), *weights, *jax.device_put((sizes, order, mix))
                 active = int(np.count_nonzero(sizes))
                 _, (y, _) = self.measure("ragged_moe", "ragged_dot", (e, m, k, d, f),
                                          ragged, args, fixture_ns=ms*1e6, ops=6*m*k*d*f,
                                          read=2*(3*active*d*f + m*d), write=2*m*d)
                 if m == 4:
                     ref = jax.jit(_dense_experts)(args[0], *weights, jnp.asarray(ids, jnp.int32), args[-1])
-                    np.testing.assert_allclose(y.astype(FP), ref.astype(FP), rtol=.02, atol=.02)
+                    np.testing.assert_allclose(y.astype(jnp.float32), ref.astype(jnp.float32), rtol=.02, atol=.02)
 
     def delta(self):
+        import jax
         state, a_log, bias, *tokens = _delta_inputs()
         outputs = []
         for label, s, fn, ms in (("decode", 1, _delta_decode, .013),
@@ -651,13 +717,19 @@ class _Probes:
 
 
 def available():
-    return jax.default_backend() == "tpu"
+    try:
+        import jax
+        return jax.default_backend() == "tpu"
+    except (ImportError, RuntimeError, OSError):
+        return False
 
 
 class TpuProbeDriver:
     """Explicit synthetic mode runs numerical checks on CPU. Live mode requires TPU."""
 
     def __init__(self, *, synthetic=False, sku=None):
+        import jax
+        import jaxlib
         self.synthetic = synthetic
         if synthetic:
             self.device = jax.devices("cpu")[0]
@@ -687,6 +759,7 @@ class TpuProbeDriver:
         return self._template.key
 
     def probe(self) -> tuple[TargetProfile, tuple[ProbeMeasurement, ...]]:
+        import jax
         probes = _Probes(self._template, self.synthetic)
         with jax.default_device(self.device):
             if self.synthetic:
@@ -701,6 +774,224 @@ class TpuProbeDriver:
                 rates["dma_overlap_eff"] = efficiency
                 profile = _measured(self._template, self.device_key(), rates, drain, small)
         return profile, tuple(probes.rows)
+
+
+# One 128 MiB pass per count. Deltas cover >=1 GiB or >=1 TFLOP.
+_STREAM_BYTES = 128 * MIB
+_STREAM_POINTS = (8, 24, 16)  # two slope points (>=1.5ms delta) and midpoint holdout
+_FAST_POINTS = {"dma2": (8, 16), "dma4": (8, 16),
+                "read": _STREAM_POINTS, "write": _STREAM_POINTS, "rw": _STREAM_POINTS,
+                "bf16": (32768, 65536), "int8": (32768, 65536),
+                "dispatch": (64, 256, 128), "step": (1,)}
+
+
+class ProbeWipeError(RuntimeError):
+    """The calibration backend must be retired after a failed device scrub."""
+
+
+class _LiveCalibration:
+    """Compile a single fixed signature for each microkernel, outside the timing loop."""
+
+    def __init__(self, dma_tile=_TILE):
+        self.dma_tile = dma_tile
+        self.quarantined = False
+        self.wipe_ok = False
+
+    def __enter__(self):
+        if self.quarantined:
+            raise ProbeWipeError("TPU calibration quarantined after wipe failure")
+        import jax
+        from .wipe import TpuEpisodeWiper, wipe_jax_buffers
+
+        if jax.default_backend() != "tpu" or _device_arch(jax.devices()[0].device_kind) != "v6e":
+            raise RuntimeError("TPU v6e required")
+        self.owner = TpuEpisodeWiper()
+        self.wipe_outputs = wipe_jax_buffers
+        self.wipe_ok = False
+        self.owner.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self.owner.__exit__(*exc)
+        except Exception as error:
+            self.quarantined = True
+            raise ProbeWipeError("TPU calibration wipe failed") from error
+        self.wipe_ok = not self.quarantined and self.owner.last_wipe_receipt["passed"]
+
+    def _measure(self, fn, args, *, calls, fence, reduce_sum):
+        # Retain at most one invocation, including every scalar in a dispatch
+        # chain. The checksum and verified donation of all results are untimed.
+        outputs = []
+        try:
+            start = perf_counter_ns()
+            outputs.append(fn(*args))
+            for _ in range(1, calls):
+                outputs.append(fn(outputs[-1]))
+            out = outputs[-1]
+            fence(out)
+            elapsed = perf_counter_ns() - start
+            if reduce_sum is None:
+                value = float(out)
+            else:
+                sums = []
+                for x in out if isinstance(out, tuple) else (out,):
+                    outputs.append(reduce_sum(x))
+                    sums.append(float(outputs[-1]))
+                value = tuple(sums) if isinstance(out, tuple) else sums[0]
+            return elapsed, value
+        finally:
+            try:
+                self.wipe_outputs(outputs)
+            except Exception as error:
+                self.quarantined = True
+                raise ProbeWipeError("TPU calibration output wipe failed") from error
+
+    def prepare(self, name):
+        import jax
+        import jax.numpy as jnp
+
+        def full(shape, value, dtype=jnp.bfloat16):
+            return self.owner.own(jnp.full(shape, value, dtype))
+
+        d = 256
+        if name.startswith("dma"):
+            tiles = _STREAM_BYTES // dma_ring_vmem_bytes(self.dma_tile, 1)
+            run = _dma_case("dma_only", tiles, dma_slots=int(name[-1]), tile=self.dma_tile)
+            rhs = full(_TILE, 1)
+            inputs = [(full((tiles, *self.dma_tile), v), rhs) for v in (1, 2)]
+            def kernel(count, src, rhs):
+                return run(src, rhs, count)[1]
+            def expected(n, v):
+                return n * tiles * v * 16 * 128
+        elif name in ("read", "write", "rw"):
+            inputs = [(full((_STREAM_BYTES//256, 128), v),) for v in (1, 2)]
+            op = _hbm_write if name == "write" else _hbm_rw
+            def kernel(count, src):
+                return _hbm_read(count, src) if name == "read" else op(count, src, checksum=False)
+            def expected(n, v):
+                if name == "read":
+                    # v is a power of two. XOR with i < 128 sets its BF16 mantissa.
+                    return v * (n + n*(n-1)/256) * (_STREAM_BYTES//2)
+                return (v + (n + 63.5 if name == "write" else n/16)) * (_STREAM_BYTES//2)
+        elif name in ("bf16", "int8"):
+            dtype = jnp.int8 if name == "int8" else jnp.bfloat16
+            inputs = [(full((2, d, d), -v, dtype), full(_TILE, 1, dtype)) for v in (1, 2)]
+            kernel = _mxu_case(dtype, d)
+            def expected(n, v):
+                return -v * n * d**3
+        elif name == "dispatch":
+            inputs = [(full((), v, jnp.float32),) for v in (1, 2)]
+            def kernel(x):
+                return x + jnp.float32(1)
+            def expected(n, v):
+                return v + n
+        else:
+            # Same four arguments and logits/KV result structure as the deployed step.
+            inputs = [({"embed": full(_TILE, v), "head": full(_TILE, 1)},
+                       full((), 1, jnp.int32), full((), 0, jnp.int32),
+                       full((1, 2, 1, 1, 8, d), 0)) for v in (1, 2)]
+            def kernel(weights, token, pos, cache):
+                x = weights["embed"][token]
+                return x @ weights["head"].T, cache.at[0, :, 0, 0, pos].set(x)
+            def expected(n, v):
+                return v*d*d, 2*v*d
+
+        counts = {n: full((1,), n, jnp.int32) for n in _FAST_POINTS[name]}
+        jax.block_until_ready((inputs, counts))
+        fn = jax.jit(kernel)
+        def sample(n, rotation):
+            args = inputs[rotation]
+            if name not in ("step", "dispatch"):
+                args = (counts[n], *args)
+            def checksum(x):
+                return jnp.sum(x, dtype=jnp.float32)
+            elapsed, value = self._measure(fn, args, calls=n if name == "dispatch" else 1,
+                fence=jax.block_until_ready, reduce_sum=checksum if name in ("step", "write", "rw") else None)
+            return elapsed, value, expected(n, rotation+1)
+        return sample
+
+
+def _block_rates(points):
+    """Fit the two slope points only. Keep the signed dispatch intercept separate."""
+    def center(name, count):
+        return median(points[name][str(count)])
+
+    def slope(name):
+        lo, hi = _FAST_POINTS[name][:2]
+        delta = center(name, hi) - center(name, lo)
+        if name != "dispatch" and delta <= 500_000:
+            raise ValueError(f"insufficient timing delta for {name}")
+        return delta / (hi-lo)
+
+    first = _FAST_POINTS["dispatch"][0]
+    issue = slope("dispatch")
+    return dict(dma_read_gbs={s: _STREAM_BYTES/slope("dma"+s) for s in ("2", "4")},
+                hbm_read_gbs=_STREAM_BYTES/slope("read"),
+                hbm_write_gbs=_STREAM_BYTES/slope("write"), hbm_rw_gbs=2*_STREAM_BYTES/slope("rw"),
+                mxu_bf16_tflops=2*256**3/(1000*slope("bf16")),
+                mxu_int8_tops=2*256**3/(1000*slope("int8")), dispatch_us=issue/1000,
+                dispatch_intercept_us=(center("dispatch", first)-first*issue)/1000,
+                step_overhead_us=center("step", 1)/1000)
+
+
+def calibration_rates(blocks):
+    """Aggregate block slopes without pooling different DMA regimes."""
+    rates = [_block_rates(p) for p in blocks]
+    if not rates:
+        raise ValueError("missing TPU calibration blocks")
+    summary = {k: median(r[k] for r in rates) for k in rates[0] if k != "dma_read_gbs"}
+    summary["dma_read_gbs"] = {s: median(r["dma_read_gbs"][s] for r in rates) for s in ("2", "4")}
+    summary["dma4_speedup"] = summary["dma_read_gbs"]["4"] / summary["dma_read_gbs"]["2"]
+    summary["block_spread"] = {}
+    for k in ("hbm_read_gbs", "hbm_write_gbs", "hbm_rw_gbs", "dispatch_us"):
+        values = [r[k] for r in rates]
+        summary["block_spread"][k] = max(values)/min(values)-1 if min(values) > 0 else None
+    if summary["dispatch_us"] <= 0:
+        summary["dispatch_us"] = summary["dispatch_intercept_us"] = None
+    return summary
+
+
+def run_tpu_calibration_probes(*, deadline_ns, clock_ns=None, driver=None, blocks=3, repeats=15,
+                               dma_tile=_TILE):
+    """A driver owns its buffers and returns (fenced_ns, checksum, reference) per call."""
+    clock = clock_ns or monotonic_ns
+    def check():
+        if clock() >= deadline_ns:
+            raise TimeoutError("TPU calibration deadline exceeded")
+
+    if type(blocks) is not int or blocks < 1 or type(repeats) is not int or repeats < 5:
+        raise ValueError("need positive blocks and at least five repetitions")
+    check()
+    if dma_ring_vmem_bytes(dma_tile, 4) >= 16*MIB or _STREAM_BYTES % dma_ring_vmem_bytes(dma_tile, 1):
+        raise ValueError("DMA tile must fit VMEM and divide the streaming footprint")
+    driver = _LiveCalibration(dma_tile) if driver is None else driver
+    samples = []
+    with driver as live:
+        runs = {}
+        def measure(name, n, rotation):
+            check()
+            ns, actual, reference = runs[name](n, rotation)
+            if (not math.isfinite(ns) or ns <= 0 or not np.isfinite(actual).all()
+                    or not np.allclose(actual, reference, rtol=1e-6, atol=0)):
+                raise ValueError(f"invalid timing or checksum mismatch for {name}")
+            return float(ns)
+
+        for name, counts in _FAST_POINTS.items():
+            check()
+            runs[name] = live.prepare(name)
+            measure(name, counts[0], 0)
+            measure(name, counts[1] if len(counts) > 1 else counts[0], 1)
+        for block in range(blocks):
+            points = {}
+            for name, counts in _FAST_POINTS.items():
+                points[name] = {str(n): tuple(measure(name, n, (i+block) % 2) for i in range(repeats))
+                                for n in counts}
+            samples.append(points)
+    if driver.wipe_ok is not True:
+        raise ProbeWipeError("TPU calibration wipe failed")
+    check()
+    return dict(calibration_rates(samples), blocks=tuple(samples), dma_tile=dma_tile, wipe_ok=True, parity_ok=True)
 
 
 def main(argv=None):

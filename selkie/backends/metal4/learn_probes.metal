@@ -1,14 +1,17 @@
 #include <metal_stdlib>
 using namespace metal;
 
-kernel void selkie_roof_launch_noop(device atomic_uint *checksum [[buffer(0)]],
-                                   constant uint &iters [[buffer(1)]],
-                                   uint lane [[thread_index_in_threadgroup]],
-                                   uint group [[threadgroup_position_in_grid]]) {
-    if (lane == 0) atomic_fetch_xor_explicit(checksum, iters ^ group, memory_order_relaxed);
+// One threadgroup per dispatch. The host binds a private output and either
+// the immutable seed (issue) or the preceding dispatch's result (drain).
+kernel void selkie_roof_launch_noop(device uint *output [[buffer(0)]],
+                                   constant uint &increment [[buffer(1)]],
+                                   device const uint *input [[buffer(2)]],
+                                   uint lane [[thread_index_in_threadgroup]]) {
+    if (lane == 0) *output = *input + increment;
 }
 
-kernel void selkie_roof_raw_barrier(device atomic_uint *checksum [[buffer(0)]],
+// Standalone threadgroup diagnostic only. The launch plan uses the kernel above.
+kernel void selkie_roof_raw_barrier(device uint *checksum [[buffer(0)]],
                                    constant uint &barriers [[buffer(1)]],
                                    uint lane [[thread_index_in_threadgroup]]) {
     threadgroup uint chain[2][256];
@@ -18,7 +21,7 @@ kernel void selkie_roof_raw_barrier(device atomic_uint *checksum [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
         acc = chain[j & 1][(lane + 32u) & 255u];
     }
-    if (lane == 0) atomic_fetch_xor_explicit(checksum, acc, memory_order_relaxed);
+    if (lane == 0) *checksum = acc;
 }
 
 kernel void selkie_roof_stream_rw(device const uint4 *src [[buffer(0)]],

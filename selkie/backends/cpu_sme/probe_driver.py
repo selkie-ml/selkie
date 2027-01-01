@@ -8,7 +8,9 @@ Q4 weight bytes gathered by one pool. No graph, encoder or cache is inferred.
 Both timing vectors hold synchronous CPU completion times, as there is no
 separate device clock. A barrier sample is the native median in nanoseconds.
 """
+from contextlib import contextmanager
 from math import prod
+from pathlib import Path
 import os
 import platform
 from statistics import median
@@ -17,7 +19,8 @@ from time import perf_counter_ns
 import numpy as np
 
 from selkie.target import DeviceKey, ProbeMeasurement, TargetProfile
-from .build_ext import device_info, sme2_available
+from selkie.counters import timing_quality
+from .cpu58_ops import pack_q4_nk
 from .runner import CpuSmeRunner
 
 
@@ -88,10 +91,10 @@ def _matrix(runner, session, rows, native):
     return tuple(rates)
 
 
-def _gather(runner, session, rows):
+def _gather(runner, session, rows, *, small=False):
     # Four disjoint selections over 204 MiB. Each timed call reads new
     # expert rows instead of replaying a small, cache-resident weight matrix.
-    e, n, k = 16, 6144, 4096
+    e, n, k = (16, 128, 256) if small else (16, 6144, 4096)
     x = _buffer(session, (1, k), np.float32, 1)
     selections = _buffer(session, (4, 1, 4), np.int32, 0)
     selections[:] = np.arange(e, dtype=np.int32).reshape(4, 1, 4).T
@@ -117,13 +120,14 @@ class CpuSmeProbeDriver:
     def __init__(self, workers=None):
         self.runner = CpuSmeRunner(workers=workers, fast_only=False)
         self.receipt = None
-        info = device_info()
-        self.profile58, self.probe58 = info["profile58"], info["probe58"]
-        self.native = sme2_available()
-        self.fast, self.wide = info["fast_tier_workers"], info["wide_tier_workers"]
-        arch = "sme2" if self.native else "neon" if info["has_neon"] else "portable"
-        if self.profile58["arch"] == 2 and self.profile58["usable"]:
-            arch = "amx" if self.profile58["tile"] == 2 else "x86_64"
+        info = self.runner.device_info()
+        self.profile58, self.probe58 = info.get("profile58", {}), info.get("probe58", {})
+        arch = detect_isa(info)
+        self.native = arch == "sme2"
+        self.fast = info.get("fast_tier_workers", 1)
+        self.wide = info.get("wide_tier_workers", 1)
+        info.setdefault("ncpu", os.cpu_count() or 1)
+        info.setdefault("svl_bytes", 0)
         sku = _cpu_brand()
         self._key = DeviceKey(
             backend="cpu_sme", device_uuid=f"{sku}-{platform.machine()}-{info['ncpu']}",
@@ -143,7 +147,7 @@ class CpuSmeProbeDriver:
         with runner.open_episode() as session:
             read, write, copy = _dram(runner, session, rows)
             rates = _matrix(runner, session, rows, self.native)
-            gather = _gather(runner, session, rows)
+            gather = _gather(runner, session, rows, small=runner.ext is None)
             barriers = []
             for wide, count in ((False, self.fast), (True, self.wide)):
                 times = tuple(round(runner.barrier_us(repeats=100, wide=wide) * 1000) for _ in range(3))
@@ -163,3 +167,220 @@ class CpuSmeProbeDriver:
             serial_drain_us=barriers[1], scope_us=0., enc_switch_us=None, graph_us=0.,
             event_us=0., residency=(), joins=())
         return profile, tuple(rows)
+
+
+def detect_isa(info, last=None):
+    """Decode usable CPU58 flags, narrowing to the actual kernel when known."""
+    p = info.get("profile58", {})
+    mask = p.get("usable", 0)
+    kernel = last.get("kernel") if last is not None else None
+    if last is not None and kernel not in (2, 3, 4, 5, 6, 7):
+        return "portable"
+    if kernel not in (2, 7):
+        if info.get("has_sme2") and info.get("svl_bytes") == 64:
+            return "sme2"
+        if (p.get("tile") == 2 and p.get("amx_tile_cfg_supported")
+                and mask & (1 << 23) and mask & (3 << 24)):
+            return "amx"
+    if mask & (1 << 18):
+        return "avx512"
+    if mask & (1 << 16):
+        return "avx2"
+    if info.get("has_neon") or mask & 1:
+        return "neon"
+    return "portable"
+
+
+def cache_geometry():
+    """Only report levels exposed by the OS. Sizes are per sharing domain."""
+    sizes = {}
+    if platform.system() == "Darwin":
+        import ctypes
+        for level, name in enumerate(("l1dcachesize", "l2cachesize", "l3cachesize"), 1):
+            for prefix in ("hw.perflevel0.", "hw."):
+                value = ctypes.c_uint64()
+                length = ctypes.c_size_t(8)
+                if not ctypes.CDLL(None).sysctlbyname((prefix + name).encode(), ctypes.byref(value),
+                                                       ctypes.byref(length), None, 0) and value.value:
+                    sizes[level] = value.value
+                    break
+    else:
+        for path in Path("/sys/devices/system/cpu/cpu0/cache").glob("index*"):
+            try:
+                if (path / "type").read_text().strip() == "Instruction":
+                    continue
+                size = (path / "size").read_text().strip().upper()
+                level = int((path / "level").read_text())
+                sizes[level] = int(size.rstrip("KM")) * {"K": 1024, "M": 1 << 20}.get(size[-1:], 1)
+            except (OSError, ValueError):
+                continue
+    return sizes
+
+
+def cache_level(size, geometry):
+    for level, capacity in sorted(geometry.items()):
+        if size <= capacity:
+            return f"L{level}" if level == 1 or level - 1 in geometry else "unknown"
+    return "DRAM" if geometry and size >= 2 * max(geometry.values()) else "unknown"
+
+
+def cpu_limit():
+    count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if quota != "max":
+            count = min(count, max(1, int(quota) // int(period)))
+    except (OSError, ValueError):
+        pass
+    return count
+
+
+def memory_limit(ram):
+    try:
+        return min(ram, int(Path("/sys/fs/cgroup/memory.max").read_text()))
+    except (OSError, ValueError):
+        return ram
+
+
+def worker_tiers(info, limit):
+    fast, wide = info.get("fast_tier_workers", 1), info.get("wide_tier_workers", 1)
+    cap = max(1, min(limit, cpu_limit(), wide, info.get("profile58", {}).get("allowed", wide)))
+    return sorted({min(cap, n) for n in (1, 2, 4, 8, fast, wide, cap) if n > 0})
+
+
+@contextmanager
+def verified_episode(runner):
+    session = None
+    try:
+        with runner.open_episode() as session:
+            yield session
+    finally:
+        if session is not None:
+            receipt = session.receipt
+            if not receipt or not receipt.verified_zero or receipt.verify_zero_status or runner.quarantined:
+                raise RuntimeError("CPU calibration wipe failed")
+
+
+def _bench(fn, check, repeats=5):
+    fn()
+    raw = []
+    for _ in range(repeats):
+        check()
+        start = perf_counter_ns()
+        result = fn()
+        raw.append((perf_counter_ns() - start) / 1000)
+    return result, dict(median_us=median(raw), repeats=len(raw), **timing_quality(raw))
+
+
+def _sweep(runner, session, geometry, sizes, check):
+    src = _buffer(session, (max(sizes),), np.uint8, 37)
+    dst = _buffer(session, src.shape, np.uint8, 0)
+    points = []
+    for size in sizes:
+        count = max(1, (1 << 20) // size)
+        a, b = src[:size], dst[:size]
+        for mode in ("read", "write", "copy"):
+            checksum, stats = _bench(lambda: runner.memory_sweep(a, b, mode, repeats=count), check)
+            expected = 1 if mode == "write" else 37
+            if mode == "read":
+                valid = checksum == 37 * size * count
+            else:
+                valid = b.min() == expected and b.max() == expected
+            if not valid:
+                raise RuntimeError("CPU sweep parity failed")
+            read = 0 if mode == "write" else size
+            write = 0 if mode == "read" else size
+            points.append(dict(size_bytes=size, working_set_bytes=read + write,
+                               level=cache_level(read + write, geometry), mode=mode,
+                               read_bytes=read, write_bytes=write, batch=count,
+                               gbs=(read + write) * count / (1000 * stats["median_us"]),
+                               implementation=runner.probe_implementation, **stats))
+    return points
+
+
+def _pack_rates(runner, session, check):
+    rates = {}
+    for kind, dtype in (("bf16", np.float32), ("fp32", np.float32), ("int8", np.int8), ("q4", np.uint8)):
+        w = _buffer(session, (256, 256), dtype, 1)
+        allocated = []
+        raw_fn = (lambda: pack_q4_nk(w)) if kind == "q4" else (lambda: runner.pack_b(w, kind))
+
+        def tracked():
+            arr = raw_fn()
+            allocated.append(arr)
+            return arr
+
+        try:
+            out, stats = _bench(tracked, check)
+            if not np.all(out == {"q4": 17, "bf16": 0x3f80}.get(kind, 1)):
+                raise RuntimeError("CPU weight pack parity failed")
+            rates[kind] = stats["median_us"] / out.nbytes
+        finally:
+            for arr in allocated:
+                arr.fill(0)
+                if arr.any():
+                    raise RuntimeError("CPU pack buffer wipe failed")
+    return rates
+
+
+def _matrix_points(runner, session, check, full):
+    points = []
+    shapes = [(1, 1024, 1024), (8, 1024, 1024), (256, 256, 256)]
+    if full:
+        shapes += [(1, 1024, 4096), (4, 1024, 1024), (16, 1024, 1024),
+                   (32, 1024, 1024), (512, 512, 512)]
+    for m, n, k in shapes:
+        check()
+        for kind in ("bf16", "int8", "fp32"):
+            dtype = np.int8 if kind == "int8" else np.float32
+            a = _buffer(session, (m, k), dtype, 1)
+            b = _buffer(session, (k, n), dtype, -2)
+            if runner.ext is None:
+                # Single-threaded contraction, exact for these BF16-representable values.
+                out = _buffer(session, (m, n), np.int32 if kind == "int8" else np.float32, 0)
+                def run():
+                    return np.einsum("ik,kj->ij", a, b, out=out, dtype=out.dtype, optimize=False)
+                variants = [("numpy", run)]
+            else:
+                variants = [("prepared", runner.prepare_gemm(a, b, kind)),
+                            ("inclusive", lambda: runner._gemm(a, b, kind))]
+                if m <= 32 and kind != "fp32" and runner.workers == 1:
+                    variants.append(("micro58", lambda: runner.micro58("gemm", a, b, kind=kind)))
+            for name, fn in variants:
+                result, stats = _bench(fn, check, repeats=5)
+                if not np.all(result == -2 * k):
+                    raise RuntimeError("CPU matrix parity failed")
+                info = runner.device_info()
+                last = info.get("last58", {})
+                points.append(dict(m=m, n=n, k=k, kind=kind, variant=name,
+                                   isa=detect_isa(info, last), kernel=last.get("kernel"),
+                                   workers=last.get("workers", 1),
+                                   tops=2*m*n*k / (1e6 * stats["median_us"]), **stats))
+    return points
+
+
+def micro_roof(runner, factory, limit, ram, check):
+    info, geometry = runner.device_info(), cache_geometry()
+    tiers = worker_tiers(info, limit)
+    sizes = [16 << 10, 256 << 10, 8 << 20, 128 << 20]
+    span = max(geometry.values(), default=0) * 2 + (8 << 20)
+    if max(geometry.values(), default=0) > 64 << 20 and span <= ram // 8:
+        sizes.append(span)
+    curves = []
+    for w in tiers:
+        check()
+        fast = w <= info.get("fast_tier_workers", 1)
+        tier = factory(workers=w, fast_only=fast) if runner.ext is not None else runner
+        full = w == tiers[-1]
+        with verified_episode(tier) as session:
+            dispatch = tier.barrier_us(wide=not fast)
+            points = _sweep(tier, session, geometry, sizes, check)
+            packing = _pack_rates(tier, session, check)
+            gather = _gather(tier, session, [], small=True)
+        with verified_episode(tier) as session:
+            matrix = _matrix_points(tier, session, check, full)
+        curves.append(dict(workers=w, fast_only=fast, dispatch_us=dispatch,
+                           implementation=tier.probe_implementation, working_sets=points,
+                           matrix=matrix, pack_us_per_byte=packing, q4_gbs=gather))
+    return dict(isa=detect_isa(info), worker_scaling=curves, wipe_ok=True,
+                cache_bytes={f"L{i}": size for i, size in geometry.items()})

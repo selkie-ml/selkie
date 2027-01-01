@@ -1,15 +1,19 @@
-"""Static-buffer TPU roof executable with runtime-only probe selection."""
+"""Diagnostic static-buffer executable and independent v6e stream calibration."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from hashlib import sha256
 import math
+from pathlib import Path
+from statistics import median
 import sys
+from time import monotonic_ns
 from typing import Sequence
 
 import numpy as np
 
 from ...runtime.learn_artifacts import BoundLearningBackend, RoofProbeRow, physical_roof_plan
-from ...runtime.learn_contracts import LiveIdentity
+from ...runtime.learn_contracts import LearningCapabilities, LiveIdentity, RoofPacket, SafetyProof
 
 _PROVENANCE = "diagnostic_only_synthetic_sync"
 
@@ -182,4 +186,189 @@ def open_learning_backend(target="auto", **bindings) -> TpuPallasLearningBackend
     try:
         return TpuPallasLearningBackend(**bindings) if jax.default_backend() == "tpu" else None
     except (AttributeError, OSError, RuntimeError):
+        return None
+
+
+def _probe_digest():
+    source = sha256()
+    for name in ("learn.py", "probe_driver.py", "dma_dense.py", "counter_capture.py", "wipe.py"):
+        source.update(Path(__file__).with_name(name).read_bytes())
+    return source.hexdigest()
+
+
+def _selkie_version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        return version("selkie-ml")
+    except PackageNotFoundError:
+        return "0.3.1"
+
+
+def _identity_for(profile, digest):
+    from ...learn_math import digest_json
+    from ...runtime.learn_calibration import v2_topology_digest
+    from ...target import LearnKey, SkuFingerprint
+
+    profile = replace(profile, projection_fixture=None)
+    sku = SkuFingerprint.from_target_profile(profile)
+    key = LearnKey.from_live(sku, profile.key, selkie_version=_selkie_version(),
+        driver_version=profile.key.driver, ram_bytes=profile.ram_bytes,
+        toolchain_digest=digest_json((profile.key.runtime, profile.key.sdk)),
+        topology_digest=v2_topology_digest(profile), probe_source_digest=digest,
+        estimator_revision="wave67c.tpu.v2")
+    return LiveIdentity(key, profile, sku)
+
+
+def _drift_pct(raw):
+    split = len(raw)//2
+    return 100*(median(raw[-split:])/median(raw[:split])-1)
+
+
+def _stable_dispatch(result):
+    from ...counters import timing_quality
+
+    spread = result["block_spread"]["dispatch_us"]
+    if spread is None or spread >= .03:
+        return False
+    for block in result["blocks"]:
+        for raw in block["dispatch"].values():
+            stats = timing_quality(raw)
+            if (abs(_drift_pct(raw)) > 2 or stats["iqr_over_median"] > .03
+                    or stats["p95_over_median"] > 1.06):
+                return False
+    return True
+
+
+class TpuLearningBackend(TpuPallasLearningBackend):
+    """Unprofiled micro-roofs. The inherited synthetic-sync probe remains diagnostic."""
+    cold_proof = "streaming"
+    capabilities = LearningCapabilities(frozenset(("bw", "direct_launch")), False, False,
+                                        False, False, False, False, True)
+
+    def __init__(self, *, identity=None, probe_driver=None, clock_ns=None, blocks=3, repeats=15):
+        from .probe_driver import TpuProbeDriver
+        from ...target import TPU_HARDWARE_PROFILES
+
+        self.probe_source_digest = _probe_digest()
+        if probe_driver is None:
+            found = _identity_for(TpuProbeDriver()._template, self.probe_source_digest)
+            if identity is not None and identity != found:
+                raise ValueError("TPU device identity mismatch")
+            identity = found
+        elif identity is None:
+            # Keep injected measurements out of any live device's learning namespace.
+            p = TPU_HARDWARE_PROFILES["tpu_v6e_1"]
+            key = replace(p.key, backend=self.backend, device_uuid="injected-v6e", driver="injected")
+            identity = _identity_for(replace(p, key=key), self.probe_source_digest)
+        p = identity.profile
+        if (not p.tpu or p.tpu.chips != 1 or p.key.arch != "v6e" or
+                p.key.sku not in ("tpu_v6e", "tpu_v6e_1") or p.key.backend != self.backend or
+                not (p.key.partition == "full" or p.key.partition.endswith("-chip"))):
+            raise ValueError("expected single-chip TPU v6e")
+        identity.sku.verify_profile(p)
+        super().__init__(identity=identity, clock_ns=clock_ns or monotonic_ns)
+        self.regime_payload = dict(dma_slots=4, double_buffer=True, timer_domain="host_wall",
+                                   vmem_bytes=p.tpu.mosaic_limit_bytes)
+        self._driver, self._blocks, self._repeats = probe_driver, blocks, repeats
+        self.quarantined = False
+
+    def calibration_packet(self, request, *, deadline_ns) -> RoofPacket:
+        from ...runtime.learn_calibration import calibration_regime
+        from .counter_capture import tpu_compiled_sample
+        from .probe_driver import (_FAST_POINTS, _STREAM_BYTES, ProbeWipeError,
+                                   run_tpu_calibration_probes)
+
+        if self.quarantined:
+            raise ProbeWipeError("TPU calibration quarantined after wipe failure")
+        identity = self.identity()
+        key = identity.key.digest
+        regime = calibration_regime(identity, self.probe_source_digest, self.regime_payload)
+        if (request.key_digest != key or request.implementation_digest != self.probe_source_digest or
+                request.regime_digest not in (None, regime) or request.cold_proof != self.cold_proof):
+            raise ValueError("TPU calibration request mismatch")
+        if _STREAM_BYTES < 2 * identity.sku.l2_bytes:
+            raise ValueError("insufficient TPU streaming footprint")
+        try:
+            result = run_tpu_calibration_probes(deadline_ns=deadline_ns, clock_ns=self._clock,
+                driver=self._driver, blocks=self._blocks, repeats=self._repeats,
+                dma_tile=(512, 512) if self._driver is None else (256, 256))
+        except ProbeWipeError:
+            self.quarantined = True
+            self.close()
+            raise
+        training, validation = [], []
+        # 67A treats drift as packet-wide. Keep an unstable dispatch campaign
+        # entirely diagnostic, without dropping individual outliers or blocks.
+        direct = _stable_dispatch(result)
+        for block, points in enumerate(result["blocks"]):
+            for name in ("read", "write", "dispatch"):
+                dispatch = name == "dispatch"
+                if dispatch and not direct:
+                    continue
+                for count, ns in points[name].items():
+                    n = int(count)
+                    raw = tuple(t/1000 for t in ns)
+                    read = n*_STREAM_BYTES if name == "read" else 0
+                    write = n*_STREAM_BYTES if name == "write" else 0
+                    attrs = dict(pure=True, synthetic=True, flush_ok=True, block_id=block,
+                        read_bytes=read, write_bytes=write, launches=n if dispatch else 1,
+                        dispatch_mode="direct" if dispatch else "device", timer_domain="host_wall",
+                        streaming_proof=True, streaming_bytes=read+write, regime_digest=regime,
+                        provenance="jax_dispatch" if dispatch else "xla_hbm_stream",
+                        passes=n, bytes_per_pass=0 if dispatch else _STREAM_BYTES)
+                    if name == "read" and n == _FAST_POINTS[name][0]:
+                        attrs["dma_tile"] = result["dma_tile"]
+                        attrs["tpu_aux_ns"] = {k: points[k] for k in ("dma2", "dma4", "rw", "bf16", "int8", "step")}
+                        if not direct:
+                            attrs["tpu_aux_ns"]["dispatch"] = points["dispatch"]
+                    dest = validation if n == _FAST_POINTS[name][-1] else training
+                    dest.append(tpu_compiled_sample(sku=identity.sku, kernel_class="stream",
+                        group_id=f"tpu.{block}.{name}.{count}", candidate_id=name, raw_us=raw,
+                        duration_us=median(raw), parity_ok=result["parity_ok"], anchor_drift_pct=_drift_pct(raw),
+                        static_attrs=attrs))
+        proof = SafetyProof(True, result["parity_ok"], 0, None, result["wipe_ok"], 0,
+                            True, True, True, True, key)
+        return RoofPacket(key, request.design_digest, self.probe_source_digest,
+            tuple(training), tuple(validation), proof, "selkie.learn.roof.v2",
+            ("bw", "direct_launch"), regime, self.regime_payload)
+
+    def fit_calibration(self, packet, *, records=(), anchors=()) -> dict:
+        from ...runtime.learn_fit import _safe
+        from .probe_driver import calibration_rates
+        from .xprof_calibrate import fit_live_logo_cv
+
+        if (not _safe(packet.safety) or packet.key_digest != self.identity().key.digest or
+                packet.implementation_digest != self.probe_source_digest):
+            raise ValueError("invalid TPU calibration proof")
+        blocks = {}
+        for sample in packet.training + packet.validation:
+            a = sample.static_attrs
+            if (sample.diagnostic_only or sample.tier != "tier0_calibration" or
+                    sample.parity_ok is not True or sample.record is not None or
+                    a.get("diagnostic_only") or a.get("provenance") == _PROVENANCE):
+                raise ValueError("invalid TPU calibration evidence")
+            points = blocks.setdefault(a["block_id"], {})
+            points.update(a.get("tpu_aux_ns", {}))
+            points.setdefault(sample.candidate_id, {})[str(a["passes"])] = tuple(t*1000 for t in sample.raw_us)
+        physical = calibration_rates(blocks.values())
+        physical["dma_tile"] = next(s.static_attrs["dma_tile"] for s in packet.training
+                                    if "dma_tile" in s.static_attrs)
+        physical["dispatch_diagnostic_only"] = not any(s.candidate_id == "dispatch" for s in packet.training)
+        records = tuple(records)
+        report = fit_live_logo_cv(records, physical=physical, anchors=anchors)
+        if not records:
+            # 67A applies this veto to physical channels only. LOGO ranking
+            # stays prediction_only until competing workloads are validated.
+            report["decision"] = "enabled"
+        return report
+
+
+def open_calibration_backend(target, *, identity=None, clock_ns=None, probe_driver=None):
+    """Explicit registry entry point. No discovery or SDK initialization at import."""
+    name = target if isinstance(target, str) else getattr(getattr(target, "key", None), "backend", None)
+    if name not in ("tpu_pallas", "auto"):
+        return None
+    try:
+        return TpuLearningBackend(identity=identity, clock_ns=clock_ns, probe_driver=probe_driver)
+    except (ImportError, OSError, RuntimeError, ValueError, IndexError):
         return None

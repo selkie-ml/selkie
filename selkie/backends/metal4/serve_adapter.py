@@ -170,6 +170,7 @@ def _host():
 
 class _MetalEngine(LogitsEngine):
     def __init__(self, tokenizer, model_path, native, **options):
+        self.target_profile = options.pop("target_profile", None)
         super().__init__(tokenizer, model_path, backend="metal4", **options)
         self._native = native
 
@@ -244,13 +245,14 @@ class _HFQ4MetalEngine(_MetalEngine):
 
 
 def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
-                        served_model_name=None, tokenizer=None):
+                        served_model_name=None, tokenizer=None, calibration=None):
     """Serve native affine Q4 checkpoints or indexed Qwen4 weights."""
     return _create(model_path, quant=quant, max_model_len=max_model_len,
+                   calibration=calibration,
                    served_model_name=served_model_name, tokenizer=tokenizer)
 
 
-def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, loaded=None):
+def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, loaded=None, calibration=None):
     from selkie.serve.hf_loader import check_qwen4_ple, is_qwen4_config, load_hf_model
 
     checks = BackendChecks("metal4", "Metal 4", _host())
@@ -310,6 +312,8 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
             raise RuntimeError("Device does not support Metal 4")
         if ext.is_quarantined():
             raise RuntimeError("Metal 4 device is quarantined")
+    from .learn import serving_prefill_chunk, serving_profile
+    profile = serving_profile(calibration, ext) if calibration is not None else None
     if tokenizer is None:
         tokenizer = checks.tokenizer(directory)
     if hf_q4:
@@ -320,8 +324,10 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
 
             weights = load_hf_q4_weights(directory, ext=ext)
             checks.vocabulary(tokenizer, weights.config.vocab_size)
-            native = HFQ4Metal4Engine(weights, ext=ext, max_batch=1, max_seq_len=max_model_len)
+            chunk = serving_prefill_chunk(profile, weights.config, max_model_len)
+            native = HFQ4Metal4Engine(weights, ext=ext, max_batch=1, max_seq_len=max_model_len, prefill_chunk=chunk)
             return _HFQ4MetalEngine(tokenizer, model_path, native, quant=codec,
+                                    target_profile=profile,
                                     max_model_len=max_model_len, served_model_name=served_model_name)
     with checks.require(f"cannot load Qwen4 weights from {directory}",
                         "model.safetensors.index.json and matching safetensors shards",
@@ -338,4 +344,5 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
         checks.vocabulary(tokenizer, weights.config.vocab)
         native = Qwen4NativeMetal4Engine(weights, ext=ext)
         return _MetalEngine(tokenizer, model_path, native, quant=codec,
+                            target_profile=profile,
                             max_model_len=max_model_len, served_model_name=served_model_name)

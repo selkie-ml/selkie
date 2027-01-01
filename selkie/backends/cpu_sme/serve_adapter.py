@@ -174,8 +174,12 @@ class _CpuCoreIRExecutor:
     retain reduction order, FP64 nonlinearities, casts and quantization fences.
     """
 
-    def __init__(self, loaded, ext, workers, stats, limit, quant, dtype):
+    def __init__(self, loaded, ext, workers, stats, limit, quant, dtype, *,
+                 calibration=None, choice_policy=None, explicit_workers=None):
         self.ext, self.workers, self.stats = ext, workers, stats
+        self.calibration, self.choice_policy = calibration, choice_policy
+        self.explicit_workers = explicit_workers
+        self.dictionaries = {}
         self.config, self.limit = loaded.hf_config, limit
         rope = self.config.params.get("rope_scaling") or {}
         if (rope.get("rope_type", rope.get("type")) in ("longrope", "su")
@@ -224,7 +228,19 @@ class _CpuCoreIRExecutor:
             else:
                 w = _float32(w)
                 kind = int(dtype != "bf16" or not np.array_equal(w, bf16_fence_np(w)))
-            self.panels[name] = kind, self._pack(kind, np.ascontiguousarray(w))
+            choice = self._choice(1, n, k, kind)
+            if choice and choice.packing == "inline":
+                weight = np.array(w, order="C", copy=True)
+                weight.flags.writeable = False
+                self.panels[name] = kind, weight
+                return name != "embed_tokens.weight"
+            panel = self._pack(kind, np.ascontiguousarray(w), choice=choice)
+            self.panels[name] = kind, panel
+            if kind == 0 and self.calibration and self.calibration.get("enable_dictionary"):
+                from .cost_model import gated_dictionary
+                plan = gated_dictionary(self.ext, panel, n, k, choice, 16)
+                if plan is not None:
+                    self.dictionaries[id(panel)] = plan
             return name != "embed_tokens.weight"
 
         # Preserve BF16 expert banks and only expand the rows chosen by TopK.
@@ -287,8 +303,9 @@ class _CpuCoreIRExecutor:
             # Gate/up share one activation across top-k. Down has one per route.
             routes = ids.reshape(-1, ids.shape[-1] if x.ndim == 3 else 1)
             result = ep.empty((*routes.shape, n))
+            choice = self._choice(len(routes), n, k, "q4")
             self.ext.moe(0, ep.copy(x.reshape(-1, k)), ep.copy(routes, np.int32),
-                         *self.packed[name][1:], None, result, self.workers)
+                         *self.packed[name][1:], None, result, choice.workers if choice else self.workers)
             self.stats["native_moe_calls"] += 1
             self.stats["native_projections"][name] += 1
             self.stats["q4_calls"] += 1
@@ -315,22 +332,50 @@ class _CpuCoreIRExecutor:
                        for group in np.split(codes, scales.shape[1], axis=1))
         self.packed[name] = ("q8", panels, scales)
 
-    def _pack(self, kind, matrix, episode=None):
+    def _choice(self, m, n, k, kind, dictionary=None):
+        if self.calibration is None and self.choice_policy is None:
+            return None
+        from .cost_model import execution_choice
+        precision = kind if isinstance(kind, str) else ("bf16", "fp32", "q8")[kind]
+        choice = execution_choice(
+            m, n, k, precision, calibration=self.calibration, policy=self.choice_policy, workers=self.explicit_workers,
+            default_workers=self.workers, reuse=16, dictionary=dictionary)
+        self.stats["last_choice"] = choice
+        return choice
+
+    def _pack(self, kind, matrix, episode=None, *, choice=None):
         m, k = matrix.shape
         step = (2, 1, 4)[kind]
         alloc = episode.empty if episode else np.empty
         panel = alloc(((m+31)//32, (k+step-1)//step, 32, step), (np.uint16, np.float32, np.int8)[kind])
-        self.ext.pack(kind, matrix, panel, False, self.workers)
+        if choice is None and episode is None:
+            choice = self._choice(1, m, k, kind)
+        if choice:
+            self.ext.pack(kind, matrix, panel, False, choice.workers, choice.fast_only)
+        else:
+            self.ext.pack(kind, matrix, panel, False, self.workers)
         return panel
 
     def _gemm(self, ep, kind, x, panel, n, *, out=None, packed=None):
+        dictionary = self.dictionaries.get(id(panel))
+        choice = self._choice(len(x), n, x.shape[1], kind, dictionary)
+        if panel.ndim == 2:
+            panel = self._pack(kind, panel, ep, choice=choice)
         if out is None:
             out = ep.empty((len(x), n), np.int32 if kind == 2 else np.float32)
         if packed is None:
-            packed = self._pack(kind, x, ep)
+            packed = self._pack(kind, x, ep, choice=choice)
+        elif choice:
+            self.ext.pack(kind, x, packed, False, choice.workers, choice.fast_only)
         else:
             self.ext.pack(kind, x, packed, False, self.workers)
-        self.ext.gemm(kind, packed, panel, out, x.shape[1], self.workers)
+        if choice is None:
+            self.ext.gemm(kind, packed, panel, out, x.shape[1], self.workers)
+        elif choice.packing == "dictionary":
+            dictionary.run(packed, out)
+        else:
+            from .cost_model import run_panels
+            run_panels(self.ext, kind, packed, panel, out, x.shape[1], choice)
         self.stats["native_gemm_calls"] += 1
         self.stats[("bf16", "f32", "int8")[kind] + "_gemm_calls"] += 1
         return out
@@ -379,7 +424,9 @@ class _CpuCoreIRExecutor:
             ids.fill(0)
             out = ep.empty((len(x), 1, n))
             # Wave 58's affine U4 kernel is routed. A dense matrix is one expert.
-            self.ext.moe(0, x, ids, *(a[None] for a in planes), None, out, self.workers)
+            choice = self._choice(len(x), n, x.shape[1], "q4")
+            self.ext.moe(0, x, ids, *(a[None] for a in planes), None, out,
+                         choice.workers if choice else self.workers)
             self.stats["native_moe_calls"] += 1
             self.stats["q4_calls"] += 1
             return out[:, 0]
@@ -575,13 +622,15 @@ class _CpuCoreIRExecutor:
 
 
 class CpuSmeServeEngine(LogitsEngine):
-    def __init__(self, loaded, *, workers, dtype, **options):
+    def __init__(self, loaded, *, workers, dtype, calibration="auto", choice_policy=None, **options):
         super().__init__(model_path=loaded.model_path, backend="cpu_sme", **options)
         if workers is not None and (type(workers) is not int or workers < 1):
             raise ValueError("workers must be a positive integer")
         checks = BackendChecks("cpu_sme", "CPU")
         with checks.require("cannot load Wave 58", "CPU extension", "Check the local C++ toolchain."):
             ext = load_cpu_sme_ext()
+        from .cost_model import resolve_calibration
+        calibration = resolve_calibration(calibration)
         self.workers = ext.worker_count(0, workers or 0)
         self._active = set()
         self._lock = RLock()
@@ -589,7 +638,9 @@ class CpuSmeServeEngine(LogitsEngine):
         self.stats = defaultdict(int, workers=self.workers, native_projections=defaultdict(int),
                                  wipe_count=0, last_wipe_bytes=0, native_gemm_calls=0)
         self._executor = _CpuCoreIRExecutor(loaded, ext, self.workers, self.stats,
-                                           self.info.max_model_len, self.info.quant, dtype)
+                                           self.info.max_model_len, self.info.quant, dtype,
+                                           calibration=calibration, choice_policy=choice_policy,
+                                           explicit_workers=workers)
 
     @property
     def wipe_count(self):
@@ -667,10 +718,11 @@ class CpuSmeServeEngine(LogitsEngine):
 
 
 def from_hf_bundle(loaded_hf: LoadedHFModel, *, max_model_len=None, served_model_name=None,
-                   dtype="auto", workers=None, quant=None, **kwargs) -> CpuSmeServeEngine:
+                   dtype="auto", workers=None, quant=None, calibration="auto",
+                   choice_policy=None, **kwargs) -> CpuSmeServeEngine:
     options = adapter_options(loaded_hf, "cpu_sme", dict(
         max_model_len=max_model_len, served_model_name=served_model_name, quant=quant, **kwargs))
-    return CpuSmeServeEngine(loaded_hf, workers=workers,
+    return CpuSmeServeEngine(loaded_hf, workers=workers, calibration=calibration, choice_policy=choice_policy,
                              dtype=loaded_hf.dtype if dtype == "auto" else dtype, **options)
 
 

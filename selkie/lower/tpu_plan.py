@@ -1,5 +1,6 @@
 """Verified portable windows and separate TPU launch and traffic descriptors."""
 from collections import Counter
+from dataclasses import replace
 from math import ceil, prod
 
 from .._schedule import Schedule
@@ -16,8 +17,9 @@ from ..verifier_core import _verification_scope
 from .hw_solver import _visit_dependencies
 from .physical_ir import LaunchPolicy, PhysicalPlan, encoder_windows, verify_launch_policies
 from .tpu_ir import TpuExecutionPlan, TpuKernelLaunch
-from .tpu_schedule import (TpuSchedule, fused_w8a8_rows, load_tpu_v1, moe_panel_tiles,
-                           resident_moe_buffers, resident_moe_bytes)
+from .tpu_schedule import (TpuSchedule, dense_work, dma_dense_candidates, dma_dense_vmem_bytes,
+                           fused_w8a8_rows, load_tpu_v1, moe_panel_tiles, ranking_enabled,
+                           resident_moe_buffers, resident_moe_bytes, select_tpu_schedule)
 
 
 def auto_fuse_tpu_model(spec, *, profile=None, overlay=None, prefusion=None, cost_guided=True,
@@ -32,7 +34,7 @@ def auto_fuse_tpu_model(spec, *, profile=None, overlay=None, prefusion=None, cos
 
 
 @_verification_scope
-def lower_tpu_model(model, profile, choices=(), *, registry=None) -> PhysicalPlan:
+def lower_tpu_model(model, profile, choices=(), *, registry=None, calibration=None) -> PhysicalPlan:
     """Preserve the portable Schedule ABI and bypass GPU counter allocation."""
     table = load_tpu_v1(profile)
     require(not profile.ltw_enabled, "LTW is unavailable on TPU")
@@ -61,6 +63,8 @@ def lower_tpu_model(model, profile, choices=(), *, registry=None) -> PhysicalPla
             return Schedule(tile_m=tm, tile_n=d, tile_k=d, matmul_engine="mxu")
 
         choices = tuple(map(default_choice, ops))
+        if calibration:
+            choices = _calibrated_choices(model, profile, choices, calibration)
     require(len(choices) == len(ops), "one schedule required per operation")
     for op, choice in zip(ops, choices, strict=True):
         require(not isinstance(choice, LastTileWins) and type(choice) is Schedule,
@@ -73,6 +77,12 @@ def lower_tpu_model(model, profile, choices=(), *, registry=None) -> PhysicalPla
                 "TPU forbids ltw_slab, LastTileWins and atomics")
         require(choice.split_k in table.split_k and (profile.key.cores > 1 or choice.split_k == 1),
                 "HBM split_k unsupported on this TPU")
+        if choice.matmul_engine == "dma_dense":
+            require(op.op is OpKind.Linear and dict(op.attrs)["codec"] == "bf16"
+                    and table.arch == "v6e" and choice.prefetch_stages in (2, 4)
+                    and choice.split_k == 1 and
+                    (choice.tile_m, choice.tile_n, choice.tile_k) in table.dense_tiles,
+                    "invalid TPU DMA dense choice")
         require(min(choice.tile_m, choice.tile_n, choice.tile_k) > 0
                 and choice.tile_m % 8 == choice.tile_k % 128 == 0
                 and (choice.tile_n % 128 == 0 or choice == Schedule()),
@@ -109,6 +119,60 @@ def live_group_outputs(group, uses):
     local = Counter(key for op in group for key in op.inputs)
     return tuple(t for op in group for t in op.outputs
                  if not local[t.name] or uses[t.name] > local[t.name])
+
+
+def _calibrated_choices(model, profile, choices, calibration):
+    """Encode the chosen engine and its prefetch depth in the portable Schedule ABI."""
+    table = load_tpu_v1(profile)
+    weights = {w.name: w for pack in model.weight_packs for w in pack.weights}
+    tensors = {t.name: t for op in model.ops for t in op.outputs}
+    states = {s.name: s for s in model.state_slots}
+    policies = {op.op_id: LaunchPolicy() for op in model.ops}
+    selected = dict(zip(policies, choices, strict=True))
+    uses = Counter(name for op in model.ops for name in op.inputs)
+    sim = SelkieSim(profile)
+    for group in _groups(model.ops, policies):
+        op = group[-1]
+        base = selected[op.op_id]
+        attrs = dict(op.attrs)
+        if op.op is OpKind.Linear and attrs["codec"] == "bf16":
+            if (not ranking_enabled(calibration, "dense") or len(op.weights) != 1 or
+                    attrs.get("bias") or attrs.get("softcap") or attrs.get("rot128") or
+                    sum(attrs["segments"]) % 256 or weights[op.weights[0]].shape[-1] % 256):
+                continue
+            candidates = [base] + [replace(base, tile_m=s.tile_m, tile_n=s.tile_n, tile_k=s.tile_k,
+                                  double_buffer_x=s.buffers == 2, matmul_engine=s.implementation_id,
+                                  prefetch_stages=s.dma_slots) for s in dma_dense_candidates(profile)]
+        elif op.op is OpKind.Linear and attrs["codec"] == "w8a8" and ranking_enabled(calibration, "w8a8_dense"):
+            candidates = [base] + [
+                replace(base, tile_m=m, tile_n=n, tile_k=k, split_k=split)
+                for m, n, k in table.dense_tiles for split in table.split_k
+                if split == 1 or profile.key.cores > 1]
+        elif op.op is OpKind.GroupedMoE and ranking_enabled(calibration, "ragged_gmm_moe"):
+            # Resident layouts resolve to a fixed geometry in _describe. Raw
+            # launches expose only tile_m to the existing Pallas implementation.
+            candidates = [base] + [replace(base, tile_m=m) for m, _, _ in table.moe_tiles
+                                   if m in raw_tiles(table.mxu_dim)]
+        else:
+            continue
+        stages, portable = {}, {}
+        outputs = live_group_outputs(group, uses)
+        for candidate in dict.fromkeys(candidates):
+            try:
+                stage, schedule, *_ = _describe(model, group, candidate, profile, weights,
+                    tensors, states, policies[op.op_id], outputs=outputs)
+            except ValueError as exc:
+                if "invalid VMEM footprint" in str(exc):
+                    continue
+                raise
+            if sim.check_tpu_guardrails(stage).passed:
+                stages[schedule] = stage
+                portable.setdefault(schedule, candidate)
+        if stages:
+            best = select_tpu_schedule(tuple(stages), profile=profile, calibration=calibration,
+                                       workload={"stages": stages})
+            selected[op.op_id] = portable[best]
+    return tuple(selected.values())
 
 
 def _describe(model, group, choice, profile, weights, tensors, states, policy, *,
@@ -150,6 +214,7 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy, *
     logical = (0, 0, 0)
     basis = ""
     accum = "float32"
+    dma_slots, implementation_id = None, "legacy"
     vpu = write // 2
     if selection:
         program, = selection.programs
@@ -176,10 +241,19 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy, *
         accum = "int32" if signed else "float32"
         basis = "s8" if signed else "bf16"
         logical = (rows, n, k)
+        ops = 2 * rows * n * k
         grid = (ceil(rows/tm), ceil(n/tn), ceil(k/tk))
         reduction_axes = 1
         blocks = ((tm, tk), (tk, tn), (tm, tn))
-        if signed:
+        if choice.matmul_engine == "dma_dense":
+            require(not signed and attrs["codec"] == "bf16" and not n % tn and not k % tk
+                    and len(parameters) == 1 and not attrs.get("bias") and not attrs.get("softcap")
+                    and not attrs.get("rot128"), "unsupported TPU DMA dense operands")
+            implementation_id, dma_slots = choice.matmul_engine, choice.prefetch_stages
+            phases += ("dma_dense",)
+            live = dma_dense_vmem_bytes(tm, tn, tk, buffers, dma_slots)
+            grid, reduction_axes = grid[:2], 0
+        elif signed:
             # The emitted signed kernel always double buffers its block specs.
             live = tpu_dense_vmem_bytes(tm, tn, tk, k, choice.split_k,
                                         scaled=True, fused=len(group) > 1)
@@ -345,7 +419,9 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy, *
         weight_bytes = ceil(rows*weight_bytes/attrs["vocab"])
     read += weight_bytes
     schedule = TpuSchedule(family, tm, tn, tk, buffers, choice.split_k, caps.mosaic_limit_bytes,
-                           accum, reduction, phases)
+                           accum, reduction, phases, dma_slots, implementation_id)
+    if dma_slots:
+        read, write, ops, _ = dense_work(schedule, *logical)
     key = ""
     if basis:
         useful = f"{basis}_useful_m{logical[0]}_n{logical[1]}_k{logical[2]}"
@@ -360,8 +436,8 @@ def _describe(model, group, choice, profile, weights, tensors, states, policy, *
 
 @_verification_scope
 def lower_tpu_execution_plan(model, profile, choices=(), *, policies=None, registry=None,
-                             glue=False) -> TpuExecutionPlan:
-    portable = lower_tpu_model(model, profile, choices, registry=registry)
+                             glue=False, calibration=None) -> TpuExecutionPlan:
+    portable = lower_tpu_model(model, profile, choices, registry=registry, calibration=calibration)
     weights = {w.name: w for pack in model.weight_packs for w in pack.weights}
     tensors = {t.name: t for op in model.ops for t in op.outputs}
     states = {s.name: s for s in model.state_slots}
@@ -444,7 +520,9 @@ def lower_tpu_execution_plan(model, profile, choices=(), *, policies=None, regis
         launches.append(TpuKernelLaunch(stage.family, ids, grid, semantics, schedule,
                                         stage.vmem_live_bytes, tuple(sorted(deps)), group[-1].order,
                                         policy, layouts, budget=budget,
-                                        live_outputs=tuple((t.name, _bytes(t)) for t in outputs)))
+                                        live_outputs=tuple((t.name, _bytes(t)) for t in outputs),
+                                        dense_shape=(stage.logical_m, stage.logical_n, stage.logical_k)
+                                        if schedule.implementation_id == "dma_dense" else None))
         stages.append(stage)
         host_bytes += host
     peak = max(s.vmem_live_bytes for s in stages)

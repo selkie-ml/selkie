@@ -27,6 +27,7 @@ from ..base import (
     BackendRunnerBase, CompiledBuckets, EpisodeBindings, RoundReceipt, RoundTicket, WipeReceipt,
 )
 from .build_ext import load_cpu_sme_ext
+from .cost_model import execution_choice, gated_dictionary, resolve_calibration, run_panels
 
 
 _QUARANTINE = Event()
@@ -73,24 +74,20 @@ def _synchronized(fn):
 def rusage_delta(before, after):
     """Subtract process snapshots. The ARM timer frequency is independent of core clocks."""
     def delta(key):
-        return max(0, int(after.get(key, 0)) - int(before.get(key, 0)))
+        start, end = before.get(key), after.get(key)
+        return end - start if start is not None and end is not None and end >= start else None
 
-    cycles, instructions = delta("cycles"), delta("instructions")
-    hz = after.get("cntfrq_hz") or before.get("cntfrq_hz") or 0
-    elapsed_ns = max(0., after.get("cntvct_ns", 0.) - before.get("cntvct_ns", 0.))
-    if hz > 0 and "cntvct" in before and "cntvct" in after:
-        elapsed_ns = delta("cntvct") * 1_000_000_000 / hz
-    supported = bool(before.get("supported") and after.get("supported"))
-    if not supported:
-        # A failed first snapshot must never turn lifetime totals into an interval.
-        cycles, instructions, elapsed_ns = 0, 0, 0.
-    return {
-        "d_cycles": cycles, "d_instructions": instructions,
-        "ipc": instructions / cycles if cycles else 0.0,
-        "d_cntvct_ns": elapsed_ns, "d_wall_ns": delta("wall_ns"),
-        "freq_ghz": hz / 1e9 if hz else after.get("freq_ghz", before.get("freq_ghz", 0.0)),
-        "supported": supported,
-    }
+    ok = all(s.get("available", s.get("supported", False)) for s in (before, after))
+    cycles, instructions, energy = (delta(k) for k in ("cycles", "instructions", "energy_nj"))
+    ok = bool(ok and cycles and instructions is not None)
+    hz = after.get("cntfrq_hz") or before.get("cntfrq_hz")
+    ticks = delta("cntvct")
+    elapsed = ticks * 1e9 / hz if hz and ticks is not None else delta("cntvct_ns")
+    return dict(available=ok, supported=ok, d_wall_ns=delta("wall_ns"),
+                d_cycles=cycles if ok else None, d_instructions=instructions if ok else None,
+                ipc=instructions / cycles if ok else None,
+                energy_mj=energy / 1e6 if ok and energy is not None else None,
+                d_cntvct_ns=elapsed if ok else None, freq_ghz=hz / 1e9 if ok and hz else None)
 
 
 class Contract58(IntEnum):
@@ -537,18 +534,22 @@ def bf16_affine_to_fp32(value):
 
 
 class CpuSmeRunner(BackendRunnerBase):
-    def __init__(self, workers=None, *, fast_only=True, benchmark_full=False):
+    def __init__(self, workers=None, *, fast_only=True, benchmark_full=False, calibration=None,
+                 choice_policy=None, portable=False):
         require(workers is None or type(workers) is int and workers > 0, "invalid worker count")
         require(type(fast_only) is bool, "expected boolean fast_only")
         require(type(benchmark_full) is bool, "expected boolean benchmark_full")
         self.benchmark_full = benchmark_full
+        self.calibration, self.choice_policy = resolve_calibration(calibration), choice_policy
+        self._explicit_workers = workers
+        self.last_choice = None
         self.fast_only = fast_only = fast_only and not benchmark_full
         self.workers = min(workers or 10, 12) if fast_only else workers or 0
         self._lock = RLock()
         _RUNNERS.add(self)
         self._episode = None
         try:
-            self.ext = load_cpu_sme_ext()
+            self.ext = None if portable else load_cpu_sme_ext()
             if self.ext is not None and (workers or fast_only or benchmark_full):
                 self.workers = self.ext.worker_count(0, workers or 0, fast_only, benchmark_full)
         except RuntimeError:
@@ -650,8 +651,8 @@ class CpuSmeRunner(BackendRunnerBase):
         """Sample process totals and the reference timer, if available."""
         if self.ext is not None:
             return self.ext.rusage_snapshot()
-        return dict(supported=False, cycles=0, instructions=0, cntvct=0, cntfrq_hz=0,
-                    cntvct_ns=0., freq_ghz=0., wall_ns=perf_counter_ns(), source="fallback")
+        return dict(available=False, supported=False, cycles=None, instructions=None, energy_nj=None,
+                    cntvct=None, cntfrq_hz=None, cntvct_ns=None, freq_ghz=None, wall_ns=perf_counter_ns(), source="fallback")
 
     def measure_rusage(self, fn):
         """Return a synchronous call's result and its process-wide counter deltas."""
@@ -837,7 +838,22 @@ class CpuSmeRunner(BackendRunnerBase):
         out[:] = array
         return out
 
-    def _pack(self, temps, x, idx, transpose, *, transient=False, private=False):
+    def _choice(self, m, n, k, kind, *, calibration=None, choice_policy=None, workers=None,
+                reuse=1, dictionary=None):
+        data = self.calibration if calibration is None else resolve_calibration(calibration)
+        policy = choice_policy or self.choice_policy
+        if data is None and policy is None and workers is None:
+            return None
+        explicit = self._explicit_workers if workers is None else workers
+        default = self.workers or 1
+        if self.ext is not None and not explicit and not (data and data.get("worker_scaling")):
+            default = self.ext.worker_count(0, 0)
+        choice = execution_choice(m, n, k, kind, calibration=data, policy=policy, workers=explicit,
+                                  reuse=reuse, default_workers=default, dictionary=dictionary)
+        self.last_choice = choice
+        return choice
+
+    def _pack(self, temps, x, idx, transpose, *, transient=False, private=False, choice=None):
         rows, k = x.T.shape if transpose else x.shape
         step = _STEPS[idx]
         shape = ((rows + 31) // 32, (k + step - 1) // step, 32, step)
@@ -850,7 +866,8 @@ class CpuSmeRunner(BackendRunnerBase):
                       id(x.base) in session._static_weights)
             if static and id(dst) in session._static_panels:
                 return dst
-            self.ext.pack(idx, x, dst, transpose, self.workers, self.fast_only, self.benchmark_full)
+            self.ext.pack(idx, x, dst, transpose, choice.workers if choice else self.workers,
+                          choice.fast_only if choice else self.fast_only, self.benchmark_full)
             if static:
                 dst.flags.writeable = False
                 session._static_panels.add(id(dst))
@@ -869,14 +886,18 @@ class CpuSmeRunner(BackendRunnerBase):
         return dst
 
     @_synchronized
-    def pack_b(self, b, kind="bf16", *, order_policy=None):
+    def pack_b(self, b, kind="bf16", *, order_policy=None, workers=None, calibration=None,
+               choice_policy=None, reuse=16):
         """Return zero-padded [panel, K group, step, 32] logical B panels.
 
         The transposed view interleaves the reduction group physically for MOPA.
         """
         idx = _kind_index(kind, order_policy)
         with _temporaries() as temps:
-            return self._pack(temps, temps.matrix(b, idx), idx, True).swapaxes(-1, -2)
+            b = temps.matrix(b, idx)
+            choice = self._choice(1, b.shape[1], b.shape[0], kind, calibration=calibration,
+                                  choice_policy=choice_policy, workers=workers, reuse=reuse)
+            return self._pack(temps, b, idx, True, choice=choice).swapaxes(-1, -2)
 
     @_synchronized
     def export_gemm_vtable(self, a, b, *, kind="bf16", ref_out=None, engine_id="cpu",
@@ -906,7 +927,8 @@ class CpuSmeRunner(BackendRunnerBase):
             return cap
 
     @_synchronized
-    def prepare_gemm(self, a, b, kind="bf16", *, order_policy=None):
+    def prepare_gemm(self, a, b, kind="bf16", *, order_policy=None, workers=None,
+                     calibration=None, choice_policy=None, reuse=16):
         """Freeze both operands. The callable writes the same result on each use."""
         idx = _kind_index(kind, order_policy)
         episode = self._episode
@@ -915,10 +937,20 @@ class CpuSmeRunner(BackendRunnerBase):
             m, k = a.shape
             require(k == b.shape[0], "incompatible matrix dimensions")
             require(idx != 2 or k * 128**2 < 2**31, "possible int32 accumulator overflow")
+            data = self.calibration if calibration is None else resolve_calibration(calibration)
+            options = dict(calibration=data, choice_policy=choice_policy, workers=workers, reuse=reuse)
+            choice = self._choice(m, b.shape[1], k, kind, **options)
+            dictionary = None
+            inline = choice is not None and choice.packing == "inline"
             out = self._empty((m, b.shape[1]), np.int32 if idx == 2 else np.float32)
             if self.ext is not None:
-                left = self._pack(temps, a, idx, False)
-                right = self._pack(temps, b, idx, True)
+                left = self._pack(temps, a, idx, False, choice=choice)
+                right = self._result(b) if inline else self._pack(temps, b, idx, True, choice=choice)
+                if (episode is None and idx == 0 and m == 1 and order_policy is None and not inline
+                        and data and data.get("enable_dictionary")):
+                    dictionary = gated_dictionary(self.ext, right, b.shape[1], k, choice, reuse)
+                    if dictionary is not None:
+                        choice = self._choice(m, b.shape[1], k, kind, dictionary=dictionary, **options)
             else:
                 left, right = self._result(a), self._result(b)
             # Internal launches reuse arena storage. All other preparations
@@ -948,13 +980,23 @@ class CpuSmeRunner(BackendRunnerBase):
                 if episode is not self._episode:
                     raise RuntimeError("expired CPU GEMM")
                 try:
-                    self.ext.gemm(idx, left, right, out, k, self.workers, self.fast_only,
-                                  _policy(order_policy, idx), self.benchmark_full)
+                    if choice is None:
+                        self.ext.gemm(idx, left, right, out, k, self.workers, self.fast_only,
+                                      _policy(order_policy, idx), self.benchmark_full)
+                    elif choice.packing == "dictionary":
+                        dictionary.run(left, out)
+                    else:
+                        with _temporaries() as temps:
+                            panel = self._pack(temps, right, idx, True, transient=True, private=True,
+                                               choice=choice) if inline else right
+                            run_panels(self.ext, idx, left, panel, out, k, choice,
+                                       _policy(order_policy, idx), self.benchmark_full)
                 except BaseException:
                     out.fill(0)
                     raise
                 return out
 
+        run.choice = choice
         return run
 
     @_synchronized
@@ -967,15 +1009,20 @@ class CpuSmeRunner(BackendRunnerBase):
             require(k == b.shape[0], "incompatible matrix dimensions")
             require(idx != 2 or k * 128**2 < 2**31, "possible int32 accumulator overflow")
             dtype = np.int32 if idx == 2 else np.float32
+            choice = self._choice(m, b.shape[1], k, kind)
             if self.ext is None:
                 out = temps.empty((m, b.shape[1]), dtype)
                 _reference58(temps, a, b, idx, out, order_policy)
                 return self._result(out)
-            left = self._pack(temps, a, idx, False, transient=True)
-            right = self._pack(temps, b, idx, True, transient=True)
+            left = self._pack(temps, a, idx, False, transient=True, choice=choice)
+            right = self._pack(temps, b, idx, True, transient=True, choice=choice)
             out = self._empty((m, b.shape[1]), dtype)
-            self.ext.gemm(idx, left, right, out, k, self.workers, self.fast_only,
-                                  _policy(order_policy, idx), self.benchmark_full)
+            if choice is not None:
+                run_panels(self.ext, idx, left, right, out, k, choice,
+                           _policy(order_policy, idx), self.benchmark_full)
+            else:
+                self.ext.gemm(idx, left, right, out, k, self.workers, self.fast_only,
+                              _policy(order_policy, idx), self.benchmark_full)
             return out
 
     def bf16_gemm(self, a, b, *, order_policy=None):
@@ -1226,12 +1273,40 @@ class CpuSmeRunner(BackendRunnerBase):
     @_synchronized
     def barrier_us(self, repeats=100, wide=False):
         if self.ext is None:
-            raise RuntimeError("CPU worker pool unavailable")
+            # Synchronous single-owner NumPy dispatch. No native pool exists.
+            require(repeats > 0, "expected positive repeat count")
+            a = np.zeros(1, np.uint8)
+            start = perf_counter_ns()
+            for _ in range(repeats):
+                np.copyto(a, a)
+            return max(1, perf_counter_ns() - start) / (1000 * repeats)
         return self.ext.barrier_us(repeats, (wide or self.benchmark_full) and not self.fast_only,
                                    self.workers, self.benchmark_full)
 
+    barrier_bench = barrier_us
+
+    @property
+    def probe_implementation(self):
+        return "numpy" if self.ext is None else "cpu58"
+
     @_synchronized
-    def memory_sweep(self, src, dst, mode):
+    def memory_sweep(self, src, dst, mode, *, repeats=1):
+        require(type(repeats) is int and repeats > 0, "invalid sweep repeat count")
+        index = ("read", "write", "copy", "read_u64", "write_u64").index(mode)
         if self.ext is None:
-            raise RuntimeError("CPU worker pool unavailable")
-        return self.ext.memory_sweep(src, dst, ("read", "write", "copy").index(mode), self.workers, self.fast_only, self.benchmark_full)
+            require(src.dtype == dst.dtype == np.uint8 and src.ndim == 1 and src.shape == dst.shape
+                    and not np.shares_memory(src, dst), "invalid sweep storage")
+            if index >= 3:
+                src, dst = src.view(np.uint64), dst.view(np.uint64)
+                mode = mode.removesuffix("_u64")
+            checksum = 0
+            for _ in range(repeats):
+                if mode == "read":
+                    checksum += int(src.sum(dtype=np.uint64))
+                elif mode == "write":
+                    dst.fill(1)
+                else:
+                    np.copyto(dst, src)
+            return checksum
+        return self.ext.memory_sweep(src, dst, index, self.workers, self.fast_only,
+                                     self.benchmark_full, repeats)
