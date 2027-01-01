@@ -15,6 +15,30 @@ from selkie.lower.prefix_tree import PrefixBand, PrefixTreeControlIO, PrefixTree
 from . import cascade_v3, emit
 from .pure_prefix_kernels import compile_prefix_module
 from .pure_serve_engine import Episode, _P, _Z, _ceil, _check, _fast_layout
+from .w69b_stream import KV_HELPERS, check_policy
+
+_STREAM_COPY = "prefix_kv_copy_stream_cs"
+
+
+def streaming_kv_copy_source(bf16, *, cache_policy: str = "default"):
+    """Bitwise prefix copy. Launch ceil(n/8) threads for n 16-bit elements."""
+    stream = check_policy(cache_policy) != "default"
+    copy = ("store_streaming(d+i, load_streaming(s+i));" if stream else "d[i]=s[i];")
+    signature = (f"{_STREAM_COPY}(const unsigned short* src, unsigned short* dst, int n)"
+                 if stream else "streaming_kv_copy(const unsigned short* src, unsigned short* dst, size_t n)")
+    return (f"#define IS_BF16 {int(bf16)}\n" + (KV_HELPERS if stream else "") + r"""
+extern "C" __global__ void SIGNATURE {
+    size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (i >= n/8 + (n%8 != 0)) return;
+    if (((size_t(src) | size_t(dst)) & 15) || i == n/8) {
+        for (size_t j = i*8; j < n && j-i*8 < 8; ++j) dst[j] = src[j];
+    } else {
+        auto s = reinterpret_cast<const uint4*>(src);
+        auto d = reinterpret_cast<uint4*>(dst);
+        COPY_VECTOR
+    }
+}
+""".replace("SIGNATURE", signature).replace("COPY_VECTOR", copy))
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +64,19 @@ def _tokens(ids, vocab):
     return tuple(cascade_v3._integer(t, 0, vocab-1) for t in ids)
 
 
-def _copy(driver, dst, src, size):
+def _copy(driver, dst, src, size, *, cache_policy="default"):
+    # Both callers hold the bound driver's lock during eager materialization.
+    # Mutable KV stays coherent even when immutable weights use .cs.nc.
+    if check_policy(cache_policy) != "default" and size > 0 and not ((src | dst | size) & 15):
+        if _STREAM_COPY not in driver.functions:
+            source = streaming_kv_copy_source(driver.bf16, cache_policy="stream_cs")
+            driver.functions.update(driver._module(source, (_STREAM_COPY,)))
+        # launch() marshals dimensions as signed 32-bit integers.
+        while size:
+            chunk = min(size, (1 << 32)-16)
+            driver.launch(_STREAM_COPY, _ceil(chunk//16, 256), 256, (src, dst), (chunk//2,))
+            src, dst, size = src+chunk, dst+chunk, size-chunk
+        return
     _check(driver.lib.cuMemcpyDtoDAsync_v2, _P(dst), _P(src), _Z(size), driver.stream)
 
 
@@ -56,7 +92,7 @@ def _append_args(ep, layer, planes):
             ep.weights.get(name+"q_norm.weight"), ep.weights.get(name+"k_norm.weight"))
 
 
-def _prefill(ep, ids, prefix_len, shared, private, *, materialize=False):
+def _prefill(ep, ids, prefix_len, shared, private, *, materialize=False, cache_policy="default"):
     """Process only the new segment. Parent KV, if any, stays read-only."""
     c, w, b, driver = ep.cfg, ep.weights, ep.buf, ep.driver
     t, d, f = len(ids), c.width, c.ffn
@@ -84,7 +120,7 @@ def _prefill(ep, ids, prefix_len, shared, private, *, materialize=False):
         sk, sv = private[i]
         if offset:
             for dst, src in ((sk, pk), (sv, pv)):
-                _copy(driver, dst, src, offset*kv*dim*2)
+                _copy(driver, dst, src, offset*kv*dim*2, cache_policy=cache_policy)
         op("prefix_qknorm_rope_append", t*(h+kv), 16, _append_args(ep, i, (sk, sv)),
            (h, kv, offset, c.eps))
         start = offset*kv*dim*2
@@ -129,7 +165,8 @@ class PrefixArena:
     _ids = count(1)
 
     def __init__(self, driver, cfg, weights, vocab, *, model_epoch=0, adapter_id="",
-                 dtype=None, max_prefix_len=None):
+                 dtype=None, max_prefix_len=None, cache_policy: str = "default"):
+        self.cache_policy = check_policy(cache_policy)
         self.driver, self.cfg, self.weights, self.vocab = driver, cfg, weights, vocab
         self.dtype = "bf16" if driver.bf16 else "fp16"
         if dtype is not None and dtype != self.dtype:
@@ -205,7 +242,8 @@ class PrefixArena:
                 try:
                     shared = [self.prefix_ptrs(parent, i) for i in range(c.layers)] if prev else ()
                     dst = [_planes(storage.base, stride, i) for i in range(c.layers)]
-                    _prefill(work, ids, len(prev), shared, dst, materialize=True)
+                    _prefill(work, ids, len(prev), shared, dst, materialize=True,
+                             cache_policy=self.cache_policy)
                 finally:
                     self._dispose(work)
             except BaseException:
@@ -314,7 +352,9 @@ class PrefixEpisode(Episode):
     """A fixed projection bucket with dynamic per-stream visibility and positions."""
     def __init__(self, driver, cfg, weights, vocab, arena: PrefixArena, spec: PrefixSessionSpec,
                  *, kernel_profile=None, attn_splits_override=None, cascade_output_dtype=None,
-                 exact_pv=None, sanitize_poison=None, p2_variant="auto", awq_mode=None):
+                 exact_pv=None, sanitize_poison=None, p2_variant="auto", awq_mode=None,
+                 cache_policy: str = "default"):
+        self.cache_policy = check_policy(cache_policy)
         if (arena.driver is not driver or arena.cfg != cfg or arena.weights is not weights
                 or arena.vocab != vocab or arena.dtype != ("bf16" if driver.bf16 else "fp16")):
             raise ValueError("prefix arena belongs to another model")
@@ -400,7 +440,8 @@ class PrefixEpisode(Episode):
                 start = lo*arena.row_bytes
                 for pair, src in zip(self._prefix, self._shared[source]):
                     for dst, ptr in zip(pair, src):
-                        _copy(self.driver, dst+plane*stride+start, ptr+start, size)
+                        _copy(self.driver, dst+plane*stride+start, ptr+start, size,
+                              cache_policy=self.cache_policy)
         self.driver.sync()
 
     def _private(self, layer, stream=0, offset=0):

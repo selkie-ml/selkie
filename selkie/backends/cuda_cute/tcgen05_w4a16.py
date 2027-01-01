@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from .w69b_stream import KV_HELPERS, check_policy
 
 SUPPORTED_CC = ((10, 0), (10, 3))
 SUPPORTED_BATCHES = (16, 64)
@@ -113,8 +114,13 @@ def repack(driver, weights, key, n, k):
                   (n, groups))
 
 
-def source():
-    entries = [_CUDA]
+def source(*, cache_policy: str = "default"):
+    cuda = _CUDA
+    if check_policy(cache_policy) == "stream_cs":
+        cuda = KV_HELPERS + cuda.replace("ld.global.cs.nc.v4.u32", "ld.global.cs.v4.u32")
+        cuda = cuda.replace("dst_tc[i]=make_uint4(words[0],words[1],words[2],words[3]);",
+                            "store_streaming(dst_tc+i,make_uint4(words[0],words[1],words[2],words[3]));")
+    entries = [cuda]
     for (m, op, bk), name in _NAMES.items():
         fused = op == "gate_up_swiglu"
         seq = fused and m == 16
