@@ -6,6 +6,7 @@ from enum import Enum
 from hashlib import sha256
 import json
 import math
+import re
 
 import numpy as np
 
@@ -263,6 +264,8 @@ class ContractionSpec:
     leaf_k: int = _LEAF
     numeric: NumericContract = _STRICT
     approx_firewall: bool = True
+    prologue_digest: str = ""
+    epilogue_digest: str = ""
 
     def __post_init__(self):
         _positive(m=self.m, n=self.n, k=self.k, leaf_k=self.leaf_k)
@@ -284,9 +287,31 @@ class ContractionSpec:
             raise ValueError("invalid approx_firewall or numeric contract")
         if self.approx_firewall and self.numeric != _STRICT:
             raise ValueError("strict FP32 and zero tolerances required by approx_firewall")
+        for digest in (self.prologue_digest, self.epilogue_digest):
+            if not isinstance(digest, str) or (digest and not re.fullmatch(r"[0-9a-fA-F]{64}", digest)):
+                raise ValueError("invalid functor digest")
+
+    def __getattribute__(self, name):
+        # fields(ContractionSpec) includes all 13 fields. Like BoundedConditional,
+        # fields(spec) omits empty functor digests to preserve legacy CoreIR asdict.
+        value = object.__getattribute__(self, name)
+        if name == "__dataclass_fields__":
+            return {k: v for k, v in value.items()
+                    if k not in ("prologue_digest", "epilogue_digest") or getattr(self, k)}
+        return value
+
+    def __getstate__(self):
+        # Slot order must survive copies even when only the epilogue is present.
+        return [getattr(self, k) for k in type(self).__dataclass_fields__]
+
+    def __setstate__(self, state):
+        self.__init__(*state)  # Older serialized specs end at approx_firewall.
 
     def validate_schedule(self, schedule: ContractionSchedule, *, order: OrderPolicy | None = None,
-                          arch: str | None = None, atom_mnk: tuple[int, int, int] | None = None) -> None:
+                          arch: str | None = None, atom_mnk: tuple[int, int, int] | None = None,
+                          functor_verified: bool = False) -> None:
+        if (self.prologue_digest or self.epilogue_digest) and not functor_verified:
+            raise ValueError("unregistered_functor")
         self._validate_arithmetic(schedule, order, arch, atom_mnk)
         if schedule.dispatch_rejection:
             raise ValueError(schedule.dispatch_rejection)
@@ -346,7 +371,8 @@ class ContractionSpec:
             raise ValueError("hoisting error exceeds numeric.rtol")
 
     def digest(self) -> str:
-        data = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"), allow_nan=False)
+        payload = asdict(self)
+        data = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return sha256(data.encode()).hexdigest()
 
     def split_partition(self, schedule: ContractionSchedule) -> tuple[int, int]:
@@ -587,6 +613,8 @@ def reference_contract(spec: ContractionSpec, x, w, *, schedule: ContractionSche
     for the output fence. All epilogues run once after the split merge, including
     stage1 argmax, which returns FP32 maxima and global int32 indices per tile.
     """
+    if spec.prologue_digest or spec.epilogue_digest:
+        raise ValueError("unsupported_functor_reference")
     spec._validate_arithmetic(schedule)
     x = _operand("x", x, (spec.m, spec.k))
     w = _operand("w", w, (spec.n, spec.k))
