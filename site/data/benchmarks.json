@@ -697,12 +697,12 @@
           "rows": [
             {
               "name": "S=1024 · c=64",
-              "value": "3,601.5 tok/s",
+              "value": "3,601.5 tok/s / 3,679.4 tok/s (g256 e5m2)",
               "detail": "56.27 tok/s/user"
             },
             {
               "name": "S=4096 · c=64",
-              "value": "2,496.0 tok/s (int4_g64+fwht) / 3,679.4 tok/s (g256 e5m2)"
+              "value": "2,496.0 tok/s (int4_g64+fwht)"
             },
             {
               "name": "Selkie 0.3.0 baseline",
@@ -2146,7 +2146,7 @@
           "label": "Qwen3-30B-A3B (MoE Q4)",
           "badge": "48L MoE shape decode · S=1024",
           "precision": "MoE Q4",
-          "detail": "S=4096 · c=64 · 2,496.0 tok/s (int4_g64+fwht) / 3,679.4 tok/s (g256 e5m2)",
+          "detail": "S=1024 · c=64 · 3,679.4 tok/s (g256 e5m2) · S=4096 · c=64 · 2,496.0 tok/s (int4_g64+fwht)",
           "caution": true,
           "series": [
             {
@@ -2208,7 +2208,7 @@
       "highlights": [
         "Llama-3-8B (Q4) · S=1024 · c=64 · 8,408 / 8,560 tok/s (g128/g256) · S=4096 · c=64 · 3,667.2 tok/s · int4_g64+fwht · -46.9% KV HBM · +11.3%",
         "Qwen3-8B (Q4) · S=1024 · c=64 · 7,888 / 8,013 tok/s (g128/g256) · S=4096 · c=64 · 3,327.0 tok/s · int4_g64+fwht · +11.2%",
-        "Qwen3-30B-A3B (MoE Q4) · S=1024 · c=64 · 3,601.5 tok/s · S=4096 · c=64 · 2,496.0 tok/s (int4_g64+fwht) / 3,679.4 tok/s (g256 e5m2)",
+        "Qwen3-30B-A3B (MoE Q4) · S=1024 · c=64 · 3,601.5 tok/s / 3,679.4 tok/s (g256 e5m2) · S=4096 · c=64 · 2,496.0 tok/s (int4_g64+fwht)",
         "60/60 live parity · cos=1.0",
         "XLA stream 1,481 GB/s vs Pallas grid=(1,) 1,081 GB/s",
         "Single-chip fused training: 7.50 ms/step (419.5 TFLOP/s)"

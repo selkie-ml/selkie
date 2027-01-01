@@ -28,9 +28,9 @@ discover_translation_provider, attach_translation_sidecar = translation_hooks(__
 
 _MIB = 1 << 20
 _SERIAL, _FORK, _DIRECT = "serial_1x1_cap", "forkjoin_4lane", "direct_launch"
-_STREAMS = (("R_32M", 32, 0), ("R_64M", 64, 0), ("W_32M", 0, 32), ("W_64M", 0, 64),
-            ("RW_32M", 32, 32), ("RW_64M", 64, 64), ("R_96M", 96, 0), ("W_96M", 0, 96),
-            ("RW_96M", 96, 96), ("MIX_64_32", 64, 32), ("MIX_32_64", 32, 64))
+_STREAMS = (("R_64M", 64, 0), ("R_128M", 128, 0), ("W_64M", 0, 64), ("W_128M", 0, 128),
+            ("RW_64M", 64, 64), ("RW_128M", 128, 128), ("R_192M", 192, 0), ("W_192M", 0, 192),
+            ("RW_192M", 192, 192), ("MIX_128_64", 128, 64), ("MIX_64_128", 64, 128))
 _REPEATS, _WARMUPS = 15, 6
 
 
