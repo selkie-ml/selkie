@@ -1,4 +1,6 @@
 """Single-token QKV postprocessing with optional aliased HBM cache updates."""
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -37,7 +39,7 @@ def post_qkv_rope_kv_write(
     """Return grouped FP32 queries and a KV token, or the updated layer bank.
 
     Without a cache, multi-block scales need an explicit block_size. Inplace
-    mode aliases the cache and transfers only the eight rows around pos.
+    mode aliases the cache and transfers one aligned window around pos.
     """
     if qkv.ndim != 2:
         raise ValueError("expected a [B, QKV] matrix")
@@ -143,7 +145,7 @@ def post_qkv_rope_kv_write(
             dest[...] = pair
             return
 
-        tokens[:, :mk] = pair  # unused pad rows never written
+        tokens[...] = jnp.pad(pair, ((0, 0), (0, mk_win-mk), (0, 0)))
         p = position[0]
         # Trillium HBM tile height is 32 rows for 1-byte dtypes and 8 rows for 2-byte dtypes.
         win = 8 if jnp.dtype(dtype).itemsize >= 2 else 32
@@ -151,7 +153,8 @@ def post_qkv_rope_kv_write(
         window = pl.ds(start, win)
         mask = jnp.arange(win)[:, None] == (p & (win - 1))
 
-        def update(i, _):
+        def update(chunk, block_k, block_v, j, _):
+            i = chunk + j
             batch, head = lax.div(i, jnp.int32(h)), lax.rem(i, jnp.int32(h))
             idx_k = (layer[0], 0, batch, head, window, slice(None))
             idx_v = (layer[0], 1, batch, head, window, slice(None))
@@ -159,13 +162,9 @@ def post_qkv_rope_kv_write(
             rv = pltpu.make_async_copy(bank.at[idx_v], tile.at[1], sem.at[1])
             rk.start()
             rv.start()
-            tok_start = pl.multiple_of(lax.div(i, jnp.int32(win)) * jnp.int32(win), win)
-            tok_win = pl.ds(tok_start, win)
-            sel = jnp.arange(win)[:, None] == (i & (win - 1))
+            sel = jnp.arange(win)[:, None] == j
 
-            def pick(side):
-                # Reduce over a tile-aligned window to satisfy Trillium's (32,128) VMEM load check.
-                block = tokens[side, tok_win, :]
+            def pick(block):
                 zeros = jnp.zeros_like(block)
                 if dtype in (jnp.int8, jnp.uint8):
                     return jnp.sum(jnp.where(sel, block, zeros).astype(jnp.int32), axis=0, keepdims=True).astype(dtype)
@@ -178,17 +177,22 @@ def post_qkv_rope_kv_write(
                 return lax.bitcast_convert_type(row_bits, dtype)
 
             rk.wait()
-            tile[0] = jnp.where(mask, pick(0), tile[0])
+            tile[0] = jnp.where(mask, pick(block_k), tile[0])
             wk = pltpu.make_async_copy(tile.at[0], dest.at[idx_k], sem.at[0])
             wk.start()
             rv.wait()
-            tile[1] = jnp.where(mask, pick(1), tile[1])
+            tile[1] = jnp.where(mask, pick(block_v), tile[1])
             wv = pltpu.make_async_copy(tile.at[1], dest.at[idx_v], sem.at[1])
             wv.start()
             wk.wait()
             wv.wait()
 
-        lax.fori_loop(0, b*h, update, None)
+        # Mosaic needs literal aligned VMEM starts even when the loop
+        # induction variable is known to advance in whole tiles.
+        for chunk in range(0, b*h, win):
+            block_k = tokens[0, chunk:chunk+win, :]
+            block_v = tokens[1, chunk:chunk+win, :]
+            lax.fori_loop(0, min(win, b*h-chunk), partial(update, chunk, block_k, block_v), None)
 
     specs = (pl.BlockSpec(),)*len(inputs)
     scratch, controls, aliases = (), (), {}

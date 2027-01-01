@@ -582,11 +582,14 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
     # gate/up panels contiguous and split in VMEM after the projection.
     split_after = hidden % tn != 0
     mid_width = 2*hidden if split_after else hidden
-    if (input_norm is not None and (count != 1 or input_norm.shape != (width,))
+    return_norm = count == 1 and (residual is not None or norm is not None)
+    if (input_norm is not None and (count != 1 or return_norm or input_norm.shape != (width,))
             or rms_eps <= 0 or count > 1 and (outputs[-1] != width or hidden % 128)
             or count == 3 and (outputs[0] != width or getattr(residual, "shape", None) != x.shape
                                or getattr(norm, "shape", None) != (width,))
-            or count != 3 and (residual is not None or norm is not None)):
+            or return_norm and (getattr(residual, "shape", None) != (m, outputs[0])
+                                or getattr(norm, "shape", None) != (outputs[0],))
+            or count == 2 and (residual is not None or norm is not None)):
         raise ValueError("incompatible FFN, residual or normalization layout")
     for a, k, n in zip(banks, inputs, outputs):
         if (min(n, k) < 1 or k > 16384 or k % tile_k
@@ -604,6 +607,8 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
     live = (dma_slots*panel_bytes + q4_extra_bytes + 8*rows*(width + outputs[-1] + (width if count == 3 else 0))
             + 64*(sum(outputs) if scales else 0) + 64*width
             + rows*(4*mid_width + 2*largest + 4*width + 16*tn + 512))
+    if return_norm:
+        live += (16*rows + 64)*outputs[0]
     if guard_rounding:
         if count < 2 or q4_dot is not None:
             raise ValueError("rounding guard requires a W8A8 FFN")
@@ -621,6 +626,8 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
         *io, buf, sem, carrier, intermediate, skip = refs[count+len(scales):]
         if guard_rounding:
             *extra, out, risk = io
+        elif return_norm:
+            *extra, out, normed = io
         else:
             *extra, out = io
 
@@ -707,11 +714,16 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
         a = src[...]
         if input_norm is not None:
             a = a * lax.rsqrt(jnp.mean(a*a, axis=1, keepdims=True) + rms_eps) * extra[0][:1, :]
-        if count == 3:
+        if count == 3 or return_norm:
+            if return_norm:
+                skip = out
             run(0, a, skip)
             a = skip[...] + extra[0][...]
             skip[...] = a
             a = a * lax.rsqrt(jnp.mean(a*a, axis=1, keepdims=True) + rms_eps) * extra[1][:1, :]
+            if return_norm:
+                normed[...] = a
+                return
         if count > 1:
             run(count-2, a, intermediate, gated=not split_after)
             if split_after:
@@ -732,11 +744,14 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
                      for s, n in zip(scales, outputs))
     if input_norm is not None:
         metadata += (jnp.broadcast_to(input_norm.astype(jnp.float32), (8, width)),)
-    if count == 3:
-        metadata += (padded(residual), jnp.broadcast_to(norm.astype(jnp.float32), (8, width)))
+    if count == 3 or return_norm:
+        metadata += (padded(residual), jnp.broadcast_to(norm.astype(jnp.float32), (8, outputs[0])))
     shape = (rows, outputs[-1])
     out_spec = whole(shape)
     out_shape = jax.ShapeDtypeStruct(shape, jnp.float32)
+    if return_norm:
+        out_spec = (out_spec, out_spec)
+        out_shape = (out_shape, out_shape)
     if guard_rounding:
         out_spec = (out_spec, whole((rows, 128)))
         out_shape = (out_shape, jax.ShapeDtypeStruct((rows, 128), jnp.int32))
@@ -757,6 +772,8 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
     )(idx, padded(x), *banks, *metadata)
     if guard_rounding:
         return result[0][:m], jnp.any(result[1][:m, 0] != 0)
+    if return_norm:
+        return result[0][:m], result[1][:m]
     return result[:m]
 
 

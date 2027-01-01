@@ -304,7 +304,8 @@ def _project(x, weights, active, rows, t, codec, mode, interpret, *, pipeline_dm
 def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a16",
                    down=None, shared=None, arch="v6e", interpret=False,
                    max_chunk_rows=None, pipeline_dma=True, q4_decode=None, k_chunk=128,
-                   layer_idx=None, compact_routes=False, tile_m=None):
+                   layer_idx=None, compact_routes=False, tile_m=None, vmem_resident: bool = False,
+                   dma_slots: int = 2, symmetric_zero_bias: bool = False):
     """Route [M,K] rows to [E,N,K] weights, returning weighted [M,N].
 
     Pass pack_moe_weights_tpu output to run the persistent BF16 pipeline
@@ -331,6 +332,8 @@ def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a1
     Multitile down uses the full width if smaller, or a dividing subchunk.
     layer_idx addresses coarse [layers*experts, ...] panel banks directly.
     Keep logical gu_shape and dn_shape per layer so routing stays local.
+    vmem_resident keeps up to 64 input and output rows on chip and streams
+    coarse panel pairs once per active expert, with two or three DMA slots.
     """
     if tile_m is not None and (type(tile_m) is not int or tile_m not in (8, 16, 64)
                                or isinstance(weights, PackedTpuMoeWeights)):
@@ -340,8 +343,10 @@ def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a1
             raise ValueError("packed weights include down and require w4a16 execution")
         return _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_rows,
                            q4_decode=q4_decode, k_chunk=k_chunk, layer_idx=layer_idx,
-                           compact_routes=compact_routes)
-    if q4_decode not in (None, "auto", "legacy") or k_chunk != 128 or layer_idx is not None:
+                           compact_routes=compact_routes, vmem_resident=vmem_resident,
+                           dma_slots=dma_slots, symmetric_zero_bias=symmetric_zero_bias)
+    if (q4_decode not in (None, "auto", "legacy") or k_chunk != 128 or layer_idx is not None
+            or vmem_resident or dma_slots != 2 or symmetric_zero_bias):
         raise ValueError("decode tuning requires packed Q4")
     t = tile_size(arch)
     if codec not in ("q4_g64", "nvfp4", "bf16") or mode not in ("w4a8", "w4a16"):
@@ -526,7 +531,9 @@ def pack_q4_split_pairs(panel, tile_k, q4_layout="byte_pair"):
     return xp.concatenate((packed, panel[..., tile_k//8:, :]), axis=-2)
 
 
-_BYTE_FACTORED = ("w4a8_byte_factored_bf16", "w4a8_split_u8_factored_bf16")
+_BYTE_EPI = ("w4a8_byte_factored_epi_bf16", "w4a8_split_u8_factored_epi_bf16")
+_BYTE_FACTORED = ("w4a8_byte_factored_bf16", "w4a8_split_u8_factored_bf16", *_BYTE_EPI)
+_BYTE_MXU_S = ("w4a8_byte_mxu_s_bf16", "w4a8_split_u8_mxu_s_bf16")
 
 
 def _integer_activations(mode):
@@ -540,7 +547,7 @@ def _split_mode(layout, mode):
                       "w4a16_mxu_pair_bf16", "w4a16_centered_mxu_bf16"),
         "byte_pair": ("w4a8_byte_pair", "w4a8_split_u8", "w4a8_byte_pair_pipelined",
                       "w4a8_split_u8_pipelined", "w4a8_byte_mxu_bf16", "w4a8_byte_mxu_f32",
-                      "w4a8_split_u8_mxu_bf16", *_BYTE_FACTORED),
+                      "w4a8_split_u8_mxu_bf16", *_BYTE_FACTORED, *_BYTE_MXU_S),
         "native_u4": ("w4a8_native_u4", "w4a8_native_i4"),
     }.get(layout)
     if not choices or mode not in (None, "auto", *choices):
@@ -735,7 +742,7 @@ def ragged_dot_moe(x, gate_up, ids, probabilities, *, down=None, shared=None,
     return _mix(ordered, probabilities, valid, shared, down is not None)
 
 
-def _compact_routes(safe, experts):
+def _compact_routes(safe, experts, *, by_expert=False):
     """Stable 8-row microtiles for decode. Trade a small [routes,E] prefix
     scan for argsort, inverse permutation and binary-search gathers.
     """
@@ -748,6 +755,12 @@ def _compact_routes(safe, experts):
     offsets = (ends-chunks)*8
     positions = jnp.sum(jnp.where(selected, offsets+ranks-1, 0), axis=1)
     r_pad = _round_up(r + 7*min(r, experts), 8)
+    if by_expert:
+        # One scalar descriptor per active expert, irrespective of skew.
+        active = jnp.cumsum(chunks > 0, dtype=jnp.int32)
+        indices = jnp.arange(min(r, experts), dtype=jnp.int32)
+        owners = jnp.minimum(jnp.sum(indices[:, None] >= active, axis=1), experts-1)
+        return active[-1:], owners, (ends-chunks)[owners], ends[owners], positions, r_pad
     indices = jnp.arange(r_pad//8, dtype=jnp.int32)
     owners = jnp.sum(indices[:, None] >= ends, axis=1)
     owners = jnp.minimum(owners, experts-1)
@@ -795,7 +808,8 @@ def _decode_panel_meta(buf, slot, bk, codec, gain, q4_decode="legacy"):
                          "w4a16_factored", "w4a16_factored_bits", "w4a16_factored_pair", "w4a16_mxu_pair",
                          "w4a16_factored_pair_pipelined", "w4a16_mxu_pair_vec", "w4a16_mxu_pair_bf16"):
             bias = bias - jnp.float32(16) * scale
-        if q4_decode == "bf16_vpu" or ("_mxu_" in q4_decode and q4_decode.endswith("_bf16")):
+        if q4_decode == "bf16_vpu" or ("_mxu_" in q4_decode and q4_decode.endswith("_bf16")
+                                      and q4_decode not in _BYTE_MXU_S):
             scale, bias = scale.astype(jnp.bfloat16), bias.astype(jnp.bfloat16)
         return scale, bias
     return tuple(swar_e4m3fn_decode_jax((meta >> (8 * j)) & 255) * gain for j in range(4))
@@ -891,7 +905,7 @@ def _unpack_groups(words, mode):
     return codes.astype(jnp.int32).astype(dtype).reshape(groups, 64, n)
 
 
-def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None):
+def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None, *, symmetric_zero_bias=False):
     """Contract one packed panel. INT8 callers scale once after the entire K reduction."""
     if mode == "_fast_unpack_only":
         for g in range(width // 64):
@@ -911,17 +925,45 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None):
             acc += jnp.sum(rhs.reshape(8, 8, -1), axis=1, dtype=jnp.float32)
         return (acc + jnp.sum(lhs, axis=1, keepdims=True, dtype=jnp.float32)) / width
     meta = _decode_panel_meta(buf, slot, width, "q4_g64", None, mode)
+    groups = width//64
+    # Center before rounding to BF16. A raw zero offset already needs
+    # no correction. A symmetric bank may also encode b = -8*s.
+    center = symmetric_zero_bias or mode in (*_BYTE_EPI, *_BYTE_MXU_S)
+    if center:
+        shift = jnp.where(meta[1] == 0, 0., 8.)
+        if not symmetric_zero_bias:
+            meta = meta[0], meta[1] + shift*meta[0]
+        shift = shift.astype(jnp.bfloat16)
+
+    def unpack(words, start, stop):
+        codes = _unpack_groups(words, mode)
+        if center:
+            return codes.astype(jnp.bfloat16) - shift[start:stop, None, :]
+        return codes
+
+    def add_bias(value, sums, biases):
+        # Rounding the group sums or offsets to BF16 before cancellation
+        # loses significant bits for asymmetric G64 min/max weights.
+        return value + lax.dot_general(sums, biases[:groups], (((1,), (0,)), ((), ())),
+                                       precision=lax.Precision.HIGHEST, preferred_element_type=jnp.float32)
+
     if mode in ("w4a16_mxu_pair_vec", "w4a16_mxu_pair_bf16", "w4a16_centered_mxu_bf16",
-                "w4a8_byte_mxu_bf16", "w4a8_byte_mxu_f32", "w4a8_split_u8_mxu_bf16"):
+                "w4a8_byte_mxu_bf16", "w4a8_byte_mxu_f32", "w4a8_split_u8_mxu_bf16", *_BYTE_MXU_S):
         # The metadata dtype controls the wide affine. The dot always uses
         # BF16 operands with FP32 accumulation, independent of packing.
         for start in range(0, width, k_chunk):
             stop = min(width, start+k_chunk)
             words = buf[slot, start//8:stop//8, :].reshape((stop-start)//64, 8, -1)
-            q = _unpack_groups(words, mode).astype(meta[0].dtype)
+            q = unpack(words, start//64, stop//64)
             scale, bias = (v[start//64:stop//64, None, :] for v in meta)
-            rhs = (q*scale + bias).astype(jnp.bfloat16).reshape(stop-start, -1)
-            acc += _bf16_dot(lhs[:, start:stop], rhs)
+            if mode in _BYTE_MXU_S:
+                rhs = q.astype(jnp.bfloat16)*scale.astype(jnp.bfloat16)
+            else:
+                rhs = q.astype(scale.dtype)*scale + bias
+            acc += _bf16_dot(lhs[:, start:stop], rhs.astype(jnp.bfloat16).reshape(stop-start, -1))
+        if mode in _BYTE_MXU_S and not symmetric_zero_bias:
+            sums = jnp.sum(lhs.reshape(lhs.shape[0], groups, 64), axis=-1, dtype=jnp.float32)
+            return add_bias(acc, sums, meta[1])
         return acc
     if mode in ("w4a16_mxu_pipelined", "w4a16_mxu_fast", "w4a16_mxu_pair"):
         # Amortize the affine epilogue across rows for large decode batches.
@@ -938,7 +980,7 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None):
                 blocks.append(rhs.astype(jnp.bfloat16))
             acc += _bf16_dot(lhs[:, start:stop], jnp.concatenate(blocks, axis=0))
         return acc
-    pipelined = mode.endswith("_pipelined")
+    pipelined = mode.endswith("_pipelined") or mode in _BYTE_FACTORED and groups >= 2
     wide = mode in ("w4a8_split_u8_pipelined", *_BYTE_FACTORED) or k_chunk > 256 and mode in (
         "w4a8_byte_pair_pipelined", "w4a16_factored_pair_pipelined",
         "w4a8_split_u8", "w4a8_byte_pair", "w4a16_factored_pair", "w4a16_centered_pair")
@@ -946,14 +988,19 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None):
         # Unpack contiguous groups together. Scales vary along both K and
         # N, so retain the 64-K dots. Two independent accumulation chains
         # allow scheduling the next dot alongside the previous affine.
-        groups = width//64
-        sums = jnp.sum(lhs.reshape(lhs.shape[0], groups, 64), axis=-1, dtype=jnp.float32)
+        if not symmetric_zero_bias:
+            sums = jnp.sum(lhs.reshape(lhs.shape[0], groups, 64), axis=-1, dtype=jnp.float32)
+        scales, biases = meta
+        if mode in _BYTE_EPI:
+            scales = scales.astype(jnp.bfloat16)
         batch = k_chunk//64 if wide else 1
+        if mode in _BYTE_FACTORED:
+            batch = max(2, batch)
         partial = [acc, jnp.zeros_like(acc)] if pipelined else [acc]
         for start in range(0, groups, batch):
             stop = min(start+batch, groups)
             words = buf[slot, 8*start:8*stop, :].reshape(stop-start, 8, -1)
-            rhs = _unpack_groups(words, mode)
+            rhs = unpack(words, start, stop)
             if mode in _BYTE_FACTORED:
                 rhs = rhs.astype(jnp.bfloat16)
             for first in range(start, stop, len(partial)):
@@ -964,9 +1011,17 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None):
                     w = rhs[g-start]
                     dots.append(_int_dot(a, w) if _integer_activations(mode) else _bf16_dot(a, w))
                 for g, dot in enumerate(dots, first):
-                    value = dot.astype(jnp.float32)*meta[0][g:g+1] + sums[:, g:g+1]*meta[1][g:g+1]
+                    if mode in _BYTE_EPI:
+                        value = (dot.astype(jnp.bfloat16)*scales[g:g+1]).astype(jnp.float32)
+                    else:
+                        value = dot.astype(jnp.float32)*scales[g:g+1]
+                    if mode not in _BYTE_FACTORED:
+                        value += sums[:, g:g+1]*biases[g:g+1]
                     partial[g % len(partial)] += value
-        return partial[0] + partial[1] if pipelined else partial[0]
+        acc = partial[0] + partial[1] if pipelined else partial[0]
+        if mode in _BYTE_FACTORED and not symmetric_zero_bias:
+            return add_bias(acc, sums, biases)
+        return acc
     if mode in ("w4a16_factored_q_fast", "w4a16_factored_bits", "w4a16_factored_q_k128",
                 "w4a16_factored_q_k256", "w4a8_int8_fast", "w4a16_factored_q_shift", "w4a8_int8_shift",
                 "w4a16_factored_pair", "w4a16_factored_pair_exact", "w4a16_centered_pair", "w4a8_byte_pair",
@@ -1014,16 +1069,18 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None):
 
 def q4_fused_decode(x, banks, layer_idx, *, tile_k=1024, mode=None, q4_layout="legacy", k_chunk=256,
                     residual=None, norm=None, rms_eps=1e-5, interpret=False, vmem_budget=None,
-                    uniform_symmetric_scale=None, input_norm=None, dma_slots: int = 2):
+                    uniform_symmetric_scale=None, input_norm=None, dma_slots: int = 2,
+                    symmetric_zero_bias: bool = False):
     """Stream rank-5 Q4 banks for one projection, FFN, or O + residual + FFN.
 
     Factored mode computes the original FP16 affine values in FP32. Use
     w4a16_mxu_pipelined to retain the legacy BF16 weight rounding boundary.
     For split layouts, pass the same q4_layout used by pack_q4_split_pairs.
     Byte-layout MXU and factored BF16 modes keep BF16 activations. Only
-    MXU _bf16 variants round metadata before reconstruction. Byte factored
-    modes contract 0..15 directly with the original FP32 scale and bias.
-    MXU pairs contract up to 2048 decoded rows per dot. For factored
+    full-affine MXU _bf16 variants round metadata before reconstruction.
+    symmetric_zero_bias certifies b=0 or b=-8*s per group. It elides
+    the group sums and bias dot for raw or centered codes respectively.
+    MXU pairs contract up to 4096 decoded rows per dot. For factored
     and byte pairs the default retains the single-group unpack for A/B
     comparisons. Larger chunks batch unpacking, preserving per-group dots.
     For centered pairs, uniform_symmetric_scale explicitly overrides panel
@@ -1034,13 +1091,15 @@ def q4_fused_decode(x, banks, layer_idx, *, tile_k=1024, mode=None, q4_layout="l
         mode = _split_mode(q4_layout, mode)
     elif mode is None:
         mode = "w4a16_factored_q_pipelined"
+    if symmetric_zero_bias and mode not in (*_BYTE_FACTORED, *_BYTE_MXU_S):
+        raise ValueError("symmetric_zero_bias requires byte factored or scale-only MXU mode")
     if uniform_symmetric_scale is not None and (
             mode != "w4a16_centered_pair" or type(uniform_symmetric_scale) not in (float, int)
             or not 0 < uniform_symmetric_scale < float("inf")):
         raise ValueError("a positive uniform scale requires centered pairs")
     if (q4_layout == "legacy" and mode not in ("w4a16_factored_q_pipelined", "w4a8_int8_fast_pipelined",
                                                "w4a16_mxu_pipelined")
-            or type(k_chunk) is not int or k_chunk not in (256, 512, 1024, 2048)
+            or type(k_chunk) is not int or k_chunk not in (256, 512, 1024, 2048, 4096)
             or k_chunk != 256 and (q4_layout not in ("bf16_pair", "byte_pair")
                                    or mode == "w4a16_factored_pair_exact")
             or type(tile_k) is not int or tile_k % 128
@@ -1056,7 +1115,8 @@ def q4_fused_decode(x, banks, layer_idx, *, tile_k=1024, mode=None, q4_layout="l
                 rhs = _unpack_groups(words, mode).reshape(end-start, -1)
                 acc += _bf16_dot(lhs[:, start:end], rhs) * uniform_symmetric_scale
             return acc
-        return _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk)
+        return _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk,
+                             symmetric_zero_bias=symmetric_zero_bias)
 
     # Reserve additional VMEM for the wider decoded BF16 RHS.
     extra = 0
@@ -1068,16 +1128,38 @@ def q4_fused_decode(x, banks, layer_idx, *, tile_k=1024, mode=None, q4_layout="l
                           q4_extra_bytes=extra, input_norm=input_norm)
 
 
-def _multitile_vmem_bytes(bk, bn, d_pad, coarse_panels=False):
+def _multitile_vmem_bytes(bk, bn, d_pad, coarse_panels=False, dma_slots=2):
     # Two streams of uint32 panels, BF16 X/Y, BF16 hidden and FP32 live sums.
     if coarse_panels:
-        return (8 * (packed_panel_rows("q4_g64", d_pad)*2*bn + packed_panel_rows("q4_g64", bn)*d_pad)
-                + 8 * (8*d_pad + 2*bn + 4*(2*bn + d_pad)))
+        return (4*dma_slots * (packed_panel_rows("q4_g64", d_pad)*2*bn + packed_panel_rows("q4_g64", bn)*d_pad)
+                + 8 * (4*dma_slots*d_pad + 2*bn + 4*(2*bn + d_pad)))
     return (8 * (packed_panel_rows("q4_g64", bk)*bn + packed_panel_rows("q4_g64", bn)*512)
             + 8 * (4*d_pad + 2*bn + 4*(2*bn + 512)))
 
 
-def _project_fused_multitile_tpu(x, routes, weights, interpret, q4_decode, k_chunk, *, dma_only=False):
+def _coarse_swiglu(x, gu_buf, dn_buf, slot, bn, mode, k_chunk, symmetric_zero_bias,
+                   *, wait_down=None, dummy=None):
+    """Preserve the BF16 gate/up, hidden and down boundaries in both coarse paths."""
+    def project(a, buf, n):
+        if _integer_activations(mode):
+            a, scale = quantize_int8(a)
+        result = _q4_panel_dot(a, buf, slot, a.shape[1], jnp.zeros((8, n), jnp.float32),
+                               mode, k_chunk, None if dummy is None else dummy[:, :n],
+                               symmetric_zero_bias=symmetric_zero_bias)
+        if _integer_activations(mode):
+            result *= scale[:, None]
+        return result.astype(jnp.bfloat16)
+
+    pair = project(x, gu_buf, 2*bn)
+    gate, up = jnp.split(pair.astype(jnp.float32), 2, axis=1)
+    hidden = (jax.nn.silu(gate)*up).astype(jnp.bfloat16)
+    if wait_down is not None:
+        wait_down()
+    return project(hidden, dn_buf, x.shape[1])
+
+
+def _project_fused_multitile_tpu(x, routes, weights, interpret, q4_decode, k_chunk, *, dma_only=False,
+                                 dma_slots: int = 2, symmetric_zero_bias: bool = False):
     """Stream full gate and up tiles, then contract [8,F] directly with down.
 
     Each sorted eight-row group owns one output DMA. Experts with more than
@@ -1091,10 +1173,10 @@ def _project_fused_multitile_tpu(x, routes, weights, interpret, q4_decode, k_chu
     d = weights.gu_shape[2]
     bf = jnp.bfloat16
     vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
-    scratch = (vmem((2, 8, d) if coarse else (8, kt*bk), bf),
-               vmem((2, 8, d) if coarse else (8, d), bf),
-               vmem((2, *gu.shape[-2:]), gu.dtype), vmem((2, *dn.shape[-2:]), dn.dtype),
-               dma((2,)), dma((2,)), dma((2, 2) if coarse else (2,)))
+    scratch = (vmem((dma_slots, 8, d) if coarse else (8, kt*bk), bf),
+               vmem((dma_slots, 8, d) if coarse else (8, d), bf),
+               vmem((dma_slots, *gu.shape[-2:]), gu.dtype), vmem((dma_slots, *dn.shape[-2:]), dn.dtype),
+               dma((dma_slots,)), dma((dma_slots,)), dma((2, dma_slots) if coarse else (2,)))
 
     def dot(lhs, buf, slot, width, acc):
         return _q4_panel_dot(lhs, buf, slot, width, acc, q4_decode, k_chunk)
@@ -1131,13 +1213,11 @@ def _project_fused_multitile_tpu(x, routes, weights, interpret, q4_decode, k_chu
         # layouts. Only the two independent dot accumulators change.
         stagger = q4_decode.endswith("_pipelined") and not q4_decode.endswith("_pair_pipelined")
 
-        def project(a, buf, s, width, n):
-            dummy = extra[0][:, :n] if extra else None
-            return _q4_panel_dot(a, buf, s, width, jnp.zeros((8, n), jnp.float32),
-                                 q4_decode, k_chunk, dummy)
+        def slot(c):
+            return c & 1 if dma_slots == 2 else lax.rem(c, jnp.int32(3))
 
         def inputs(c, include_down=True):
-            s = c & 1
+            s = slot(c)
             e = ids[c]
             copies = (pltpu.make_async_copy(src.at[offsets[c]], x_buf.at[s], io_sem.at[zero, s]),
                       pltpu.make_async_copy(gate_up.at[e, zero, zero], gu_buf.at[s], gu_sem.at[s]))
@@ -1146,60 +1226,48 @@ def _project_fused_multitile_tpu(x, routes, weights, interpret, q4_decode, k_chu
             return copies
 
         def store(c):
-            s = c & 1
+            s = slot(c)
             return pltpu.make_async_copy(y_buf.at[s], dest.at[offsets[c]], io_sem.at[jnp.int32(1), s])
 
-        @pl.when(total[0] > 0)
-        def begin():
-            for op in inputs(zero, include_down=not stagger):
-                op.start()
+        def start(c):
+            @pl.when(c < total[0])
+            def begin():
+                for op in inputs(c, include_down=not stagger):
+                    op.start()
+
+        for i in range(dma_slots-1):
+            start(jnp.int32(i))
 
         def expert(c, _):
-            s = c & 1
+            s = slot(c)
             load, gu_copy, dn_copy = inputs(c)
             if stagger:
                 # Queue this down panel ahead of the next gate/up, and
                 # defer the following down until the next iteration.
                 dn_copy.start()
 
-            @pl.when(c+1 < total[0])
-            def prefetch():
-                for op in inputs(c+1, include_down=not stagger):
-                    op.start()
-
+            start(c + (dma_slots-1))
             load.wait()
-            integer = _integer_activations(q4_decode) and not dma_only
-            if integer:
-                codes, sx = quantize_int8(x_buf[s])
             gu_copy.wait()
-            if not dma_only:
-                pair = project(codes if integer else x_buf[s], gu_buf, s, d, 2*bn)
-                if integer:
-                    pair *= sx[:, None]
-                gate, up = jnp.split(pair.astype(bf).astype(jnp.float32), 2, axis=1)
-                hidden = (jax.nn.silu(gate) * up).astype(bf)
-                if integer:
-                    hidden, sh = quantize_int8(hidden)
-            dn_copy.wait()
             if dma_only:
+                dn_copy.wait()
                 result = x_buf[s]
             else:
-                result = project(hidden, dn_buf, s, bn, d)
-                if integer:
-                    result *= sh[:, None]
-                result = result.astype(bf)
+                result = _coarse_swiglu(x_buf[s], gu_buf, dn_buf, s, bn, q4_decode, k_chunk,
+                                         symmetric_zero_bias, wait_down=dn_copy.wait,
+                                         dummy=extra[0] if extra else None)
 
-            @pl.when(c >= 2)
+            @pl.when(c >= dma_slots)
             def retire():
-                store(c-2).wait()
+                store(c-dma_slots).wait()
 
             y_buf[s] = result
             store(c).start()
 
         lax.fori_loop(zero, total[0], expert, None)
-        for lag in (2, 1):
+        for lag in range(dma_slots, 0, -1):
             @pl.when(total[0] >= lag)
-            def drain():
+            def drain(lag=lag):
                 store(total[0]-lag).wait()
 
     def kernel(total, ids, offsets, src, gate_up, down, dest, x_buf, y_buf,
@@ -1852,8 +1920,99 @@ def _project_fused_vmem_resident_tpu(x, e_probs, selected, active_e, num_active,
     return out[:m_in, :k_in]
 
 
+def _project_coarse_vmem_resident_tpu(x, routes, probabilities, weights, interpret, q4_decode, k_chunk,
+                                       *, dma_slots: int = 2, symmetric_zero_bias: bool = False):
+    """One VMEM owner gathers and mixes eight routes at a time across all active experts."""
+    count, experts, starts, ends, positions, capacity = routes
+    m, d = x.shape
+    rows = _round_up(m, 8)
+    bf = jnp.bfloat16
+    gu, dn = weights.gu_panels, weights.dn_panels
+    # Scatter only route scalars. A leading chunk index always selects a
+    # whole (8,128) VMEM tile, including for partially occupied chunks.
+    tok = jnp.arange(positions.size, dtype=jnp.int32) // probabilities.shape[1]
+    tokens = jnp.full(capacity, -1, jnp.int32).at[positions].set(tok, unique_indices=True)
+    prob = jnp.zeros(capacity, jnp.float32).at[positions].set(
+        jnp.asarray(probabilities, jnp.float32).ravel(), unique_indices=True)
+    selected = tokens.reshape(-1, 8, 1) == jnp.arange(128)
+    weighted = jnp.where(selected, prob.reshape(-1, 8, 1), 0.)
+    src = jnp.pad(jnp.asarray(x, bf), ((0, rows-m), (0, 0)))
+
+    def kernel(total, ids, first, end, x_buf, selectors, probs, gate_up, down, y_buf,
+               gu_buf, dn_buf, gu_sem, dn_sem):
+        zero = jnp.int32(0)
+
+        def slot(i):
+            return i & 1 if dma_slots == 2 else lax.rem(i, jnp.int32(3))
+
+        def copies(i):
+            s, e = slot(i), ids[i]
+            return (pltpu.make_async_copy(gate_up.at[e, zero, zero], gu_buf.at[s], gu_sem.at[s]),
+                    pltpu.make_async_copy(down.at[e, zero, zero], dn_buf.at[s], dn_sem.at[s]))
+
+        def start(i):
+            @pl.when(i < total[0])
+            def prefetch():
+                for op in copies(i):
+                    op.start()
+
+        # Ring indices count distinct experts, never chunks. Each start
+        # is retired once before the inner loop reads either panel.
+        for i in range(dma_slots-1):
+            start(jnp.int32(i))
+        y_buf[...] = jnp.zeros((rows, d), jnp.float32)
+        inputs = x_buf[...]
+        valid = jnp.isfinite(inputs.astype(jnp.float32))
+        inputs = jnp.where(valid, inputs, bf(0))
+
+        def expert(i, _):
+            start(i + (dma_slots-1))
+            for op in copies(i):
+                op.wait()
+            s = slot(i)
+
+            def chunk(c, _):
+                select = selectors[c][:, :rows]
+                lhs = _bf16_dot(select, inputs).astype(bf)
+                result = _coarse_swiglu(lhs, gu_buf, dn_buf, s, weights.tile_n, q4_decode,
+                                         k_chunk, symmetric_zero_bias)
+                # Never leak a nonfinite expert lane through a zero selector
+                # to an unrelated token. Restore it only on selected rows.
+                finite = jnp.isfinite(result.astype(jnp.float32))
+                clean = jnp.where(finite, result, bf(0))
+                mixed = lax.dot_general(probs[c][:, :rows], clean.astype(jnp.float32),
+                                        (((0,), (0,)), ((), ())), precision=lax.Precision.HIGHEST,
+                                        preferred_element_type=jnp.float32)
+                bad = _bf16_dot(select.T, (~finite).astype(bf))
+                y_buf[...] = jnp.where(bad > 0, jnp.nan, y_buf[...] + mixed)
+
+            lax.fori_loop(first[i], end[i], chunk, None)
+
+        lax.fori_loop(zero, total[0], expert, None)
+        invalid = jnp.max((~valid).astype(jnp.int32), axis=1, keepdims=True)
+        y_buf[...] = jnp.where(invalid == 0, y_buf[...], jnp.nan)
+
+    # Whole-array BlockSpecs transfer the small input and routing tables
+    # once and write the final FP32 accumulator only at kernel exit.
+    hbm = pl.BlockSpec(memory_space=pl.ANY)
+    vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
+    grid = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=4, grid=(1,), in_specs=(pl.BlockSpec(),)*3 + (hbm, hbm),
+        out_specs=pl.BlockSpec(),
+        scratch_shapes=(vmem((dma_slots, *gu.shape[-2:]), gu.dtype),
+                        vmem((dma_slots, *dn.shape[-2:]), dn.dtype), dma((dma_slots,)), dma((dma_slots,))))
+    out = pl.pallas_call(
+        kernel, grid_spec=grid, name="coarse_moe_swiglu_vmem", interpret=interpret,
+        out_shape=jax.ShapeDtypeStruct((rows, d), jnp.float32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",),
+                                             vmem_limit_bytes=(16 if weights.arch == "v5e" else 32) << 20),
+    )(count, experts, starts, ends, src, selected.astype(bf), weighted, gu, dn)
+    return out[:m]
+
+
 def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_rows=None, *,
-                q4_decode=None, k_chunk=128, layer_idx=None, compact_routes=False):
+                q4_decode=None, k_chunk=128, layer_idx=None, compact_routes=False,
+                vmem_resident: bool = False, dma_slots: int = 2, symmetric_zero_bias: bool = False):
     if max_chunk_rows is not None and (
             type(max_chunk_rows) is not int or max_chunk_rows not in (8, 16, 64, 128)):
         raise ValueError("max_chunk_rows must be None, 8, 16, 64 or 128")
@@ -1870,12 +2029,20 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
     full = weights.dn_shape is not None
     bn, bk = weights.tile_n, weights.tile_k
     split = weights.q4_layout != "legacy"
+    if type(dma_slots) is not int or dma_slots not in (2, 3) or dma_slots == 3 and not weights.coarse_panels:
+        raise ValueError("dma_slots must be 2 or, for coarse panels, 3")
+    if vmem_resident and (not weights.coarse_panels or x.shape[0] > 64):
+        raise ValueError("vmem_resident requires coarse panels and at most 64 tokens")
     if split:
         q4_decode = _split_mode(weights.q4_layout, q4_decode)
     elif q4_decode in (None, "auto"):
         use_q = (weights.arch == "v6e" and weights.coarse_panels and weights.fused_multitile
                  and weights.affine_bf16_exact)
         q4_decode = "w4a16_factored_q" if use_q else "legacy"
+    if symmetric_zero_bias and q4_decode not in (*_BYTE_FACTORED, *_BYTE_MXU_S):
+        raise ValueError("symmetric_zero_bias requires byte factored or scale-only MXU mode")
+    if vmem_resident and q4_decode.startswith("_"):
+        raise ValueError("vmem_resident requires a full projection")
     coarse_only = split or q4_decode in ("w4a16_factored_q_pipelined", "w4a8_int8_fast_pipelined",
                                 "w4a16_mxu_fast", "w4a16_factored_q_shift", "w4a8_int8_shift",
                                 "w4a16_mxu_pipelined", "_dma_only", "_fast_unpack_only", "_dot_only")
@@ -1921,18 +2088,33 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
                 raise ValueError("BF16 pairs require exact affine metadata")
             q4_decode = "legacy"
         width = k if weights.coarse_panels else kt*bk
-        if _multitile_vmem_bytes(bk, bn, width, weights.coarse_panels) >= (16 if weights.arch == "v5e" else 32) << 20:
+        live = _multitile_vmem_bytes(bk, bn, width, weights.coarse_panels, dma_slots)
+        if weights.coarse_panels and "_mxu_" in q4_decode:
+            live += 2*max(min(width, k_chunk)*2*bn, min(bn, k_chunk)*width)
+        if vmem_resident:
+            capacity = _round_up(safe.size + 7*min(safe.size, e), 8)
+            # Two BlockSpec buffers each for BF16 + FP32 rows and selectors.
+            live += 2*6*(_round_up(x.shape[0], 8)*width + capacity*128)
+        if live >= (16 if weights.arch == "v5e" else 32) << 20:
             raise ValueError("multitile projection exceeds VMEM limit")
-        routes = _compact_routes(safe, e) if compact_routes else _packed_routes(safe, e, microtiles=True)
+        routes = (_compact_routes(safe, e, by_expert=vmem_resident) if compact_routes or vmem_resident
+                  else _packed_routes(safe, e, microtiles=True))
         if layer_idx is not None:
             valid = valid & (index >= 0) & (index < bank_size // e)
             offset = jnp.clip(index, 0, bank_size // e - 1).astype(jnp.int32) * e
             routes = (routes[0], routes[1] + offset, *routes[2:])
+        if vmem_resident:
+            result = _project_coarse_vmem_resident_tpu(
+                x, routes, probabilities, weights, interpret, q4_decode, k_chunk,
+                dma_slots=dma_slots, symmetric_zero_bias=symmetric_zero_bias)
+            result = jnp.where(jnp.all(valid, axis=1, keepdims=True), result, jnp.nan)
+            return result if shared is None else result + shared
         positions, r_pad = routes[-2:]
         rows = jnp.broadcast_to(jnp.asarray(x, jnp.bfloat16)[:, None, :], (*safe.shape, k)).reshape(-1, k)
         routed = jnp.zeros((r_pad, width), rows.dtype).at[positions, :k].set(rows, unique_indices=True)
         values = _project_fused_multitile_tpu(routed, routes, weights, interpret, q4_decode, k_chunk,
-                                             dma_only=q4_decode == "_dma_only")
+                                             dma_only=q4_decode == "_dma_only", dma_slots=dma_slots,
+                                             symmetric_zero_bias=symmetric_zero_bias)
         return _mix(values[positions], probabilities, valid, shared)
     if weights.fused_panels is not None:
         m_in = x.shape[0]

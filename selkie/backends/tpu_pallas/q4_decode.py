@@ -304,7 +304,9 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
 def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256, interpret=False,
                 trace=False, mxu_prefix=0, expert_mode=None, uniform_symmetric_scale=None,
                 compact_routes=False, expert_chunk=128, fuse_qkv_norm=False, block_size=None,
-                fuse_post_qkv=False, dma_slots=2, interleaved_rope=False):
+                fuse_post_qkv=False, dma_slots=2, interleaved_rope=False,
+                symmetric_zero_bias: bool = False, vmem_resident: bool = False,
+                fuse_o_residual_norm: bool = False):
     """Build a stack over layer-major banks, with one carried [L,2,B,KV,S,D] cache.
 
     The optional trace returns per-layer residuals and selected expert IDs for
@@ -315,6 +317,9 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
     fused stream. QKV may use a different tn from O and the FFN.
     fuse_post_qkv=True selects split KV writes. "inplace" instead updates
     aligned cache tiles through a Pallas input/output alias.
+    For MoE, fuse_o_residual_norm returns both streams from the O kernel.
+    vmem_resident mixes routes in the coarse expert kernel. The optional
+    zero-bias certification applies to both dense and expert banks.
     """
     layout = "byte_pair" if mode.startswith("w4a8") else "bf16_pair"
     if mode in ("w4a16_mxu_pipelined", "w4a8_int8_fast_pipelined"):
@@ -324,6 +329,8 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
     if type(fuse_post_qkv) is not bool and fuse_post_qkv not in ("split", "inplace"):
         raise ValueError("fuse_post_qkv must be False, True, split or inplace")
     fuse_mode = "split" if fuse_post_qkv is True else fuse_post_qkv
+    # Pass 11's four-slot dense stream used two slots for its expert banks.
+    expert_slots = 2 if dma_slots == 4 and not vmem_resident else dma_slots
 
     def decode(x, weights, pos, scales, cache, *, first_layer=0):
         # For contexts larger than HBM, the caller may stage consecutive
@@ -353,6 +360,7 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                 return q4_fused_decode(a, panels, i, mode=variant, q4_layout=layout,
                                        tile_k=a.shape[-1]//panels[0].shape[2], k_chunk=k_chunk,
                                        uniform_symmetric_scale=uniform_symmetric_scale,
+                                       symmetric_zero_bias=symmetric_zero_bias,
                                        rms_eps=spec.eps, dma_slots=dma_slots, interpret=interpret, **kwargs)
 
             qkv = (stream(x, banks[:1], input_norm=n1) if fuse_qkv_norm else
@@ -374,12 +382,17 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
             if not spec.experts and fuse == 3:
                 x = stream(a, banks[1:], residual=x, norm=n2)
             else:
-                x = x + stream(a, banks[1:2])
-                y = rms_norm(x, n2, spec.eps)
+                if spec.experts and fuse_o_residual_norm:
+                    x, y = stream(a, banks[1:2], residual=x, norm=n2)
+                else:
+                    x = x + stream(a, banks[1:2])
+                    y = rms_norm(x, n2, spec.eps)
                 if spec.experts:
                     ids, probs = route_top_k(y, weights.router[i], spec.top_k, logits_first=compact_routes)
                     x = x + ragged_gmm_moe(y, weights.experts, ids, probs, layer_idx=i,
                                            compact_routes=compact_routes, k_chunk=expert_chunk,
+                                           vmem_resident=vmem_resident, dma_slots=expert_slots,
+                                           symmetric_zero_bias=symmetric_zero_bias,
                                            q4_decode=expert_mode or variant, interpret=interpret)
                 elif fuse == 2:
                     x = x + stream(y, banks[2:])
