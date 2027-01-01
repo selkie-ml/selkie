@@ -929,9 +929,16 @@ __device__ __forceinline__ void mma_group(const uint4* x, MmaWeight* w,
     }
 }
 
-template<int BM, int OP, int WARPS, int NT, int KG, int WARP_M=1, bool VEC_W=false>
+template<int BM, int OP, int WARPS, int NT, int STAGE_GROUPS, int WARP_M=1, bool VEC_W=false>
 __device__ __forceinline__ void project_mma(const uint4* x, Matrix a, Matrix b, Matrix c,
         B* out, B* k, B* v, int N, int K, int KV, int tiles, int splits) {
+    // The generic p4 B64 double buffer takes 68 KiB for two groups.
+    // Keep the same CTA and output tile under the 48 KiB static limit.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    constexpr int KG=BM==64 ? 1 : STAGE_GROUPS;
+#else
+    constexpr int KG=STAGE_GROUPS;
+#endif
     constexpr int WARP_N=WARPS/WARP_M, MT=(BM+15)/16/WARP_M, W=NT*8;
     static_assert(WARP_N*WARP_M==WARPS && MT*WARP_M==(BM+15)/16);
     constexpr bool fused=OP==GATE_UP_SWIGLU;

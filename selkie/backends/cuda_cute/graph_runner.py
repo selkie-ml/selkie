@@ -1342,7 +1342,7 @@ def compile_cuda_library(source: str, arch: str) -> ct.CDLL:
     if arch in ("sm100", "sm103"):
         _check_toolkit(arch, nvcc_version(nvcc))
     # Tensor memory instructions require the matching architecture-specific target.
-    code = "sm_103a" if arch == "sm103" and "tcgen05." in source else "sm_" + arch[2:]
+    target = cuda_libs.nvcc_arch_flags(arch, accelerated=arch == "sm100" and "tcgen05." in source)
     with tempfile.TemporaryDirectory(dir=ram_cache_root("graph_runner"), prefix="selkie_cuda_") as tmp:
         os.chmod(tmp, 0o700)
         src, so = Path(tmp, "graph.cu"), Path(tmp, "graph" + cuda_libs.dll_suffix())
@@ -1351,13 +1351,14 @@ def compile_cuda_library(source: str, arch: str) -> ct.CDLL:
         # the graph driver. Both must use the same CUDA runtime registry.
         flags = ["-DSELKIE_ENABLE_CONDITIONS", "-lcuda"] if "selkie_graph_load_conditions" in source else []
         subprocess.run([nvcc, "-std=c++17", "-O3", *cuda_libs.shared_flags(nvcc),
-                        f"-arch={code}", str(src), *flags, "-o", str(so)],
+                        *target, str(src), *flags, "-o", str(so)],
                        env=ram_cuda_env(tmp), cwd=tmp, check=True)
         return load_ram_cdll(so.read_bytes())
 
 
 def _condition_image(arch):
     """Build the two control sites from the same trusted device entry point."""
+    from . import cuda_libs
     from .nvcc_probe import ram_cache_root, ram_cuda_env
     from .cuda_driver import nvcc_path, nvcc_version
 
@@ -1368,7 +1369,7 @@ def _condition_image(arch):
         src, image = Path(tmp, "control.cu"), Path(tmp, "control.cubin")
         src.write_text(graph_cuda_source(), encoding="utf-8")
         subprocess.run([nvcc, "-std=c++17", "-O3", "-cubin", "-DSELKIE_CONDITIONS_ONLY",
-                        "-arch=sm_" + arch[2:], str(src), "-o", str(image)],
+                        *cuda_libs.nvcc_arch_flags(arch, shared=False), str(src), "-o", str(image)],
                        env=ram_cuda_env(tmp), cwd=tmp, check=True)
         return image.read_bytes()
 

@@ -864,7 +864,7 @@ class CudaNumcheckAdapter:
                 src, so = Path(tmp, "check.cu"), Path(tmp, "check" + cuda_libs.dll_suffix())
                 src.write_bytes(source)
                 cmd = [self.compiler, "-std=c++17", "-O3", *cuda_libs.shared_flags(self.compiler),
-                       "-arch=sm_"+self.arch[2:], str(src), "-o", str(so)]
+                       *cuda_libs.nvcc_arch_flags(self.arch, shared=True), str(src), "-o", str(so)]
                 start = perf_counter()
                 self.compile_count += 1
                 try:

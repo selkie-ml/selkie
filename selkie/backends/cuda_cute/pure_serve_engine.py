@@ -36,6 +36,7 @@ class _Decoder:
     moe_ffn: int = 0
     norm_topk_prob: bool = False
     quant_format: str = ""
+    sliding_window: int = 0
 
 
 def _unique(pairs):
@@ -514,6 +515,7 @@ class Driver:
         # ownership of the outer stack with pop_all().
         self.stack = stack = stack.enter_context(ExitStack())
         self.lock = RLock()
+        self.allocated_bytes = self.peak_allocated_bytes = 0
         self.lib = lib = cuda_libs.load_cuda_driver()
         _check(lib.cuInit, 0)
         device = ct.c_int()
@@ -594,7 +596,7 @@ class Driver:
         self.bf16 = bf16
         self.pair_packed = cfg.group_size == 128 and not bf16
         src = _source(cfg.head_dim, bf16, cfg.group_size or 128, pair_packed=self.pair_packed,
-                      kernel_profile=kernel_profile)
+                      kernel_profile=kernel_profile, window=cfg.sliding_window)
         names = dict.fromkeys(_BASE_KERNELS + pure_decode.kernel_names(kernel_profile))
         self.functions = self._module(src, names)
         if cfg.moe_experts:
@@ -656,8 +658,14 @@ class Driver:
     def alloc(self, size: int, owner: ExitStack) -> int:
         p = ct.c_uint64()
         _check(self.lib.cuMemAlloc_v2, _ref(p), _Z(size))
-        owner.callback(_check, self.lib.cuMemFree_v2, p)
+        self.allocated_bytes += size
+        self.peak_allocated_bytes = max(self.peak_allocated_bytes, self.allocated_bytes)
+        owner.callback(self._free, p, size)
         return p.value
+
+    def _free(self, ptr, size):
+        _check(self.lib.cuMemFree_v2, ptr)
+        self.allocated_bytes -= size
 
     def upload(self, a: np.ndarray, staging: ExitStack | None = None) -> int:
         assert a.flags.c_contiguous
@@ -843,6 +851,8 @@ extern "C" __global__ void bias_add(B* y, const B* bias, int count, int d) {
     if(i<count) y[i]=B(float(y[i])+float(bias[i%d]));
 }
 extern "C" __global__ void argmax(const float* x, int* out, int n) {
+    x+=size_t(blockIdx.x)*n;
+    out+=blockIdx.x;
     __shared__ int idx[256];
     int t=threadIdx.x, best=0;
     for(int i=t;i<n;i+=256)
@@ -863,17 +873,22 @@ extern "C" __global__ void argmax(const float* x, int* out, int n) {
 # One warp owns one query and a contiguous interval of tokens. A causal
 # prefill writes directly to [T,H,D]. Decode writes ordered FP32 partials.
 _ATTENTION = r"""
+#ifndef SELKIE_WINDOW
+#define SELKIE_WINDOW 0
+#endif
 constexpr int ITEMS=(D+LANES-1)/LANES;
 extern "C" __global__ void attention(const B* q, const B* keys, const B* values,
         const int* slot, B* out, float* parts, int T, int H, int KV, int cap, int splits) {
+    constexpr int window=SELKIE_WINDOW;
     int warp=tid()/LANES, lane=tid()%LANES;
     int h=warp%H, row=splits ? 0 : warp/H;
-    int begin=0, end=row+1;
+    int pos=slot[1]+row, end=pos+1;
+    int begin=window>0 ? max(0,end-window) : 0;
     if(splits) {
-        int len=slot[1]+1, s=warp/H, active=min(len,splits);
+        int len=end-begin, s=warp/H, active=min(len,splits);
         if(s>=active) return;
-        begin=int((long long)s*len/active);
-        end=int((long long)(s+1)*len/active);
+        end=begin+int((long long)(s+1)*len/active);
+        begin+=int((long long)s*len/active);
     } else if(row>=T) return;
     int base=(row*H+h)*D, offset=(h/(H/KV))*cap*D;
     float query[ITEMS]={}, num[ITEMS]={};
@@ -920,7 +935,8 @@ extern "C" __global__ void merge(const float* parts, const int* slot, B* out, in
     int h=tid()/LANES, lane=tid()%LANES;
     if(h>=H) return;
     float peak=-3.402823466e38f, mass=0.f, num[ITEMS]={};
-    for(int s=0;s<min(slot[1]+1,splits);++s) {
+    int len=SELKIE_WINDOW>0 ? min(slot[1]+1,SELKIE_WINDOW) : slot[1]+1;
+    for(int s=0;s<min(len,splits);++s) {
         const float* p=parts+(s*H+h)*(D+2);
         float next=fmaxf(peak,p[D]);
         float a=expf(__fsub_rn(peak,next)), b=expf(__fsub_rn(p[D],next));
@@ -1197,8 +1213,9 @@ extern "C" __global__ void expand_panel(const unsigned* w, const unsigned* pairs
 
 
 def _source(dim: int, bf16: bool, group_size: int = 128, *, pair_packed=False,
-            kernel_profile=pure_decode.DEFAULT_PROFILE) -> str:
-    src = (f"#define AWQ_PAIR {int(pair_packed)}\nconstexpr int D={dim}, AWQ_GROUP={group_size};\n"
+            kernel_profile=pure_decode.DEFAULT_PROFILE, window=0) -> str:
+    src = (f"#define SELKIE_WINDOW {int(window)}\n"
+           f"#define AWQ_PAIR {int(pair_packed)}\nconstexpr int D={dim}, AWQ_GROUP={group_size};\n"
            + _POINTWISE + _ATTENTION + _Q4_UNPACK + _AWQ_PANEL + _LINEAR
            + pure_decode.source(bf16, pair_packed, profile=kernel_profile))
     return src.replace("STORAGE", "__nv_bfloat16" if bf16 else "__half").replace(
@@ -1345,7 +1362,7 @@ class Episode:
         self.stride = 2 * capacity * kv
         self.q4 = "model.layers.0.self_attn.q_proj.weight.pairs" in weights
         group = cfg.group_size
-        supported = _fast_layout(cfg, self.q4)
+        supported = _fast_layout(cfg, self.q4) and not cfg.sliding_window
         self.vocab_pad = _vocab_stride(vocab) if supported else vocab
         if awq_mode is not None and awq_mode not in pure_decode.AWQ_MODES:
             raise ValueError("unknown AWQ math mode")
@@ -1495,17 +1512,7 @@ class Episode:
         if prefix_workspace is not None:
             self.host_size = max(self.host_size, sizes["slot"] + sizes.get("prefix_ctrl", 0),
                                  sizes["token"], sizes.get("prefix_commit_idx", 0))
-        with ExitStack() as stack:
-            self._device_stack = stack.enter_context(ExitStack())
-            self._host_stack = stack.enter_context(ExitStack())
-            self.owner = stack.enter_context(ExitStack())
-            self.base = p = driver.alloc(self.size, self._device_stack)
-            self.host = driver.pinned(self.host_size, self._host_stack)
-            self.buf = {}
-            for name, size in sizes.items():
-                self.buf[name] = p
-                p += _ceil(size, 256)*256
-            stack.pop_all()
+        self._allocate(sizes)
         if cfg.moe_experts:
             try:
                 pure_moe.prepare_attention(self)
@@ -1517,6 +1524,19 @@ class Episode:
                     driver.stack.callback(self.close)
                     raise
                 raise
+
+    def _allocate(self, sizes):
+        with ExitStack() as stack:
+            self._device_stack = stack.enter_context(ExitStack())
+            self._host_stack = stack.enter_context(ExitStack())
+            self.owner = stack.enter_context(ExitStack())
+            self.base = p = self.driver.alloc(self.size, self._device_stack)
+            self.host = self.driver.pinned(self.host_size, self._host_stack)
+            self.buf = {}
+            for name, size in sizes.items():
+                self.buf[name] = p
+                p += _ceil(size, 256)*256
+            stack.pop_all()
 
     def _zero_host_if_quiescent(self):
         if not self._host_busy and self.host:
