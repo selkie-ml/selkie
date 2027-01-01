@@ -20,6 +20,10 @@ from .ir import (
 from .verify import (
     VerificationReport, verify_graph, verify_no_reorder,
 )
+from .executable_refinement import (
+    ExecutionPolicy, BoundaryContract, FusionGroup, ArenaBuffer, RefinedStage, RefinedExecPlan,
+    RefinementVerificationReport, compute_refined_plan_digest, refine_core_graph, verify_refined_plan,
+)
 from .interp import (
     CoreTrapError, InterpResult, cast_with_rounding, run_graph, bf16_round_f64,
     fp8_e4m3fn_round_f64,
@@ -48,6 +52,9 @@ __all__ = (
     "VisitTemplate", "VisitInstance", "VisitTemplateTable", "CoreGraph", "is_rounding_fence",
     "can_reorder_across", "can_reassociate", "graph_to_canonical_obj", "graph_digest",
     "VerificationReport", "verify_graph", "verify_no_reorder", "CoreTrapError", "InterpResult",
+    "ExecutionPolicy", "BoundaryContract", "FusionGroup", "ArenaBuffer", "RefinedStage",
+    "RefinedExecPlan", "RefinementVerificationReport", "compute_refined_plan_digest",
+    "refine_core_graph", "verify_refined_plan",
     "cast_with_rounding", "run_graph", "bf16_round_f64", "fp8_e4m3fn_round_f64",
     "lower_from_spec", "compute_spec_physical_bytes", "recover_source_ops", "build_fp64_graph",
     "build_mamba2_graph", "build_dit_graph", "build_ragged_moe_graph", "build_early_exit_graph",
