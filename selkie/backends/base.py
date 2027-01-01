@@ -73,7 +73,7 @@ def wipe_buffers(xp, *items):
                         else:
                             np.asarray(view).fill(0)
                 except (TypeError, BufferError, ValueError):
-                    # MLX bfloat16 or non-contiguous views may lack a writable NumPy
+                    # Some bfloat16 or non-contiguous views may lack a writable NumPy
                     # PEP-3118 dtype; device-side `buf[...] = 0` below still zeroes them.
                     pass
                 except Exception as exc:
@@ -158,7 +158,7 @@ class RoundReceipt:
     wall_ms: float = 0.0
     cpu_encode_us: float = 0.0
     allocator_bytes: int = 0
-    mlx_queue_crossings: int = 0
+    external_queue_crossings: int = 0
 
 
 @dataclass(frozen=True, slots=True)

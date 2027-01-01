@@ -1,5 +1,4 @@
 """Standalone NVRTC sources for SM103a."""
-import sys
 
 import numpy as np
 
@@ -724,21 +723,12 @@ def expert_config(m, f):
     return ("cs", 2) if m == 1 else ("evict", 4)
 
 
-def _numpy_weights(weights):
-    return tuple(np.ascontiguousarray(x.detach().cpu().numpy() if hasattr(x, "detach") else x)
-                 for x in weights)
-
-
-def _packed_like(original, *arrays):
-    packed = tuple(np.ascontiguousarray(a) for a in arrays)
-    # Preserve the caller's existing tensor ABI and device at the boundary.
-    if type(original).__module__.partition(".")[0] == "torch":
-        return tuple(sys.modules["torch"].from_numpy(a).to(original.device) for a in packed)
-    return packed
+def _numpy_weights(*weights):
+    return tuple(np.ascontiguousarray(x) for x in weights)
 
 
 def _panel_words(weights):
-    codes, scale, bias = _numpy_weights(weights)
+    codes, scale, bias = _numpy_weights(*weights)
     n, g = scale.shape
     if (codes.dtype not in (np.uint8, np.uint32, np.int32) or codes.nbytes != n*g*32
             or bias.shape != scale.shape or scale.dtype != np.float16 or bias.dtype != scale.dtype):
@@ -749,8 +739,8 @@ def _panel_words(weights):
 
 def pack_panel(weights):
     """Immutable device layout [N/4,K/8,4] with one half2 per group."""
-    return _packed_like(weights[0], *(a.reshape(-1, 4, a.shape[1]).swapaxes(1, 2)
-                                     for a in _panel_words(weights)))
+    return _numpy_weights(*(a.reshape(-1, 4, a.shape[1]).swapaxes(1, 2)
+                            for a in _panel_words(weights)))
 
 
 _Q4_UNPACK = r"""
@@ -861,7 +851,7 @@ def pack_mma_panel(weights):
     n, g = pairs.shape
     data = codes.reshape(n // 16, 2, 8, g, 2, 4)
     params = pairs.reshape(n // 16, 2, 8, g)
-    return _packed_like(weights[0], data.transpose(0, 3, 2, 5, 4, 1), params.transpose(0, 3, 2, 1))
+    return _numpy_weights(data.transpose(0, 3, 2, 5, 4, 1), params.transpose(0, 3, 2, 1))
 
 
 _PACK_TF32 = r"""
@@ -1224,7 +1214,7 @@ extern "C" __global__ void selkie_q4_dense(const float4* __restrict__ x,
 
 def pack_expert_lanes(weights, rows, k):
     """Permute swizzled codes and SfAtom halves without decoding or requantizing."""
-    codes, scales, biases = _numpy_weights(weights)
+    codes, scales, biases = _numpy_weights(*weights)
     if (min(rows,k) <= 0 or rows % 128 or k % 256 or codes.dtype != np.uint8
             or scales.dtype != np.float16 or biases.dtype != np.float16
             or scales.shape != biases.shape or scales.size*32 != codes.size
@@ -1240,7 +1230,7 @@ def pack_expert_lanes(weights, rows, k):
     # [expert, eight columns, K tile, affine group, column, scale/bias]
     pairs = np.stack((scales,biases), -1).reshape(experts,rows//128,k//256,32,4,4,2)
     pairs = pairs.transpose(0,1,4,3,2,5,6).reshape(experts,rows//8,8,k//256,4,2)
-    return _packed_like(weights[0], lanes, pairs.transpose(0,1,3,4,2,5))
+    return _numpy_weights(lanes, pairs.transpose(0,1,3,4,2,5))
 
 
 def q4_expert_source(

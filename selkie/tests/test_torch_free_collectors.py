@@ -45,7 +45,7 @@ driver.cuda_driver_available = lambda: False
 selkie._register_drivers("auto")
 driver.cuda_driver_available = lambda: True
 selkie._register_drivers("cuda_cute")
-assert selkie._hardware.get_probe_driver("cuda_cute")._use_active() is False
+assert isinstance(selkie._hardware.get_probe_driver("cuda_cute"), selkie.backends.cuda_cute.NvccProbeDriver)
 
 sku = SkuFingerprint("nvidia", "sm_89", "l4", 58, 50331648, 12)
 ids = dict(sku=sku, kernel_class="k", group_id="g", candidate_id="c")

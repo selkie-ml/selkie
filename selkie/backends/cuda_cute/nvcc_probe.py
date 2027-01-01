@@ -62,9 +62,7 @@ def ram_cache_root(subdir: str = "") -> Path:
 
 def ram_cuda_env(tmp_dir: str | Path) -> dict[str, str]:
     t = str(tmp_dir)
-    return dict(os.environ, TMPDIR=t, TMP=t, TEMP=t, CUDA_CACHE_PATH=t, TRITON_CACHE_DIR=t,
-                TORCHINDUCTOR_CACHE_DIR=t, TORCH_EXTENSIONS_DIR=t, CUPTI_CACHE_DIR=t,
-                TORCHINDUCTOR_FX_GRAPH_CACHE="0", TORCHINDUCTOR_AUTOGRAD_CACHE="0",
+    return dict(os.environ, TMPDIR=t, TMP=t, TEMP=t, CUDA_CACHE_PATH=t, CUPTI_CACHE_DIR=t,
                 PYTHONDONTWRITEBYTECODE="1")
 
 

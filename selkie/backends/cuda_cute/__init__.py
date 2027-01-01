@@ -11,8 +11,8 @@ from .graph_runner import (
     build_causal_zero_fill_plan, graph_cuda_source, graph_topology, verify_zero_u64,
 )
 from .ops_cuh import emit_ops_cuh, pack_round_control_block
-from .probe_driver import (
-    CudaProbeDriver, CudaWipeError, NvccProbeDriver, cuda_available,
+from .cuda_driver import (
+    CudaBuffer, CudaStream, CudaProbeDriver, CudaWipeError, NvccProbeDriver, cuda_available,
     ingest_stage1_receipt, load_ram_cdll, nvcc_version, wipe_cuda_buffers,
 )
 from .runtime import CudaBackendRunner
@@ -35,7 +35,7 @@ __all__ = (
     "emit_causal_zero_fill_kernels", "build_causal_zero_fill_plan",
     "load_ram_cdll", "nvcc_version", "CudaKernelBinding", "validate_kernel_binding_geometry",
     "CudaProbeDriver", "NvccProbeDriver", "ingest_stage1_receipt", "wipe_cuda_buffers",
-    "CudaWipeError", "cuda_available", "emit_ops_cuh", "pack_round_control_block",
+    "CudaBuffer", "CudaStream", "CudaWipeError", "cuda_available", "emit_ops_cuh", "pack_round_control_block",
     "CudaGraphNodeKind", "CudaGraphNode", "CudaGraphEdge", "CudaGraphPlan", "CudaGraphSession",
     "CudaRoundReceipt", "CudaWipeReceipt", "MockCudaGraphDriver", "LiveCudaGraphDriver",
     "build_cuda_graph_plan", "graph_cuda_source", "graph_topology", "verify_zero_u64", "CudaBackendRunner",

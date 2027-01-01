@@ -7,11 +7,10 @@ import pytest
 
 from selkie.backends.apple_ane import AppleAneRunner, apple_ane_available, emit_swiglu_block, eval_mil_numpy
 from selkie.backends.metal3_simdgroup import qwen4
-from selkie.backends.metal_common.runtime import metal_available
 
 
 class _CaptureMetal:
-    """Capture MLX definitions and launch arguments without requiring the Apple SDK."""
+    """Capture Metal definitions and launch arguments without requiring the Apple SDK."""
 
     bfloat16 = np.float64  # Distinct dtype tag only. No shader arithmetic is simulated.
 
@@ -50,19 +49,6 @@ def _activation_outputs(mx, dtype):
         values(1, 2, 32), values(1, 1, 32), 4, H=1, KV=1, HD=32, index_heads=1,
         index_dim=32, block_size=2, budget=2, rope_dim=0)
     return [*outputs, attention]
-
-
-@pytest.mark.parametrize("dtype,tol", [("bfloat16", .01), ("float16", .005), ("float32", 1e-4)])
-def test_qwen4_metal_live_parity(dtype, tol):
-    if not metal_available():
-        pytest.skip("Metal unavailable")
-    import mlx.core as mx
-
-    actual = _activation_outputs(mx, getattr(mx, dtype))
-    expected = _activation_outputs(np, np.float32)
-    for result, reference in zip(actual, expected, strict=True):
-        assert result.dtype == getattr(mx, dtype)
-        np.testing.assert_allclose(np.asarray(result.astype(mx.float32)), reference, rtol=tol, atol=tol)
 
 
 @pytest.mark.parametrize("dtype", [_CaptureMetal.bfloat16, np.float16, np.float32],

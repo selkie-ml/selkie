@@ -94,7 +94,7 @@ def _kernel(source, entry=None):
     """Inspect the requested entry, excluding comments, helpers and sibling kernels."""
     assert isinstance(source, str) and source.strip(), "empty kernel"
     body = re.sub(r'/\*.*?\*/|//[^\n]*|^\s*#[^\n]*|"(?:[^"\\]|\\.)*"', "", source, flags=re.S | re.M)
-    # MLX emits bare bodies with implicit buffer names.
+    # The Metal emitter produces bare bodies with implicit buffer names.
     buffers = {"out", "dst", "active", "probs", "ids", "partials"}
     if entry:
         match = re.search(r"\bvoid\s+" + re.escape(entry) + r"\s*\(([^{}]*)\)\s*\{", body)

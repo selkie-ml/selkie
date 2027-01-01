@@ -1,29 +1,13 @@
-"""Lower trusted Metal kernel bodies to one lazy, multi-output MLX primitive.
-
-The builder is platform independent. Only the execution and availability
-entry points touch MLX. Warm the extension before tracing a decode graph.
-"""
+"""Lower trusted Metal kernels into immutable region descriptors."""
 from __future__ import annotations
 
-import importlib.util
-import math
-import os
 import re
-import shutil
-import subprocess
-import sys
-import sysconfig
-import tempfile
 from dataclasses import dataclass
-from functools import lru_cache
-from pathlib import Path
-from threading import Lock
 
 _METAL_TYPES = dict(bool_="bool", int8="char", uint8="uchar", uint32="uint",
                     int32="int", float32="float", bfloat16="bfloat")
 _POSITIONS = ("thread_position_in_grid", "thread_position_in_threadgroup",
               "threadgroup_position_in_grid", "threads_per_threadgroup")
-_BUILD_LOCK = Lock()
 
 
 def _check(ok, message):
@@ -54,7 +38,7 @@ class Launch:
             bind(arg, key)
         dependencies = []
         for i, key in enumerate(edges):
-            # Register the previous writer with MLX even if its value is not
+            # Register the previous writer as a dependency even if its value is not
             # used by the arithmetic. A byte is safe for short and offset views.
             arg = f"region_edge{i}"
             bind(arg, key, edge=True)
@@ -79,7 +63,7 @@ class RegionBuilder:
 
     Inputs map shader argument names to existing tensor names. Outputs map
     argument names to (new name, shape, dtype). Only kept outputs escape the
-    primitive, in declaration order. Unkept arrays live on the MLX encoder.
+    primitive, in declaration order. Unkept arrays live on the encoder.
     """
 
     def __init__(self):
@@ -163,88 +147,3 @@ class RegionBuilder:
             else:
                 epochs.append((scope, tuple(ids)))
         return specs, tuple(launches), tuple(epochs)
-
-
-def _build_extension(mx):
-    root = Path(mx.__file__).resolve().parent
-    inc, lib = root / "include", root / "lib"
-    src = Path(__file__).with_name("region_mlx.cpp")
-    shm = Path("/dev/shm")
-    with tempfile.TemporaryDirectory(prefix="selkie_region_", dir=shm if shm.is_dir() else None) as tmp:
-        os.chmod(tmp, 0o700)
-        # Isolate metal-cpp's C declarations from Objective-C Metal.h.
-        selectors = Path(tmp, "selectors.cpp")
-        selectors.write_text("#define NS_PRIVATE_IMPLEMENTATION\n#define MTL_PRIVATE_IMPLEMENTATION\n"
-                             "#include <Metal/Metal.hpp>\n", encoding="utf-8")
-        path = Path(tmp, "_selkie_region" + sysconfig.get_config_var("EXT_SUFFIX"))
-        cmd = ["xcrun", "clang++", "-x", "objective-c++", "-std=c++17", "-O3", "-DNDEBUG",
-               "-DMETALCPP_SYMBOL_VISIBILITY_HIDDEN", "-Wl,-exported_symbol,_PyInit__selkie_region",
-               "-shared", "-undefined", "dynamic_lookup", "-fobjc-arc", "-fobjc-arc-exceptions",
-               "-fblocks", "-mmacosx-version-min=26.0", f"-I{inc}", f"-I{inc / 'metal_cpp'}",
-               f"-I{sysconfig.get_path('include')}", str(src), "-x", "c++", str(selectors),
-               f"-L{lib}", f"-Wl,-rpath,{lib}", "-lmlx", "-framework", "Metal",
-               "-framework", "Foundation", "-o", str(path)]
-        compiled = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
-                                  env=dict(os.environ, TMPDIR=tmp, CLANG_MODULE_CACHE_PATH=tmp))
-        if compiled.returncode:
-            raise RuntimeError(compiled.stderr[-8000:])
-        spec = importlib.util.spec_from_file_location("_selkie_region", path)
-        ext = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(ext)
-        ext._shell = lambda: mx.array(0, dtype=mx.uint8)
-        result = ext.verify_abi(mx.zeros((3, 5), dtype=mx.float32))
-        if not (type(result) is mx.array and result.shape == () and result.dtype == mx.float32
-                and math.isclose(result.item(), 7.25, rel_tol=1e-6)):
-            raise RuntimeError("MLX array round-trip failed")
-        return ext
-
-
-@lru_cache(maxsize=1)
-def _extension():
-    # unwrap() uses the pinned nanobind inline array layout. Refuse any
-    # other ABI before touching a Python array, including on the canary path.
-    if (sys.platform != "darwin" or sys.implementation.name != "cpython"
-            or sys.version_info[:2] != (3, 12) or not shutil.which("xcrun")):
-        return None, "MLX regions require macOS, CPython 3.12 and xcrun"
-    try:
-        import mlx.core as mx
-
-        if mx.__version__ != "0.32.5" or not mx.metal.is_available():
-            return None, "MLX regions require MLX 0.32.5 with Metal"
-        return _build_extension(mx), None
-    except (ImportError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-        return None, str(exc)
-
-
-def _native(mx):
-    if mx is None or mx is not sys.modules.get("mlx.core"):
-        return None, "expected mlx.core"
-    # functools.lru_cache alone can run two builds on simultaneous first use.
-    with _BUILD_LOCK:
-        return _extension()
-
-
-def region_primitive_available(mx):
-    """Check the installed compiler and the live MLX array ABI once."""
-    return _native(mx)[0] is not None
-
-
-def run_concurrent_region(mx, mode, inputs, specs, launches, epochs):
-    """Build one lazy node, passing all dynamic arrays as explicit graph inputs."""
-    ext, reason = _native(mx)
-    if ext is None:
-        raise RuntimeError(reason)
-    return tuple(ext.run_region(mode, tuple(inputs), specs, launches, epochs))
-
-
-def reset_cb_counts():
-    """Start one sample of command buffer identities observed by region dispatches."""
-    ext, _ = _native(sys.modules.get("mlx.core"))
-    if ext is not None:
-        ext.reset_counts()
-
-
-def cb_counts():
-    """Finish the sample after evaluation. Return zero on unsupported platforms."""
-    ext, _ = _native(sys.modules.get("mlx.core"))
-    return ext.counts() if ext is not None else 0

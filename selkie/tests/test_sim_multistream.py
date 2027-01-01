@@ -241,15 +241,15 @@ def test_short_shared_lockstep_reads_bounded_by_issued(sim):
     assert eff_reads <= issued and state <= allocated
 
 
-def test_native_direct_m4_multistream_removes_mlx_launch_double_count():
-    mlx_sim = SelkieSim(P)
+def test_native_direct_m4_multistream_removes_portable_launch_double_count():
+    portable_sim = SelkieSim(P)
     m4_sim = SelkieSim(P, runtime="m4_direct")
     for B in (1, 3, 4, 8, 16):
         spec = MultiStreamSpec(B, ctx=1960)
-        r_mlx = mlx_sim.simulate_multistream(spec)
+        r_portable = portable_sim.simulate_multistream(spec)
         r_m4 = m4_sim.simulate_multistream(spec)
-        assert r_m4.hw_gpu_ms < r_mlx.hw_gpu_ms
-        assert r_m4.agg_tok_s > r_mlx.agg_tok_s
+        assert r_m4.hw_gpu_ms < r_portable.hw_gpu_ms
+        assert r_m4.agg_tok_s > r_portable.agg_tok_s
     for k, ratio in enumerate((1.252021, 1.177575, 1.137767, 1.175057, 1.215480), 1):
         cmp = m4_sim.compare_sync_vs_lockstep(k, ctx=2048)
         assert cmp["winner"] == "synchronous"

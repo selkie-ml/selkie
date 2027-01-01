@@ -213,11 +213,11 @@ def test_engine_mtp_rejects_wrong_root_without_advancing(engine_model, commit):
 
 @pytest.mark.parametrize("failure", ["scan", "verify", "mtp"])
 def test_engine_failed_begin_cleans_pending_and_allows_retry(engine_model, failure):
-    from selkie.backends.metal4_nax.qwen4_engine import MlxMetalDispatch, Qwen4Engine
+    from selkie.backends.metal4_nax.qwen4_engine import MetalDispatch, Qwen4Engine
 
     captured = []
 
-    class FailOnce(MlxMetalDispatch):
+    class FailOnce(MetalDispatch):
         def begin_round(self, episode, kind):
             if kind == failure and not captured:
                 captured.append(next(reversed(episode.round_temps)).tokens)
@@ -239,13 +239,13 @@ def test_engine_failed_begin_cleans_pending_and_allows_retry(engine_model, failu
 
 
 def test_engine_numpy_q4_rounds_before_fp32_accumulation():
-    from selkie.backends.metal4_nax.qwen4_engine import MlxMetalDispatch
+    from selkie.backends.metal4_nax.qwen4_engine import MetalDispatch
     from selkie.pack import pack_q4_g64, unpack_q4_g64
 
     weight = pack_q4_g64(np.ones((1, 64), np.float32))
     x = np.full((2, 64), 1.0004, np.float32)
     for dtype in (np.float32, np.float16):
-        out = MlxMetalDispatch().linear_q4(np, x, weight, dtype)
+        out = MetalDispatch().linear_q4(np, x, weight, dtype)
         expected = x.astype(dtype).astype(np.float32) @ unpack_q4_g64(*weight).T
         assert out.dtype == np.float32
         np.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-5)

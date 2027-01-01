@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from selkie import dsl, ir, verifier_core
-from selkie.backends.cuda_cute import emit, graph_runner as gr, ops_cuh, real_cuda, real_decode
+from selkie.backends.cuda_cute import emit, graph_runner as gr, ops_cuh, kernel_utils, decode_helpers
 from selkie.contracts import VerificationError
 from selkie.hw_knowledge import ExecutionConstraints, StagingLaw
 from selkie.lower import check, execution_plan as ep, plan, regions
@@ -343,7 +343,7 @@ def test_native_protocol_and_enum_namespaces():
     assert gr.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION == 6
     src = gr.graph_cuda_source()
     assert "CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION == 6" in src
-    assert "set_attribute(f, 8, shared)" in Path(gr.__file__).with_name("b300_open_cert.py").read_text()
+    assert "cuFuncSetAttribute(func, 8, shared)" in Path(gr.__file__).with_name("blackwell_driver.py").read_text()
     for text in ("cuGraphConditionalHandleCreate", "CU_GRAPH_COND_ASSIGN_DEFAULT", "cuGraphAddNode_v2",
                  "phGraph_out[0]", "cudaGraphSetConditional", "reset ? 0u", "iteration < trip",
                  "cuModuleLoadData", "CU_GRAPH_COND_TYPE_WHILE", "CU_GRAPH_COND_TYPE_IF"):
@@ -354,19 +354,19 @@ def test_native_protocol_and_enum_namespaces():
 def test_architecture_is_forwarded(monkeypatch):
     library = MagicMock()
     compile_lib = MagicMock(return_value=library)
-    monkeypatch.setattr(real_decode, "compile_cuda_library", compile_lib)
-    monkeypatch.setattr(real_cuda, "compile_cuda_library", compile_lib)
-    real_decode._driver_library.cache_clear()
-    real_cuda.compile_kernels.cache_clear()
+    monkeypatch.setattr(decode_helpers, "compile_cuda_library", compile_lib)
+    monkeypatch.setattr(kernel_utils, "compile_cuda_library", compile_lib)
+    decode_helpers._driver_library.cache_clear()
+    kernel_utils.compile_kernels.cache_clear()
     try:
-        assert real_decode.ChildDriver(arch="sm103").arch == "sm103"
-        real_cuda.compile_kernels("example", ("kernel",), arch="sm103")
+        assert decode_helpers.ChildDriver(arch="sm103").arch == "sm103"
+        kernel_utils.compile_kernels("example", ("kernel",), arch="sm103")
         assert [c.args[1] for c in compile_lib.call_args_list] == ["sm103", "sm103"]
-        assert real_decode.graph_plan(4, arch="sm103").arch == "sm103"
-        assert real_decode.graph_plan(4).arch == "sm89"
+        assert decode_helpers.graph_plan(4, arch="sm103").arch == "sm103"
+        assert decode_helpers.graph_plan(4).arch == "sm89"
     finally:
-        real_decode._driver_library.cache_clear()
-        real_cuda.compile_kernels.cache_clear()
+        decode_helpers._driver_library.cache_clear()
+        kernel_utils.compile_kernels.cache_clear()
 
 
 def test_explicit_pdl_fence_and_aliased_storage():

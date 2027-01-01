@@ -407,7 +407,7 @@ def test_generation_pipeline_without_device():
     assert t["rounds"] == t["emitted"] == 3 and t["E_L"] == 1.
     assert t["mean_exposed_prepare_us"] == 0. and t["mean_commit_cpu_us"] == 1.
     assert t["mean_prepare_encode_us"] == pytest.approx(4 / 3)
-    assert t["mlx_queue_crossings"] == t["wipe_receipt"].verify_zero_status == 0
+    assert t["external_queue_crossings"] == t["wipe_receipt"].verify_zero_status == 0
     assert engine.generate_ar(prompt, 4, pipelined=False, eos_ids=(7,)).tokens == [6, 7]
     assert engine.generate_ar(prompt, 5, max_len=7).tokens == [6, 7]
     assert engine.generate_ar(prompt, 0).telemetry["rounds"] == 0
@@ -536,7 +536,7 @@ _apple10 = pytest.mark.skipif(
 def _check_cleanup(ep):
     from selkie.tests.test_qwen4_direct_m4 import _wipe
 
-    assert ep.closed and ep.session.mlx_queue_crossings == 0
+    assert ep.closed and ep.session.external_queue_crossings == 0
     _wipe(ep.wipe_receipt)
 
 
@@ -759,7 +759,7 @@ def test_live_hybrid_generation(live_metal):
     assert result.tokens == expected
     t = result.telemetry
     assert t["rounds"] == t["emitted"] == 3 and t["E_L"] == 1
-    assert t["mlx_queue_crossings"] == 0
+    assert t["external_queue_crossings"] == 0
     assert min(t["gpu_ms_per_round"], t["wall_ms_per_round"], t["wall_tok_s"], t["gpu_tok_s"]) > 0
     assert t["mean_cpu_encode_us"] == pytest.approx(t["mean_prepare_encode_us"] + t["mean_commit_cpu_us"])
     assert 0 <= t["mean_exposed_prepare_us"] <= t["mean_prepare_encode_us"]

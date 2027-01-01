@@ -11,7 +11,7 @@ LTW_STRIDE = 32
 def clear_ltw_slab(mx, pos_arr, words=LTW_SLAB_WORDS, *, available=metal_available, definition=_definition):
     """Create a private round temporary. Give each launch disjoint counter slots.
 
-    MLX does not track writes via inputs. Pass a live position to the clear
+    The kernel does not track writes via inputs. Pass a live position to the clear
     inside the compiled graph and never retain or recycle a slab across rounds.
     """
     require(type(words) is int and 8192 <= words <= (1 << 31) - 1, "invalid slab size")

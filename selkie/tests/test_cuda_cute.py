@@ -4,7 +4,6 @@ import ctypes as ct
 from ctypes.util import find_library
 from dataclasses import replace
 import gc
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -56,7 +55,7 @@ def test_cuda_imports_stay_inside_backend():
         for line, name in _imports(tree, package):
             detail = f"{path}:{line} imports {name}"
             assert name.partition(".")[0] not in {
-                "mlx", "jax", "jaxlib", "experiments", "ops"
+                "torch", "mlx", "jax", "jaxlib", "experiments", "ops"
             }, detail
             if name == "selkie" or name.startswith("selkie."):
                 # Resolve imported symbols to their defining modules.
@@ -373,7 +372,7 @@ def _check_mma(ptx, arch, fp8):
 @pytest.mark.parametrize("arch", ARCHES)
 def test_nvrtc_probe_and_graph(nvrtc, arch):
     from selkie.backends.cuda_cute import graph_cuda_source
-    from selkie.backends.cuda_cute.probe_driver import probe_cuda_source
+    from selkie.backends.cuda_cute.cuda_driver import probe_cuda_source
 
     graph = _compile_ptx(nvrtc, arch, graph_cuda_source())
     assert "selkie_graph_noop_touch_kernel" in graph and "selkie_verify_zero_u64_kernel" in graph
@@ -517,7 +516,7 @@ def test_probe_source():
 
 @pytest.mark.skipif(not hasattr(os, "memfd_create"), reason="Linux anonymous RAM files required")
 def test_noexec_ram_loader_uses_unique_fds_and_closes_on_error(monkeypatch):
-    from selkie.backends.cuda_cute.probe_driver import load_ram_cdll
+    from selkie.backends.cuda_cute.cuda_driver import load_ram_cdll
 
     opened = []
 
@@ -541,40 +540,30 @@ def test_noexec_ram_loader_uses_unique_fds_and_closes_on_error(monkeypatch):
 
 def test_blackwell_toolkit_guard_precedes_compilation(monkeypatch):
     from selkie.backends.cuda_cute.graph_runner import compile_cuda_library
-    from selkie.backends.cuda_cute import probe_driver as probe
+    from selkie.backends.cuda_cute import nvcc_probe as probe, CudaProbeDriver
 
     monkeypatch.setattr(probe, "nvcc_path", lambda: "nvcc")
     monkeypatch.setattr(probe, "_device_arch", lambda: "sm100")
-    monkeypatch.setattr(probe, "_active_device", lambda: (1, "sm100"))
     monkeypatch.setattr(probe.subprocess, "check_output",
                         lambda *a, **kw: "Cuda compilation tools, release 12.7, V12.7.1")
     monkeypatch.setattr(probe, "_build", lambda *a: pytest.fail("unsupported target sent to nvcc"))
-    monkeypatch.setattr(probe, "_identity", lambda: pytest.fail("active discovery before toolkit check"))
     assert probe.nvcc_version() == (12, 7)
     for mode in ("auto", "active", "nvcc"):
         with pytest.raises(RuntimeError, match=r"12\.8"):
-            probe.CudaProbeDriver(mode).device_key()
+            CudaProbeDriver(mode).device_key()
     with pytest.raises(RuntimeError, match=r"12\.8"):
         compile_cuda_library("", "sm100")
 
 
-@pytest.mark.parametrize("mode,available,expected", [
-    ("auto", True, "active"), ("auto", False, "nvcc"), ("auto", RuntimeError, "nvcc"),
-    ("active", False, "active"), ("nvcc", True, "nvcc"),
-])
-def test_cuda_probe_dispatch(monkeypatch, mode, available, expected):
+@pytest.mark.parametrize("mode", ["auto", "nvcc", "active"])
+def test_cuda_probe_dispatch(monkeypatch, mode):
     from types import SimpleNamespace
     from unittest.mock import Mock
-    from selkie.backends.cuda_cute import probe_driver as probe
+    from selkie.backends.cuda_cute import nvcc_probe as probe, CudaProbeDriver
 
-    check = Mock(side_effect=RuntimeError) if available is RuntimeError else Mock(return_value=available)
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=check)))
     monkeypatch.setattr(probe, "nvcc_path", lambda: "/mock/nvcc")
     monkeypatch.setattr(probe, "_device_arch", lambda: "sm100")
-    monkeypatch.setattr(probe, "_active_device", lambda: (1, "sm100"))
     monkeypatch.setattr(probe.subprocess, "check_output", Mock(return_value="release 12.8"))
-    monkeypatch.setattr(probe, "_identity", lambda *_: SimpleNamespace(sku="active"))
-    monkeypatch.setattr(probe, "_device_key", lambda identity: identity)
 
     def device_info(ptr, *args):
         info = ct.cast(ptr, ct.POINTER(probe._Device)).contents
@@ -588,17 +577,12 @@ def test_cuda_probe_dispatch(monkeypatch, mode, available, expected):
     monkeypatch.setattr(probe, "_build", build)
     monkeypatch.setattr(probe, "_plan_cuda_probe", plan)
     monkeypatch.setattr(probe, "_profile_from_cuda_measurements", profile)
-    driver = probe.CudaProbeDriver(mode)
-    monkeypatch.setattr(driver, "_probe_active", lambda *_: ("active", ()))
-    assert driver.device_key().sku == expected
-    assert driver.probe() == (expected, ())
-    assert check.called == (mode == "auto")
-    if expected == "nvcc":
-        plan.assert_called_once_with(8, "sm100", 512, (12, 8))
-        profile.assert_called_once()
-        assert driver.compile_s == 0.25
-    else:
-        build.assert_not_called()
+    driver = CudaProbeDriver(mode)
+    assert driver.device_key().sku == "nvcc"
+    assert driver.probe() == ("nvcc", ())
+    plan.assert_called_once_with(8, "sm100", 512, (12, 8))
+    profile.assert_called_once()
+    assert driver.compile_s == 0.25
 
 
 @pytest.mark.parametrize("arch", ARCHES)
@@ -786,7 +770,7 @@ def test_round_control_block_layout():
 
 
 def _cuda_probe_rows(profile, toolkit_version=None):
-    from selkie.backends.cuda_cute.probe_driver import _plan_cuda_probe
+    from selkie.backends.cuda_cute.cuda_driver import _plan_cuda_probe
 
     trials, recipes = _plan_cuda_probe(profile.key.cores, profile.key.arch, profile.cache_bytes,
                                       toolkit_version=toolkit_version)
@@ -824,7 +808,7 @@ def _cuda_probe_rows(profile, toolkit_version=None):
 @pytest.mark.parametrize("sku,version", [(T4, None), (A40, None), (L4, None), (L4, (12, 2)),
                                          (L4, (12, 3)), (L4, (12, 4)), (H100, (12, 3)), (B200, (12, 8))])
 def test_replay_cuda_measurements(sku, version):
-    from selkie.backends.cuda_cute.probe_driver import _profile_from_cuda_measurements
+    from selkie.backends.cuda_cute.cuda_driver import _profile_from_cuda_measurements
 
     p = planner.nvidia_profile_from_table(sku)
     rows = _cuda_probe_rows(p, version)
@@ -1305,7 +1289,7 @@ def test_optimize_with_mock_cuda_runner():
 def native_driver(monkeypatch):
     """Run through the ctypes ABI while replacing only the CUDA library."""
     from types import SimpleNamespace
-    from selkie.backends.cuda_cute import graph_runner as graph, probe_driver
+    from selkie.backends.cuda_cute import graph_runner as graph, cuda_driver
 
     calls = []
     fault = SimpleNamespace(partial_init=False, wipe=False)
@@ -1358,7 +1342,7 @@ def native_driver(monkeypatch):
 
     lib = SimpleNamespace(**{name: ct.CFUNCTYPE(fn.restype, *fn.argtypes)(
         callback(name.removeprefix("selkie_graph_"))) for name, fn in vars(api).items()})
-    monkeypatch.setattr(probe_driver, "cuda_available", lambda: True)
+    monkeypatch.setattr(cuda_driver, "cuda_available", lambda: True)
     monkeypatch.setattr(graph, "compile_cuda_library", lambda source, arch: lib)
     yield graph.LiveCudaGraphDriver("sm89"), calls, fault
     assert not errors
@@ -1516,7 +1500,7 @@ def test_certification_verifies_every_owned_buffer(cert_script, fault):
 
     buffers = [np.ones(n, np.uint8).view(Buffer) for n in (17, 32, 1)]
     stream = SimpleNamespace(device=0, cuda_stream=123, synchronize=lambda: None)
-    torch = SimpleNamespace(int32=np.int32, full=lambda shape, x, device, dtype:
+    arrays = SimpleNamespace(int32=np.int32, full=lambda shape, x, device, dtype:
                             np.full(shape, x, dtype).view(Buffer))
     seen = []
 
@@ -1530,10 +1514,10 @@ def test_certification_verifies_every_owned_buffer(cert_script, fault):
     receipt = {}
     if fault:
         with pytest.raises(RuntimeError, match="quarantined"):
-            cert_script.wipe_device(torch, stream, buffers, library, receipt)
+            cert_script.wipe_device(arrays, stream, buffers, library, receipt)
         assert not receipt["passed"] and receipt["quarantined"]
     else:
-        cert_script.wipe_device(torch, stream, buffers, library, receipt)
+        cert_script.wipe_device(arrays, stream, buffers, library, receipt)
         assert receipt["passed"] and receipt["verify_zero_status"] == 0
         assert receipt["verified_tensors"] == 3 and receipt["verified_bytes"] == 50
     assert seen == [(x.data_ptr(), x.nbytes) for x in buffers]
@@ -1735,10 +1719,10 @@ def test_cuda_wipe_host_continues_on_error():
 def test_cuda_wipe_continues_on_other_devices(simulated_cuda_wipe, monkeypatch):
     from selkie.backends.cuda_cute import CudaWipeError
 
-    torch = pytest.importorskip("torch")
     sim = simulated_cuda_wipe
     first, second, third = sim.alias(0, 9), sim.alias(10, 20), sim.alias(21, 36)
-    second.device, third.device = torch.device("cuda:1"), torch.device("cuda:2")
+    from dataclasses import replace
+    second, third = replace(second, device=1), replace(third, device=2)
 
     def fence(device):
         if device == first.device:
@@ -1747,7 +1731,7 @@ def test_cuda_wipe_continues_on_other_devices(simulated_cuda_wipe, monkeypatch):
     def sync(stream):
         raise RuntimeError("stream sync")
 
-    monkeypatch.setattr(torch.cuda, "synchronize", fence)
+    monkeypatch.setattr(sim.driver, "cuCtxSynchronize", lambda: fence(sim.driver.ordinal))
     sim.driver.cuStreamSynchronize = sync
     with pytest.raises(CudaWipeError) as exc:
         sim.wipe(first, second, third)
@@ -1762,7 +1746,7 @@ def test_cuda_wipe_continues_after_memset_failure(simulated_cuda_wipe):
     memset = sim.driver.cuMemsetD8Async
 
     def fail_first(ptr, *args):
-        if ptr == sim.allocation.data_ptr():
+        if ptr == sim.allocation.ctypes.data:
             raise RuntimeError("first memset")
         memset(ptr, *args)
 
@@ -1770,25 +1754,6 @@ def test_cuda_wipe_continues_after_memset_failure(simulated_cuda_wipe):
     with pytest.raises(CudaWipeError, match="first memset"):
         sim.wipe(sim.alias(0, 9), sim.alias(10, 20))
     assert sim.calls == ["fence", (10, 10), "sync"]
-
-
-def test_cuda_s4_probe_counts_all_warps(monkeypatch):
-    from types import SimpleNamespace
-    from selkie.backends.cuda_cute import probe_driver
-
-    torch = pytest.importorskip("torch")
-    randint = torch.randint
-    monkeypatch.setattr(torch, "randint", lambda *args, device, dtype: randint(*args, dtype=dtype))
-    bench = SimpleNamespace(cores=1, occupancy=lambda *_: 1, kernel=lambda *_: None)
-
-    def samples(bench, calls, rows, out, refs):
-        for row in rows.values():
-            assert row["output_elements"] == out.numel() == row["grid"] * 4 * 4 * 8 * 8
-            assert row["ops"] == 2 * out.numel() * 32 * row["passes"]
-        return rows
-
-    monkeypatch.setattr(probe_driver, "_matrix_samples", samples)
-    assert probe_driver._tc_probe(bench, "s4_s32")
 
 
 def test_cuda_sparse_nonfinite_rank_below_finite_zero():

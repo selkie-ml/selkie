@@ -260,7 +260,7 @@ class RaggedPriceTable:
 
 
 def build_ragged_price_table(
-    target, model_spec: ModelSpec, *, runtime="mlx", batch_sizes=(1, 2, 4, 8, 16, 32),
+    target, model_spec: ModelSpec, *, runtime="auto", batch_sizes=(1, 2, 4, 8, 16, 32),
     row_budgets=(16, 32, 64, 128, 256), ctx_buckets=(1024, 4096, 16384, 32768),
 ) -> RaggedPriceTable:
     """Offline rectangular upper envelope for pooled rows, including root-only tapes.

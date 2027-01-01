@@ -1,28 +1,22 @@
-"""Optional MLX capability probe and Qwen4 checkpoint preparation."""
-from importlib import import_module
-
-
-def require_mlx():
-    """Surface a broken installation before reading a large checkpoint."""
-    return import_module("mlx.core")
-
-
-def _available_mlx():
-    try:
-        mx = require_mlx()
-        if mx.metal.is_available():
-            return mx
-    except (ImportError, OSError, RuntimeError):
-        pass
-    return None
+"""Check native Metal availability without importing accelerator SDKs."""
+import ctypes as ct
+import sys
 
 
 def metal_available():
-    return _available_mlx() is not None
-
-
-def checkpoint_backend():
-    import numpy as np
-
-    mx = _available_mlx()
-    return np if mx is None else mx
+    if sys.platform != "darwin":
+        return False
+    try:
+        metal = ct.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+        create = metal.MTLCreateSystemDefaultDevice
+        create.restype = ct.c_void_p
+        device = create()
+        if not device:
+            return False
+        release = ct.CDLL("/usr/lib/libobjc.A.dylib").objc_release
+        release.argtypes = [ct.c_void_p]
+        release.restype = None
+        release(device)
+        return True
+    except (OSError, AttributeError, ct.ArgumentError):
+        return False

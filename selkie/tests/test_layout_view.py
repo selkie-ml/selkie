@@ -222,12 +222,12 @@ def test_pallas_large_padded_nibble_address(explicit):
     opts = dict(view=view((m, 2), (pitch, 1), 4)) if explicit else dict(strides=(pitch, 1))
     load = Load("v", Tensor("x", "mf", "nvfp4"), axes="mk", **opts)
     p = copy_program(dict(m=m, f=f, k=2), load)
-    source = emit_pallas(p).source
-    # Exercise the emitted last-tile address without allocating the whole cache.
-    expr = re.search(r"addr_v = (.*)", source)[1]
-    rows = np.arange(m - 8, m, dtype=np.int32)
+    kernel = emit_pallas(p)
+    # Exercise the whole scheduled block without allocating the full cache.
+    expr = re.search(r"addr_v = (.*)", kernel.source)[1]
+    block_m = kernel.metadata["block_m"]
     assert "row_ids" not in expr
-    np.testing.assert_array_equal(eval(expr, dict(jnp=np, row_ids=rows)), np.tile([0, 1], (8, 1)))
+    np.testing.assert_array_equal(eval(expr, dict(jnp=np)), np.tile([0, 1], (block_m, 1)))
 
 
 def test_pallas_rejects_overflowing_swizzle_address():

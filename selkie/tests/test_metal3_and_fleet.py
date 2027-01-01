@@ -8,7 +8,6 @@ import pytest
 
 from selkie.backends.metal3_simdgroup import codec, emit, probe, qwen4 as q4
 from selkie.backends.metal4_nax import emit_generalized as gen
-from selkie.backends.metal_common.runtime import metal_available
 from selkie.contracts import VerificationError
 from selkie.ir import KernelSpec, TensorSpec, kernel_recipe
 from selkie.lower.check import _ownership, _sync_abi, verify_paired_qkv_owners, verify_typed_kernel
@@ -21,12 +20,9 @@ from selkie.schedule import Schedule, enumerate_schedules, load_v4
 from selkie.target import HARDWARE_PROFILES
 
 
-@pytest.fixture(params=["numpy", "metal"] if metal_available() else ["numpy"])
-def xp(request):
-    if request.param == "numpy":
-        return np
-    import mlx.core as mx
-    return mx
+@pytest.fixture
+def xp():
+    return np
 
 
 @pytest.fixture
@@ -39,9 +35,6 @@ def _arrays(xp, *arrays):
 
 
 def _host(x):
-    if not isinstance(x, np.ndarray) and "bfloat16" in str(x.dtype):
-        import mlx.core as mx
-        x = x.astype(mx.float32)
     return np.asarray(x)
 
 

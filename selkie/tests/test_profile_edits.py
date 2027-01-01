@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import pytest
 
-from selkie.backends.cuda_cute.probe_driver import _profile
+from selkie.backends.cuda_cute.cuda_driver import _profile
 from selkie.backends.metal_common.probe_driver import _profile as metal_profile
 from selkie.hw_knowledge import hw_from_tpu_stage1_receipt
 from selkie.lower.hw_solver import WorkloadQuery, solve_hardware_plan

@@ -31,7 +31,7 @@ uv pip install selkie-ml
 pip install selkie-ml
 ```
 
-The core package requires NumPy 1.26 or newer. Optional extras include `selkie-ml[metal]`, `selkie-ml[cuda]`, `selkie-ml[rocm]`, `selkie-ml[tpu]` and `selkie-ml[dev]`.
+The core package requires NumPy 1.26 or newer. Metal, CUDA and ROCm use native system libraries. Optional dependencies are available through `selkie-ml[tpu]` and `selkie-ml[dev]`.
 
 ### 02 · Serve
 

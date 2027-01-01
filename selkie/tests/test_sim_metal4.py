@@ -1,4 +1,4 @@
-"""CPU-only checks for the MLX baseline and native Metal round clocks."""
+"""CPU-only checks for the portable baseline and native Metal round clocks."""
 import ast
 from dataclasses import replace
 from pathlib import Path
@@ -27,7 +27,7 @@ class _RecordingSim(SelkieSim):
 
 
 @pytest.mark.parametrize("runtime,baseline", (
-    ("mlx", (11.646785699197078, 16.502658366490156, 19.942862916776253)),
+    ("auto", (11.646785699197078, 16.502658366490156, 19.942862916776253)),
     ("m4_direct", (8.452395399197076, 13.437735466490155, 16.75266641677625)),
     ("hybrid_icb4", (8.475895399197077, 13.461235466490155, 16.776166416776253)),
 ))
@@ -57,7 +57,7 @@ def test_attention_rounds(runtime, baseline):
                 assert variant[key] == original[key]
 
 
-@pytest.mark.parametrize("runtime", ("mlx", *NATIVE))
+@pytest.mark.parametrize("runtime", ("auto", *NATIVE))
 @pytest.mark.parametrize("m", (1, 4, 8))
 @pytest.mark.parametrize("ctx", (2048, 4096))
 def test_split_gate_overlaps_both_producers_without_a_third_pass(runtime, m, ctx):
@@ -242,14 +242,14 @@ def test_unknown_runtime_rejected():
 @pytest.mark.parametrize("M", (1, 4, 8))
 @pytest.mark.parametrize("ctx", (2048, 4096))
 @pytest.mark.parametrize("domain", ("greedy", "coupled"))
-def test_default_matches_explicit_mlx(M, ctx, domain):
-    default, mlx = SelkieSim(P), SelkieSim(P, runtime="mlx")
+def test_default_matches_explicit_portable(M, ctx, domain):
+    default, portable = SelkieSim(P), SelkieSim(P, runtime="auto")
     args = (M, ctx, domain, min(M, 2.5))
     for phase in ("full", "iso_moe", "iso_attn", "iso_dense", "iso_lm_head", "iso_draft"):
-        assert default.breakdown(phase, *args) == mlx.breakdown(phase, *args)
-        assert default.predict(phase, *args) == mlx.predict(phase, *args)
-    assert default.simulate_round(*args) == mlx.simulate_round(*args)
-    assert default.sensitivity(*args) == mlx.sensitivity(*args)
+        assert default.breakdown(phase, *args) == portable.breakdown(phase, *args)
+        assert default.predict(phase, *args) == portable.predict(phase, *args)
+    assert default.simulate_round(*args) == portable.simulate_round(*args)
+    assert default.sensitivity(*args) == portable.sensitivity(*args)
 
 
 @pytest.mark.parametrize(("runtime", "segments"), (("m4_direct", 0), ("hybrid_icb4", 9)))
@@ -324,12 +324,12 @@ def test_native_attention_counts_collapsed_joins_once(runtime):
     # 40 sliding winners and 8 global producer/merge pairs. The native tape
     # already excludes each eliminated launch and edge from the counts.
     args = ("iso_attn_indep", 8, 2048, "greedy", 2.)
-    mlx = SelkieSim(P).breakdown(*args)
+    portable = SelkieSim(P).breakdown(*args)
     native = SelkieSim(P, runtime=runtime).breakdown(*args)
     assert native["overhead"] == pytest.approx(56 * .1536 / 1000)
     assert native["serial_drain"] == pytest.approx(8 * 2.7925 / 1000)
     removed = 40 * (P.issue_us + P.serial_drain_us) / 1000
-    assert native["joins"] == pytest.approx(mlx["joins"] + removed)
+    assert native["joins"] == pytest.approx(portable["joins"] + removed)
 
 
 @pytest.mark.parametrize(("runtime", "segments", "graph", "agx_gap", "host"), (

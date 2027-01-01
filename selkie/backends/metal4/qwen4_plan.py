@@ -1387,7 +1387,7 @@ class Qwen4NativeMetal4Engine:
                     if token in stop or len(tokens) == count:
                         break
             wall = (perf_counter()-start)*1000
-            crossings = ep.session.mlx_queue_crossings
+            crossings = ep.session.external_queue_crossings
         # The first token comes from prefill and is excluded from decode throughput.
         emitted = max(0, len(tokens)-1)
         n = max(1, rounds)
@@ -1403,7 +1403,7 @@ class Qwen4NativeMetal4Engine:
                       mean_commit_cpu_us=ep.commit_us/n,
                       mean_cpu_encode_us=(ep.prepare_us+ep.commit_us)/n,
                       mean_host_gap_us=None if gpu is None else 1000*(wall-gpu)/n,
-                      mlx_queue_crossings=crossings, wipe_receipt=ep.wipe_receipt)
+                      external_queue_crossings=crossings, wipe_receipt=ep.wipe_receipt)
         return GenerationResult(tokens, timing)
 
     def generate_ar(self, prompt_ids, max_new_tokens, *, eos_ids=None, max_len=None,

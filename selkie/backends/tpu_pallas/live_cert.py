@@ -36,8 +36,7 @@ def _ram_environment():
         if path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.geteuid():
             raise ValueError(f"unsafe RAM cache directory {path}")
         path.chmod(0o700)
-    os.environ.update({k: str(v) for k, v in paths.items()}, PYTHONDONTWRITEBYTECODE="1",
-                      TORCHINDUCTOR_FX_GRAPH_CACHE="0", TORCHINDUCTOR_AUTOGRAD_CACHE="0")
+    os.environ.update({k: str(v) for k, v in paths.items()}, PYTHONDONTWRITEBYTECODE="1")
     tempfile.tempdir = str(paths["TMPDIR"])
 
 

@@ -2,6 +2,7 @@
 import ast
 from dataclasses import FrozenInstanceError, replace
 from fractions import Fraction
+import gc
 from itertools import product
 import json
 from pathlib import Path
@@ -485,6 +486,8 @@ def test_stage1_comparison(name, target):
 
 
 def test_cold_shuffled_builds():
+    # Collect cycles from the rest of the suite before timing individual builds.
+    gc.collect()
     report = w.benchmark_stage1_blocks(50)
     for name, row in report.items():
         print(f"{name} p50={row['p50_ms']:.6f} p95={row['p95_ms']:.6f} "

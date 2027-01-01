@@ -8,7 +8,6 @@ import pytest
 
 from selkie.backends.metal4_nax import qwen4_engine as engine
 from selkie.backends.metal4_nax.emit_generalized import run_softmax_topk_router
-from selkie.backends.metal_common.runtime import metal_available
 from selkie.ir import DeltaJournalLayout
 from selkie.models.qwen4 import Qwen4Config, qwen4_speculative_pair
 from selkie.numeric import bf16_fence_np
@@ -307,7 +306,7 @@ def test_exception_wipes_and_next_episode_matches_fresh(tensors):
 def test_dispatch_hook_observes_prefill_verify_and_commit(tensors):
     events = []
 
-    class TracingDispatch(engine.MlxMetalDispatch):
+    class TracingDispatch(engine.MetalDispatch):
         def begin_round(self, *args, **kwargs):
             events.append("begin")
             return super().begin_round(*args, **kwargs)
@@ -586,14 +585,9 @@ def test_generation_with_controlled_proposals(decoder, monkeypatch, accepted):
         assert 0 < actual.telemetry["acceptance_rate"] < 1
 
 
-@pytest.fixture(params=["numpy", "metal"])
-def backend(request):
-    if request.param == "numpy":
-        return np
-    if not metal_available():
-        pytest.skip("Metal unavailable")
-    import mlx.core as mx
-    return mx
+@pytest.fixture
+def backend():
+    return np
 
 
 def _bf_array(xp, x):
@@ -624,7 +618,7 @@ def _matrix(xp, rng, shape, codec, scale=.045):
 def test_linear_row_invariance(backend, codec, streams):
     xp = backend
     rng = np.random.default_rng(215)
-    dispatch = engine.MlxMetalDispatch()
+    dispatch = engine.MetalDispatch()
     # The draft hidden projection has four streams per token, so M=3 already
     # flattens to twelve vectors while its one-token counterpart has only four.
     x = bf16_fence_np(rng.normal(size=(1, 8, 4, 320) if streams else (1, 8, 320)))
@@ -684,7 +678,7 @@ def test_q4_projection_finite_above_fp16_range(backend, shape):
     x = rng.uniform(256, 512, (*shape, 320)).astype(np.float16)
     packed = pack_q4_g64(rng.uniform(1, 2, (17, 320)))
     weight = tuple(xp.array(part) for part in packed)
-    dispatch = engine.MlxMetalDispatch()
+    dispatch = engine.MetalDispatch()
     actual = dispatch.linear_q4(xp, xp.array(x), weight, xp.float16)
     assert actual.dtype == xp.float32 and actual.shape == (*shape, 17)
     values = _host(xp, actual)
@@ -722,7 +716,7 @@ def test_router_and_dot_row_invariance(backend, tensors):
 def test_grouped_experts_row_invariance_at_sort_threshold(backend, codec):
     xp = backend
     rng = np.random.default_rng(117)
-    dispatch = engine.MlxMetalDispatch()
+    dispatch = engine.MetalDispatch()
     x = bf16_fence_np(rng.normal(size=(1, 8, 128)))
     gu, gu_ref = _matrix(xp, rng, (16, 256, 128), codec)
     down, down_ref = _matrix(xp, rng, (16, 128, 128), codec)
@@ -1253,7 +1247,7 @@ def test_p0_p1_regressions_atomic_wipe_bounds_codecs_and_hooks(backend, tensors,
     # P1 #6: _batched_mtp_wave triggers dispatch begin_round / end_round("mtp").
     rounds_seen = []
 
-    class RoundHook(engine.MlxMetalDispatch):
+    class RoundHook(engine.MetalDispatch):
         def begin_round(self, episode, kind):
             rounds_seen.append(("begin", kind))
         def end_round(self, episode, kind):

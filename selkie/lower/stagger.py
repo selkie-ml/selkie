@@ -390,7 +390,7 @@ def _choose(times):
 
 
 def price_stagger_conservation(model, profile_or_hw, *, B: int, M: int = 1, ctx: int = 4096,
-                               runtime: str = "mlx", shares_cold_weights: bool = True,
+                               runtime: str = "auto", shares_cold_weights: bool = True,
                                expert_counts: tuple[int, ...] = (), partials_per_layer_bytes: int = 0,
                                external_cache_pressure_bytes: int = 0) -> StaggerCostBreakdown:
     """Estimate milliseconds per round. DRAM counters cover cold weights only.
@@ -547,7 +547,7 @@ def price_stagger_conservation(model, profile_or_hw, *, B: int, M: int = 1, ctx:
 
 
 def select_stagger_mode(model, profile_or_hw, *, B: int, M: int = 1, ctx: int = 4096,
-                        runtime: str = "mlx", shares_cold_weights: bool = True,
+                        runtime: str = "auto", shares_cold_weights: bool = True,
                         expert_counts: tuple[int, ...] = (), partials_per_layer_bytes: int = 0,
                         external_cache_pressure_bytes: int = 0) -> StaggerCostBreakdown:
     return price_stagger_conservation(model, profile_or_hw, B=B, M=M, ctx=ctx, runtime=runtime,
@@ -789,7 +789,7 @@ def lower_stagger_contexts(model, profile_or_hw, contexts, **options):
 
 @_verification_scope
 def lower_stagger_plan(model, profile_or_hw, *, B: int, M: int = 1, ctx: int = 4096,
-                       runtime: str = "mlx", shares_cold_weights: bool = True,
+                       runtime: str = "auto", shares_cold_weights: bool = True,
                        expert_counts: tuple[int, ...] = (), partials_per_layer_bytes: int = 0,
                        external_cache_pressure_bytes: int = 0, allow_extrapolation: bool = False,
                        force_mode: StaggerMode | None = None,

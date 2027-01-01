@@ -89,7 +89,7 @@ def compare(result, name, actual, expected, *, atol=0.):
     row["passed"] = row["mismatches"] == 0
 
 
-def wipe_device(torch, stream, owned, library, receipt):
+def wipe_device(arrays, stream, owned, library, receipt):
     """Zero, fence, then check each device allocation before releasing it."""
     if not owned:
         return
@@ -105,7 +105,7 @@ def wipe_device(torch, stream, owned, library, receipt):
         verify = library.selkie_cert_verify_zero_u64
         verify.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_void_p]
         verify.restype = ct.c_int
-        flags = torch.full((len(owned),), -1, device=stream.device, dtype=torch.int32)
+        flags = arrays.full((len(owned),), -1, device=stream.device, dtype=arrays.int32)
         try:
             for i, x in enumerate(owned):
                 try:

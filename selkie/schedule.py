@@ -110,7 +110,7 @@ SM103_SKU_ALIASES = MappingProxyType({
 TPU_MXU_DIMS = {"v5e": 128, "v6e": 256}
 TPU_MAX_VMEM_BYTES = {"v5e": 16 << 20, "v6e": 48 << 20}
 TPU_STAGE_GUARD = "G5_TPU"
-Runtime = Literal["mlx", "m4_direct", "direct_m4", "hybrid_icb4"]
+Runtime = Literal["auto", "m4_direct", "direct_m4", "hybrid_icb4"]
 
 
 def reference_builders(*, integrated, legacy, discrete, matrix128, matrix256):

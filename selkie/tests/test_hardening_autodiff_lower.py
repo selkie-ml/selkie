@@ -147,9 +147,8 @@ def test_ad_shifted_normalization(op):
     assert abs(rounded.sum() - 1.) > .1
 
 
-def test_ad_shifted_tiled_cross_entropy_torch():
+def test_ad_shifted_tiled_cross_entropy_dense():
     from selkie import autodiff as ad
-    torch = pytest.importorskip("torch")
 
     x = np.eye(2)
     w = np.array([[0., -6.], [0., -4.], [0., -2.], [0., 0.]])
@@ -157,12 +156,13 @@ def test_ad_shifted_tiled_cross_entropy_torch():
     labels = np.array([2, 0])
     fn = lambda a, b, c: ad.linear_ce_numpy(a, b, labels, c, v_tile=1, chunk_size=1)
     loss, grads = ad.vjp_numpy(fn, x, w, bias)
-    args = [torch.tensor(z, requires_grad=True) for z in (x, w, bias)]
-    ref = torch.nn.functional.cross_entropy(args[0] @ args[1].T + args[2], torch.tensor(labels))
-    ref.backward()
-    np.testing.assert_allclose(loss, ref.item(), atol=1e-12)
-    for grad, arg in zip(grads, args):
-        np.testing.assert_allclose(grad, arg.grad.numpy(), atol=1e-12)
+    logits = x @ w.T + bias
+    probs = np.exp(logits - logits.max(axis=1, keepdims=True))
+    probs /= probs.sum(axis=1, keepdims=True)
+    np.testing.assert_allclose(loss, -np.log(probs[np.arange(2), labels]).mean(), atol=1e-12)
+    dz = (probs - np.eye(4)[labels]) / len(labels)
+    for grad, expected in zip(grads, (dz @ w, dz.T @ x, dz.sum(0)), strict=True):
+        np.testing.assert_allclose(grad, expected, atol=1e-12)
 
 
 @pytest.mark.parametrize("case", ["cumsum", "power", "mean", "logsumexp"])

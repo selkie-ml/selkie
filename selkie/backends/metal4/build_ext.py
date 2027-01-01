@@ -1,4 +1,4 @@
-"""Build the CPython Metal 4 runner on first use, without linking MLX."""
+"""Build the CPython Metal 4 runner on first use."""
 from functools import lru_cache
 import hashlib
 import importlib.util

@@ -8,13 +8,14 @@ import tarfile
 from unittest.mock import MagicMock
 
 import pytest
+import numpy as np
 
 import selkie
 from selkie.backends.cuda_cute import (
-    cert_probe,
+    sku,
     emit,
     nvcc_probe,
-    probe_driver,
+    cuda_driver,
     sm103_kernels,
     stage_open,
 )
@@ -23,7 +24,7 @@ from selkie.target import TargetProfile
 
 
 def test_sm103():
-    profile = cert_probe.sku_profile("sm103", "NVIDIA B300 SXM6 AC MIG 1g.34gb")
+    profile = sku.sku_profile("sm103", "NVIDIA B300 SXM6 AC MIG 1g.34gb")
     assert (profile.key.cores, profile.key.partition) == (18, "1g.34gb")
     assert profile.ram_bytes == 32749125632
     assert profile.cache_bytes == 15859712
@@ -32,14 +33,14 @@ def test_sm103():
     assert profile == selkie.resolve_profile("sm_103")
     assert load_v4(profile, "llama3_8b").ram_gib == 30.5
     with pytest.raises(ValueError):
-        cert_probe.sku_profile("sm103", "NVIDIA B300 SXM6 AC")
+        sku.sku_profile("sm103", "NVIDIA B300 SXM6 AC")
     caps = nvcc_probe.arch_capabilities("sm103", (13, 2))
     assert all(caps[k] for k in ("pdl", "fp4", "fp8_mma", "bf16", "tma", "cp_async"))
     with pytest.raises(RuntimeError):
         nvcc_probe._check_toolkit("sm103", (12, 8))
     nvcc_probe._check_toolkit("sm103", (13, 2))
-    assert "-arch=sm_103" in probe_driver._compiler_flags({"sm": [10, 3]})
-    assert "-arch=sm_103a" in probe_driver._compiler_flags(
+    assert "-arch=sm_103" in cuda_driver._compiler_flags({"sm": [10, 3]})
+    assert "-arch=sm_103a" in cuda_driver._compiler_flags(
         {"sm": [10, 3]}, "tcgen05.alloc"
     )
     assert not caps["wgmma"]
@@ -69,7 +70,8 @@ def test_open_manifest(tmp_path):
             "-B",
             "-c",
             """
-from selkie.backends.cuda_cute import open_decode, open_causal, cert_parity, b300_open_cert
+from selkie.backends.cuda_cute import open_decode, open_causal, cert_parity, graph_planning, open_checks
+assert open_causal._causal("sm103", False)["targets"]["sm103"]["contiguous"]["wipe_passed"]
 from selkie.models import llama3_8b, qwen4_mtp, qwen4_35b_a3b, qwen3_30b_a3b
 assert open_decode.graph_plan(4).arch == 'sm103'
 assert len({open_decode.flash_source(32,k,128) for k in (4,8)}) == 2
@@ -237,8 +239,8 @@ def test_sm103_tile_dispatch():
 def test_sm103a_nvrtc_cubin(monkeypatch):
     import ctypes
 
-    from selkie.backends.cuda_cute import b300_open_cert as cert
-    from selkie.backends.cuda_cute import real_decode
+    from selkie.backends.cuda_cute import blackwell_driver as cert
+    from selkie.backends.cuda_cute import decode_helpers
 
     try:
         lib = ctypes.CDLL("libnvrtc.so.13")
@@ -248,12 +250,12 @@ def test_sm103a_nvrtc_cubin(monkeypatch):
     assert not lib.nvrtcVersion(ctypes.byref(major), ctypes.byref(minor))
     if (major.value, minor.value) < (13, 2):
         pytest.skip("requires CUDA 13.2")
-    monkeypatch.setattr(real_decode, "compile_kernels", lambda src, names: src)
+    monkeypatch.setattr(decode_helpers, "compile_kernels", lambda src, names: src)
     for src in (
-        *(real_decode._router_projection.__wrapped__(n) for n in (128, 256)),
+        *(decode_helpers._router_projection.__wrapped__(n) for n in (128, 256)),
         *(
-            real_decode._split_projection.__wrapped__(chunk, k)
-            for (_, k), chunk in real_decode._VERIFY_SPLITS.items()
+            decode_helpers._split_projection.__wrapped__(chunk, k)
+            for (_, k), chunk in decode_helpers._VERIFY_SPLITS.items()
         ),
         sm103_kernels.CLUSTER_PROBE,
         sm103_kernels.POINTWISE,
@@ -304,19 +306,17 @@ def test_sm103a_nvrtc_cubin(monkeypatch):
         emit.emit_tiled_gemm("sm103", "w8a8"),
         emit.emit_grouped_moe_kernel("sm103", 16, 4, 512, 512, codec="q4_g64"),
     ):
-        assert cert.nvrtc(src, "sm_103a").startswith(b"\x7fELF")
+        assert cert.nvrtc(src, minimum_version=True)[0].startswith(b"\x7fELF")
 
 
 def test_tma_contracts():
     import ctypes as ct
 
-    from selkie.backends.cuda_cute.b300_open_cert import TensorMap
+    from selkie.backends.cuda_cute.blackwell_driver import TensorMap
 
     device = MagicMock()
-    operand = MagicMock(ndim=2)
-    operand.size.side_effect = (4096, 4096, 4096)
-    operand.element_size.return_value = 2
-    operand.data_ptr.return_value = 4096
+    operand = MagicMock()
+    operand.__cuda_array_interface__ = dict(shape=(4096, 4096), typestr="<f2", data=(4096, False))
     desc = TensorMap.tiled(device, operand, 128, 256)
     assert ct.sizeof(desc) == 128 and ct.addressof(desc) % 128 == 0
     args = device.cuTensorMapEncodeTiled.call_args.args
@@ -340,27 +340,19 @@ def test_tma_contracts():
 
 
 def test_split_projection(monkeypatch):
-    torch = pytest.importorskip("torch")
-    from selkie.backends.cuda_cute import real_decode
+    from selkie.backends.cuda_cute import decode_helpers
 
     compile_kernel = MagicMock()
-    monkeypatch.setattr(real_decode, "compile_kernels", compile_kernel)
+    monkeypatch.setattr(decode_helpers, "compile_kernels", compile_kernel)
     try:
-        for (n, k), chunk in real_decode._VERIFY_SPLITS.items():
+        for (n, k), chunk in decode_helpers._VERIFY_SPLITS.items():
             assert (k + chunk - 1) // chunk <= 64
             assert k % 4 == chunk % 4 == 0
-            x, w = torch.randn(4, k), torch.randn(n, k).bfloat16()
-            assert real_decode.pack_router(w) is w
-            torch.testing.assert_close(
-                real_decode._small_projection(x, w), x @ w.float().T
-            )
-            real_decode._split_projection(chunk, k)
+            decode_helpers._split_projection(chunk, k)
             source = compile_kernel.call_args.args[0]
             assert "fmaf(" in source and "total+=sums[j]" in source
-        with pytest.raises(ValueError, match="invalid packed router"):
-            real_decode._small_projection(x, torch.empty(512, 128, 4))
     finally:
-        real_decode._split_projection.cache_clear()
+        decode_helpers._split_projection.cache_clear()
 
 
 def test_tensor_contracts():
@@ -390,7 +382,6 @@ def test_tensor_contracts():
 
 
 def test_streaming_geometry_and_layout():
-    torch = pytest.importorskip("torch")
     for n, k in (
         (256, 8192),
         (2048, 2048),
@@ -413,15 +404,15 @@ def test_streaming_geometry_and_layout():
             gx, gy = sm103_kernels.q4_grid(2 * rows, n, rows, l, w, s)
             assert gx * (w // s) * (32 // l) == n and gy == 2
     assert sm103_kernels.panel_config(4, 3, 512) is None
-    codes = torch.arange(12 * 256, dtype=torch.int32).to(torch.uint8).reshape(12, 256)
-    scale = torch.randn(12, 8, dtype=torch.float16)
-    bias = torch.randn_like(scale)
+    codes = np.arange(12 * 256, dtype=np.int32).astype(np.uint8).reshape(12, 256)
+    scale = np.random.default_rng(1).normal(size=(12, 8)).astype(np.float16)
+    bias = -scale
     p, s = sm103_kernels.pack_panel((codes, scale, bias))
-    assert torch.equal(
-        p.transpose(1, 2).contiguous().view(torch.uint8).reshape_as(codes), codes
+    assert np.array_equal(
+        p.swapaxes(1, 2).copy().view(np.uint8).reshape(codes.shape), codes
     )
-    meta = s.transpose(1, 2).contiguous().view(torch.float16).reshape(12, 8, 2)
-    assert torch.equal(meta[..., 0], scale) and torch.equal(meta[..., 1], bias)
+    meta = s.swapaxes(1, 2).copy().view(np.float16).reshape(12, 8, 2)
+    assert np.array_equal(meta[..., 0], scale) and np.array_equal(meta[..., 1], bias)
 
 
 def test_live_calibration_matches_dispatch():
@@ -452,26 +443,21 @@ def test_live_calibration_matches_dispatch():
 
 
 def test_mma_panel_layout():
-    torch = pytest.importorskip("torch")
-    codes = torch.randint(256, (32, 128), dtype=torch.uint8)
-    scale, bias = (torch.randn(32, 4, dtype=torch.float16) for _ in range(2))
+    codes = np.random.default_rng(2).integers(256, size=(32, 128), dtype=np.uint8)
+    rng = np.random.default_rng(3)
+    scale, bias = (rng.normal(size=(32, 4)).astype(np.float16) for _ in range(2))
     words, metadata = sm103_kernels.pack_mma_panel((codes, scale, bias))
     assert words.shape == (2, 4, 8, 4, 2, 2)
-    assert words.is_contiguous() and metadata.is_contiguous()
-    decoded = words.permute(0, 5, 2, 1, 4, 3).contiguous().view(torch.uint8)
-    assert torch.equal(decoded.reshape_as(codes), codes)
-    affine = metadata.permute(0, 3, 2, 1).contiguous().view(torch.float16)
-    assert torch.equal(affine.reshape(32, 4, 2), torch.stack((scale, bias), -1))
+    assert words.flags.c_contiguous and metadata.flags.c_contiguous
+    decoded = words.transpose(0, 5, 2, 1, 4, 3).copy().view(np.uint8)
+    assert np.array_equal(decoded.reshape(codes.shape), codes)
+    affine = metadata.transpose(0, 3, 2, 1).copy().view(np.float16)
+    assert np.array_equal(affine.reshape(32, 4, 2), np.stack((scale, bias), -1))
     with pytest.raises(ValueError):
         sm103_kernels.factored_panel_source(1, columns=16, mma=True)
 
 
-def test_serving_panel_launch(monkeypatch):
-    torch = pytest.importorskip("torch")
-    from selkie.backends.cuda_cute import real_decode
-
-    launch = MagicMock()
-    monkeypatch.setattr(real_decode, "_panel", lambda *args: launch)
+def test_serving_panel_launch_geometry():
     for n, k in (
         (1024, 4096),
         (4096, 4096),
@@ -484,22 +470,7 @@ def test_serving_panel_launch(monkeypatch):
             mma = kind == "tf32x2"
             assert s in (1, w) and k % ((64 if mma else 256) * ilp * s) == 0
             assert n % c == 0
-            # Shape-only weight views let the CPU test cover the full vocabulary.
-            shape = (n // 16, k // 64, 8, 4, 2, 2) if mma else (n // 4, k // 8, 4)
-            codes = torch.empty(1, dtype=torch.int32).expand(shape)
-            launch.reset_mock()
-            y = real_decode.linear(torch.empty(m, k), (codes, None), "q4_g64")
-            assert y.shape == (m, n)
-            assert launch.call_count == (2 if mma else 1)
-            if mma:
-                assert launch.call_args_list[0].args[:3] == (
-                    "selkie_pack_tf32",
-                    k // 64,
-                    32,
-                )
-                assert launch.call_args.args[3].numel() == 8 * k + k // 16
-            _, grid, threads = launch.call_args.args[:3]
-            assert grid == (n // (c * w // s), 1) and threads == 32 * w
+            assert n % (c * w // s) == 0 and 32 * w <= 1024
     assert sm103_kernels.panel_plan(4, 2048, 4096)[0] == "stream"
 
 
@@ -526,7 +497,6 @@ def test_expert_sweep_contract():
 
 
 def test_paired_children(tmp_path, monkeypatch):
-    pytest.importorskip("torch")
     _pin_local_base(monkeypatch)
     stage_open.snapshot(tmp_path)
     stage = tmp_path / "paired_open"
@@ -537,7 +507,7 @@ def test_paired_children(tmp_path, monkeypatch):
             "-B",
             "-c",
             """
-from selkie.backends.cuda_cute.paired import child_plan, graph_topology, abba, activity_intervals
+from selkie.backends.cuda_cute.graph_planning import child_plan, graph_topology, abba, activity_intervals
 from selkie.models import llama3_8b, qwen3_30b_a3b, qwen4_35b_a3b, qwen4_mtp
 for spec in (llama3_8b(codec='q4_g64'), qwen3_30b_a3b(), qwen4_35b_a3b(), qwen4_mtp()):
     plan, ops = child_plan(spec, 4)

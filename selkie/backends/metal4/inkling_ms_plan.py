@@ -585,8 +585,8 @@ class InklingMultiStreamEpisode:
             raise RuntimeError("episode is closed")
 
     @property
-    def mlx_queue_crossings(self):
-        return self.session.mlx_queue_crossings
+    def external_queue_crossings(self):
+        return self.session.external_queue_crossings
 
     def _dispatch(self, kind, *, profile=False):
         ticket = self.session.submit(1, self.engine.rcb, plan_kind="inkling_ms_"+kind,

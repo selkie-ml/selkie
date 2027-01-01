@@ -8,9 +8,9 @@ from selkie.cli import _imports
 
 ROOT = Path(__file__).resolve().parents[1]
 GPU = {"mlx", "torch", "cuda", "cupy", "triton", "jax", "jaxlib"}
-METAL_FORBIDDEN = {"torch", "cuda", "cupy", "triton", "jax", "jaxlib"}
+METAL_FORBIDDEN = GPU
 TPU_FORBIDDEN = {"mlx", "torch", "cuda", "cupy", "triton"}
-CUDA_FORBIDDEN = {"mlx", "jax", "jaxlib"}
+CUDA_FORBIDDEN = {"torch", "mlx", "jax", "jaxlib"}
 L2 = {"target", "schedule", "probe", "sim", "calibrate", "hw_knowledge", "model_sim",
       "hw_catalog", "hw_detect", "hw_bayes", "hw_characterize",
       "sensitivity", "train_sim", "counters"}
@@ -128,7 +128,21 @@ def test_doctor_checks_layer_and_backend_boundaries(tmp_path):
     cuda.mkdir(parents=True)
     (root / "hw_knowledge.py").write_text("from .lower import plan\n")
     (root / "lower.py").touch()
-    (cuda / "driver.py").write_text("import torch, mlx, jax, jaxlib\n")
+    (cuda / "driver.py").write_text("import " + ", ".join(sorted(CUDA_FORBIDDEN)) + "\n")
     checks = cli._source_checks(root)
     violations = {line.split(" imports ")[1] for rows in checks.values() for line in rows}
     assert violations == CUDA_FORBIDDEN | {"selkie.lower.plan"}
+
+
+def test_doctor_reports_loaded_frameworks(monkeypatch, capsys):
+    import json
+    from selkie import cli
+
+    monkeypatch.setattr(cli, "_source_checks", lambda root: {})
+    monkeypatch.setitem(sys.modules, "torch", object())
+    monkeypatch.setitem(sys.modules, "mlx.core", object())
+    assert cli.main(["doctor", "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    isolation = report["checks"]["Framework isolation"]
+    assert not isolation["ok"] and isolation["detail"] == "mlx, torch"
+    assert {"torch", "mlx"}.isdisjoint(report["optional_sdks"])

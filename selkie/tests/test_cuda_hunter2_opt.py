@@ -3,27 +3,15 @@ from contextlib import ExitStack, closing
 import ctypes as ct
 from threading import Event, RLock
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
-from selkie.backends.cuda_cute import emit, pure_serve_engine as native, real_decode as decode
+from selkie.backends.cuda_cute import emit, pure_serve_engine as native, decode_helpers as decode
 from selkie.backends.cuda_cute import serve_adapter as serve
 from selkie.backends.cuda_cute import sm103_kernels as kernels
 from selkie.serve.engine import GenerationRequest
 from selkie.serve.tokenizer import EchoTokenizer
-
-
-@pytest.fixture
-def torch():
-    lib = pytest.importorskip("torch")
-    threads = lib.get_num_threads()
-    lib.set_num_threads(1)
-    try:
-        yield lib
-    finally:
-        lib.set_num_threads(threads)
 
 
 class _StubDriver:
@@ -196,42 +184,24 @@ def op(kind, codec="q4_g64", names=("weight",)):
     (4, (8, 9), 320, "q4_g64", False), (5, (8, 9), 512, "q4_g64", False),
     (4, (10, 3), 512, "q4_g64", False), (4, (8, 9), 512, "bf16", False),
 ])
-def test_panel_dispatch(torch, monkeypatch, m, cap, k, codec, enabled):
+def test_panel_dispatch(monkeypatch, m, cap, k, codec, enabled):
     monkeypatch.delenv("SELKIE_CUDA_ADA_PANEL", raising=False)
     spec = NS(ops=[op("Linear", codec)])
-    codes = torch.arange(8*k//2).to(torch.uint8).reshape(8, -1)
-    scale = torch.arange(8*k//64, dtype=torch.float16).reshape(8, -1)
+    codes = np.arange(8*k//2).astype(np.uint8).reshape(8, -1)
+    scale = np.arange(8*k//64, dtype=np.float16).reshape(8, -1)
     original = codes, scale, -scale
     weights = dict(weight=original)
     decode._prepare_q4(spec, weights, m, cap)
     assert (len(weights["weight"]) == 2) == enabled
     if enabled:
         words, pairs = weights["weight"]
-        assert torch.equal(words.transpose(1, 2).reshape(8, -1).view(torch.uint8), codes)
-        assert torch.equal(pairs.transpose(1, 2).reshape(8, -1).view(torch.float16),
-                           torch.stack((scale, -scale), -1).flatten(1))
+        assert np.array_equal(words.swapaxes(1, 2).reshape(8, -1).view(np.uint8), codes)
+        assert np.array_equal(pairs.swapaxes(1, 2).reshape(8, -1).view(np.float16),
+                           np.stack((scale, -scale), -1).reshape(8, -1))
     monkeypatch.setenv("SELKIE_CUDA_ADA_PANEL", "0")
     weights["weight"] = original
     decode._prepare_q4(spec, weights, m, cap)
     assert weights["weight"] is original
-
-
-def test_ada_panel_launch(torch, monkeypatch):
-    x = torch.empty(4, 4096)
-    words = torch.empty(1, dtype=torch.int32).expand(14336//4, 4096//8, 4)
-    pairs = torch.empty(1, dtype=torch.int32).expand(14336//4, 4096//64, 4)
-    panel = Mock()
-    monkeypatch.setattr(decode, "_ada_panel", panel)
-    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (8, 9))
-    y = decode.linear(x, (words, pairs), "q4_g64")
-    panel.assert_called_once_with(4, 2)
-    panel.return_value.assert_called_once()
-    args = panel.return_value.call_args.args
-    assert args[:3] == ("selkie_q4_panel", (1792, 1), 64)
-    assert args[3].data_ptr() == x.data_ptr()
-    assert args[4] is words and args[5] is pairs and args[6] is y
-    assert args[7:] == (14336, 4096)
 
 
 def test_stream_emission():
@@ -244,24 +214,6 @@ def test_stream_emission():
     assert "ld.global.v8" in kernels.panel_source(1)
     with pytest.raises(ValueError):
         kernels.panel_source(4, arch="sm75")
-
-
-@pytest.mark.parametrize("m,d,enabled,count", [(1,128,True,1), (4,128,True,1),
-                                                (4,128,False,8), (5,128,True,10),
-                                                (2,64,True,4)])
-def test_attention_launches(torch, monkeypatch, m, d, enabled, count):
-    monkeypatch.delenv("SELKIE_CUDA_SINGLETONS", raising=False)
-    launch = Mock()
-    monkeypatch.setattr(decode, "compile_kernels", lambda *a, **kw: launch)
-    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (8, 9))
-    q = torch.empty(m, 32*d)
-    kv = torch.empty(m, 8*d, dtype=torch.bfloat16)
-    decode.attention((q, kv, kv), dict(H=32, KV=8, HD=d, kv_codec="bf16"), {},
-                     singletons=enabled)
-    assert launch.call_count == count
-    if count == 1:
-        assert launch.call_args.args[:3] == ("selkie_flash_singletons", (32, m), 32)
 
 
 @pytest.mark.parametrize("arch", ["sm89", "sm103"])
@@ -315,7 +267,7 @@ def test_singleton_merge_bits():
             assert merge(partials).tobytes() == merge(scratch).tobytes()
 
 
-def test_expert_permutation(torch, monkeypatch):
+def test_expert_permutation(monkeypatch):
     monkeypatch.delenv("SELKIE_CUDA_EXPERT_LANES", raising=False)
     rng = np.random.default_rng(85)
     e, n, d = 2, 512, 512
@@ -327,19 +279,19 @@ def test_expert_permutation(torch, monkeypatch):
         bias = rng.uniform(-.2, .2, scale.shape).astype(np.float16)
         expected[name] = codes, np.stack((scale, bias), -1)
         packed = emit.repack_weights_cuda((codes, scale, bias), "q4_g64")
-        weights[name] = tuple(torch.from_numpy(packed[t]) for t in ("codes","scales","biases"))
+        weights[name] = tuple(packed[t] for t in ("codes","scales","biases"))
     before = sum(t.nbytes for w in weights.values() for t in w)
     decode._prepare_q4(spec, weights, 4, (10, 3))
     assert sum(t.nbytes for w in weights.values() for t in w) == before
     for name, (codes, pairs) in weights.items():
         raw, affine = expected[name]
-        restored = codes.permute(0,1,4,2,3,6,7,5).reshape(raw.shape)
-        meta = pairs.permute(0,1,4,2,3,5).reshape(affine.shape)
-        assert restored.numpy().tobytes() == raw.tobytes()
-        assert meta.numpy().tobytes() == affine.tobytes()
+        restored = codes.transpose(0,1,4,2,3,6,7,5).reshape(raw.shape)
+        meta = pairs.transpose(0,1,4,2,3,5).reshape(affine.shape)
+        assert restored.tobytes() == raw.tobytes()
+        assert meta.tobytes() == affine.tobytes()
         for lane in range(32):
             g, j = divmod(lane, 4)
-            for tile in range(codes.size(2)):
+            for tile in range(codes.shape[2]):
                 offset = tile*128
                 assert np.array_equal(codes[1,1,tile,1,g,j].flatten(),
                                       raw[1,8+g,offset+64+j:offset+128:4])

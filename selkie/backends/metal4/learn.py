@@ -497,7 +497,7 @@ def _live_identity(info) -> LiveIdentity:
 
 
 def open_learning_backend(target="auto", **bindings) -> Metal4LearningBackend | None:
-    """Return a Metal 4 learning backend on macOS without importing MLX, or None otherwise."""
+    """Return a Metal 4 learning backend on macOS, or None otherwise."""
     if sys.platform != "darwin":
         return None
     try:

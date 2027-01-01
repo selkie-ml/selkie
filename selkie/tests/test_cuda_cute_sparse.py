@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from selkie.backends.cuda_cute import emit, real_decode, sparse_bench as bench
+from selkie.backends.cuda_cute import emit, sparse_bench as bench
 from selkie.lower.execution_plan import resolve_index_budget_window
 from selkie.numpy_ref import ref_sparse_indexer_indices
 
@@ -32,24 +32,6 @@ def test_striped_qwen_source_and_geometry(width):
     assert "i = 0; i < h; ++i" in reference and "__syncthreads" not in reference
     assert emit.sparse_launch_geometry(4) == ((4, 1, 1), (256, 1, 1), 0)
     assert emit.sparse_launch_geometry(4, baseline=True) == ((4, 1, 1), (32, 1, 1), 0)
-
-
-def test_full_visibility_skips_index_query_and_scratch(monkeypatch):
-    torch = pytest.importorskip("torch")
-    launches = []
-    monkeypatch.setattr(real_decode, "compile_kernels", lambda *_: lambda *args: launches.append(args))
-    op = SimpleNamespace(op=SimpleNamespace(value="SparseIndexerAttention"))
-    m = 4
-    xs = [torch.zeros(m, 8192), torch.zeros(m, 512), torch.zeros(m, 512), None, torch.zeros(m, 128)]
-    weights = [(torch.zeros(256),), (torch.zeros(256),), None, (torch.zeros(128),)]
-    a = dict(rope_dim=64, theta=1e7, budget=m)
-    state = dict(pos=torch.arange(m), parents=torch.arange(m, dtype=torch.int32)-1)
-    real_decode.qwen(op, xs, weights, a, state)
-    assert len(launches) == m
-    for i, (name, grid, threads, *args) in enumerate(launches):
-        assert name == "selkie_sparse_indexer_attention_d256" and grid == 1
-        assert threads == emit.SPARSE_THREADS and args[0] is args[6] is None
-        assert args[-2:] == [i+1, m]
 
 
 @pytest.mark.parametrize("length", [1, 3, 4, 7, 8, 9, 11, 12, 16, 23, 140, 143])

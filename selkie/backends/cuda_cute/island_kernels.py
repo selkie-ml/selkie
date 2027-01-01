@@ -181,8 +181,15 @@ extern "C" __global__ void {desc.name}(const unsigned *input, unsigned *payload,
 
 
 def probe_cuda_available() -> bool:
+    import ctypes as ct
+
     try:
-        import torch
-        return bool(torch.version.cuda and torch.cuda.is_available())
-    except (ImportError, OSError, RuntimeError, AttributeError):
+        driver = ct.CDLL("libcuda.so.1")
+        driver.cuInit.argtypes = [ct.c_uint]
+        if driver.cuInit(0) != 0:
+            return False
+        count = ct.c_int()
+        driver.cuDeviceGetCount.argtypes = [ct.POINTER(ct.c_int)]
+        return driver.cuDeviceGetCount(ct.byref(count)) == 0 and count.value > 0
+    except (OSError, RuntimeError, AttributeError, ct.ArgumentError):
         return False

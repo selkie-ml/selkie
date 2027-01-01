@@ -3,13 +3,13 @@
 import ctypes as ct
 from pathlib import Path
 import re
-import tempfile
 from unittest.mock import Mock
 
 import pytest
+import numpy as np
 
 from selkie._audit import reserved_identifier
-from selkie.backends.cuda_cute import blackwell_ultra as u, w31_b300_cert as cert
+from selkie.backends.cuda_cute import blackwell_ultra as u, blackwell_driver as cert
 from selkie.ir import MemSpace, Tcgen05Tile
 
 
@@ -51,19 +51,6 @@ def test_descriptor_and_probe(m, n, k, group, desc, order):
 def test_bad_tile(tile):
     with pytest.raises(ValueError):
         u.nvfp4_idesc(*tile)
-
-
-def test_probe_cluster_launch(monkeypatch):
-    torch = pytest.importorskip("torch")
-    driver = Mock()
-    driver.bind.return_value = (Mock(), {})
-    monkeypatch.setattr(cert, "fp4_inputs", lambda m, k, **kw: (
-        torch.zeros(m, k//2, dtype=torch.uint8), torch.zeros(m, k//16, dtype=torch.uint8),
-        torch.zeros(m, k)))
-    monkeypatch.setattr(torch, "full", lambda shape, fill, device: torch.zeros(shape))
-    cert.probe_case(driver, (256, 128, 96), ".block16")
-    assert driver.bind.call_args.args[2:4] == (2, 128)
-    assert driver.bind.call_args.kwargs == {"cluster": 2}
 
 
 def test_schedule():
@@ -190,60 +177,16 @@ def test_nvrtc_direct_completion(codec):
 
 @pytest.mark.parametrize("step,slots", [(64, 4), (96, 2), (96, 1)])
 def test_scale_maps(step, slots):
-    torch = pytest.importorskip("torch")
     driver = Mock()
     driver.tensor_map.side_effect = lambda x, rows, swizzle: (x, rows, swizzle)
     planes = 2 if step == 96 else 1
-    sa = torch.arange(3*slots*planes*512).byte()
-    sb = torch.arange(2*sa.numel()).byte()
+    sa = np.arange(3*slots*planes*512).astype(np.uint8)
+    sb = np.arange(2*sa.size).astype(np.uint8)
     maps = cert.scale_maps(driver, sa, sb, slots, step)
     for (x, rows, swizzle), original in zip(maps, (sa, sb), strict=True):
         assert not swizzle and x.shape == (3*rows, 128)
-        assert x.data_ptr() == original.data_ptr()
-        assert torch.equal(x.view(3, -1), original.view(3, -1))
-
-
-def test_layer_cold_events(monkeypatch):
-    torch = pytest.importorskip("torch")
-    log = []
-    flush = Mock()
-    flush.add_.side_effect = lambda _: log.append("flush")
-    flush.numel.return_value = 128 << 20
-    event = Mock()
-    event.record.side_effect = lambda: log.append("record")
-    event.elapsed_time.return_value = .25
-    monkeypatch.setattr(torch.cuda, "Event", Mock(return_value=event))
-    monkeypatch.setattr(cert, "timing", lambda fn, repeats: dict(latency_us=200))
-    stats = cert.layer_timing(lambda: log.append("call"), 125_000_000, flush)
-    assert log == ["flush", "record", "call", "record"]*11
-    assert stats["layer_us"] == 200 and stats["layer_cold_us"] == 250
-    assert stats["cold_effective_gb_s"] == 500
-
-
-def test_gemm_stage_sweep(monkeypatch):
-    # Substitute tiny CPU operands while exercising the live receipt logic.
-    torch = pytest.importorskip("torch")
-    x = torch.zeros((1, 1))
-    monkeypatch.setattr(cert, "fp4_inputs", lambda *args: (x, x, x))
-    monkeypatch.setattr(cert, "scale_planes", lambda *args: x)
-    monkeypatch.setattr(cert, "scaled", lambda *args: lambda: x)
-    monkeypatch.setattr(torch, "randint", lambda *args, **kw: x)
-    monkeypatch.setattr(torch, "ones", lambda *args, **kw: x)
-    monkeypatch.setattr(cert, "timing", lambda fn: {"latency_us": 1.})
-    monkeypatch.setattr(cert, "custom", lambda *args, **kw: (lambda: x, {}))
-    for codec in ("bf16", "fp8", "nvfp4"):
-        rows = []
-        cert.gemm_shape(None, rows, codec, (4096, 4096, 4096))
-        assert all(r["passed"] for r in rows)
-        paired = [r for r in rows if r.get("cta_group") == 2]
-        assert all(r["speedup_vs_cg1"] == 1 for r in paired)
-        if codec == "nvfp4":
-            assert {(r["stages"], r["k96_steps"], r["tail_k"], r["output"])
-                    for r in paired if r["mma_k"] == 96} == {
-                (s, steps, tail, out) for s in (3, 4) for steps, tail in ((42, 64), (43, 0))
-                for out in ("bf16", "fp32")}
-        else:
-            assert [r["stages"] for r in paired] == [4, 6]
+        assert x.ctypes.data == original.ctypes.data
+        assert np.array_equal(x.reshape(3, -1), original.reshape(3, -1))
 
 
 def test_quant16():
@@ -270,27 +213,25 @@ def test_rounding(kind, bits, op):
 @pytest.mark.parametrize("k", [4096, 14336])
 @pytest.mark.parametrize("slots", [1, 2])
 def test_tma_payload_and_plane_transition(k, slots):
-    torch = pytest.importorskip("torch")
-    p = torch.randint(1, 256, (256, k//2), dtype=torch.uint8)
-    s = torch.randint(1, 127, (256, k//16), dtype=torch.uint8)
+    p = np.random.default_rng(41).integers(1, 256, (256, k//2), dtype=np.uint8)
+    s = np.random.default_rng(41).integers(1, 127, (256, k//16), dtype=np.uint8)
     data, scales = cert.pack_boxes(p, s, 96, slots, 256)
-    chunks = data.view(256, -1, 128//slots)
+    chunks = data.reshape(256, -1, 128//slots)
     payload = chunks[:, :, :48].reshape(256, -1)
-    assert torch.equal(payload[:, :k//2], p)
+    assert np.array_equal(payload[:, :k//2], p)
     assert not payload[:, k//2:].any() and not chunks[:, :, 48:].any()
-    blocks = scales.view(-1, 2048)
+    blocks = scales.reshape(-1, 2048)
     last, tail = divmod(k, 96)
-    assert torch.equal(blocks[0], cert.scale_planes(s[:, :6], "per_k"))
+    assert np.array_equal(blocks[0], cert.scale_planes(s[:, :6], "per_k"))
     end = cert.scale_planes(s[:, last*6:], "per_128")
-    assert tail in (32, 64) and torch.equal(blocks[last, :1024], end)
+    assert tail in (32, 64) and np.array_equal(blocks[last, :1024], end)
     assert not blocks[last, 1024:].any() and not blocks[last+1:].any()
     _, control = cert.pack_boxes(p, s, 64, 4, 256)
-    assert torch.equal(control, cert.scale_planes(s, "per_k"))
+    assert np.array_equal(control, cert.scale_planes(s, "per_k"))
 
 
 def test_swizzled_slab():
-    torch = pytest.importorskip("torch")
-    x = torch.arange(8*48).byte().reshape(8, 48)
+    x = np.arange(8*48).astype(np.uint8).reshape(8, 48)
     slab = cert.swizzle(x)
     for row in range(8):
         for j in range(48):
@@ -311,10 +252,10 @@ def test_driver_and_receipts():
 
 
 def test_projection_checks():
-    torch = pytest.importorskip("torch")
-    ref = torch.tensor([1.001, -1.23], dtype=torch.float64)
-    assert cert.projection_errors(ref.bfloat16(), ref)["passed"]
-    assert not cert.projection_errors(ref.flip(0), ref)["passed"]
+    ref = np.array([1.001, -1.23], dtype=np.float64)
+    from selkie.numeric import bf16_fence_np
+    assert cert.projection_errors(bf16_fence_np(ref), ref)["passed"]
+    assert not cert.projection_errors(ref[::-1], ref)["passed"]
     err = cert.projection_errors(ref*float("nan"), ref)
     assert err["nan_inf_count"] == 2 and not err["passed"]
 
@@ -325,28 +266,3 @@ def test_hygiene():
     src = Path(cert.__file__).read_text()
     assert "cuModuleLoadData" in src and "cuLaunchKernelEx" in src
     assert "dlopen" not in src and "0o700" in src
-
-
-def _live():
-    try:
-        import torch
-    except ImportError:
-        return False
-    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)
-
-
-def test_live_probes():
-    if not _live():
-        pytest.skip("requires sm_103a")
-    import torch
-
-    with tempfile.TemporaryDirectory(dir="/dev/shm") as directory:
-        torch.cuda.init()
-        driver = cert.Driver(Path(directory))
-        rows = []
-        try:
-            cert.probes(driver, rows)
-            assert len(rows) == 12 and all(r["passed"] for r in rows), rows
-            assert cert.check_quant(driver)["passed"]
-        finally:
-            driver.close()

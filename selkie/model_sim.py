@@ -1782,7 +1782,7 @@ def simulate_model(
     host_us: float | None = None,
     overlap_rho: float = 0.65,
     coeffs: CalibrationCoeffs | None = None,
-    runtime: str = "mlx",
+    runtime: str = "auto",
     metal4_overlay: dict | None = None,
     use_calibrated_draft: bool = True,
     eliminate_enc_switch: bool = False,
@@ -1915,7 +1915,7 @@ def simulate_model(
     if not calibrated and not prof.tpu:
         sim, policy = _gpu_policy(sim, laws, m, weight_layout, operand_staging, swizzle_2d,
                                   manual_k_loop, k_per_call, dynamic_k_in_loop, groups, accum_ilp)
-    if runtime != "mlx":
+    if runtime != "auto":
         # SelkieSim applies the runtime overlay atomically to both representations.
         sim = _derived_simulator(sim, sim.profile, runtime=runtime, metal4_overlay=metal4_overlay)
         prof = sim.profile

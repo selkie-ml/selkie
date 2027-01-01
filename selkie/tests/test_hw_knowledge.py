@@ -11,11 +11,12 @@ from statistics import mean
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 import selkie
 from selkie import hw_knowledge
-from selkie.backends.cuda_cute.probe_driver import ingest_stage1_receipt
+from selkie.backends.cuda_cute.cuda_driver import ingest_stage1_receipt
 from selkie.hw_knowledge import (
     HardwareKnowledge, detect_cache_knees, detect_emulated_cliff, harmonic_cache_hit_rate,
 )
@@ -70,7 +71,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 sys.modules["mlx"] = sys.modules["jax"] = None
-import selkie.backends.cuda_cute.probe_driver
+import selkie.backends.cuda_cute.cuda_driver
 from selkie.probe import _DRIVERS
 with patch.object(ctypes, "CDLL", side_effect=OSError("no driver")):
     assert not selkie._cuda_available()
@@ -1453,42 +1454,35 @@ def test_sku_planner_and_optimize_general_hooks():
 
 @pytest.fixture
 def simulated_cuda_wipe(monkeypatch):
-    """Exercise the public wipe with real CPU DLPack storage and a bounded fake driver."""
-    from contextlib import nullcontext
+    """Exercise real host storage through a bounded CUDA driver stand-in."""
+    import ctypes as ct
+    from contextlib import contextmanager
     from types import SimpleNamespace
-    from selkie.backends.cuda_cute import probe_driver
+    from selkie.backends.cuda_cute import cuda_driver
 
-    torch = pytest.importorskip("torch")
-
-    class DeviceTensor(torch.Tensor):
-        is_cuda = True
-        device = torch.device("cuda:0")
-
-    allocation = torch.full((37,), 0x5A, dtype=torch.uint8)
+    allocation = np.full(37, 0x5A, np.uint8)
     calls = []
 
     def alias(start, end):
-        return torch.from_dlpack(allocation[start:end]).as_subclass(DeviceTensor)
+        return cuda_driver.CudaBuffer(allocation.ctypes.data + start, end - start)
 
     def memset(ptr, value, size, stream):
-        offset = ptr - allocation.data_ptr()
-        assert 0 <= offset < offset + size <= allocation.numel()
+        offset = ptr - allocation.ctypes.data
+        assert 0 <= offset < offset + size <= allocation.size
         calls.append((offset, size))
-        allocation[offset:offset + size].fill_(value)
+        allocation[offset:offset + size].fill(value)
 
-    def synchronize(stream):
-        calls.append("sync")
+    @contextmanager
+    def device(cu, ordinal):
+        cu.ordinal = ordinal
+        yield
 
-    driver = SimpleNamespace(cuMemsetD8Async=memset, cuStreamSynchronize=synchronize)
-    monkeypatch.setattr(probe_driver, "driver", lambda *, wipe_only: driver)
-    monkeypatch.setattr(torch.cuda, "device", nullcontext)
-    monkeypatch.setattr(torch.cuda, "stream", nullcontext)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=1))
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: calls.append("fence"))
-    empty = torch.empty
-    monkeypatch.setattr(torch, "empty", lambda size, *, device, dtype: empty(size, dtype=dtype))
+    driver = SimpleNamespace(cuMemsetD8Async=memset, cuStreamSynchronize=lambda _: calls.append("sync"),
+                             cuCtxSynchronize=lambda: calls.append("fence"), cuMemcpyDtoH_v2=ct.memmove)
+    monkeypatch.setattr(cuda_driver, "_device", device)
+    monkeypatch.setattr(cuda_driver, "driver", lambda *, wipe_only: driver)
     return SimpleNamespace(allocation=allocation, alias=alias, calls=calls, driver=driver,
-                           wipe=probe_driver.wipe_cuda_buffers)
+                           wipe=cuda_driver.wipe_cuda_buffers)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -1507,23 +1501,23 @@ def test_cuda_wipe_alias_union(simulated_cuda_wipe, reverse):
 
 
 def test_cuda_wipe_separates_devices(simulated_cuda_wipe):
-    torch = pytest.importorskip("torch")
+    from selkie.backends.cuda_cute import CudaStream
+
     sim = simulated_cuda_wipe
     first, second = sim.alias(0, 17), sim.alias(0, 8)
-    second.device = torch.device("cuda:1")
+    second = replace(second, device=1)
     with pytest.raises(ValueError, match="stream"):
-        sim.wipe(first, second, stream=first)
+        sim.wipe(first, second, stream=CudaStream(1))
     assert sim.calls == []
     assert sim.wipe(first, second)["bytes"] == 25
     assert sim.calls == ["fence", (0, 17), "sync", "fence", (0, 8), "sync"]
 
 
 def test_cuda_wipe_rejects_invalid_input_before_erasing(simulated_cuda_wipe):
-    torch = pytest.importorskip("torch")
     sim = simulated_cuda_wipe
     valid = sim.alias(0, 17)
     with pytest.raises(ValueError, match="CUDA"):
-        sim.wipe(valid, {"bad": [torch.ones(1)]})
+        sim.wipe(valid, {"bad": [np.ones(1)]})
     for unsupported in (None, "data", 42, object(), {1, 2}):
         with pytest.raises(TypeError, match="unsupported"):
             sim.wipe(valid, [(unsupported,)])
@@ -1541,16 +1535,15 @@ def test_cuda_wipe_detects_surviving_tail(simulated_cuda_wipe):
 
 @pytest.mark.parametrize("before", [True, False])
 def test_cuda_wipe_sync_failure_is_fatal(simulated_cuda_wipe, monkeypatch, before):
-    from selkie.backends.cuda_cute.probe_driver import CudaWipeError
+    from selkie.backends.cuda_cute.cuda_driver import CudaWipeError
 
-    torch = pytest.importorskip("torch")
     sim = simulated_cuda_wipe
 
     def fail(_):
         raise RuntimeError("injected fence failure")
 
     if before:
-        monkeypatch.setattr(torch.cuda, "synchronize", fail)
+        monkeypatch.setattr(sim.driver, "cuCtxSynchronize", lambda: fail(0))
     else:
         sim.driver.cuStreamSynchronize = fail
     with pytest.raises(CudaWipeError, match="discard this session") as caught:
@@ -1559,43 +1552,77 @@ def test_cuda_wipe_sync_failure_is_fatal(simulated_cuda_wipe, monkeypatch, befor
     assert sim.calls == ([] if before else ["fence", (0, 17)])
 
 
+@pytest.fixture
+def live_cuda_storage():
+    import ctypes as ct
+    from contextlib import ExitStack
+    from selkie.backends.cuda_cute import cuda_driver as native
+    from selkie.backends.cuda_cute.island_kernels import probe_cuda_available
+
+    if not probe_cuda_available():
+        pytest.skip("requires a CUDA device")
+    cu = native.driver(wipe_only=True)
+    with native._device(cu, 0), ExitStack() as resources:
+        def allocate(size):
+            ptr = ct.c_void_p()
+            assert cu.cuMemAlloc_v2(ct.byref(ptr), ct.c_size_t(size)) == 0
+            resources.callback(cu.cuMemFree_v2, ptr)
+            return native.CudaBuffer(ptr.value, size)
+
+        def stream():
+            handle = ct.c_void_p()
+            assert cu.cuStreamCreate(ct.byref(handle), 0) == 0
+            resources.callback(cu.cuStreamDestroy_v2, handle)
+            return native.CudaStream(handle.value)
+
+        yield cu, allocate, stream
+
+
 @pytest.mark.parametrize("reverse", [False, True])
-def test_cuda_wipe_live_aliases_views_and_streams(reverse):
+def test_cuda_wipe_live_aliases_views_and_streams(live_cuda_storage, reverse):
+    import ctypes as ct
     from selkie.backends.cuda_cute import wipe_cuda_buffers
 
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("requires a CUDA device")
-    original = torch.empty(17, device="cuda", dtype=torch.int8)
-    bf16 = torch.empty(13, device="cuda", dtype=torch.bfloat16)
-    partial = torch.empty(23, device="cuda", dtype=torch.uint8)
-    aliases = [original, torch.from_dlpack(original[:8])]
+    cu, allocate, stream = live_cuda_storage
+    original, bf16, partial = map(allocate, (17, 26, 23))
+    aliases = [original, replace(original, nbytes=8)]
     if reverse:
         aliases.reverse()
-    overlaps = (torch.from_dlpack(partial[:11]), torch.from_dlpack(partial[7:]))
-    writer, eraser = torch.cuda.Stream(), torch.cuda.Stream()
-    writer.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(writer):
-        original.fill_(7)
-        bf16.fill_(2)
-        partial.fill_(0x5A)
-    status = wipe_cuda_buffers({"alias": aliases, "views": (bf16[1::3], overlaps)}, stream=eraser)
+    overlaps = (replace(partial, nbytes=11), replace(partial, address=partial.address+7, nbytes=16))
+    writer, eraser = stream(), stream()
+    for buf in (original, bf16, partial):
+        cu.cuMemsetD8Async(buf.address, 0x5A, buf.nbytes, writer.handle)
+    status = wipe_cuda_buffers({"alias": aliases, "views": (bf16, overlaps)}, stream=eraser)
     assert status == dict(buffers=3, bytes=66, words=10, nonzero_u64_words=0)
-    for tensor in (original, bf16, partial):
-        assert not torch.count_nonzero(tensor.view(torch.uint8)).item()
+    for buf in (original, bf16, partial):
+        data = ct.create_string_buffer(buf.nbytes)
+        cu.cuMemcpyDtoH_v2(data, buf.address, buf.nbytes)
+        assert data.raw == bytes(buf.nbytes)
+
+
+def test_cuda_wipe_live_verification_rejects_skipped_byte(live_cuda_storage, monkeypatch):
+    from selkie.backends.cuda_cute import cuda_driver as native
+
+    cu, allocate, _ = live_cuda_storage
+    original = allocate(17)
+    memset = cu.cuMemsetD8Async
+    memset(original.address, 0x5A, original.nbytes, None)
+    with monkeypatch.context() as patch:
+        patch.setattr(native, "driver", lambda **kwargs: cu)
+        patch.setattr(cu, "cuMemsetD8Async", lambda p, v, n, s: memset(p, v, n-1, s))
+        with pytest.raises(AssertionError, match="1 nonzero"):
+            native.wipe_cuda_buffers(original, replace(original, nbytes=8))
+    native.wipe_cuda_buffers(original)
 
 
 @pytest.fixture
 def cuda_bench_driver(monkeypatch):
     from unittest.mock import Mock
-    from selkie.backends.cuda_cute import probe_driver
+    from selkie.backends.cuda_cute import cuda_driver
 
-    torch = pytest.importorskip("torch")
     cu = Mock()
-    monkeypatch.setattr(probe_driver, "driver", lambda: cu)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: Mock(cuda_stream=5))
-    return cu, lambda: probe_driver.Bench(1, {"device": {"sm_count": 1}})
+    monkeypatch.setattr(cuda_driver, "driver", lambda: cu)
+    return cu, lambda: cuda_driver.Bench(1, {"device": {"sm_count": 1}})
 
 
 def test_cuda_bench_partial_acquisition_preserves_primary(cuda_bench_driver):
@@ -1630,7 +1657,7 @@ def test_cuda_bench_close_attempts_every_release(cuda_bench_driver, body_failure
 
 
 def test_cuda_graph_partial_failure_and_cleanup(cuda_bench_driver):
-    from selkie.backends.cuda_cute.probe_driver import _control_graph
+    from selkie.backends.cuda_cute.cuda_driver import _control_graph
 
     cu, build = cuda_bench_driver
     bench = build()
@@ -1656,26 +1683,6 @@ def test_cuda_graph_partial_failure_and_cleanup(cuda_bench_driver):
         pytest.fail("unexpected graph")
     assert "end capture failed" in caught.value.__notes__[0]
     bench.close()
-
-
-def test_cuda_wipe_live_verification_rejects_skipped_byte(monkeypatch):
-    from types import SimpleNamespace
-    from selkie.backends.cuda_cute import probe_driver
-
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("requires a CUDA device")
-    original = torch.full((17,), 0x5A, device="cuda", dtype=torch.uint8)
-    cu = probe_driver.driver(wipe_only=True)
-    faulty = SimpleNamespace(
-        cuMemsetD8Async=lambda ptr, value, size, stream: cu.cuMemsetD8Async(ptr, value, size - 1, stream),
-        cuStreamSynchronize=cu.cuStreamSynchronize)
-    with monkeypatch.context() as patch:
-        patch.setattr(probe_driver, "driver", lambda *, wipe_only: faulty)
-        with pytest.raises(AssertionError, match="1 nonzero"):
-            probe_driver.wipe_cuda_buffers(original, torch.from_dlpack(original[:8]))
-    assert original[-1].item() == 0x5A
-    probe_driver.wipe_cuda_buffers(original)
 
 
 def test_turn2_review_p1_regressions(tmp_path):

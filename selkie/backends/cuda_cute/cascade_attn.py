@@ -14,7 +14,7 @@ import math
 from typing import TYPE_CHECKING
 
 from selkie.dsl import SharedPrefixAttnTile
-from .real_cuda import BF16_MMA
+from .kernel_utils import BF16_MMA
 
 if TYPE_CHECKING:
     from selkie.lower.prefix_tree import PrefixTreeControlIO, PrefixTreePlan

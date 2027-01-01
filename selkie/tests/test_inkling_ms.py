@@ -558,7 +558,7 @@ def _compare_batch(engine, active, width, *, poison=False):
                 for s in inactive:
                     assert (out.out_token[s], out.out_score[s], out.nonfinite[s]) == (-1, 0., 0)
                     assert ep.read_state(s) == before[s], (s, step)
-        assert ep.mlx_queue_crossings == 0
+        assert ep.external_queue_crossings == 0
 
 
 def _kv_rows(raw, capacity):
@@ -709,7 +709,7 @@ class TestApple10:
             assert _result(again, 2) == _result(first, 2)
             assert ep.read_state(2) == old[2]
             assert ep.positions[:4] == [3, 3, 1, 3]
-            assert ep.mlx_queue_crossings == ep.session.mlx_queue_crossings == 0
+            assert ep.external_queue_crossings == ep.session.external_queue_crossings == 0
             receipt = ep.close()
         assert receipt.verified_zero and receipt.residency_detached
         assert receipt.verify_zero_status == receipt.allocation_count == 0

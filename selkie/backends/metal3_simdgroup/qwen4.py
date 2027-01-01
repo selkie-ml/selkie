@@ -1,4 +1,4 @@
-"""Qwen4 decode primitives for numpy and mlx.core. All state updates are functional."""
+"""Qwen4 decode primitives for NumPy and Metal. All state updates are functional."""
 from math import isfinite, prod
 from operator import index
 import struct

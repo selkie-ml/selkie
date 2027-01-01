@@ -4,7 +4,7 @@ from selkie.algebra.fidelity import FidelityTier
 from selkie.dsl import AlgebraicExposurePolicy, ObservableContract
 from selkie.lower.algebraic_exposure import expose_algebraic_dead_work, masked_dw_avoided_input_bytes
 from selkie.lower.causal_slice import specialize_causal_slice
-from .real_cuda import BF16_MMA, compile_kernels, errors, paired, profile_call
+from .kernel_utils import BF16_MMA
 
 
 def masked_plan(batch=16, length=2048):
@@ -117,33 +117,3 @@ extern "C" __global__ void masked_dw(const unsigned short* x,const float* dy,flo
     dw<true>(x,dy,y,m,n,k,t);
 }
 """
-
-
-def benchmark(row, pool):
-    import torch
-    m, n, k, t = (row[x] for x in ("m", "n", "k", "length"))
-    if m % t or t % 32 or n % 16 or k % 16:
-        raise ValueError("expected complete masked tiles")
-    launch = compile_kernels(SOURCE, ("dense_dw", "masked_dw"))
-    x = torch.randn(m,k,device="cuda",dtype=torch.bfloat16)
-    dy = torch.randn(m,n,device="cuda").mul_(0.01)
-    dy.view(-1,t,n)[:,:t//2].zero_()
-    dense = torch.empty(n,k,device="cuda")
-    compact = torch.empty_like(dense)
-
-    def a():
-        launch("dense_dw", ((k+63)//64,(n+63)//64), 128, x,dy,dense,m,n,k,t)
-
-    def b():
-        launch("masked_dw", ((k+63)//64,(n+63)//64), 128, x,dy,compact,m,n,k,t)
-
-    samples, ams, bms = paired(a,b)
-    row.update(abba_ms=samples, dense_ms=ams, masked_ms=bms, speedup=ams/bms,
-               measured_flops=m*n*k, effective_tflops=2*m*n*k/bms/1e9,
-               achieved_tflops=m*n*k/bms/1e9)
-    ref = dy.T @ x.float()
-    row.update(errors(compact, ref), dense_error=errors(dense, ref))
-    row["nonfinite_count"] += row["dense_error"]["nonfinite_count"]
-    profile_call(row, lambda: (a(), b()))
-    if not all(torch.allclose(y, ref, atol=1e-4, rtol=1e-4) for y in (dense, compact)):
-        raise ValueError("FP32 dW parity failed")

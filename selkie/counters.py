@@ -934,7 +934,7 @@ class ResidualCalibrator:
     """Compare measurements against a fixed baseline, then fit a separate overlay."""
 
     def __init__(self, profile: TargetProfile, base_coeffs: CalibrationCoeffs | None = None, *,
-                 runtime: str = "mlx", reg_lambda: float = .05, huber_delta: float = .15,
+                 runtime: str = "auto", reg_lambda: float = .05, huber_delta: float = .15,
                  min_scale: float = .70, max_scale: float = 1.30):
         self.profile = profile
         self.base_coeffs = base_coeffs or CalibrationCoeffs(profile.key)

@@ -1,6 +1,5 @@
 """CPU-only CUDA certification contracts, with optional in-memory NVRTC checks."""
 import ctypes as ct
-from contextlib import nullcontext
 from dataclasses import replace
 import io
 import json
@@ -20,12 +19,12 @@ import pytest
 
 from selkie.backends.cuda_cute import (
     causal_slice_lower as causal,
-    cert_probe,
+    sku,
     counter_capture as capture,
     graph_runner as graph,
-    live_cert,
+    certification,
     nvcc_probe as nvcc,
-    probe_driver as probe,
+    cuda_driver as probe,
     stage_remote as stage,
 )
 from selkie.dsl import WorkWindow
@@ -34,9 +33,8 @@ from .test_cuda_cute import ARCHES, PDL_ARCHES, _check_cuda_source, _check_pdl, 
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CERT_MODULE = "selkie.backends.cuda_cute.live_cert"
-CACHE_VARS = ("TMPDIR", "TMP", "TEMP", "CUDA_CACHE_PATH", "TRITON_CACHE_DIR",
-              "TORCHINDUCTOR_CACHE_DIR", "TORCH_EXTENSIONS_DIR", "CUPTI_CACHE_DIR")
+CERT_MODULE = "selkie.backends.cuda_cute.certification"
+CACHE_VARS = ("TMPDIR", "TMP", "TEMP", "CUDA_CACHE_PATH", "CUPTI_CACHE_DIR")
 
 
 def test_ram_cache_private_tree_and_symlink_rejection(monkeypatch, tmp_path):
@@ -84,7 +82,6 @@ def test_cuda_subprocess_environment_overrides_disk_caches(monkeypatch):
     before = dict(os.environ)
     env = nvcc.ram_cuda_env(tmp)
     assert all(env[key] == str(tmp) for key in CACHE_VARS)
-    assert env["TORCHINDUCTOR_FX_GRAPH_CACHE"] == env["TORCHINDUCTOR_AUTOGRAD_CACHE"] == "0"
     assert env["PYTHONDONTWRITEBYTECODE"] == "1"
     assert dict(os.environ) == before
 
@@ -141,86 +138,6 @@ def test_device_arch_attributes_and_legacy_fallback(monkeypatch, mode):
     if mode != "missing":
         assert [call.args[1] for call in cuda.cuDeviceGetAttribute.call_args_list] == [75, 76]
     assert cuda.cuDeviceComputeCapability.call_count == int(mode != "attributes")
-
-
-class _Tensor:
-    """Dtype-only matrix stand-in. No device allocation or large CPU matrices."""
-    def __init__(self, dtype):
-        self.dtype = dtype
-
-    def to(self, dtype):
-        return _Tensor(dtype)
-
-    def float(self):
-        return self.to("float32")
-
-    def t(self):
-        return self
-
-    def contiguous(self):
-        return self
-
-    def __getitem__(self, index):
-        return self
-
-    def __sub__(self, other):
-        assert self.dtype == other.dtype == "float32"
-        return SimpleNamespace(abs=lambda: np.zeros(1))
-
-
-@pytest.mark.parametrize("sm,required_scale,required_dtype", [
-    ((8, 0), None, None), ((8, 9), (1,), "float16"), ((8, 9), (), "bfloat16"),
-    ((8, 9), (1,), "bfloat16"),
-])
-def test_precision_cliff_arch_skip_and_fp8_api_fallbacks(monkeypatch, sm, required_scale, required_dtype):
-    attempts = []
-
-    def scaled_mm(left, right, *, scale_a, scale_b, out_dtype):
-        assert left.dtype == right.dtype == "float8_e4m3fn"
-        assert scale_a.shape == scale_b.shape
-        attempts.append((scale_a.shape, out_dtype))
-        if scale_a.shape != required_scale:
-            raise RuntimeError("expected a one-element vector")
-        if out_dtype != required_dtype:
-            raise TypeError("unsupported output type")
-        value = _Tensor(out_dtype)
-        return (value, None) if required_scale else value
-
-    def samples(bench, calls, rows, output, refs):
-        for key, call in calls.items():
-            previous = len(attempts)
-            actual = call()
-            assert actual.dtype == refs[key].dtype
-            if rows[key]["dtype"] == "fp8":
-                assert actual.dtype == required_dtype
-                assert attempts[previous:] == [(required_scale, required_dtype)]
-            rows[key]["teraops_s"] = 5.0
-
-    def require(ok, message):
-        assert ok, message
-
-    dtypes = ("float32", "float16", "bfloat16", "int8", "int32", "float8_e4m3fn")
-    torch = SimpleNamespace(
-        **{name: name for name in dtypes}, cuda=SimpleNamespace(is_bf16_supported=lambda: True),
-        mm=lambda a, b: _Tensor(a.dtype), _int_mm=lambda a, b: _Tensor("int32"),
-        ones=Mock(side_effect=lambda shape, **kwargs: SimpleNamespace(shape=shape)),
-        _scaled_mm=Mock(side_effect=scaled_mm),
-    )
-    monkeypatch.setitem(sys.modules, "torch", torch)
-    monkeypatch.setattr(probe, "_matrix_input", lambda shape, kind: _Tensor("int8"))
-    monkeypatch.setattr(probe, "_matrix_samples", samples)
-    report = dict(device=dict(sm=sm), alu_f32=dict(tops=1.0))
-    bench = SimpleNamespace(unsupported={}, report=report, require=require)
-    rows = [row for row in probe._precision_cliff(bench)["rows"] if row["dtype"] == "fp8"]
-    assert len(rows) == 4
-    if sm == (8, 0):
-        assert all(not row["supported"] and row["skip_reason"] == "arch_unsupported" for row in rows)
-        torch._scaled_mm.assert_not_called()
-        torch.ones.assert_not_called()
-    else:
-        assert all(row["supported"] for row in rows)
-        assert attempts[0] == ((), "float16")
-        assert attempts[-1] == (required_scale, required_dtype)
 
 
 @pytest.mark.parametrize("failure", [subprocess.CalledProcessError(1, "nvidia-smi"), "malformed"])
@@ -408,12 +325,12 @@ def test_causal_nvrtc_without_device(nvrtc, arch):
 
 
 def test_cert_failure_still_writes_finite_receipt(tmp_path, monkeypatch):
-    from selkie.backends.cuda_cute import live_cert
+    from selkie.backends.cuda_cute import certification
 
-    monkeypatch.setattr(live_cert, "_hardware", lambda *args: dict(bad=float("inf")))
+    monkeypatch.setattr(certification, "_hardware", lambda *args: dict(bad=float("inf")))
     out = tmp_path / "summary.json"
     out.write_text("old")
-    assert live_cert.main(["--mode", "dry_run", "--out", str(out)]) == 1
+    assert certification.main(["--mode", "dry_run", "--out", str(out)]) == 1
     receipt = json.loads(out.read_text(), parse_constant=pytest.fail)
     assert receipt["verdict"] == receipt["sections"]["hardware_probe"]["verdict"] == "✗"
     assert receipt["sections"]["staging_audit"]["verdict"] == "✓"
@@ -530,7 +447,7 @@ CUDA_DIR = "selkie/backends/cuda_cute"
 SOURCES = (
     "selkie/tables/apple10_cpu_ane.json", "selkie/tables/apple9.json",
     "selkie/__init__.py", "selkie/lower/plan.py", "selkie/backends/__init__.py",
-    f"{CUDA_DIR}/live_cert.py", f"{CUDA_DIR}/probe.cu", f"{CUDA_DIR}/ops.cuh",
+    f"{CUDA_DIR}/certification.py", f"{CUDA_DIR}/probe.cu", f"{CUDA_DIR}/ops.cuh",
     *(f"selkie/tables/nvidia_{arch}.json" for arch in ARCHES),
 )
 DENIED_FILES = (
@@ -630,7 +547,6 @@ def test_remote_script_keeps_private_caches_and_cleans_only_the_stage():
     lines = script.splitlines()
     exports = dict(line.removeprefix("export ").split("=", 1) for line in lines if line.startswith("export "))
     assert exports["PYTHONDONTWRITEBYTECODE"] == "1"
-    assert exports["TORCHINDUCTOR_FX_GRAPH_CACHE"] == exports["TORCHINDUCTOR_AUTOGRAD_CACHE"] == "0"
     cache = Path("/dev/shm/.selkie_cache")
     assert Path(exports["SELKIE_CUDA_CACHE_ROOT"]) == cache
     private = shlex.split(next(line for line in lines if line.startswith("chmod 700 ")))[2:]
@@ -756,7 +672,7 @@ def test_live_causal_graph_bindings_with_mock_device(monkeypatch, fault):
 
     address = Mock(side_effect=lambda i: 0 if fault == "missing" else 100 + i)
     lib = SimpleNamespace(selkie_causal_kernel_address=address)
-    monkeypatch.setattr(live_cert, "compile_cuda_library", lambda *_: lib)
+    monkeypatch.setattr(certification, "compile_cuda_library", lambda *_: lib)
     monkeypatch.setattr(graph, "compile_cuda_library", lambda *_: MagicMock())
     monkeypatch.setattr(probe, "cuda_available", lambda: True)
     calls = []
@@ -796,10 +712,10 @@ def test_live_causal_graph_bindings_with_mock_device(monkeypatch, fault):
     monkeypatch.setattr(graph.LiveCudaGraphDriver, "wipe_and_verify", wipe)
     if fault:
         with pytest.raises(RuntimeError, match="missing kernel|wrong device bytes|wipe failure"):
-            live_cert._causal("sm90", True)
+            certification._causal("sm90", True)
         assert calls.count("wipe") == int(fault != "missing")
     else:
-        rows = live_cert._causal("sm90", True)["targets"]["sm90"]
+        rows = certification._causal("sm90", True)["targets"]["sm90"]
         assert all(r["wipe_passed"] for r in rows.values())
         assert calls.count("launch") == calls.count("add_bound_kernel") == calls.count("wipe") == 3
     assert not memory
@@ -831,26 +747,10 @@ def test_malformed_explicit_metadata_never_uses_manifest(bad, where):
         capture.parse_cupti_records([row], manifest={"proj": METADATA})
 
 
-@pytest.mark.parametrize("message", [
-    "illegal memory access sm89", "illegal instruction not supported", "device-side assert sm90",
-    "out of memory for scale tensor", "unspecified launch failure", "misaligned address",
-    "CUDA driver error sm_89", "CUBLAS_STATUS_INVALID_VALUE", "scaled_mm failed", "Ada", "Hopper",
-])
-def test_fp8_runtime_errors_are_never_capability_skips(message):
-    error = RuntimeError(message)
-    assert not probe._unsupported_precision(error)
-    torch = SimpleNamespace(ones=Mock(), float32=1, float16=2, bfloat16=3,
-                            _scaled_mm=Mock(side_effect=error))
-    with pytest.raises(RuntimeError) as caught:
-        probe._make_fp8_op(torch)(1, 2)
-    assert caught.value is error
-    assert torch._scaled_mm.call_count == 1
-
-
 def test_fp8_all_skipped_fails_on_ada():
     rows = [dict(dtype="fp8", supported=False, m=16, n=16, k=32, reason="not supported")]
     with pytest.raises(RuntimeError, match="fp8_unavailable"):
-        cert_probe._fp8_summary(dict(device=dict(sm=[8, 9]), precision_cliff=dict(rows=rows)))
+        sku._fp8_summary(dict(device=dict(sm=[8, 9]), precision_cliff=dict(rows=rows)))
 
 
 @pytest.mark.parametrize("dest", ["/dev/shm/other", "/dev/shm/selkie_cuda_", "/dev/shm/.selkie_cache",
@@ -905,26 +805,26 @@ def test_local_atomic_extraction_refuses_unmarked_stages_and_manifest_drift(sour
 
 
 def test_live_receipts_require_tmpfs_before_hardware_or_writes(tmp_path, monkeypatch):
-    assert live_cert._receipt_path(None, False) == Path("summary.json")
-    monkeypatch.setattr(live_cert, "_hardware", Mock(side_effect=AssertionError("unexpected hardware")))
+    assert certification._receipt_path(None, False) == Path("summary.json")
+    monkeypatch.setattr(certification, "_hardware", Mock(side_effect=AssertionError("unexpected hardware")))
     with pytest.raises(ValueError):
-        live_cert.main(["--mode", "live", "--out", str(tmp_path / "nested/file")])
+        certification.main(["--mode", "live", "--out", str(tmp_path / "nested/file")])
     assert not (tmp_path / "nested").exists()
     with tempfile.TemporaryDirectory(dir="/dev/shm") as directory:
         root = Path(directory)
         monkeypatch.setenv("SELKIE_CUDA_CACHE_ROOT", directory)
-        out = live_cert._receipt_path(None, True)
+        out = certification._receipt_path(None, True)
         assert out == root / "receipts/summary.json"
-        live_cert._write(out, {"mode": "live"})
+        certification._write(out, {"mode": "live"})
         assert json.loads(out.read_text()) == {"mode": "live"}
         (root / "link").symlink_to(out.parent)
         (root / "file").symlink_to(out)
         for path in (root / "link/log.json", root / "file", root / "../x"):
             with pytest.raises(ValueError):
-                live_cert._receipt_path(path, True)
+                certification._receipt_path(path, True)
         monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "device ext4 123")
         with pytest.raises(ValueError, match="tmpfs"):
-            live_cert._write(root / "nested/file", {"mode": "live"})
+            certification._write(root / "nested/file", {"mode": "live"})
         assert not (root / "nested").exists()
 
 
@@ -937,83 +837,15 @@ def test_native_vram_baseline(monkeypatch, delta):
 
     readings = iter([8192, 8192 - delta])
     query = Mock(side_effect=info)
-    monkeypatch.setattr(live_cert.ct, "CDLL", lambda *_: SimpleNamespace(cuMemGetInfo_v2=query))
-    cuda = SimpleNamespace(synchronize=Mock(), memory_allocated=lambda: 1024)
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    monkeypatch.setattr(certification.ct, "CDLL", lambda *_: SimpleNamespace(cuMemGetInfo_v2=query))
     driver = graph.MockCudaGraphDriver()
     driver.indices = {}
-    monkeypatch.setattr(live_cert, "LiveCudaGraphDriver", lambda arch: driver)
-    result = live_cert._capture(live_cert._wipe, "sm89", True)
+    monkeypatch.setattr(certification, "LiveCudaGraphDriver", lambda arch: driver)
+    result = certification._capture(certification._wipe, "sm89", True)
     assert result["scope"] == "graph_episodes_and_vram_delta", result
-    assert result["native_vram_delta_bytes"] == delta and result["torch_memory_delta_bytes"] == 0
+    assert result["native_vram_delta_bytes"] == delta
     assert query.call_count == 2
     assert result["verdict"] == ("✗" if delta else "✓")
-
-
-@pytest.mark.parametrize("path", ["fast", "scaled"])
-def test_precision_probe_failure_wipes_storage_and_synchronizes(monkeypatch, path):
-    # Model dispatch outputs, including an alias and an allocation made just
-    # before a failure. The registry must retain both distinct storages.
-    modes = []
-
-    class Mode:
-        def __enter__(self):
-            modes.append(self)
-
-        def __exit__(self, *args):
-            modes.pop()
-
-    class Tensor:
-        is_cuda = True
-
-        def __init__(self, ptr):
-            self.ptr = ptr
-
-        def untyped_storage(self):
-            return SimpleNamespace(data_ptr=lambda: self.ptr)
-
-        def to(self, dtype):
-            return allocate(2)
-
-        def t(self):
-            return self
-
-    def leaves(obj):
-        if isinstance(obj, (list, tuple)):
-            return [item for child in obj for item in leaves(child)]
-        return [obj]
-
-    def allocate(ptr):
-        return modes[-1].__torch_dispatch__(lambda: Tensor(ptr), ())
-
-    def fail(*args, **kwargs):
-        allocate(2)
-        raise RuntimeError("illegal memory access")
-
-    cuda = SimpleNamespace(Stream=Mock(), stream=Mock(return_value=nullcontext()), manual_seed=Mock(),
-                           synchronize=Mock())
-    torch = SimpleNamespace(Tensor=Tensor, inference_mode=nullcontext, float8_e4m3fn=8,
-                            float16=16, bfloat16=17, float32=32, _scaled_mm=fail,
-                            ones=lambda *a, **kw: allocate(1), cuda=cuda, autocast=lambda *a, **kw: nullcontext(),
-                            random=SimpleNamespace(fork_rng=lambda **kw: nullcontext()))
-    monkeypatch.setitem(sys.modules, "torch", torch)
-    monkeypatch.setitem(sys.modules, "torch.utils._python_dispatch", SimpleNamespace(TorchDispatchMode=Mode))
-    monkeypatch.setitem(sys.modules, "torch.utils._pytree", SimpleNamespace(tree_leaves=leaves))
-    wipe = Mock()
-    monkeypatch.setattr(probe, "wipe_cuda_buffers", wipe)
-    monkeypatch.setattr(probe, "_toolchain", lambda _: (0, ("nvcc", "sm89", (12, 4), "output")))
-    monkeypatch.setattr(probe, "_identity", lambda *_: {})
-    monkeypatch.setattr(probe, "Bench", Mock())
-    monkeypatch.setattr(probe, "compile_cuda", lambda *_: ())
-    monkeypatch.setattr(probe, "alu_probe", lambda *_: allocate(1))
-    monkeypatch.setattr(probe, "_precision_cliff", fail)
-    with pytest.raises(RuntimeError, match="illegal memory"):
-        if path == "fast":
-            cert_probe._fast_precision("sm89")
-        else:
-            cert_probe._scaled_mm_check(dict(device=dict(sm=[8, 9])))
-    assert sorted(x.ptr for x in wipe.call_args.args) == [1, 2]
-    cuda.synchronize.assert_called_once_with()
 
 
 def test_counter_capture_preserves_device_id_in_extra_vendor_metrics():

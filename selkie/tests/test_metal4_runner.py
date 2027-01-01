@@ -3,7 +3,7 @@ from collections import Counter
 from dataclasses import replace
 import platform
 import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -500,7 +500,7 @@ def test_binding_and_ticket_guards_and_cleanup():
         assert receipt is session.last_receipt and ext.waits == 0
         assert receipt.ticket == ticket and receipt.gpu_ms == 1.25 and receipt.agx_gpu_ms == 1.5
         assert receipt.cpu_encode_us == 7.25 and receipt.wall_ms >= 0 and receipt.allocator_bytes == 2048
-        assert receipt.mlx_queue_crossings == 0 and session.read_slot_bytes(3) == bytes(128)
+        assert receipt.external_queue_crossings == 0 and session.read_slot_bytes(3) == bytes(128)
         later = [session.submit(1, make_rcb(pos=i).pack(), sync=False, profile=True) for i in range(5)]
         assert [t.ring_slot for t in later] == [1, 2, 0, 1, 2]
         with pytest.raises(RuntimeError, match="wait"):
@@ -528,15 +528,8 @@ def test_binding_and_ticket_guards_and_cleanup():
     assert ext.closes == 2
 
 
-def test_single_mlx_fence_and_duck_exports(monkeypatch):
+def test_dlpack_exports():
     events = []
-    mx = ModuleType("mlx.core")
-    mx.eval = lambda *args: events.append(("eval", args))
-    mx.synchronize = lambda: events.append("sync")
-    mlx = ModuleType("mlx")
-    mlx.core = mx
-    monkeypatch.setitem(sys.modules, "mlx", mlx)
-    monkeypatch.setitem(sys.modules, "mlx.core", mx)
 
     class Array:
         def __init__(self, n):
@@ -548,19 +541,16 @@ def test_single_mlx_fence_and_duck_exports(monkeypatch):
             events.append(self)
             return self.cap
 
-    class MlxArray(Array):
-        __module__ = "mlx.core"
-
-    weights, slab, scratch, out = MlxArray(32), MlxArray(128), Array(32), Array(32)
+    weights, slab, scratch, out = Array(32), Array(128), Array(32), Array(32)
     runner = Metal4Runner(ext=_Metal())
     compiled = runner.compile_buckets((_small(),))
     bindings = EpisodeBindings(((2, weights), (3, slab), (4, scratch), (1, ("dlpack", out.cap, out))))
     with runner.open_episode(compiled, bindings) as session:
         for _ in range(4):
             session.submit(1, make_rcb())
-        assert session.mlx_queue_crossings == 0
+        assert session.external_queue_crossings == 0
         assert bytes(out.data) == bytes(weights.data)
-    assert events == [("eval", (weights, slab)), "sync", weights, slab, scratch]
+    assert events == [weights, slab, scratch]
     assert not any(out.data + slab.data + scratch.data) and all(weights.data)
 
 
@@ -930,7 +920,7 @@ def test_round_parity_and_inactive_poison(ext, plans, mode):
                     expected = reference_synthetic_round(rcb, weights)
                     np.testing.assert_array_equal(actual.view("<u4"), expected.view("<u4"))
                     assert ep.read_slot_bytes(slab) == bytes(slab_bytes)
-            assert ep.mlx_queue_crossings == 0 and ep.stats()["next_ticket"] == 24
+            assert ep.external_queue_crossings == 0 and ep.stats()["next_ticket"] == 24
         wipe = ep.wipe_receipt
         assert wipe.verified_zero and wipe.residency_detached and not wipe.quarantine_triggered
         assert wipe.allocation_count == wipe.verify_zero_status == 0

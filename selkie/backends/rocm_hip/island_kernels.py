@@ -183,8 +183,9 @@ def probe_hip_available() -> bool:
     import ctypes as ct
 
     try:
-        runtime = ct.CDLL("libamdhip64.so")
+        driver = ct.CDLL("libamdhip64.so")
         count = ct.c_int()
-        return runtime.hipGetDeviceCount(ct.byref(count)) == 0 and count.value > 0
-    except (OSError, AttributeError):
+        driver.hipGetDeviceCount.argtypes = [ct.POINTER(ct.c_int)]
+        return driver.hipGetDeviceCount(ct.byref(count)) == 0 and count.value > 0
+    except (OSError, RuntimeError, AttributeError, ct.ArgumentError):
         return False

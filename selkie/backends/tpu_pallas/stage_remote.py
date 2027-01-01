@@ -222,8 +222,6 @@ export TPU_LOG_DIR=disabled
 export JAX_COMPILATION_CACHE_DIR=/dev/shm/.selkie_cache/jax
 export XLA_CACHE_DIR=/dev/shm/.selkie_cache/xla
 export TMPDIR=/dev/shm/.selkie_cache/tmp
-export TORCHINDUCTOR_FX_GRAPH_CACHE=0
-export TORCHINDUCTOR_AUTOGRAD_CACHE=0
 if [[ -n "${XLA_FLAGS:-}" ]]; then
     python3 -B ../ram_paths.py
 fi

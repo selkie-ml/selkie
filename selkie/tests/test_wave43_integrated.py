@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from selkie.backends.cuda_cute import real_decode, repack_q4 as cuda
+from selkie.backends.cuda_cute import decode_helpers, repack_q4 as cuda
 from selkie.backends.metal4.repack_q4 import alias_apple_q4
 from selkie.backends.rocm_hip.repack_q4 import repack_gfx942_mfma16
 from selkie.backends.tpu_pallas.kernels.repack_q4 import repack_q4_tpu_numpy
@@ -152,7 +152,7 @@ def _flow(root):
         assert bitwise_equal_f32(decode_weights(atom.codec, *logical), unpack_q4_g64(*src))
     linear = SimpleNamespace(op=SimpleNamespace(value="Linear"), attrs={"codec": "q4_g64"}, weights=("w",))
     weights = {"w": src}
-    real_decode._prepare_q4(SimpleNamespace(ops=[linear]), weights, 1, (8, 9))
+    decode_helpers._prepare_q4(SimpleNamespace(ops=[linear]), weights, 1, (8, 9))
     assert b"".join(weights["w"]) == b"".join(arena["sm89_lop3_col4"].values())
     arena.seal()
     assert all(not plane.flags.writeable for name in atoms for plane in arena[name].values())
