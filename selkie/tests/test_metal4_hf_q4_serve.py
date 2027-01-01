@@ -4,6 +4,7 @@ import json
 import math
 import re
 import struct
+import sys
 from dataclasses import asdict, replace
 from threading import Event
 from types import SimpleNamespace
@@ -14,7 +15,6 @@ import pytest
 
 from selkie import numpy_ref
 from selkie.backends.metal4 import build_ext, qwen4_plan, serve_adapter
-from selkie.backends.metal_common import optional_sdk
 from selkie.backends.metal4.hf_q4_engine import HFQ4Metal4Engine, load_hf_q4_weights
 from selkie.backends.metal4.hf_q4_kernels import (
     _Program, _RESIDUAL_ROW,
@@ -1086,7 +1086,6 @@ def serve(monkeypatch):
     monkeypatch.setattr(serve_adapter, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(serve_adapter, "platform", SimpleNamespace(
         machine=lambda: "arm64", system=lambda: "Darwin", mac_ver=lambda: ("26.0", (), "")))
-    monkeypatch.setattr(optional_sdk, "require_mlx", Mock(side_effect=ImportError("mlx")))
     tokenizer = SimpleNamespace(vocab_size=128, eos_token_ids=(127,))
 
     def create(path, ext, quant="auto"):
@@ -1133,11 +1132,15 @@ def test_serve_cancel_during_prefill(tmp_path, serve, cancel_after):
     engine.close()
 
 
-def test_serve_qwen4(tmp_path, serve, monkeypatch):
+@pytest.mark.parametrize("blocked", [False, True])
+def test_serve_qwen4(tmp_path, serve, monkeypatch, blocked):
     (tmp_path / "config.json").write_text('{"text_config":{"model_type":"qwen4_moe"}}')
     (tmp_path / "model.safetensors.index.json").write_text("{}")
-    monkeypatch.setattr(serve_adapter.importlib.util, "find_spec", lambda name: object())
-    monkeypatch.setattr(optional_sdk, "require_mlx", Mock(return_value=SimpleNamespace()))
+    for name in ("mlx", "mlx.core", "torch"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    if blocked:
+        monkeypatch.setitem(sys.modules, "mlx", None)
+        monkeypatch.setitem(sys.modules, "mlx.core", None)
     load = Mock(return_value=SimpleNamespace(config=SimpleNamespace(vocab=128)))
     native = Mock()
     monkeypatch.setattr(qwen4_plan, "load_qwen4_native_weights", load)
@@ -1147,6 +1150,11 @@ def test_serve_qwen4(tmp_path, serve, monkeypatch):
     load.assert_called_once_with(tmp_path, ext=ext, codec="q4_g64")
     native.assert_called_once_with(load.return_value, ext=ext)
     engine.close()
+    if blocked:
+        assert sys.modules["mlx"] is sys.modules["mlx.core"] is None
+    else:
+        assert "mlx" not in sys.modules
+    assert "torch" not in sys.modules
 
 
 def test_serve_errors(tmp_path, serve):

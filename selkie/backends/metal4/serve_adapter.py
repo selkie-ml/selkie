@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import platform
 import sys
 from pathlib import Path
@@ -127,15 +126,11 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
         if not hf_q4:
             limit = min(limit, config.get("max_len", 4096))
         checks.model_len(max_model_len, limit)
-    install = "Run `uv pip install 'selkie-ml[metal]'`."
     if not hf_q4:
         index = directory / "model.safetensors.index.json"
         if not index.is_file():
             raise checks.error(f"cannot find {index}", index.name,
                                "Restore the Qwen4 safetensors index and all matching text shards.")
-        with checks.require("cannot find MLX", "mlx", install):
-            if importlib.util.find_spec("mlx") is None:
-                raise ModuleNotFoundError("Missing mlx")
     with checks.require("extension unavailable", "a working Metal 4 device and native extension",
                         "Use macOS 26+ with Metal 4 and run `xcode-select --install`. "
                         "For shader version errors, run `export SELKIE_METAL_LANG_VERSION=4.0` and retry."):
@@ -159,11 +154,6 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
             native = HFQ4Metal4Engine(weights, ext=ext, max_batch=1, max_seq_len=max_model_len)
             return _HFQ4MetalEngine(tokenizer, model_path, native, quant=codec,
                                     max_model_len=max_model_len, served_model_name=served_model_name)
-    # The weight reader otherwise treats a broken MLX install as a NumPy fallback.
-    with checks.require("cannot load MLX", "mlx.core", install):
-        from ..metal_common.optional_sdk import require_mlx
-
-        require_mlx()
     with checks.require(f"cannot load Qwen4 weights from {directory}",
                         "model.safetensors.index.json and matching safetensors shards",
                         "Check that all Qwen4 text shards listed in the index are present and intact."):

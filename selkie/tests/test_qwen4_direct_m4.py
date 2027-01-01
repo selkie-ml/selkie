@@ -1,6 +1,7 @@
 """Native Qwen4 plan, checkpoint and optional Apple10 execution tests."""
 from dataclasses import replace
 import platform
+import subprocess
 import sys
 
 import numpy as np
@@ -76,10 +77,9 @@ def tiny(request):
     return c, arrays, weights
 
 
-def test_checkpoint_packing_and_aliases(tiny, tmp_path, monkeypatch):
+def test_checkpoint_packing_and_aliases(tiny, tmp_path):
     c, arrays, original = tiny
     _write_checkpoint(tmp_path, c, arrays)
-    monkeypatch.setitem(sys.modules, "mlx.core", None)
     alloc = _Allocator()
     disk = native.load_qwen4_native_weights(tmp_path, codec=c.codec, ext=alloc)
     packed = native.pack_qwen4_native_weights(original, ext=alloc)
@@ -115,7 +115,7 @@ def test_checkpoint_packing_and_aliases(tiny, tmp_path, monkeypatch):
         assert shorter.bindings[slot][1] is buffer
 
 
-def test_production_copy_guards(tiny, tmp_path, monkeypatch):
+def test_production_copy_guards(tiny, tmp_path):
     _, _, weights = tiny
     alloc = _Allocator()
     full = Qwen4Config()
@@ -123,12 +123,87 @@ def test_production_copy_guards(tiny, tmp_path, monkeypatch):
     oversized = replace(weights, config=full, layer_types=kinds)
     with pytest.raises(ValueError, match="NumPy"):
         native.pack_qwen4_native_weights(oversized, ext=alloc, allow_large_copy=True)
-    monkeypatch.setitem(sys.modules, "mlx.core", None)
     (tmp_path/"config.json").write_text("{}")
     (tmp_path/"model.safetensors.index.json").write_text('{"weight_map": {}}')
     with pytest.raises(ValueError, match="NumPy"):
+        native.load_qwen4_native_weights(tmp_path, ext=object())
+    # Both streaming and explicit offline opt-in reach index validation.
+    with pytest.raises(ValueError, match="missing Qwen4 tensor"):
         native.load_qwen4_native_weights(tmp_path, ext=alloc)
+    with pytest.raises(ValueError, match="missing Qwen4 tensor"):
+        native.load_qwen4_native_weights(tmp_path, ext=object(), allow_numpy_fallback=True)
     assert alloc.sizes == []
+
+
+def test_streaming_uploads(tiny, tmp_path, monkeypatch):
+    c, arrays, _ = tiny
+    index = _write_checkpoint(tmp_path, c, arrays)
+    assert index["l0.a.weight"] != index["l0.b.weight"]
+    for name in ("mlx", "mlx.core", "torch"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    events = []
+    encode, seal = native._encode_tensor, _Buffer.seal
+
+    def record_encode(c, name, value, xp, quantize_lm_head):
+        assert xp is np
+        events.append(name)
+        return encode(c, name, value, xp, quantize_lm_head)
+
+    def record_seal(buf):
+        seal(buf)
+        events.append(buf)
+
+    monkeypatch.setattr(native, "_encode_tensor", record_encode)
+    monkeypatch.setattr(_Buffer, "seal", record_seal)
+    weights = native.load_qwen4_native_weights(tmp_path, ext=_Allocator(), codec=c.codec)
+    assert "mlx" not in sys.modules and "torch" not in sys.modules
+    # Each completed binding must be sealed before encoding the next tensor.
+    for key, members in (("l0.A_log", ("l0.A_log",)),
+                         ("l0.ab", ("l0.a.weight", "l0.b.weight")),
+                         ("l0.qkvz", ("l0.qkv.weight", "l0.z.weight"))):
+        *pending, last = sorted(events.index(name) for name in members)
+        for pos in pending:
+            assert isinstance(events[pos + 1], str)
+        value = weights.target[key]
+        for i, buf in enumerate(value if isinstance(value, tuple) else (value,), 1):
+            assert events[last + i] is buf
+
+
+def test_native_checkpoint_without_frameworks(tmp_path):
+    c = Qwen4Config.tiny()
+    _write_checkpoint(tmp_path, c, _tensors(c))
+    subprocess.run([sys.executable, "-B", "-c", """
+import sys
+
+class Block:
+    attempts = []
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.partition(".")[0] in ("mlx", "torch"):
+            self.attempts.append(fullname)
+            raise ModuleNotFoundError(fullname)
+
+sys.meta_path.insert(0, Block())
+assert "mlx" not in sys.modules and "torch" not in sys.modules
+from selkie.backends.metal4 import qwen4_plan, serve_adapter
+
+class Buffer(bytearray):
+    def seal(self):
+        self.sealed = True
+
+class Ext:
+    alloc_weight_buffer = Buffer
+
+ext = Ext()
+for codec in ("bf16", "q4_g64"):
+    weights = qwen4_plan.load_qwen4_native_weights(sys.argv[1], ext=ext, codec=codec)
+    assert weights.target["embed_tokens"].sealed
+    assert bool(weights.stats.quantized_bytes) == (codec == "q4_g64")
+    assert qwen4_plan.Qwen4NativeMetal4Engine(weights, ext=ext).weights is weights
+    offline = qwen4_plan.load_qwen4_native_weights(sys.argv[1], ext=object(), codec=codec)
+    assert qwen4_plan.pack_qwen4_native_weights(offline, ext=ext) == weights
+    assert not Block.attempts, Block.attempts
+    assert "mlx" not in sys.modules and "torch" not in sys.modules
+""", str(tmp_path)], check=True, timeout=60)
 
 
 def _check_bundle(b, weights=None):
