@@ -21,7 +21,6 @@ from ...lower.execution_plan import (
     build_execution_plan, make_rcb,
 )
 from ...models.qwen4 import Qwen4Config
-from ..metal_common.optional_sdk import checkpoint_backend
 from . import qwen4_kernels as kernels
 from .runner import Metal4Runner
 
@@ -179,21 +178,30 @@ def _fusion_groups(kinds):
             yield p + "qkv_idx", ("q_gate_proj", "k_proj", "v_proj", "index_qk")
 
 
-def _fuse_projections(dest, kinds, xp=None):
-    """Use the same row order for shape inference, dense data and all three Q4 arrays."""
+def _projection_groups(kinds):
     for key, names in _fusion_groups(kinds):
-        if key in dest:
-            continue
         prefix = key.partition(".")[0] + "."
-        rows = [dest.pop(prefix + name + ".weight") for name in names]
-        if xp is None:
-            dest[key] = (sum(s[0] for s in rows), rows[0][1])
-        elif isinstance(rows[0], tuple):
-            dest[key] = tuple(xp.concatenate(parts, axis=0) for parts in zip(*rows, strict=True))
-        else:
-            dest[key] = xp.concatenate(rows, axis=0)
-        if xp is not None and xp is not np:
-            xp.eval(*(dest[key] if isinstance(dest[key], tuple) else (dest[key],)))
+        yield key, tuple(prefix + name + ".weight" for name in names)
+
+
+def _fuse_projection(dest, names, xp):
+    """Use the same row order for shape inference, dense data and all three Q4 arrays."""
+    rows = [dest.pop(name) for name in names]
+    if xp is None:
+        return (sum(s[0] for s in rows), rows[0][1])
+    if isinstance(rows[0], tuple):
+        fused = tuple(xp.concatenate(parts, axis=0) for parts in zip(*rows, strict=True))
+    else:
+        fused = xp.concatenate(rows, axis=0)
+    if xp is not np:
+        xp.eval(*(fused if isinstance(fused, tuple) else (fused,)))
+    return fused
+
+
+def _fuse_projections(dest, kinds, xp=None):
+    for key, names in _projection_groups(kinds):
+        if key not in dest:
+            dest[key] = _fuse_projection(dest, names, xp)
 
 
 def native_shapes(c, layer_types, ple_layer_idx):
@@ -288,6 +296,8 @@ def _weight_allocator(ext):
 
 
 def _upload(value, alloc):
+    if isinstance(value, tuple):
+        return tuple(_upload(a, alloc) for a in value)
     if alloc is None or not isinstance(value, np.ndarray):
         return value
     buf = alloc(value.nbytes)
@@ -303,8 +313,7 @@ def _upload_projections(target, draft, alloc):
     if alloc is not None:
         for group in (target, draft):
             for key, value in group.items():
-                group[key] = (tuple(_upload(a, alloc) for a in value) if isinstance(value, tuple)
-                              else _upload(value, alloc))
+                group[key] = _upload(value, alloc)
 
 
 def _check_numpy_size(size, allow_numpy_fallback):
@@ -472,7 +481,7 @@ def _select_shards(directory, index, shapes, kinds):
     return files, excluded
 
 
-def _read_weight_shard(path, entries, shapes, dest, c, xp, quantize_lm_head):
+def _read_weight_shard(path, entries, shapes, dest, c, quantize_lm_head, groups, alloc):
     """Read selected text weight ranges only."""
     _flags(quantize_lm_head=quantize_lm_head)
     dtypes = {"BF16": "<u2", "F16": "<f2", "F32": "<f4", "F64": "<f8",
@@ -507,8 +516,17 @@ def _read_weight_shard(path, entries, shapes, dest, c, xp, quantize_lm_head):
                 raise ValueError(f"expected floating-point weights for {key}")
             stream.seek(base + start)
             value = np.fromfile(stream, dtype, prod(shape)).reshape(expected)
-            dest[side][name] = _encode_tensor(c, name, value, xp, quantize_lm_head)
+            weights = dest[side]
+            weights[name] = _encode_tensor(c, name, value, np, quantize_lm_head)
             del value
+            # Keep incomplete groups across shards, in each model's own dictionary.
+            if group := groups[side].get(name):
+                name, members = group
+                if not all(member in weights for member in members):
+                    continue
+                weights[name] = _fuse_projection(weights, members, np)
+            if alloc is not None:
+                weights[name] = _upload(weights[name], alloc)
 
 
 def load_qwen4_native_weights(model_dir, *, ext=None, codec="q4_g64", quantize_lm_head=True,
@@ -521,28 +539,20 @@ def load_qwen4_native_weights(model_dir, *, ext=None, codec="q4_g64", quantize_l
     index = json.loads((directory / "model.safetensors.index.json").read_text())["weight_map"]
     c, kinds, ple = _weight_config(raw, codec, layer_types, ple_layer_idx)
     shapes = _source_shapes(c, kinds, ple)
-    xp = checkpoint_backend()
-    if xp is np:
+    alloc = _weight_allocator(ext)
+    if alloc is None:
         has_draft = any(key.removeprefix("model.").removeprefix("language_model.").startswith("mtp.")
                         for key in index)
         _guard_numpy(c, shapes if has_draft else shapes[:1], quantize_lm_head, allow_numpy_fallback)
     files, excluded = _select_shards(directory, index, shapes, kinds)
-    alloc = _weight_allocator(ext)
+    groups = tuple(
+        {name: (key, members) for key, members in _projection_groups(layout) for name in members}
+        for layout in (kinds, ("full_attention",))
+    )
     target, draft = {}, {}
     for path, entries in files.items():
-        _read_weight_shard(path, entries, shapes, (target, draft), c, xp, quantize_lm_head)
+        _read_weight_shard(path, entries, shapes, (target, draft), c, quantize_lm_head, groups, alloc)
         gc.collect()
-        if xp is not np:
-            xp.clear_cache()
-    _fuse_projections(target, kinds, xp)
-    if draft:
-        _fuse_projections(draft, ("full_attention",), xp)
-    if xp is not np:
-        xp.synchronize()
-        gc.collect()
-        xp.clear_cache()
-    else:
-        _upload_projections(target, draft, alloc)
     return _finish_weights(c, kinds, ple, target, draft, None, len(files),
                            sum(map(len, files.values())), excluded)
 
