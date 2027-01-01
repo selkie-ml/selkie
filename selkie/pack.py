@@ -8,7 +8,7 @@ import numpy as np
 
 from .contracts import require
 from .ir import block_scale_dtype
-from .numeric import bf16_fence_np
+from .numeric import _q4_float
 from .numpy_ref import (
     pack_nvfp4_down_aligned, pack_nvfp4_interleaved_gu, unpack_nvfp4_down_aligned,
     unpack_nvfp4_interleaved_gu,
@@ -235,6 +235,7 @@ def _quantize(groups, scale_dtype):
     high = groups.max(-1)
     with np.errstate(over="ignore"):
         if scale_dtype == np.uint16:
+            from .numeric import bf16_fence_np
             scale = bf16_fence_np((high - low) / 15)
             bias = bf16_fence_np(low)
             scale[(scale == 0) & (high > low)] = np.float32(2.**-133)
@@ -340,17 +341,14 @@ def pack_q4_g64(w: np.ndarray, *, scale_dtype=np.float16) -> tuple[np.ndarray, n
     return words.reshape(*w.shape[:-1], w.shape[-1] // 8), scales.reshape(shape), biases.reshape(shape)
 
 
-def _q4_float(a):
-    if a.dtype == np.uint16:
-        return (a.astype(np.uint32) << 16).view(np.float32)
-    return a.astype(np.float32, copy=False)
-
-
 def unpack_q4_g64(words, scales, biases=None) -> np.ndarray:
     """Decode either affine Q4 or the original unsigned scale-only format."""
+    # Standalone archives extract this function without the module header.
+    from .numeric import _q4_float
+
     require(words.ndim and words.dtype == np.uint32 and words.shape[-1] % 8 == 0
             and scales.shape == (*words.shape[:-1], words.shape[-1] // 8)
-            and scales.dtype in (np.float16, np.float32, np.uint16)
+            and scales.dtype.type in (np.float16, np.float32, np.uint16)
             and (biases is None or biases.shape == scales.shape and biases.dtype == scales.dtype),
             "invalid Q4 layout")
     codes = ((words[..., None] >> _SHIFTS) & 15).reshape(*scales.shape, 64)
@@ -362,7 +360,7 @@ def unpack_q4_g64(words, scales, biases=None) -> np.ndarray:
 
 def _check_q4(words, scales, biases=None):
     """Prove finiteness everywhere and sample the inverse without expanding a layer."""
-    if scales.dtype == np.uint16 or scales.size > 65536:
+    if scales.dtype.type == np.uint16 or scales.size > 65536:
         for start in range(0, scales.size, 65536):
             sl = slice(start, start + 65536)
             _check_q4(words.reshape(-1, 8)[sl], _q4_float(scales.ravel()[sl]),

@@ -1,12 +1,13 @@
 """Independent array comparisons and repeatability contracts."""
 from __future__ import annotations
 
-from math import inf, sqrt
+from itertools import permutations
+from math import fsum, inf, sqrt
 
 import numpy as np
 
-from selkie.algebra.fidelity import chain_error_bound, dot_error_bound, gamma_rational
-from selkie.numeric import bf16_fence_np
+from selkie.algebra.fidelity import gamma_rational
+from selkie.numeric import BF16, IEEE_F16, IEEE_F32, bf16_fence_np, exact_fraction, project_env
 from selkie.numcheck.types import AtomicPolicy, CheckRecord
 
 BPB_PER_NAT = 0.37270415
@@ -25,16 +26,33 @@ def kl_metrics(cand_logits, ref_logits, *, axis=-1) -> dict:
     if not a.size or not (np.isfinite(a).all() and np.isfinite(b).all()):
         return dict(kl_nats=inf, kl_bpb=inf, kl_mbpb=inf, tv=inf, max_abs=inf)
 
-    def log_probs(x):
-        z = x - x.max(axis=axis, keepdims=True)
-        return z - np.log(np.exp(z).sum(axis=axis, keepdims=True))
+    def log_probs(z):
+        # Remove one unit term before summing, preserving tiny tail mass.
+        tails = np.exp(z)
+        np.put_along_axis(tails, z.argmax(axis=axis, keepdims=True), 0., axis=axis)
+        return z - np.log1p(tails.sum(axis=axis, keepdims=True))
 
     a, b = a.astype(np.float64), b.astype(np.float64)
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        log_q, log_p = log_probs(a), log_probs(b)
+        da = a - a.max(axis=axis, keepdims=True)
+        db = b - b.max(axis=axis, keepdims=True)
+        log_q, log_p = log_probs(da), log_probs(db)
         p = np.exp(log_p)
-        terms = np.where(p == 0, 0, p * (log_p - log_q))
-        kl = float(np.maximum(terms.sum(axis=axis), 0).mean())
+        # KL = log E_p exp(z) for centered logit shifts z. Remove the
+        # zero-mean linear term analytically, including inside expm1.
+        delta = da - db
+        z = delta - (p * delta).sum(axis=axis, keepdims=True)
+        small = z*z * (.5 + z*(1/6 + z*(1/24 + z*(1/120 + z/720))))
+        residual = np.where(abs(z) < .001, small, np.expm1(z) - z)
+        centered = np.log1p((p * residual).sum(axis=axis))
+        # For separated peaks p may underflow before exp(z) can compensate.
+        with np.errstate(divide="ignore"):
+            gap = log_p - log_q
+            scaled = np.copysign(np.exp(log_p + np.log(abs(gap))), gap)
+        terms = np.where(p < np.finfo(float).tiny, scaled, p * gap)
+        terms = np.where(np.isneginf(log_p), 0., terms)
+        safe = ((abs(z) < 1) & (p >= np.finfo(float).tiny)).all(axis=axis) & np.isfinite(centered)
+        kl = float(np.maximum(np.where(safe, centered, terms.sum(axis=axis)), 0).mean())
         tv = float(0.5 * np.abs(p - np.exp(log_q)).sum(axis=axis).mean())
         peak = float(np.max(np.abs(a - b)))
     bpb = BPB_PER_NAT * kl
@@ -69,30 +87,70 @@ def _nonnegative(value):
     return x
 
 
+def _up(x):
+    return np.nextafter(x, inf)
+
+
+def storage_error(reference, env):
+    """Componentwise final fence in addition to the accumulator's own bound."""
+    error = 0.
+    if env.storage != "f32" or env.accumulator_bits > env.mbits+1:
+        magnitude = abs(np.asarray(reference, np.float64))
+        error = _up(magnitude*2.**(-env.mbits-1) + env.subnormal_quantum/2)
+    if env.input_ftz or env.output_ftz:
+        error = _up(error + 2.**env.emin)
+    return error
+
+
 def condition_bound(a_deq, b_deq, *, c_arch=1.0, bits=24, eta_subnormal=0.0,
-                    e_fence=0.0, split_k=None):
-    """RMS allowance plus optional bounds for comparing full and split dots."""
+                    e_fence=0.0, split_k=None, e_a=0., e_b=0.):
+    """Componentwise B + (A+B)G + H, for finite dots without overflow.
+
+    Operands are output-major. e_a and e_b bound input errors. H includes
+    propagated absolute underflow and final fence allowances. For split
+    comparisons cover both the unsplit path and a serial merge of partials.
+    """
     a, b = np.abs(np.asarray(a_deq, np.float64)), np.abs(np.asarray(b_deq, np.float64))
-    if type(bits) is not int or bits <= 0 or not np.isfinite(a).all() or not np.isfinite(b).all():
+    if (type(bits) is not int or bits <= 0 or not a.ndim or not b.ndim
+            or not np.isfinite(a).all() or not np.isfinite(b).all()):
         raise ValueError("expected finite dot operands and positive accumulator precision")
     k = a.shape[-1]
-    # Invert gamma(1) = u / (1 - u) before converting to host precision.
-    gamma_one = gamma_rational(1, bits)
-    unit = float(gamma_one / (1 + gamma_one))
-    scale = _nonnegative(c_arch) * sqrt(k) * unit
+    if k >= 1 << bits:
+        raise ValueError("unbounded roundoff")
+    gamma = gamma_rational(k, bits)
     if split_k is not None:
         if type(split_k) is not int or split_k <= 0:
             raise ValueError("expected a positive partition count")
         longest = (k + split_k - 1) // split_k
-        scale += dot_error_bound(k, 0, bits) + chain_error_bound(longest, split_k, bits)
-    products = a @ (b.swapaxes(-1, -2) if b.ndim > 1 else b)
-    return scale * products + _nonnegative(eta_subnormal) + _nonnegative(e_fence)
+        gamma += gamma_rational(longest + split_k - 1, bits)
+    scale = _up(float(gamma))
+    # Explicit calibration can widen the single-schedule allowance.
+    if np.any(_nonnegative(c_arch) > 1) and split_k is None:
+        scale = np.maximum(scale, c_arch * sqrt(k) * 2.**-bits)
+
+    def dot(x, y):
+        # Account for evaluation of the nonnegative majorant itself in
+        # binary64, including gradual underflow in products and additions.
+        total = x @ (y.swapaxes(-1, -2) if y.ndim > 1 else y)
+        correction = float(gamma_rational(k, 53))
+        return _up(_up(total + 2*k*np.nextafter(0., 1.)) / np.nextafter(1-correction, 0.))
+
+    magnitude = dot(a, b)
+    ea, eb = np.broadcast_to(_nonnegative(e_a), a.shape), np.broadcast_to(_nonnegative(e_b), b.shape)
+    perturbation = 0.
+    if ea.any() or eb.any():
+        perturbation = _up(_up(dot(a, eb) + dot(ea, b)) + dot(ea, eb))
+    rounded = _up(_up(magnitude + perturbation) * scale)
+    return _up(_up(perturbation + rounded) + _up(_nonnegative(eta_subnormal) + _nonnegative(e_fence)))
 
 
 def _abs_error(a, b):
     # Subtract wide integer IDs before rounding to FP64, including mixed signs.
     if a.dtype.kind in "iu" and b.dtype.kind in "iu" and max(a.itemsize, b.itemsize) == 8:
         return np.asarray(abs(a.astype(object) - b.astype(object)), np.float64)
+    if (a.dtype.kind in "iu") != (b.dtype.kind in "iu"):
+        return np.fromiter((abs(exact_fraction(u) - exact_fraction(v))
+                            for u, v in zip(a.flat, b.flat)), float, count=a.size).reshape(a.shape)
     with np.errstate(over="ignore"):
         return abs(a.astype(np.float64) - b.astype(np.float64))
 
@@ -144,6 +202,22 @@ def compare_tensors(got, expected, *, atol=0.0, rtol=0.0, bit_exact=False,
     with np.errstate(over="ignore"):
         limit = _nonnegative(atol) + _nonnegative(rtol) * abs(y.astype(np.float64))
     ratio = _ratios(diff, np.broadcast_to(limit, a.shape))
+    # Only coordinates near the boundary need rational replay. In particular
+    # a rounded quotient of 1 is insufficient evidence for an inclusive cap.
+    with np.errstate(invalid="ignore", over="ignore"):
+        width = 8*np.finfo(float).eps*np.maximum(diff, limit) + 4*np.nextafter(0., 1.)
+        ambiguous = ((abs(diff-limit) <= width) | ~np.isfinite(limit) | ~np.isfinite(diff))
+    ambiguous &= (diff != 0) | (x != y)
+    if ambiguous.any():
+        at, rt = (np.broadcast_to(t, a.shape) for t in (atol, rtol))
+        for i in np.flatnonzero(ambiguous):
+            target = exact_fraction(y.flat[i])
+            distance = abs(exact_fraction(x.flat[i]) - target)
+            cap = exact_fraction(at.flat[i]) + exact_fraction(rt.flat[i])*abs(target)
+            if distance > cap:
+                ratio.flat[i] = max(_up(1.), ratio.flat[i]) if cap else inf
+            else:
+                ratio.flat[i] = float(distance/cap) if cap else 0.
     # Casting IDs to floating point can silently merge distinct integers.
     wrong_dtype = ((bit_exact and a.dtype != b.dtype)
                    or (b.dtype.kind in "iu" and a.dtype.kind not in "iu")
@@ -222,21 +296,48 @@ def check_atomic_policy(repeats, policy, *, terms=None, fan_in=None, bits=24,
         raise ValueError("invalid fan-in")
     if not np.isfinite(values).all() or (np.count_nonzero(values, axis=-1) > k).any():
         return result(False, inf)
+    k = np.count_nonzero(values, axis=-1)
     counts, indices = np.unique(k, return_inverse=True)
-    gamma = np.array([float(gamma_rational(int(i), bits)) for i in counts])
-    allowance = gamma[indices].reshape(k.shape) * abs(values).sum(axis=-1)
-    baseline = values.sum(axis=-1) if expected is None else base.astype(np.float64)
-    mass = float(gamma_rational(base.size, bits)) * abs(baseline).sum()
-    baseline_mass = baseline.sum()
-    if not np.isfinite(allowance).all() or not np.isfinite([mass, baseline_mass]).all():
+    if type(bits) is not int or bits <= 0 or np.any(k >= 1 << bits):
+        return result(False, inf)
+    gamma = np.array([_up(float(gamma_rational(int(i), bits))) for i in counts])
+    rows = values.reshape(base.size, values.shape[-1])
+    try:
+        baseline = np.array([fsum(row) for row in rows]).reshape(base.shape)
+        mass = np.array([fsum(abs(row)) for row in rows]).reshape(base.shape)
+    except OverflowError:
+        return result(False, inf)
+    allowance = _up(gamma[indices].reshape(k.shape) * _up(mass))
+    if not np.isfinite(allowance).all():
+        return result(False, inf)
+    if expected is not None and (abs(base.astype(float) - baseline) > allowance).any():
         return result(False, inf)
     exact = k <= 1
     exact_bytes = baseline[exact].astype(runs[0].dtype).tobytes()
+    # A global gamma on the *cancelled outputs* is unsound. For small
+    # representable rows enumerate sequential RNE orders, otherwise use the
+    # independent per-coordinate forward error (also bounds aggregate drift).
+    reachable = {}
+    env = {8: BF16, 11: IEEE_F16, 24: IEEE_F32}.get(bits)
+    if env is not None or bits == 53:
+        with np.errstate(over="ignore", invalid="ignore"):
+            for i in np.flatnonzero((k > 1) & (k <= 6)):
+                row = rows[i][rows[i] != 0]
+                if env is not None and not np.array_equal(row, project_env(row, env)):
+                    continue
+                reachable[i] = set()
+                for order in permutations(row):
+                    acc = order[0]
+                    for term in order[1:]:
+                        acc = acc + term
+                        if env is not None:
+                            acc = float(project_env(acc, env))
+                    reachable[i].add(acc)
     peak = 0.
     for y in runs:
         delta = abs(y.astype(np.float64) - baseline)
         peak = max(peak, float(delta.max(initial=0.)))
         if (y[exact].tobytes() != exact_bytes or (delta[~exact] > allowance[~exact]).any()
-                or abs(y.sum(dtype=np.float64) - baseline_mass) > mass):
+                or any(y.flat[i] not in choices for i, choices in reachable.items())):
             return result(False, peak)
     return result(True, peak)

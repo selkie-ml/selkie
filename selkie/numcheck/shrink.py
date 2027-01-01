@@ -1,8 +1,10 @@
 """Bounded, deterministic reduction of a declarative replay."""
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 import json
 import math
 import time
+
+import numpy as np
 
 from .bank import ALL_LANES
 from .types import FailureKey, ReproRecipe, Tier
@@ -123,3 +125,111 @@ def read_recipe(data, registry):
         return recipe
     except (TypeError, KeyError, ValueError, RecursionError) as exc:
         raise ValueError(f"invalid repro: {exc}") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class ShrunkWitness:
+    value: object
+    failure_key: object
+    minimal: str
+    trials: int
+    exhausted: bool
+
+
+def _fp_cost(arrays):
+    elements = nonzeros = ranks = weight = 0
+    for x in arrays:
+        elements += x.size
+        nonzeros += np.count_nonzero(x)
+        mask = (1 << (8*x.itemsize-1)) - 1
+        for word in x.view(f"u{x.itemsize}").flat:
+            ranks += int(word) & mask
+            weight += int(word).bit_count()
+    return elements, nonzeros, ranks, weight
+
+
+def _fp_proposals(x):
+    for axis, size in enumerate(x.shape):
+        if size > 1:
+            for i in range(size):
+                yield np.delete(x, i, axis=axis)
+    word = np.dtype(f"u{x.itemsize}")
+    fraction = np.finfo(x.dtype).nmant
+    for i, v in enumerate(x.flat):
+        def values():
+            yield 0.
+            yield -0.
+            if np.isfinite(v) and v != 0:
+                mantissa, exponent = np.frexp(v)
+                yield np.ldexp(mantissa, exponent // 2)
+                yield np.ldexp(mantissa, exponent - 1)
+                yield np.copysign(np.finfo(x.dtype).smallest_subnormal, v)
+                yield np.copysign(1., v)
+            raw = int(v.view(word))
+            for bit in reversed(range(fraction)):
+                if raw & (1 << bit):
+                    yield word.type(raw ^ (1 << bit)).view(x.dtype)
+            yield np.nextafter(v, x.dtype.type(0))
+        with np.errstate(under="ignore", invalid="ignore", over="ignore"):
+            for value in values():
+                trial = x.copy()
+                trial.flat[i] = value
+                yield trial
+
+
+def shrink_fp_witness(witness, failure_key, reproduce, *, budget_trials=256,
+                      cap_s=5.0, clock=time.monotonic) -> ShrunkWitness:
+    """Shrink a nonempty floating tensor or named tensors with a fixed key.
+
+    Each replay receives a private snapshot. Only the all-positive-zero
+    singleton for each mandatory input attains the global lower bound.
+    """
+    deadline = clock() + cap_s
+    named = isinstance(witness, dict)
+    best = [np.array(x, copy=True) for x in (witness.values() if named else (witness,))]
+    if (not best or failure_key is None or any(not x.size or x.dtype.kind != "f"
+            or not x.dtype.isnative or x.itemsize not in (2, 4, 8) for x in best)):
+        raise ValueError("expected a failure key and nonempty native floating tensors")
+
+    def snapshot(arrays):
+        return dict(zip(witness, (x.copy() for x in arrays))) if named else arrays[0].copy()
+
+    trials = 0
+    seen = set()
+    cost = _fp_cost(best)
+    while True:
+        if trials >= budget_trials or clock() >= deadline:
+            return ShrunkWitness(snapshot(best), failure_key, "unshrunk", trials, True)
+        if not trials:
+            trials += 1
+            if reproduce(snapshot(best)) != failure_key:
+                raise ValueError("original witness did not reproduce the failure key")
+            if clock() >= deadline:
+                return ShrunkWitness(snapshot(best), failure_key, "unshrunk", trials, True)
+        if cost == (len(best), 0, 0, 0):
+            return ShrunkWitness(snapshot(best), failure_key, "global", trials, False)
+        for i, x in enumerate(best):
+            for proposal in _fp_proposals(x):
+                if trials >= budget_trials or clock() >= deadline:
+                    return ShrunkWitness(snapshot(best), failure_key, "unshrunk", trials, True)
+                candidate = [*best[:i], proposal, *best[i+1:]]
+                score = _fp_cost(candidate)
+                if score >= cost:
+                    continue
+                key = tuple((a.shape, a.tobytes()) for a in candidate)
+                if key in seen:
+                    continue
+                seen.add(key)
+                trials += 1
+                try:
+                    observed = reproduce(snapshot(candidate))
+                except (ValueError, IndexError, TypeError, ArithmeticError):
+                    continue
+                if observed == failure_key:
+                    best, cost = candidate, score
+                    break
+            else:
+                continue
+            break
+        else:
+            return ShrunkWitness(snapshot(best), failure_key, "local", trials, False)

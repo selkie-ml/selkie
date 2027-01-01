@@ -125,16 +125,16 @@ def iter_packed_nvfp4_layers(layers, *, resident_bytes=0):
 
 def _fma_accumulate(product, acc):
     """Round exact FP32 product + accumulator once, even at a midpoint."""
-    total = product + acc
     # TwoSum recovers the low part of a binary64 addition. For an inexact
     # sum, round to odd before narrowing so an exact FP32 midpoint cannot
     # be manufactured by the intermediate binary64 rounding.
-    with np.errstate(invalid="ignore"):
+    with np.errstate(invalid="ignore", over="ignore", under="ignore"):
+        total = np.asarray(np.add(product, acc, dtype=np.float64))
         high = total - product
         low = (product - (total - high)) + (acc - high)
         adjust = (low != 0) & np.isfinite(total) & ((total.view(np.uint64) & 1) == 0)
         np.nextafter(total, np.copysign(np.inf, low), where=adjust, out=total)
-    acc[:] = total
+        acc[...] = total
 
 
 def blocked_matmul(a, b, tile_k=256):
@@ -221,7 +221,11 @@ def _weight(w, codec):
     elif codec in ("q4_g64", "nvfp4"):
         shifts = np.arange(0, 8 * words.itemsize, 4, dtype=words.dtype)
         values = (words[..., None] >> shifts) & 15
-        if codec == "nvfp4":
+        if codec == "q4_g64":
+            # This reader is also extracted on its own for standalone builds.
+            from .numeric import _q4_float
+            scales = _q4_float(scales)
+        else:
             levels = np.array([0., .5, 1., 1.5, 2., 3., 4., 6.], np.float32)
             values = np.concatenate((levels, -levels))[values]
             scales = swar_e4m3fn_unpack(scales)
@@ -238,7 +242,7 @@ def _weight(w, codec):
     group = {"nvfp4": 16, "mxfp8": 32, "q4_g64": 64}[codec]
     result = values.reshape(*scales.shape, group).astype(np.float32) * np.asarray(scales, np.float32)[..., None]
     if codec == "q4_g64" and extra:
-        result += np.asarray(extra[0], np.float32)[..., None]
+        result += _q4_float(extra[0])[..., None]
     return result.reshape(*scales.shape[:-1], -1)
 
 
