@@ -212,7 +212,7 @@ def _raw_metrics(values, metadata):
 
 def _record(row, *, capture_mode, per_iter_flush, flush_bytes, working_set_bytes,
             graph_working_set_bytes, perturbation_pct: float | None = None, family_fn,
-            manifest=None, passive_cupti=False):
+            manifest=None, passive_cupti=False, raw_json=False):
     name = (row.get("Kernel Name") or row.get("kernel_name") or row.get("Kernel")
             or row.get("name") or row.get("op_name") or row.get("kernel"))
     if not name:
@@ -347,16 +347,20 @@ def _record(row, *, capture_mode, per_iter_flush, flush_bytes, working_set_bytes
     def dram(direction):
         key = f"dram__bytes_{direction}.sum"
         rate = bandwidth(key + ".per_second", f"dram_{direction}_gbs")
-        if rate is not None:
-            return rate
         count, unit = get(key)
         if count is None:
-            return None
+            return rate
         if unit and unit != "b":
             if unit + "/s" not in _BW_GBS:
                 raise ValueError(f"unsupported byte count unit {unit!r} for {key}")
             count *= _BW_GBS[unit + "/s"] * 1e9
-        return count / (gpu_us * 1e3)
+        if count < 0:
+            raise ValueError(f"negative byte count for {key}")
+        # Preserve the legacy raw JSON mapping when it already contains unscaled
+        # integer byte counts. CSV always carries the normalized aliases.
+        if not raw_json or unit or manifest is not None or type(extra_vendor.get(key)) is not int:
+            extra_vendor[f"dram_{direction}_bytes"] = round(count)
+        return rate if rate is not None else count / (gpu_us * 1e3)
 
     def count(*keys):
         value, _ = get(*keys)
@@ -447,7 +451,7 @@ def _record(row, *, capture_mode, per_iter_flush, flush_bytes, working_set_bytes
 
 def _parse(rows, *, capture_mode, cache_control_all, flush_bytes, working_set_bytes,
            graph_working_set_bytes, perturbation_pct, family_fn, hw_or_profile, manifest=None,
-           passive_cupti=False, per_iter_flush=False):
+           passive_cupti=False, per_iter_flush=False, raw_json=False):
     if manifest is not None and not isinstance(manifest, Mapping):
         raise ValueError("expected a CUDA manifest mapping")
     cache_control_all = _boolean(cache_control_all)
@@ -472,7 +476,7 @@ def _parse(rows, *, capture_mode, cache_control_all, flush_bytes, working_set_by
             per_iter_flush=control or per_iter_flush or (not passive_cupti and bool(flush_bytes)),
             working_set_bytes=working_set_bytes, graph_working_set_bytes=graph_working_set_bytes,
             perturbation_pct=perturbation_pct, family_fn=family_fn, manifest=manifest,
-            passive_cupti=passive_cupti))
+            passive_cupti=passive_cupti, raw_json=raw_json))
     return records
 
 
@@ -512,7 +516,7 @@ def parse_ncu_json(
                 perturbation_pct=perturbation_pct, family_fn=family_fn, hw_or_profile=hw_or_profile,
                 manifest=manifest,
             )
-    return _parse(_capture_rows(rows), capture_mode=capture_mode, cache_control_all=cache_control_all,
+    return _parse(_capture_rows(rows), capture_mode=capture_mode, cache_control_all=cache_control_all, raw_json=True,
                   flush_bytes=flush_bytes, working_set_bytes=working_set_bytes,
                   graph_working_set_bytes=graph_working_set_bytes, perturbation_pct=perturbation_pct,
                   family_fn=family_fn, hw_or_profile=hw_or_profile, manifest=manifest)
@@ -538,16 +542,35 @@ def cuda_record_to_counter_sample(
     record: KernelCounterRecord, *, sku: SkuFingerprint, kernel_class: str, group_id: str,
     candidate_id: str, tier="tier1_diagnostic", diagnostic_only: bool | None = None,
     static_attrs=None, raw_us=(), anchor_drift_pct=None, iqr_over_median=None,
-    p95_over_median=None, parity_ok=None,
+    p95_over_median=None, parity_ok=None, probe_dram_amplification: float | None = None,
 ) -> CounterSample:
     """Adapt CUDA evidence while keeping profiler replay out of calibration."""
-    if record.capture_source == "ncu" or record.capture_mode == "hot_isolated_invalid":
+    if (record.vendor != "nvidia"
+            or (record.capture_backend is not None and record.capture_backend != "cuda_cute")):
+        raise ValueError("expected NVIDIA CUDA counter record")
+    if (record.capture_source not in (None, "cupti", "cuda_event", "cuda_driver")
+            or record.capture_mode == "hot_isolated_invalid"):
         tier, diagnostic_only = "tier1_diagnostic", True
     if diagnostic_only is None:
         diagnostic_only = tier != "tier0_calibration"
     raw_us = tuple(raw_us)
     quality = timing_quality(raw_us)
     attrs = dict(static_attrs or {})
+    metrics = dict(record.extra_vendor_metrics)
+    for direction in ("read", "write"):
+        field = f"dram_{direction}_bytes"
+        original = metrics.get(f"dram__bytes_{direction}.sum")
+        if type(original) is int:
+            metrics.setdefault(field, original)
+        if field in metrics:
+            attrs[field] = metrics[field]
+    if "dram_read_bytes" in metrics and record.compulsory_read_bytes:
+        ratio = metrics["dram_read_bytes"] / record.compulsory_read_bytes
+        attrs["read_amplification"] = ratio
+        if probe_dram_amplification is not None:
+            if not math.isfinite(probe_dram_amplification) or probe_dram_amplification <= 0:
+                raise ValueError("expected a positive probe amplification")
+            attrs["relative_dram_amplification"] = ratio / probe_dram_amplification
     if record.compulsory_read_bytes and not attrs.keys() & {"shape_bytes", "read_bytes", "bytes", "stream_bytes"}:
         attrs["read_bytes"] = record.compulsory_read_bytes
     if record.compulsory_write_bytes:

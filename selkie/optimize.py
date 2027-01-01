@@ -10,7 +10,7 @@ from itertools import product
 from math import ceil, isfinite
 from pathlib import Path
 from time import perf_counter
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from . import model_sim
 from .calibrate import Observation, ResidualRecord, check_physics_gap, log_residual
@@ -68,6 +68,7 @@ class BackendRunner(Protocol):
 
 _runners: dict[str, BackendRunner] = {}
 _PREDICT_ONLY = object()
+_resolve_calibration = None  # Installed by the package composition root.
 
 
 def _plan_for_learning(model_spec, profile, **options):
@@ -111,6 +112,7 @@ class OptimizeResult:
     probe_s: float
     search_ms: float
     verify_s: float
+    calibration_provenance: object | None = None
 
 
 def plan_for_target(profile: TargetProfile, layer: TransformerLayerSpec, *,
@@ -725,7 +727,9 @@ def optimize(model_spec, target="auto", *, max_ram_bytes: int | None = None,
              runner: BackendRunner | None = None, m: int | None = None,
              ctx: int | None = None, e_l: float | None = None,
              codecs: tuple[str, ...] | None = None, speculative_ms: tuple[int, ...] | None = None,
-             allow_codec_search: bool = True) -> OptimizeResult:
+             allow_codec_search: bool = True,
+             learning_mode: Literal["auto", "prediction_only"] = "auto",
+             strict_calibration: bool = False) -> OptimizeResult:
     """Rank plans by prediction, or by paired GPU time when a runner is present.
 
     The first legal table entry is the incumbent. The offline result is a
@@ -738,7 +742,20 @@ def optimize(model_spec, target="auto", *, max_ram_bytes: int | None = None,
     if type(allow_bounded_reassoc) is not bool or type(allow_codec_search) is not bool:
         raise TypeError("Expected an explicit boolean opt-in")
     start = perf_counter()
-    profile = model_sim.resolve_profile(target, probe_fn=probe)
+    if learning_mode not in ("auto", "prediction_only"):
+        raise ValueError("invalid learning mode")
+    calibration_provenance = None
+    if runner is not _PREDICT_ONLY and _resolve_calibration is not None:
+        target, calibration_provenance = _resolve_calibration(target, learning_mode, strict_calibration)
+    if learning_mode == "prediction_only":
+        runner = _PREDICT_ONLY
+        def offline(name):
+            if name in ("auto", "synthetic"):
+                return model_sim.resolve_profile("m5u")
+            raise ValueError("prediction_only requires a catalog target or profile")
+        profile = model_sim.resolve_profile(target, probe_fn=offline)
+    else:
+        profile = model_sim.resolve_profile(target, probe_fn=probe)
     probe_s = perf_counter() - start
     if runner is _PREDICT_ONLY:
         runner = None
@@ -863,4 +880,4 @@ def optimize(model_spec, target="auto", *, max_ram_bytes: int | None = None,
             best = incumbent
     verify_s = perf_counter() - after_search
     return OptimizeResult(profile, incumbent, best, candidates, frontier, tuple(residuals),
-                          tuple(alerts), probe_s, 1000*(after_search-after_probe), verify_s)
+                          tuple(alerts), probe_s, 1000*(after_search-after_probe), verify_s, calibration_provenance)

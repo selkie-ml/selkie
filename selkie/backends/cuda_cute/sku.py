@@ -25,6 +25,7 @@ _DEFAULT_SKU = {
 
 def sku_profile(arch: str, name: str = "") -> TargetProfile:
     """Resolve a table projection. Only unnamed targets use architecture defaults."""
+    arch = arch.replace("sm_", "sm").removesuffix("a")
     if arch not in _DEFAULT_SKU:
         raise ValueError(f"unsupported CUDA architecture {arch}")
     sku = _DEFAULT_SKU[arch]
@@ -48,6 +49,17 @@ def sku_profile(arch: str, name: str = "") -> TargetProfile:
     if profile.key.arch != arch:
         raise ValueError(f"SKU {sku} does not match {arch}")
     return profile
+
+
+def cuda_device_ceiling_gbs(info):
+    """Only claim a ceiling for an exact catalog SKU and verified partition geometry."""
+    from ...hw_catalog import exact_dram_ceiling
+    arch = info["arch_target"].replace("_", "").removesuffix("a")
+    if info["mig"] and arch != "sm103":
+        return None
+    profile = sku_profile(arch, "" if info["mig"] else info["device_name"])
+    info["sku"].verify_profile(profile)
+    return exact_dram_ceiling(profile.key.sku, profile.key.partition)[0]
 
 
 def _capability_matrix():

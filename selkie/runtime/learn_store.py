@@ -1,5 +1,7 @@
 """Explicitly opened private POSIX learning store. No import-time I/O."""
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import replace
 import fcntl
 from hashlib import sha256
 import json
@@ -13,15 +15,32 @@ import time
 from ..learn_math import (Evidence, canonical_json, check_digest, evidence_from_dict,
                           evidence_to_dict, merge)
 from ..target import LearnKey
-from .learn_contracts import Control, LifetimeLedger, REASON_CODES
+from .learn_contracts import (CHANNEL_FIELDS, Control, LifetimeLedger, PhysicalCache, REASON_CODES,
+                              channel_digest, channel_freshness, physical_regime_digest)
 
 
 _CONTROL = "control.v1.json"
 _EVIDENCE = "evidence.v1.json"
+_PHYSICAL = "physical.v2.json"
+_SCHEMAS = {_EVIDENCE: ("selkie.learn.evidence.v1", "CORRUPT_EVIDENCE"),
+            _CONTROL: ("selkie.learn.control.v1", "CORRUPT_CONTROL"),
+            _PHYSICAL: ("selkie.learn.physical_cache.v2", "CORRUPT_PHYSICAL")}
 _LEDGER = "lifetime.json"
 _MIB = 1024**2
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK
+_LOCK_DEADLINE = ContextVar("learning_lock_deadline", default=None)
+
+
+@contextmanager
+def lock_budget(deadline_ns):
+    """Carry a session budget through nested evidence, control and artifact I/O."""
+    outer = _LOCK_DEADLINE.get()
+    token = _LOCK_DEADLINE.set(min(outer, deadline_ns) if outer is not None else deadline_ns)
+    try:
+        yield
+    finally:
+        _LOCK_DEADLINE.reset(token)
 
 
 class IncompatibleSchema(ValueError):
@@ -107,7 +126,7 @@ def _walk(stack, path, create):
     return _private(parent, directory=True)
 
 
-def _lock(stack, parent, readonly):
+def _lock(stack, parent, readonly, deadline_ns=None):
     flags = os.O_RDONLY if readonly else os.O_RDWR | os.O_CREAT
     try:
         fd = os.open(".lock", flags | _FILE_FLAGS, 0o600, dir_fd=parent)
@@ -117,15 +136,21 @@ def _lock(stack, parent, readonly):
         raise
     stack.callback(os.close, fd)
     _private(fd)
-    deadline = time.monotonic()+5.
+    deadline = time.monotonic_ns() + 5_000_000_000
+    if _LOCK_DEADLINE.get() is not None:
+        deadline = min(deadline, _LOCK_DEADLINE.get())
+    if deadline_ns is not None:
+        deadline = min(deadline, deadline_ns)
     while True:
+        if time.monotonic_ns() >= deadline:
+            raise TimeoutError("learning lock unavailable")
         try:
             fcntl.flock(fd, (fcntl.LOCK_SH if readonly else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+            if time.monotonic_ns() >= deadline:
+                raise TimeoutError("learning lock deadline expired")
             return fd
         except BlockingIOError:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("learning lock unavailable") from None
-            time.sleep(.005)
+            time.sleep(min(.005, max(0, deadline - time.monotonic_ns()) / 1e9))
 
 
 def _read(parent, name, limit=_MIB):
@@ -183,17 +208,68 @@ def _tombstone(parent, digest, reason):
             _publish(q, name, data, validate)
 
 
+def validate_publication(old, current):
+    """Validate under the store CAS lock, including callers bypassing the facade."""
+    fit = current.fit
+    if (not fit.persistable or not fit.ceilings or not fit.regime_identity_digest or
+            current.validation_digest != fit.evidence_digest or
+            fit.regime_digest != physical_regime_digest(fit.key_digest, fit.regime_identity_digest,
+                fit.stock_profile_digest, fit.ceilings, current.measurement_contract_digest, fit.regime_payload)):
+        raise ValueError("INVALID_PUBLICATION")
+    if any(d.accepted and ("DIAGNOSTIC_QUALITY" in d.reasons or "PROVIDER_DIAGNOSTIC" in d.reasons)
+           for d in fit.decisions):
+        raise ValueError("DIAGNOSTIC_CHANNEL")
+    if any(d.accepted and channel_digest(fit, d.channel) != d.validated_model_digest for d in fit.decisions):
+        raise ValueError("UNVALIDATED_MODEL")
+    prior = old.current.fit if old and old.current else None
+    if not prior or prior.regime_digest != fit.regime_digest:
+        return
+    if prior.design_digest != fit.design_digest:
+        raise ValueError("DESIGN_MISMATCH")
+    freshness = channel_freshness(prior, now_ns=current.created_unix_ns,
+                                  clock_core_mhz=current.clock_core_mhz,
+                                  clock_memory_mhz=current.clock_memory_mhz)
+    for channel, state in old.drift:
+        if state.status == "REGIME_RECALIBRATE":
+            freshness[channel] = "expired"
+    for decision in fit.decisions:
+        c = decision.channel
+        if not decision.accepted:
+            if c in prior.channels and freshness[c] != "expired":
+                raise ValueError("INCOMPLETE_CHANNEL_REPLACEMENT")
+            continue
+        if freshness[c] == "expired":
+            continue
+        before = channel_digest(prior, c)
+        if before == channel_digest(fit, c):
+            continue
+        for field in CHANNEL_FIELDS[c]:
+            a, b = getattr(prior, field), getattr(fit, field)
+            if a and b and abs(math.log(b / a)) > .06:
+                raise ValueError("REFRESH_TRUST_REGION")
+        if (decision.incumbent_digest != before or decision.incumbent_mape is None or
+                decision.candidate_mape >= decision.incumbent_mape - 1e-4):
+            raise ValueError("UNVALIDATED_REFRESH")
+
+
 class LearnStore:
     """Reopen and verify the path on every transaction. Never lock across fits."""
     @classmethod
-    def open(cls, key: LearnKey, *, root: Path | None = None, readonly: bool = False):
+    def open(cls, key: LearnKey, *, root: Path | None = None, readonly: bool = False,
+             deadline_ns: int | None = None):
         if type(key) is not LearnKey:
             raise ValueError("expected LearnKey")
+        return cls.open_physical(key.digest, root=root, readonly=readonly, deadline_ns=deadline_ns, key=key)
+
+    @classmethod
+    def open_physical(cls, key_digest, *, root=None, readonly=False, deadline_ns=None, key=None):
+        """Open a sealed fit's namespace without reconstructing a LearnKey."""
         self = cls()
+        self._digest = check_digest(key_digest)
         self.key, self.root, self.readonly = key, _root_path(root), readonly
         self._closed = False
         self._identity = {}
-        with self._transaction(opening=True):
+        with self._transaction(opening=True, deadline_ns=deadline_ns):
             pass
         return self
 
@@ -215,7 +291,9 @@ class LearnStore:
             raise PermissionError("learning directory replaced")
 
     @contextmanager
-    def _transaction(self, *, write=False, opening=False, root_only=False):
+    def _transaction(self, *, write=False, opening=False, root_only=False, deadline_ns=None):
+        if deadline_ns is not None and time.monotonic_ns() >= deadline_ns:
+            raise TimeoutError("learning deadline exceeded")
         if self._closed:
             raise ValueError("closed learning store")
         if write and self.readonly:
@@ -229,7 +307,7 @@ class LearnStore:
                 yield None, None
                 return
             self._verify("root", root)
-            lock = _lock(stack, root, self.readonly)
+            lock = _lock(stack, root, self.readonly, deadline_ns)
             # Any opener can win the first flock. Decide under that lock and
             # mark initialization durably before handing out a namespace.
             # Even deletion of both ledger and namespaces leaves this marker.
@@ -240,47 +318,111 @@ class LearnStore:
                 os.fsync(lock)
             namespace = None
             if not root_only:
-                namespace = _directory(stack, root, self.key.digest, create)
+                namespace = _directory(stack, root, self._digest, create)
                 if namespace is not None:
                     _private(namespace, directory=True)
                     self._verify("namespace", namespace)
-                    _lock(stack, namespace, self.readonly)
+                    _lock(stack, namespace, self.readonly, deadline_ns)
                 elif not self.readonly:
                     raise FileNotFoundError("missing namespace")
             yield root, namespace
 
     def _record(self, parent, name, validate):
-        raw = _read(parent, name, 16*_MIB if name == _EVIDENCE else _MIB)
-        if raw is None:
-            return None
-
         def checked(data):
-            schema = "selkie.learn.evidence.v1" if name == _EVIDENCE else "selkie.learn.control.v1"
+            schema = _SCHEMAS[name][0]
             if isinstance(data, dict) and "schema" in data and data["schema"] != schema:
                 raise IncompatibleSchema("unsupported learning record schema")
             return validate(data)
 
+        raw = None
         try:
+            raw = _read(parent, name, 16*_MIB if name == _EVIDENCE else _MIB)
+            if raw is None:
+                return None
             return _decode(raw, checked)
         except IncompatibleSchema:
             raise
         except ValueError:
             if not self.readonly:
-                reason = "CORRUPT_EVIDENCE" if name == _EVIDENCE else "CORRUPT_CONTROL"
-                _tombstone(parent, sha256(raw).hexdigest(), reason)
+                digest = sha256(raw if raw is not None else secrets.token_bytes(32)).hexdigest()
+                _tombstone(parent, digest, _SCHEMAS[name][1])
+                if name == _PHYSICAL:
+                    with ExitStack() as stack:
+                        q = _private(_directory(stack, parent, "quarantine", False), directory=True)
+                        os.replace(name, digest + ".bad", src_dir_fd=parent, dst_dir_fd=q)
+                        os.fsync(q)
+                    os.fsync(parent)
             raise
 
-    def read_evidence(self, *, design=None) -> Evidence:
-        with self._transaction() as (_, parent):
+    def _physical(self, data):
+        for name in ("current", "previous"):
+            item = data.get(name)
+            fit = item.get("fit") if isinstance(item, dict) else None
+            if isinstance(fit, dict) and "schema" in fit and fit["schema"] != "selkie.learn.physical.v2":
+                raise IncompatibleSchema("unsupported physical fit schema")
+        cache = PhysicalCache.from_dict(data)
+        if cache.key_digest != self._digest:
+            raise ValueError("physical namespace mismatch")
+        return cache
+
+    def read_physical(self, *, deadline_ns: int | None = None) -> PhysicalCache | None:
+        with self._transaction(deadline_ns=deadline_ns) as (_, parent):
+            return self._record(parent, _PHYSICAL, self._physical)
+
+    def compare_exchange_physical(self, expected_generation: int, new: PhysicalCache, *,
+                                  deadline_ns: int | None = None) -> bool:
+        if type(expected_generation) is not int or expected_generation < 0:
+            raise ValueError("invalid expected generation")
+        with self._transaction(write=True, deadline_ns=deadline_ns) as (_, parent):
+            old = self._record(parent, _PHYSICAL, self._physical)
+            if expected_generation != (old.generation if old else 0):
+                return False
+            if (type(new) is not PhysicalCache or new.key_digest != self._digest
+                    or new.generation != expected_generation + 1
+                    or old and not set(old.quarantined_digests) <= set(new.quarantined_digests)):
+                raise ValueError("invalid physical transition")
+            if new.previous and (not old or (new.previous, new.previous_drift) not in (
+                    (old.current, old.drift), (old.previous, old.previous_drift))):
+                raise ValueError("invalid rollback target")
+            rollback = (old and old.previous and old.current and new.previous is None and
+                        new.current == replace(old.previous, generation=new.generation) and
+                        old.current.fit.evidence_digest in new.quarantined_digests and
+                        new.drift == old.previous_drift)
+            if new.current and not rollback:
+                validate_publication(old, new.current)
+            _publish(parent, _PHYSICAL, new.to_dict(), self._physical)
+            return True
+
+    def rollback_physical(self, expected_generation: int, reason: str, *,
+                          deadline_ns: int | None = None) -> bool:
+        if type(expected_generation) is not int or expected_generation < 0:
+            raise ValueError("invalid expected generation")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("missing rollback reason")
+        old = self.read_physical(deadline_ns=deadline_ns)
+        if not old or old.generation != expected_generation or not old.current or not old.previous:
+            return False
+        generation = expected_generation + 1
+        bad = old.current.fit.evidence_digest
+        if bad == old.previous.fit.evidence_digest:
+            return False
+        new = replace(old, generation=generation, previous=None,
+                      current=replace(old.previous, generation=generation),
+                      drift=old.previous_drift, previous_drift=(),
+                      quarantined_digests=(*old.quarantined_digests, bad))
+        return self.compare_exchange_physical(expected_generation, new, deadline_ns=deadline_ns)
+
+    def read_evidence(self, *, design=None, deadline_ns=None) -> Evidence:
+        with self._transaction(deadline_ns=deadline_ns) as (_, parent):
             current = self._record(parent, _EVIDENCE,
                                    lambda d: evidence_from_dict(d, key=self.key, design=design))
             return current or Evidence(self.key.digest, design.design_digest if design else "", (), ())
 
-    def merge_evidence(self, delta, *, design) -> Evidence:
+    def merge_evidence(self, delta, *, design, deadline_ns=None) -> Evidence:
         def validate(data):
             return evidence_from_dict(data, key=self.key, design=design)
         evidence_to_dict(delta, self.key, design=design)
-        with self._transaction(write=True) as (_, parent):
+        with self._transaction(write=True, deadline_ns=deadline_ns) as (_, parent):
             current = self._record(parent, _EVIDENCE, validate)
             result = delta if current is None else merge(current, delta, design=design)
             _publish(parent, _EVIDENCE, evidence_to_dict(result, self.key), validate, 16*_MIB)
@@ -303,8 +445,8 @@ class LearnStore:
             raise ValueError("control namespace mismatch")
         return control
 
-    def read_control(self) -> Control:
-        with self._transaction() as (_, parent):
+    def read_control(self, *, deadline_ns=None) -> Control:
+        with self._transaction(deadline_ns=deadline_ns) as (_, parent):
             return self._record(parent, _CONTROL, self._control) or Control(self.key.digest)
 
     def compare_exchange_control(self, expected_generation: int, new: Control) -> bool:

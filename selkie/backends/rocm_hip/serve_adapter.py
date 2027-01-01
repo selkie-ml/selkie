@@ -225,9 +225,31 @@ def _check_driver_paths(checks):
                            "Load the AMD kernel driver and check video and render group permissions.")
 
 
+def load_cached_rocm_calibration(profile, root=None):
+    """Return a compatible, fresh disk fit for this exact live profile, with no device work."""
+    from ...learn_math import Design
+    from ...runtime.learn_calibration import load_calibration
+    from ...runtime.learn_contracts import LiveIdentity
+    from ...runtime.learn_fit import physical_priors
+    from .learn import rocm_identity_from_profile, rocm_probe_source_digest
+
+    try:
+        identity = profile if isinstance(profile, LiveIdentity) else rocm_identity_from_profile(profile)
+        if identity.profile.key.backend != "rocm_hip":
+            return None
+        design = Design(key_digest=identity.key.digest, physical_priors=physical_priors(identity.profile))
+        return load_calibration(identity, root=root, design_digest=design.design_digest,
+                                implementation_digest=rocm_probe_source_digest())
+    except (OSError, ValueError):
+        return None
+
+
 class _HipEngine(LogitsEngine):
-    def __init__(self, tokenizer, model_path, driver, weights, resources, **options):
+    def __init__(self, tokenizer, model_path, driver, weights, resources, *,
+                 calibrated_profile=None, calibration_fit=None, **options):
         super().__init__(tokenizer, model_path, backend="rocm_hip", **options)
+        self.calibrated_profile = calibrated_profile
+        self.calibration_fit = calibration_fit
         self._driver = driver
         self._weights = weights
         self._resources = resources.pop_all()
@@ -265,13 +287,15 @@ class _HipEngine(LogitsEngine):
 
 
 def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
-                        served_model_name=None, tokenizer=None):
+                        served_model_name=None, tokenizer=None, calibrated_profile=None, calibration_fit=None):
     """Load BF16 safetensors once, optionally packing projections to group-64 Q4."""
     return _create(model_path, quant=quant, max_model_len=max_model_len,
-                   served_model_name=served_model_name, tokenizer=tokenizer)
+                   served_model_name=served_model_name, tokenizer=tokenizer,
+                   calibrated_profile=calibrated_profile, calibration_fit=calibration_fit)
 
 
-def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, loaded=None):
+def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, loaded=None,
+            calibrated_profile=None, calibration_fit=None):
     checks = BackendChecks("rocm_hip", "ROCm HIP")
     codec = {"auto": "bf16", "q4": "q4_g64"}.get(quant, quant)
     if codec not in ("bf16", "q4_g64"):
@@ -321,5 +345,6 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
             alloc, _ = resources.enter_context(_storage(driver, receipt))
             weights = Weights(driver, alloc, reader, shape, codec, 0, receipt)
         return _HipEngine(tokenizer, model_path, driver, weights, resources,
+                          calibrated_profile=calibrated_profile, calibration_fit=calibration_fit,
                           quant=codec, max_model_len=max_model_len,
                           served_model_name=served_model_name)

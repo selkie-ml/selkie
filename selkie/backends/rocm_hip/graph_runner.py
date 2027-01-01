@@ -44,37 +44,47 @@ def _build_dir() -> tempfile.TemporaryDirectory:
     return tempfile.TemporaryDirectory(prefix="hip_build_", dir=root)
 
 
-@lru_cache(maxsize=3)
-def build(target: str) -> Path:
+def _kernel_build_flags() -> tuple[str, ...]:
+    return tuple(
+        f"-D{option}=0"
+        for option in ("GFX942_Q4_CACHED_LOAD", "GFX942_GQA_B4_T4")
+        if os.getenv(option) == "0"
+    )
+
+
+@lru_cache(maxsize=8)
+def build(target: str, kernel_flags: tuple[str, ...] | None = None) -> Path:
     """Private process-local builds. Never load binaries from earlier runs."""
     source = {
         "libhip_graph.so": "hip_graph.cpp",
         "libgfx942_kernels.so": "gfx942_kernels.hip",
+        "libhip_learn_probes.so": "learn_probes.hip",
+        "libhip_learn_workload.so": "learn_workload.hip",
         "rocm_prof_bench": "gfx942_kernels.hip",
     }[target]
-    dest = Path(_build_dir().name) / target
+    frozen = _kernel_build_flags() if kernel_flags is None else tuple(kernel_flags)
+    suffix = ""
+    if (source == "gfx942_kernels.hip" or target == "libhip_learn_workload.so") and frozen:
+        suffix = "_" + "_".join(f.removeprefix("-D").replace("=", "_") for f in frozen)
+    stem, ext = os.path.splitext(target)
+    dest = Path(_build_dir().name) / (f"{stem}{suffix}{ext}" if suffix else target)
     flags = ["-shared", "-fPIC"] if target.endswith(".so") else ["-DPROF_BENCH"]
-    if source == "gfx942_kernels.hip":
-        # Fixed compile-time switches for separate profiling processes.
-        for option in ("GFX942_Q4_CACHED_LOAD", "GFX942_GQA_B4_T4"):
-            if os.getenv(option) == "0":
-                flags.append(f"-D{option}=0")
-    subprocess.run(
-        [
-            "/usr/bin/hipcc",
-            "--offload-arch=gfx942",
-            "-O3",
-            *flags,
-            "-std=c++17",
-            "-x",
-            "hip",
-            str(_HERE / source),
-            "-o",
-            str(dest),
-        ],
-        check=True,
-        cwd=dest.parent,
-    )
+    if source.startswith("learn_"):
+        from .learn_probes import ROCM_LEARN_PROBES_SOURCE
+        source = dest.with_suffix(".hip")
+        source.write_text(ROCM_LEARN_PROBES_SOURCE)
+        if target == "libhip_learn_workload.so":
+            flags.extend(["-DSELKIE_QUERY_WORKLOAD", "-I", str(_HERE)])
+    if source == "gfx942_kernels.hip" or target == "libhip_learn_workload.so":
+        flags.extend(frozen)
+    cmd = ["/usr/bin/hipcc", "--offload-arch=gfx942", "-O3", *flags, "-std=c++17",
+           "-x", "hip", str(_HERE / source), "-o", str(dest)]
+    try:
+        subprocess.run(cmd, check=True, cwd=dest.parent, capture_output=True, text=True, timeout=120)
+    except subprocess.SubprocessError as exc:
+        diagnostics = "\n".join(str(output) for output in
+                                (getattr(exc, "stderr", None), getattr(exc, "stdout", None)) if output)
+        raise RuntimeError(f"hipcc failed building {target}: {exc}\n{diagnostics}") from exc
     return dest
 
 
@@ -140,10 +150,12 @@ def emit_hip_subgraph(program, target=None, *, wave_size=None):
 class LiveHipGraphDriver:
     """Own the main stream, optional worker streams and captured resources."""
 
-    def __init__(self):
+    def __init__(self, *, calibration_only=False):
         self.lib = ct.CDLL(str(build("libhip_graph.so")))
+        self._kernel_flags = _kernel_build_flags()
         before = build.cache_info().misses
-        self.kernels = ct.CDLL(str(build("libgfx942_kernels.so")))
+        self.kernels = None if calibration_only else ct.CDLL(
+            str(build("libgfx942_kernels.so", self._kernel_flags)))
         self.compile_count = build.cache_info().misses - before
         self.lib.hipGetErrorString.argtypes = [_I]
         self.lib.hipGetErrorString.restype = ct.c_char_p
@@ -173,7 +185,8 @@ class LiveHipGraphDriver:
         }
         for name, args in signatures.items():
             getattr(self.lib, name).argtypes = list(args)
-        self.kernels.launch.argtypes = [ct.c_char_p, _P, _P, _P, _P, _I]
+        if self.kernels is not None:
+            self.kernels.launch.argtypes = [ct.c_char_p, _P, _P, _P, _P, _I]
         self.stream = _P()
         self.allocations: dict[int, int] = {}
         self.graphs: set[_Graph] = set()
@@ -205,6 +218,47 @@ class LiveHipGraphDriver:
             "sharedMemPerBlock",
         )
         return dict(zip(fields, values), name=name.value.decode(), gcnArchName=arch.value.decode())
+
+    @cached_property
+    def _hipcc_version(self):
+        try:
+            output = subprocess.check_output(["/usr/bin/hipcc", "--version"], text=True, timeout=5)
+        except subprocess.SubprocessError as exc:
+            raise RuntimeError("cannot identify HIP compiler") from exc
+        if not output.strip():
+            raise RuntimeError("empty HIP compiler version")
+        return "hipcc " + output.splitlines()[0].strip()
+
+    def calibration_info(self):
+        device, runtime, driver = _I(), _I(), _I()
+        bus = ct.create_string_buffer(32)
+        self.call("hipGetDevice", ct.byref(device))
+        self.call("hipDeviceGetPCIBusId", bus, len(bus), device)
+        self.call("hipRuntimeGetVersion", ct.byref(runtime))
+        self.call("hipDriverGetVersion", ct.byref(driver))
+        return dict(self.info(), pci_bus_id=bus.value.decode(), runtime_version=str(runtime.value),
+                    driver_version=str(driver.value), compiler=self._hipcc_version)
+
+    @cached_property
+    def learn_probes(self):
+        return ct.CDLL(str(build("libhip_learn_probes.so")))
+
+    @cached_property
+    def learn_workload(self):
+        flags = getattr(self, "_kernel_flags", _kernel_build_flags())
+        return ct.CDLL(str(build("libhip_learn_workload.so", flags)))
+
+    def query_kernel_attrs(self, op, variant, dims, block_threads, dynamic_smem_bytes=0, **options):
+        from .learn_probes import _image_digest, query_hip_kernel_attrs
+        if self._capturing:
+            raise RuntimeError("query resources outside graph capture")
+        if op.startswith("selkie_hip_"):
+            library = self.learn_probes
+        else:
+            library = self.learn_workload
+            if self.kernels is not None and getattr(self, "_kernel_flags", None) is not None:
+                options.setdefault("image_digest", _image_digest(self.kernels._name))
+        return query_hip_kernel_attrs(library, op, variant, dims, block_threads, dynamic_smem_bytes, **options)
 
     def sync(self) -> None:
         self.call("hipStreamSynchronize", self.stream)

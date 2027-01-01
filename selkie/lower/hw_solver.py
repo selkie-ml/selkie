@@ -3,7 +3,7 @@ from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from hashlib import sha256
 import json
-from math import ceil, gcd, isfinite, lcm, prod
+from math import ceil, gcd, isfinite, lcm, log1p, prod
 from typing import Literal
 
 from .._schedule import Schedule
@@ -19,7 +19,7 @@ from ..sim import (GuardrailReport, HeteroBoundary, HeteroOp, HeteroProgram, Het
                    _tile_quanta, chain_cout_shards, pool_supports_op, predict_chain_region,
                    predict_column_shard, predict_pool_op, simulate_heterogeneous)
 from ..target import (PhysicalCalibrationOverlay, SkuFingerprint, SkuFingerprintMismatch,
-                      TargetProfile, apply_tier_b_overlay)
+                      TargetProfile, apply_tier_b_overlay, directional_memory_us)
 from .contraction_ir import CoissueMode, uses_mpp
 from .gqa_flash_decode import DecodeResources, select_split_kv
 from .io_floor import expected_active_experts
@@ -157,6 +157,25 @@ def select_sync_strategy(profile_or_hw: TargetProfile | HardwareKnowledge,
     return min(enumerate_sync_strategies(profile_or_hw, query), key=lambda d: d.estimated_delta_us)
 
 
+DispatchMode = Literal["graphed", "direct", "device"]
+STATIC_SPILL_COEFFICIENT = 0.0
+
+
+def occupancy_penalty(o_ref, o_res):
+    """Loss relative to the occupancy already attainable at this grid size."""
+    if o_res is None or not o_ref:
+        return 0.
+    _numbers(o_ref, o_res, maximum=1.)
+    return max(0., 1. - min(o_ref, o_res) / o_ref)
+
+
+def spill_risk(local_bytes):
+    if local_bytes is None:
+        return 0.
+    _numbers(local_bytes)
+    return min(1., log1p(local_bytes / 32) / log1p(1024 / 32))
+
+
 @dataclass(frozen=True, slots=True)
 class WorkloadQuery:
     M: int = 8
@@ -174,9 +193,11 @@ class WorkloadQuery:
     allow_emulated: bool = False
     order: OrderPolicy = OrderPolicy.EXACT
     reuse_k: int = 0
+    dispatch_mode: DispatchMode | None = None
 
     def __post_init__(self):
-        if (type(self.allowed_dtypes) is not tuple or not self.allowed_dtypes
+        if (self.dispatch_mode not in (None, "graphed", "direct", "device")
+                or type(self.allowed_dtypes) is not tuple or not self.allowed_dtypes
                 or any(type(d) is not str or not d.strip() for d in self.allowed_dtypes)
                 or self.packing not in ("unpacked", "prepacked")
                 or type(self.fused_epilogue) is not bool or type(self.allow_emulated) is not bool
@@ -831,7 +852,9 @@ def evaluate_split_k_cost(*, grid: int, cores: int, split_k: int, m: int, n: int
                           alu_tops: float = 1., clock: float = 1., rho: float = 1.,
                           serial_drain_us: float = 0., issue_us: float = 0., join: str | None = None,
                           split_overlay: SplitCostOverlay | None = None, expected_sku: str = "",
-                          k: int = 0, serial_k_us_per_4k: float = 0.0
+                          k: int = 0, serial_k_us_per_4k: float = 0.0,
+                          dram_write_gbs: float | None = None, l2_write_gbs: float | None = None,
+                          rw_turnaround_us_per_gb: float | None = None
                           ) -> SplitKCost:
     """Price a split on an unsplit grid. t_tile_us is *per partition*, including padding.
 
@@ -861,16 +884,21 @@ def evaluate_split_k_cost(*, grid: int, cores: int, split_k: int, m: int, n: int
         join = "ltw_slab" if overlay and not overlay.two_stage else "two_stage"
     if join not in ("two_stage", "ltw_slab") and not (split_k == 1 and join == "none"):
         raise ValueError("invalid split join")
+    if dram_write_gbs is None:
+        dram_write_gbs = dram_read_gbs
+    if l2_write_gbs is None:
+        l2_write_gbs = l2_gbs if l2_gbs is not None else dram_write_gbs
     if l2_gbs is None:
         l2_gbs = dram_read_gbs
-    _rates(dram_read_gbs, l2_gbs, alu_tops, clock)
-    dram = min(dram_read_gbs, l2_gbs)
+    _rates(dram_read_gbs, l2_gbs, dram_write_gbs, l2_write_gbs, alu_tops, clock)
 
-    def bandwidth(size):
+    def bandwidth(size, *, write=False):
+        cache = l2_write_gbs if write else l2_gbs
+        dram = min(dram_write_gbs if write else dram_read_gbs, cache)
         hit = min(1., l2_bytes / size) if size else 0.
         if hit_override is not None:
             hit = hit_override
-        return 1 / (hit / l2_gbs + (1 - hit) / dram)
+        return 1 / (hit / cache + (1 - hit) / dram)
 
     bw = bandwidth(working_set_bytes)
     groups = grid * split_k
@@ -882,7 +910,11 @@ def evaluate_split_k_cost(*, grid: int, cores: int, split_k: int, m: int, n: int
     _rates(coherent_1tg_gbs)
     saturation = min(cores, bw / coherent_1tg_gbs)
     eta_mem = wave_override or groups / (cores * full + (max(tail, saturation) if tail else 0.))
-    memory = (weight_bytes + split_k * replicated_input_bytes + output_bytes) / (bw * eta_mem * 1000)
+    if rw_turnaround_us_per_gb is not None:
+        _numbers(rw_turnaround_us_per_gb)
+    memory = directional_memory_us(weight_bytes + split_k * replicated_input_bytes, output_bytes,
+                                   bw, bandwidth(working_set_bytes, write=True),
+                                   rw_turnaround_us_per_gb, efficiency=eta_mem)
     compute = groups * t_tile_us / (cores * eta_wave)
     body = max(memory, compute) + (1 - rho) * min(memory, compute)
     serial_k_us = 0.0
@@ -891,15 +923,19 @@ def evaluate_split_k_cost(*, grid: int, cores: int, split_k: int, m: int, n: int
         body = max(body, serial_k_us)
     partials = split_k * m * n * acc_bytes if split_k > 1 else 0
     barrier = serial_drain_us + issue_us if partials and join == "two_stage" else 0.
-    alpha = 2. if join == "two_stage" else (split_k - 1) / split_k
-    workspace = alpha * partials / (bandwidth(partials) * 1000)
+    if join == "two_stage":
+        workspace = (partials / bandwidth(partials, write=True) + partials / bandwidth(partials)) / 1000
+    else:
+        workspace = (split_k - 1) / split_k * partials / (bandwidth(partials) * 1000)
     reduction = m * n * (split_k - 1) / (1e6 * alu_tops * clock)
     join_us = barrier + workspace + reduction
     return SplitKCost(body + join_us, body, memory, compute, join_us, barrier, workspace,
                       reduction, partials, eta_wave, eta_mem, bw, waves, serial_k_us)
 
 
-def _cost(hw, q, a, law, n, grid, split, join, rho, *, split_overlay: SplitCostOverlay | None = None,
+def _cost(hw, q, a, law, n, grid, split, join, rho, *, launch, turnaround,
+          serial_drain_us: float | None = None,
+          split_overlay: SplitCostOverlay | None = None,
           working_set_bytes: int = 0, coherent_1tg_gbs: float | None = None):
     """Issued work and compulsory traffic, including the split reduction, in microseconds."""
     main = hw.memory.main_level()
@@ -915,7 +951,7 @@ def _cost(hw, q, a, law, n, grid, split, join, rho, *, split_overlay: SplitCostO
     if not q.fused_epilogue:
         epilogue = (q.M * (q.K * a.q_in_rw_bytes + q.N * a.ep_out_rw_bytes) / (1000 * main.rw_gbs)
                     + q.M * (q.K + q.N) * a.ep_alu_ops / (1e6 * alu * clock)
-                    + a.extra_launches * hw.sync.issue_us)
+                    + a.extra_launches * launch)
     cores = hw.execution.cores
     if split_overlay or working_set_bytes or coherent_1tg_gbs is not None:
         cache = hw.memory.outer_cache()
@@ -928,11 +964,13 @@ def _cost(hw, q, a, law, n, grid, split, join, rho, *, split_overlay: SplitCostO
             weight_bytes=reads - lhs + coalescing,
             replicated_input_bytes=lhs, output_bytes=writes, acc_bytes=ceil(a.acc_bits / 8),
             working_set_bytes=working_set_bytes, dram_read_gbs=main.read_gbs,
+            dram_write_gbs=main.write_gbs, l2_write_gbs=cache.write_gbs if cache else None,
             l2_bytes=cache.full_hit_bytes if cache else 0, l2_gbs=cache.read_gbs if cache else None,
             coherent_1tg_gbs=hw.memory.coherent_1tg_gbs if coherent_1tg_gbs is None else coherent_1tg_gbs,
             t_tile_us=tile_ops * cores / (1e6 * throughput), rho=rho, alu_tops=alu, clock=clock,
-            serial_drain_us=hw.sync.serial_drain_us, issue_us=hw.sync.issue_us, join=join,
-            split_overlay=split_overlay)
+            serial_drain_us=hw.sync.serial_drain_us if serial_drain_us is None else serial_drain_us,
+            issue_us=launch, join=join,
+            split_overlay=split_overlay, rw_turnaround_us_per_gb=turnaround)
         return cost.total_us + epilogue, dict(
             memory_us=cost.memory_us, compute_us=cost.compute_us, serial_k_us=cost.serial_k_us,
             epilogue_us=epilogue,
@@ -948,7 +986,8 @@ def _cost(hw, q, a, law, n, grid, split, join, rho, *, split_overlay: SplitCostO
     lane_fill = min(1., n / 64)
     reads += max(0, ceil(q.N / n) - ceil(q.N / 64)) * ceil(q.M * q.K * a.a_bits / 8)
     occupancy = min(1., grid * split / cores) * lane_fill
-    memory = ((reads + coalescing) / main.read_gbs + writes / main.write_gbs) / (1000 * occupancy)
+    memory = directional_memory_us(reads + coalescing, writes, main.read_gbs, main.write_gbs,
+                                   turnaround, efficiency=occupancy)
     throughput *= occupancy
     compute = ops / (1e6 * throughput)
     overlap = rho * min(compute, memory)
@@ -957,7 +996,7 @@ def _cost(hw, q, a, law, n, grid, split, join, rho, *, split_overlay: SplitCostO
     workspace_us = (partials / main.write_gbs + partials / main.read_gbs) / 1000
     reduction_us = q.M * q.N * (split - 1) / (1e6 * alu * clock)
     if join == "two_stage":
-        reduction_us += hw.sync.issue_us + hw.sync.serial_drain_us
+        reduction_us += launch + (hw.sync.serial_drain_us if serial_drain_us is None else serial_drain_us)
     # Subtract the covered work first so fully hidden compute cannot perturb
     # a memory-bound tie between atoms with identical traffic.
     body = max(memory, compute) + (min(memory, compute) - overlap)
@@ -974,7 +1013,7 @@ def _k_step(a, law, qk):
     return lcm(qk, vector_bits // gcd(a.a_bits, vector_bits), vector_bits // gcd(a.b_bits, vector_bits))
 
 
-def _staging(hw, q, a, dma, single, m, n, qk):
+def _staging(hw, q, a, dma, single, m, n, qk, launch, turnaround):
     sp = hw.memory.scratchpad()
     cap = _scratchpad_capacity(sp)
     drain = hw.execution.k_drain_max
@@ -1025,7 +1064,7 @@ def _staging(hw, q, a, dma, single, m, n, qk):
                 # Occupancy scales both bodies equally. Join and workspace
                 # costs are identical, so compare an unsplit full wave.
                 return min((direct, panel), key=lambda p: _cost(
-                    hw, q, a, p[0], n, hw.execution.cores, 1, "none", 1.)[0])
+                    hw, q, a, p[0], n, hw.execution.cores, 1, "none", 1., launch=launch, turnaround=turnaround)[0])
         return direct
     return best
 
@@ -1063,7 +1102,14 @@ def _candidate(hw, profile, q, a, rejected, split, panel_width=64, *, split_over
     qm, qn, qk = _tile_quanta(a)
     m = _round_up(min(q.M, 64), qm)
     n = _round_up(min(q.N, panel_width), qn)
-    law, k, pad, live, cap = _staging(hw, q, a, dma, single, m, n, qk)
+    count = q.layers * q.ops_per_layer
+    eager = (profile and profile.direct_launch_us) or sync.eager_dispatch_us
+    graph_saving = count * max(0., eager - sync.issue_us)
+    use_graph = sync.has_graph and (q.dispatch_mode == "graphed" or
+                                   q.dispatch_mode is None and graph_saving > sync.graph_launch_us)
+    launch = sync.issue_us if use_graph or q.dispatch_mode == "device" else eager
+    turnaround = profile.rw_turnaround_us_per_gb if profile else None
+    law, k, pad, live, cap = _staging(hw, q, a, dma, single, m, n, qk, launch, turnaround)
     if dma and sp is not None and law.mode == "vmem_dma_double_buf":
         # Prefer overlap, then the longest aligned K step and widest N panel.
         # Keep the failed allocation for guardrail diagnostics if none fit.
@@ -1101,14 +1147,23 @@ def _candidate(hw, profile, q, a, rejected, split, panel_width=64, *, split_over
     if split_overlay and split_overlay.two_stage:
         win = False
     join = "none" if split == 1 else "ltw_slab" if win else "two_stage"
-    graph_saving = q.layers * q.ops_per_layer * max(0., sync.eager_dispatch_us - sync.graph_node_us)
     threshold = mem.main_level().full_hit_bytes // 2
     prefer_host = q.static_table_bytes > threshold or not _ram_fits(mem, q, a, split, False, law.layout)
     offload = prefer_host and _ram_fits(mem, q, a, split, True, law.layout)
     rho = (sp.dma_overlap_eff if sp and buffers == 2 else 0.) if dma and staged else 1.
+    drain_us = (profile.graphed_serial_drain_us
+                if use_graph and profile and profile.graphed_serial_drain_us is not None
+                else profile.direct_serial_drain_us
+                if (not use_graph and q.dispatch_mode != "device") and profile and profile.direct_serial_drain_us is not None
+                else sync.serial_drain_us)
     estimate, evidence = _cost(hw, q, a, law, n, grid, split, join, rho,
+                               launch=launch, turnaround=turnaround, serial_drain_us=drain_us,
                                split_overlay=split_overlay, working_set_bytes=working_set_bytes,
                                coherent_1tg_gbs=coherent_1tg_gbs)
+    if q.dispatch_mode != "device":
+        dispatch = count * launch + (sync.graph_launch_us if use_graph else 0.)
+        evidence["dispatch_us"] = dispatch
+        estimate += dispatch
     evidence.update(staging_tops=law.realized_tops, law_smem_bytes=law.smem_bytes,
                     min_vec_bytes=law.min_vec_bytes,
                     scratchpad_bytes=live * buffers, scratchpad_cap_bytes=cap,
@@ -1126,7 +1181,7 @@ def _candidate(hw, profile, q, a, rejected, split, panel_width=64, *, split_over
     plan = HardwareLoweringPlan(
         a.tag, a.a_dtype, a.b_dtype, a.acc_dtype, rejected, mode, pad, law.layout, buffers,
         m, n, k, single, groups, ilp, swizzle, split, join, sync.has_pdl and sync.pdl_saved_us > 0,
-        sync.has_graph and graph_saving > sync.graph_launch_us, sync.has_concurrent_epochs,
+        use_graph, sync.has_concurrent_epochs,
         offload, schedule, (), estimate, tuple((name, float(v)) for name, v in evidence.items()), law.packing)
     return replace(plan, guardrails=check_hardware_guardrails(hw, plan, q))
 

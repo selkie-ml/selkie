@@ -2,7 +2,9 @@
 from functools import cache
 from importlib import import_module
 import sys
+import time
 from types import ModuleType
+from typing import Literal
 
 __version__ = "0.3.1"
 __all__ = (
@@ -315,7 +317,10 @@ class _Package(ModuleType):
     def __setattr__(self, name, value):
         if isinstance(value, ModuleType) and value.__name__ == __name__ + "." + name:
             # Preserve the public functions that share a submodule name.
-            if name in ("probe", "optimize", "sensitivity"):
+            if name == "optimize":
+                value._resolve_calibration = _resolve_calibration
+                return
+            if name in ("probe", "sensitivity"):
                 return
             if name == "model_sim":
                 value._register_platform_partitioner(_partition_platform)
@@ -425,64 +430,68 @@ def resolve_profile(target="auto", *, probe_fn=None):
     return _model_sim.resolve_profile(target, probe_fn=probe_fn)
 
 
-def optimize(model_spec, target="auto", **options):
+def _resolve_calibration(target, learning_mode, strict_calibration):
+    """Composition hook shared by the public and direct optimizer entry points."""
+    provenance = None
+    live = target if isinstance(target, str) else getattr(getattr(target, "key", None), "backend", None)
+    if strict_calibration or learning_mode == "auto" and live in (
+            "auto", "cuda_cute", "rocm_hip", "metal4", "metal4_nax", "metal3_simdgroup",
+            "tpu_pallas", "cpu_sme", "host_cpu"):
+        with open_learning(target, learning_mode=learning_mode, strict_calibration=strict_calibration) as session:
+            session.calibrate()
+            provenance = session.calibration_provenance
+            if session.backend is not None:
+                target = session._profile()
+    if learning_mode == "auto" and isinstance(target, str) and target != "auto":
+        _register_drivers(target)
+    return target, provenance
+
+
+def optimize(model_spec, target="auto", *, learning_mode: Literal["auto", "prediction_only"] = "auto",
+             strict_calibration: bool = False, **options):
     _search = _optional("optimize")
     if _search is None:
         raise ImportError("Selkie schedule optimization is unavailable")
-    _register_drivers(target)
-    return _search.optimize(model_spec, target, **options)
+    return _search.optimize(model_spec, target, learning_mode=learning_mode,
+                            strict_calibration=strict_calibration, **options)
 
 
 def open_learning(target="auto", *, root=None, kink_record=None, backend=None, evidence=None,
-                  promotion=None, scheduler=None, clock_ns=None):
+                  promotion=None, scheduler=None, clock_ns=None,
+                  learning_mode: Literal["auto", "prediction_only"] = "auto",
+                  strict_calibration: bool = False, budget_s=None):
     """Open a synchronous learning session. Catalog profiles remain offline."""
-    from .runtime.learn_session import LearningSession
+    clock = clock_ns or time.monotonic_ns
+    start = clock()
+    from .runtime.learn_registry import resolve_learning_backend
+    from .runtime.learn_session import LearningSession, PASSIVE_DEADLINE_S
 
     if backend is None:
-        modules = {"cuda_cute": ".backends.cuda_cute.learn", "metal4": ".backends.metal4.learn",
-                   "metal4_nax": ".backends.metal4.learn", "metal3_simdgroup": ".backends.metal4.learn",
-                   "tpu_pallas": ".backends.tpu_pallas.learn"}
-        name = target if isinstance(target, str) else getattr(getattr(target, "key", None), "backend", None)
-        names = ("metal4", "cuda_cute", "tpu_pallas") if name == "auto" else (name,)
-        for name in names:
-            if name not in modules:
-                continue
-            try:
-                adapter = import_module(modules[name], __name__)
-                factory = getattr(adapter, "open_learning_backend", None) or getattr(adapter, "open_backend", None)
-                if factory is not None:
-                    candidate = factory(target)
-                    if candidate is not None:
-                        # Auto-opened backends without workload compile/verify bindings cannot execute live tune/compile;
-                        # close them and stay safely in offline prediction-only mode.
-                        has_cuda_src = (getattr(candidate, "backend", None) != "cuda_cute"
-                                        or getattr(candidate, "source_fn", None) is not None)
-                        has_compile = (getattr(candidate, "_compile", None) is not None
-                                       and getattr(candidate, "_verify", None) is not None)
-                        if has_cuda_src and has_compile:
-                            backend = candidate
-                            break
-                        close_fn = getattr(candidate, "close", None)
-                        if callable(close_fn):
-                            close_fn()
-            except (ImportError, OSError, RuntimeError):
-                continue
-    return LearningSession(target, root=root, kink_record=kink_record, backend=backend, evidence=evidence,
-                           promotion=promotion, scheduler=scheduler, clock_ns=clock_ns)
+        budget = PASSIVE_DEADLINE_S if budget_s is None else budget_s
+        backend = resolve_learning_backend(target, learning_mode=learning_mode, clock_ns=clock_ns,
+                                           deadline_ns=start + round(budget * 1e9))
+    session = LearningSession(target, root=root, kink_record=kink_record, backend=backend, evidence=evidence,
+                              promotion=promotion, scheduler=scheduler, clock_ns=clock_ns,
+                              learning_mode=learning_mode, strict_calibration=strict_calibration)
+    session._discovery_ns = max(0, clock() - start)
+    return session
 
 
 def tune(model_spec, target="auto", *, batch_sizes=(1,), tune_batch=False, draft_ms=(0, 1, 2, 3),
          burst_ks=(1,), kv_dtypes=None, allow_kv_quant=False, max_kl=None, sla_ms=None, ctx=2048,
          budget_s: float, max_ram_bytes=None, root=None, kink_record=None, backend=None,
-         evidence=None, promotion=None, scheduler=None, clock_ns=None):
+         evidence=None, promotion=None, scheduler=None, clock_ns=None,
+         learning_mode: Literal["auto", "prediction_only"] = "auto",
+         strict_calibration: bool = False):
     """Validate the sweep before opening any backend or persistent namespace."""
     from .runtime.learn_session import TuneConfig
 
     config = TuneConfig(batch_sizes=batch_sizes, tune_batch=tune_batch, draft_ms=draft_ms,
                         burst_ks=burst_ks, kv_dtypes=kv_dtypes, allow_kv_quant=allow_kv_quant,
                         max_kl=max_kl, sla_ms=sla_ms, ctx=ctx, budget_s=budget_s, max_ram_bytes=max_ram_bytes)
-    with open_learning(target, root=root, kink_record=kink_record, backend=backend, evidence=evidence,
-                       promotion=promotion, scheduler=scheduler, clock_ns=clock_ns) as session:
+    with open_learning(target, root=root, kink_record=kink_record, backend=backend, evidence=evidence, budget_s=budget_s,
+                       promotion=promotion, scheduler=scheduler, clock_ns=clock_ns,
+                       learning_mode=learning_mode, strict_calibration=strict_calibration) as session:
         return session.tune(model_spec, config)
 
 

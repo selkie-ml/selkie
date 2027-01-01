@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields, replace
+from functools import wraps
 from itertools import product
 import math
 import random
@@ -18,18 +19,25 @@ from ..lower.learn_verify import (ALPHA_LIFETIME_DEFAULT, EmpiricalKellyState, b
 from ..model_sim import backend_for_profile, resolve_profile, simulate_model
 from ..models import Qwen4Config, build_model_spec, qwen4_speculative_pair
 from ..optimize import _plan_for_learning
-from ..target import CounterSample, LearnKey, SYNTHETIC_M5U_PROFILE
+from ..target import CounterSample, LearnKey, SYNTHETIC_M5U_PROFILE, TargetProfile
 from ..verifier import verify_speculative_pair, verify_static_isolation
 from .learn_artifacts import artifact_key
 from .learn_contracts import (AcquisitionRequest, Bundle, Campaign, CandidateRef, ComparisonRequest, CompileGroup,
                               CompileRequest, DecisionRecord, EState, EvidenceService, Experiment, KinkRecordLike,
-                              LearningBackend, LiveIdentity, MatchedBlock, Monitor, MonitorRecord, OperationalRow,
+                              LiveIdentity, MatchedBlock, Monitor, MonitorRecord, OperationalRow,
                               Posterior, PromotionService, RoofRequest, SafetyProof, SchedulerService,
                               StaticDesignRow, Wave56Snapshot)
 from .learn_export import measured_regret
-from .learn_fit import admit_roof_packet, apply_physical, fit_posterior, physical_priors, predict_local_us
+from .learn_fit import (admit_roof_packet, apply_physical, fit_posterior, physical_priors,
+                        predict_local_us, sample_environment, stock_digest)
 from .learn_monitor import PromotionRollbackSentinel, start_monitor
-from .learn_store import LearnStore
+from .learn_store import LearnStore, IncompatibleSchema, lock_budget
+from .learn_calibration import (active_fit, active_overlay, admit_roof_channels, apply_provider_decision,
+                                build_provenance, calibration_regime, channel_freshness, durable_fit,
+                                merge_channels, next_cache, update_channel_drift)
+from .learn_contracts import (CHANNELS, CalibrationBackend, CalibrationDegradedError,
+                              CalibrationProvenance, Channel, PhysicalFit)
+from .learn_registry import inspect_capabilities, packet_method
 
 
 PASSIVE_DEADLINE_S = 4.8
@@ -133,7 +141,16 @@ class TuneCell:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class TuneReport:
+class _CalibrationReport:
+    calibration_status: str = "stock"
+    calibration_generation: int | None = None
+    calibrated_channels: tuple[Channel, ...] = ()
+    calibration_reasons: tuple[str, ...] = ()
+    calibration_provenance: CalibrationProvenance | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TuneReport(_CalibrationReport):
     schema: str = LEARN_REPORT_SCHEMA
     key_digest: str | None
     status: str
@@ -157,7 +174,7 @@ class TuneReport:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class LearnResult:
+class LearnResult(_CalibrationReport):
     schema: str = LEARN_REPORT_SCHEMA
     enabled: bool = True
     key_digest: str | None = None
@@ -184,6 +201,8 @@ class LearnResult:
     def to_learning_dict(self) -> dict:
         result = {f.name: getattr(self, f.name) for f in fields(self)
                   if f.name not in ("optimize_result", "sim_report", "posterior")}
+        if self.calibration_provenance:
+            result["calibration_provenance"] = self.calibration_provenance.to_dict()
         canonical_json(result)  # Fail closed on nonfinite metrics.
         return result
 
@@ -197,7 +216,7 @@ def _offline_target(name):
     # learning session can only obtain a live profile through identity().
     if name in ("auto", "synthetic"):
         return SYNTHETIC_M5U_PROFILE
-    if name in ("cuda_cute", "metal4", "metal4_nax", "metal3_simdgroup", "tpu_pallas"):
+    if name in ("cuda_cute", "metal4", "metal4_nax", "metal3_simdgroup", "tpu_pallas", "rocm_hip", "cpu_sme", "host_cpu"):
         return None
     raise ValueError(f"unknown offline target {name!r}")
 
@@ -285,18 +304,49 @@ class _Trial:
     require_exact: bool
 
 
+def _bounded_io(operation):
+    """Impose the same outer limit on indirect calls into the private store."""
+    @wraps(operation)
+    def run(self, *args, **kwargs):
+        if operation.__name__ == "tune":
+            budget = (args[1] if len(args) > 1 else kwargs["config"]).budget_s
+        else:
+            budget = self.passive_deadline_s - self.passive_reserve_s
+        with lock_budget(time.monotonic_ns() + round(budget * 1e9) - self._discovery_ns):
+            return operation(self, *args, **kwargs)
+    return run
+
+
 class LearningSession:
     def __init__(self, target="auto", *, root=None, kink_record: KinkRecordLike | None = None,
-                 backend: LearningBackend | None = None, evidence: EvidenceService | None = None,
+                 backend: CalibrationBackend | None = None, evidence: EvidenceService | None = None,
                  promotion: PromotionService | None = None, scheduler: SchedulerService | None = None,
                  clock_ns: Callable[[], int] | None = None, passive_deadline_s: float = PASSIVE_DEADLINE_S,
-                 passive_reserve_s: float = PASSIVE_RESERVE_S):
+                 passive_reserve_s: float = PASSIVE_RESERVE_S,
+                 learning_mode: Literal["auto", "prediction_only"] = "auto", strict_calibration: bool = False):
+        if learning_mode not in ("auto", "prediction_only") or type(strict_calibration) is not bool:
+            raise ValueError("invalid learning options")
+        self.learning_mode, self.strict_calibration = learning_mode, strict_calibration
+        if learning_mode == "prediction_only":
+            backend = evidence = scheduler = promotion = None
+        self._fit: PhysicalFit | None = None
+        self._generation = None
+        self._effective = self._effective_key = None
+        self._calibration_reasons = ()
+        self._cache_hit = False
+        self._reader = None
+        self._design_cache = None
+        self._refresh = False
+        self._caps = None
         if (not _positive(passive_deadline_s) or type(passive_reserve_s) not in (int, float)
                 or not math.isfinite(passive_reserve_s) or passive_reserve_s < 0):
             raise ValueError("invalid passive time limits")
         self.target, self.root, self.kink_record = target, root, kink_record
         self.backend, self.evidence, self.promotion, self.scheduler = backend, evidence, promotion, scheduler
         self._clock_ns = clock_ns or time.monotonic_ns
+        self._discovery_ns = 0
+        self._clock_origin = time.time_ns() - clock_ns() if clock_ns else None
+        self.provider_diagnostics = {}
         self.passive_deadline_s, self.passive_reserve_s = passive_deadline_s, passive_reserve_s
         self._identity: LiveIdentity | None = None
         self._store: LearnStore | None = None
@@ -334,6 +384,8 @@ class LearningSession:
                 if self.backend is not None:
                     self.backend.close()
             finally:
+                if self._reader is not None:
+                    self._reader.close()
                 if self._store is not None:
                     self._store.close()
 
@@ -361,12 +413,12 @@ class LearningSession:
                 raise ValueError("posterior namespace mismatch")
             self._check(deadline)
             if self._store is None:
-                self._store = LearnStore.open(key, root=self.root)
-            self._hydrate(self._store.read_control())
-            if self.evidence is None and self._posterior is None:
+                self._store = LearnStore.open(key, root=self.root, deadline_ns=self._io_deadline(deadline))
+            self._hydrate(self._store.read_control(deadline_ns=self._io_deadline(deadline)))
+            if self.evidence is None and self._posterior is None and not self._fit:
                 self._check(deadline)
                 design = self._design()
-                self._posterior = fit_posterior(self._store.read_evidence(design=design),
+                self._posterior = fit_posterior(self._store.read_evidence(design=design, deadline_ns=self._io_deadline(deadline)),
                                                 profile=self._identity.profile, key=key, design=design)
         return self._posterior
 
@@ -398,26 +450,277 @@ class LearningSession:
         self._checkpoint = CandidateRef(ctx, digest, digest_json((self._identity.key.compiler_hash, digest)), True)
 
     def _design(self):
-        return Design(key_digest=self._identity.key.digest, physical_priors=physical_priors(self._identity.profile))
+        if self._design_cache is None:
+            self._design_cache = Design(key_digest=self._identity.key.digest,
+                                        physical_priors=physical_priors(self._identity.profile))
+        return self._design_cache
+
+    def _io_deadline(self, deadline):
+        # Injected test clocks can have a different epoch from POSIX monotonic.
+        if deadline is not None:
+            return time.monotonic_ns() + max(0, deadline - self._clock_ns())
+
+    @property
+    def _executable(self):
+        c = self._caps
+        return bool(c and c.workload_compile and c.workload_verify and c.matched_measurement
+                    and c.activation and c.rollback)
+
+    def _calibration_report(self):
+        reasons = self._calibration_reasons
+        if not self._physical and not reasons:
+            reasons = ("PREDICTION_ONLY" if self.learning_mode == "prediction_only" else "NO_CALIBRATION",)
+        prov = build_provenance(self._fit, namespace_digest=self._identity.key.digest if self._identity else None,
+                                stale=bool(self._fit and self._fit.provenance.state == "STALE_CACHED"),
+                                reasons=reasons)
+        if self._physical and not self._fit:
+            prov = CalibrationProvenance("PARTIAL_CALIBRATED", ("bw", "graphed_issue", "drain"),
+                                         ("V1",), self._posterior.key.digest)
+        status = ("stale" if prov.state == "STALE_CACHED" else "cached" if self._cache_hit else
+                  "complete" if prov.state == "FULL_CALIBRATED" else "partial" if self._physical else
+                  "rejected" if self._calibration_reasons else "stock")
+        return dict(calibration_status=status, calibration_generation=self._generation,
+                    calibrated_channels=prov.channels, calibration_reasons=prov.reasons,
+                    calibration_provenance=prov)
+
+    @property
+    def calibration_provenance(self):
+        return self._calibration_report()["calibration_provenance"]
+
+    def _start(self):
+        start = self._clock_ns() - self._discovery_ns
+        self._discovery_ns = 0
+        return start
+
+    def _now(self):
+        # An injected monotonic clock can advance independently of wall time.
+        if self._clock_origin is None:
+            return time.time_ns()
+        return max(time.time_ns(), self._clock_origin + self._clock_ns())
+
+    def _clocks(self):
+        return dict(clock_core_mhz=getattr(self.backend, "sustained_clock_core_mhz", None),
+                    clock_memory_mhz=getattr(self.backend, "sustained_clock_memory_mhz", None))
+
+    def _expire(self):
+        if self._fit:
+            self._fit = active_overlay(self._fit, now_ns=self._now(), **self._clocks())
+            if not self._fit:
+                self._generation = self._effective_key = self._effective = None
+                self._cache_hit = False
+
+    def _collect_packet(self, request, deadline):
+        acquire = packet_method(self.backend)
+        if acquire is None:
+            return None
+        self._check(deadline)
+        try:
+            packet = acquire(request, deadline_ns=deadline)
+        except (OSError, RuntimeError) as exc:
+            if type(exc).__name__ == "TeardownWipeError" or "wipe" in str(exc).lower():
+                self.close()
+            raise
+        proof = getattr(packet, "safety", None)
+        if proof is not None and (not getattr(proof, "wipe_ok", True) or getattr(proof, "leaked_bytes", 0)):
+            self.close()
+            raise RuntimeError("calibration wipe failed")
+        if packet is not None and (type(proof) is not SafetyProof or proof.isolation_ok is not True):
+            self._calibration_reasons = ("SAFETY_FAILED",)
+            return None
+        self._check(deadline)
+        if packet is None:
+            self._calibration_reasons = ("NO_PACKET",)
+        return packet
+
+    def _provider_fit(self, packet, deadline):
+        fit = getattr(self.backend, "fit_calibration", None)
+        if callable(fit):
+            self._check(deadline)
+            diagnostics = fit(packet, records=(), anchors=())
+            if not isinstance(diagnostics, dict):
+                raise ValueError("invalid provider diagnostics")
+            self.provider_diagnostics = diagnostics
+            self._check(deadline)
+            return diagnostics
+        return None
+
+    def _require_calibration(self):
+        self._expire()
+        if self.strict_calibration and not self._physical:
+            raise CalibrationDegradedError(", ".join(self.calibration_provenance.reasons))
+
+    def _ensure_physical(self, deadline_ns: int) -> None:
+        if self._closed:
+            raise RuntimeError("closed learning session")
+        self._calibration_reasons = ()
+        try:
+            self._acquire_physical(deadline_ns)
+        except IncompatibleSchema:
+            self._calibration_reasons = ("INCOMPATIBLE_SCHEMA",)
+        except (OSError, ValueError, RuntimeError) as exc:
+            if self._closed or isinstance(exc, TimeoutError):
+                raise
+            self._calibration_reasons = (str(exc) or type(exc).__name__,)
+        self._require_calibration()
+
+    def _acquire_physical(self, deadline, *, cache_only=False):
+        self._expire()
+        if self.learning_mode == "prediction_only":
+            return
+        if self.backend is None:
+            self._snapshot(deadline)
+            return
+        self._check(deadline)
+        if self._caps is None:
+            self._caps = inspect_capabilities(self.backend)
+        probe = getattr(self.backend, "probe_source_digest", None)
+        # Preserve the explicit Wave 49 evidence service and its fixed ABI.
+        acquire = packet_method(self.backend)
+        legacy = acquire is not None and acquire == getattr(self.backend, "roof_packet", None)
+        if (not probe and acquire is not None) or (legacy and self.evidence is not None):
+            self._snapshot(deadline)
+            if not cache_only and (not self._physical or self._refresh):
+                self._roof(deadline)
+            return
+        if self._identity is None:
+            self._identity = self.backend.identity()
+            if type(self._identity) is not LiveIdentity:
+                self._identity = None
+                raise ValueError("expected live identity")
+        if not probe or not self._caps.roof_channels:
+            self._calibration_reasons = ("NO_ROOF_CHANNELS",)
+            return
+        check_digest(probe)
+        identity = self._identity
+        payload = getattr(self.backend, "regime_payload", None)
+        regime = calibration_regime(identity, probe, payload,
+                                    device_ceilings=getattr(self.backend, "device_ceilings", None))
+        if self._fit and self._fit.regime_digest != regime:
+            self._fit = self._generation = self._effective_key = self._effective = None
+            self._cache_hit = False
+        overlay = self._fit if self._fit and not self._fit.persistable else None
+        if overlay and not self._refresh:
+            return
+        design = self._design()
+        if self._reader is None:
+            self._reader = LearnStore.open(identity.key, root=self.root, readonly=True,
+                                           deadline_ns=self._io_deadline(deadline))
+        try:
+            cache = self._reader.read_physical(deadline_ns=self._io_deadline(deadline))
+        except IncompatibleSchema:
+            raise
+        except ValueError:
+            if cache_only:
+                raise
+            # Recheck under the exclusive lock before quarantining. A racing
+            # writer might already have replaced the damaged generation.
+            with LearnStore.open(identity.key, root=self.root, deadline_ns=self._io_deadline(deadline)) as store:
+                try:
+                    cache = store.read_physical(deadline_ns=self._io_deadline(deadline))
+                except IncompatibleSchema:
+                    raise
+                except ValueError:
+                    cache = None
+        clocks = self._clocks()
+        self._cache_hit = False
+        self._generation = None
+        self._fit = overlay
+        durable = None
+        pending = self._caps.roof_channels
+        if cache and cache.current:
+            current = cache.current
+            if (current.measurement_contract_digest == probe and current.fit.regime_digest == regime
+                    and current.fit.stock_profile_digest == stock_digest(identity.profile)
+                    and current.fit.design_digest == design.design_digest):
+                durable = active_fit(cache, now_ns=self._now(), **clocks)
+                if not overlay:
+                    self._fit = durable
+                if durable and not overlay:
+                    self._generation = current.generation
+                    self._cache_hit = True
+                    states = channel_freshness(current, now_ns=self._now(), **clocks)
+                    # A failed channel must not turn every fresh partial hit
+                    # into a probe. Retry it at the next scheduled refresh.
+                    missing = {d.channel for d in current.fit.decisions if not d.accepted}
+                    pending = {c for c in pending - missing
+                               if states[c] != "fresh" or c not in self._fit.channels}
+                    if pending:
+                        pending.update(missing & self._caps.roof_channels)
+                    elif getattr(self.backend, "capabilities", None) is not None:
+                        pending.update(d.channel for d in current.fit.decisions
+                                       if d.channel in self._caps.roof_channels and
+                                       "NOT_REQUESTED" in d.reasons)
+                    if not pending and not self._refresh:
+                        return
+        if cache_only:
+            return
+        if self._refresh:
+            pending = self._caps.roof_channels
+        cold_proof = getattr(self.backend, "cold_proof", "flush")
+        rotating = cold_proof == "rotating_arena"
+        request = RoofRequest(design.key_digest, design.design_digest, probe, "selkie.learn.roof.v2",
+                              tuple(c for c in CHANNELS if c in pending), regime,
+                              cold_proof=cold_proof,
+                              arena_bytes=getattr(self.backend, "arena_bytes", None) if rotating else None,
+                              rotation_slots=getattr(self.backend, "rotation_slots", None) if rotating else None)
+        packet = self._collect_packet(request, deadline)
+        if packet is None:
+            return
+        candidate = admit_roof_channels(packet, identity=identity, request=request, design=design,
+                                         incumbent=durable, now_ns=self._now())
+        provider_diag = self._provider_fit(packet, deadline)
+        candidate = apply_provider_decision(candidate, provider_diag)
+        self._calibration_reasons = candidate.provenance.reasons
+        if not candidate.channels:
+            return
+        if cache and candidate.evidence_digest in cache.quarantined_digests:
+            self._calibration_reasons = ("QUARANTINED",)
+            return
+        self._check(deadline)
+        durable_cand = durable_fit(candidate)
+        if durable_cand is not None:
+            persisted = merge_channels(durable, durable_cand)
+            new = next_cache(cache, persisted, probe, packet=packet, now_ns=self._now())
+            with LearnStore.open(identity.key, root=self.root, deadline_ns=self._io_deadline(deadline)) as store:
+                if not store.compare_exchange_physical(new.generation - 1, new,
+                                                       deadline_ns=self._io_deadline(deadline)):
+                    self._calibration_reasons = ("GENERATION_CHANGED",)
+                    self._acquire_physical(deadline, cache_only=True)
+                    return
+            self._generation = new.generation
+            merged = persisted
+            if set(candidate.channels) - set(durable_cand.channels):
+                merged = merge_channels(merged, candidate)
+            if overlay and set(overlay.channels) - set(candidate.channels):
+                # A partial refresh may update disk while other channels still
+                # have eligible session-only measurements.
+                merged = merge_channels(merged, merge_channels(overlay, candidate))
+        else:
+            merged = merge_channels(self._fit, candidate)
+        self._fit = merged
+        self._cache_hit = False
+
+    def calibrate(self, *, budget_s: float | None = None, refresh: bool = False) -> PhysicalFit | None:
+        budget = self.passive_deadline_s if budget_s is None else budget_s
+        if not _positive(budget) or type(refresh) is not bool:
+            raise ValueError("invalid calibration budget or refresh flag")
+        self._refresh = refresh
+        try:
+            self._ensure_physical(self._start() + round(budget * 1e9))
+        except (_BudgetExhausted, TimeoutError):
+            self._calibration_reasons = ("BUDGET_EXHAUSTED",)
+            self._require_calibration()
+        finally:
+            self._refresh = False
+        return self._fit
 
     def _roof(self, deadline):
-        if self.backend is None or self._physical:
+        if self.backend is None:
             return
         design = self._design()
         probe_digest = getattr(self.backend, "probe_source_digest", None) or self._identity.key.compiler_hash
         request = RoofRequest(design.key_digest, design.design_digest, probe_digest)
-        self._check(deadline)
-        try:
-            packet = self.backend.roof_packet(request, deadline_ns=deadline)
-        except TimeoutError:
-            raise
-        except (OSError, RuntimeError) as exc:
-            # Never swallow failed wipe/teardown attestation — terminate the session immediately.
-            if type(exc).__name__ == "TeardownWipeError" or "wipe" in str(exc).lower():
-                self.close()
-                raise
-            return
-        self._check(deadline)
+        packet = self._collect_packet(request, deadline)
         if packet is None:
             return
         admission = admit_roof_packet(packet, design=design, expected_sku=self._identity.sku,
@@ -425,18 +728,20 @@ class LearningSession:
                                       allowlisted_probe_digests=frozenset({request.implementation_digest}))
         if not admission.accepted:
             return
+        self._provider_fit(packet, deadline)
         self._check(deadline)
         if self.evidence is not None:
             self.evidence.ingest_roof(packet)
         else:
-            self._store.merge_evidence(summarize(admission.observations, design=design), design=design)
+            self._store.merge_evidence(summarize(admission.observations, design=design), design=design,
+                                       deadline_ns=self._io_deadline(deadline))
             self._posterior = None
         self._check(deadline)
         self._snapshot(deadline)
 
     @property
     def _physical(self):
-        return self._posterior is not None and self._posterior.physical_accepted
+        return self._fit is not None or self._posterior is not None and self._posterior.physical_accepted
 
     @property
     def _initial_gain(self):
@@ -444,9 +749,22 @@ class LearningSession:
                                   any(f.decision == "enabled" for f in self._posterior.families))
 
     def _profile(self):
-        profile = self._identity.profile if self._identity else resolve_profile(self.target, probe_fn=_offline_target)
+        self._expire()
+        profile = (self.target if isinstance(self.target, TargetProfile) else
+                   self._identity.profile if self._identity else resolve_profile(self.target, probe_fn=_offline_target))
         if profile is None:
             return None
+        if self._fit:
+            token = (self._fit.key_digest, self._generation, self._fit.regime_digest,
+                     self._fit.evidence_digest, self._fit.channels)
+            if token != self._effective_key:
+                fit = self._fit
+                mode = fit.drain_mode
+                if mode == "graphed" and not profile.knowledge.sync.has_graph:
+                    mode = "direct"
+                self._effective = apply_physical(profile, fit, mode=mode, stock_profile=self._identity.profile)
+                self._effective_key = token
+            return self._effective
         return apply_physical(profile, self._posterior) if self._physical else profile
 
     def _result(self, start, *, reasons=(), initial_gain=False, **values):
@@ -454,7 +772,9 @@ class LearningSession:
         families = posterior.families if posterior else ()
         if self.backend is None and self.evidence is None:
             reasons = (*reasons, "no_live_identity")
-        return LearnResult(key_digest=posterior.key.digest if posterior else None, posterior=posterior,
+        self._require_calibration()
+        key = self._identity.key if self._identity else posterior.key if posterior else None
+        return LearnResult(key_digest=key.digest if key else None, posterior=posterior, **self._calibration_report(),
                            physical_accepted=self._physical, initial_gain=initial_gain or self._initial_gain,
                            active_families=tuple(f.family for f in families if f.decision == "enabled"),
                            prediction_only_families=tuple(f.family for f in families if f.decision == "prediction_only"),
@@ -463,14 +783,22 @@ class LearningSession:
 
     def simulate(self, spec, *, m=1, ctx=2048, e_l=1., codec_override=None, kv_codec_override=None,
                  allow_extrapolation=False, runtime="auto") -> LearnResult:
-        start = self._clock_ns()
-        self._snapshot()
+        start = self._start()
+        if self.backend and getattr(self.backend, "probe_source_digest", None):
+            if self._closed:
+                raise RuntimeError("closed learning session")
+            try:
+                self._acquire_physical(start + round(self.passive_deadline_s * 1e9), cache_only=True)
+            except (OSError, ValueError, _BudgetExhausted):
+                self._calibration_reasons = ("CACHE_UNAVAILABLE",)
+        else:
+            self._snapshot()
         profile = self._profile()
         if profile is None:
             return self._result(start, status="unavailable")
         report = simulate_model(spec, profile, m=m, ctx=ctx, e_l=e_l, codec_override=codec_override,
                                 kv_codec_override=kv_codec_override, allow_extrapolation=allow_extrapolation,
-                                runtime=runtime)
+                                runtime=runtime, calibration_provenance=self.calibration_provenance if self._fit else None)
         return self._result(start, sim_report=report)
 
     def ingest_profile(self, records, *, spec=None, m=16, ctx=2048, runtime="auto") -> LearnResult:
@@ -479,18 +807,71 @@ class LearningSession:
         if not rows:
             raise ValueError("empty profile")
         self._snapshot()
-        if self.evidence is not None and all(self._valid_row(row) for row in rows):
+        if all(self._valid_row(row) for row in rows):
             validation = validate_counter_batch((row.sample for row in rows),
                                                 expected_sku=self._identity.sku if self._identity else None)
-            if validation.accepted and self.evidence.ingest_operational(rows).accepted:
-                self._snapshot()
-                return self._result(start)
+            if validation.accepted and not any(sample_environment(validation.accepted_samples)):
+                self._monitor_physical(rows)
+                if self.evidence is not None and self.evidence.ingest_operational(rows).accepted:
+                    self._snapshot()
+                    return self._result(start)
         return self._result(start, status="diagnostic")
 
+    def _monitor_physical(self, rows):
+        """Score independent operational rows before ingesting their residuals."""
+        self._expire()
+        if not self._fit or not self._fit.persistable or self._generation is None:
+            return
+        stock, live = self._identity.profile, self._profile()
+        batches = {}
+
+        def rates(p, mode):
+            issue = p.knowledge.sync.eager_dispatch_us if mode == "direct" else p.issue_us
+            return p.dram_read_gbs, p.dram_write_gbs, issue, p.serial_drain_us
+
+        for row in rows:
+            sample = row.sample
+            mode = sample.static_attrs.get("dispatch_mode", "graphed")
+            launch = "direct_launch" if mode == "direct" else "graphed_issue"
+            axes = ("bw", "bw", launch, "drain")
+            active = {c for c, weight in zip(axes, row.design.physical) if weight}
+            if len(active) != 1 or not active.issubset(self._fit.channels):
+                continue
+            channel, = active
+            if channel == "drain" and mode != self._fit.drain_mode:
+                continue
+            shift = math.fsum(w * math.log(b/a) for w, a, b in
+                              zip(row.design.physical, rates(stock, mode), rates(live, mode)))
+            sigma = max(.01 if channel == "bw" else .03, (sample.iqr_over_median or 0.) / 1.349)
+            z = (math.log(sample.duration_us / row.stock_us) - shift) / sigma
+            batches.setdefault(channel, []).append(z)
+        for channel, scores in batches.items():
+            self.observe_calibration(channel, scores, generation=self._generation)
+
+    def observe_calibration(self, channel, z_scores, *, generation):
+        """Record one out-of-sample residual batch against its acquisition generation."""
+        if self._closed:
+            raise RuntimeError("closed learning session")
+        self._expire()
+        if (not self._fit or not self._fit.persistable or channel not in self._fit.channels or
+                not generation or generation != self._generation):
+            return False
+        with LearnStore.open(self._identity.key, root=self.root) as store:
+            cache = store.read_physical()
+            if not cache or cache.generation != generation:
+                return False
+            updated = update_channel_drift(cache, channel, z_scores)
+            if not store.compare_exchange_physical(generation, updated):
+                return False
+        self._fit = active_fit(updated, now_ns=self._now(), **self._clocks())
+        self._generation = updated.generation if self._fit else None
+        return True
+
     def _valid_row(self, row):
+        key = self._identity.key if self._identity else self._posterior.key if self._posterior else None
         if (type(row) is not OperationalRow or type(row.sample) is not CounterSample
-                or type(row.design) is not StaticDesignRow or self._posterior is None
-                or row.key_digest != self._posterior.key.digest or row.sample.parity_ok is not True
+                or type(row.design) is not StaticDesignRow or key is None
+                or row.key_digest != key.digest or row.sample.parity_ok is not True
                 or not _positive(row.stock_us) or row.design.family != row.sample.kernel_class
                 or row.design.family not in FAMILIES - {"physical"}
                 or (row.group_id, row.schedule_id) != (row.sample.group_id, row.sample.candidate_id)
@@ -815,9 +1196,9 @@ class LearningSession:
                 continue
             us = item.gpu_ms_per_round * 1000
             for family, ms in item.breakdown:
-                if ms > 0 and any(f.family == family and len(f.posterior.mean) == 1
+                if ms > 0 and self._posterior and not self._fit and any(f.family == family and len(f.posterior.mean) == 1
                                   for f in self._posterior.families):
-                    us += predict_local_us(ms * 1000, StaticDesignRow(family), self._posterior) - ms * 1000
+                    us += predict_local_us(ms * 1000, StaticDesignRow(family), self._posterior, physical_applied=True) - ms * 1000
             supported = ((f, ms) for f, ms in item.breakdown if f in FAMILIES)
             family = max(supported, key=lambda pair: pair[1], default=("dense", 0.))[0]
             experiment = self._experiment(candidate, spec.max_batch, us, family)
@@ -826,7 +1207,7 @@ class LearningSession:
             return None
         experiments = tuple(e for _, e in proposals.values())
         completed = frozenset(self._completed_experiments)
-        if self.scheduler is None:
+        if self.scheduler is None or self._posterior is None:
             first = next((e for e in experiments if e.experiment_id not in completed), None)
             if first is None:
                 return None
@@ -897,15 +1278,17 @@ class LearningSession:
                 values.update(certified_gain=True, selection="certified_candidate", status="qualified")
         return tuple(errors)
 
+    @_bounded_io
     def optimize(self, spec, *, max_ram_bytes=None, allow_bounded_reassoc=False, top_k=4, m=None,
                  ctx=None, e_l=None, codecs=None, speculative_ms=None, allow_codec_search=True) -> LearnResult:
-        start = self._clock_ns()
+        start = self._start()
         deadline = start + round(self.passive_deadline_s * 1e9) - round(self.passive_reserve_s * 1e9)
         values = {}
         reasons = ()
         try:
-            self._snapshot(deadline)
-            self._roof(deadline)
+            self._ensure_physical(deadline)
+            if self._executable and (self.promotion or self.scheduler) and self._store is None:
+                self._snapshot(deadline)
             self._check(deadline)
             profile = self._profile()
             if profile is None:
@@ -915,9 +1298,9 @@ class LearningSession:
                                       allow_bounded_reassoc=allow_bounded_reassoc, top_k=top_k, m=m, ctx=ctx,
                                       e_l=e_l, codecs=codecs, speculative_ms=speculative_ms,
                                       allow_codec_search=allow_codec_search, residual_log_path=None)
-            values["optimize_result"] = plan
+            values["optimize_result"] = replace(plan, calibration_provenance=self.calibration_provenance)
             self._check(deadline)
-            if self.backend is not None and (self.scheduler is not None or self.promotion is not None):
+            if self._executable and (self.scheduler is not None or self.promotion is not None):
                 proposal = self._recommend(plan, spec, m, ctx, deadline)
                 if proposal is not None:
                     reasons = self._try_bundle(proposal, deadline, values)
@@ -1064,9 +1447,13 @@ class LearningSession:
             return replace(cell, status="rejected", reasons=("sla_exceeded",))
         if self.backend is None or override is not None and cell.lossless:
             return replace(cell, reasons=("kv_simulation_only" if override is not None else "no_live_identity",))
+        if not self._executable or not self.promotion:
+            return replace(cell, reasons=("calibration_only",))
         return cell
 
     def _run_cell(self, cell, config, workload, deadline, cache, best):
+        if not self._executable or not self.promotion:
+            return replace(cell, reasons=("calibration_only",))
         if self._pending_confirm:
             return replace(cell, reasons=("confirmation_pending",))
         key = self._identity.key
@@ -1125,12 +1512,15 @@ class LearningSession:
             return replace(cell, reasons=("activation_failed",))
         return cell
 
+    @_bounded_io
     def tune(self, spec, config: TuneConfig) -> TuneReport:
-        start = self._clock_ns()
+        start = self._start()
         deadline = start + round(config.budget_s * 1e9)
         exhausted = False
         try:
-            self._snapshot(deadline)
+            self._ensure_physical(deadline)
+            if self._executable and self.promotion and self._store is None:
+                self._snapshot(deadline)
             profile = self._profile()
             cap = 0 if profile is None else min(config.max_ram_bytes or profile.ram_bytes,
                                                 int(profile.ram_bytes * config.max_ram_fraction))
@@ -1172,14 +1562,16 @@ class LearningSession:
             reasons += ("budget_exhausted",)
         elif profile is None:
             status = "unavailable"
-        elif self.backend is None:
+        elif not self._executable or not self.promotion:
             status = "prediction_only"
         elif not any(c.executable and c.status != "rejected" for c in cells):
             status = "unavailable"
             reasons += ("no_feasible_context",)
         else:
             status = "completed"
-        return TuneReport(key_digest=self._posterior.key.digest if self._posterior else None,
+        self._require_calibration()
+        key = self._identity.key if self._identity else self._posterior.key if self._posterior else None
+        return TuneReport(key_digest=key.digest if key else None, **self._calibration_report(),
                           status=status, selected_cell=best or incumbent,
                           selection="certified_candidate" if best else "safe_incumbent", cells=tuple(cells),
                           batch_pinned=not config.tune_batch, kv_locked=not config.allow_kv_quant,

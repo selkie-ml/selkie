@@ -11,7 +11,9 @@ from math import fsum, isfinite
 from ..counters import (CounterAttributionReport, KernelCounterRecord, _capture_coverage,
                         _platform_metric, _platform_thresholds, _platform_triggers,
                         _smem_bank_conflict_components, detect_hot_cache_mirage, extract_hw_knowledge,
-                        is_occ_collapse, pathology_flags)
+                        dispatch_cost_us, is_occ_collapse, pathology_flags, resolve_counter_metric,
+                        traffic_diagnostics)
+from .hw_solver import occupancy_penalty, spill_risk
 from ..hw_knowledge import HardwareKnowledge
 from ..target import (PhysicalCalibrationOverlay, SkuFingerprint, SkuFingerprintMismatch,
                       TargetProfile, apply_tier_b_overlay)
@@ -47,7 +49,7 @@ _PLATFORM_RULES = {
                    "reduce_vmem_tile_or_rematerialize", dict(tile_scale=.5)),
     "dma_stall": (RewriteRuleId.TPU_DMA_DOUBLE_BUFFER,
                   "Overlap DMA transfers with computation on the preceding tile",
-                  "double_buffer_dma", dict(buffers=2)),
+                  "double_buffer_dma", {}),
     "smem_bank_conflict": (RewriteRuleId.CUDA_SMEM_SWIZZLE_BANK_CONFLICTS,
                            "Distribute warp accesses across shared memory banks",
                            "swizzle_shared_memory", dict(swizzle="xor")),
@@ -87,6 +89,7 @@ class RewriteProposal:
     recommended_params: Mapping[str, object]
     expected_counter_target: str
     guardrail_checks: tuple[str, ...]
+    resources: object | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,22 +146,60 @@ def _metric(r, target):
     return value if type(value) in (int, float) else None
 
 
-def _rules(r: KernelCounterRecord, hw: HardwareKnowledge, share: float):
+def _bound_resource(record, resource):
+    if resource is None:
+        return None
+    from ..runtime.learn_contracts import KernelAttrsV1, KernelResourceFacts
+    if isinstance(resource, KernelAttrsV1):
+        if resource.symbol != record.op_name or (record.capture_backend and record.capture_backend != resource.backend):
+            raise ValueError("kernel identity mismatch")
+        digest = resource.image_digest
+    elif isinstance(resource, KernelResourceFacts):
+        digest = resource.executable_digest
+    else:
+        raise ValueError("expected verified kernel resources")
+    if record.executable_digest and record.executable_digest != digest:
+        raise ValueError("kernel executable mismatch")
+    return resource
+
+
+def _rules(r: KernelCounterRecord, hw: HardwareKnowledge, share: float, resources=None, *,
+           dma_slots=2, double_buffer=True):
     """Bind each diagnosis to the specific metric that must improve on replay."""
     peak = hw.memory.main_level().rw_gbs
     floor = max(10., .05 * peak)
     combined = _at_least(r.combined_spill_gbs, floor)
+    resources = _bound_resource(r, resources)
+    diagnostics = traffic_diagnostics(r)
 
     def proposal(rule, target, severity, rationale, action, metrics, **params):
         measured = _metric(r, target)
         if measured is not None:
             metrics[target] = measured
+        static = rule == RewriteRuleId.MATCHED_GRAPH_TIMING
+        weight = 1. if static else diagnostics.get("tier1_duty_weight", 1.)
         return RewriteProposal(
-            rule, share * (1 + severity), r.op_name, r.kernel_family, rationale,
-            {"time_share": share, **metrics},
+            rule, share * weight * (1 + severity), r.op_name, r.kernel_family, rationale,
+            {"time_share": share, **diagnostics, **metrics},
             dict(action=action, **params), target,
             ("numerical_parity", "teardown", "clean_capture", "whole_graph_timing",
-             "counter_drop_without_new_pathologies"))
+             "no_new_pathologies" if static else "counter_drop_without_new_pathologies"),
+            resources if static else None)
+
+    local = max(resolve_counter_metric(r, "local_bytes") or 0, resolve_counter_metric(r, "scratch_bytes") or 0,
+                getattr(resources, "local_bytes", None) or 0, getattr(resources, "local_bytes_per_thread", None) or 0,
+                getattr(resources, "scratch_bytes_per_thread", None) or 0)
+    occ = getattr(resources, "theoretical_occupancy", None)
+    if getattr(resources, "occupancy_blocks_per_sm", None) is not None and resources.max_threads_per_sm:
+        occ = resources.block_threads * resources.occupancy_blocks_per_sm / resources.max_threads_per_sm
+    regs = getattr(resources, "registers_per_thread", None) or getattr(resources, "regs", None)
+    risk = spill_risk(local)
+    deficit = occupancy_penalty((r.target_occupancy_pct or 50.) / 100., occ)
+    if risk or deficit or regs and regs >= 128:
+        yield proposal(RewriteRuleId.MATCHED_GRAPH_TIMING, "gpu_us", max(risk, deficit),
+                       "Reduce live tile storage and compare matched graph times",
+                       "reduce_register_tile", dict(static_spill_risk=risk, occupancy_deficit=deficit),
+                       tile_scale=.5)
 
     emitted = set()
     for flag, target, trigger, _ in _platform_triggers(r, hw):
@@ -166,6 +207,12 @@ def _rules(r: KernelCounterRecord, hw: HardwareKnowledge, share: float):
             continue
         emitted.add(flag)
         rule, rationale, action, params = _PLATFORM_RULES[flag]
+        if flag == "dma_stall":
+            if r.vendor.casefold() not in ("google", "generic", "tpu"):
+                continue
+            params = dict(buffers=2 if double_buffer else 1, dma_slots=dma_slots, double_buffer=double_buffer)
+            if not double_buffer:
+                action = "adjust_dma_slots"
         value = _metric(r, target)
         scale = 100 if target.endswith("_pct") or target == "ane_enqueue_ratio" else trigger
         severity = min(1., value / scale) if value is not None else 1.
@@ -188,18 +235,19 @@ def _rules(r: KernelCounterRecord, hw: HardwareKnowledge, share: float):
     limited = _at_least(r.launch_limiter_pct, 30.)
     empty = _at_least(r.empty_tg_fraction, .25)
     dispatch_us = r.gpu_us / r.dispatch_count
-    if limited or empty or (r.dispatch_count >= 16 and dispatch_us < 3 * hw.sync.issue_us):
+    launch = dispatch_cost_us(r, hw)
+    if limited or empty or (r.dispatch_count >= 16 and dispatch_us < 3 * launch):
         if limited:
             target, severity = "launch_limiter_pct", r.launch_limiter_pct / 100
         elif empty:
             target, severity = "empty_tg_fraction", r.empty_tg_fraction
         else:
-            target, severity = "dispatch_count", min(1., hw.sync.issue_us / dispatch_us)
+            target, severity = "dispatch_count", min(1., launch / dispatch_us)
         yield proposal(
             RewriteRuleId.LAUNCH_FRAG_FUSE_OR_SIBLING_CB, target, severity,
             "Launch overhead or empty threadgroups",
             "persistent_grid_stride_loop" if empty or r.grid[1] > 16 else "fuse_or_sibling_cb",
-            dict(dispatch_us=dispatch_us, dispatch_overhead_us=hw.sync.issue_us),
+            dict(dispatch_us=dispatch_us, dispatch_overhead_us=launch),
             run_y=min(16, r.grid[1]))
 
     reg = _at_least(r.reg_spill_gbs, floor)
@@ -255,7 +303,10 @@ def _rules(r: KernelCounterRecord, hw: HardwareKnowledge, share: float):
                 dict(arithmetic_intensity=ai, ridge_ai=ridge, tensor_unit_pct=r.tensor_unit_pct))
 
 
-def _ranked(source, hw):
+def _ranked(source, hw_or_profile, resources=None, *, dma_slots=2, double_buffer=True):
+    hw = extract_hw_knowledge(hw_or_profile)
+    if type(dma_slots) is not int or dma_slots not in (1, 2, 4) or type(double_buffer) is not bool:
+        raise ValueError("invalid DMA geometry")
     if isinstance(source, CounterAttributionReport):
         rows = ((r, residual.time_share)
                 for r, residual in zip(source.records, source.residuals, strict=True)
@@ -264,18 +315,21 @@ def _ranked(source, hw):
         records = tuple(source)
         total = fsum(r.gpu_us for r in records)
         rows = ((r, r.gpu_us / total) for r in records)
-    proposals = (p for r, share in rows if not detect_hot_cache_mirage(r, hw).is_mirage
-                 for p in _rules(r, hw, share))
+    proposals = (p for r, share in rows if not detect_hot_cache_mirage(r, hw_or_profile).is_mirage
+                 for p in _rules(r, hw, share, resources.get(r.op_name) if isinstance(resources, Mapping)
+                                 else resources, dma_slots=dma_slots, double_buffer=double_buffer))
     return sorted(proposals, key=lambda p: (-p.priority, p.op_name, p.kernel_family, p.rule_id.value))
 
 
 def diagnose_rewrites(report_or_records: CounterAttributionReport | Iterable[KernelCounterRecord],
                       hw_or_profile: HardwareKnowledge | TargetProfile, *,
-                      max_proposals: int = 8) -> tuple[RewriteProposal, ...]:
+                      max_proposals: int = 8, resources=None, dma_slots=2,
+                      double_buffer=True) -> tuple[RewriteProposal, ...]:
     """Rank rewrites by measured time share and relative pressure."""
     if max_proposals < 0:
         raise ValueError("max_proposals must be nonnegative")
-    return tuple(_ranked(report_or_records, extract_hw_knowledge(hw_or_profile))[:max_proposals])
+    return tuple(_ranked(report_or_records, hw_or_profile, resources,
+                         dma_slots=dma_slots, double_buffer=double_buffer)[:max_proposals])
 
 
 def _graph_pathologies(report, hw):
@@ -341,8 +395,6 @@ def _is_threshold_boundary_jitter(flag, before_rows, after_rows, hw, spec) -> bo
     if metric_name == "registers_per_thread":
         return all("cuda_reg_pressure" in pathology_flags(replace(r, registers_per_thread=128), hw)
                    for r in before_rows)
-    if metric_name == "mem_stall_pct":
-        return all(r.vendor.casefold() == "google" for r in before_rows)
     if metric_name == "cache_limiter_pct":
         capacity = hw.memory.outer_cache().full_hit_bytes
         return (not any(r.partials_bytes is not None and r.partials_bytes > .5 * capacity
@@ -351,7 +403,7 @@ def _is_threshold_boundary_jitter(flag, before_rows, after_rows, hw, spec) -> bo
                         and 0 < r.working_set_bytes <= 2 * capacity for r in before_rows))
     if metric_name == "launch_limiter_pct":
         return not any(_at_least(r.empty_tg_fraction, .25)
-                       or (r.dispatch_count >= 16 and r.gpu_us / r.dispatch_count < 3 * hw.sync.issue_us)
+                       or (r.dispatch_count >= 16 and r.gpu_us / r.dispatch_count < 3 * dispatch_cost_us(r, hw))
                        for r in after_rows)
     if metric_name == "stack_spill_gbs":
         if any(r.stack_spill_gbs >= 5. and r.dram_rw_gbs is not None
@@ -420,7 +472,8 @@ def _target_evidence(report, proposal, hw):
     """Pool repeated dispatch rates by duration. Missing samples invalidate a drop."""
     rows = [r for r in report.records if r.op_name == proposal.op_name]
     rules = [p for r in rows for p in _rules(r, hw, 1.)]
-    targets = {p.expected_counter_target for p in rules if p.rule_id == proposal.rule_id
+    targets = {p.expected_counter_target for p in rules if p.rule_id != RewriteRuleId.MATCHED_GRAPH_TIMING
+               and p.rule_id == proposal.rule_id
                and p.kernel_family == proposal.kernel_family}
     family = [r for r in rows if r.kernel_family == proposal.kernel_family]
     # A matched schedule comparison measures one entire graph per slot.
@@ -528,7 +581,7 @@ def verify_and_accept_rewrite(
     if not all(abs(report.perturbation_pct) <= effective_max_pert for report in reports):
         reasons.append("perturbation")
     if any(report.mirage_rejected_count or any(
-            detect_hot_cache_mirage(r, hw, max_perturbation_pct=effective_max_pert).is_mirage
+            detect_hot_cache_mirage(r, hw_or_profile, max_perturbation_pct=effective_max_pert).is_mirage
             for r in report.records) for report in reports):
         reasons.append("mirage")
     if any(r.capture_mode != "in_situ_whole_graph" for report in reports for r in report.records):
@@ -566,18 +619,25 @@ def verify_and_accept_rewrite(
     improvement = None
     # Re-derive the allowed metric from the baseline, even for caller-built proposals.
     comparable = target in targets
-    if proposal.rule_id == RewriteRuleId.MATCHED_GRAPH_TIMING:
-        comparable = comparable and target in after_targets
+    matched = proposal.rule_id == RewriteRuleId.MATCHED_GRAPH_TIMING
+    if matched:
+        comparable = target == "gpu_us" and both_measured and bool(after_rows) and (
+            comparable and target in after_targets or any(
+                p.rule_id == proposal.rule_id for r in before_rows
+                for p in _rules(r, hw, 1., proposal.resources)))
     if comparable and target == "smem_bank_conflicts":
         required = frozenset().union(*map(_smem_bank_conflict_components, before_rows))
         comparable = all(required <= _smem_bank_conflict_components(r)
                          for r in (*before_rows, *after_rows))
-    if comparable:
+    if comparable and matched:
+        improvement = _drop_pct(before_report.total_obs_us, after_report.total_obs_us)
+    elif comparable:
         old = _pooled_metric(before_rows, target)
         new = _pooled_metric(after_rows, target)
         if old is not None and old > 0 and new is not None:
             improvement = _drop_pct(old, new)
-    improved = _at_least(improvement, min_counter_drop_pct)
+    static = matched and (proposal.resources is not None or "static_spill_risk" in proposal.normalized_metrics)
+    improved = _at_least(improvement, min_speedup_pct if static else min_counter_drop_pct)
 
     before, after = before_report.total_obs_us, after_report.total_obs_us
     valid_time = all(isfinite(t) and t > 0 for t in (before, after))
@@ -638,14 +698,17 @@ class CounterGuidedRewriteLoop:
     teardown, including on exceptions.
     """
 
-    def __init__(self, hw_or_profile: HardwareKnowledge | TargetProfile, **verification_options):
+    def __init__(self, hw_or_profile: HardwareKnowledge | TargetProfile, *, resources=None,
+                 dma_slots=2, double_buffer=True, **verification_options):
         self.hw_or_profile = hw_or_profile
         self.hw = extract_hw_knowledge(hw_or_profile)
         self.verification_options = verification_options
+        self.resources = resources
+        self.dma_slots, self.double_buffer = dma_slots, double_buffer
         self.state = None
 
     def run(self, initial_state, capture_fn, apply_fn, verify_fn, *, max_iters=4,
-            state_key=None, noise_pct=0.0, on_commit=None) -> GuidedRewriteResult:
+            state_key=None, noise_pct=0.0, on_commit=None, resources=None) -> GuidedRewriteResult:
         """Skip previously evaluated schedules, including failed candidates.
 
         By default mapping keys gpu_us, hw_exec_us, host_enqueue_us, elapsed_ms
@@ -659,13 +722,16 @@ class CounterGuidedRewriteLoop:
         self.state = deepcopy(initial_state)
         visited_states = {_state_hash(self.state, state_key)}
         initial = current = capture_fn(self.state)
+        resources = self.resources if resources is None else resources
         best_obs_us = initial.total_obs_us
         blocked = set()
         accepted_pairs = set()
         last_accepted_iter = {}
         steps = []
         for iteration in range(1, max_iters + 1):
-            eligible = [p for p in _ranked(current, self.hw)
+            facts = resources(self.state) if callable(resources) else resources
+            eligible = [p for p in _ranked(current, self.hw_or_profile, facts,
+                                           dma_slots=self.dma_slots, double_buffer=self.double_buffer)
                         if (p.op_name, p.rule_id) not in blocked
                         and (p.op_name, p.rule_id) not in accepted_pairs]
             if not eligible:
