@@ -4,7 +4,6 @@ import json
 import math
 import re
 import struct
-import sys
 from dataclasses import asdict, replace
 from threading import Event
 from types import SimpleNamespace
@@ -15,6 +14,7 @@ import pytest
 
 from selkie import numpy_ref
 from selkie.backends.metal4 import build_ext, qwen4_plan, serve_adapter
+from selkie.backends.metal_common import optional_sdk
 from selkie.backends.metal4.hf_q4_engine import HFQ4Metal4Engine, load_hf_q4_weights
 from selkie.backends.metal4.hf_q4_kernels import (
     _Program, _RESIDUAL_ROW,
@@ -135,8 +135,9 @@ def test_program_spec_b32_b64(batch, nax, vocab, monkeypatch):
                 num_attention_heads=4, head_dim=128, vocab_size=vocab)
     kernels, plans, ids = build_hf_q4_program_spec(c, max_batch=batch, max_seq_len=128, use_nax=nax)
     _check_program(c, kernels, plans, ids)
+    widths = (1, 2, 4, 16, 32, 64) if nax else (1, 4, 16, 32, 64)
     assert set(plans) == {("prefill_c64", 1)} | {
-        (f"decode_b{b}", 1) for b in (1, 4, 16, 32, 64) if b <= batch}
+        (f"decode_b{b}", 1) for b in widths if b <= batch}
     for b in (32, 64):
         if b > batch:
             continue
@@ -240,7 +241,7 @@ def _check_dispatches(c, kernels, plans, ids):
         "lm_head": (c.hidden_size, c.vocab_size),
     }
     flash = c.head_dim == 128 and c.num_attention_heads == 4*c.num_key_value_heads
-    geometry = {"decode_b1": (1, 32), "decode_b4": (4, 8), "decode_b16": (16, 4),
+    geometry = {"decode_b1": (1, 32), "decode_b2": (2, 8), "decode_b4": (4, 8), "decode_b16": (16, 4),
                 "decode_b32": (32, 4), "decode_b64": (64, 4), "prefill_c64": (64, 1)}
     for (name, _), plan in plans.items():
         rows, splits = geometry[name]
@@ -269,9 +270,11 @@ def _check_dispatches(c, kernels, plans, ids):
         nax_mode = any(key.endswith("_nax") for key in kernels)
         fused = (
             (prefill and aligned and c.q_dim % 64 == c.intermediate_size % 64 == 0)
-            or (nax_mode and not prefill and rows > 1 and aligned
+            or (nax_mode and not prefill and rows >= 4 and aligned
                 and c.hidden_size % 64 == 0 and c.q_dim % 256 == c.intermediate_size % 256 == 0)
         )
+        dense = not prefill and nax_mode and c.model_type == "qwen3" and aligned and (
+            c.q_dim % 256 == c.intermediate_size % 256 == 0)
         fused_split = fused and not prefill
         launches("hf_final_norm", "hf_final_norm", 0 if fused_split else 1,
                  (1, 1 if prefill else rows, 1))
@@ -284,7 +287,7 @@ def _check_dispatches(c, kernels, plans, ids):
             m = 1 if head and prefill else rows
             wide = prefill and not head and k % 64 == n % 64 == 0
             nax_wide = wide and f"hf_{kind}_wide_nax" in kernels
-            nax_dec = nax_mode and not prefill and m in (4, 16, 32, 64) and k % 64 == n % 64 == 0
+            nax_dec = nax_mode and not prefill and m in (4, 8, 16, 32, 64) and k % 64 == n % 64 == 0
             nax = nax_wide or nax_dec
             simd = (not nax_mode and not prefill and m >= 16 and k % 64 == n % 64 == 0
                     and (not head or c.lm_head_quantized))
@@ -295,14 +298,22 @@ def _check_dispatches(c, kernels, plans, ids):
             prefix = f"hf_{kind}_"
             sk = 1
             if (nax_dec or simd) and not head and k % 256 == 0:
-                sk = 2 if gate else 4
-            planes = 2 if gate and (sk > 1 or (m > 1 and not (wide or simd or nax))) else 1
-            grid = (math.ceil(n / panel), math.ceil(m / tile), sk * planes)
+                if dense and gate and m <= 16:
+                    sk = 4
+                else:
+                    sk = 2 if gate else 4
+            planes = 2 if gate and (sk > 1 or (m > 1 and not (dense or wide or simd or nax))) else 1
+            threads = 256 if (nax_dec and tile != 64) or (wide and not nax) else 128
             variant = ("wide_nax" if nax_wide else "wide_simd" if wide
                        else f"m{m}_nax" if large_nax
                        else "m16_simd" if simd else f"sk{sk}_nax" if sk > 1 else "nax" if nax_dec else f"m{tile}")
-            selected = launches(prefix + variant, prefix + variant, 1 if head else layers,
-                                grid, 256 if (nax_dec and tile != 64) or (wide and not nax) else 128)
+            if dense and m == 2:
+                tile, panel, variant = 4, 16 if head else 8, "m4"
+            elif dense and nax_dec and m <= 16 and not head:
+                tile, panel, threads = 16, 32, 128
+                variant = f"w32_sk{sk}_nax"
+            grid = (math.ceil(n / panel), math.ceil(m / tile), sk * planes)
+            selected = launches(prefix + variant, prefix + variant, 1 if head else layers, grid, threads)
             if sk > 1 or planes == 2:
                 red = prefix + f"sk{sk}_red"
                 x = 1 if fused and kind in ("o_proj", "down_proj") else math.ceil(n / 1024)
@@ -370,7 +381,7 @@ def test_partial_input_groups():
     _check_program(c, kernels, plans, ids)
 
 
-@pytest.mark.parametrize("hidden,ffn", [(1024, 1536), (192, 320), (1024, 8192), (1024, 8448)])
+@pytest.mark.parametrize("hidden,ffn", [(1024, 1536), (192, 320), (512, 1536), (1024, 8192), (1024, 8448)])
 def test_pipeline_plans(hidden, ffn, monkeypatch):
     monkeypatch.delenv("SELKIE_METAL_DISABLE_NAX", raising=False)
     monkeypatch.delenv("SELKIE_METAL_LANG_VERSION", raising=False)
@@ -381,7 +392,8 @@ def test_pipeline_plans(hidden, ffn, monkeypatch):
     def ops(name):
         return [e["ops"][0] for e in plans[name, 1]["epochs"]]
 
-    assert "hf_qkv_m1" in kernels and "hf_qkv_m4" not in kernels
+    dense = hidden == 1024
+    assert "hf_qkv_m1" in kernels and ("hf_qkv_m4" in kernels) == dense
     for kind in ("qkv", "gate_up", "o_proj", "down_proj"):
         for plan in ("decode_b4", "decode_b16", "prefill_c37"):
             main, = [op for op in ops(plan) if op["kernel_id"].startswith(f"hf_{kind}_")
@@ -390,7 +402,7 @@ def test_pipeline_plans(hidden, ffn, monkeypatch):
             assert "Q4WeightTiles" in body and "dynamic_length" not in body
             assert "int(live)" in body and "xs+k0" in body
             wide = plan == "prefill_c37"
-            assert main["threads"] == ((128 if wide else 256), 1, 1)
+            assert main["threads"] == ((128 if wide or dense else 256), 1, 1)
             assert ("uint4 *words" if wide else "uint2 *words") in body
             if kind == "down_proj" and not wide:
                 assert main["grid"][2] == {320: 1}.get(ffn, 4)
@@ -625,6 +637,15 @@ def test_metal_synthetic_layer(nax):
                 p = np.exp(scores - scores.max(-1, keepdims=True))
                 expected = (p / p.sum(-1, keepdims=True)) @ values[b, :length]
                 np.testing.assert_allclose(actual[b], expected, atol=1e-4, rtol=.005)
+        if nax:
+            # The leading row has reached the context limit. Other rows must
+            # still advance through all eight iterations in each decode bucket.
+            assert ep._positions[0] == ep.max_len
+            for rows in (2, 4, 5, 9, 17, 33):
+                burst = ep.step_decode_burst([0]*rows, k=8, valid_vocab_size=1)
+                assert burst.stop_reasons == ("context",) + ("burst",)*(rows-1)
+                assert burst.produced_counts == (0,) + (8,)*(rows-1)
+                assert burst.token_ids == [[-1]*8] + [[0]*8]*(rows-1)
     assert ep.wipe_receipt["wipe_verified"] and ep.wipe_receipt["residency_detached"]
 
 
@@ -672,8 +693,8 @@ def test_projection_tiles_against_fp32(rows, sk):
 
 
 @pytest.mark.parametrize("groups", [2, 3, 4])
-@pytest.mark.parametrize("packets", [2, 4])
-def test_nax_q4_tile_indexing(groups, packets):
+@pytest.mark.parametrize("width,packets", [(64, 2), (64, 4), (32, 4)])
+def test_nax_q4_tile_indexing(groups, width, packets):
     # Two uint4 or four uint2 loads cover a 64-channel row.
     # Check a partial row tile, including a nonzero output column offset.
     rng = np.random.default_rng(16)
@@ -681,22 +702,22 @@ def test_nax_q4_tile_indexing(groups, packets):
     words = rng.integers(0, 2**32, (256, 8*groups), dtype=np.uint32)
     scales, biases = bf16_fence_np(rng.standard_normal((2, 256, groups), dtype=np.float32))
     dense = bf16_fence_np(unpack_q4_g64(words, scales, biases))
-    tid = np.arange(64*packets)
-    ws = np.empty((2, 64, 64), np.float32)
+    tid = np.arange(width*packets)
+    ws = np.empty((2, width, 64), np.float32)
     for plane in range(2):
         col = 64 + plane*128
-        acc = np.zeros((16, 64), dtype=np.float32)
+        acc = np.zeros((16, width), dtype=np.float32)
         for k in range(0, 64*groups, 64):
             group = (col+tid//packets)*groups + k//64
             packet = words.reshape(-1, 8//packets)[group*packets + tid%packets]
             codes = ((packet[..., None] >> np.arange(0, 32, 4, dtype=np.uint32)) & 15)
             tile = codes.reshape(len(tid), -1).astype(np.float32) * scales.ravel()[group, None]
             tile += biases.ravel()[group, None]
-            ws[(k//64)&1] = bf16_fence_np(tile).reshape(64, 64)
+            ws[(k//64)&1] = bf16_fence_np(tile).reshape(width, 64)
             xs = np.zeros((16, 64), dtype=np.float32)
             xs[:len(x)] = x[:, k:k+64]
             acc += xs @ ws[(k//64)&1].T
-        np.testing.assert_allclose(acc[:9], x @ dense[col:col+64].T, rtol=1e-5, atol=1e-4)
+        np.testing.assert_allclose(acc[:9], x @ dense[col:col+width].T, rtol=1e-5, atol=1e-4)
         np.testing.assert_allclose(acc[9:], 0., atol=1e-5)
 
 
@@ -713,7 +734,7 @@ def test_qwen3_8b_layout_and_offsets(nax, monkeypatch):
     kernels, plans, ids = build_hf_q4_program_spec(c, use_nax=nax)
     _check_program(c, kernels, plans, ids)
     assert not any("wide_red" in k for k in kernels)
-    assert ("hf_gate_up_sk2_nax" in kernels) == nax
+    assert ("hf_gate_up_w32_sk4_nax" in kernels) == nax
     assert ("hf_gate_up_m16_simd" in kernels) != nax
     source = kernels["hf_gqa_split_1_nax" if nax else "hf_gqa_split_1"]["source"]
     assert "fast::exp2" in source and ("b+=64" if nax else "b+=32") in source
@@ -1065,8 +1086,7 @@ def serve(monkeypatch):
     monkeypatch.setattr(serve_adapter, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(serve_adapter, "platform", SimpleNamespace(
         machine=lambda: "arm64", system=lambda: "Darwin", mac_ver=lambda: ("26.0", (), "")))
-    monkeypatch.setitem(sys.modules, "mlx", None)
-    monkeypatch.setitem(sys.modules, "mlx.core", None)
+    monkeypatch.setattr(optional_sdk, "require_mlx", Mock(side_effect=ImportError("mlx")))
     tokenizer = SimpleNamespace(vocab_size=128, eos_token_ids=(127,))
 
     def create(path, ext, quant="auto"):
@@ -1117,7 +1137,7 @@ def test_serve_qwen4(tmp_path, serve, monkeypatch):
     (tmp_path / "config.json").write_text('{"text_config":{"model_type":"qwen4_moe"}}')
     (tmp_path / "model.safetensors.index.json").write_text("{}")
     monkeypatch.setattr(serve_adapter.importlib.util, "find_spec", lambda name: object())
-    monkeypatch.setitem(sys.modules, "mlx.core", SimpleNamespace())
+    monkeypatch.setattr(optional_sdk, "require_mlx", Mock(return_value=SimpleNamespace()))
     load = Mock(return_value=SimpleNamespace(config=SimpleNamespace(vocab=128)))
     native = Mock()
     monkeypatch.setattr(qwen4_plan, "load_qwen4_native_weights", load)
