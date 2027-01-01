@@ -551,7 +551,7 @@ def hyper_connection_down_and_inject(x, down, inject, down_scale, *, arch="v6e",
     return jax.nn.silu(rank), 2 * jax.nn.sigmoid(logits)
 
 
-def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, norm=None,
+def _decode_stream(x, banks, layer_idx, *, tile_k: int | tuple[int, ...], scales=(), residual=None, norm=None,
                    q4_dot=None, integer=True, interpret=False, vmem_budget=None, guard_rounding=False,
                    rms_eps=1e-5, q4_extra_bytes=0, input_norm=None, dma_slots: int = 2):
     """One row owner streams one projection, a gated FFN, or O + residual + FFN.
@@ -561,14 +561,17 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
     """
     m, width = x.shape
     count = len(banks)
+    tile_ks = (tile_k,) * count if type(tile_k) is int else tile_k
     if type(dma_slots) is not int or dma_slots not in (2, 3, 4, 5, 6):
         raise ValueError("dma_slots must be in 2..6")
     if (count not in (1, 2, 3) or not 0 < m <= 64 or not jnp.issubdtype(x.dtype, jnp.floating)
-            or any(a.ndim != 5 for a in banks) or type(tile_k) is not int
-            or tile_k <= 0 or tile_k % 128):
+            or any(a.ndim != 5 for a in banks) or not isinstance(tile_ks, tuple) or len(tile_ks) != count):
         raise ValueError("expected aligned rank-5 decode banks and 1..64 floating rows")
-    layers, _, _, pr, tn = banks[0].shape
-    if not layers or not tn or tn % 128 or not pr or pr % 8:
+    layers, _, _, _, tn = banks[0].shape
+    prs = tuple(a.shape[3] for a in banks)
+    max_pr = max(prs)
+    homogeneous = all(pr == max_pr for pr in prs)
+    if not layers or not tn or tn % 128:
         raise ValueError("invalid decode tile geometry")
     idx = jnp.asarray(layer_idx)
     if (idx.ndim or not jnp.issubdtype(idx.dtype, jnp.integer)
@@ -591,19 +594,20 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
                                 or getattr(norm, "shape", None) != (outputs[0],))
             or count == 2 and (residual is not None or norm is not None)):
         raise ValueError("incompatible FFN, residual or normalization layout")
-    for a, k, n in zip(banks, inputs, outputs):
-        if (min(n, k) < 1 or k > 16384 or k % tile_k
-                or a.shape != (layers, n//tn, k//tile_k, pr, tn)
+    for a, k, n, tk_s, pr_s in zip(banks, inputs, outputs, tile_ks, prs):
+        if (type(tk_s) is not int or tk_s <= 0 or tk_s % 128 or min(n, k) < 1 or k > 16384 or k % tk_s
+                or pr_s <= 0 or pr_s % 8 or (q4_dot is None and pr_s != tk_s)
+                or a.shape != (layers, n//tn, k//tk_s, pr_s, tn)
                 or a.dtype != (jnp.int8 if q4_dot is None else jnp.uint32)):
             raise ValueError("incompatible decode bank tiles or dtype")
-    if q4_dot is None and (pr != tile_k or len(scales) != count
+    if q4_dot is None and (len(scales) != count
                            or any(s.shape != (layers, n) for s, n in zip(scales, outputs))):
         raise ValueError("expected per-output [L,N] scales")
     rows = m + (-m % 8)
     largest = max(inputs)
     # Two compiler buffers for external rows and scales, the panel ring,
     # hidden, carrier, residual and live gate/up accumulators.
-    panel_bytes = pr*tn*(1 if q4_dot is None else 4)
+    panel_bytes = max_pr*tn*(1 if q4_dot is None else 4)
     live = (dma_slots*panel_bytes + q4_extra_bytes + 8*rows*(width + outputs[-1] + (width if count == 3 else 0))
             + 64*(sum(outputs) if scales else 0) + 64*width
             + rows*(4*mid_width + 2*largest + 4*width + 16*tn + 512))
@@ -632,7 +636,9 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
             *extra, out = io
 
         def copy(stage, j, p, slot):
-            return pltpu.make_async_copy(weights[stage].at[li[0], j, p], buf.at[slot], sem.at[slot])
+            # Each stage is static, including lookahead across bank boundaries.
+            dst = buf.at[slot] if homogeneous or prs[stage] == max_pr else buf.at[slot, pl.ds(0, prs[stage])]
+            return pltpu.make_async_copy(weights[stage].at[li[0], j, p], dst, sem.at[slot])
 
         def slot(seq):
             return seq & (dma_slots-1) if dma_slots in (2, 4) else lax.rem(seq, jnp.int32(dma_slots))
@@ -652,6 +658,7 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
 
         def run(stage, activation, dest, gated=False):
             nt, kt = banks[stage].shape[1:3]
+            tk_s = tile_ks[stage]
             k = inputs[stage]
             offset = offsets[stage]
             if integer:
@@ -688,10 +695,11 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
                             start(target, future)
 
                     copy(stage, j, p, current).wait()
-                    lhs = carrier[:, pl.ds(p*tile_k, tile_k)]
+                    lhs = carrier[:, pl.ds(p*tk_s, tk_s)]
                     if q4_dot is not None:
-                        return q4_dot(lhs, buf, current, tile_k, acc)
-                    return acc + _int_dot(lhs, buf[current])
+                        return q4_dot(lhs, buf, current, tk_s, acc)
+                    rhs = buf[current] if homogeneous else buf[current, :tk_s, :]
+                    return acc + _int_dot(lhs, rhs)
 
                 dtype = jnp.int32 if q4_dot is None else jnp.float32
                 acc = lax.fori_loop(0, kt, step, jnp.zeros((rows, tn), dtype))
@@ -761,7 +769,7 @@ def _decode_stream(x, banks, layer_idx, *, tile_k, scales=(), residual=None, nor
         in_specs=(whole((rows, width)),) + (pl.BlockSpec(memory_space=pl.ANY),)*count
                  + tuple(whole(a.shape) for a in metadata),
         out_specs=out_spec,
-        scratch_shapes=(vmem((dma_slots, pr, tn), banks[0].dtype), pltpu.SemaphoreType.DMA((dma_slots,)),
+        scratch_shapes=(vmem((dma_slots, max_pr, tn), banks[0].dtype), pltpu.SemaphoreType.DMA((dma_slots,)),
                         vmem((rows, largest), jnp.int8 if integer else jnp.bfloat16),
                         vmem((rows, mid_width or 128), jnp.float32),
                         vmem((rows, width if count == 3 else 128), jnp.float32)))

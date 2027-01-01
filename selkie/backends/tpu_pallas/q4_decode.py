@@ -111,6 +111,27 @@ def recommended_dma_slots(arch: str = "v6e") -> int:
     raise ValueError("expected v6e or v5e")
 
 
+def recommended_tile_k(k_dim: int, *, group_size: int = 128, arch: str = "v6e", dma_slots: int = 4,
+                       tile_n: int = 1024, vmem_limit_bytes: int = 48 << 20) -> int:
+    """Choose the largest aligned K tile whose panel ring fits in half of VMEM."""
+    if (type(k_dim) is not int or k_dim <= 0 or type(group_size) is not int or group_size not in (64, 128, 256)
+            or arch not in ("v6e", "v5e") or type(dma_slots) is not int or dma_slots not in (2, 3, 4, 5, 6)
+            or type(tile_n) is not int or tile_n <= 0 or tile_n % 128
+            or type(vmem_limit_bytes) is not int or vmem_limit_bytes <= 0):
+        raise ValueError("invalid Q4 tile dimensions, architecture or VMEM budget")
+    candidates = (4096, 2048, 1024, 512, 256) if arch == "v6e" else (2048, 1024, 512, 256)
+    for tk in candidates:
+        if (k_dim % tk == 0 and tk % group_size == 0
+                and dma_slots * q4_packed_panel_rows(tk, group_size) * tile_n * 4 <= vmem_limit_bytes // 2):
+            return tk
+    raise ValueError("no aligned Q4 tile fits the VMEM budget")
+
+
+def recommended_fuse_post_qkv() -> str:
+    """Keep split writes until XProf confirms faster inplace updates without full-cache copies."""
+    return "split"
+
+
 def recommended_decode_config(batch: int, *, kv_dtype: str = "e5m2", group_size: int = 128,
                               layout: str = "byte_pair", parity_ok: bool = True) -> DecodeConfig:
     """Phase B candidate for one-byte caches. Choose before packing the banks.
@@ -287,57 +308,76 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
             out = (partial * vs[..., None]).sum(axis=2)
         return (out * scale).reshape(b, -1)
 
-    def load(plane):
-        if plane.dtype == jnp.uint8:
-            plane = swar_e4m3fn_decode_jax(plane)
-        return plane.astype(bf)
+    def load_plane(i, plane):
+        if folded_chunk and layer_idx is not None:
+            a = lax.dynamic_slice(kv, (layer_idx, plane, 0, 0, i*tile, 0), (1, 1, b, h, tile, d))[0, 0]
+        else:
+            a = lax.dynamic_slice_in_dim(kv, i*tile, tile, axis=-2)[plane]
+        if a.dtype == jnp.uint8:
+            a = swar_e4m3fn_decode_jax(a)
+        return a.astype(bf)
 
+    batch = ((0, 1), (0, 1))
+    exp_fn = jnp.exp2 if folded_chunk else jnp.exp
+    exp2_scale = 1.4426950408889634 if folded_chunk else 1.
     fold_scales = folded_chunk and blocks == 1
     if fold_scales:
         if scales is None:
             raise ValueError("folded XLA decode requires per-head scales")
-        q = (q.astype(jnp.float32) * (scales[0] * d**-.5)).astype(bf)
+        q = (q.astype(jnp.float32) * (scales[0] * d**-.5 * exp2_scale)).astype(bf)
 
-    def scores(i):
+    def scores(i, masked):
         offset = i*tile
-        if folded_chunk and layer_idx is not None:
-            block = lax.dynamic_slice(kv, (layer_idx, 0, 0, 0, offset, 0), (1, 2, b, h, tile, d))[0]
-        else:
-            block = lax.dynamic_slice_in_dim(kv, offset, tile, axis=-2)
         ks, vs = (1., 1.) if scales is None or fold_scales else lax.dynamic_slice_in_dim(
             scales, offset // width, 1, axis=-2)
-        s = jnp.einsum("bhgd,bhtd->bhgt", q.astype(bf), load(block[0]), **opts)
+        s = lax.dot_general(q.astype(bf), load_plane(i, 0), (((3,), (3,)), batch), **opts)
         if not fold_scales:
-            s *= ks * d**-.5
+            s *= ks * d**-.5 * exp2_scale
         live = None
-        if not complete:
+        if masked:
             live = offset + jnp.arange(tile) <= pos
             s = jnp.where(live, s, -jnp.inf)
-        return s, load(block[1]), vs, live
+        return s, vs, live
 
-    def contract(p, v, vs, live):
-        if not complete:
+    def contract(i, p, vs, live):
+        v = load_plane(i, 1)
+        if live is not None:
             v = jnp.where(live[:, None], v, 0)
             p = jnp.where(live, p, 0.)
-        return jnp.einsum("bhgt,bhtd->bhgd", p.astype(bf), v, **opts) * vs
+        return lax.dot_general(p.astype(bf), v, (((3,), (2,)), batch), **opts) * vs
 
     if tile == length and not folded_chunk:
-        s, v, vs, live = scores(0)
-        return contract(jax.nn.softmax(s, -1), v, vs, live).reshape(b, -1)
+        s, vs, live = scores(0, not complete)
+        return contract(0, jax.nn.softmax(s, -1), vs, live).reshape(b, -1)
 
-    def visit(i, state):
+    def visit(i, state, masked):
         peak, mass, acc = state
-        s, v, vs, live = scores(i)
+        s, vs, live = scores(i, masked)
         origin = jnp.maximum(peak, s.max(axis=-1, keepdims=True))
-        if not complete:
+        if masked:
             origin = jnp.where(origin == -jnp.inf, 0., origin)
-        factor = jnp.exp(peak - origin)
-        p = jnp.exp(s - origin)
-        return origin, mass*factor + p.sum(-1, keepdims=True), acc*factor + contract(p, v, vs, live)
+        factor = exp_fn(peak - origin)
+        p = exp_fn(s - origin)
+        return origin, mass*factor + p.sum(-1, keepdims=True), acc*factor + contract(i, p, vs, live)
+
+    def visit_full(i, state):
+        return visit(i, state, False)
+
+    def visit_tail(i, state):
+        return visit(i, state, True)
 
     zeros = jnp.zeros((b, h, g, 1), jnp.float32)
-    _, mass, acc = lax.fori_loop(0, length//tile, visit,
-                                 (zeros - jnp.inf, zeros, jnp.zeros(q.shape, jnp.float32)))
+    init = (zeros - jnp.inf, zeros, jnp.zeros(q.shape, jnp.float32))
+    num_tiles = length // tile
+    if folded_chunk and not complete:
+        # Clamp before converting the inclusive position to a count to avoid int32 overflow.
+        pos = jnp.minimum(jnp.asarray(pos, jnp.int32), length - 1)
+        full_tiles = jnp.clip(lax.div(pos + 1, jnp.int32(tile)), 0, num_tiles)
+        state = lax.fori_loop(0, full_tiles, visit_full, init)
+        has_tail = (full_tiles < num_tiles) & (full_tiles * tile <= pos)
+        _, mass, acc = lax.cond(has_tail, lambda s: visit_tail(full_tiles, s), lambda s: s, state)
+    else:
+        _, mass, acc = lax.fori_loop(0, num_tiles, visit_full if complete else visit_tail, init)
     if fold_scales:
         return (acc * (scales[1]/jnp.maximum(mass, 1.))).reshape(b, -1)
     return (acc/jnp.maximum(mass, 1.)).reshape(b, -1)
@@ -411,8 +451,14 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
             banks = weights.projections
 
             def stream(a, panels, **kwargs):
+                stage_inputs = (a.shape[-1],)
+                if len(panels) > 1:
+                    hidden = panels[-2].shape[1] * panels[-2].shape[-1] // 2
+                    stage_inputs = stage_inputs * (len(panels)-1) + (hidden,)
+                tile_ks = tuple(k // p.shape[2] for k, p in zip(stage_inputs, panels))
+                tile_k = tile_ks[0] if all(t == tile_ks[0] for t in tile_ks) else tile_ks
                 return q4_fused_decode(a, panels, i, mode=variant, q4_layout=layout,
-                                       tile_k=a.shape[-1]//panels[0].shape[2], k_chunk=k_chunk,
+                                       tile_k=tile_k, k_chunk=k_chunk,
                                        uniform_symmetric_scale=uniform_symmetric_scale,
                                        symmetric_zero_bias=symmetric_zero_bias, group_size=group_size,
                                        rms_eps=spec.eps, dma_slots=dma_slots, interpret=interpret, **kwargs)

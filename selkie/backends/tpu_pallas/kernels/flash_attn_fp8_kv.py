@@ -551,7 +551,7 @@ def flash_attn_fp8_kv_decode(q, k, v, pos, *, k_scale=None, v_scale=None, block_
 
 PIPELINED_DECODE = ("v6e_pipelined_bf16", "v6e_pipelined_xla_block", "v6e_batched_kv",
                     "v6e_batched_kv_exp2", "v6e_fp8_mxu_batched", "v6e_int8_mxu_batched",
-                    "v6e_native_kv_pipelined", "v6e_split_kv_decode")
+                    "v6e_native_kv_pipelined", "v6e_split_kv_decode", "v6e_batch_ring_decode")
 
 
 def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpret, complete, num_splits):
@@ -564,6 +564,8 @@ def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpre
     import inspect
 
     b, h, g, d = q.shape
+    if backend == "v6e_batch_ring_decode":
+        return _batch_ring_decode(q, arrays, control, ks, vs, width, bank, interpret, complete)
     n = b*h
     tiles, bk = arrays[0].shape[-3:-1]
     split = backend == "v6e_split_kv_decode"
@@ -797,3 +799,111 @@ def _pipelined_decode(q, arrays, control, ks, vs, width, bank, backend, interpre
         result = result[:, 0]
     result = result[:, :g].reshape(q.shape)
     return result * vs if blocks == 1 else result
+
+
+def _batch_ring_decode(q, arrays, control, ks, vs, width, bank, interpret, complete):
+    """Single-dispatch persistent KV ring for long-context batched decode.
+
+    Streams contiguous (group_heads, S, D) K/V blocks through a 4-slot DMA ring
+    with full-sequence in-VMEM exp2 softmax (zero HBM logits spill).
+    """
+    b, h, g, d = q.shape
+    if not bank or ks.shape[-2] != 1:
+        raise ValueError("v6e_batch_ring_decode requires a layer-major bank and per-head scales")
+    n = b * h
+    kv = arrays[0]
+    layers = kv.shape[0]
+    s = kv.shape[-3] * kv.shape[-2]
+    slots = 4
+    # Target 4 MiB DMA blocks (e.g. gh=8 at S=4096, D=128) within 24 MiB ring VMEM.
+    gh = 0
+    for cand in (8, 4, 2, 1):
+        if n % cand == 0 and slots * cand * s * d <= (24 << 20):
+            gh = cand
+            break
+    if gh == 0:
+        raise ValueError(f"v6e_batch_ring_decode exceeds VMEM ring budget for S={s}, D={d}")
+    groups = n // gh
+    dtype = kv.dtype
+    b_view = kv.reshape(layers, 2, groups, gh, s, d)
+    query = q.astype(jnp.float32) * (ks * (d ** -0.5 * 1.4426950408889634))
+    query = jnp.pad(query.reshape(groups, gh, g, d), ((0, 0), (0, 0), (0, 8 - g), (0, 0))).astype(jnp.bfloat16)
+    # control is [pos+1 (clamped), layer_idx]; convert back to inclusive pos.
+    ctl = jnp.stack((control[1], control[0] - jnp.int32(1)))
+    total_dma = groups * 2
+    ahead = slots - 1
+
+    def kernel(ctl_ref, q_ref, kv_ref, o_ref, buf, sem):
+        li, pv = ctl_ref[0], ctl_ref[1]
+
+        def copy_seq(seq, wait):
+            slot = seq & (slots - 1)
+            op = pltpu.make_async_copy(kv_ref.at[li, seq & 1, seq >> 1], buf.at[slot], sem.at[slot])
+            op.wait() if wait else op.start()
+
+        for j in range(min(ahead, total_dma)):
+            copy_seq(jnp.int32(j), False)
+        live_row = None if complete else (jnp.arange(s, dtype=jnp.int32)[None, :] <= pv)
+        live_col = None if complete else (jnp.arange(s, dtype=jnp.int32)[:, None] <= pv)
+
+        def group_body(g_i, _):
+            qg = q_ref[g_i]
+            seq_k = g_i << 1
+            seq_v = seq_k + 1
+
+            @pl.when(seq_k + ahead < total_dma)
+            def _pk():
+                copy_seq(seq_k + ahead, False)
+
+            copy_seq(seq_k, True)
+            kb = buf[seq_k & (slots - 1)]
+            probs, denoms = [], []
+            for h_i in range(gh):
+                kh = kb[h_i]
+                if dtype == jnp.uint8:
+                    kh = swar_e4m3fn_decode_jax(kh)
+                kh = kh.astype(jnp.bfloat16)
+                sc_h = lax.dot_general(qg[h_i], kh, (((1,), (1,)), ((), ())),
+                                       precision=lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
+                if not complete:
+                    sc_h = jnp.where(live_row, sc_h, -jnp.inf)
+                mx = sc_h.max(axis=1, keepdims=True)
+                mx = jnp.where(mx == -jnp.inf, 0.0, mx)
+                pr_h = jnp.exp2(sc_h - mx)
+                denoms.append(jnp.maximum(pr_h.sum(axis=1, keepdims=True), 1.0))
+                probs.append(pr_h.astype(jnp.bfloat16))
+
+            @pl.when(seq_v + ahead < total_dma)
+            def _pv():
+                copy_seq(seq_v + ahead, False)
+
+            copy_seq(seq_v, True)
+            vb = buf[seq_v & (slots - 1)]
+            outs = []
+            for h_i in range(gh):
+                vh = vb[h_i]
+                if dtype == jnp.uint8:
+                    vh = swar_e4m3fn_decode_jax(vh)
+                vh = vh.astype(jnp.bfloat16)
+                if not complete:
+                    vh = jnp.where(live_col, vh, jnp.zeros_like(vh))
+                oh = lax.dot_general(probs[h_i], vh, (((1,), (0,)), ((), ())),
+                                     precision=lax.Precision.DEFAULT, preferred_element_type=jnp.float32)
+                outs.append(oh / denoms[h_i])
+            o_ref[g_i] = jnp.stack(outs, axis=0)
+
+        lax.fori_loop(0, groups, group_body, None)
+
+    out = pl.pallas_call(
+        kernel, name="v6e_batch_ring_decode", interpret=interpret,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1, grid=(1,),
+            in_specs=(pl.BlockSpec((groups, gh, 8, d), lambda i, c: (0, 0, 0, 0)),
+                      pl.BlockSpec(memory_space=pl.ANY)),
+            out_specs=pl.BlockSpec((groups, gh, 8, d), lambda i, c: (0, 0, 0, 0)),
+            scratch_shapes=(pltpu.VMEM((slots, gh, s, d), dtype), pltpu.SemaphoreType.DMA((slots,))),
+        ),
+        out_shape=jax.ShapeDtypeStruct((groups, gh, 8, d), jnp.float32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",), vmem_limit_bytes=48 << 20),
+    )(ctl, query, b_view)
+    return out[:, :, :g, :].reshape(b, h, g, d) * vs
