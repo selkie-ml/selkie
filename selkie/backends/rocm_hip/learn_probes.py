@@ -159,8 +159,9 @@ extern "C" int selkie_hip_kernel_attrs(const char* op, int variant, const int* d
             dims = q4;
         }
         if (dims[3] == 2 && !std::strncmp(op, "q4_g64_", 7)) p[3] = nullptr;
-        if ((dims[14] & 1) && !std::strncmp(op, "q4_g64_", 7)) p[3] = nullptr;
-        if ((dims[14] & 2) && !std::strncmp(op, "q4_g64_", 7)) p[6] = nullptr;
+        const unsigned null_ptr_mask = unsigned(dims[14]);
+        for (int i = 0; i < 16; ++i)
+            if (null_ptr_mask & (1u << i)) p[i] = nullptr;
         selected_kernel = nullptr;
         selected_count = 0;
         // The bridge reserves the last word of the 16-int launch ABI for a dispatch index.

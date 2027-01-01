@@ -3,9 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
-from inspect import Parameter, signature
 from math import ceil
 from numbers import Integral
+import os
 
 import numpy as np
 
@@ -14,7 +14,7 @@ from selkie.representation_contracts import (
 )
 from .launch_geometry import (
     SUBBYTE_FINITE_ENDPOINT_LIMIT, ChipletTopology, FusionDecisionV1, LaunchGeometryV1,
-    SubbyteDequantContractV1, validate_launch_geometry,
+    SubbyteDequantContractV1, packed_metadata_pairs, validate_launch_geometry,
 )
 
 MI300X_CHIPLET_TOPOLOGY = ChipletTopology(
@@ -53,7 +53,7 @@ def _certify(chunks, q_max, limit, quant_codec, arch, strict):
     for scales, biases in chunks:
         # Canonical little-endian pairs make the proof independent of chunking,
         # strides and whether the caller supplied separate arrays.
-        pairs = np.column_stack((scales, biases)).astype("<f8", copy=False)
+        pairs = packed_metadata_pairs(scales, biases)
         digest.update(pairs.tobytes())
         count += len(pairs)
         s, b = pairs.T
@@ -134,7 +134,6 @@ class W71BindingConfig:
     use_b64_cta_xcd: bool = True
     use_b1_fast_attn_reduce: bool = True
     use_mfma_flash_decode: bool = False
-    use_parallel_moe_group_build: bool = True
     use_fused_moe_router: bool = True
     use_b1_b4_stream_nt: bool = False
     arch: str = "gfx942"
@@ -200,32 +199,21 @@ def _geometry(op, config, batch, cu_count, grid, swizzle, provenance_digest, *,
     return geom
 
 
-def _solve(op, launch, config, cu_count, fallback):
+def _solve(op, launch, config, cu_count, fallback, **attention):
     # Stripped deployments have only the wire contracts and local selector.
     try:
-        from . import hw_solver
-    except ImportError as exc:
-        if exc.name not in ("selkie.lower", "selkie.lower.hw_solver"):
+        from .hw_solver import solve_launch_geometry_v1
+        geom = solve_launch_geometry_v1(op=op, q4_launch=launch, cu_count=cu_count,
+                                        fallback=fallback, **attention)
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("selkie.lower.hw_solver", "selkie.lower.w71a_solver"):
             raise
         return fallback
-    solve = getattr(hw_solver, "solve_launch_geometry_v1", None)
-    if solve is None:
-        return fallback
-    inputs = dict(op=op, q4_launch=launch, batch=fallback.batch, cu_count=cu_count,
-                  topology=config.topology, arch=config.arch, config=config,
-                  finite_certified=fallback.finite_certified, fallback=fallback,
-                  provenance_digest=fallback.provenance_digest)
-    params = signature(solve).parameters
-    if not any(p.kind == Parameter.VAR_KEYWORD for p in params.values()):
-        inputs = {k: v for k, v in inputs.items() if k in params}
-    result = solve(**inputs)
-    if result is None:
-        return fallback
-    geom = getattr(result, "geometry", result)
     validate_launch_geometry(geom, topology=config.topology)
     if (geom.finite_certified != fallback.finite_certified or geom.batch != fallback.batch
             or geom.arch != config.arch or geom.atom_kind != fallback.atom_kind
-            or geom.cache_policy != fallback.cache_policy):
+            or geom.cache_policy != fallback.cache_policy or geom.domain_swizzle != fallback.domain_swizzle
+            or geom.split_kv != fallback.split_kv or geom.bm != fallback.bm):
         raise ValueError("solver geometry changed dispatch constraints")
     return geom
 
@@ -238,19 +226,19 @@ def _dispatch(launch, config, certified, capabilities):
             specialized = kernel.replace("_mfma_", "_mfma_finite_")
             if specialized in capabilities:
                 return specialized, flags
-        if kernel + "_finite" in capabilities:
+        if kernel == "moe_bf16_grouped" and kernel + "_finite" in capabilities:
             return kernel + "_finite", flags
-        if "mat_bf16_finite" in capabilities:
-            return kernel, flags
     return kernel, frozenset()
 
 
 def bind_dense_q4_launch(op: str, q4_launch: Q4LaunchV1, *, batch: int, cu_count: int,
                          finite_certified=False, config: W71BindingConfig | None = None,
                          capabilities=frozenset(), provenance_digest=None,
-                         extra_n: int = 0) -> BoundQ4Projection:
+                         extra_n: int = 0, variant: int = 2) -> BoundQ4Projection:
     cfg = config or W71BindingConfig()
     q = q4_launch
+    if q.workspace_bytes != (4 * q.m * q.n * q.split_k if q.split_k > 1 else 0):
+        raise ValueError("inconsistent projection workspace")
     if type(extra_n) is not int or extra_n < 0:
         raise ValueError("expected non-negative extra_n")
     mfma = "mfma" in q.kernel_key
@@ -258,15 +246,22 @@ def bind_dense_q4_launch(op: str, q4_launch: Q4LaunchV1, *, batch: int, cu_count
     if mfma:
         grid = ceil(q.m / q.bm) * ceil(total_n / q.bn) * q.split_k
     else:
-        # Vector GEMV processes 4 rows/workgroup for M=4 (or 1 row for M!=4)
-        # with 4 wave64 column groups per 256-thread CTA (each covering bn cols).
-        cols_per_cta = max(1, q.bn) * 4
+        cols_per_cta = q.bn * 4
+        if variant == 2 and q.m == 1 and q.kernel_key.startswith("q4_g64_gemv_"):
+            one_col = (q.kernel_key.endswith("_bf16") and q.n <= 4096 and q.n % 4 == 0
+                       and q.k >= 4096 and os.getenv("GFX942_Q4_M1_1COL", "").startswith("1"))
+            if not one_col and not q.kernel_key.endswith("_qkv"):
+                cols_per_cta = 8
+        if variant == 2 and q.m == 4 and os.getenv("GFX942_Q4_M4_MODE") == "w32":
+            cols_per_cta = 8
         grid = ceil(q.m / q.bm) * ceil(total_n / cols_per_cta) * q.split_k
     reuse = min(q.m, q.bm) if mfma else 1
-    stream = cfg.enabled and cfg.use_b1_b4_stream_nt and batch <= 4 and not mfma and reuse == 1
     kernel, flags = _dispatch(q, cfg, finite_certified, capabilities)
-    if stream and batch == 1 and kernel + "_stream" in capabilities:
+    if cfg.enabled and cfg.use_b1_b4_stream_nt and batch == 1 and kernel + "_stream" in capabilities:
         kernel += "_stream"
+    stream = (variant == 2 and kernel.startswith("q4_g64_gemv_") and (
+        batch == 4 and os.getenv("GFX942_Q4_M4_STREAM") != "0"
+        or batch == 1 and (kernel.endswith("_stream") or os.getenv("GFX942_Q4_B1_STREAM") == "1")))
     dispatch_tag = (kernel, sorted(flags)) if (kernel != q.kernel_key or flags) else None
     geom = _geometry(
         op, cfg, batch, cu_count, grid, mfma and cfg.topology.supports_domain_swizzle,
@@ -297,10 +292,11 @@ def bind_moe_grouped_launch(op: str, q4_launch: Q4LaunchV1, *, batch: int, exper
     # Captured grouped grids include the bounded tail of inactive descriptors.
     grid = (min(routes, experts + 1 + routes // 16) * ceil(q.n / q.bn)
             if q.grouped else routes * ceil(q.n / 8))
-    parallel = (cfg.enabled and cfg.use_parallel_moe_group_build and q.grouped
-                and "moe_group_build_warp_lds" in capabilities)
-    fused = cfg.enabled and cfg.use_fused_moe_router and "moe_router_topk_fused" in capabilities
-    group_build_kernel = "moe_group_build_warp_lds" if parallel else "moe_group_build"
+    parallel = q.grouped and "moe_group_build_warp_lds" in capabilities
+    fused = (cfg.enabled and cfg.use_fused_moe_router and batch <= 65535
+             and "moe_router_topk_fused" in capabilities)
+    group_build_kernel = ("moe_group_build_warp_lds" if parallel else
+                          "moe_group_build" if q.grouped else "none")
     router_kernel = "moe_router_topk_fused" if fused else "moe_router_topk"
     kernel, flags = _dispatch(q, cfg, finite_certified, capabilities)
     specialized = (kernel != q.kernel_key or bool(flags) or parallel or fused)
@@ -311,11 +307,24 @@ def bind_moe_grouped_launch(op: str, q4_launch: Q4LaunchV1, *, batch: int, exper
         split_k=q.split_k, split_kv=1, cache_policy=CachePolicy.DEFAULT,
         finite_certified=finite_certified, atom_kind="mfma_16x16x16" if mfma else "gemv",
         r_intra=q.bm if mfma else 1)
+    if cfg.enabled:
+        geom = _solve(op, q, cfg, cu_count, geom, is_moe=True)
     geom.validate_q4_launch_match(q)
-    fusion = FusionDecisionV1(
-        fusion_id=op + ".router_group_build", order_policy="EXACT", serial_drain_us=1.0005,
-        alpha_drain=1.727 if batch >= 64 else 1.653, intermediate_bytes=8 * batch * experts,
-        dram_bw_gbs=4524.866499920121, reg_pressure_cost_us=0., provenance_digest=geom.provenance_digest)
+    # Only scores + select collapse into one launch. Group building stays separate.
+    costs = dict(fusion_id=op + ".router_topk", order_policy="EXACT",
+                 alpha_drain=1.727 if batch >= 64 else 1.653,
+                 intermediate_bytes=8 * batch * experts if fused else 0,
+                 dram_bw_gbs=4524.866499920121, reg_pressure_cost_us=0.,
+                 provenance_digest=geom.provenance_digest)
+    try:
+        from .w71a_fusion import FusionCandidateSpec, price_fusion_candidate
+    except ModuleNotFoundError as exc:
+        if exc.name != "selkie.lower.w71a_fusion":
+            raise
+        fusion = FusionDecisionV1(**costs, serial_drain_us=1.0005 if fused else 0.)
+    else:
+        spec = FusionCandidateSpec(**costs, launches_removed=int(fused), serial_drain_us=1.0005)
+        fusion = price_fusion_candidate(spec, strict=True).decision
     return BoundMoERegion(op, q, geom, kernel, flags, workspace,
                           group_build_kernel, router_kernel, fusion)
 
@@ -343,14 +352,15 @@ def bind_flash_decode_launch(op: str, *, batch: int, heads: int, kv_heads: int, 
     swizzle = (large and experts > 0 and cfg.use_b64_cta_xcd
                and cfg.topology.supports_domain_swizzle and has_cta_xcd)
     mfma = (large and cfg.use_mfma_flash_decode and (heads // kv_heads) % 4 == 0
-            and "gqa_decode_mfma_bf16" in capabilities)
+            and ("gqa_decode_mfma_bf16" in capabilities or has_w71b_attn))
     kernel = "gqa_decode_attn_bf16"
     if mfma:
         kernel = "gqa_decode_mfma_bf16"
         gqa = 8 if (heads // kv_heads) % 8 == 0 else 4
     elif swizzle and "gqa_cta_xcd" in capabilities:
         kernel = "gqa_decode_attn_cta_xcd_bf16"
-    fast = active and batch == 1 and cfg.use_b1_fast_attn_reduce and "attn_reduce_fast" in capabilities
+    fast = (active and batch == 1 and cfg.use_b1_fast_attn_reduce
+            and ("attn_reduce_fast" in capabilities or has_w71b_attn))
     # W71bAttnFlags uses one parent launch for all producer/reducer pairs.
     combined = has_w71b_attn and (fast or v2h4 or mfma or swizzle)
     dispatch = "gqa_decode_attn_w71b_bf16" if combined else kernel
@@ -364,7 +374,11 @@ def bind_flash_decode_launch(op: str, *, batch: int, heads: int, kv_heads: int, 
         bm=gqa, bn=ceil(capacity / splits), bk=head_dim, split_k=1, split_kv=splits,
         cache_policy=CachePolicy.DEFAULT, finite_certified=False, r_intra=gqa,
         atom_kind="mfma_16x16x16" if mfma else "simt")
-    return BoundFlashDecode(op, geom, gqa, kernel, "attn_reduce_fast" if fast else "attn_reduce",
+    if active:
+        geom = _solve(op, None, cfg, cu_count, geom, heads=heads, kv_heads=kv_heads,
+                      prefix=prefix, is_moe=bool(experts))
+    reducer = "none" if splits == 1 else "attn_reduce_coop" if combined else "attn_reduce"
+    return BoundFlashDecode(op, geom, gqa, kernel, reducer,
                             4 * batch * heads * splits * (head_dim + 4) if splits > 1 else 0,
                             dispatch, flags)
 

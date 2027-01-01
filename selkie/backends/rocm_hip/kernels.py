@@ -240,6 +240,7 @@ def add_options(parser):
         "--lm-head-bf16", action="store_true", help="Keep the Q4 output head in BF16 for pass4-cert"
     )
     parser.add_argument("--include-8k1k", action="store_true", help="Add 8,192-token prompts to pass4-cert")
+    parser.add_argument("--w71-reference", help="Independent Qwen3-8B Q4 pass4 NPZ on the execution host")
 
 
 def fixture(name, seed, *, large=False, rows=None):

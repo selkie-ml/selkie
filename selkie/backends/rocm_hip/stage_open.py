@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+import os
 import re
 import secrets
 import shlex
@@ -187,7 +188,7 @@ def build(read=source):
 
 def script(
     tag, mode, variant=0, abba=False, write_table=False, *, abba_pair=None, models=MODELS, codecs=CODECS,
-    lm_head_bf16=False, include_8k1k=False,
+    lm_head_bf16=False, include_8k1k=False, w71_reference=None,
 ):
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", tag) or mode not in MODES:
         raise ValueError("invalid remote parameters")
@@ -205,8 +206,16 @@ def script(
             args.append("--lm-head-bf16")
         if include_8k1k:
             args.append("--include-8k1k")
+        if w71_reference:
+            args.extend(("--w71-reference", str(w71_reference)))
     if write_table:
         args += ["--write-table", "receipts/" + TABLE]
+    settings = []
+    for name in ("SELKIE_W71_BINDING", "W71B_ATTN_MFMA"):
+        value = os.getenv(name, "0")
+        if value not in ("0", "1"):
+            raise ValueError(f"{name} must be 0 or 1")
+        settings.append(f"{name}={value}")
     return r"""
 set -euo pipefail
 test "$(df -T /dev/shm | awk 'NR==2{print $2}')" = tmpfs
@@ -218,6 +227,7 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 trap 'exit 92' HUP TERM INT
 cd "$STAGE_DIR"
 export HOME=/dev/shm/.selkie_cache PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD"
+export W71_SETTINGS
 export TMPDIR=/dev/shm/.selkie_cache/tmp ROCM_CACHE_DIR=/dev/shm/.selkie_cache/rocm
 export MIOPEN_USER_DB_PATH=/dev/shm/.selkie_cache/miopen MIOPEN_CUSTOM_CACHE_DIR=/dev/shm/.selkie_cache/miopen
 export HIP_CACHE_DIR=/dev/shm/.selkie_cache/hip XDG_CACHE_HOME=$HOME/cache
@@ -233,7 +243,8 @@ rc=0
 cd receipts
 find . -type f \( -name '*.json' -o -name '*.csv' \) -print0 | tar -cf - --null -T -
 exit "$rc"
-""".replace("_TAG\n", "_" + tag + "\n").replace(" ARGS ", " " + shlex.join(args) + " ")
+""".replace("_TAG\n", "_" + tag + "\n").replace(" ARGS ", " " + shlex.join(args) + " ").replace(
+        "export W71_SETTINGS", "export " + " ".join(settings))
 
 
 def _ssh(host, body):
@@ -314,7 +325,7 @@ def main(argv=None):
     body = script(
         args.tag, args.mode, args.variant, args.abba, bool(args.write_table),
         abba_pair=args.abba_pair, models=args.models, codecs=args.codecs,
-        lm_head_bf16=args.lm_head_bf16, include_8k1k=args.include_8k1k,
+        lm_head_bf16=args.lm_head_bf16, include_8k1k=args.include_8k1k, w71_reference=args.w71_reference,
     )
     if args.dry_run:
         print(json.dumps(audit))

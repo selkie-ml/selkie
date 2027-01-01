@@ -70,8 +70,10 @@ def test_sessions(model, batch, enabled, caps, monkeypatch):
         g.validate_q4_launch_match(launch)
         bound = (s.moe_bindings if launch.expert_count else s.q4_bindings)[name]
         assert bound.geometry == g and g.finite_certified
-        assert g.cache_policy is CachePolicy.DEFAULT
-        assert bound.finite_dequant_active == active
+        stream = launch.m == 4 and launch.kernel_key.startswith("q4_g64_gemv_")
+        assert g.cache_policy is (CachePolicy.STREAM_CS_NT if stream else CachePolicy.DEFAULT)
+        # CAPS contains only a generic flag, without any finite dispatcher keys.
+        assert not bound.finite_dequant_active
         assert bound.dispatch_kernel == launch.kernel_key
         assert bound.workspace_bytes == launch.workspace_bytes
         if launch.expert_count:
@@ -87,7 +89,7 @@ def test_sessions(model, batch, enabled, caps, monkeypatch):
     assert a.gqa_heads == (1 if batch == 1 else 2 if batch == 16 and not active else 4)
     assert (s.split_tmp or 0) == a.workspace_bytes == (
         0 if batch == 64 else 4 * batch * c.heads * s.splits * 132)
-    assert (a.reduce_kernel == "attn_reduce_fast") == (batch == 1 and active)
+    assert a.reduce_kernel == ("none" if batch == 64 else "attn_reduce")
     assert a.geometry.domain_swizzle == bool(active and c.experts and batch == 64)
     assert a.attn_kernel == ("gqa_decode_attn_cta_xcd_bf16" if active and c.experts and batch == 64
                              else "gqa_decode_attn_bf16")
@@ -106,8 +108,7 @@ def test_sessions(model, batch, enabled, caps, monkeypatch):
         grid = 4 * c.d // 32
         assert proj.geometry.waves == (grid + 303) // 304
         assert proj.geometry.cu_fill_fraction == grid / (304 * proj.geometry.waves)
-    if active:
-        assert calls[proj.dispatch_kernel][1][8] == 1
+    assert len(calls[proj.dispatch_kernel][1]) <= 8
     if c.experts:
         region = s.moe_bindings["decode.0.gate"]
         assert s.trace_routes and calls[region.router_kernel][0][4] == s.routes
@@ -119,7 +120,7 @@ def test_sessions(model, batch, enabled, caps, monkeypatch):
             assert (region.group_build_kernel == "moe_group_build_warp_lds") == active
             assert region.workspace_bytes == moe_group_workspace_bytes(batch * c.top, c.experts)
             if active:
-                assert calls["moe_bf16_grouped"][1][8:] == [1, 1]
+                assert calls["moe_bf16_grouped"][1][8:] == [0, 1]
     receipt = s.geometry_receipt()
     assert receipt["geometries"]["decode.0.o"]["digest"] == proj.geometry.canonical_digest()
     assert receipt["geometry_digest"] == s.geometry_receipt()["geometry_digest"]
@@ -129,17 +130,18 @@ def test_sessions(model, batch, enabled, caps, monkeypatch):
 def test_solver_hook_and_config(monkeypatch):
     seen = []
 
-    def solve(op, q4_launch, *, cu_count, fallback):
+    def solve(op, q4_launch, *, cu_count, fallback, **options):
         seen.append(op)
         assert cu_count == 256
-        fallback.validate_q4_launch_match(q4_launch)
+        if q4_launch:
+            fallback.validate_q4_launch_match(q4_launch)
         return replace(fallback, provenance_digest="a" * 64)
 
     monkeypatch.setattr(hw_solver, "solve_launch_geometry_v1", solve, raising=False)
     monkeypatch.setenv("SELKIE_W71_BINDING", "1")
     cfg = binding.W71BindingConfig(use_mfma_flash_decode=True, use_b1_b4_stream_nt=True)
     s, calls = _session(MOE, 64, caps=CAPS, w71_config=cfg, split_moe_o=False, cus=256)
-    assert set(seen) == set(s.q4_bindings)
+    assert set(seen) == set(s.launch_geometries)
     assert "gqa_decode_mfma_bf16" in calls
     assert s.launch_geometries["decode.0.o"].provenance_digest == "a" * 64
     assert s.q4_launches["decode.0.o"].split_k == 4
@@ -149,7 +151,8 @@ def test_solver_hook_and_config(monkeypatch):
     assert default.q4_launches["decode.0.o"].split_k == 1
     assert not default.capabilities
     monkeypatch.setattr(hw_solver, "solve_launch_geometry_v1",
-                        lambda fallback: replace(fallback, q4_launch_key="b" * 64))
+                        lambda fallback, **kw: replace(fallback, q4_launch_key="b" * 64)
+                        if kw["q4_launch"] else fallback)
     with pytest.raises(ValueError, match="mismatch"):
         _session(MOE, 64)
 
@@ -170,7 +173,7 @@ def test_hardware_and_proof_gates():
     incumbent, _ = _session(MOE, 64, cus=128, w71_binding=False)
     assert incumbent.cu_count == real.MI300X_CUS and incumbent.q4_launches["decode.0.o"].split_k == 4
     # P1-2: distinct kernel specializations and MoE options never share geometry digests.
-    specialized = "q4_g64_mfma_split_finite"
+    specialized = "q4_g64_mfma_finite_split"
     s_base, _ = _session(MOE, 64, caps=frozenset(), w71_binding=True)
     s_fin, calls = _session(MOE, 64, caps={specialized}, w71_binding=True)
     assert specialized in calls
@@ -348,6 +351,8 @@ def test_route_trace_window(batch):
         assert total == c.layers * ((width + bm - 1) // bm + 2 * ((width // 2 + bm - 1) // bm))
 
     def download(ptr, shape, dtype):
+        if ptr == s.pos:
+            return np.array([1029], dtype)
         assert ptr == s.routes
         result = np.full(shape, -1, dtype)
         result[:, 1027:1029] = ids
@@ -371,7 +376,7 @@ def test_independent_parity():
     for logits, tokens in ((None, ids), (x, None)):
         with pytest.raises(ValueError, match="reference"):
             verify(x, logits, ids, tokens)
-    exact = verify(x, x, ids, ids)
+    exact = verify(x, x.copy(), ids, ids)
     assert exact.exact_zero_kl and exact.can_claim_zero_zero_mbpb
     changed = x.copy()
     changed[1, 0] += .004
@@ -388,9 +393,10 @@ def test_independent_parity():
     # P1-6: relaxed caller threshold or disabled greedy check cannot admit public 0.00 mBPB claim.
     relaxed = verify(changed, x, ids, ids, max_kl_mbpb=0.02)
     assert relaxed.passed and not relaxed.can_claim_zero_zero_mbpb
-    mismatch = verify(x, x, ids, [1, 0])
+    other = np.array([[0., 1.], [1., 0.]])
+    mismatch = verify(x, other, ids, [1, 0])
     assert not mismatch.passed and mismatch.first_mismatch_pos == 1
-    assert not verify(x, x, ids, [1, 0], require_exact_greedy=False).can_claim_zero_zero_mbpb
+    assert not verify(x, other, ids, [1, 0], require_exact_greedy=False).can_claim_zero_zero_mbpb
     for bad_lim in (0.0, -0.001, float("nan"), float("inf"), True):
         with pytest.raises(ValueError, match="max_kl_mbpb"):
             verify(x, x, ids, ids, max_kl_mbpb=bad_lim)
@@ -500,7 +506,8 @@ q = real_model.build_q4_launch("decode.0.o", "q4_g64_mfma_gemm", 64, 2048, 4096,
 assert b.bind_dense_q4_launch("o", q, batch=64, cu_count=304, config=b.W71BindingConfig(enabled=True))
 assert w71c_cert.verify_independent_reference_parity([[1.]], [[1.]], [0], [0]).passed
 ref = {"batches": {"1": {"prose": {"token_ids": [1, 1], "logits": [[0., 1.], [0., 1.]]}}}}
-res = w71c_cert.certify_quality_sanity_with_reference(ref, ref)
+candidate = {"batches": {"1": {"prose": {"token_ids": [1, 1], "logits": [[0., 1.], [0., 1.]]}}}}
+res = w71c_cert.certify_quality_sanity_with_reference(candidate, ref)
 assert res["release_gate_passed"] and res["zero_zero_mbpb_claim_admitted"]
 bad = {"batches": {"1": {"prose": {"token_ids": [1, 1], "logits": [[0., 1.], [0.02, 1.]]}}}}
 fail = w71c_cert.certify_quality_sanity_with_reference(bad, ref)

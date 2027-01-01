@@ -694,7 +694,8 @@ def _run(mode, args, report):
     if mode == "pass4-cert":
         from .real_model import run_pass4_cert
 
-        return run_pass4_cert(lm_head_bf16=args.lm_head_bf16, include_8k1k=args.include_8k1k)
+        return run_pass4_cert(lm_head_bf16=args.lm_head_bf16, include_8k1k=args.include_8k1k,
+                              w71_reference=args.w71_reference)
     if mode == "numcheck":
         return run_numcheck(variant=args.variant)
     if mode == "graph-soak":

@@ -384,6 +384,11 @@ class _Comparison:
                     or not len(row.ids)):
                 self.unavailable += 1
                 return
+            for trace in (row, ref):
+                ids = np.asarray(trace.ids)
+                if (ids.dtype.kind not in "iu" or not trace.logits.shape[1]
+                        or not np.array_equal(ids, trace.logits.argmax(axis=-1))):
+                    raise ValueError("invalid greedy token trace")
         # Greedy paths may diverge. Compare distributions only while their
         # conditioning tokens match, including the first differing decision.
         steps = min(len(row.logits), len(ref.logits))

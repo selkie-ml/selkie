@@ -6,12 +6,14 @@ from enum import Enum
 import hashlib
 import json
 from math import prod
+from types import MappingProxyType
 from typing import Literal, NamedTuple
 
 from ..contracts import VerificationError, require
 from ..dsl import AlgebraicExposureCertificate, AlgebraicRuleId, CausalSlicePlan, WorkWindow
 from ..ir import AccessMode, Tcgen05Tile, WipeSpan
 from ..ops import OpKind
+from ..representation_contracts import Q4LaunchV1, moe_group_workspace_bytes
 from ..verifier import (
     verify_algebraic_exposure_soundness, verify_static_isolation, verify_causal_slice_soundness,
     verify_codec_provenance_receipts, verify_execution_plan_static_isolation,
@@ -77,10 +79,20 @@ class ExecutionPlan:
             return kernel.source_key
         return hashlib.sha256(json.dumps((kernel.source_key, self.cache_policy)).encode()).hexdigest()
 
+    @property
+    def q4_launches(self) -> Mapping[str, Q4LaunchV1]:
+        return MappingProxyType(dict(getattr(self, "_q4_launches", ())))
+
     def with_epochs(self, epochs, **options) -> "ExecutionPlan":
         """Rebuild and verify a transformed tape against the same allocation."""
+        epochs = tuple(epochs)
+        survivors = {op.op_id for epoch in epochs for op in epoch.ops if isinstance(op, LaunchNode)}
         options.setdefault("cache_policy", self.cache_policy)
-        options.setdefault("launch_geometries", self.launch_geometries)
+        options.setdefault("launch_geometries", tuple(pair for pair in self.launch_geometries
+                                                      if pair[0] in survivors))
+        options["launch_geometries"] = tuple(options["launch_geometries"])
+        linked = {name for name, geom in options["launch_geometries"] if geom.q4_launch_key}
+        options.setdefault("q4_launches", {k: q for k, q in self.q4_launches.items() if k in linked})
         options.setdefault("force_direct", all(s.kind != "icb" for s in self.segments))
         return build_execution_plan(
             self.bucket_m, self.slots, epochs, self.kernels, rcb_slot=self.rcb_slot,
@@ -91,6 +103,7 @@ class ExecutionPlan:
 @dataclass(frozen=True, slots=True)
 class _BoundExecutionPlan(ExecutionPlan):
     launch_geometries: tuple[tuple[str, LaunchGeometryV1], ...] = field(default=(), kw_only=True)
+    _q4_launches: tuple[tuple[str, Q4LaunchV1], ...] = field(default=(), kw_only=True)
 
     def storage_plan(self) -> ExecutionPlan:
         return ExecutionPlan(**{f.name: getattr(self, f.name) for f in fields(ExecutionPlan)})
@@ -118,7 +131,7 @@ def compute_plan_digest(plan: ExecutionPlan) -> str:
                      or getattr(value, f.name) != ())}
 
     tape = {f.name: getattr(plan, f.name) for f in fields(plan)
-            if f.name not in ("physical", "plan_digest", "launch_geometries")}
+            if f.name not in ("physical", "plan_digest", "launch_geometries", "_q4_launches")}
     if plan.launch_geometries:
         tape["launch_geometries"] = [(name, g.to_dict()) for name, g in
                                      sorted(plan.launch_geometries, key=lambda pair: pair[0])]
@@ -817,8 +830,6 @@ def _verify_wipe_contract(plan, contract):
 
 
 def _check_launch_geometries(plan, q4_launches=None):
-    from ..representation_contracts import Q4LaunchV1
-
     require(type(plan.launch_geometries) is tuple, "expected immutable launch geometries")
     require(q4_launches is None or isinstance(q4_launches, Mapping), "expected Q4 launch mapping")
     if not plan.launch_geometries:
@@ -841,6 +852,12 @@ def _check_launch_geometries(plan, q4_launches=None):
             q4 = q4_launches[name]
             require(type(q4) is Q4LaunchV1, "expected Q4LaunchV1")
             geom.validate_q4_launch_match(q4)
+            if q4.grouped:
+                require(q4.split_k == 1 and 1 <= q4.expert_count <= 128, "invalid grouped workspace")
+                workspace = moe_group_workspace_bytes(q4.m, q4.expert_count)
+            else:
+                workspace = 4 * q4.m * q4.n * q4.split_k if q4.split_k > 1 else 0
+            require(q4.workspace_bytes == workspace, "noncanonical Q4 workspace")
             if geom.op_kind == "dense_gemm":
                 require(geom.batch == q4.m, "dense Q4 geometry batch disagrees with Q4LaunchV1.m")
             else:
@@ -851,12 +868,20 @@ def _check_launch_geometries(plan, q4_launches=None):
             require(name not in q4_launches, "non-Q4 geometry cannot pair with Q4LaunchV1")
     if q4_launches is not None:
         require(set(q4_launches.keys()) == q4_bound, "unmatched Q4 launch entries")
+        require(plan.q4_launches == q4_launches, "inconsistent attached Q4 launches")
+
+
+def _attach_q4(plan, q4_launches):
+    if isinstance(plan, _BoundExecutionPlan) and q4_launches is not None:
+        require(isinstance(q4_launches, Mapping), "expected Q4 launch mapping")
+        return replace(plan, _q4_launches=tuple(sorted(q4_launches.items())))
+    return plan
 
 
 def with_launch_geometries(plan, launch_geometries, *, q4_launches=None) -> ExecutionPlan:
     if type(plan) is _BoundExecutionPlan:
         plan = plan.storage_plan()
-    updated = replace(plan, launch_geometries=tuple(launch_geometries))
+    updated = _attach_q4(replace(plan, launch_geometries=tuple(launch_geometries)), q4_launches)
     _check_launch_geometries(updated, q4_launches)
     return replace(updated, plan_digest=compute_plan_digest(updated))
 
@@ -926,6 +951,7 @@ def build_execution_plan(bucket_m, slots, epochs, kernels, *, rcb_slot, out_slot
                              ltw_slab_slot, tuple(epochs), (), (), tuple(kernels),
                              _resolved_policy(cache_policy, profile, backend),
                              launch_geometries=tuple(launch_geometries))
+        plan = _attach_q4(plan, q4_launches)
         by_id = _check_resources(plan, profile=profile)
         wipe = tuple(s.slot_id for s in plan.slots if s.storage is not StorageClass.WEIGHT_RO)
         epochs = tuple(_schedule(plan, by_id, building=True, auto_barriers=auto_barriers,
@@ -1095,14 +1121,14 @@ def apply_causal_slice_to_plan(plan: ExecutionPlan, sliced_plan: CausalSlicePlan
     artifact, and use only the corresponding concrete specialized launches.
     Layer 3 cannot import Layer 4 emitters. Without one we fail closed.
     """
-    verify_execution_plan(plan, profile=profile)
+    verify_execution_plan(plan, profile=profile, q4_launches=plan.q4_launches)
     require(plan.physical is not None, "missing physical ownership proof")
     verify_causal_slice_soundness(plan.physical.model, sliced_plan, sliced_plan.contract,
                                   sliced_plan.certificate)
     require(callable(_reconstruct), "unsupported executable ownership recipe")
     dense, emitted = _reconstruct(plan.physical.model, sliced_plan)
     require(plan == dense, "physical ownership mismatch with reconstructed dense tape")
-    verify_execution_plan(emitted, profile=profile)
+    verify_execution_plan(emitted, profile=profile, q4_launches=emitted.q4_launches)
     cert = sliced_plan.certificate
     require(not any(mask for _, mask in cert.commits) and not sliced_plan.state_reads
             and not any(mask for _, mask in cert.checks) and not cert.training_fingerprint,
@@ -1183,6 +1209,7 @@ def apply_causal_slice_to_plan(plan: ExecutionPlan, sliced_plan: CausalSlicePlan
         rcb_slot=plan.rcb_slot, out_slot=plan.out_slot, ltw_slab_slot=plan.ltw_slab_slot,
         physical=expected_physical, profile=profile, force_direct=all(s.kind != "icb" for s in plan.segments),
         launch_geometries=tuple(pair for pair in plan.launch_geometries if pair[0] in survivors),
+        q4_launches={k: q for k, q in plan.q4_launches.items() if k in survivors},
     )
 
 
@@ -1534,7 +1561,7 @@ def _check_algebraic_accesses(dense, emitted, old, claims, views):
 
 def _check_algebraic_source(plan, sliced_plan, exposure, allow_real_exact_bounded_fp, *, profile=None):
     require(type(allow_real_exact_bounded_fp) is bool, "invalid real-exact opt-in flag")
-    verify_execution_plan(plan, profile=profile)
+    verify_execution_plan(plan, profile=profile, q4_launches=plan.q4_launches)
     require(plan.physical is not None, "missing physical ownership proof")
     model = plan.physical.model
     require(type(exposure) is AlgebraicExposureCertificate and exposure.verified is True,
@@ -1546,7 +1573,7 @@ def _check_algebraic_source(plan, sliced_plan, exposure, allow_real_exact_bounde
 
 
 def _check_algebraic_emission(plan, sliced_plan, exposure, emitted, *, profile=None):
-    verify_execution_plan(emitted, profile=profile)
+    verify_execution_plan(emitted, profile=profile, q4_launches=emitted.q4_launches)
     require(emitted.physical is not None and emitted.physical.model == plan.physical.model
             and emitted.bucket_m == plan.bucket_m, "changed physical model or bucket")
     # The execution ABI wipes by slot ID. Expand those IDs using the emitted

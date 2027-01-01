@@ -57,18 +57,17 @@ def _kernel_build_flags() -> tuple[str, ...]:
 
 def _patch_workload_query_source(source: str) -> str:
     """Apply the captured pointer layout to dummy operands before dispatch."""
-    # Some bridges also accept a one-bit shorthand for both offsets. Keep
-    # that path intact and add the full mask for split launches (p[6] live).
-    if re.search(r"\bdims\s*\[\s*14\s*\](?!\s*&\s*1\b)", source):
+    if "const unsigned null_ptr_mask = unsigned(dims[14]);" in source:
         return source
+    # Upgrade older images without also interpreting bits 0/1 as offsets 3/6.
+    source = re.sub(r"if \(\(?dims\[14\] & [12]\)?[^;]*?\) p\[[36]\] = (?:p\[6\] = )?nullptr;\s*",
+                    "", source)
     marker = "selected_index = dims[15];"
-    if source.count(marker) != 1:
+    if source.count(marker) != 1 or "dims[14]" in source:
         raise ValueError("unrecognized workload query bridge")
     return source.replace(marker, """const unsigned null_ptr_mask = unsigned(dims[14]);
-        if (!(null_ptr_mask & 1u)) {
-            for (int i = 0; i < 16; ++i)
-                if (null_ptr_mask & (1u << i)) p[i] = nullptr;
-        }
+        for (int i = 0; i < 16; ++i)
+            if (null_ptr_mask & (1u << i)) p[i] = nullptr;
         """ + marker)
 
 

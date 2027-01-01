@@ -2,9 +2,10 @@
 from dataclasses import dataclass, replace
 from math import ceil, fsum, isfinite, prod
 
-from ..hw_knowledge import harmonic_cache_hit_rate
+from ..hw_knowledge import _ints, _numbers, _rates, harmonic_cache_hit_rate
 from ..ir import DTYPE_BYTES
 from ..ops import OpKind
+from ..target import directional_memory_us
 from .io_floor import (IOAccess, IOAccounting, _counts, account_io, compute_io_floor,
                        dram_cut_fast_memory_bytes, expected_active_experts)
 
@@ -39,6 +40,113 @@ class SplitCostOverlay:
     def validate_sku(self, expected_sku: str) -> None:
         if self.sku_fingerprint and expected_sku and self.sku_fingerprint != expected_sku:
             raise ValueError("split overlay SKU mismatch")
+
+
+@dataclass(frozen=True, slots=True)
+class SplitKCost:
+    total_us: float
+    body_us: float
+    memory_us: float
+    compute_us: float
+    join_us: float
+    barrier_us: float
+    workspace_us: float
+    reduction_us: float
+    workspace_bytes: int
+    eta_wave: float
+    eta_mem: float
+    memory_gbs: float
+    waves: int
+    serial_k_us: float = 0.0
+
+
+def evaluate_split_k_cost(*, grid: int, cores: int, split_k: int, m: int, n: int,
+                          weight_bytes: float, t_tile_us: float, dram_read_gbs: float,
+                          replicated_input_bytes: float = 0., output_bytes: float = 0.,
+                          working_set_bytes: int = 0, l2_bytes: int = 0, l2_gbs: float | None = None,
+                          coherent_1tg_gbs: float | None = None, acc_bytes: int = 4,
+                          alu_tops: float = 1., clock: float = 1., rho: float = 1.,
+                          serial_drain_us: float = 0., issue_us: float = 0., join: str | None = None,
+                          split_overlay: SplitCostOverlay | None = None, expected_sku: str = "",
+                          k: int = 0, serial_k_us_per_4k: float = 0.0,
+                          dram_write_gbs: float | None = None, l2_write_gbs: float | None = None,
+                          rw_turnaround_us_per_gb: float | None = None
+                          ) -> SplitKCost:
+    """Price a split on an unsplit grid. t_tile_us is *per partition*, including padding.
+
+    Working-set pressure applies to the body. Partial buffers have their own
+    reuse distance. A coherent join only transfers the non-local partials.
+    The serial loop bounds one threadgroup's latency over its share of the full K.
+    """
+    _ints(grid, cores, split_k, m, n, acc_bytes)
+    _ints(k, minimum=0)
+    _numbers(working_set_bytes, l2_bytes, weight_bytes, replicated_input_bytes, output_bytes,
+             t_tile_us, issue_us, serial_k_us_per_4k)
+    _numbers(rho, maximum=1.)
+    # Some measured drains are signed residuals after subtracting issue time.
+    _numbers(serial_drain_us, minimum=None)
+    overlay = split_overlay
+    hit_override = wave_override = None
+    if overlay:
+        overlay.validate_sku(expected_sku)
+        hit_override, wave_override = overlay.cache_hit_override, overlay.wave_eff_override
+        coherent_1tg_gbs = overlay.coherent_1tg_gbs or coherent_1tg_gbs
+        serial_drain_us = overlay.barrier_drain_us
+        if overlay.serial_k_us_per_4k > 0:
+            serial_k_us_per_4k = overlay.serial_k_us_per_4k
+        if overlay.issue_us is not None:
+            issue_us = overlay.issue_us
+    if join is None:
+        join = "ltw_slab" if overlay and not overlay.two_stage else "two_stage"
+    if join not in ("two_stage", "ltw_slab") and not (split_k == 1 and join == "none"):
+        raise ValueError("invalid split join")
+    if dram_write_gbs is None:
+        dram_write_gbs = dram_read_gbs
+    if l2_write_gbs is None:
+        l2_write_gbs = l2_gbs if l2_gbs is not None else dram_write_gbs
+    if l2_gbs is None:
+        l2_gbs = dram_read_gbs
+    _rates(dram_read_gbs, l2_gbs, dram_write_gbs, l2_write_gbs, alu_tops, clock)
+
+    def bandwidth(size, *, write=False):
+        cache = l2_write_gbs if write else l2_gbs
+        dram = min(dram_write_gbs if write else dram_read_gbs, cache)
+        hit = min(1., l2_bytes / size) if size else 0.
+        if hit_override is not None:
+            hit = hit_override
+        return 1 / (hit / cache + (1 - hit) / dram)
+
+    bw = bandwidth(working_set_bytes)
+    groups = grid * split_k
+    full, tail = divmod(groups, cores)
+    waves = full + bool(tail)
+    eta_wave = wave_override or groups / (cores * waves)
+    if coherent_1tg_gbs is None:
+        coherent_1tg_gbs = bw / cores
+    _rates(coherent_1tg_gbs)
+    saturation = min(cores, bw / coherent_1tg_gbs)
+    eta_mem = wave_override or groups / (cores * full + (max(tail, saturation) if tail else 0.))
+    if rw_turnaround_us_per_gb is not None:
+        _numbers(rw_turnaround_us_per_gb)
+    memory = directional_memory_us(weight_bytes + split_k * replicated_input_bytes, output_bytes,
+                                   bw, bandwidth(working_set_bytes, write=True),
+                                   rw_turnaround_us_per_gb, efficiency=eta_mem)
+    compute = groups * t_tile_us / (cores * eta_wave)
+    body = max(memory, compute) + (1 - rho) * min(memory, compute)
+    serial_k_us = 0.0
+    if k > 0 and serial_k_us_per_4k > 0:
+        serial_k_us = (k / 4096.0) * (serial_k_us_per_4k / split_k)
+        body = max(body, serial_k_us)
+    partials = split_k * m * n * acc_bytes if split_k > 1 else 0
+    barrier = serial_drain_us + issue_us if partials and join == "two_stage" else 0.
+    if join == "two_stage":
+        workspace = (partials / bandwidth(partials, write=True) + partials / bandwidth(partials)) / 1000
+    else:
+        workspace = (split_k - 1) / split_k * partials / (bandwidth(partials) * 1000)
+    reduction = m * n * (split_k - 1) / (1e6 * alu_tops * clock)
+    join_us = barrier + workspace + reduction
+    return SplitKCost(body + join_us, body, memory, compute, join_us, barrier, workspace,
+                      reduction, partials, eta_wave, eta_mem, bw, waves, serial_k_us)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

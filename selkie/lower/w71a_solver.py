@@ -9,7 +9,7 @@ from ..model_sim import codec_bytes_per_elem
 from ..representation_contracts import (
     CachePolicy, ContractValidationError, Q4LaunchV1, Q4_TILES, canonical_q4_launch, digest_json,
 )
-from .hw_solver import evaluate_split_k_cost
+from .physical_pricing import evaluate_split_k_cost
 from .launch_geometry import LaunchGeometryV1, validate_launch_geometry
 from .w71a_insights import (
     WAVE71_FALSIFIER_PROVENANCE_DIGEST, chiplet_topology_for_target,

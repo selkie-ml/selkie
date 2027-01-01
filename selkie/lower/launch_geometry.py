@@ -13,6 +13,13 @@ LAUNCH_GEOMETRY_ABI_VERSION = 1
 SUBBYTE_FINITE_ENDPOINT_LIMIT = 32768.0
 
 
+def packed_metadata_pairs(scales, biases):
+    """Canonical proof bytes are row-major (scale, bias) pairs after device rounding."""
+    import numpy as np
+
+    return np.column_stack((scales, biases)).astype("<f8", copy=False)
+
+
 def _wire_value(field, value, *, reading):
     # Wave 69 integers are unsigned. A register delta can also be negative.
     if field.name == "delta_vgpr":

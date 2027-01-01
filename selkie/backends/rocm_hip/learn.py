@@ -22,7 +22,7 @@ from ...runtime.learn_contracts import (BatchTimingV1, CHANNELS, KernelAttrsV1, 
 from ...runtime.learn_registry import translation_hooks
 from ...target import CounterSample, DeviceKey, LearnKey, SkuFingerprint, TargetProfile
 from . import _require_platform
-from .learn_probes import rocm_probe_source_digest
+from .learn_probes import ROCM_BW_ROTATING_INNER, rocm_probe_source_digest
 
 discover_translation_provider, attach_translation_sidecar = translation_hooks(__package__)
 
@@ -128,7 +128,14 @@ def _bind(lib):
         lib.selkie_hip_init.argtypes = [ptr, ptr, ptr, n, size]
         lib.selkie_hip_graph_sweep.argtypes = [ptr, ptr, ptr, n, n, n, n, n, times, times]
         lib.selkie_hip_direct_launch.argtypes = [ptr, ptr, ptr, n, n, n, n, times]
-        lib.selkie_hip_bw_sweep.argtypes = [ptr, ptr, ptr, ptr, n, size, size, size, size, n, n, times]
+        sweep = [ptr, ptr, ptr, ptr, n, size, size, size, size, n, n]
+        lib.selkie_hip_bw_sweep.argtypes = [*sweep, times]
+        for fn in (lib.selkie_hip_init, lib.selkie_hip_graph_sweep, lib.selkie_hip_direct_launch,
+                   lib.selkie_hip_bw_sweep):
+            fn.restype = n
+        if hasattr(lib, "selkie_hip_bw_sweep_rotating"):
+            lib.selkie_hip_bw_sweep_rotating.argtypes = [*sweep, n, times]
+            lib.selkie_hip_bw_sweep_rotating.restype = n
     return lib
 
 
@@ -279,6 +286,8 @@ class RocmLearningBackend(BoundLearningBackend):
             perturbation = 100 * (median(control[1::2]) / median(control[::2]) - 1)
             before = median(graph(128, True))
             telemetry = [_telemetry(d, info)]
+            rotating = hasattr(lib, "selkie_hip_bw_sweep_rotating")
+            inner = ROCM_BW_ROTATING_INNER if rotating else 1
             for b in range(3):
                 if "bw" in channels:
                     for index, (name, r, w) in enumerate(_STREAMS):
@@ -286,17 +295,20 @@ class RocmLearningBackend(BoundLearningBackend):
                         op = ("stream_write" if not r else "stream_read" if not w else
                               "stream_copy" if r == w else "stream_mixed")
                         slots = self.arena_bytes // max(rb, wb)
-                        if (slots - 1) * max(rb, wb) < 512 * _MIB:
+                        if slots < inner or (slots - 1) * max(rb, wb) < 512 * _MIB:
                             raise ValueError("insufficient MALL reuse distance")
                         times = (ct.c_double * _REPEATS)()
                         # Re-prime the ring on stride changes before the first timed slot.
                         warmups = max(_WARMUPS, slots)
-                        call(lib.selkie_hip_bw_sweep, src, dst, sink, grid, self.arena_bytes, rb, wb,
-                             cursor, warmups, _REPEATS, times)
-                        cursor += warmups + _REPEATS
+                        args = (src, dst, sink, grid, self.arena_bytes, rb, wb, cursor, warmups, _REPEATS)
+                        if rotating:
+                            call(lib.selkie_hip_bw_sweep_rotating, *args, inner, times)
+                        else:
+                            call(lib.selkie_hip_bw_sweep, *args, times)
+                        cursor += warmups + _REPEATS * inner
                         attrs = dict(dispatch_mode="direct", read_bytes=rb, write_bytes=wb, launches=1,
                             barriers=0, streaming_proof=True, arena_bytes=self.arena_bytes, rotation_slots=slots)
-                        rows.append((b, name, index >= 6, op, attrs, tuple(times), 1))
+                        rows.append((b, name, index >= 6, op, attrs, tuple(times), inner))
                 for k in (64, 128, 256):
                     if "graphed_issue" in channels or "drain" in channels:
                         for kind, lanes in ((_FORK, 4), (_SERIAL, 1)):

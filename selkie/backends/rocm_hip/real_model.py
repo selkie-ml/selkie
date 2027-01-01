@@ -9,6 +9,7 @@ import os
 import struct
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
 
@@ -390,6 +391,7 @@ class Matrix:
     k: int
     finite_certified: bool = False
     finite_max_endpoint: float | None = None
+    metadata_digest: str | None = None
 
 
 class Weights:
@@ -428,6 +430,7 @@ class Weights:
 
             def matrix(name, n, k, count=1):
                 finite, peak = certify, 0.
+                proofs = []
                 size = n * k
                 stride = size // 2 if self.q4 else 2 * size
                 data = alloc(count * stride)
@@ -442,6 +445,7 @@ class Weights:
                         for i, arr in enumerate(views, first):
                             if certify:
                                 proof = verify_bf16_pack_finite_endpoints(arr)
+                                proofs.append(proof.metadata_digest)
                                 finite &= proof.certified
                                 peak = max(peak, proof.max_endpoint_magnitude)
                                 summary["group_count"] += proof.group_count
@@ -467,7 +471,9 @@ class Weights:
                     if summary["max_endpoint_magnitude"] is not None:
                         summary["max_endpoint_magnitude"] = (
                             max(summary["max_endpoint_magnitude"], peak) if math.isfinite(peak) else None)
-                return Matrix(data, meta, n, k, finite, peak if certify and math.isfinite(peak) else None)
+                digest = (proofs[0] if count == 1 else digest_json(proofs)) if certify else None
+                return Matrix(data, meta, n, k, finite, peak if certify and math.isfinite(peak) else None,
+                              digest)
 
             if self.q4 and lm_head_bf16:
                 self.head = Matrix(raw("lm_head", c.vocab, c.d), None, c.vocab, c.d)
@@ -600,7 +606,7 @@ class Session:
         self.routes = None
         self.w71_config = None
         if W71BindingConfig:
-            cfg = w71_config or W71BindingConfig()
+            cfg = w71_config or W71BindingConfig(use_mfma_flash_decode=os.getenv("W71B_ATTN_MFMA") == "1")
             enabled = (cfg.enabled or os.getenv("SELKIE_W71_BINDING") == "1"
                        if w71_binding is None else w71_binding)
             self.w71_config = replace(cfg, enabled=enabled)
@@ -708,7 +714,14 @@ class Session:
             self.active = alloc(2 * rows * c.top * c.f)
             self.partial = alloc(4 * rows * c.top * c.d)
             if self.trace_routes:
-                self.routes = alloc(4 * c.layers * self.capacity * batch * c.top)
+                route_bytes = 4 * c.layers * self.capacity * batch * c.top
+                self.routes = alloc(route_bytes)
+                if hasattr(driver, "fill"):
+                    try:
+                        driver.fill(self.routes, route_bytes, 0xFF)
+                    except TypeError:
+                        # Older drivers only support zero-fill.
+                        driver.write(self.routes, np.full(route_bytes // 4, -1, np.int32))
         else:
             self.gate, self.up = (alloc(2 * rows * c.f) for _ in range(2))
         self._planned_variant = weights.variant
@@ -752,6 +765,9 @@ class Session:
                 finite = all(mat.finite_certified for mat in group)
                 options = dict(cu_count=self.cu_count, config=self.w71_config,
                                capabilities=self.capabilities, finite_certified=finite)
+                proofs = tuple(mat.metadata_digest for mat in group)
+                if any(proofs):
+                    options["provenance_digest"] = digest_json((key, q.cache_key(), proofs, finite))
                 if q.expert_count:
                     bound = moe[key] = bind_moe_grouped_launch(
                         key, q, batch=q.m // c.top, experts=c.experts, top=c.top,
@@ -759,7 +775,7 @@ class Session:
                 else:
                     extra_n = sum(mat.n for mat in group[1:]) if q.kernel_key.endswith("_qkv") else 0
                     bound = dense[key] = bind_dense_q4_launch(
-                        key, q, batch=q.m, extra_n=extra_n, **options)
+                        key, q, batch=q.m, extra_n=extra_n, variant=self.w.variant, **options)
                 geometries[key] = bound.geometry
         self._planned_operands = MappingProxyType(operands)
         self.q4_bindings = MappingProxyType(dense)
@@ -776,7 +792,8 @@ class Session:
             for actual, expected in zip(operands, planned, strict=True):
                 if (actual.data != expected.data or actual.meta != expected.meta
                         or actual.n != expected.n or actual.k != expected.k
-                        or actual.finite_certified != expected.finite_certified):
+                        or actual.finite_certified != expected.finite_certified
+                        or actual.metadata_digest != expected.metadata_digest):
                     raise ValueError("projection operands changed since residency planning")
         launch = self.q4_launches[key]
         if any(type(d) is not int or not 0 <= d < 2**31 for d in dims):
@@ -810,7 +827,8 @@ class Session:
             bound = self.q4_bindings.get(key) or self.moe_bindings.get(key)
             if bound:
                 row.update(dispatch_kernel=bound.dispatch_kernel, dispatch_flags=sorted(bound.dispatch_flags),
-                           workspace_bytes=bound.workspace_bytes, finite_dequant_active=bound.finite_dequant_active)
+                           workspace_bytes=bound.workspace_bytes, finite_dequant_active=bound.finite_dequant_active,
+                           metadata_digests=[mat.metadata_digest for mat in self._planned_operands[key]])
                 if key in self.moe_bindings:
                     row.update(router_kernel=bound.router_kernel, group_build_kernel=bound.group_build_kernel,
                                fusion=bound.fusion.to_dict())
@@ -826,17 +844,14 @@ class Session:
         if self.routes is None or not self.trace_routes:
             raise ValueError("route tracing disabled")
         start = self.prefix if start is None else start
+        if not hasattr(self.driver, "download"):
+            raise ValueError("missing decode trace cursor")
+        end = self.integer(self.pos)
+        if not self.prefix < end <= self.capacity:
+            raise ValueError("invalid completed decode step count")
         if steps is None:
-            end = self.capacity
-            if hasattr(self.driver, "download"):
-                try:
-                    pos = self.integer(self.pos)
-                    if self.prefix < pos <= self.capacity:
-                        end = pos
-                except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
-                    pass
             steps = end - start
-        if start < self.prefix or steps < 1 or start + steps > self.capacity:
+        if start < self.prefix or steps < 1 or start + steps > end:
             raise ValueError("invalid decode trace window")
         c = self.w.shape
         shape = (c.layers, self.capacity, self.batch * c.top)
@@ -978,7 +993,11 @@ class Session:
                 if (not expand or not self.expanded or self.expanded_bytes < 2 * n * k
                         or choice.workspace_bytes < 2 * n * k):
                     raise ValueError("missing or undersized planned Q4 expansion workspace")
-                self.op("dequantize_q4_g64_to_bf16", [w, meta, self.expanded], [n, k])
+                dequant = "dequantize_q4_g64_to_bf16"
+                if (matrix.finite_certified and self.w71_binding and self.w71_config.use_finite_dequant
+                        and dequant + "_finite" in self.capabilities):
+                    dequant += "_finite"
+                self.op(dequant, [w, meta, self.expanded], [n, k])
                 w = self.expanded
             name = launch.kernel_key if meta else ("bf16_gemv_vec" if rows <= 8 else "bf16_matmul_bf16w")
             self.op(name, [x, w, y, residual], dims)
@@ -1072,7 +1091,7 @@ class Session:
                     attention = "gqa_prefill_attn_bf16"
             elif self.w71_binding:
                 attention = self.attn_binding.dispatch_kernel
-                fast = self.attn_binding.reduce_kernel == "attn_reduce_fast"
+                fast = b == 1 and self.w71_config.use_b1_fast_attn_reduce and "attn_reduce_fast" in self.capabilities
                 v2h4_active = b == 16 and self.gqa_heads == 4 and "gqa_v2h4_s8" in self.capabilities
                 if attention == "gqa_decode_attn_w71b_bf16":
                     dims.append(self.attn_binding.dispatch_flags)
@@ -1085,7 +1104,7 @@ class Session:
             if c.experts:
                 moe = self.moe_bindings.get(scope+"gate")
                 self.op(
-                    moe.router_kernel if moe else "moe_router_topk",
+                    moe.router_kernel if moe and m <= 65535 else "moe_router_topk",
                     [
                         self.norm,
                         layer["router"],
@@ -1179,20 +1198,42 @@ class Session:
         self.driver.write(self.pos, np.array([self.prefix - 1], np.int32))
         self.driver.fill(self.nf, 4)
 
-    def parity(self, graph):
+    def parity(self, graph, *, independent=None):
         c = self.w.shape
         generated, top5, logits = [], {}, {}
+        reports = []
+        if independent is not None:
+            from .w71c_cert import verify_independent_reference_parity
+            source, ref_ids, ref_logits = independent
+            if ref_ids.shape != (16, self.batch) or ref_logits.shape != (16, self.batch, c.vocab):
+                raise ValueError("incomplete independent reference trace")
         for step in range(16):
             if step:
                 graph.replay()
-            generated.append(self.integer(self.out))
+            if independent is not None:
+                tokens = self.driver.download(self.out, self.batch, np.int32)
+                scores = self.driver.download(self.logits, (self.batch, c.vocab))
+                reports.append(verify_independent_reference_parity(
+                    scores, ref_logits[step], tokens, ref_ids[step],
+                    candidate_digest="selkie-hip-q4-v2", reference_digest=source))
+                generated.append(int(tokens[0]))
+            else:
+                generated.append(self.integer(self.out))
             if step in CHECKS:
                 self.op("log_softmax_top5", [self.logits, self.top_ids, self.top_logprobs], [1, c.vocab])
                 ids = self.driver.download(self.top_ids, 5, np.int32)
                 probs = self.driver.download(self.top_logprobs, 5)
                 top5[str(step)] = list(zip(ids.tolist(), probs.tolist(), strict=True))
-                logits[step] = self.driver.download(self.logits, c.vocab)
-        return {"generated_ids": generated, "top5": top5}, logits
+                logits[step] = (scores[0].copy() if independent is not None
+                                else self.driver.download(self.logits, c.vocab))
+        record = {"generated_ids": generated, "top5": top5}
+        if reports:
+            record["independent_reference"] = dict(
+                reference_digest=source, tokens=self.batch * len(reports),
+                passed=all(r.passed for r in reports),
+                raw_max_kl_mbpb=max(r.raw_max_kl_mbpb for r in reports),
+                zero_zero_mbpb_claim_admitted=all(r.can_claim_zero_zero_mbpb for r in reports))
+        return record, logits
 
     def traffic(self, resident, *, route_trace=None):
         """Minimum logical reads per step. Weights shared across batch, KV private per sequence."""
@@ -1254,7 +1295,8 @@ def compare_codecs(record, logits, baseline, bf_logits):
     }
 
 
-def _episode(driver, weights, prompt, resident, target=None, *, capacity=None, benchmark=False):
+def _episode(driver, weights, prompt, resident, target=None, *, capacity=None, benchmark=False,
+             w71_config=None, w71_binding=None, independent=None):
     b, prefix = prompt.shape
     benchmark = benchmark or target is not None
     expected = WARMUP + STEPS if benchmark else 15
@@ -1263,7 +1305,8 @@ def _episode(driver, weights, prompt, resident, target=None, *, capacity=None, b
     receipt, logits = {}, None
     before, captures = driver.leaked_bytes, driver.captures
     with _storage(driver, receipt) as (alloc, capture):
-        session = Session(driver, alloc, weights, b, prefix, capacity)
+        session = Session(driver, alloc, weights, b, prefix, capacity,
+                          w71_config=w71_config, w71_binding=w71_binding)
         receipt.update(batch=b, prefix=prefix, capacity=session.capacity)
         if session.w71_binding:
             receipt["geometry"] = session.geometry_receipt()
@@ -1280,7 +1323,7 @@ def _episode(driver, weights, prompt, resident, target=None, *, capacity=None, b
             raise RuntimeError("prefill position did not advance")
         graph = capture(lambda: session.forward(False))
         if not benchmark:
-            record, logits = session.parity(graph)
+            record, logits = session.parity(graph, independent=independent)
             receipt.update(record)
         else:
             graph.replay(WARMUP)
@@ -1396,11 +1439,11 @@ def logit_metrics(actual, reference):
     }
 
 
-def _batched_parity(driver, weights, resident, prompt, batch, baselines):
+def _batched_parity(driver, weights, resident, prompt, batch, baselines, *, reference=None):
     # Keep row zero identical and use independent neighbors to expose cross-row reads.
     tokens = np.random.default_rng(42).integers(0, 120000, (batch, prompt.size), dtype=np.int32)
     tokens[0] = prompt[0]
-    record, logits = _episode(driver, weights, tokens, resident)
+    record, logits = _episode(driver, weights, tokens, resident, **_reference_options(reference, tokens))
     for name, (baseline, reference) in baselines.items():
         record[name] = logit_metrics(logits[0], reference[0])
         record[name]["decode_by_position"] = {
@@ -1513,11 +1556,40 @@ def _check_batched_parity(parity):
     )
 
 
-def run_pass4_cert(lm_head_bf16=False, include_8k1k=False, models_root=None):
-    """Certify greedy tokens and measure a fixed decode window with 1,024 output slots."""
+def _reference_options(reference, prompt):
+    """Read one batch at a time. NPZ logits and IDs are step-major, including prefill."""
+    if reference is None:
+        return {}
+    path, model, tokenizer_digest, head_bf16 = reference
+    batch = len(prompt)
+    with np.load(path, allow_pickle=False) as data:
+        for key, value in (("model", model), ("tokenizer_digest", tokenizer_digest),
+                           ("quant", "q4_g64"), ("lm_head_bf16", head_bf16)):
+            if data[key].item() != value:
+                raise ValueError(f"independent reference {key} mismatch")
+        if not np.array_equal(data[f"prompt_ids_{batch}"], prompt):
+            raise ValueError("independent reference prompts mismatch")
+        return dict(independent=(data["reference_digest"].item(), data[f"token_ids_{batch}"],
+                                 data[f"logits_{batch}"]))
+
+
+def run_pass4_cert(lm_head_bf16=False, include_8k1k=False, models_root=None, *, w71_reference=None):
+    """Certify greedy tokens and measure a fixed decode window with 1,024 output slots.
+
+    Wave 71 certification requires a separately produced NPZ on the execution host.
+    Scalar fields are model ("Qwen3-8B"), quant ("q4_g64"), lm_head_bf16 (bool),
+    tokenizer_digest (SHA-256 of tokenizer.json) and reference_digest (source tag).
+    For B in 1, 4, 16, 64 provide prompt_ids_B [B, prefix], token_ids_B [16, B]
+    and logits_B [16, B, vocab]. Use the fixed prompt and _batched_parity neighbors.
+    """
     name = "Qwen3-8B"
     c, ref = MODELS[name], REFERENCES[name]
     prompt = np.array([ref["prompt_ids"]], np.int32)
+    wave71 = os.getenv("SELKIE_W71_BINDING") == "1"
+    reference = None
+    if w71_reference is not None:
+        tokenizer = resolve_models_root(models_root) / c.folder / "tokenizer.json"
+        reference = (w71_reference, name, sha256(tokenizer.read_bytes()).hexdigest(), lm_head_bf16)
     parity = {"prompt_ids": ref["prompt_ids"], "reference": "vLLM 0.32.1", "batched": {}}
     storage = {}
     with SafetensorsShardReader(resolve_models_root(models_root) / c.folder) as reader:
@@ -1526,7 +1598,8 @@ def run_pass4_cert(lm_head_bf16=False, include_8k1k=False, models_root=None):
             with _loaded_weights(
                 reader, c, codec, variant, storage[key], lm_head_bf16=lm_head_bf16
             ) as (driver, weights, resident):
-                record, logits = _episode(driver, weights, prompt, resident)
+                options = _reference_options(reference, prompt) if key == "q4_v2" else {}
+                record, logits = _episode(driver, weights, prompt, resident, **options)
                 parity[key] = record
                 record.update(parity_metrics(record, logits, ref))
                 record["exact_match_vs_vllm"] = record["generated_ids"] == ref["generated_ids"]
@@ -1541,7 +1614,7 @@ def run_pass4_cert(lm_head_bf16=False, include_8k1k=False, models_root=None):
                 baselines = {"vs_q4_b1": (record, logits), "vs_bf16_b1": (baseline, bf_logits)}
                 for b in (4, 16, 64):
                     parity["batched"][str(b)] = _batched_parity(
-                        driver, weights, resident, prompt, b, baselines
+                        driver, weights, resident, prompt, b, baselines, reference=reference
                     )
                 benchmarks = _profile_benchmarks(driver, weights, resident, 1024, (1, 4, 16, 64))
                 if include_8k1k:
@@ -1559,6 +1632,8 @@ def run_pass4_cert(lm_head_bf16=False, include_8k1k=False, models_root=None):
             tokens = np.random.default_rng(42).integers(0, 120000, (4, 512), dtype=np.int32)
             target = REFERENCES[moe_name]["vllm_targets"]["B4_P512"]
             moe, _ = _episode(driver, weights, tokens, resident, target)
+            if wave71:
+                moe["benchmarks_1k1k"] = _profile_benchmarks(driver, weights, resident, 1024, (16, 64))
     moe.update(model=moe_name, floor_tok_s=640.0 if lm_head_bf16 else 388.7)
     moe["ok"] = moe["decode_tok_s"] >= moe["floor_tok_s"]
     _check_batched_parity(parity)
@@ -1566,6 +1641,13 @@ def run_pass4_cert(lm_head_bf16=False, include_8k1k=False, models_root=None):
         parity["bf16"]["exact_match_vs_vllm"] and parity["q4_v2"]["exact_match_vs_v1"]
         and all(row["ok"] for row in parity["batched"].values())
     )
+    if wave71 or reference is not None:
+        rows = [parity["q4_v2"], *(parity["batched"][str(b)] for b in (4, 16, 64))]
+        checks = [row.get("independent_reference", {}) for row in rows]
+        parity["independent_reference_passed"] = all(check.get("passed") for check in checks)
+        parity["ok"] &= parity["independent_reference_passed"]
+        parity["zero_zero_mbpb_claim_admitted"] = parity["ok"] and all(
+            check.get("zero_zero_mbpb_claim_admitted") for check in checks)
     llama = _llama_q4_b1(storage, lm_head_bf16, models_root=models_root)
     result = {
         "ok": parity["ok"] and moe["ok"] and llama["ok"],
@@ -1575,7 +1657,7 @@ def run_pass4_cert(lm_head_bf16=False, include_8k1k=False, models_root=None):
         "include_8k1k": include_8k1k,
         "variant": 2,
         "scope": "1k1k reserves 1,024 output slots. Rates use 64 graph steps after 20 warmups. "
-        "Batched logit comparisons use row zero at prefill and shared-prefix decode positions.",
+        "Baseline comparisons sample row zero. Independent Q4 checks cover all 16 tokens of every row.",
         "hbm_read_gbs": HBM_GBS,
         "parity": parity,
         "storage": storage,

@@ -78,23 +78,45 @@ def _validate_threshold(max_kl_mbpb: float) -> float:
     return float(max_kl_mbpb)
 
 
+def _check_sources(candidate_digest, reference_digest):
+    if candidate_digest is None and reference_digest is None:
+        return
+    if not isinstance(reference_digest, str) or not reference_digest.strip():
+        raise ValueError("missing independent reference provenance")
+    if candidate_digest is not None and (
+            not isinstance(candidate_digest, str) or not candidate_digest.strip()
+            or candidate_digest.strip() == reference_digest.strip()):
+        raise ValueError("invalid candidate or self-reference provenance")
+
+
+def _check_greedy(logits, ids):
+    if (ids.dtype.kind not in "iu" or ids.size != logits.size // logits.shape[-1]
+            or np.any(ids < 0) or np.any(ids >= logits.shape[-1])):
+        raise ValueError("invalid greedy token IDs for vocabulary")
+    if not np.array_equal(logits.argmax(axis=-1).ravel(), ids.ravel()):
+        raise ValueError("non-greedy token IDs")
+
+
 def verify_independent_reference_parity(candidate_logits, reference_logits, candidate_ids, reference_ids,
                                         *, max_kl_mbpb=ZERO_MBPB_CLAIM_MAX_KL,
-                                        require_exact_greedy=True, reference_digest=None
+                                        require_exact_greedy=True, reference_digest=None, candidate_digest=None
                                         ) -> IndependentReferenceParityReport:
     from selkie.numcheck.oracle import kl_metrics
 
     threshold = _validate_threshold(max_kl_mbpb)
     if reference_logits is None or reference_ids is None:
         raise ValueError("independent reference logits and IDs required")
+    if candidate_logits is reference_logits:
+        raise ValueError("self-reference logits")
+    _check_sources(candidate_digest, reference_digest)
     a, b = np.asarray(candidate_logits), np.asarray(reference_logits)
     ids, expected = np.asarray(candidate_ids), np.asarray(reference_ids)
-    if (a.shape != b.shape or not a.ndim or not a.size or ids.shape != expected.shape
-            or ids.size != a.size // a.shape[-1] or ids.dtype.kind not in "iu"
-            or expected.dtype.kind not in "iu"):
+    if a.shape != b.shape or not a.ndim or not a.size or ids.shape != expected.shape:
         raise ValueError("inconsistent logits or greedy ID trace")
     if not (np.isfinite(a).all() and np.isfinite(b).all()):
         raise ValueError("non-finite logits")
+    _check_greedy(a, ids)
+    _check_greedy(b, expected)
     shape = (-1, a.shape[-1])
     rows = [kl_metrics(x, y) for x, y in zip(a.reshape(shape), b.reshape(shape), strict=True)]
     values = tuple(row["kl_mbpb"] for row in rows)
@@ -106,19 +128,31 @@ def verify_independent_reference_parity(candidate_logits, reference_logits, cand
     exact_greedy = first is None
     passed = peak < threshold and (exact_greedy or not require_exact_greedy)
     # Public "0.00 mBPB" claim is immutable regardless of caller pass thresholds.
-    can_claim = exact_greedy and peak < ZERO_MBPB_CLAIM_MAX_KL
+    can_claim = passed and exact_greedy and peak < ZERO_MBPB_CLAIM_MAX_KL
     return IndependentReferenceParityReport(
         True, reference_digest, passed, values, peak, math.fsum(values) / len(values),
         max(row["max_abs"] for row in rows), exact_greedy, first, peak == 0.,
         can_claim, f"{peak:.2f} mBPB")
 
 
-def _validate_reference_traces(reference: dict) -> dict:
+def _validate_reference_traces(reference: dict, expected_batches=None) -> dict:
     if not isinstance(reference, dict):
         raise ValueError("reference must be a mapping")
     batches = reference.get("batches", reference)
     if not isinstance(batches, dict) or not batches:
         raise ValueError("reference missing non-empty batches")
+    normalized = {str(size): prompts for size, prompts in batches.items()}
+    if len(normalized) != len(batches):
+        raise ValueError("duplicate batch")
+    if expected_batches is not None:
+        if set(normalized) != set(map(str, expected_batches)):
+            raise ValueError("incomplete expected batch coverage")
+        if isinstance(expected_batches, dict):
+            for size, names in expected_batches.items():
+                if set(normalized[str(size)]) != set(names):
+                    raise ValueError("incomplete expected prompt coverage")
+        elif any(set(group) != set(next(iter(normalized.values()))) for group in normalized.values()):
+            raise ValueError("inconsistent prompt coverage")
     vocab = None
     for size, prompts in batches.items():
         if not isinstance(prompts, dict) or not prompts:
@@ -128,33 +162,30 @@ def _validate_reference_traces(reference: dict) -> dict:
                 raise ValueError(f"incomplete reference item for {size}/{name}")
             ids = item["token_ids"]
             logits = item["logits"]
-            if logits is None or not ids:
+            if logits is None or np.asarray(ids).ndim != 1 or not len(ids):
                 raise ValueError(f"missing reference logits or token_ids for {size}/{name}")
             arr = np.asarray(logits)
             if arr.ndim != 2 or arr.shape[0] != len(ids) or arr.shape[1] < 1 or not np.isfinite(arr).all():
                 raise ValueError(f"truncated or invalid reference logits for {size}/{name}")
+            _check_greedy(arr, np.asarray(ids))
             if vocab is None:
                 vocab = arr.shape[1]
             elif arr.shape[1] != vocab:
                 raise ValueError(f"mismatched reference vocab width for {size}/{name}")
-    return batches
+    return normalized
 
 
-def _staged_quality_certification(target, reference, *, max_kl_mbpb: float) -> dict:
+def _staged_quality_certification(target, batches, *, max_kl_mbpb: float) -> dict:
     """Self-contained independent-reference gate for stripped stage_open archives."""
-    batches = _validate_reference_traces(reference)
     candidate_batches = (target.get("batches", target) if isinstance(target, dict)
                          else getattr(target, "batches", None))
     if not isinstance(candidate_batches, dict):
         raise ValueError("stripped archive requires dict trace target or installed selkie.serve")
+    candidate_batches = _validate_reference_traces({"batches": candidate_batches}, batches)
     peaks, matches, total = [], 0, 0
     for size, prompts in batches.items():
-        cand_group = candidate_batches.get(size, candidate_batches.get(str(size)))
-        if not isinstance(cand_group, dict):
-            raise ValueError(f"missing candidate traces for batch {size!r}")
+        cand_group = candidate_batches[size]
         for name, ref_item in prompts.items():
-            if name not in cand_group:
-                raise ValueError(f"missing candidate trace for {size}/{name}")
             cand_item = cand_group[name]
             report = verify_independent_reference_parity(
                 cand_item["logits"], ref_item["logits"],
@@ -180,21 +211,36 @@ def _staged_quality_certification(target, reference, *, max_kl_mbpb: float) -> d
 
 
 def certify_quality_sanity_with_reference(target_or_engine, reference, *,
-                                          max_kl_mbpb=ZERO_MBPB_CLAIM_MAX_KL, config=None) -> dict:
+                                          max_kl_mbpb=ZERO_MBPB_CLAIM_MAX_KL, config=None,
+                                          candidate_digest=None, reference_digest=None,
+                                          expected_batches=None) -> dict:
     threshold = _validate_threshold(max_kl_mbpb)
-    if reference is None:
+    if not isinstance(reference, dict) or target_or_engine is reference:
         raise ValueError("an independent reference is required")
-    _validate_reference_traces(reference)
+    if reference_digest is None:
+        reference_digest = reference.get("reference_digest", reference.get("source"))
     if isinstance(target_or_engine, dict):
-        return _staged_quality_certification(target_or_engine, reference, max_kl_mbpb=threshold)
+        if candidate_digest is None:
+            candidate_digest = target_or_engine.get("candidate_digest", target_or_engine.get("source"))
+        for key in ("model", "model_name", "quant", "tokenizer", "prompt_digest"):
+            if target_or_engine.get(key) != reference.get(key):
+                raise ValueError(f"reference {key} mismatch")
+    _check_sources(candidate_digest, reference_digest)
+    batches = _validate_reference_traces(reference, expected_batches)
+    if isinstance(target_or_engine, dict):
+        receipt = _staged_quality_certification(target_or_engine, batches, max_kl_mbpb=threshold)
+        receipt["checks"]["parity"]["reference_digest"] = reference_digest
+        return receipt
     try:
         from selkie.serve.quality_sanity import QualitySanityConfig, run_quality_sanity
     except ModuleNotFoundError as exc:
         if exc.name not in ("selkie.serve", "selkie.serve.quality_sanity"):
             raise
-        return _staged_quality_certification(target_or_engine, reference, max_kl_mbpb=threshold)
+        return _staged_quality_certification(target_or_engine, batches, max_kl_mbpb=threshold)
 
-    cfg = replace(config or QualitySanityConfig(), parity_per_token=True,
+    cfg = config or QualitySanityConfig()
+    sizes = cfg.parity_batches if expected_batches is None else tuple(map(int, batches))
+    cfg = replace(cfg, parity_batches=sizes, parity_per_token=True,
                   parity_strict_trace=True, parity_min_top1_agreement=1.,
                   parity_max_kl_mbpb=threshold)
     receipt = run_quality_sanity(target_or_engine, reference=reference, config=cfg)
@@ -208,7 +254,8 @@ def certify_quality_sanity_with_reference(target_or_engine, reference, *,
                and parity.get("nonfinite_count", 0) == 0
                and summary.get("nonfinite_count") == 0 and summary.get("batch_leak_count") == 0)
     admitted = gate_ok and raw < ZERO_MBPB_CLAIM_MAX_KL
-    parity.update(raw_kl_mbpb=raw, zero_zero_mbpb_claim_admitted=admitted)
+    parity.update(raw_kl_mbpb=raw, zero_zero_mbpb_claim_admitted=admitted,
+                  reference_digest=reference_digest)
     receipt.update(zero_zero_mbpb_claim_admitted=admitted, raw_kl_mbpb=raw)
     if not gate_ok:
         receipt["release_gate_passed"] = False

@@ -5,12 +5,16 @@ from enum import Enum
 from hashlib import sha256
 import json
 from math import ceil, gcd, isfinite, lcm, log1p, prod
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from ..representation_contracts import Q4LaunchV1
+    from .launch_geometry import LaunchGeometryV1
 
 from .._schedule import Schedule
 from ..contracts import OrderPolicy
 from ..hw_knowledge import (EngineLink, EngineSpec, FabricSpec, HardwareKnowledge,
-                            PlatformKnowledge, StagingLaw, _flags, _ints, _numbers, _rates)
+                            PlatformKnowledge, StagingLaw, _flags, _ints, _numbers)
 from ..ir import ModelSpec, WeightSpec
 try:
     from ..representation_contracts import CachePolicy, TranslationHierarchy
@@ -30,7 +34,7 @@ from ..target import (PhysicalCalibrationOverlay, SkuFingerprint, SkuFingerprint
 from .contraction_ir import CoissueMode, uses_mpp
 from .gqa_flash_decode import DecodeResources, select_split_kv
 from .io_floor import expected_active_experts
-from .physical_pricing import SplitCostOverlay
+from .physical_pricing import SplitCostOverlay, SplitKCost, evaluate_split_k_cost
 try:
     from .w69a_representation import (EpochStream, beats_baseline, enumerate_q4_launches,
                                       price_coupled_epoch, select_q4_launch, stream_hint, translation_matches)
@@ -50,7 +54,7 @@ __all__ = (
     "select_command_buffer_mode", "select_moe_dispatch", "select_spatial_overlap",
     "select_superpage_arena", "select_unpack_mode", "solve_hardware_plan",
     "HeterogeneousPlan", "extract_hetero_ops", "partition_heterogeneous", "plan_heterogeneous",
-    "enumerate_hardware_plans",
+    "enumerate_hardware_plans", "solve_launch_geometry_v1",
     "SplitKCost", "evaluate_split_k_cost", "coissue_overlap_frac",
 )
 
@@ -899,111 +903,46 @@ def coissue_overlap_frac(phi0, u_dram_m, u_dram_v, theta_alu_m, theta_alu_v,
     return phi0 * min(1., max(0., dram)) * min(1., alu) if fits_resources else 0.
 
 
-@dataclass(frozen=True, slots=True)
-class SplitKCost:
-    total_us: float
-    body_us: float
-    memory_us: float
-    compute_us: float
-    join_us: float
-    barrier_us: float
-    workspace_us: float
-    reduction_us: float
-    workspace_bytes: int
-    eta_wave: float
-    eta_mem: float
-    memory_gbs: float
-    waves: int
-    serial_k_us: float = 0.0
+def solve_launch_geometry_v1(op: str, q4_launch: Q4LaunchV1 | None, *, cu_count: int,
+                             fallback: LaunchGeometryV1, heads: int = 32, kv_heads: int = 8,
+                             prefix: int = 1024, is_moe: bool = False) -> LaunchGeometryV1:
+    """Price a native launch, retaining its ABI when the offline winner is unavailable."""
+    from ..representation_contracts import digest_json
+    from .w71a_insights import default_wave71_insight_bank, resolve_target_hardware
+    from .w71a_solver import LaunchSolveQuery, solve_launch_geometry
 
-
-def evaluate_split_k_cost(*, grid: int, cores: int, split_k: int, m: int, n: int,
-                          weight_bytes: float, t_tile_us: float, dram_read_gbs: float,
-                          replicated_input_bytes: float = 0., output_bytes: float = 0.,
-                          working_set_bytes: int = 0, l2_bytes: int = 0, l2_gbs: float | None = None,
-                          coherent_1tg_gbs: float | None = None, acc_bytes: int = 4,
-                          alu_tops: float = 1., clock: float = 1., rho: float = 1.,
-                          serial_drain_us: float = 0., issue_us: float = 0., join: str | None = None,
-                          split_overlay: SplitCostOverlay | None = None, expected_sku: str = "",
-                          k: int = 0, serial_k_us_per_4k: float = 0.0,
-                          dram_write_gbs: float | None = None, l2_write_gbs: float | None = None,
-                          rw_turnaround_us_per_gb: float | None = None
-                          ) -> SplitKCost:
-    """Price a split on an unsplit grid. t_tile_us is *per partition*, including padding.
-
-    Working-set pressure applies to the body. Partial buffers have their own
-    reuse distance. A coherent join only transfers the non-local partials.
-    The serial loop bounds one threadgroup's latency over its share of the full K.
-    """
-    _ints(grid, cores, split_k, m, n, acc_bytes)
-    _ints(k, minimum=0)
-    _numbers(working_set_bytes, l2_bytes, weight_bytes, replicated_input_bytes, output_bytes,
-             t_tile_us, issue_us, serial_k_us_per_4k)
-    _numbers(rho, maximum=1.)
-    # Some measured drains are signed residuals after subtracting issue time.
-    _numbers(serial_drain_us, minimum=None)
-    overlay = split_overlay
-    hit_override = wave_override = None
-    if overlay:
-        overlay.validate_sku(expected_sku)
-        hit_override, wave_override = overlay.cache_hit_override, overlay.wave_eff_override
-        coherent_1tg_gbs = overlay.coherent_1tg_gbs or coherent_1tg_gbs
-        serial_drain_us = overlay.barrier_drain_us
-        if overlay.serial_k_us_per_4k > 0:
-            serial_k_us_per_4k = overlay.serial_k_us_per_4k
-        if overlay.issue_us is not None:
-            issue_us = overlay.issue_us
-    if join is None:
-        join = "ltw_slab" if overlay and not overlay.two_stage else "two_stage"
-    if join not in ("two_stage", "ltw_slab") and not (split_k == 1 and join == "none"):
-        raise ValueError("invalid split join")
-    if dram_write_gbs is None:
-        dram_write_gbs = dram_read_gbs
-    if l2_write_gbs is None:
-        l2_write_gbs = l2_gbs if l2_gbs is not None else dram_write_gbs
-    if l2_gbs is None:
-        l2_gbs = dram_read_gbs
-    _rates(dram_read_gbs, l2_gbs, dram_write_gbs, l2_write_gbs, alu_tops, clock)
-
-    def bandwidth(size, *, write=False):
-        cache = l2_write_gbs if write else l2_gbs
-        dram = min(dram_write_gbs if write else dram_read_gbs, cache)
-        hit = min(1., l2_bytes / size) if size else 0.
-        if hit_override is not None:
-            hit = hit_override
-        return 1 / (hit / cache + (1 - hit) / dram)
-
-    bw = bandwidth(working_set_bytes)
-    groups = grid * split_k
-    full, tail = divmod(groups, cores)
-    waves = full + bool(tail)
-    eta_wave = wave_override or groups / (cores * waves)
-    if coherent_1tg_gbs is None:
-        coherent_1tg_gbs = bw / cores
-    _rates(coherent_1tg_gbs)
-    saturation = min(cores, bw / coherent_1tg_gbs)
-    eta_mem = wave_override or groups / (cores * full + (max(tail, saturation) if tail else 0.))
-    if rw_turnaround_us_per_gb is not None:
-        _numbers(rw_turnaround_us_per_gb)
-    memory = directional_memory_us(weight_bytes + split_k * replicated_input_bytes, output_bytes,
-                                   bw, bandwidth(working_set_bytes, write=True),
-                                   rw_turnaround_us_per_gb, efficiency=eta_mem)
-    compute = groups * t_tile_us / (cores * eta_wave)
-    body = max(memory, compute) + (1 - rho) * min(memory, compute)
-    serial_k_us = 0.0
-    if k > 0 and serial_k_us_per_4k > 0:
-        serial_k_us = (k / 4096.0) * (serial_k_us_per_4k / split_k)
-        body = max(body, serial_k_us)
-    partials = split_k * m * n * acc_bytes if split_k > 1 else 0
-    barrier = serial_drain_us + issue_us if partials and join == "two_stage" else 0.
-    if join == "two_stage":
-        workspace = (partials / bandwidth(partials, write=True) + partials / bandwidth(partials)) / 1000
-    else:
-        workspace = (split_k - 1) / split_k * partials / (bandwidth(partials) * 1000)
-    reduction = m * n * (split_k - 1) / (1e6 * alu_tops * clock)
-    join_us = barrier + workspace + reduction
-    return SplitKCost(body + join_us, body, memory, compute, join_us, barrier, workspace,
-                      reduction, partials, eta_wave, eta_mem, bw, waves, serial_k_us)
+    # Fused projections and vector launches have no canonical 71A Q4 tile.
+    if fallback.arch != "gfx942" or (q4_launch and q4_launch.kernel_key not in (
+            "q4_g64_mfma_gemm", "q4_g64_mfma_split", "moe_bf16_grouped", "moe_bf16_decode")):
+        return fallback
+    target = replace(resolve_target_hardware("mi300x_gfx942"), cores=cu_count)
+    # Search competing tiles and splits on decode projections where split-K
+    # is enabled. A pre-bound manifest is still the final execution constraint.
+    search = bool(q4_launch and q4_launch.split_k > 1)
+    query = LaunchSolveQuery(
+        op_kind=fallback.op_kind, op_role="o_proj" if op.endswith(".o") else op,
+        batch=fallback.batch, atom_kind=fallback.atom_kind,
+        M=q4_launch.m if q4_launch else None, N=q4_launch.n if q4_launch else None,
+        K=q4_launch.k if q4_launch else None, q4_launch=None if search else q4_launch,
+        bindings_digest=q4_launch.bindings_digest if q4_launch else None, link_q4_launch=search,
+        max_split_k=fallback.split_k,
+        expert_count=q4_launch.expert_count if q4_launch else 0,
+        finite_certified=fallback.finite_certified, r_intra=fallback.r_intra,
+        h_q=heads, h_kv=kv_heads, head_dim=fallback.bk, seq_len=prefix, is_moe=is_moe,
+        max_split_kv=max(16, fallback.split_kv))
+    winner = solve_launch_geometry(query, target, default_wave71_insight_bank())
+    if search and not winner.to_q4_launch_key_match(q4_launch):
+        return fallback
+    if q4_launch:
+        winner.validate_q4_launch_match(q4_launch)
+    # A fixed parent dispatcher cannot change cache policy, swizzle or
+    # attention scratch shape. The grouped grid reserves inactive tiles and
+    # attention uses cache capacity, even when pricing a shorter prefix.
+    if (winner.domain_swizzle != fallback.domain_swizzle or winner.cache_policy != fallback.cache_policy
+            or winner.bm != fallback.bm or winner.split_kv != fallback.split_kv):
+        return fallback
+    return replace(winner, bn=fallback.bn, waves=fallback.waves, cu_fill_fraction=fallback.cu_fill_fraction,
+                   provenance_digest=digest_json((fallback.provenance_digest, winner.canonical_digest())))
 
 
 def _cost(hw, q, a, law, n, grid, split, join, rho, *, launch, turnaround,
