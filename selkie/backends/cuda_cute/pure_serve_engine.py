@@ -209,25 +209,76 @@ def load_weights(driver, path: Path, cfg: _Decoder, bf16: bool, q4: bool) -> dic
     if cfg.moe_experts:
         weights = pure_moe.load_weights(driver, cfg, shards, pad)
         shards = {}
-    for shard, entries in shards.items():
-        with shard.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            for key, dtype, offset in entries:
-                a = np.ndarray(cfg.shapes[key], dtype=dtype, buffer=data, offset=offset)
-                if pad and key == head_source:
-                    a = _cast(a, bf16)
-                    if key == embed:
-                        weights[embed] = driver.upload(a)
-                    weights[head] = driver.upload(np.pad(a, ((0, pad), (0, 0))))
-                elif cfg.group_size and key.endswith((".qweight", ".qzeros", ".scales")):
-                    weights[key] = _upload_awq(driver, cfg, key, a if dtype == np.int32 else _cast(a, bf16))
-                elif q4 and key.endswith("_proj.weight"):
-                    codes, pairs = _pack_panel(a)
-                    weights[key] = driver.upload(codes)
-                    weights[key + ".pairs"] = driver.upload(pairs)
-                    del codes, pairs
-                else:
-                    weights[key] = driver.upload(a if dtype == np.int32 else _cast(a, bf16))
-                del a
+    coalesce = (not cfg.group_size and not q4 and not cfg.moe_experts
+                and hasattr(driver, "copy_d2d"))
+    # Hold coalescible layer projections in temporary stacks so peak stays <= +1 layer.
+    temp_stacks: dict[tuple[int, str], ExitStack] = {}
+    temp_keys: dict[tuple[int, str], list[tuple[str, int, int]]] = {}
+    try:
+        for shard, entries in shards.items():
+            with shard.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                for key, dtype, offset in entries:
+                    a = np.ndarray(cfg.shapes[key], dtype=dtype, buffer=data, offset=offset)
+                    if pad and key == head_source:
+                        a = _cast(a, bf16)
+                        if key == embed:
+                            weights[embed] = driver.upload(a)
+                        weights[head] = driver.upload(np.pad(a, ((0, pad), (0, 0))))
+                    elif cfg.group_size and key.endswith((".qweight", ".qzeros", ".scales")):
+                        weights[key] = _upload_awq(driver, cfg, key, a if dtype == np.int32 else _cast(a, bf16))
+                    elif q4 and key.endswith("_proj.weight"):
+                        codes, pairs = _pack_panel(a)
+                        weights[key] = driver.upload(codes)
+                        weights[key + ".pairs"] = driver.upload(pairs)
+                        del codes, pairs
+                    elif coalesce and key.endswith("_proj.weight"):
+                        parts = key.split(".")
+                        if len(parts) == 6 and parts[0] == "model" and parts[1] == "layers" and parts[5] == "weight":
+                            li = int(parts[2])
+                            proj = parts[4]
+                            grp = "qkv" if proj in ("q_proj", "k_proj", "v_proj") else (
+                                "gu" if proj in ("gate_proj", "up_proj") else None)
+                            if grp is not None:
+                                prefix = f"model.layers.{li}.{parts[3]}."
+                                names = ("q", "k", "v") if grp == "qkv" else ("gate", "up")
+                                no_bias = not any(prefix + nm + "_proj.bias" in cfg.shapes for nm in names)
+                                sizes_ok = all(
+                                    (prefix + nm + "_proj.weight" in cfg.shapes
+                                     and math.prod(cfg.shapes[prefix + nm + "_proj.weight"]) * 2 % 256 == 0)
+                                    for nm in names
+                                )
+                                if no_bias and sizes_ok:
+                                    gid = (li, grp)
+                                    st = temp_stacks.setdefault(gid, ExitStack())
+                                    arr = _cast(a, bf16)
+                                    ptr = driver.upload(arr, st)
+                                    weights[key] = ptr
+                                    temp_keys.setdefault(gid, []).append((key, ptr, arr.nbytes))
+                                    if len(temp_keys[gid]) == len(names):
+                                        ordered = [(prefix + nm + "_proj.weight") for nm in names]
+                                        by_k = {k: (p, nb) for k, p, nb in temp_keys[gid]}
+                                        total = sum(by_k[k][1] for k in ordered)
+                                        dst = driver.alloc(total, driver.stack)
+                                        off = 0
+                                        for k in ordered:
+                                            p, nb = by_k[k]
+                                            driver.copy_d2d(dst + off, p, nb)
+                                            weights[k] = dst + off
+                                            off += nb
+                                        out_name = "qkv_proj.weight" if grp == "qkv" else "gate_up_proj.weight"
+                                        weights[prefix + out_name] = dst
+                                        driver.sync()
+                                        st.close()
+                                        del temp_stacks[gid], temp_keys[gid]
+                                    del a
+                                    continue
+                        weights[key] = driver.upload(a if dtype == np.int32 else _cast(a, bf16))
+                    else:
+                        weights[key] = driver.upload(a if dtype == np.int32 else _cast(a, bf16))
+                    del a
+    finally:
+        for st in temp_stacks.values():
+            st.close()
     weights.setdefault(head, weights[embed])
     freq = cfg.theta ** (-np.arange(0, cfg.head_dim, 2, dtype=np.float32) / cfg.head_dim)
     if isinstance(cfg.scaling, tuple):
@@ -309,19 +360,47 @@ def _compile(source: str, major: int, minor: int) -> bytes:
     raise RuntimeError("CUDA compilation failed: " + "\n".join(errors))
 
 
+class _CublasLtMatmulAlgo(ct.Structure):
+    _fields_ = [("data", ct.c_uint64 * 8)]
+
+
+class _CublasLtMatmulHeuristicResult(ct.Structure):
+    _fields_ = [
+        ("algo", _CublasLtMatmulAlgo),
+        ("workspaceSize", ct.c_size_t),
+        ("state", ct.c_int),
+        ("wavesCount", ct.c_float),
+        ("reserved", ct.c_int * 4),
+    ]
+
+
 class _Blas:
-    """Column-major Y[N,T] = W[K,N]^T X[K,T], with FP32 accumulation."""
-    def __init__(self, stack: ExitStack, bf16: bool):
+    """Column-major Y[N,T] = W[K,N]^T X[K,T] (+ beta*C), with FP32 accumulation and ws=0 best8 caching."""
+    def __init__(self, stack: ExitStack, bf16: bool, driver=None):
         self.lib = lib = _library("libcublasLt.so.13", "/usr/local/cuda/lib64/libcublasLt.so.13",
                                   "libcublasLt.so.12")
-        self.stack, self.dtype = stack, 14 if bf16 else 2
+        self.stack, self.dtype, self.driver = stack, 14 if bf16 else 2, driver
         self.handle, self.desc = _P(), _P()
         _check(lib.cublasLtCreate, _ref(self.handle))
         stack.callback(_check, lib.cublasLtDestroy, self.handle)
         _check(lib.cublasLtMatmulDescCreate, _ref(self.desc), 68, 0)  # COMPUTE_32F, R_32F
         stack.callback(_check, lib.cublasLtMatmulDescDestroy, self.desc)
         _check(lib.cublasLtMatmulDescSetAttribute, self.desc, 3, _ref(ct.c_int(1)), _Z(4))
+        self.pref = _P()
+        self.has_heuristic = False
+        if (hasattr(lib, "cublasLtMatmulPreferenceCreate")
+                and hasattr(lib, "cublasLtMatmulAlgoGetHeuristic")):
+            try:
+                _check(lib.cublasLtMatmulPreferenceCreate, _ref(self.pref))
+                stack.callback(_check, lib.cublasLtMatmulPreferenceDestroy, self.pref)
+                # Strictly ws=0 to eliminate the split-K workspace trap (-11.4% on heur0).
+                _check(lib.cublasLtMatmulPreferenceSetAttribute, self.pref, 1,
+                       _ref(ct.c_size_t(0)), _Z(ct.sizeof(ct.c_size_t)))
+                self.has_heuristic = True
+            except (AttributeError, OSError, RuntimeError):
+                self.has_heuristic = False
         self.layouts = {}
+        self.algo_cache: dict[tuple, _CublasLtMatmulAlgo | None] = {}
 
     def layout(self, rows, cols, fp32=False):
         dtype = 0 if fp32 else self.dtype  # CUDA_R_32F for logits
@@ -333,10 +412,88 @@ class _Blas:
             self.layouts[key] = layout
         return self.layouts[key]
 
-    def gemm(self, stream, w, x, y, t, n, k, fp32=False) -> bool:
+    def _select_algo(self, stream, w, x, y, t, n, k, fp32, beta_one):
+        cache = getattr(self, "algo_cache", None)
+        if cache is None:
+            return None
+        key = (t, n, k, fp32, beta_one)
+        if key in cache:
+            return cache[key]
+        if (not getattr(self, "has_heuristic", False) or getattr(self, "driver", None) is None
+                or getattr(self.driver, "_in_capture", False)):
+            return None
         a, b, c = self.layout(k, n), self.layout(k, t), self.layout(n, t, fp32)
+        results = (_CublasLtMatmulHeuristicResult * 8)()
+        returned = ct.c_int(0)
+        rc = self.lib.cublasLtMatmulAlgoGetHeuristic(
+            self.handle, self.desc, a, b, c, c, self.pref, 8, results, _ref(returned)
+        )
+        if rc != 0 or returned.value <= 0:
+            self.algo_cache[key] = None
+            return None
+        alpha = ct.c_float(1.0)
+        beta = ct.c_float(1.0 if beta_one else 0.0)
+        cands = []
+        for i in range(returned.value):
+            if results[i].state == 0 and results[i].workspaceSize == 0:
+                cand = _CublasLtMatmulAlgo()
+                ct.memmove(_ref(cand), _ref(results[i].algo), ct.sizeof(_CublasLtMatmulAlgo))
+                cands.append(cand)
+        if not cands:
+            self.algo_cache[key] = None
+            return None
+        best_algo = None
+        best_ms = float("inf")
+        alloc_bytes = max(256, (t * n * (4 if fp32 else 2) + 3) // 4 * 4)
+        with ExitStack() as tmp_stack:
+            tmp_y = self.driver.alloc(alloc_bytes, tmp_stack)
+            try:
+                self.driver.wipe(tmp_y, alloc_bytes)
+                for cand in cands:
+                    st = self.lib.cublasLtMatmul(
+                        self.handle, self.desc, _ref(alpha), _P(w), a, _P(x), b,
+                        _ref(beta), _P(tmp_y), c, _P(tmp_y), c, _ref(cand), None, _Z(0), stream,
+                    )
+                    if st != 0:
+                        continue
+                    ok = True
+                    for _ in range(2):
+                        if self.lib.cublasLtMatmul(
+                            self.handle, self.desc, _ref(alpha), _P(w), a, _P(x), b,
+                            _ref(beta), _P(tmp_y), c, _P(tmp_y), c, _ref(cand), None, _Z(0), stream,
+                        ) != 0:
+                            ok = False
+                            break
+                    if not ok:
+                        continue
+                    ev0 = self.driver.event(tmp_stack)
+                    for _ in range(5):
+                        if self.lib.cublasLtMatmul(
+                            self.handle, self.desc, _ref(alpha), _P(w), a, _P(x), b,
+                            _ref(beta), _P(tmp_y), c, _P(tmp_y), c, _ref(cand), None, _Z(0), stream,
+                        ) != 0:
+                            ok = False
+                            break
+                    if not ok:
+                        continue
+                    ev1 = self.driver.event(tmp_stack)
+                    ms = self.driver.elapsed_ms(ev0, ev1)
+                    if ms < best_ms:
+                        best_ms = ms
+                        best_algo = cand
+            finally:
+                # Wipe request-derived activations/logits before freeing temp scratch.
+                self.driver.wipe(tmp_y, alloc_bytes)
+        cache[key] = best_algo
+        return best_algo
+
+    def gemm(self, stream, w, x, y, t, n, k, fp32=False, beta_one=False) -> bool:
+        a, b, c = self.layout(k, n), self.layout(k, t), self.layout(n, t, fp32)
+        algo = self._select_algo(stream, w, x, y, t, n, k, fp32, beta_one)
+        beta = ct.c_float(1.0 if beta_one else 0.0)
+        algo_ptr = _ref(algo) if algo is not None else None
         status = self.lib.cublasLtMatmul(self.handle, self.desc, _ref(ct.c_float(1)), _P(w), a, _P(x), b,
-                                        _ref(ct.c_float(0)), _P(y), c, _P(y), c, None, None, _Z(0), stream)
+                                        _ref(beta), _P(y), c, _P(y), c, algo_ptr, None, _Z(0), stream)
         if status in (7, 8, 15):  # unsupported layout, architecture or algorithm
             return False
         if status:
@@ -370,9 +527,20 @@ class Driver:
             return value.value
 
         self.compute_major, self.compute_minor, self.sm_count = map(attr, (75, 76, 16))
+
+        def opt_attr(index, default):
+            value = ct.c_int()
+            return value.value if _optional_query(lib, "cuDeviceGetAttribute", _ref(value), index, device) else default
+
+        self.max_smem_per_block = opt_attr(8, 49152)
+        self.max_smem_per_block_optin = opt_attr(97, self.max_smem_per_block)
+        self.max_smem_per_sm = opt_attr(81, max(self.max_smem_per_block_optin, 49152))
+        self.max_threads_per_sm = opt_attr(39, 1024)
+        self.regs_per_sm = opt_attr(82, 65536)
         self.free_mem, self.total_mem = self.memory()
         self.functions = {}
         self.kernel_profile = None
+        self._in_capture = False
 
     def memory(self) -> tuple[int, int]:
         free, total = _Z(), _Z()
@@ -435,11 +603,27 @@ class Driver:
         _check(self.lib.cuModuleLoadData, _ref(module), binary)
         self.stack.callback(_check, self.lib.cuModuleUnload, module)
         functions = {}
+        optin = getattr(self, "max_smem_per_block_optin", 0)
+        set_attr = getattr(self.lib, "cuFuncSetAttribute", None)
         for name in names:
             fn = _P()
             _check(self.lib.cuModuleGetFunction, _ref(fn), module, name.encode())
+            if name.startswith("attention_decode_gqa_tc_swz_w4_"):
+                if set_attr is None or optin < pure_decode.tc_gqa_smem_bytes(4):
+                    continue
+                # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
+                if set_attr(fn, 8, ct.c_int(pure_decode.tc_gqa_smem_bytes(4))) != 0:
+                    continue
             functions[name] = fn
         return functions
+
+    def copy_d2d(self, dst: int, src: int, size: int):
+        async_fn = getattr(self.lib, "cuMemcpyDtoDAsync_v2", None)
+        if async_fn is not None:
+            _check(async_fn, _P(dst), _P(src), _Z(size), self.stream)
+        else:
+            _check(self.lib.cuMemcpyDtoD_v2, _P(dst), _P(src), _Z(size))
+            _check(self.lib.cuStreamSynchronize, None)
 
     def prepare(self, cfg: _Decoder, bf16: bool):
         # Pageable uploads can return as soon as the driver has staged the bytes.
@@ -447,7 +631,7 @@ class Driver:
         if not self.functions:
             self.load_kernels(cfg, bf16)
         try:
-            self.blas = _Blas(self.stack, bf16)
+            self.blas = _Blas(self.stack, bf16, driver=self)
         except (OSError, AttributeError, RuntimeError):
             self.blas = None
 
@@ -518,10 +702,13 @@ class Driver:
     def capture(self, record, owner: ExitStack):
         lib, graph, executable = self.lib, _P(), _P()
         _check(lib.cuStreamBeginCapture_v2, self.stream, 1)
+        prev_capture = getattr(self, "_in_capture", False)
+        self._in_capture = True
         try:
             try:
                 record()
             finally:
+                self._in_capture = prev_capture
                 _check(lib.cuStreamEndCapture, self.stream, _ref(graph))
             instantiate = getattr(lib, "cuGraphInstantiateWithFlags", None) or lib.cuGraphInstantiate
             _check(instantiate, _ref(executable), graph, ct.c_uint64(0))
@@ -1011,6 +1198,73 @@ def _attention(driver, q, keys, values, slot, out, parts, length, heads, kv_head
         driver.launch("merge", _ceil(heads, 4), 128, (parts, slot, out), (heads, splits))
 
 
+def _tc_gqa_plan(driver, cfg, batch, capacity, *, kernel_profile, splits_override=None):
+    """Select default-ON Tensor-Core GQA Flash-Decode plan when supported."""
+    if kernel_profile == "p3" or cfg.head_dim != 128 or cfg.heads % cfg.kv_heads:
+        return None
+    major = getattr(driver, "compute_major", 0)
+    if major < 8:
+        return None
+    g = cfg.heads // cfg.kv_heads
+    if not (1 <= g <= 16):
+        return None
+    fns = getattr(driver, "functions", {})
+    if "merge_log2_fast" not in fns:
+        return None
+    sm_count = getattr(driver, "sm_count", 0)
+    if not sm_count:
+        return None
+    max_blk_smem = getattr(driver, "max_smem_per_block_optin",
+                           getattr(driver, "max_smem_per_block", pure_decode.TC_GQA_STATIC_SMEM_LIMIT))
+    max_sm_smem = getattr(driver, "max_smem_per_sm", max(max_blk_smem, pure_decode.TC_GQA_STATIC_SMEM_LIMIT))
+    regs_per_sm = getattr(driver, "regs_per_sm", 65536)
+    max_warps_per_sm = getattr(driver, "max_threads_per_sm", 1024) // 32
+    g_rows = pure_decode.tc_gqa_g_tier(g)
+    live_bps = {}
+    kattr = getattr(driver, "kernel_attributes", None)
+    can_grid = hasattr(driver, "launch_grid")
+    for w in pure_decode.TC_GQA_WARPS:
+        nm = pure_decode.tc_gqa_kernel_name(w, g_rows)
+        if nm not in fns:
+            continue
+        smem = pure_decode.tc_gqa_smem_bytes(w)
+        dyn = smem if smem > pure_decode.TC_GQA_STATIC_SMEM_LIMIT else 0
+        if dyn > 0 and not can_grid:
+            live_bps[w] = 0
+            continue
+        if kattr is not None:
+            info = kattr(nm, w * 32, dyn)
+            bps = info.get("active_blocks_per_sm")
+            if isinstance(bps, int):
+                live_bps[w] = bps
+    hbm_gbs = None
+    tel = getattr(driver, "device_telemetry", None)
+    if tel is not None:
+        try:
+            hbm_gbs = tel().get("theoretical_dram_gbs")
+        except Exception:
+            hbm_gbs = None
+    plan = pure_decode.select_tc_gqa_plan(
+        compute_major=major,
+        sm_count=sm_count,
+        max_smem_per_block=max_blk_smem,
+        max_smem_per_sm=max_sm_smem,
+        batch=batch,
+        h_kv=cfg.kv_heads,
+        group_size=g,
+        head_dim=cfg.head_dim,
+        seq_len=capacity,
+        regs_per_sm=regs_per_sm,
+        max_warps_per_sm=max_warps_per_sm,
+        live_blk_per_sm=live_bps or None,
+        splits_override=splits_override,
+        hbm_gbs=hbm_gbs,
+    )
+    if plan is None or plan["kernel"] not in fns:
+        return None
+    return plan
+
+
 class Episode:
     """One aligned arena, including KV, all graph arguments and the prefill workspace."""
     def __init__(self, driver: Driver, cfg: _Decoder, weights: dict[str, int], capacity: int,
@@ -1097,6 +1351,21 @@ class Episode:
                 self.attention_splits = 1
         elif attn_splits_override:
             raise ValueError("attention split override requires a compatible Wave 48 profile")
+        self.tc_gqa_plan = None
+        self.tc_gqa_prompt_plan = None
+        if not cfg.moe_experts and self.fast_path:
+            self.tc_gqa_plan = _tc_gqa_plan(
+                driver, cfg, batch_size, capacity,
+                kernel_profile=self.kernel_profile,
+                splits_override=self.attn_splits_override.get(batch_size),
+            )
+            self.tc_gqa_prompt_plan = _tc_gqa_plan(
+                driver, cfg, 1, capacity,
+                kernel_profile=self.kernel_profile,
+                splits_override=self.attn_splits_override.get(1),
+            )
+            if self.tc_gqa_plan is not None:
+                self.attention_splits = self.tc_gqa_plan["splits"]
         expanded = 2 * d * max(q, f) if prompt_len > 1 and (group or self.q4) else 0
         parts = max(self.splits*(cfg.head_dim+2), self.fast_splits*132 if self.fast_path else 0)
         sizes = dict(slot=8*batch_size, ids=prompt_len*4, angles=t*cfg.head_dim*4,
@@ -1105,6 +1374,12 @@ class Episode:
                      gate=t*f*2, up=t*f*2, parts=4*parts*cfg.heads*batch_size,
                      logits=self.vocab_pad*4*batch_size, token=4*batch_size, candidates=64*8*batch_size,
                      expanded=expanded)
+        if (batch_size > 1 and self.fast_path and not group and not self.q4
+                and not cfg.moe_experts and getattr(driver, "blas", None)):
+            if any(k.endswith("qkv_proj.weight") for k in weights):
+                sizes["qkv_tmp"] = batch_size * (q + 2 * kv) * 2
+            if any(k.endswith("gate_up_proj.weight") for k in weights):
+                sizes["gate_up"] = batch_size * 2 * f * 2
         if wave48 and self.fast_path:
             sizes["parts"] = max(self.prompt_dispatch.attention_bytes(cfg.heads),
                                  self.dispatch["qkv"].attention_bytes(cfg.heads))
@@ -1114,6 +1389,12 @@ class Episode:
                               self.dispatch["gate_up_swiglu"].partial_bytes(f))
                 if scratch:
                     sizes["tmma_partial"] = scratch
+        if self.tc_gqa_plan is not None:
+            tc_bytes = 4 * pure_decode.TC_GQA_PART_FLOATS * cfg.heads * max(
+                batch_size * self.tc_gqa_plan["splits"],
+                (self.tc_gqa_prompt_plan["splits"] if self.tc_gqa_prompt_plan else 1),
+            )
+            sizes["parts"] = max(sizes["parts"], tc_bytes)
         if cfg.moe_experts:
             pure_moe.workspace(self, sizes, moe_b4_mode)
         elif self.fast_path and self.awq_mode == "mma" and self.profile.direct_mma and batch_size > 1:
@@ -1208,13 +1489,19 @@ class Episode:
                 finally:
                     self.closed = True
 
-    def _gemm(self, matrix, x, y, t, n, k, fp32=False):
+    def _gemm(self, matrix, x, y, t, n, k, fp32=False, beta_one=False):
         d = self.driver
-        shape = (t, n, k, fp32)
+        shape = (t, n, k, fp32, beta_one)
         if not d.blas or self.blas_shapes.get(shape) is False:
             return False
-        args = (d.stream, matrix, x, y, t, n, k)
-        ok = d.blas.gemm(*args, fp32=True) if fp32 else d.blas.gemm(*args)
+        if beta_one:
+            try:
+                ok = d.blas.gemm(d.stream, matrix, x, y, t, n, k, fp32=fp32, beta_one=True)
+            except TypeError:
+                return False
+        else:
+            args = (d.stream, matrix, x, y, t, n, k)
+            ok = d.blas.gemm(*args, fp32=True) if fp32 else d.blas.gemm(*args)
         self.blas_shapes[shape] = ok
         return ok
 
@@ -1376,15 +1663,38 @@ class Episode:
         def project(kind, prefix, names, src, dst, n, k):
             if self.wave50_plan and self.wave50_plan.try_project(
                     self.driver, w, kind, prefix, names, src, dst, batch, n, k):
-                return
+                return False
             if batch > 1 and not c.group_size and self.driver.blas:
+                fns = getattr(self.driver, "functions", {})
+                if (kind == "qkv" and self.prefix_runtime is None
+                        and "qkv_tmp" in b and prefix + "qkv_proj.weight" in w
+                        and "qknorm_rope_kv_append_qkv" in fns
+                        and not any(prefix + nm + "_proj.bias" in w for nm in names)
+                        and self._gemm(w[prefix + "qkv_proj.weight"], src, b["qkv_tmp"], batch, n + 2 * kdim, k)):
+                    return True
+                if (kind == "gate_up_swiglu" and "gate_up" in b
+                        and prefix + "gate_up_proj.weight" in w
+                        and not any(prefix + nm + "_proj.bias" in w for nm in names)
+                        and ("swiglu_concat_vec8" in fns if n % 8 == 0 else "swiglu_concat" in fns)
+                        and self._gemm(w[prefix + "gate_up_proj.weight"], src, b["gate_up"], batch, 2 * n, k)):
+                    if n % 8 == 0:
+                        iv8 = n // 8
+                        op("swiglu_concat_vec8", _ceil(batch * iv8, 256), 256,
+                           (b["gate_up"], b["gate"]), (batch, iv8))
+                    else:
+                        op("swiglu_concat", _ceil(batch * n, 256), 256,
+                           (b["gate_up"], b["gate"]), (batch, n))
+                    return False
+                if (kind == "residual" and prefix + names[0] + "_proj.bias" not in w
+                        and self._gemm(w[prefix + names[0] + "_proj.weight"], src, b["x"], batch, n, k, beta_one=True)):
+                    return False
                 for name in names:
                     residual = kind == "residual"
                     self._linear(prefix+name+"_proj", src, y if residual else b[name],
                                  batch, kdim if name in ("k", "v") else n, k, residual=residual)
                 if kind == "gate_up_swiglu":
                     op("swiglu", _ceil(batch*n, 256), 256, (b["gate"], b["up"]), (batch*n,))
-                return
+                return False
             args = [src]
             for name in names:
                 key = prefix + name + "_proj."
@@ -1430,10 +1740,12 @@ class Episode:
                    32*warps, tuple(args), (n, k, kdim, tiles, splits))
             if separate:
                 op("swiglu", _ceil(batch*n, 256), 256, (b["gate"], b["up"]), (batch*n,))
+            return False
 
         op("embed_lookup_batch", _ceil(batch*d//8, 128), 128,
            (w["model.embed_tokens.weight"], slot, x), (batch*d//8, d//8))
         op("angles_batch", _ceil(batch*64, 128), 128, (w["freq"], slot, b["angles"]), (batch*64,))
+        tc_plan = self.tc_gqa_prompt_plan if batch == 1 else self.tc_gqa_plan
         for i in range(c.layers):
             if cancel is not None and cancel.is_set():
                 return False
@@ -1442,17 +1754,34 @@ class Episode:
             if c.moe_experts and mode == "mma" and self.profile.direct_mma:
                 pure_moe.stage_attention(self, i)
             norm(layer+"input_layernorm")
-            project("qkv", attn, ("q", "k", "v"), y, b["q"], qdim, d)
+            qkv_packed = project("qkv", attn, ("q", "k", "v"), y, b["q"], qdim, d)
             if self.prefix_runtime is not None:
                 self.prefix_runtime.record_layer(self, i, batch)
             else:
                 keys = b["cache"] + (2*i*self.batch_size+seq)*self.stride
                 values = keys + self.batch_size*self.stride
-                op("qknorm_rope_kv_append", batch*(h+kv), 16,
-                   (b["q"], b["k"], b["v"], keys, values, b["angles"], slot,
-                    w.get(attn+"q_norm.weight"), w.get(attn+"k_norm.weight")), (h, kv, self.capacity, c.eps))
+                if qkv_packed:
+                    op("qknorm_rope_kv_append_qkv", batch*(h+kv), 16,
+                       (b["qkv_tmp"], b["q"], keys, values, b["angles"], slot,
+                        w.get(attn+"q_norm.weight"), w.get(attn+"k_norm.weight")), (h, kv, self.capacity, c.eps))
+                else:
+                    op("qknorm_rope_kv_append", batch*(h+kv), 16,
+                       (b["q"], b["k"], b["v"], keys, values, b["angles"], slot,
+                        w.get(attn+"q_norm.weight"), w.get(attn+"k_norm.weight")), (h, kv, self.capacity, c.eps))
                 if c.moe_experts:
                     pure_moe.attention(self, batch, keys, values, slot)
+                elif tc_plan is not None:
+                    splits = tc_plan["splits"]
+                    grid = batch * kv * splits
+                    ptrs = (b["q"], keys, values, slot, b["context"], b["parts"])
+                    dims = (h, kv, self.capacity, splits)
+                    if tc_plan["dynamic_smem"] > 0:
+                        self.driver.launch_grid(tc_plan["kernel"], (grid,), (tc_plan["threads"],),
+                                                ptrs, dims, dynamic_smem=tc_plan["dynamic_smem"])
+                    else:
+                        op(tc_plan["kernel"], grid, tc_plan["threads"], ptrs, dims)
+                    if splits > 1:
+                        op("merge_log2_fast", batch*h, 16, (b["parts"], slot, b["context"]), (h, splits))
                 else:
                     if plan:
                         splits = self.attention_splits if plan.use_double_buf_gqa else self.fast_splits

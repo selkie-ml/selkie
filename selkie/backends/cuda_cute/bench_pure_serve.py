@@ -130,21 +130,33 @@ def _profile(ep, enabled, telemetry=False):
     """Trace launch arguments without running. Time an eager replay using preallocated events."""
     driver, calls = ep.driver, []
     launch, gemm = driver.launch, ep._gemm
+    has_grid = hasattr(driver, "launch_grid")
+    launch_grid = getattr(driver, "launch_grid", None)
 
-    def trace_gemm(matrix, x, y, t, n, k, fp32=False):
-        if not ep.blas_shapes.get((t, n, k, fp32)):
+    def trace_gemm(matrix, x, y, t, n, k, fp32=False, beta_one=False):
+        if not ep.blas_shapes.get((t, n, k, fp32, beta_one)):
             return False
-        name = "lt_gemm_logits" if fp32 else "lt_gemm"
-        calls.append((name, (n, k), gemm, (matrix, x, y, t, n, k, fp32)))
+        name = "lt_gemm_logits" if fp32 else ("lt_gemm_beta1" if beta_one else "lt_gemm")
+        calls.append((name, (n, k), gemm, (matrix, x, y, t, n, k, fp32, beta_one), 0))
         return True
+
+    def trace_launch_grid(name, grid, block, pointers, dims=(), dynamic_smem=0):
+        blocks = grid[0] * (grid[1] if len(grid) > 1 else 1) * (grid[2] if len(grid) > 2 else 1)
+        threads = block[0] * (block[1] if len(block) > 1 else 1) * (block[2] if len(block) > 2 else 1)
+        calls.append((name, dims, launch_grid, (name, grid, block, pointers, dims, dynamic_smem),
+                      (threads, dynamic_smem)))
 
     try:
         driver.launch = lambda name, blocks, threads, pointers, dims=(): calls.append(
-            (name, dims, launch, (name, blocks, threads, pointers, dims)))
+            (name, dims, launch, (name, blocks, threads, pointers, dims), (threads, 0)))
+        if has_grid:
+            driver.launch_grid = trace_launch_grid
         ep._gemm = trace_gemm
         ep._record()
     finally:
         driver.launch = launch
+        if has_grid:
+            driver.launch_grid = launch_grid
         ep._gemm = gemm
     result = dict(total_ops=len(calls))
     if enabled or telemetry:
@@ -154,14 +166,15 @@ def _profile(ep, enabled, telemetry=False):
         # Lt calls are opaque. Only driver launches have CUfunction handles.
         kernels = {}
         if ep.cfg.moe_experts:
-            kernels.update({name: {threads} for name, threads in pure_moe.KERNELS.items()})
-        for name, _, fn, args in calls:
-            if fn is launch:
-                kernels.setdefault(name, set()).add(args[2])
+            kernels.update({name: {(threads, 0)} for name, threads in pure_moe.KERNELS.items()})
+        for name, _, fn, args, meta in calls:
+            if fn is launch or (has_grid and fn is launch_grid):
+                kernels.setdefault(name, set()).add(meta)
         result["kernel_attributes"] = {
-            name if len(sizes) == 1 else f"{name}_{threads}":
-                attributes(name, threads) if attributes else dict(block_threads=threads)
-            for name, sizes in kernels.items() for threads in sorted(sizes)
+            name if len(specs) == 1 else f"{name}_{threads}":
+                (attributes(name, threads, dyn) if dyn else attributes(name, threads))
+                if attributes else dict(block_threads=threads, dynamic_smem_bytes=dyn)
+            for name, specs in kernels.items() for threads, dyn in sorted(specs)
         }
         local = [v.get("local_bytes") for v in result["kernel_attributes"].values()]
         result["non_zero_local_bytes"] = None if None in local else sum(n != 0 for n in local)
@@ -171,12 +184,12 @@ def _profile(ep, enabled, telemetry=False):
         events = [driver.event(stack) for _ in range(len(calls)+1)]
         record = driver.lib.cuEventRecord
         _check(record, events[0], driver.stream)
-        for event, (_, _, fn, args) in zip(events[1:], calls):
+        for event, (_, _, fn, args, _) in zip(events[1:], calls):
             fn(*args)
             _check(record, event, driver.stream)
         driver.sync()
         by_op = {}
-        for (name, dims, _, _), start, end in zip(calls, events, events[1:]):
+        for (name, dims, _, _, _), start, end in zip(calls, events, events[1:]):
             if "gemv" in name or "gemm" in name or name.startswith("tmma_"):
                 name += f"_{dims[0]}x{dims[1]}"
             op = by_op.setdefault(name, dict(calls=0, gpu_ms=0.))
