@@ -40,7 +40,13 @@ def cache_key(manifest):
 def build_manifest(path, *, arch_atom_id, codec, atom_digest, schema_version=2,
                    packer_version=1, gain_norm_version=1, source_format_tag=None,
                    source_quant_scheme_digest=None, route_kind=None, zero_mode=None,
-                   scale_dtype=None, bias_dtype=None, bundle=None, **metadata):
+                   scale_dtype=None, bias_dtype=None, bundle=None,
+                   transform_manifest_sha256: str | None = None, **metadata):
+    if transform_manifest_sha256 is not None:
+        if (not isinstance(transform_manifest_sha256, str)
+                or not re.fullmatch("[0-9a-f]{64}", transform_manifest_sha256)):
+            raise ValueError("invalid transform_manifest_sha256")
+        metadata["transform_manifest_sha256"] = transform_manifest_sha256
     if isinstance(path, WeightBundle):
         bundle, path = path, path.path
     path = Path(path).resolve()
