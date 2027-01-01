@@ -1,7 +1,6 @@
 """Native SME2 numerical checks. Only explicit test doubles bypass host discovery."""
 from dataclasses import asdict, is_dataclass
 from functools import partial
-import sys
 
 import numpy as np
 
@@ -206,8 +205,6 @@ class _Adapter:
             return False
         try:
             if self.runner is None:
-                if sys.platform != "darwin" and self.ext is None:
-                    return False
                 from .runner import CpuSmeRunner
 
                 self.runner = CpuSmeRunner()

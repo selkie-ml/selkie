@@ -68,6 +68,19 @@ def test_reject_portable_runner():
     assert not sme.make_adapter(runner=runner).available()
 
 
+@pytest.mark.parametrize("native", [False, True])
+def test_sme_discovery_off_darwin(monkeypatch, native):
+    from selkie.backends.cpu_sme import runner
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    ext = SimpleNamespace(worker_count=lambda *_: 1, is_quarantined=lambda: False,
+                          device_info=lambda: dict(has_sme2=native, portable_only=not native))
+    monkeypatch.setattr(runner, "load_cpu_sme_ext", lambda: ext)
+    adapter = sme.make_adapter()
+    assert adapter.available() is native
+    assert adapter.runner.ext is ext
+
+
 class _Cpu:
     def __init__(self, fail=False):
         self.ext = self
