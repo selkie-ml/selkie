@@ -21,6 +21,17 @@ def dll_suffix() -> str:
     return {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
 
 
+def nvcc_arch_flags(arch: str, *, accelerated: bool = False, shared: bool = True) -> tuple[str, ...]:
+    """Return nvcc architecture flags. CUDA 13.2 -shared builds require -gencode for sm_103a."""
+    code = arch.removeprefix("sm_").removeprefix("sm")
+    is_a = code.endswith("a") or accelerated or code == "103"
+    base = code.removesuffix("a")
+    if shared and is_a:
+        return ("-gencode", f"arch=compute_{base}a,code=sm_{base}a")
+    suffix = "a" if is_a else ""
+    return (f"-arch=sm_{base}{suffix}",)
+
+
 def shared_flags(compiler=None) -> tuple[str, ...]:
     """Graph and numcheck libraries must share the same CUDA runtime."""
     if sys.platform == "win32":

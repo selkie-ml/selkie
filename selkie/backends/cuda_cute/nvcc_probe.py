@@ -502,7 +502,7 @@ class NvccProbeDriver:
 
     def _nvcc_device_key(self, compiler, arch, toolkit, output, build, call):
         self._toolkit_version = toolkit
-        flags = ("-std=c++17", "-O3", *cuda_libs.shared_flags(), "-arch=sm_"+arch[2:])
+        flags = ("-std=c++17", "-O3", *cuda_libs.shared_flags(), *cuda_libs.nvcc_arch_flags(arch, shared=True))
         try:
             self._lib, version, self.compile_s = build(compiler, flags, output)
         except (OSError, subprocess.SubprocessError) as exc:

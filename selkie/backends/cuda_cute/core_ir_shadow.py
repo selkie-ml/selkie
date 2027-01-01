@@ -699,7 +699,7 @@ extern "C" int check(double *host, size_t n, char *name) {
         os.chmod(tmp, 0o700)
         src, lib = Path(tmp, "stage.cu"), Path(tmp, "stage" + cuda_libs.dll_suffix())
         src.write_text(cuda_libs.shared_source(source))
-        result = subprocess.run([compiler, *cuda_libs.shared_flags(), "-arch=sm_" + arch[2:],
+        result = subprocess.run([compiler, *cuda_libs.shared_flags(), *cuda_libs.nvcc_arch_flags(arch, shared=True),
                                  str(src), "-o", str(lib)], cwd=tmp, env=ram_cuda_env(tmp),
                                 capture_output=True, text=True, timeout=120)
         if result.returncode:
