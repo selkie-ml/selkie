@@ -1,6 +1,8 @@
 """Public compiler API. Device discovery is delayed until a live probe is requested."""
 from functools import cache
 from importlib import import_module
+import sys
+from types import ModuleType
 
 __version__ = "0.3.0"
 
@@ -35,21 +37,10 @@ from .verifier import (
 from .numpy_ref import eval_numpy, eval_numpy_outputs
 from .lower.plan import lower as lower_model, verify_plan
 from .lower.physical_ir import PhysicalPlan
-from .train_sim import (
-    TrainingConfig, TrainingSimReport, auto_tune_training, simulate_training,
-    _register_auto_tuner, _register_remat_solver, _register_sharding_solver,
-)
-from .lower.checkpointing import solve_remat
-from .lower.sharding import (
-    auto_tune_training as _auto_tune_training, default_interconnect, solve_sharding, valid as _valid_sharding,
-)
 
 from .verifier_core import _register_default_registry
 
 _register_default_registry(DEFAULT_MODEL_REGISTRY)
-_register_remat_solver(solve_remat)
-_register_sharding_solver(solve_sharding, default_interconnect, _valid_sharding)
-_register_auto_tuner(_auto_tune_training)
 
 _NUMCHECK_BACKENDS = ("cuda", "cuda_cute", "tpu", "tpu_pallas", "metal4", "metal4_nax",
                       "cpu_sme", "apple_ane", "rocm_hip")
@@ -273,8 +264,6 @@ def _dispatch_numcheck_backend(backend, *, args, names, output, repro_text=None)
     return json_safe(report), format_report(report), report.exit_code
 
 
-# Load portable entry points before binding their public names. Importing the
-# same submodule later must not replace a callable with the module object.
 def _optional(name):
     try:
         return import_module("." + name, __name__)
@@ -284,19 +273,49 @@ def _optional(name):
         return None
 
 
-_hardware = _optional("probe")
-_search = _optional("optimize")
-_model_sim = _optional("model_sim")
-_sensitivity = _optional("sensitivity")
-
-
 def _partition_platform(*args, **kwargs):
     from .lower.hw_solver import partition_heterogeneous
     return partition_heterogeneous(*args, **kwargs)
 
 
-if _model_sim is not None:
-    _model_sim._register_platform_partitioner(_partition_platform)
+def _register_training(module):
+    # Either solver can be the importer of train_sim. In that case wait
+    # for importlib to publish the completed solver before binding it.
+    lower = sys.modules[__name__ + ".lower"]
+    for name in ("sharding", "checkpointing"):
+        if __name__ + ".lower." + name in sys.modules and name not in vars(lower):
+            class PendingSolver(ModuleType):
+                def __setattr__(self, attr, value):
+                    super().__setattr__(attr, value)
+                    if attr == name:
+                        self.__class__ = ModuleType
+                        _register_training(module)
+
+            lower.__class__ = PendingSolver
+            return
+    from .lower import sharding
+    from .lower.checkpointing import solve_remat
+
+    module._register_remat_solver(solve_remat)
+    module._register_sharding_solver(sharding.solve_sharding, sharding.default_interconnect, sharding.valid)
+    module._register_auto_tuner(sharding.auto_tune_training)
+
+
+class _Package(ModuleType):
+    """Wire portable services on first import, including direct submodule imports."""
+    def __setattr__(self, name, value):
+        if isinstance(value, ModuleType) and value.__name__ == __name__ + "." + name:
+            # Preserve the public functions that share a submodule name.
+            if name in ("probe", "optimize", "sensitivity"):
+                return
+            if name == "model_sim":
+                value._register_platform_partitioner(_partition_platform)
+            elif name == "train_sim":
+                _register_training(value)
+        super().__setattr__(name, value)
+
+
+sys.modules[__name__].__class__ = _Package
 
 
 @cache
@@ -308,10 +327,10 @@ def _register_metal():
         from .backends.metal_common.probe_driver import MetalProbeDriver, available
     except (ImportError, OSError, RuntimeError):
         return
-    _hardware.register_probe_driver("metal4_nax", MetalProbeDriver, available=available)
+    _optional("probe").register_probe_driver("metal4_nax", MetalProbeDriver, available=available)
     try:
         from .backends.metal3_simdgroup.probe import Metal3ProbeDriver
-        _hardware.register_probe_driver("metal3_simdgroup", Metal3ProbeDriver, available=available)
+        _optional("probe").register_probe_driver("metal3_simdgroup", Metal3ProbeDriver, available=available)
     except (ImportError, OSError, RuntimeError):
         pass
 
@@ -336,7 +355,7 @@ def _register_cuda():
             probe.mode = "nvcc"
         return probe
 
-    _hardware.register_probe_driver("cuda_cute", driver, available=_cuda_available)
+    _optional("probe").register_probe_driver("cuda_cute", driver, available=_cuda_available)
     return True
 
 
@@ -351,12 +370,13 @@ def _register_tpu():
         from .backends.tpu_pallas.probe_driver import available as tpu_available
         return tpu_available()
 
-    _hardware.register_probe_driver("tpu_pallas", driver, available=available)
+    _optional("probe").register_probe_driver("tpu_pallas", driver, available=available)
 
 
 def _register_target(target):
     if not isinstance(target, str):
         return
+    _hardware = _optional("probe")
     if _hardware is not None and target in _hardware.EXPLICIT_PROBE_TARGETS:
         try:
             if target == "cpu_sme":
@@ -379,6 +399,7 @@ _register_drivers = _register_target
 
 
 def probe(target="auto", *, cache_dir=None, force=False):
+    _hardware = _optional("probe")
     if _hardware is None:
         raise ImportError("Selkie hardware probing is unavailable")
     _register_drivers(target)
@@ -387,6 +408,7 @@ def probe(target="auto", *, cache_dir=None, force=False):
 
 def resolve_profile(target="auto", *, probe_fn=None):
     """Resolve static profiles locally and register live drivers only on demand."""
+    _model_sim = _optional("model_sim")
     if _model_sim is None:
         raise ImportError("Selkie model simulation is unavailable")
     if probe_fn is None:
@@ -397,14 +419,58 @@ def resolve_profile(target="auto", *, probe_fn=None):
 
 
 def optimize(model_spec, target="auto", **options):
+    _search = _optional("optimize")
     if _search is None:
         raise ImportError("Selkie schedule optimization is unavailable")
     _register_drivers(target)
     return _search.optimize(model_spec, target, **options)
 
 
+def open_learning(target="auto", *, root=None, kink_record=None, backend=None, evidence=None,
+                  promotion=None, scheduler=None, clock_ns=None):
+    """Open a synchronous learning session. Catalog profiles remain offline."""
+    from .runtime.learn_session import LearningSession
+
+    if backend is None:
+        modules = {"cuda_cute": ".backends.cuda_cute.learn", "metal4": ".backends.metal4.learn",
+                   "metal4_nax": ".backends.metal4.learn", "metal3_simdgroup": ".backends.metal4.learn",
+                   "tpu_pallas": ".backends.tpu_pallas.learn"}
+        name = target if isinstance(target, str) else getattr(getattr(target, "key", None), "backend", None)
+        names = ("metal4", "cuda_cute", "tpu_pallas") if name == "auto" else (name,)
+        for name in names:
+            if name not in modules:
+                continue
+            try:
+                adapter = import_module(modules[name], __name__)
+                factory = getattr(adapter, "open_learning_backend", None) or getattr(adapter, "open_backend", None)
+                if factory is not None:
+                    backend = factory(target)
+                    if backend is not None:
+                        break
+            except (ImportError, OSError, RuntimeError):
+                continue
+    return LearningSession(target, root=root, kink_record=kink_record, backend=backend, evidence=evidence,
+                           promotion=promotion, scheduler=scheduler, clock_ns=clock_ns)
+
+
+def tune(model_spec, target="auto", *, batch_sizes=(1,), tune_batch=False, draft_ms=(0, 1, 2, 3),
+         burst_ks=(1,), kv_dtypes=None, allow_kv_quant=False, max_kl=None, sla_ms=None, ctx=2048,
+         budget_s: float, max_ram_bytes=None, root=None, kink_record=None, backend=None,
+         evidence=None, promotion=None, scheduler=None, clock_ns=None):
+    """Validate the sweep before opening any backend or persistent namespace."""
+    from .runtime.learn_session import TuneConfig
+
+    config = TuneConfig(batch_sizes=batch_sizes, tune_batch=tune_batch, draft_ms=draft_ms,
+                        burst_ks=burst_ks, kv_dtypes=kv_dtypes, allow_kv_quant=allow_kv_quant,
+                        max_kl=max_kl, sla_ms=sla_ms, ctx=ctx, budget_s=budget_s, max_ram_bytes=max_ram_bytes)
+    with open_learning(target, root=root, kink_record=kink_record, backend=backend, evidence=evidence,
+                       promotion=promotion, scheduler=scheduler, clock_ns=clock_ns) as session:
+        return session.tune(model_spec, config)
+
+
 def simulate_model(spec, target="auto", **options):
     """Simulate a model on a named target or a supplied hardware profile."""
+    _model_sim = _optional("model_sim")
     if _model_sim is None:
         raise ImportError("Selkie model simulation is unavailable")
     profile = resolve_profile(target)
@@ -413,6 +479,7 @@ def simulate_model(spec, target="auto", **options):
 
 def sensitivity(model_spec, target="auto", **options):
     """Estimate how changes to hardware and model settings affect performance."""
+    _sensitivity = _optional("sensitivity")
     if _sensitivity is None:
         raise ImportError("Selkie sensitivity analysis is unavailable")
     _register_drivers(target)
@@ -554,6 +621,14 @@ def load_counter_trace(path, *, backend="auto", capture_mode="in_situ_whole_grap
 
 
 def __getattr__(name):
+    portable = {"_hardware": "probe", "_search": "optimize", "_model_sim": "model_sim",
+                "_sensitivity": "sensitivity"}
+    if name in portable:
+        return _optional(portable[name])
+    if name in ("TrainingConfig", "TrainingSimReport", "auto_tune_training", "simulate_training"):
+        return getattr(_optional("train_sim"), name)
+    if name in ("default_interconnect", "solve_sharding", "solve_remat"):
+        return getattr(_optional("lower.checkpointing" if name == "solve_remat" else "lower.sharding"), name)
     if name in ("fuse_model", "verify_fused_graph", "FusedGraph", "FusedOp", "FusionRule",
                 "WeightTransformSpec", "StateLayoutGroup", "DEFAULT_FUSION_RULES",
                 "CachePressureReport", "CachePressureCost", "estimate_model_cache_pressure",

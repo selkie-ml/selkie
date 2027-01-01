@@ -253,6 +253,11 @@ def _simulation_target(args):
 def _simulate(args):
     from .model_sim import OP_FAMILIES, simulate_model
 
+    learn = getattr(args, "learn", False)
+    if learn and args.physical_overlay is not None:
+        raise ValueError("--learn cannot be combined with --physical-overlay")
+    if learn and args.platform is not None:
+        raise ValueError("--learn cannot be combined with --platform")
     if args.command == "sim":
         if args.platform:
             if args.physical_overlay is not None:
@@ -261,7 +266,8 @@ def _simulate(args):
         if args.phase == "prefill" or args.promotion is not None:
             raise ValueError("Prefill and FP16 promotion require --platform")
     spec, extrapolate = _model_spec(args)
-    profile, physical = _simulation_target(args)
+    if not learn:
+        profile, physical = _simulation_target(args)
     options = dict(m=args.m, ctx=args.ctx, e_l=args.el, codec_override=args.codec,
                    kv_codec_override=args.kv_codec)
     if args.command == "sensitivity":
@@ -269,12 +275,26 @@ def _simulate(args):
             profile = apply_tier_b_overlay(profile, physical, expected_sku=physical.sku)
         return _sensitivity(args, spec, profile, options)
     start = time.perf_counter_ns()
-    report = simulate_model(spec, profile, allow_extrapolation=extrapolate, physical_overlay=physical,
-                            expected_sku=physical.sku if physical else None, **options)
+    if learn:
+        with sys.modules["selkie"].open_learning(args.target) as session:
+            learning = session.simulate(spec, allow_extrapolation=extrapolate, **options)
+        report = learning.sim_report
+        if report is None:
+            if args.json:
+                _json(dict(model=args.model, target=args.target, learning=learning.to_learning_dict()))
+            else:
+                _learning_summary(learning)
+            return 1
+    else:
+        report = simulate_model(spec, profile, allow_extrapolation=extrapolate, physical_overlay=physical,
+                                expected_sku=physical.sku if physical else None, **options)
     elapsed_us = (time.perf_counter_ns() - start) / 1000
     if args.json:
+        if learn:
+            return _json(dict(report.to_dict(), learning=learning.to_learning_dict()))
         return _json(report.to_dict())
-    print(f"{spec.name} on {profile.key.sku}   M={args.m}   context={args.ctx}   E[L]={args.el:g}")
+    sku = report.target_sku if learn else profile.key.sku
+    print(f"{spec.name} on {sku}   M={args.m}   context={args.ctx}   E[L]={args.el:g}")
     times = dict(report.breakdown)
     gpu = report.gpu_ms_per_round
     _table(("Operation", "ms/round", "% of GPU"),
@@ -287,6 +307,8 @@ def _simulate(args):
         g_ok = "✓" if (getattr(report, "g9_passed", True) and getattr(report, "g10_passed", True)) else "✗"
         print(f"Layout {report.weight_layout}   Staging {report.operand_staging}   "
               f"Swizzle2D {'on' if report.swizzle_2d else 'off'}   G9/G10 {g_ok}")
+    if learn:
+        _learning_summary(learning)
 
 
 def _training_config(args):
@@ -421,6 +443,9 @@ def _split_label(candidate):
 
 
 def _optimize(args):
+    learn = getattr(args, "learn", False)
+    if learn and args.physical_overlay is not None:
+        raise ValueError("--learn cannot be combined with --physical-overlay")
     pkg = sys.modules.get("selkie")
     opt_fn = getattr(pkg, "optimize", None)
     if not callable(opt_fn):
@@ -431,15 +456,31 @@ def _optimize(args):
     if args.physical_overlay is not None:
         profile, physical = _simulation_target(args)
         target = apply_tier_b_overlay(profile, physical, expected_sku=physical.sku)
-    result = opt_fn(spec, target, max_ram_bytes=cap, allow_bounded_reassoc=args.allow_bounded,
-                    top_k=args.top_k, m=args.m, ctx=args.ctx, e_l=args.el,
-                    allow_codec_search=not args.no_codec_search)
+    if learn:
+        with pkg.open_learning(target) as session:
+            learning = session.optimize(spec, max_ram_bytes=cap, allow_bounded_reassoc=args.allow_bounded,
+                                        top_k=args.top_k, m=args.m, ctx=args.ctx, e_l=args.el,
+                                        allow_codec_search=not args.no_codec_search)
+        result = learning.optimize_result
+        if result is None:
+            if args.json:
+                _json(dict(model=args.model, target=target, learning=learning.to_learning_dict()))
+            else:
+                _learning_summary(learning)
+            return 1
+    else:
+        result = opt_fn(spec, target, max_ram_bytes=cap, allow_bounded_reassoc=args.allow_bounded,
+                        top_k=args.top_k, m=args.m, ctx=args.ctx, e_l=args.el,
+                        allow_codec_search=not args.no_codec_search)
     default_m = args.m or spec.max_verify_m
     incumbent, best = _candidate(result.incumbent, default_m), _candidate(result.best, default_m)
     frontier = [dict(rank=i, **_candidate(c, default_m)) for i, c in enumerate(result.pareto_frontier, 1)]
     if args.json:
-        return _json(dict(model=args.model, target=result.profile.key.sku, incumbent=incumbent,
-                          best=best, pareto_frontier=frontier, search_ms=result.search_ms))
+        payload = dict(model=args.model, target=result.profile.key.sku, incumbent=incumbent,
+                       best=best, pareto_frontier=frontier, search_ms=result.search_ms)
+        if learn:
+            payload["learning"] = learning.to_learning_dict()
+        return _json(payload)
     print(f"{spec.name} on {result.profile.key.sku}   Pareto frontier   Search {result.search_ms:.2f} ms")
     rows = [("Incumbent", incumbent), ("Best", best), *((c["rank"], c) for c in frontier)]
     _table(("Rank", "Codec", "Layout", "Split K (QKV/O)", "Flash splits", "M", "Overlap", "GPU ms/round",
@@ -451,6 +492,8 @@ def _optimize(args):
             for label, c in rows))
     if best["arch_notes"]:
         print("Arch notes: " + " | ".join(best["arch_notes"]))
+    if learn:
+        _learning_summary(learning)
 
 
 def _probe(args):
@@ -631,6 +674,9 @@ def _profile(args):
     from .model_sim import resolve_profile, simulate_model
     from .schedule import validate_runtime_overlay
 
+    learn = getattr(args, "learn", False)
+    if learn and args.training:
+        raise ValueError("--learn cannot be combined with --training")
     if args.training:
         if not args.model:
             raise ValueError("--training requires --model")
@@ -642,7 +688,10 @@ def _profile(args):
     profile = None
     if (args.capture_mode == "cold_flushed_micro" and args.backend in ("auto", "cuda_cute")
             and args.trace.suffix.lower() != ".xml"):
-        profile = resolve_profile(args.target, probe_fn=_probe_fn())
+        if not learn:
+            profile = resolve_profile(args.target, probe_fn=_probe_fn())
+        elif args.target != "auto":
+            profile = _offline_profile(args.target)
     records = _profile_records(args, profile)
     if profile is None:
         profile = resolve_profile(args.target, probe_fn=_probe_fn())
@@ -701,6 +750,10 @@ def _profile(args):
             overlay = calibrator.fit_overlay(accepted, predictions, excluded_families=excluded,
                                             sim_evaluator=sim_evaluator)
 
+    if learn:
+        with sys.modules["selkie"].open_learning(args.target) as session:
+            learning = session.ingest_profile(records, spec=spec if args.model else None,
+                                              m=args.m, ctx=args.ctx, runtime=runtime)
     if args.json:
         payload = dict(
             report=report.to_dict(),
@@ -716,6 +769,8 @@ def _profile(args):
         if overlay is not None:
             payload["calibration"] = overlay.to_dict()
             payload["mirage_rejected_for_calibration"] = rejected_count
+        if learn:
+            payload["learning"] = learning.to_learning_dict()
         return _json(payload)
 
     print(f"Counter attribution on {report.target_sku}   obs={report.total_obs_us / 1000:.3f} ms   "
@@ -738,6 +793,8 @@ def _profile(args):
         verdict = "✓ accepted" if overlay.accepted else f"✗ rejected ({overlay.rejection_reason})"
         print(f"Calibration overlay: {verdict}   clean MAPE {overlay.before_mape_pct:.2f}% -> "
               f"{overlay.after_mape_pct:.2f}%")
+    if learn:
+        _learning_summary(learning)
 
 
 _L2 = {"target", "schedule", "probe", "sim", "calibrate", "hw_knowledge", "model_sim",
@@ -972,12 +1029,68 @@ def _hw_detect(args):
         for name, p in result.posterior.params.items()])
 
 
+def _wants_learn(argv: list[str]) -> bool:
+    for token in argv:
+        if token == "--":
+            break
+        if token == "--learn":
+            return True
+    return False
+
+
+def _wants_tune(argv: list[str]) -> bool:
+    for token in argv:
+        if token == "--":
+            break
+        if not token.startswith("-"):
+            return token == "tune"
+    return False
+
+
+def _learning_summary(result):
+    print(f"Learning   {result.status}   {result.selection}   {result.wall_s:.3f} s")
+
+
+def _tune(args):
+    import math
+
+    def integers(value, option):
+        items = value.split(",")
+        if not all(item.isascii() and item.isdecimal() for item in items):
+            raise ValueError(f"{option} requires comma-separated integers")
+        return tuple(map(int, items))
+
+    cap = None
+    if args.max_ram_gib is not None:
+        if not math.isfinite(args.max_ram_gib) or args.max_ram_gib <= 0:
+            raise ValueError("--max-ram-gib must be positive and finite")
+        cap = round(args.max_ram_gib * _GIB)
+    report = sys.modules["selkie"].tune(
+        build_model_spec(args.model), args.target, batch_sizes=integers(args.batch_sizes, "--batch-sizes"),
+        tune_batch=args.tune_batch, draft_ms=integers(args.draft_m, "--draft-m"),
+        burst_ks=integers(args.burst_k, "--burst-k"),
+        kv_dtypes=None if args.kv_dtypes is None else tuple(args.kv_dtypes.split(",")),
+        allow_kv_quant=args.allow_kv_quant, max_kl=args.max_kl, sla_ms=args.sla_ms, ctx=args.ctx,
+        budget_s=args.budget_s, max_ram_bytes=cap)
+    if args.json:
+        _json(report.to_dict())
+    else:
+        print(f"Learning   {report.status}   {report.selection}   {report.elapsed_s:.3f} s")
+        _table(("Batch", "Draft M", "Verify M", "KV", "K", "Status", "Reasons"),
+               ((c.batch_size, c.draft_m, c.verify_m, c.kv_dtype, c.burst_k, c.status,
+                 ", ".join(c.reasons)) for c in report.cells))
+    return 0 if report.status in ("completed", "budget_exhausted") and any(
+        c.executable and c.status in ("prediction_only", "measured", "promoted") for c in report.cells) else 1
+
+
 def main(argv: list[str] | None = None, *, registry=None) -> int:
     from importlib.metadata import PackageNotFoundError, version as _pkg_version
     from .numcheck.command import register_subparser
     from .serve.engine import BackendUnavailableError
 
     argv = sys.argv[1:] if argv is None else argv
+    learn_opt_in = _wants_learn(argv)
+    tune_opt_in = _wants_tune(argv)
     json_errors = "--json" in argv
     parser = _ArgumentParser(prog="python -m selkie", description=__doc__, json_errors=json_errors)
     try:
@@ -989,6 +1102,24 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
     numerical = register_subparser(commands, json_errors=json_errors)
     numerical.add_argument("--plugins", action="store_true", help="Load installed selkie.plugins entry points")
     numerical.set_defaults(run=_run_numcheck, registry=registry)
+    if tune_opt_in:
+        tune = commands.add_parser("tune", help="Tune a verified workload within a time budget",
+                                   json_errors=json_errors, allow_abbrev=False)
+        tune.set_defaults(run=_tune)
+        tune.add_argument("model")
+        tune.add_argument("--target", default="auto")
+        tune.add_argument("--budget-s", required=True, type=float)
+        tune.add_argument("--batch-sizes", default="1")
+        tune.add_argument("--tune-batch", action="store_true")
+        tune.add_argument("--draft-m", default="0,1,2,3")
+        tune.add_argument("--burst-k", default="1")
+        tune.add_argument("--kv-dtypes")
+        tune.add_argument("--allow-kv-quant", action="store_true")
+        tune.add_argument("--max-kl", type=float)
+        tune.add_argument("--sla-ms", type=float)
+        tune.add_argument("--ctx", type=int, default=2048)
+        tune.add_argument("--max-ram-gib", type=float)
+        tune.add_argument("--json", action="store_true")
     for name, handler, help_text in (
         ("models", _models, "List built-in models, storage and safety checks"),
         ("sim", _simulate, "Estimate round latency, throughput and memory use"),
@@ -1004,6 +1135,8 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
     ):
         cmd = commands.add_parser(name, help=help_text, description=help_text, json_errors=json_errors)
         cmd.set_defaults(run=handler)
+        if learn_opt_in and name in {"optimize", "sim", "profile"}:
+            cmd.add_argument("--learn", action="store_true", default=False, help="Enable local learning")
         cmd.add_argument("--json", action="store_true", help="Write machine-readable JSON")
         if name in {"models", "doctor"}:
             continue
