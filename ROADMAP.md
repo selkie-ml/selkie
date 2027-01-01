@@ -44,6 +44,7 @@ Once Move 1 (Compositional Semantic Core IR) and Move 2 (Executable Refinement) 
 
 ## Ongoing compiler work
 
+- **Reuse robust search guidance from v0.5.0 → v0.6.0.** Use [`RobustInsightBank`](docs/ROBUST_INSIGHTS_SPEC.md) (`selkie.insights.v1`) to share candidate rankings, conditional pruning rules and regret bounds between `selkie compile --calibrate` (`<= 1 min`) and `selkie distill` (`<= 1 hr`). Keep hardware tables immutable and retain the canonical plan.
 - **Unified optimal hardware utilization & kink-free Pareto compilation.** Implement barrier-drain-aware split-K, transposed-operand MMA and exact centered dequantization.
 - **Opt-in fast local hardware learning mode.** Keep `--learn` / `selkie tune` off by default. Make evidence caching order-invariant, prevent roof-probe transfer from poisoning local evidence and require anytime-valid monotonic promotion.
 - **General contraction register-tile prologue/epilogue fusion.** Transform inputs and outputs in registers to avoid materializing intermediate tensors.
