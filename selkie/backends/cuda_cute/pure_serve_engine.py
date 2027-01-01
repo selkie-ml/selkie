@@ -15,7 +15,7 @@ from threading import RLock
 import numpy as np
 
 from selkie.pack import pack_q4_g64
-from . import pure_decode, pure_moe, pure_wave48
+from . import pure_decode, pure_moe, pure_wave48, tcgen05_w4a16
 
 
 @dataclass(frozen=True)
@@ -333,6 +333,17 @@ def _compile(source: str, major: int, minor: int) -> bytes:
     if major == 10:
         targets.append("sm_100")
     targets.append(f"compute_{min(cc, 89)}")
+    return _compile_targets(source, targets)
+
+
+def _compile_tcgen05(source: str, major: int, minor: int) -> bytes:
+    if (major, minor) not in tcgen05_w4a16.SUPPORTED_CC:
+        raise ValueError("unsupported tcgen05 compute capability")
+    cc = major * 10 + minor
+    return _compile_targets(source, [f"sm_{cc}a", f"compute_{cc}a"])
+
+
+def _compile_targets(source, targets):
     root = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda"))
     rtc = _library("libnvrtc.so.13", str(root / "lib64/libnvrtc.so.13"), "libnvrtc.so.12")
     errors = []
@@ -595,10 +606,20 @@ class Driver:
         if cfg.moe_experts:
             self.moe_functions = self._module(pure_moe.source(), pure_moe.KERNELS)
             self.functions.update(self.moe_functions)
+        self.tcgen05_functions = {}
+        self.tcgen05_error = None
+        if kernel_profile != "p3" and tcgen05_w4a16.supports_model(
+                self, cfg, bf16=bf16, pair_packed=self.pair_packed):
+            try:
+                self.tcgen05_functions = self._module(tcgen05_w4a16.source(), tcgen05_w4a16.KERNELS,
+                                                      compiler=_compile_tcgen05)
+                self.functions.update(self.tcgen05_functions)
+            except (OSError, RuntimeError) as exc:
+                self.tcgen05_error = str(exc)
         self.kernel_profile = kernel_profile
 
-    def _module(self, src, names):
-        binary = _compile(src, self.compute_major, self.compute_minor)
+    def _module(self, src, names, *, compiler=None):
+        binary = (compiler or _compile)(src, self.compute_major, self.compute_minor)
         module = _P()
         _check(self.lib.cuModuleLoadData, _ref(module), binary)
         self.stack.callback(_check, self.lib.cuModuleUnload, module)
@@ -608,11 +629,14 @@ class Driver:
         for name in names:
             fn = _P()
             _check(self.lib.cuModuleGetFunction, _ref(fn), module, name.encode())
+            smem = tcgen05_w4a16.KERNEL_SMEM.get(name, 0)
             if name.startswith("attention_decode_gqa_tc_swz_w4_"):
-                if set_attr is None or optin < pure_decode.tc_gqa_smem_bytes(4):
+                smem = pure_decode.tc_gqa_smem_bytes(4)
+            if smem > 49152:
+                if set_attr is None or optin < smem:
                     continue
                 # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
-                if set_attr(fn, 8, ct.c_int(pure_decode.tc_gqa_smem_bytes(4))) != 0:
+                if set_attr(fn, 8, ct.c_int(smem)) != 0:
                     continue
             functions[name] = fn
         return functions
@@ -1187,6 +1211,16 @@ def _ceil(n: int, block: int) -> int:
     return (n + block - 1) // block
 
 
+def _free_memory(driver) -> int | None:
+    mem = getattr(driver, "memory", None)
+    if mem is None:
+        return None
+    try:
+        return mem()[0]
+    except (AttributeError, OSError, RuntimeError):
+        return None
+
+
 def _attention(driver, q, keys, values, slot, out, parts, length, heads, kv_heads, capacity, splits):
     if not (heads > 0 and kv_heads > 0 and heads % kv_heads == 0 and 0 < length <= capacity):
         raise ValueError("invalid grouped attention dimensions")
@@ -1331,6 +1365,25 @@ class Episode:
         if awq_mode.startswith("h2") and not half_ok:
             raise ValueError("half2 AWQ requires FP16 and group size 128")
         self.awq_mode = awq_mode if group else None
+        self.use_tcgen05 = (
+            self.fast_path and self.awq_mode == "mma" and self.kernel_profile != "p3"
+            and batch_size in tcgen05_w4a16.SUPPORTED_BATCHES and tcgen05_w4a16.has_kernels(driver)
+            and tcgen05_w4a16.supports_model(driver, cfg, bf16=driver.bf16, pair_packed=driver.pair_packed)
+        )
+        self.tcgen05_plans = {}
+        if self.use_tcgen05:
+            shapes = [("qkv", q, d), ("residual", d, q)]
+            if not cfg.moe_experts:
+                shapes.extend((("gate_up_swiglu", f, d), ("residual", d, f)))
+            # Use the same plans for arena sizing and every layer in the graph.
+            for kind, n, k in shapes:
+                plan = tcgen05_w4a16.select_plan(
+                    batch_size, kind, n, k, kv if kind == "qkv" else 0, sm_count=driver.sm_count)
+                if plan is None:
+                    self.use_tcgen05 = False
+                    self.tcgen05_plans.clear()
+                    break
+                self.tcgen05_plans[kind, n, k] = plan
         self.kv_splits = kv_splits if group and kv <= 1024 and awq_mode != "mma" else 1
         self.dispatch = {}
         self.attn_splits_override = dict(attn_splits_override or {})
@@ -1383,22 +1436,59 @@ class Episode:
         if wave48 and self.fast_path:
             sizes["parts"] = max(self.prompt_dispatch.attention_bytes(cfg.heads),
                                  self.dispatch["qkv"].attention_bytes(cfg.heads))
-            if self.awq_mode == "mma":
+            if self.awq_mode == "mma" and not self.use_tcgen05:
                 scratch = max(self.dispatch["qkv"].partial_bytes(q, kv),
                               self.dispatch["residual"].partial_bytes(d),
                               self.dispatch["gate_up_swiglu"].partial_bytes(f))
                 if scratch:
                     sizes["tmma_partial"] = scratch
+        if self.use_tcgen05:
+            scratch = max(plan.partial_bytes for plan in self.tcgen05_plans.values())
+            if scratch:
+                sizes["tcgen05_partial"] = scratch
         if self.tc_gqa_plan is not None:
             tc_bytes = 4 * pure_decode.TC_GQA_PART_FLOATS * cfg.heads * max(
                 batch_size * self.tc_gqa_plan["splits"],
                 (self.tc_gqa_prompt_plan["splits"] if self.tc_gqa_prompt_plan else 1),
             )
             sizes["parts"] = max(sizes["parts"], tc_bytes)
+        if self.use_tcgen05 and not cfg.moe_experts:
+            tc_need = sum(
+                sum(tcgen05_w4a16.tensor_sizes(n, k).values())
+                for _, n, k in self._dense_projections("w_tc")
+            )
+            free_mem = _free_memory(driver)
+            if tc_need and free_mem is not None:
+                arena_est = sum(_ceil(size, 256) * 256 for size in sizes.values())
+                if tc_need + arena_est + (128 << 20) > free_mem:
+                    self.use_tcgen05 = False
+                    self.tcgen05_plans.clear()
+                    sizes.pop("tcgen05_partial", None)
+                    if wave48 and self.fast_path and self.awq_mode == "mma":
+                        scratch = max(self.dispatch["qkv"].partial_bytes(q, kv),
+                                      self.dispatch["residual"].partial_bytes(d),
+                                      self.dispatch["gate_up_swiglu"].partial_bytes(f))
+                        if scratch:
+                            sizes["tmma_partial"] = scratch
         if cfg.moe_experts:
             pure_moe.workspace(self, sizes, moe_b4_mode)
+        elif self.use_tcgen05:
+            self._ensure_tcgen05()
         elif self.fast_path and self.awq_mode == "mma" and self.profile.direct_mma and batch_size > 1:
-            self._ensure_direct_mma()
+            free_mem = _free_memory(driver)
+            mma_need = (
+                sum((n // 8) * (k // cfg.group_size) * 32 * 16 for _, n, k in self._dense_projections("w_mma"))
+                if free_mem is not None else 0
+            )
+            arena_est = sum(_ceil(size, 256) * 256 for size in sizes.values())
+            if mma_need and free_mem is not None and mma_need + arena_est + (128 << 20) > free_mem:
+                if half_ok and batch_size in (1, 2, 4, 16):
+                    self.awq_mode = "h2_w"
+                    sizes.pop("tmma_partial", None)
+                else:
+                    self._ensure_direct_mma()
+            else:
+                self._ensure_direct_mma()
         if prefix_workspace is not None:
             sizes.update(cache=0, parts=0)
             sizes.update(prefix_workspace)
@@ -1435,24 +1525,49 @@ class Episode:
             ct.memset(self.host, 0, self.host_size)
             self._host_wiped = True
 
-    def _ensure_direct_mma(self):
-        c, w, d = self.cfg, self.weights, self.driver
-        for i in range(c.layers):
+    def _dense_projections(self, suffix):
+        for i in range(self.cfg.layers):
             layer = f"model.layers.{i}."
             for proj in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
                          "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"):
                 key = layer + proj + "."
-                mkey = key + "w_mma"
-                if mkey in w:
+                if key + suffix in self.weights:
                     continue
-                k, words = c.shapes[key + "qweight"]
-                n, groups = words * 8, k // c.group_size
+                k, words = self.cfg.shapes[key + "qweight"]
+                yield key, words * 8, k
+
+    def _ensure_tcgen05(self):
+        w, d = self.weights, self.driver
+        # Publish the cache only after all three tensors per projection are
+        # ready. A failed allocation or repack must leave later episodes usable.
+        packed = w.copy()
+        with ExitStack() as pending:
+            for key, n, k in self._dense_projections("w_tc"):
+                for suffix, size in tcgen05_w4a16.tensor_sizes(n, k).items():
+                    packed[key + suffix] = d.alloc(size, pending)
+                tcgen05_w4a16.repack(d, packed, key, n, k)
+            if len(packed) != len(w):
+                d.sync()
+                d.stack.enter_context(pending.pop_all())
+                w.update(packed)
+
+    def _ensure_direct_mma(self):
+        w, d = self.weights, self.driver
+        # Publish w_mma transactionally so a failed allocation never leaks partial entries.
+        packed = {}
+        with ExitStack() as pending:
+            for key, n, k in self._dense_projections("w_mma"):
+                mkey = key + "w_mma"
+                groups = k // self.cfg.group_size
                 total = (n // 8) * groups * 32
-                dst = d.alloc(total * 16, d.stack)
+                dst = d.alloc(total * 16, pending)
                 d.launch("repack_pair_to_mma", _ceil(total, 256), 256,
                          (w[key + "qweight"], dst), (n, groups))
-                w[mkey] = dst
-        d.sync()
+                packed[mkey] = dst
+            if packed:
+                d.sync()
+                d.stack.enter_context(pending.pop_all())
+                w.update(packed)
 
     def close(self):
         with self.driver.lock:
@@ -1643,6 +1758,7 @@ class Episode:
         logits = b["logits"] + seq*self.vocab_pad*4
         # Single-token prompts in a batch also use the GEMV specialization.
         mode = "h2_w" if batch == 1 and self.awq_mode == "mma" else self.awq_mode
+        use_tcgen05 = self.use_tcgen05 and batch == self.batch_size and mode == "mma"
         plan = self.dispatch.get("qkv")
         if plan and batch == 1:
             plan = self.prompt_dispatch
@@ -1695,10 +1811,13 @@ class Episode:
                 if kind == "gate_up_swiglu":
                     op("swiglu", _ceil(batch*n, 256), 256, (b["gate"], b["up"]), (batch*n,))
                 return False
+            tc = self.tcgen05_plans[kind, n, k] if use_tcgen05 else None
             args = [src]
             for name in names:
                 key = prefix + name + "_proj."
-                if c.group_size:
+                if tc:
+                    args.extend((w[key+"w_tc"], w[key+"z_tc"], w[key+"s_tc"]))
+                elif c.group_size:
                     wptr = w[key+"w_mma"] if (mode == "mma" and self.profile.direct_mma) else w[key+"qweight"]
                     args.extend((wptr, w[key+"qzeros"], w[key+"scales"]))
                 else:
@@ -1706,6 +1825,15 @@ class Episode:
                 args.append(w.get(key+"bias"))
             args.extend([None] * (4*(3-len(names))))
             qkv = kind == "qkv"
+            if tc:
+                pointers = (*args, dst, b["k"] if qkv else None, b["v"] if qkv else None,
+                            b.get("tcgen05_partial"))
+                dims = (batch, n, k, kdim, tc.sk)
+                self.driver.launch_grid(tc.name, (tc.grid_x,), (tc.threads,), pointers, dims,
+                                        dynamic_smem=tc.smem_bytes)
+                if tc.sk > 1:
+                    op(tc.reduce_name, tc.reduce_grid_x, 256, pointers, dims)
+                return False
             separate = kind == "gate_up_swiglu" and self.profile.separate_gate_up(mode, tile)
             splits = self.kv_splits if qkv else 1
             second, third, outputs = None, None, n
@@ -1751,7 +1879,9 @@ class Episode:
                 return False
             layer = f"model.layers.{i}."
             attn, mlp = layer+"self_attn.", layer+"mlp."
-            if c.moe_experts and mode == "mma" and self.profile.direct_mma:
+            if c.moe_experts and use_tcgen05:
+                pure_moe.stage_attention_tc(self, i)
+            elif c.moe_experts and mode == "mma" and self.profile.direct_mma:
                 pure_moe.stage_attention(self, i)
             norm(layer+"input_layernorm")
             qkv_packed = project("qkv", attn, ("q", "k", "v"), y, b["q"], qdim, d)
