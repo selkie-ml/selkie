@@ -166,6 +166,14 @@ def _float32(x):
     return decode_bf16(x) if x.dtype == np.uint16 else x.astype(np.float32, copy=False)
 
 
+def _native_projection(graph, node):
+    if node.op != CoreOp.IndexedContraction or len(node.inputs) != 2:
+        return False
+    p = dict(node.params)
+    return ("accum_dtype" not in p and "out_dtype" not in p and not node.meta.rounding_fence
+            and all(graph.values[i].dtype.startswith(("f", "bf")) for i in node.inputs + node.outputs))
+
+
 class _CpuCoreIRExecutor:
     """Specialize only the concrete, verified HF serving ABI.
 
@@ -187,14 +195,22 @@ class _CpuCoreIRExecutor:
             self.config = parse_hf_config(raw)
         self.panels, self.packed, self.experts = {}, {}, {}
         graph = loaded.lowered.expand()
+        discrete = {graph.values[i].name: graph.values[i].dtype for i in graph.inputs
+                    if graph.values[i].dtype in interp._INDEX_DTYPES or graph.values[i].dtype == "bool"}
         projections = {graph.values[node.inputs[1]].name: dict(node.params)["equation"]
-                       for node in graph.nodes if node.op == CoreOp.IndexedContraction
-                       and dict(node.params)["equation"] in ("...i,oi->...o", "...i,io->...o", "bti,ei->bte")}
+                       for node in graph.nodes if _native_projection(graph, node)
+                       and dict(node.params).get("equation") in ("...i,oi->...o", "...i,io->...o", "bti,ei->bte")}
+        for node in graph.nodes:
+            if node.op == CoreOp.IndexedContraction and not _native_projection(graph, node):
+                for i in node.inputs:
+                    projections.pop(graph.values[i].name, None)
         self.projections = projections
         self.plan = lru_cache(maxsize=16)(self._plan)
         self.expert_panel = lru_cache(maxsize=16)(self._expert_panel)
 
         def consume(name, w):
+            if name in discrete:
+                return False
             if (quant == "q4_g64" and loaded.source_format != quant and ".experts." in name
                     and w.ndim == 3 and w.shape[-1] % 64 == 0):
                 self.packed[name] = ("q4", *pack_q4_g64(_float32(w), scale_dtype=np.float32))
@@ -240,7 +256,9 @@ class _CpuCoreIRExecutor:
             if key in loaded.lowered.weights.aliases:
                 self.weights[key] = self.weights[loaded.lowered.weights.aliases[key]]
                 continue
-            if value.dtype != np.float32 and not (value.ndim == 3 and ".experts." in key):
+            if key in discrete:
+                self.weights[key] = value = interp.cast_with_rounding(value, discrete[key])
+            elif value.dtype not in (np.float32, np.float64) and not (value.ndim == 3 and ".experts." in key):
                 self.weights[key] = value = _float32(value)
             _owner(value).flags.writeable = False
 
@@ -401,7 +419,7 @@ class _CpuCoreIRExecutor:
         verify_graph(graph, allow_boundary=False)
         routed, fused = {}, set()
         for i, node in enumerate(graph.nodes):
-            if node.op == CoreOp.IndexedContraction and dict(node.params)["equation"] in (
+            if _native_projection(graph, node) and dict(node.params).get("equation") in (
                     "bti,btkoi->btko", "btki,btkoi->btko"):
                 gather = graph.nodes[i-1]
                 if gather.op != CoreOp.RaggedGather or gather.outputs != node.inputs[1:]:
@@ -494,6 +512,8 @@ class _CpuCoreIRExecutor:
         axis = p.get("axis", 0)
         shape = out[0].shape if out else ()
         if op == CoreOp.IndexedContraction:
+            if "equation" not in p or not _native_projection(graph, node):
+                return interp._contraction(args, p, out_dtype=out[0].dtype)
             eq = p["equation"]
             name = graph.values[node.inputs[1]].name
             if eq in ("...i,oi->...o", "...i,io->...o", "bti,ei->bte") and (
@@ -502,28 +522,24 @@ class _CpuCoreIRExecutor:
                 return self._linear(ep, name, x, shape[-1]).reshape(shape)
             if name or "btkoi" in eq:
                 self.stats["fallback_gemm_calls"] += 1
-            return np.einsum(eq, *args, dtype=np.float64, optimize=False)
+            return interp._contraction(args, p, out_dtype=out[0].dtype)
         if op == CoreOp.SemiringMap:
-            if p["op"] == "swiglu" and x.shape[-1] % 8 == 0:
+            if p.get("op") == "swiglu" and "out_dtype" not in p and len(args) == 2 and x.shape[-1] % 8 == 0:
                 width = x.shape[-1]
                 gate, up = ep.copy(x).reshape(-1, width), ep.copy(args[1]).ravel()
                 result = ep.empty(gate.shape)
                 self.ext.vector(2, gate, up, None, result, width, 0., 0., False, self.workers)
                 self.stats["native_vector_calls"] += 1
-                return result.reshape(shape)
-            return interp._map(args, p)
+                result = result.reshape(shape)
+            else:
+                result = interp._map(args, p, out_dtype=out[0].dtype)
+            return interp._map_output(result, p, out[0].dtype)
         if op == CoreOp.Reduce:
             return interp._reduce(node, x, p)
         if op == CoreOp.AssociativeScan:
             return interp._scan(args, p)
         if op == CoreOp.TopK:
-            axis = p.get("axis", -1)
-            keys = x
-            if p.get("largest", True):
-                keys = ep.track(~x if x.dtype.kind in "iub" else -x)
-            order = ep.track(np.argsort(keys, axis=axis, kind="stable"))
-            ids = ep.track(np.take(order, np.arange(p["k"]), axis=axis))
-            top = np.take_along_axis(x, ids, axis)
+            top, ids = interp._topk(x, p, interp.resolve(p["k"], {}, None), ep.track)
             return (top, ids) if len(out) == 2 else top
         if op == CoreOp.StateRead:
             return ep.state[node.effects[0].slot]
@@ -538,7 +554,7 @@ class _CpuCoreIRExecutor:
             active = np.broadcast_to(mask, args[1].shape)
             if not scatter and len(args) == 2:
                 interp._check_indices(args[1], active, x.shape[axis], False, trap)
-                return np.take(x, args[1], axis=axis)
+                return np.take(x, args[1].astype(np.intp, copy=False), axis=axis)
             return interp._ragged(scatter, args, shape, p, active, trap)
         if op == CoreOp.StructuredCond:
             return self._region(ep, node.regions[0 if x.item() else 1], args[1:], cancel)
@@ -554,17 +570,19 @@ class _CpuCoreIRExecutor:
         if op == CoreOp.Broadcast:
             return np.broadcast_to(x, shape)
         if op == CoreOp.Pad:
-            mode = p.get("mode", "constant")
-            options = {"constant_values": p.get("value", 0.)} if mode == "constant" else {}
-            return np.pad(x, p["pads"], mode, **options)
+            return interp._pad(x, p, tuple, out_dtype=out[0].dtype)
         if op == CoreOp.Concat:
             return np.concatenate(args, axis=axis)
         if op == CoreOp.Split:
             return tuple(np.split(x, np.cumsum([t.shape[axis] for t in out])[:-1], axis=axis))
         if op == CoreOp.Iota:
-            return np.arange(shape[0], dtype=out[0].dtype) * p.get("step", 1) + p.get("start", 0)
+            def trap(code, lane, bad):
+                raise CoreTrapError(code, index, lane, bad)
+            return interp._iota(shape, axis, interp.resolve(p.get("start", 0), {}, None),
+                                interp.resolve(p.get("step", 1), {}, None),
+                                p.get("dtype", out[0].dtype), trap)
         if op == CoreOp.Const:
-            return interp.cast_with_rounding(np.broadcast_to(p["value"], shape), out[0].dtype)
+            return interp._constant(shape, p["value"], p.get("dtype", out[0].dtype))
         if op == CoreOp.Cast:
             return interp.cast_with_rounding(x, out[0].dtype)
         if op == CoreOp.QuantDequant:

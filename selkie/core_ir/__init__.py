@@ -15,10 +15,15 @@ from .ir import (
     SyncMemAnnotation, EffectToken, Effect, StateSlotDesc, CoreTensor, CoreMeta, Guard,
     BoundaryABI, CoreNode, make_params, param_dict, VisitTemplate, VisitInstance,
     VisitTemplateTable, CoreGraph, is_rounding_fence, can_reorder_across, can_reassociate,
-    graph_to_canonical_obj, graph_digest,
+    graph_to_canonical_obj, graph_from_canonical_obj, graph_digest,
 )
 from .verify import (
     VerificationReport, verify_graph, verify_no_reorder,
+)
+from .aot_import import (
+    AotImportError, SELKIE_IR_SCHEMA, SELKIE_IR_MAGIC, WIRE_IR_SCHEMA, SelkieIRArtifact,
+    save_selkie_ir, load_selkie_ir, load_selkie_ir_artifact, import_wire_ir, import_wire_ir_file,
+    export_hf_via_subprocess,
 )
 from .executable_refinement import (
     ExecutionPolicy, BoundaryContract, FusionGroup, ArenaBuffer, RefinedStage, RefinedExecPlan,
@@ -39,6 +44,9 @@ from .vjp_core import (
 )
 
 __all__ = (
+    "AotImportError", "SELKIE_IR_SCHEMA", "SELKIE_IR_MAGIC", "WIRE_IR_SCHEMA", "SelkieIRArtifact",
+    "save_selkie_ir", "load_selkie_ir", "load_selkie_ir_artifact", "import_wire_ir", "import_wire_ir_file",
+    "export_hf_via_subprocess",
     "OrderPolicy", "VerificationError", "require", "D", "SymExpr", "SymConst", "SymVar",
     "SymSum", "Binary", "Add", "Sub", "Mul", "FloorDiv", "CeilDiv", "Min", "Max",
     "SymAssumptions", "dim", "sym_add", "sym_sub", "sym_mul", "sym_floordiv", "sym_ceildiv",
@@ -50,7 +58,7 @@ __all__ = (
     "SyncScope", "SyncMemAnnotation", "EffectToken", "Effect", "StateSlotDesc", "CoreTensor",
     "CoreMeta", "Guard", "BoundaryABI", "CoreNode", "make_params", "param_dict",
     "VisitTemplate", "VisitInstance", "VisitTemplateTable", "CoreGraph", "is_rounding_fence",
-    "can_reorder_across", "can_reassociate", "graph_to_canonical_obj", "graph_digest",
+    "can_reorder_across", "can_reassociate", "graph_to_canonical_obj", "graph_from_canonical_obj", "graph_digest",
     "VerificationReport", "verify_graph", "verify_no_reorder", "CoreTrapError", "InterpResult",
     "ExecutionPolicy", "BoundaryContract", "FusionGroup", "ArenaBuffer", "RefinedStage",
     "RefinedExecPlan", "RefinementVerificationReport", "compute_refined_plan_digest",

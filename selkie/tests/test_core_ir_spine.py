@@ -39,7 +39,9 @@ def check(actual, expected):
 def run_one(primitive, args, expected, **params):
     args = tuple(np.asarray(x) for x in args)
     inputs = tuple(tensor(i, a.shape, a.dtype.name) for i, a in enumerate(args))
-    outputs = tuple(tensor(i + len(args), np.shape(a), np.asarray(a).dtype.name)
+    # Emulated BF16 casts have a logical dtype distinct from NumPy storage.
+    cast_dtype = params.get("dtype") if primitive is Op.Cast else None
+    outputs = tuple(tensor(i + len(args), np.shape(a), cast_dtype or np.asarray(a).dtype.name)
                     for i, a in enumerate(expected))
     graph = single(primitive, inputs, outputs, **params)
     result = ir.run_graph(graph, args)
@@ -567,7 +569,8 @@ def test_order_fences():
     for fence in (cast, quant, node(Op.Reduce, (0,), (2,), op="sum"),
                   node(Op.Reduce, (0,), (2,), op="sum", meta=ir.CoreMeta(order_policy=OrderPolicy.EXACT))):
         assert not ir.can_reassociate(fence) and not ir.can_reorder_across(fence, plain)
-        graph = ir.CoreGraph((tensor(0), tensor(1), tensor(2)), (0,), (plain, fence), (1, 2))
+        result = tensor(2, dtype="bf16") if fence is cast else tensor(2)
+        graph = ir.CoreGraph((tensor(0), tensor(1), result), (0,), (plain, fence), (1, 2))
         for changed in ((fence, plain), (plain,)):
             with pytest.raises(VerificationError):
                 ir.verify_no_reorder(graph, replace(graph, nodes=changed))
