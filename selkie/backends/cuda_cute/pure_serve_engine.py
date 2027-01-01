@@ -1017,7 +1017,8 @@ class Episode:
                  prompt_len: int, vocab: int, *, fast_path=None, awq_mode=None, kv_splits=1,
                  batch_size=1, kernel_profile=None, moe_b4_mode="mma",
                  attn_splits_override: dict[int, int] | None = None,
-                 prefix_workspace: dict[str, int] | None = None, prefix_runtime=None):
+                 prefix_workspace: dict[str, int] | None = None, prefix_runtime=None,
+                 wave50_fusion: bool = False):
         self.prefix_runtime = prefix_runtime
         if kv_splits not in (1, 2, 4):
             raise ValueError("expected 1, 2 or 4 KV splits")
@@ -1045,6 +1046,11 @@ class Episode:
         self._host_wiped = False
         self._host_busy = False
         self.batch_size = batch_size
+        self.wave50_fusion = bool(wave50_fusion)
+        self.wave50_plan = None
+        if self.wave50_fusion:
+            from . import pure_wave50
+            self.wave50_plan = pure_wave50.build_episode_plan(driver, cfg, batch_size)
         self.blas_shapes = {}
         self.splits = min(capacity, max(16, min(128, _ceil(capacity, 64))))
         self.fast_splits = 1 if capacity <= 512 else min(128, _ceil(capacity, 128))
@@ -1368,6 +1374,9 @@ class Episode:
             op("rmsnorm_fast", batch, 256, (x, w[name+".weight"], y), (d, c.eps))
 
         def project(kind, prefix, names, src, dst, n, k):
+            if self.wave50_plan and self.wave50_plan.try_project(
+                    self.driver, w, kind, prefix, names, src, dst, batch, n, k):
+                return
             if batch > 1 and not c.group_size and self.driver.blas:
                 for name in names:
                     residual = kind == "residual"
