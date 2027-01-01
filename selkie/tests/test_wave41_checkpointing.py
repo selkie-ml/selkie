@@ -68,8 +68,12 @@ def test_router_ties_survive_every_policy():
 
 def test_trunk_replay_pins_routing_and_recurrent_state():
     graph = _routed(8)
-    # The transient input and the root restart do not fit together.
-    assert not cp.solve_remat(graph, TARGET, act_budget_bytes=_floor(graph) - 1).revolve_actions
+    # Top-2 reconstruction removes one 131,072-byte pair from the active turn.
+    assert _floor(graph) == 1_993_728
+    one = cp.solve_remat(graph, TARGET, act_budget_bytes=1_946_112)
+    assert one.peak_act_bytes == 1_946_112 and dict(one.segments)["revolve_slots"] == 1
+    assert dict(one.segments)["fits"]
+    assert not dict(cp.solve_remat(graph, TARGET, act_budget_bytes=1_946_111).segments)["fits"]
     graph = _routed(12)
     plan = cp.solve_remat(graph, TARGET, act_budget_bytes=_floor(graph) - 1)
     assert plan.revolve_actions
