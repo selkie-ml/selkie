@@ -169,10 +169,19 @@ class Layout:
                 lo += min(0, delta)
                 hi += max(0, delta)
             if lo < 0 or hi >= radix:
-                # Carries at different boundaries can cancel in a sparse
-                # outer map. Resolve small ambiguous domains exactly.
-                if inner.size > 4096 or any(result._index(i) != outer._index(inner._index(i))
-                                            for i in range(inner.size)):
+                # Advancing by one full suffix changes only the leading
+                # digit. Prove each mode's drift over its period, then
+                # compare actual addresses on the residual carry cells.
+                suffix = prod(outer.shape.dims[1:])
+                cells = []
+                for (n, s), step in zip(modes, steps):
+                    period = suffix // gcd(s, suffix)
+                    if n > period and period * step != s * period // suffix * outer.stride.steps[0]:
+                        raise ValueError("non-affine composition")
+                    cells.append(min(n, period))
+                if prod(cells) > 4096 or any(
+                        result.crd2idx(c) != outer._index(inner.crd2idx(c))
+                        for c in product(*map(range, cells))):
                     raise ValueError("non-affine composition")
                 break
         return result
@@ -511,8 +520,7 @@ def disjoint_bit_ranges(a: Layout, b: Layout) -> bool:
     """Prove non-overlap in one period of a repeated strided record.
 
     Strides divisible by the period vanish modulo that period. Bound all
-    remaining modes by their span. This handles nested tiles and half2 fields
-    without enumerating the weight matrix.
+    remaining modes by their span, then by occupied modular intervals.
     """
     def span(layout, period):
         bits = layout.unit_bits
@@ -521,11 +529,44 @@ def disjoint_bit_ranges(a: Layout, b: Layout) -> bool:
                                  zip(layout.shape.dims, layout.stride.steps) if s * bits % period)
         return start, end
 
+    def intervals(layout, period):
+        width = layout.unit_bits
+        if width >= period:
+            return ()
+        starts = {layout.offset * width % period}
+        for n, s in zip(layout.shape.dims, layout.stride.steps):
+            step = s * width % period
+            count = min(n, period // gcd(step, period))
+            if count > 1:
+                if count * len(starts) > 4096:
+                    return ()
+                starts = {(r + k * step) % period for r in starts for k in range(count)}
+        pieces = [(r, min(r + width, period)) for r in starts]
+        if max(starts) + width > period:
+            pieces.append((0, max(starts) + width - period))
+        return sorted(pieces)
+
     periods = {s * layout.unit_bits for layout in (a, b) for s in layout.stride.steps if s}
+    if periods:
+        periods.add(gcd(*periods))
     periods.add(max((layout.max_index + 1) * layout.unit_bits for layout in (a, b)))
     for period in periods:
         x, y = span(a, period), span(b, period)
         if max(x[1], y[1]) <= period and (x[1] <= y[0] or y[1] <= x[0]):
+            return True
+    for period in sorted(periods):
+        left, right = intervals(a, period), intervals(b, period)
+        if not left or not right:
+            continue
+        i = j = 0
+        while i < len(left) and j < len(right):
+            if left[i][1] <= right[j][0]:
+                i += 1
+            elif right[j][1] <= left[i][0]:
+                j += 1
+            else:
+                break
+        else:
             return True
     return False
 
@@ -533,13 +574,15 @@ def disjoint_bit_ranges(a: Layout, b: Layout) -> bool:
 def _disjoint_fields(a: PlaneLayout, b: PlaneLayout) -> bool:
     # Both fields have the same width and all addresses are width-aligned.
     x, y = a.view.base_layout, b.view.base_layout
-    if x.size <= 4096:
-        occupied = {a.bit_offset(i) for i in range(x.size)}
-        return all(b.bit_offset(i) not in occupied for i in range(y.size))
     if x.max_index < y.offset or y.max_index < x.offset:
         return True
     # A common XOR is bijective and preserves disjointness.
-    return a.view.swizzle == b.view.swizzle and disjoint_bit_ranges(x, y)
+    if a.view.swizzle == b.view.swizzle and disjoint_bit_ranges(x, y):
+        return True
+    if max(x.size, y.size) <= 4096:
+        occupied = {a.bit_offset(i) for i in range(x.size)}
+        return all(b.bit_offset(i) not in occupied for i in range(y.size))
+    return False
 
 
 @dataclass(frozen=True, slots=True)
