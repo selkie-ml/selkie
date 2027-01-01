@@ -46,10 +46,14 @@ class CompactDfa:
         return cls(DfaGreedyPlan(*tables, vocab_size, **options))
 
     def _row(self, state: int) -> np.ndarray:
-        if not 0 <= state < self.plan.states:
-            raise ValueError("Invalid grammar state")
-        first, end = self.plan.offsets[state:state + 2]
+        first, end = self.plan.row_bounds(state)
         return self.plan.edges[first:end]
+
+    def probe_risk(self, state: int) -> int:
+        return self.plan.probe_risk(state)
+
+    def forced_token(self, state: int) -> int | None:
+        return self.plan.forced_token(state)
 
     def advance(self, state: int, token: int) -> int:
         row = self._row(state)

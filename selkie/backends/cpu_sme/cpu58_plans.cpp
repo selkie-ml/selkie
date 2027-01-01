@@ -65,7 +65,7 @@ int describe(const CpuCall* c, PlanHeader58& h) noexcept {
         inputs = 3;
         outputs = 2;
         break;
-    case C58_DFA_GREEDY: inputs = 4; break;
+    case C58_DFA_GREEDY: inputs = (c->nin == 5 ? 5 : 4); break;
     case C58_BF16_DICT: flags |= C58_ALLOW_DICT; inputs = 2; break;
     default: return C58_EINVAL;
     }
@@ -271,8 +271,9 @@ extern "C" int32_t cpu58_c_run(const CpuHost* host, void* p, uint64_t n,
     if (next.op != h.op || next.plan_bytes != h.plan_bytes) return reject(C58_EINVAL, true);
     if (h.op != C58_MASKED_LINEAR) {
         if (h.op == C58_DFA_GREEDY) next.p[2] = h.p[2]; // runtime state
-        if (next.flags != h.flags || next.dtype != h.dtype || next.edges != h.edges ||
-            next.panel_count != h.panel_count || next.raw_total_bytes != h.raw_total_bytes ||
+        if (next.nin != h.nin || next.flags != h.flags || next.dtype != h.dtype ||
+            next.edges != h.edges || next.panel_count != h.panel_count ||
+            next.raw_total_bytes != h.raw_total_bytes ||
             !std::equal(next.p, next.p + 5, h.p)) return C58_EINVAL;
     }
     if (int rc = storage(work, bytes, next.work_bytes)) return reject(rc, true);
