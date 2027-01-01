@@ -115,7 +115,7 @@ def recommended_decode_config(batch: int, *, kv_dtype: str = "e5m2", group_size:
     if not parity_ok or type(group_size) is not int or group_size not in (64, 128):
         return DecodeConfig(recommended_dense_q4_mode(1, layout=layout), "xla_folded_pmask",
                             64, kv_dtype, 512, None)
-    return DecodeConfig(mode, "v6e_split_kv_decode", group_size, kv_dtype, 512, None)
+    return DecodeConfig(mode, "xla_folded_pmask", group_size, kv_dtype, 512, None)
 
 
 class DecodeWeights(NamedTuple):
@@ -340,7 +340,8 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                 fuse_post_qkv=False, dma_slots=2, interleaved_rope=False,
                 symmetric_zero_bias: bool = False, vmem_resident: bool = False,
                 fuse_o_residual_norm: bool = False, group_size: int = 64, num_splits: int | None = None,
-                two_stage_moe: bool = False, moe_workers: int = 4):
+                two_stage_moe: bool = False, moe_workers: int = 4,
+                expert_dma_slots: int | None = None):
     """Build a stack over layer-major banks, with one carried [L,2,B,KV,S,D] cache.
 
     The optional trace returns per-layer residuals and selected expert IDs for
@@ -372,7 +373,8 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
         raise ValueError("fuse_post_qkv must be False, True, split or inplace")
     fuse_mode = "split" if fuse_post_qkv is True else fuse_post_qkv
     # Pass 11's four-slot dense stream used two slots for its expert banks.
-    expert_slots = 2 if dma_slots == 4 and not vmem_resident else dma_slots
+    expert_slots = (expert_dma_slots if expert_dma_slots is not None else
+                    (2 if dma_slots == 4 and not (vmem_resident or two_stage_moe) else dma_slots))
 
     def decode(x, weights, pos, scales, cache, *, first_layer=0):
         # For contexts larger than HBM, the caller may stage consecutive

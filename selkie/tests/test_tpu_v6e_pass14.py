@@ -104,7 +104,7 @@ def test_split_export(spec, length, b, splits):
 def test_config_and_guards():
     for b in BATCHES:
         cfg = dec.recommended_decode_config(b)
-        assert cfg == (BYTE if b <= 16 else WIDE, SPLIT, 128, "e5m2", 512, None)
+        assert cfg == (BYTE if b <= 16 else WIDE, "xla_folded_pmask", 128, "e5m2", 512, None)
         for opts in [dict(parity_ok=False), dict(group_size=32)]:
             assert dec.recommended_decode_config(b, **opts) == (BYTE, "xla_folded_pmask", 64, "e5m2", 512, None)
     assert dec.recommended_decode_config(64, layout="bf16_pair", parity_ok=False).mode == FACT

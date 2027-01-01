@@ -1032,7 +1032,14 @@ def _q4_panel_dot(lhs, buf, slot, width, acc, mode, k_chunk, dummy=None, *, symm
         # N, so retain per-group dots. Two independent accumulation chains
         # allow scheduling the next dot alongside the previous affine.
         if not symmetric_zero_bias and not int_factored:
-            sums = jnp.sum(lhs.reshape(lhs.shape[0], groups, group_size), axis=-1, dtype=jnp.float32)
+            if group_size == 64 and groups % 2 == 0:
+                wide_lhs = lhs.astype(jnp.float32).reshape(lhs.shape[0], groups // 2, 128)
+                lo_mask = (jnp.arange(128) < 64)[None, None, :]
+                lo_sum = jnp.sum(jnp.where(lo_mask, wide_lhs, 0.), axis=-1)
+                hi_sum = jnp.sum(jnp.where(lo_mask, 0., wide_lhs), axis=-1)
+                sums = jnp.stack((lo_sum, hi_sum), axis=-1).reshape(lhs.shape[0], groups)
+            else:
+                sums = jnp.sum(lhs.reshape(lhs.shape[0], groups, group_size), axis=-1, dtype=jnp.float32)
         scales, biases = meta
         if mode in _BYTE_EPI:
             scales = scales.astype(jnp.bfloat16)
@@ -1202,6 +1209,10 @@ def _coarse_swiglu(x, gu_buf, dn_buf, slot, bn, mode, k_chunk, symmetric_zero_bi
     return project(hidden, dn_buf, x.shape[1])
 
 
+def _ring_slot(i, dma_slots: int):
+    return i & (dma_slots - 1) if dma_slots in (2, 4) else lax.rem(i, jnp.int32(dma_slots))
+
+
 def _project_fused_multitile_tpu(x, routes, weights, interpret, q4_decode, k_chunk, *, dma_only=False,
                                  dma_slots: int = 2, symmetric_zero_bias: bool = False):
     """Stream full gate and up tiles, then contract [8,F] directly with down.
@@ -1258,7 +1269,7 @@ def _project_fused_multitile_tpu(x, routes, weights, interpret, q4_decode, k_chu
         stagger = q4_decode.endswith("_pipelined") and not q4_decode.endswith("_pair_pipelined")
 
         def slot(c):
-            return c & 1 if dma_slots == 2 else lax.rem(c, jnp.int32(3))
+            return _ring_slot(c, dma_slots)
 
         def inputs(c, include_down=True):
             s = slot(c)
@@ -1997,7 +2008,7 @@ def _project_coarse_vmem_resident_tpu(x, safe, probabilities, weights, interpret
         zero = jnp.int32(0)
 
         def slot(i):
-            return i & 1 if dma_slots == 2 else lax.rem(i, jnp.int32(3))
+            return _ring_slot(i, dma_slots)
 
         def copies(i):
             s, e = slot(i), ids[i]
@@ -2113,7 +2124,7 @@ def _project_two_stage_moe(x, safe, probabilities, weights, interpret, q4_decode
         size = lax.div(count[0] + workers-1-worker, jnp.int32(workers))
 
         def slot(i):
-            return i & 1 if dma_slots == 2 else lax.rem(i, jnp.int32(3))
+            return _ring_slot(i, dma_slots)
 
         def copies(i):
             s, e = slot(i), ids[worker + i*workers]
@@ -2166,7 +2177,8 @@ def _project_two_stage_moe(x, safe, probabilities, weights, interpret, q4_decode
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",),
                                              vmem_limit_bytes=(16 if weights.arch == "v5e" else 32) << 20),
     )(total, owners + offset, starts, ends, tokens, probs, src, gu, dn)
-    result = partial.reshape(workers, m+1, width)[:, :m, :d].sum(axis=0)
+    reshaped = partial.reshape(workers, m+1, width)[:, :m, :d]
+    result = reshaped[0] if workers == 1 else reshaped.sum(axis=0)
     return jnp.where(jnp.isfinite(x).all(axis=1, keepdims=True), result, jnp.nan)
 
 
@@ -2190,8 +2202,9 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
     full = weights.dn_shape is not None
     bn, bk = weights.tile_n, weights.tile_k
     split = weights.q4_layout != "legacy"
-    if type(dma_slots) is not int or dma_slots not in (2, 3) or dma_slots == 3 and not weights.coarse_panels:
-        raise ValueError("dma_slots must be 2 or, for coarse panels, 3")
+    allowed_slots = (2, 3) if vmem_resident else ((2, 3, 4, 5, 6) if weights.coarse_panels else (2,))
+    if type(dma_slots) is not int or dma_slots not in allowed_slots:
+        raise ValueError("dma_slots must be 2 or, for coarse panels, 3..6 (2 or 3 for vmem_resident)")
     if vmem_resident and (not weights.coarse_panels or x.shape[0] > 64):
         raise ValueError("vmem_resident requires coarse panels and at most 64 tokens")
     if split:
