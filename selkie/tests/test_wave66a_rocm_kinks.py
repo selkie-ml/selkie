@@ -827,7 +827,7 @@ def test_real_model_wave66a_session_wiring():
         mat = lambda n, k: real.Matrix(128, 256, n, k)
         layer = dict(
             pre=16, post=16, qw=16 if c.qk_norm else None, kw=16 if c.qk_norm else None,
-            q=mat(c.d, c.d), k=mat(kv, c.d), v=mat(kv, c.d), o=mat(c.d, c.d),
+            q=mat(c.heads * c.hd, c.d), k=mat(kv, c.d), v=mat(kv, c.d), o=mat(c.d, c.heads * c.hd),
             gate=mat(c.f, c.d), up=mat(c.f, c.d), down=mat(c.d, c.f),
         )
         if c.experts:
@@ -854,12 +854,21 @@ def test_real_model_wave66a_session_wiring():
     for batch in (1, 4, 16, 64):
         driver, alloc, calls, spans = make_driver()
         sess = real.Session(driver, alloc, moe_w, batch, 1024, capacity=2048)
-        assert sess.q4_partial is None
+        if batch in (1, 4):
+            assert sess.q4_partial is None
+        else:
+            assert sess.q4_partial is not None
+            assert spans[sess.q4_partial] == 4 * 8 * batch * moe_w.shape.d
         assert sess.moe_work_bytes == real.moe_group_workspace_bytes(batch * 1024 * 8, 128)
         assert spans[sess.moe_work] == sess.moe_work_bytes
         for prefill in (True, False):
             calls.clear()
             sess.forward(prefill)
+            split = [(p[0], p[6], d[:3]) for op, p, d, *_ in calls if op == "q4_g64_mfma_split"]
+            if not prefill and batch in (16, 64):
+                assert split == [(sess.attn, sess.q4_partial, [batch, 2048, 4096])]
+            else:
+                assert not split
             [moe_call] = [c for c in calls if c[0].startswith("moe_bf16_")]
             if prefill or batch >= 16:
                 assert moe_call[0] == "moe_bf16_grouped"

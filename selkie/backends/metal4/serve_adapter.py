@@ -131,7 +131,7 @@ def _qwen4_weights(loaded, ext, codec, *, use_mtp=True):
     from selkie.serve.hf_loader import _qwen4_key
     from . import qwen4_plan as plan
 
-    validate_checkpoint(loaded.raw_config, (), loaded.source_format, codec)
+    validate_checkpoint(loaded.raw_config, (), loaded.source_format, codec, use_mtp=use_mtp)
     config, kinds, ple = plan._weight_config(loaded.hf_config.to_dict(), codec, None, ...)
     shapes, _ = plan._source_shapes(config, kinds, ple)
     keys = {_qwen4_key(name, kinds): name for name in shapes}
@@ -449,7 +449,7 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
             weights = load_qwen4_native_weights(directory, ext=ext, codec=codec, use_mtp=use_mtp)
         elif loaded is None:
             with load_hf_model(directory, backend="metal4", quant=codec, max_model_len=max_model_len,
-                               tokenizer=tokenizer, strict_backend=False) as checkpoint:
+                               tokenizer=tokenizer, strict_backend=False, use_mtp=use_mtp) as checkpoint:
                 weights = _qwen4_weights(checkpoint, ext, codec, use_mtp=use_mtp)
         else:
             weights = _qwen4_weights(loaded, ext, codec, use_mtp=use_mtp)

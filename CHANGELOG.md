@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.4.1] - 2027-01-02
+
+### Native Windows support
+
+- Added a shared platform layer (`selkie/_platform.py`) and made `LearnStore`, `ArtifactCache` and weight streaming safe on NTFS.
+- LLVM `clang++` builds `selkie_rt` and the `cpu_sme` AVX-512 and AMX kernels against the Universal C Runtime (UCRT). Verified on Windows Server 2022 with Intel Sapphire Rapids.
+- The CUDA loader handles Win64 LLP64 types and resolves `nvcuda.dll`, `nvrtc64` and `cublasLt64`.
+
+### Qwen4-35B-A3B on Apple Silicon
+
+- Metal 4 serves 4-bit `q4_g64` weights with exact BF16 Per-Layer Embeddings (PLE). On M5 Ultra, native parallel loading and packing took 12.7 s, resident memory was 19.6 GiB and autoregressive decode reached 168–703 tok/s.
+- Multi-Token Prediction (MTP) speculative decoding reached 306.4 tok/s at `B=1` with `linear_k3_short` and zero token differences from greedy decoding. PLE staging and command-buffer changes cut the gap between wall time and GPU time to 0.256 ms.
+
+### Backend and loader fixes
+
+- ROCm now uses split-K Q4 kernels for eligible MoE attention output projections at decode batches of 16–64.
+- The Hugging Face loader and Metal 4 adapter now honor `use_mtp=False` when only the draft model declares checkpoint quantization.
+
 ## [0.4.0] - 2027-01-01
 
 ### Runtime and compiler

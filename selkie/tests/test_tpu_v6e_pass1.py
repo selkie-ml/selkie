@@ -423,6 +423,7 @@ def test_runner_cached_jit_has_no_episode_operands():
     jax = NS(tree=NS(leaves=leaves), jit=jit, Array=type("DeviceArray", (), {}))
     runner = declarations("runtime", "TpuBackendRunner", "_compile_kernel", "_host_indices",
                           jax=jax, emit=emit, HostPleTable=object, load_tpu_v1=load_tpu_v1,
+                          _require_platform=lambda: None,
                           TpuEpisodeWiper=lambda: NS(quarantined=False, own=owned.extend),
                           contextmanager=contextmanager, lru_cache=lru_cache,
                           lower_to_tpu_mlir=lambda fn, *avals, **kw: kw)

@@ -536,7 +536,7 @@ class Session:
                 self.m4_splits = int(override)
             if self.m4_splits and self.m4_splits > 1 and c.d <= 4096:
                 self.q4_partial = alloc(4 * self.m4_splits * batch * c.d)
-        if weights.variant == 2 and weights.q4 and 16 <= batch <= 64 and not c.experts:
+        if weights.variant == 2 and weights.q4 and 16 <= batch <= 64:
             if q4_decode_unsplit_blocks(batch, c.d) < MI300X_CUS:
                 self.q4_partial = alloc(4 * 8 * batch * c.d)
         self.rope_cos = self.rope_sin = None

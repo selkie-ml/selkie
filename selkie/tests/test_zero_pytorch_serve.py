@@ -239,8 +239,13 @@ def test_graph_driver_abi(symbol):
         assert graph.value == 0x123456789
         driver.replay(graph)
     assert calls == ["record"] and [c[0] for c in lib.mock_calls] == names
-    _, source, flags = getattr(lib, symbol).call_args.args
-    assert source.value == graph.value and flags.value == 0
+    args = getattr(lib, symbol).call_args.args
+    if symbol == "cuGraphInstantiateWithFlags":
+        _, source, flags = args
+        assert source.value == graph.value and flags.value == 0
+    else:
+        _, source, err_node, log_buf, buf_size = args
+        assert source.value == graph.value and err_node is None and log_buf is None and buf_size == 0
 
 
 def test_sharded_llama_and_casts(tmp_path):

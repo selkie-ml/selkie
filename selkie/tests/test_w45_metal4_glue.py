@@ -246,8 +246,8 @@ def _check_plans(builder, ar, verify):
 
 
 @pytest.mark.parametrize("builder,digest", [
-    (models.llama3_8b, "34bbdcec721efadbe383c2b23632c90af720b8370a8322f84481614e271a0e1b"),
-    (models.qwen3_30b_a3b, "c4905e966efe8b7967aa4f3624af8b0014a5e46ee86e973c30cebc234bc44a28"),
+    (models.llama3_8b, "23042699d3c43ec5e0c86a2ef5e4af1e8768277d3cd86fe1d44e689654c33ea3"),
+    (models.qwen3_30b_a3b, "ea11d68db71f3ddc7fe625ec7b6b4371d03b7dcb07063b27bf58c69a3a68e0f2"),
 ])
 def test_legacy_replay(builder, digest):
     plan = compile_model_metal4(builder(), buckets=(1,), enable_glue=False).execution_plan

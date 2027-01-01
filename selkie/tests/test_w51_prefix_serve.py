@@ -82,7 +82,7 @@ class Driver:
     def copy(self, dst, src, size, stream):
         assert not self.capturing and stream == self.stream
         self.events.append(("copy", dst.value, src.value, size.value))
-        ct.memmove(dst, src, size.value)
+        ct.memmove(dst.value, src.value, size.value)
         return 0
 
     def upload(self, *args):

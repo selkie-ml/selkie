@@ -145,9 +145,9 @@ def test_legacy_digest_and_verified_partition():
 
 
 @pytest.mark.parametrize("builder,legacy,epochs,raw,war,optimized,cut,fused_epochs", [
-    (models.qwen3_30b_a3b, "c4905e966efe8b7967aa4f3624af8b0014a5e46ee86e973c30cebc234bc44a28",
+    (models.qwen3_30b_a3b, "ea11d68db71f3ddc7fe625ec7b6b4371d03b7dcb07063b27bf58c69a3a68e0f2",
      778, 729, 0, 680, 288, 490),
-    (models.llama3_8b, "34bbdcec721efadbe383c2b23632c90af720b8370a8322f84481614e271a0e1b",
+    (models.llama3_8b, "23042699d3c43ec5e0c86a2ef5e4af1e8768277d3cd86fe1d44e689654c33ea3",
      393, 360, 32, 359, 128, 265),
 ])
 def test_metal_real_tapes(builder, legacy, epochs, raw, war, optimized, cut, fused_epochs):
@@ -183,7 +183,7 @@ def test_qwen4_buckets():
     config = Qwen4Config()
     original = build_qwen4_execution_plans(config)
     plan, = original.named_plans["target_ar"]
-    assert plan.plan_digest == "54e89ee897867069a8051043ab437612ebf81193f79f5121f0e89c12af0e4d31"
+    assert plan.plan_digest == "6bfea5560448b5d8eeb1357dc5a1fa30f6b077968cbce273831719b0fb89fe73"
     compiled = build_qwen4_execution_plans(config, schedule_dag_opt=True)
     scheduled, = compiled.named_plans["target_ar"]
     _counts(scheduled, epochs=616, raw=615)

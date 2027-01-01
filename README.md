@@ -12,7 +12,12 @@
 
 **Plan training and verify kernels.** Compare memory use, checkpointing and sharding across hardware targets. Check generated kernels against numerical references and extend the compiler with custom models and operations.
 
-### New in [v0.4.0](CHANGELOG.md#040)
+### New in [v0.4.1](CHANGELOG.md#041)
+
+- **Native Windows support.** NTFS-safe caching and weight streaming, AVX-512 and AMX builds, and native CUDA DLL loading. The CPU runtime was verified on Windows Server 2022 with Intel Sapphire Rapids.
+- **Qwen4-35B-A3B on Apple Silicon.** Metal 4 combines 4-bit `q4_g64` weights with exact BF16 Per-Layer Embeddings (PLE). Multi-Token Prediction (MTP) reached 306.4 tok/s at `B=1` on M5 Ultra and matched greedy decoding token for token.
+
+### Runtime and benchmarks
 
 - **No PyTorch or MLX runtime dependency.** CoreIR compiles an 80-layer graph in 0.74–0.92 ms and loads a precompiled `.selkie_ir` artifact in 0.42 ms.
 - **Model support.** CoreIR and portable Multi-CPU execution cover 18 Hugging Face families and 16 quantization formats. Fast native GPU serving covers Llama, Qwen2, Qwen3, Qwen3-MoE and Qwen4-35B-A3B (PLE).

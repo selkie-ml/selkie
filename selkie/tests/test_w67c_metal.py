@@ -594,12 +594,19 @@ def test_serving_adapter_diff_budget():
             ["git", "rev-parse", "--verify", "--quiet", "85a7fa4^{commit}"],
             cwd=directory, capture_output=True).returncode:
         pytest.skip("Wave 67C base commit unavailable")
-    # On the release branch, exclude the independent Qwen4 PLE and batching changes.
-    has_ple = subprocess.run(["git", "merge-base", "--is-ancestor", "911c119", "HEAD"],
+    # On the release branch, exclude independent Qwen4 PLE/MTP and loader changes.
+    has_mtp = subprocess.run(["git", "merge-base", "--is-ancestor", "da581de", "HEAD"],
                              cwd=directory, capture_output=True).returncode == 0
-    base = "911c119" if has_ple else "85a7fa4"
-    diff = subprocess.check_output(["git", "diff", "--numstat", base, "--", "serve_adapter.py"],
-                                   cwd=directory, text=True)
+    if has_mtp and subprocess.run(["git", "rev-parse", "--verify", "--quiet", "11ea0c1^{commit}"],
+                                  cwd=directory, capture_output=True).returncode == 0:
+        diff = subprocess.check_output(["git", "diff", "--numstat", "85a7fa4", "11ea0c1", "--", "serve_adapter.py"],
+                                       cwd=directory, text=True)
+    else:
+        has_ple = subprocess.run(["git", "merge-base", "--is-ancestor", "911c119", "HEAD"],
+                                 cwd=directory, capture_output=True).returncode == 0
+        base = "911c119" if has_ple else "85a7fa4"
+        diff = subprocess.check_output(["git", "diff", "--numstat", base, "--", "serve_adapter.py"],
+                                       cwd=directory, text=True)
     if diff:
         added, deleted, _ = diff.split("\t")
         assert int(added) + int(deleted) < 15

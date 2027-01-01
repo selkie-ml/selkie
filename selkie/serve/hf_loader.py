@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from importlib import import_module
+from inspect import signature
 import json
 from pathlib import Path
 import re
@@ -326,14 +327,23 @@ def require_full_attention(text):
         raise ValueError("Expected full RoPE (partial_rotary_factor=1.0)")
 
 
-def _checkpoint_verdict(adapter, family, quant, source, raw, names):
+def _checkpoint_call(check, *args, use_mtp):
+    """Keep the four-argument adapter API for backends without MTP options."""
+    try:
+        signature(check).bind(*args, use_mtp=use_mtp)
+    except (TypeError, ValueError):
+        return check(*args)
+    return check(*args, use_mtp=use_mtp)
+
+
+def _checkpoint_verdict(adapter, family, quant, source, raw, names, *, use_mtp=True):
     verdict = adapter.supports_hf_family(family, source)
     if verdict and source != quant:
         runtime = getattr(adapter, "supports_runtime_quant", adapter.supports_hf_family)
         verdict = runtime(family, quant)
     if verdict and hasattr(adapter, "validate_checkpoint"):
         try:
-            adapter.validate_checkpoint(raw, names, source, quant)
+            _checkpoint_call(adapter.validate_checkpoint, raw, names, source, quant, use_mtp=use_mtp)
         except (ValueError, KeyError, TypeError) as exc:
             return BackendCapability(False, verdict.backend, family, quant, str(exc),
                                      "Use a compatible checkpoint or cpu_sme.", ("checkpoint layout",))
@@ -350,7 +360,8 @@ def adapter_options(loaded, backend, overrides):
     options["quant"] = normalize_quant(options["quant"])
     adapter = resolve_backend_adapter(backend)
     verdict = _checkpoint_verdict(adapter, loaded.family, options["quant"], loaded.source_format,
-                                  loaded.raw_config, loaded.bundle.list_logical_tensors())
+                                  loaded.raw_config, loaded.bundle.list_logical_tensors(),
+                                  use_mtp=options.get("use_mtp", True))
     if loaded.family == "qwen4_35b_a3b":
         check_qwen4_ple(loaded.raw_config, verdict.backend, options["quant"],
                         names=loaded.bundle.list_logical_tensors(), source=loaded.source_format,
@@ -361,14 +372,14 @@ def adapter_options(loaded, backend, overrides):
     return options
 
 
-def _select(backend, family, quant, source, strict, directory, raw, names):
+def _select(backend, family, quant, source, strict, directory, raw, names, *, use_mtp=True):
     candidates = _BACKENDS if backend == "auto" else (backend,)
     for key in candidates:
         adapter = resolve_backend_adapter(key)
         codec = quant
         if codec == "auto":
             codec = adapter.default_quant(family, source) if hasattr(adapter, "default_quant") else source
-        verdict = _checkpoint_verdict(adapter, family, codec, source, raw, names)
+        verdict = _checkpoint_verdict(adapter, family, codec, source, raw, names, use_mtp=use_mtp)
         if not verdict:
             if backend != "auto" or key == "cpu_sme":
                 verdict.require()
@@ -376,7 +387,7 @@ def _select(backend, family, quant, source, strict, directory, raw, names):
         if backend != "auto" and not strict:
             return key, adapter, codec
         if backend == "auto" and hasattr(adapter, "accepts_checkpoint"):
-            if not adapter.accepts_checkpoint(directory, raw, source, codec):
+            if not _checkpoint_call(adapter.accepts_checkpoint, directory, raw, source, codec, use_mtp=use_mtp):
                 continue
         if adapter.available():
             return key, adapter, codec
@@ -749,7 +760,7 @@ def load_hf_model(model_dir: str | Path, backend: str = "auto", dtype: str = "au
     if dtype not in _DENSE:
         raise ValueError(f"Unsupported dtype {dtype!r}")
     backend, adapter, quant = _select(backend, family, quant, source, strict_backend, directory, raw,
-                                      bundle.list_logical_tensors())
+                                      bundle.list_logical_tensors(), use_mtp=use_mtp)
     checks = BackendChecks(backend, "HF")
     _check_codec(backend, family, source, quant)
     limit = config.params.get("max_position_embeddings", config.params.get("max_len"))

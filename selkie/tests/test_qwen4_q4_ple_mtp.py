@@ -144,6 +144,19 @@ def test_ple_requires_bf16_source_even_when_runtime_is_q4(tmp_path):
             adapter.create_serve_engine(tmp_path, quant=quant, max_model_len=32)
 
 
+def test_draft_quantization_requires_mtp_opt_out(tmp_path, monkeypatch):
+    raw, _, _ = _indexed(tmp_path)
+    raw["text_config"]["mtp"]["quantization_config"] = {"bits": 4, "group_size": 64}
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    _mock_metal(monkeypatch)
+    with pytest.raises(BackendUnavailableError, match="quantization"):
+        load_hf_model(tmp_path, "auto", use_mtp=True)
+    with load_hf_model(tmp_path, "auto", use_mtp=False) as loaded:
+        assert loaded.backend == "metal4"
+        with closing(adapter.from_hf_bundle(loaded, use_mtp=False)) as engine:
+            assert not engine.has_mtp
+
+
 def test_ple_checks_draft_source_headers(tmp_path, monkeypatch):
     raw, names, _ = _indexed(tmp_path)
     name = "mtp.fc_hidden.weight"

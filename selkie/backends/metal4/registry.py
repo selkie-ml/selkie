@@ -241,7 +241,8 @@ class _CertifiedLayout(_native._Layout):
         # The native shape-only ABI numbers target bindings inside a paired
         # layout. Live standalone leases never allocate the unused draft.
         self.draft = weights is None and not self.mtp and graph.pack_state_slabs
-        self.shortlist_size = min(self.c.vocab, 32768) if self.draft else 0
+        self.valid_vocab_size = self.c.vocab
+        self.shortlist_size = min(self.valid_vocab_size, 32768) if self.draft else 0
         self.fifo_cap = 2048 if self.draft else 0
         self._specs = {w.name: w for p in graph.model.weight_packs for w in p.weights}
         for name in ("rcb", "qwen4_ctrl"):
