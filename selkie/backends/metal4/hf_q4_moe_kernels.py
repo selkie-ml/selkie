@@ -278,33 +278,72 @@ def _grouped_nax(p, gate, k=None):
             .replace("@ACT", _ACT.replace("@UP_VALUE", "up[j]") if gate else ""))
 
 
+_ROUTER_F32 = """
+    uint col=tg.x*4+sg;
+    ulong base=ulong(col)*K;
+    float acc=0.f;
+    for (uint i=lane; i<K/4; i+=32) {
+        uint a=row*(K/4)+i;
+        float4 xv=unpack4(x[a]);
+        float4 wv=float4(words[base+4*i], words[base+4*i+1], words[base+4*i+2], words[base+4*i+3]);
+        acc+=dot(xv,wv);
+    }
+    float v=simd_sum(acc);
+    if (!lane) y[row*N+col]=v;
+"""
+_ROUTER_BF16_F32 = """
+    uint col=tg.x*4+sg;
+    ulong base=ulong(col)*(K/4);
+    float acc=0.f;
+    for (uint i=lane; i<K/4; i+=32) {
+        uint a=row*(K/4)+i;
+        acc+=dot(unpack4(x[a]),unpack4(words[base+i]));
+    }
+    float v=simd_sum(acc);
+    if (!lane) y[row*N+col]=v;
+"""
+
+
 def _projection(p, mlp, kind, producer=None, tm=1):
     router, gate = kind == "router", kind == "gate_up"
     grouped = producer is not None
     h, f = p.c.hidden_size, p.c.moe_intermediate_size
     k, n = (h, 128) if router else (h, f) if gate else (f, h)
-    nax = (router and p.prefill and p.use_nax and h % 64 == 0) or (grouped and tm > 4)
+    if router:
+        if p.c.router_dtype not in ("F32", "BF16"):
+            raise ValueError(
+                f"Q4/quantized MoE router forbidden on Metal 4: router_dtype={p.c.router_dtype!r}"
+            )
+        is_f32 = p.c.router_dtype == "F32"
+        args = [("x", "ushort4", "normalized")]
+        if is_f32:
+            args += [("words", "float", mlp+"gate.weight")]
+        else:
+            args += p.matrix(mlp+"gate", False)
+        args += [("y", "*float", "router_logits")]
+        body = f"    constexpr uint K={k}, N={n};\n"
+        if not is_f32 and p.prefill and p.use_nax and h % 64 == 0:
+            name = "hf_moe_router_nax"
+            if name not in p.kernels:
+                body = p.nax_projection(kind, k, n, False, rows=64)
+            p.emit(name, (n//64, (p.rows+63)//64, 1), 128, args, body, "tg.y*64", tiled=True)
+            return
+        name = "hf_moe_router_f32" if is_f32 else "hf_moe_router_bf16"
+        p.emit(name, (n//4, p.rows, 1), 128, args,
+               body + (_ROUTER_F32 if is_f32 else _ROUTER_BF16_F32), "tg.y")
+        return
+    nax = grouped and tm > 4
     sg = 8 if nax and grouped else 4
     packet = ("uint2" if sg == 8 else "uint4") if nax else "uint"
     key = mlp+"switch_mlp."
-    args = [("x", "ushort4", "normalized" if gate or router else "expert_hidden")]
-    args += p.matrix(mlp+"gate" if router else key+("gate_proj" if gate else "down_proj"), True, packet)
+    args = [("x", "ushort4", "normalized" if gate else "expert_hidden")]
+    args += p.matrix(key+("gate_proj" if gate else "down_proj"), True, packet)
     if gate:
         args += [("up_"+var, dtype, loc) for var, dtype, loc in p.matrix(key+"up_proj", True, packet)]
-    args += [("y", "*float" if router else "*ushort",
-              "router_logits" if router else "expert_hidden" if gate else "expert_out")]
+    args += [("y", "*ushort", "expert_hidden" if gate else "expert_out")]
     body = f"    constexpr uint K={k}, N={n}, TM={tm};\n"
     indirect = None
-    if router:
-        if nax:
-            name = "hf_moe_router_nax"
-            if name not in p.kernels:
-                body = p.nax_projection(kind, k, n, True, rows=64)
-            p.emit(name, (n//64, (p.rows+63)//64, 1), 128, args, body, "tg.y*64", tiled=True)
-            return
-        body += "    uint expert=0, live=1, route[1]={row};"
-        height, row, variant = p.rows, "tg.y", "q4"
-    elif grouped:
+    if grouped:
         args += [("tiles", "uint2", "tile_desc"), ("routes", "uint", "tile_routes")]
         height, row, variant = p.rows*8//tm+128, None, f"grouped_tm{tm}"
         indirect = asdict(IndirectGridRef(p.ids["indirect_grids"], 0 if gate else 12, producer))
@@ -329,7 +368,7 @@ def _projection(p, mlp, kind, producer=None, tm=1):
              .replace("@UP_LOAD", _UP if gate else "")
              .replace("@UP_DOT", "up[j]+=dot(x0,ulo)+dot(x1,uhi);" if gate else "")
              .replace("@ACT", _ACT.replace("@UP_VALUE", "simd_sum(up[j])") if gate else "")
-             .replace("@STORE", "v" if router else "f32_to_bf16(v)"))
+             .replace("@STORE", "f32_to_bf16(v)"))
     p.emit(f"hf_moe_{kind}_{variant}", (n//4, height, 1), 128, args, body, row, indirect=indirect)
 
 

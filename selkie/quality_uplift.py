@@ -10,11 +10,17 @@ import numpy as np
 from .numeric import bf16_fence_np
 from .repack_cache import build_manifest
 from .rope import RoPESpec
-from .weight_bundle import WeightBundle, decode_bf16
+from .weight_bundle import (
+    WeightBundle, decode_bf16, is_moe_router_tensor, validate_moe_router_storage,
+)
 
 
 _TENSORS = {"smooth_s": np.float32, "gamma_fp32": np.float32, "kv_s_paired": np.float16}
 _ALPHA = {"W4A16": .3, "W4A8": .5, "A8_all": .5, "W8A8": .5}
+_MOE_ALPHA = {"W4A16": .0, "W4A8": .5, "A8_all": .5, "W8A8": .5}
+_FP32_STORAGE = frozenset({"f32", "fp32", "float32"})
+_BF16_STORAGE = frozenset({"bf16", "bfloat16"})
+_QUANT_REGIME_TOKENS = ("W4", "W8", "Q4", "Q8", "A8", "FP8", "MXFP4", "NVFP4", "AWQ", "GPTQ", "GGUF")
 _REGIME_BITS = {"W4A16": 4, "W4A8": 4, "W8A8": 8, "A8_all": 8}
 _ALLOWED_OPS = frozenset({
     "none", "smoothquant", "lsq_sym_scale", "paired_smooth", "fwht_b64", "kv_fwht_b64",
@@ -170,9 +176,22 @@ def epilogue_attrs_from_manifest(manifest: TransformManifest, *,
 
 def validate_quality_policy(*, quant_regime: str, transform_op: str | None = None,
                             zero_mode: str | None = None, tier: int = 0,
-                            q5_svd_residual: bool = False) -> None:
+                            q5_svd_residual: bool = False,
+                            tensor_role: str | None = None,
+                            tensor_name: str | None = None,
+                            tensor_shape: tuple[int, ...] | None = None,
+                            storage_dtype: str | None = None,
+                            storage_bits: int | None = None,
+                            allow_bf16_router_weights: bool = False,
+                            router_lsq: bool = False,
+                            router_activation_quant: bool = False,
+                            allow_requant: bool = False) -> None:
     if (type(quant_regime) is not str or not quant_regime or type(tier) is not int or tier < 0
-            or type(q5_svd_residual) is not bool):
+            or type(q5_svd_residual) is not bool
+            or type(allow_bf16_router_weights) is not bool
+            or type(router_lsq) is not bool
+            or type(router_activation_quant) is not bool
+            or type(allow_requant) is not bool):
         raise ValueError("invalid quality policy")
     if transform_op is not None and (type(transform_op) is not str or transform_op not in _ALLOWED_OPS):
         raise ValueError(f"unknown transform_op: {transform_op!r}")
@@ -186,6 +205,56 @@ def validate_quality_policy(*, quant_regime: str, transform_op: str | None = Non
     if ("W4" in regime_upper or "Q4" in regime_upper) and (
             q5_svd_residual or transform_op in ("q5_svd", "q5_sparse")):
         raise ValueError(f"Q5 residual forbidden on {quant_regime}")
+    if router_lsq:
+        raise ValueError("MoE router forbids LSQ quantization")
+    if router_activation_quant:
+        raise ValueError("MoE router forbids activation quantization")
+    is_router = (
+        is_moe_router_tensor(tensor_name or "", shape=tensor_shape, role=tensor_role)
+        if (tensor_name is not None or tensor_role is not None)
+        else False
+    )
+    if is_router:
+        if transform_op == "lsq_sym_scale":
+            raise ValueError("MoE router forbids LSQ quantization")
+        if zero_mode is not None:
+            raise ValueError(f"MoE router forbids zero_mode={zero_mode!r}")
+        if q5_svd_residual or transform_op in ("q5_svd", "q5_sparse"):
+            raise ValueError("MoE router forbids Q5 residual quantization")
+        if storage_bits is not None and (type(storage_bits) is not int or storage_bits <= 0):
+            raise ValueError(f"invalid router storage_bits={storage_bits!r}")
+        if storage_dtype is not None:
+            dt = str(storage_dtype).lower()
+            if dt in _FP32_STORAGE:
+                if storage_bits not in (None, 32):
+                    raise ValueError(f"MoE router FP32 storage conflicts with storage_bits={storage_bits}")
+            elif dt in _BF16_STORAGE:
+                if not allow_bf16_router_weights:
+                    raise ValueError(
+                        "MoE router BF16 storage requires explicit allow_bf16_router_weights=True"
+                    )
+                if storage_bits not in (None, 16):
+                    raise ValueError(f"MoE router BF16 storage conflicts with storage_bits={storage_bits}")
+            else:
+                raise ValueError(
+                    f"MoE router forbids storage_dtype={storage_dtype!r} (allow_requant={allow_requant}); "
+                    "expected f32 (or explicit opt-in bf16)"
+                )
+        elif storage_bits is not None:
+            if storage_bits == 32:
+                pass
+            elif storage_bits == 16:
+                raise ValueError(
+                    "MoE router 16-bit storage requires explicit storage_dtype='bf16' "
+                    "and allow_bf16_router_weights=True"
+                )
+            else:
+                raise ValueError(f"MoE router forbids {storage_bits}-bit storage")
+        elif any(tok in regime_upper for tok in _QUANT_REGIME_TOKENS):
+            raise ValueError(
+                f"MoE router cannot inherit quantized regime {quant_regime!r}; "
+                "specify unquantized storage_dtype='f32' (or explicit opt-in 'bf16')"
+            )
 
 
 def build_transform_repack_manifest(path, transform_manifest: TransformManifest, **kwargs):
@@ -196,20 +265,36 @@ def build_transform_repack_manifest(path, transform_manifest: TransformManifest,
 def repack_bundle_with_manifest(bundle: WeightBundle, entry, dst, arena,
                                 transform_manifest: TransformManifest | None = None, *,
                                 allow_requant: bool = False, allow_rounding_widen: bool = True,
-                                chunk_rows: int = 128, tier: int = 0):
+                                chunk_rows: int = 128, tier: int = 0,
+                                tensor_role: str | None = None,
+                                allow_bf16_router_weights: bool = False):
     """Admission-and-routing gate before delegating streaming repack to WeightBundle.
 
     Does not mutate or condition tensor payloads inline; apply offline SmoothQuant/LSQ
     via ``apply_smoothquant_then_lsq`` before packing.
     """
     regime = transform_manifest.quant_regime if transform_manifest is not None else "W4A16"
-    validate_quality_policy(quant_regime=regime, zero_mode=dst.scheme.zero_mode, tier=tier)
+    role = tensor_role if tensor_role is not None else getattr(entry, "role", None)
+    # Enforce unquantized MoE router storage BEFORE route planning or arena reservation.
+    validate_moe_router_storage(
+        entry.name, entry.scheme, dst, shape=entry.shape, role=role,
+        parts=entry.parts, allow_bf16_router_weights=allow_bf16_router_weights,
+    )
+    validate_quality_policy(
+        quant_regime=regime, zero_mode=dst.scheme.zero_mode, tier=tier,
+        tensor_role=role, tensor_name=entry.name, tensor_shape=entry.shape,
+        storage_dtype=dst.scheme.format if is_moe_router_tensor(entry.name, entry.shape, role) else None,
+        storage_bits=dst.scheme.bits if is_moe_router_tensor(entry.name, entry.shape, role) else None,
+        allow_bf16_router_weights=allow_bf16_router_weights,
+        allow_requant=allow_requant,
+    )
     if transform_manifest is not None:
         lossy = transform_manifest.lsq_enabled or transform_manifest.smooth_s is not None
         if lossy and entry.scheme.bits < 16 and not allow_requant:
             raise ValueError("preconditioning quantized weights requires allow_requant=True")
     return bundle.stream_repack(entry, dst, arena, allow_requant=allow_requant,
-                                allow_rounding_widen=allow_rounding_widen, chunk_rows=chunk_rows)
+                                allow_rounding_widen=allow_rounding_widen, chunk_rows=chunk_rows,
+                                allow_bf16_router_weights=allow_bf16_router_weights)
 
 
 def _finite(x, name):
@@ -233,10 +318,15 @@ def _check_group(group_size, d):
 
 def compute_smoothquant_scales(act_abs_max, weights, *, alpha=None, quant_regime="W4A16",
                                group_size=64, group_max_guard_c=1., s_min=.01, s_max=100.,
-                               eps=1e-8) -> np.ndarray:
-    """Share one input scale across the entire fanout of an RMSNorm."""
+                               eps=1e-8, is_moe: bool = False) -> np.ndarray:
+    """Share one input scale across the entire fanout of an RMSNorm.
+
+    For W4A16 MoE (``is_moe=True``), default ``alpha=0.0`` (LSQ + FP32 router).
+    """
+    if type(is_moe) is not bool:
+        raise ValueError("is_moe must be a boolean")
     if alpha is None:
-        alpha = _ALPHA.get(quant_regime)
+        alpha = (_MOE_ALPHA if is_moe else _ALPHA).get(quant_regime)
     if alpha is None or not 0 <= alpha <= 1:
         raise ValueError("expected alpha in [0, 1]")
     if not (0 < s_min <= s_max and math.isfinite(s_max) and 0 <= eps < math.inf):
@@ -346,22 +436,68 @@ def lsq_sym_scale(a, *, bits=4, group_size=64, steps=2, scale_dtype=np.float16,
 
 def apply_smoothquant_then_lsq(gamma, weights, act_abs_max, *, quant_regime="W4A16",
                                alpha=None, group_size=64, group_max_guard_c=1., bits=None,
-                               steps=2, scale_dtype=np.float16, zero_mode="sym", tier=0):
+                               steps=2, scale_dtype=np.float16, zero_mode="sym", tier=0,
+                               is_moe: bool = False,
+                               weight_names: tuple[str | None, ...] | None = None,
+                               weight_roles: tuple[str | None, ...] | None = None):
     if quant_regime not in _REGIME_BITS:
         raise ValueError("invalid quant_regime")
+    if type(is_moe) is not bool:
+        raise ValueError("is_moe must be a boolean")
     expected_bits = _REGIME_BITS[quant_regime]
     if bits is None:
         bits = expected_bits
     elif type(bits) is not int or bits != expected_bits:
         raise ValueError(f"bits={bits} incompatible with quant_regime={quant_regime}")
     validate_quality_policy(quant_regime=quant_regime, zero_mode=zero_mode, tier=tier)
-    s = compute_smoothquant_scales(act_abs_max, weights, alpha=alpha, quant_regime=quant_regime,
-                                   group_size=group_size, group_max_guard_c=group_max_guard_c)
-    gamma_fp32, scaled = fold_smoothquant(gamma, weights, s)
-    results = tuple(lsq_sym_scale(w, bits=bits, group_size=group_size, steps=steps,
-                                  scale_dtype=scale_dtype, zero_mode=zero_mode, tier=tier)
-                    for w in scaled)
-    return s, gamma_fp32, results
+    n_weights = len(weights)
+    if weight_names is not None and len(weight_names) != n_weights:
+        raise ValueError("weight_names length must match weights")
+    if weight_roles is not None and len(weight_roles) != n_weights:
+        raise ValueError("weight_roles length must match weights")
+    if is_moe and weight_names is None and weight_roles is None:
+        raise ValueError(
+            "apply_smoothquant_then_lsq with is_moe=True requires weight_names or weight_roles "
+            "to exclude MoE router weights from LSQ"
+        )
+    router_mask = []
+    bias_mask = []
+    for i in range(n_weights):
+        nm = "" if weight_names is None or weight_names[i] is None else weight_names[i]
+        rl = None if weight_roles is None else weight_roles[i]
+        if weight_names is None and weight_roles is None:
+            router_mask.append(False)
+            bias_mask.append(False)
+            continue
+        is_r = is_moe_router_tensor(nm, shape=np.asarray(weights[i]).shape, role=rl)
+        is_b = is_r and (
+            rl in ("moe_router_bias", "moe_router_correction")
+            or nm.endswith((".bias", ".router_bias", ".e_score_correction_bias"))
+        )
+        router_mask.append(is_r)
+        bias_mask.append(is_b)
+    effective_moe = is_moe or any(router_mask)
+    # Exclude router biases/corrections from SmoothQuant scaling & folding completely.
+    fold_indices = [i for i, is_b in enumerate(bias_mask) if not is_b]
+    fold_weights = tuple(weights[i] for i in fold_indices)
+    s = compute_smoothquant_scales(act_abs_max, fold_weights, alpha=alpha, quant_regime=quant_regime,
+                                   group_size=group_size, group_max_guard_c=group_max_guard_c,
+                                   is_moe=effective_moe)
+    gamma_fp32, scaled_subset = fold_smoothquant(gamma, fold_weights, s)
+    scaled_map = {idx: w for idx, w in zip(fold_indices, scaled_subset, strict=True)}
+    results = []
+    for i, (is_r, is_b) in enumerate(zip(router_mask, bias_mask, strict=True)):
+        if is_b:
+            raw_b = np.asarray(weights[i], dtype=np.float32)
+            results.append((None, None, raw_b))
+        elif is_r:
+            results.append((None, None, scaled_map[i]))
+        else:
+            results.append(lsq_sym_scale(
+                scaled_map[i], bits=bits, group_size=group_size, steps=steps,
+                scale_dtype=scale_dtype, zero_mode=zero_mode, tier=tier,
+            ))
+    return s, gamma_fp32, tuple(results)
 
 
 def _rope_pair_indices(spec: RoPESpec) -> tuple[np.ndarray, np.ndarray]:

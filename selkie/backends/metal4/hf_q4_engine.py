@@ -104,7 +104,9 @@ def is_hf_q4_checkpoint(raw_config: dict) -> bool:
             and quant.get("quant_method", "mlx") == "mlx")
 
 
-def _config(raw, tensors):
+def _config(raw, tensors, *, allow_bf16_router_weights: bool = False):
+    if type(allow_bf16_router_weights) is not bool:
+        raise ValueError("allow_bf16_router_weights must be a boolean")
     qwen = raw["model_type"] in ("qwen3", "qwen3_moe")
     moe = raw["model_type"] == "qwen3_moe"
     arch = {"qwen3": "Qwen3ForCausalLM", "qwen2": "Qwen2ForCausalLM",
@@ -134,6 +136,33 @@ def _config(raw, tensors):
     head_q4 = embed_q4 if tied else tensors["lm_head.weight"][1]["dtype"] == "U32"
     eos = raw.get("eos_token_id")
     eos = () if eos is None else (eos,) if isinstance(eos, int) else tuple(eos)
+    router_dtype = "F32"
+    if moe:
+        n_layers = raw["num_hidden_layers"]
+        seen_router_dtypes = set()
+        for layer in range(n_layers):
+            rname = f"model.layers.{layer}.mlp.gate.weight"
+            if rname not in tensors:
+                continue
+            rdt = tensors[rname][1]["dtype"]
+            if rdt == "F32":
+                seen_router_dtypes.add("F32")
+            elif rdt == "BF16":
+                if not allow_bf16_router_weights:
+                    raise ValueError(
+                        f"MoE router {rname!r} BF16 storage requires explicit "
+                        "allow_bf16_router_weights=True"
+                    )
+                seen_router_dtypes.add("BF16")
+            else:
+                raise ValueError(
+                    f"Q4/quantized MoE router weights are forbidden at {rname!r} (got {rdt!r}); "
+                    "expected F32 (or opt-in BF16)"
+                )
+        if len(seen_router_dtypes) > 1:
+            raise ValueError(f"inconsistent MoE router dtypes across layers: {sorted(seen_router_dtypes)}")
+        if seen_router_dtypes:
+            router_dtype = next(iter(seen_router_dtypes))
     return HFQ4Config(
         model_type=raw["model_type"], vocab_size=raw["vocab_size"], hidden_size=width,
         intermediate_size=raw["intermediate_size"], num_hidden_layers=raw["num_hidden_layers"],
@@ -144,6 +173,7 @@ def _config(raw, tensors):
         tie_word_embeddings=tied, max_position_embeddings=raw.get("max_position_embeddings", 4096),
         embed_quantized=embed_q4, lm_head_quantized=head_q4,
         eos_token_ids=tuple(_integer(i, 0, raw["vocab_size"]-1, "eos_token_id") for i in eos),
+        router_dtype=router_dtype,
         **(moe_config(raw) if moe else {}),
     )
 
@@ -200,12 +230,12 @@ def _headers(directory, stack):
     return tensors, len(filenames)
 
 
-def _load(directory, ext, stack):
+def _load(directory, ext, stack, *, allow_bf16_router_weights: bool = False):
     raw = json.loads((directory / "config.json").read_bytes(), object_pairs_hook=_unique)
     if not is_hf_q4_checkpoint(raw):
         raise ValueError("unsupported model or quantization, expected affine Q4 group_size=64")
     tensors, shards = _headers(directory, stack)
-    config = _config(raw, tensors)
+    config = _config(raw, tensors, allow_bf16_router_weights=allow_bf16_router_weights)
     sizes, layout = weight_layout(config)
     missing = layout.keys() - tensors.keys()
     if missing:
@@ -227,7 +257,7 @@ def _load(directory, ext, stack):
     for name, (_, entry, _, length) in tensors.items():
         if name in expected:
             _, _, dtype, shape = expected[name]
-            if name in layout and dtype == "BF16" and not name.endswith((".scales", ".biases")):
+            if name in layout and dtype in ("BF16", "F32") and not name.endswith((".scales", ".biases")):
                 dense_bytes += length
         elif name in rotary:
             dtype, shape = "F32", (config.head_dim // 2,)
@@ -267,11 +297,13 @@ def _load(directory, ext, stack):
     return HFQ4Weights(config, buffers, stats)
 
 
-def load_hf_q4_weights(model_dir, *, ext=None) -> HFQ4Weights:
+def load_hf_q4_weights(model_dir, *, ext=None,
+                       allow_bf16_router_weights: bool = False) -> HFQ4Weights:
     """Validate all headers, then stream each tensor into its final family buffer."""
     with ExitStack() as stack:
         try:
-            return _load(Path(model_dir), ext, stack)
+            return _load(Path(model_dir), ext, stack,
+                         allow_bf16_router_weights=allow_bf16_router_weights)
         except (KeyError, TypeError) as exc:
             raise ValueError(f"malformed or missing checkpoint field or tensor {exc}") from exc
 

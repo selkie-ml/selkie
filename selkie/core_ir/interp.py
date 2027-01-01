@@ -440,7 +440,8 @@ def run_graph(graph: CoreGraph, inputs: Sequence[np.ndarray] | Mapping[int | str
         axis = p.get("axis", 0)
         target = shape(out[0].shape) if out else ()
         if op is CoreOp.IndexedContraction:
-            operands = tuple(map(_fp, args))
+            use_f32 = str(p.get("accum_dtype", "")).lower() in ("f32", "fp32", "float32")
+            operands = tuple(np.asarray(a, np.float32) if use_f32 else _fp(a) for a in args)
             if "equation" in p:
                 result = np.einsum(p["equation"], *operands, optimize=False)
             elif "lhs_axes" in p:
@@ -449,19 +450,24 @@ def run_graph(graph: CoreGraph, inputs: Sequence[np.ndarray] | Mapping[int | str
                 result = np.matmul(*operands)
             return cast_with_rounding(result, p["out_dtype"]) if "out_dtype" in p else result
         if op is CoreOp.SemiringMap:
-            return _map(args, p)
+            result = _map(args, p)
+            return cast_with_rounding(result, p["out_dtype"]) if "out_dtype" in p else result
         if op is CoreOp.Reduce:
-            return _reduce(node, x, p)
+            result = _reduce(node, x, p)
+            if "out_dtype" in p and not isinstance(result, tuple):
+                return cast_with_rounding(result, p["out_dtype"])
+            return result
         if op is CoreOp.AssociativeScan:
             return _scan(args, p)
         if op is CoreOp.TopK:
             axis = p.get("axis", -1)
-            keys = x
+            arr = cast_with_rounding(x, p["out_dtype"]) if "out_dtype" in p else x
+            keys = arr
             if p.get("largest", True):
-                keys = ~x if x.dtype.kind in "iub" else -x
+                keys = ~arr if arr.dtype.kind in "iub" else -arr
             order = np.argsort(keys, axis=axis, kind="stable")
             indices = np.take(order, np.arange(extent(p["k"])), axis=axis)
-            values = np.take_along_axis(x, indices, axis)
+            values = np.take_along_axis(arr, indices, axis)
             return (values, indices) if len(out) == 2 else values
         if op is CoreOp.View:
             perm = _view_perm(p)

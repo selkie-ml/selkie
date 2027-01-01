@@ -150,7 +150,8 @@ def test_moe_keeps_legacy_decode():
     kernels, plans, _ = build_hf_q4_program_spec(_moe(), max_batch=64, use_nax=True, grouped_min_rows=4)
     assert {name for name, _ in plans if name.startswith("decode") and not name.endswith("_grouped")} == {
         f"decode_b{b}" for b, _ in LEGACY}
-    assert "hf_moe_router_nax" in kernels and "hf_qkv_sk4_nax" in kernels
+    assert "hf_moe_router_f32" in kernels and "hf_moe_router_q4" not in kernels
+    assert "hf_qkv_sk4_nax" in kernels
     assert "hf_moe_gate_up_grouped_tm16_nax" in kernels
     assert "hf_moe_gate_up_grouped_tm32_nax" in kernels
 

@@ -10,6 +10,7 @@ from ..contracts import VerificationError
 from ..quality_uplift import (
     EpilogueAttrs, TransformManifest, epilogue_attrs_from_manifest, validate_quality_policy,
 )
+from ..weight_bundle import is_moe_router_tensor
 from .ir import CoreGraph, CoreOp, graph_digest
 
 
@@ -28,13 +29,21 @@ _MANIFEST_TENSOR_DTYPES = {
 }
 _VALID_REGIMES = frozenset({"W4A16", "W4A8", "W8A8", "A8_all"})
 _FP32_ALIASES = frozenset({"f32", "fp32", "float32"})
+_BF16_ALIASES = frozenset({"bf16", "bfloat16"})
+_ROUTER_POSITIVE_ROLES = frozenset({"moe_router", "moe_router_bias", "moe_router_correction"})
+_ROUTER_DTYPE_FIELDS = (
+    "router_compute_dtype", "router_accum_dtype", "router_logits_dtype",
+    "router_score_dtype", "router_topk_dtype",
+)
 _FLOAT_DTYPES = frozenset({
     "f16", "fp16", "float16", "half",
     "bf16", "bfloat16", "bfloat",
     "f32", "fp32", "float32",
     "f64", "fp64", "float64",
     "e4m3fn", "e4m3fnuz", "e5m2", "fp8",
+    "tf32", "tfloat32",
 })
+_NON_INDEX_INT_DTYPES = frozenset({"i4", "u4", "int4", "uint4", "i8", "u8", "int8", "uint8"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +56,13 @@ class PrecisionContract:
     hidden_dim: int = 4096
     flash_attn_inner_loop_modified: bool = False
     flash_attn_vgpr_delta: int = 0
+    router_weight_dtype: str = "f32"
+    router_compute_dtype: str = "f32"
+    router_accum_dtype: str = "f32"
+    router_logits_dtype: str = "f32"
+    router_score_dtype: str = "f32"
+    router_topk_dtype: str = "f32"
+    allow_bf16_router_weights: bool = False
 
     def __post_init__(self):
         if type(self.hidden_dim) is not int or self.hidden_dim <= 0:
@@ -55,6 +71,8 @@ class PrecisionContract:
             raise ValueError("flash_attn_vgpr_delta must be an integer")
         if type(self.flash_attn_inner_loop_modified) is not bool:
             raise ValueError("flash_attn_inner_loop_modified must be boolean")
+        if type(self.allow_bf16_router_weights) is not bool:
+            raise ValueError("allow_bf16_router_weights must be boolean")
 
     def scratch_bytes(self, chunk_size: int) -> int:
         if type(chunk_size) is not int or chunk_size <= 0:
@@ -201,6 +219,12 @@ def _validate_manifest_meta(meta: dict[str, Any]) -> None:
             raise ValueError("gamma_fp32 hidden dim must match smooth_s hidden dim")
 
 
+_LEGACY_PRECISION_FIELDS = frozenset({
+    "rstd_dtype", "rope_dtype", "lse_dtype", "gamma_fold_dtype", "residual_dtype",
+    "hidden_dim", "flash_attn_inner_loop_modified", "flash_attn_vgpr_delta",
+})
+
+
 def extract_quality_epilogue(graph: CoreGraph) -> dict[str, Any]:
     payload = {}
     for key, data in graph.annotations:
@@ -217,8 +241,11 @@ def extract_quality_epilogue(graph: CoreGraph) -> dict[str, Any]:
     _validate_manifest_meta(meta)
 
     def contract(key, cls):
-        # A lost field must not silently revert to a constructor default.
-        if payload[key].keys() != {f.name for f in fields(cls)}:
+        # Accept exact Wave-63 PrecisionContract (migrating router fields to strict f32 defaults),
+        # while still rejecting any partially missing or unknown field.
+        keys = payload[key].keys()
+        expected = {f.name for f in fields(cls)}
+        if keys != expected and not (cls is PrecisionContract and keys == _LEGACY_PRECISION_FIELDS):
             raise ValueError(f"invalid fields in {key}")
         return cls(**payload[key])
 
@@ -417,10 +444,95 @@ def _mutable_value_taint(body: CoreGraph, mutable: frozenset[str],
     return tainted
 
 
-def _node_violations(graph: CoreGraph, regime: str):
+_ROUTER_TAGS = ("moe_router", "topk_router", "top_krouter", "topkrouter")
+_ROUTER_SCOPED_KEYS = frozenset({
+    "dtype", "compute_dtype", "accum_dtype", "accumulator_dtype", "acc_dtype",
+    "out_dtype", "output_dtype", "logits_dtype", "score_dtype", "topk_dtype", "precision",
+})
+_ROUTER_WEIGHT_KEYS = frozenset({"weight_dtype", "router_weight_dtype"})
+_PROPAGATING_OPS = frozenset({
+    CoreOp.Cast, CoreOp.View, CoreOp.Broadcast, CoreOp.Split, CoreOp.Concat, CoreOp.QuantDequant,
+})
+_INDEX_INT_DTYPES = frozenset({"i32", "i64", "int32", "int64"})
+
+
+def _is_router_node(kind_norm: str, items: tuple[tuple[str, Any], ...],
+                    inp_names: tuple[str, ...] = ()) -> bool:
+    for k, v in items:
+        if k == "role":
+            if v in _ROUTER_POSITIVE_ROLES:
+                return True
+            if v in ("shared_expert_gate", "swiglu", "expert", "attention", "lm_head"):
+                return False
+    if any(tag in kind_norm for tag in _ROUTER_TAGS):
+        return True
+    for k, v in items:
+        if k in _ID_KEYS or k == "weight":
+            if isinstance(v, str) and is_moe_router_tensor(v):
+                return True
+    for nm in inp_names:
+        if nm and is_moe_router_tensor(nm):
+            return True
+    return False
+
+
+def _trace_quant_and_router_weights(body: CoreGraph, allow_bf16_router: bool):
+    """Track QuantDequant provenance and narrowed router weight provenance across SSA."""
+    quant_tainted: set[int] = set()
+    router_w_ids: set[int] = set()
+    router_w_narrow: set[int] = set()
+    values_by_id = {v.id: v for v in body.values}
+    for v in body.values:
+        if v.name and is_moe_router_tensor(v.name):
+            router_w_ids.add(v.id)
+            dt = v.dtype.lower()
+            if dt not in _FP32_ALIASES and not (allow_bf16_router and dt in _BF16_ALIASES):
+                router_w_narrow.add(v.id)
+    changed = True
+    while changed:
+        changed = False
+        for node in body.nodes:
+            if node.op is CoreOp.QuantDequant:
+                for out_id in node.outputs:
+                    if out_id not in quant_tainted:
+                        quant_tainted.add(out_id)
+                        changed = True
+                    if any(i in router_w_ids for i in node.inputs) and out_id not in router_w_ids:
+                        router_w_ids.add(out_id)
+                        router_w_narrow.add(out_id)
+                        changed = True
+            elif node.op in _PROPAGATING_OPS:
+                if any(i in quant_tainted for i in node.inputs):
+                    for out_id in node.outputs:
+                        if out_id not in quant_tainted:
+                            quant_tainted.add(out_id)
+                            changed = True
+                if any(i in router_w_ids for i in node.inputs):
+                    for out_id in node.outputs:
+                        if out_id not in router_w_ids:
+                            router_w_ids.add(out_id)
+                            changed = True
+                        tv = values_by_id.get(out_id)
+                        if node.op is CoreOp.Cast and tv is not None:
+                            dt = tv.dtype.lower()
+                            if dt not in _FP32_ALIASES and not (allow_bf16_router and dt in _BF16_ALIASES):
+                                if out_id not in router_w_narrow:
+                                    router_w_narrow.add(out_id)
+                                    changed = True
+                        if any(i in router_w_narrow for i in node.inputs) and out_id not in router_w_narrow:
+                            router_w_narrow.add(out_id)
+                            changed = True
+    return quant_tainted, router_w_ids, router_w_narrow
+
+
+def _node_violations(graph: CoreGraph, regime: str, precision: PrecisionContract | None = None):
+    allow_bf16_router = False if precision is None else precision.allow_bf16_router_weights
     for body, mutable, tainted in _walk_graphs(graph):
         mutable_aliases = {s.alias_key for s in body.state_slots if s.name in mutable}
         values_by_id = {v.id: v for v in body.values}
+        quant_tainted, router_w_ids, router_w_narrow = _trace_quant_and_router_weights(
+            body, allow_bf16_router
+        )
         for slot in sorted(mutable):
             if any(tag in _norm_token(slot) for tag in _R1):
                 yield f"R1_topK mutable state slot {slot}"
@@ -428,6 +540,9 @@ def _node_violations(graph: CoreGraph, regime: str):
             kind = _norm_token(node.meta.source_op_kind)
             where = f"node {i} {kind or node.op.name}"
             items = tuple(_items(node.meta.attrs + node.params))
+            inp_names = tuple(
+                values_by_id[inp_id].name for inp_id in node.inputs if inp_id in values_by_id
+            )
 
             # 1) FP32 precision check: inspect scoped dtype keys AND actual output tensor dtypes.
             fp32_tags = _node_fp32_tags(kind, items)
@@ -500,6 +615,88 @@ def _node_violations(graph: CoreGraph, regime: str):
                         except ValueError as exc:
                             yield f"{where} {exc}"
 
+            # 5) MoE router FP32 compute & unquantized weight invariants.
+            if _is_router_node(kind, items, inp_names):
+                if node.op is CoreOp.QuantDequant:
+                    yield f"{where} MoE router forbids QuantDequant"
+                for inp_id in node.inputs:
+                    if inp_id in quant_tainted:
+                        yield f"{where} MoE router consumes QuantDequant input value {inp_id}"
+                    inp_val = values_by_id.get(inp_id)
+                    if inp_id in router_w_narrow:
+                        label = inp_val.name if inp_val is not None else str(inp_id)
+                        yield f"{where} MoE router weight {label} narrowed/invalid provenance"
+                    if inp_val is not None and inp_val.name and is_moe_router_tensor(inp_val.name):
+                        idt = inp_val.dtype.lower()
+                        if idt in _FP32_ALIASES:
+                            pass
+                        elif idt in _BF16_ALIASES:
+                            if not allow_bf16_router:
+                                yield (f"{where} MoE router weight {inp_val.name} BF16 requires "
+                                       "allow_bf16_router_weights=True")
+                        else:
+                            yield (f"{where} MoE router weight {inp_val.name} forbids dtype "
+                                   f"{inp_val.dtype}")
+                for out_pos, out_id in enumerate(node.outputs):
+                    tensor = values_by_id.get(out_id)
+                    if tensor is None:
+                        continue
+                    dt = tensor.dtype.lower()
+                    allow_int_index = (
+                        (node.op is CoreOp.TopK and out_pos == 1)
+                        or node.op is CoreOp.Iota
+                    )
+                    if dt in _INDEX_INT_DTYPES and allow_int_index:
+                        continue
+                    if dt == "bool" and node.op is CoreOp.SemiringMap:
+                        continue
+                    if (dt in _FLOAT_DTYPES or dt in _NON_INDEX_INT_DTYPES or dt in _INDEX_INT_DTYPES) and dt not in _FP32_ALIASES:
+                        yield (f"{where} MoE router output tensor {tensor.name} requires f32, "
+                               f"got {tensor.dtype}")
+                for key, value in items:
+                    if key == "allow_bf16_router_weights":
+                        if type(value) is not bool:
+                            yield f"{where} MoE router allow_bf16_router_weights must be boolean, got {value!r}"
+                        elif value is True and not allow_bf16_router:
+                            yield f"{where} MoE router nested allow_bf16_router_weights=True forbidden by contract"
+                    if key in ("router_lsq", "router_activation_quant") and _is_active_flag(value):
+                        yield f"{where} MoE router forbids {key}={value!r}"
+                    if key == "transform_op" and isinstance(value, str):
+                        try:
+                            validate_quality_policy(
+                                quant_regime=regime, tensor_role="moe_router",
+                                storage_dtype="f32", transform_op=value,
+                            )
+                        except ValueError as exc:
+                            yield f"{where} {exc}"
+                    if key in _ROUTER_WEIGHT_KEYS:
+                        wdt = str(value).lower()
+                        if wdt in _FP32_ALIASES:
+                            pass
+                        elif wdt in _BF16_ALIASES and allow_bf16_router:
+                            pass
+                        else:
+                            yield f"{where} MoE router weight forbids {key}={value!r}"
+                    elif key in _ROUTER_SCOPED_KEYS or key in _ROUTER_DTYPE_FIELDS:
+                        if str(value).lower() not in _FP32_ALIASES:
+                            yield f"{where} MoE router requires f32, got {key}={value!r}"
+            else:
+                for key, value in items:
+                    if key in _ROUTER_DTYPE_FIELDS and str(value).lower() not in _FP32_ALIASES:
+                        yield f"{where} MoE router requires f32, got {key}={value!r}"
+                    elif key == "router_weight_dtype":
+                        wdt = str(value).lower()
+                        if wdt in _FP32_ALIASES or (wdt in _BF16_ALIASES and allow_bf16_router):
+                            continue
+                        yield f"{where} MoE router weight forbids {key}={value!r}"
+                    elif key == "allow_bf16_router_weights":
+                        if type(value) is not bool:
+                            yield f"{where} MoE router allow_bf16_router_weights must be boolean, got {value!r}"
+                        elif value is True and not allow_bf16_router:
+                            yield f"{where} MoE router nested allow_bf16_router_weights=True forbidden by contract"
+                    elif key in ("router_lsq", "router_activation_quant") and _is_active_flag(value):
+                        yield f"{where} MoE router forbids {key}={value!r}"
+
 
 def verify_quality_epilogue(graph: CoreGraph, *, manifest: TransformManifest | None = None,
                             max_scratch_bytes: int = MAX_RES_FP32_SCRATCH_BYTES,
@@ -540,6 +737,11 @@ def verify_quality_epilogue(graph: CoreGraph, *, manifest: TransformManifest | N
         check(scratch <= effective_max_scratch, f"scratch_bytes {scratch} <= {effective_max_scratch}")
         for name in ("residual_dtype", "rstd_dtype", "rope_dtype", "lse_dtype"):
             check(getattr(precision, name) == "f32", f"{name} must be f32")
+        for name in _ROUTER_DTYPE_FIELDS:
+            check(str(getattr(precision, name)).lower() in _FP32_ALIASES, f"{name} must be f32")
+        rwdt = str(precision.router_weight_dtype).lower()
+        check(rwdt in _FP32_ALIASES or (precision.allow_bf16_router_weights and rwdt in _BF16_ALIASES),
+              "router_weight_dtype must be f32 (or opt-in bf16 with allow_bf16_router_weights=True)")
         if "smooth_s" in tensors or manifest is not None and manifest.smooth_s is not None:
             check(precision.gamma_fold_dtype == "f32", "gamma_fold_dtype must be f32")
         if "gamma_fp32" in tensors:
@@ -561,7 +763,7 @@ def verify_quality_epilogue(graph: CoreGraph, *, manifest: TransformManifest | N
             check(r1.stateless and r1.prefix_deterministic, "R1_topK stateless and prefix_deterministic")
             check(r1.hidden_dim == precision.hidden_dim,
                   f"R1_topK hidden_dim {r1.hidden_dim} must match precision.hidden_dim {precision.hidden_dim}")
-        errors = tuple(_node_violations(graph, attrs.quant_regime))
+        errors = tuple(_node_violations(graph, attrs.quant_regime, precision))
         violations.extend(errors)
         if not errors:
             checks.append("nested precision, FlashAttention isolation, Tier-0 policy and R1_topK state")

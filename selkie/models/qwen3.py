@@ -9,7 +9,7 @@ DEFAULT_ROPE_LAYOUT = "neox"
 def _moe(g, x, experts, top_k, f, *, norm="softmax", codec=None):
     codec = codec or g.codec
     route = g.op("TopKRouter", (x,), (("experts", top_k, "i32"), ("scores", top_k, "f32")),
-                 (g.weight("router.weight", (experts, g.d)),),
+                 (g.weight("router.weight", (experts, g.d), "f32"),),
                  E=experts, K=top_k, norm=norm, scale=1., lpt=False)
     roles = codec in ("nvfp4", "mxfp8")
     gu = g.weight("experts.gate_up_proj", (experts, 2 * f, g.d), codec,

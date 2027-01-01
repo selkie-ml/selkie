@@ -317,8 +317,18 @@ logits[static_cast<{u64}>(t) * static_cast<{u64}>(vocab_size) + id] {update} dot
 
 def emit_quality_epilogues(target, attrs: EpilogueAttrs, *, hidden_dim=4096, head_dim=128,
                            rotary_dim=128, layout="neox",
-                           r1_topk: R1TopKEpilogueSpec | None = None) -> EmittedKernel:
+                           r1_topk: R1TopKEpilogueSpec | None = None,
+                           precision: PrecisionContract | None = None) -> EmittedKernel:
     target = _resolve(target)
+    router_precision = PrecisionContract(hidden_dim=hidden_dim) if precision is None else precision
+    for field_name in ("router_compute_dtype", "router_accum_dtype", "router_logits_dtype",
+                       "router_score_dtype", "router_topk_dtype"):
+        if str(getattr(router_precision, field_name)).lower() not in ("f32", "fp32", "float32"):
+            raise ValueError(f"{field_name} must be f32")
+    rwdt = str(router_precision.router_weight_dtype).lower()
+    if rwdt not in ("f32", "fp32", "float32") and not (
+            router_precision.allow_bf16_router_weights and rwdt in ("bf16", "bfloat16")):
+        raise ValueError("router_weight_dtype must be f32 (or opt-in bf16)")
     chunk = attrs.res_fp32_chunk
     snippets = {"chunked_fp32_residual": emit_chunked_fp32_residual(
         target, chunk_size=chunk, hidden_dim=hidden_dim)}
@@ -346,7 +356,17 @@ def emit_quality_epilogues(target, attrs: EpilogueAttrs, *, hidden_dim=4096, hea
     if target.backend == "pallas":
         target.check_vmem(vmem_bytes)
     source = "\n\n".join([_HEADERS[target.backend], *snippets.values()])
-    metadata = dict(**asdict(attrs), flash_attn_vgpr_delta=0, scratch_bytes=_scratch(chunk, hidden_dim),
+    router_meta = dict(
+        router_weight_dtype=router_precision.router_weight_dtype,
+        router_compute_dtype=router_precision.router_compute_dtype,
+        router_accum_dtype=router_precision.router_accum_dtype,
+        router_logits_dtype=router_precision.router_logits_dtype,
+        router_score_dtype=router_precision.router_score_dtype,
+        router_topk_dtype=router_precision.router_topk_dtype,
+        allow_bf16_router_weights=router_precision.allow_bf16_router_weights,
+    )
+    metadata = dict(**asdict(attrs), **router_meta, flash_attn_vgpr_delta=0,
+                    scratch_bytes=_scratch(chunk, hidden_dim),
                     r1_topk_read_bytes=r1_topk.topk_read_bytes if r1_topk else 0,
                     kv_mode="paired_smooth" if attrs.q_rope_mul_s else attrs.k_pack_op,
                     epilogue_ops=tuple(snippets), vmem_bytes=vmem_bytes)
