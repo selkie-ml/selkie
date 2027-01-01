@@ -213,7 +213,11 @@ def test_template_sidecar_and_prompt_modes(tmp_path):
     base = load_tokenizer(tmp_path)
     assert not _is_instruct(base, cfg) and not _is_instruct(EchoTokenizer(), cfg)
     assert _is_instruct(base, replace(cfg, is_instruct=True))
-    template = "<|im_start|>{% if enable_thinking is false %}<think>\n\n</think>{% endif %}"
+    template = (
+        "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n"
+        "{% if enable_thinking is false %}<think>\n\n</think>{% endif %}{% endif %}"
+    )
     (tmp_path / "chat_template.jinja").write_text(template)
     tok = load_tokenizer(tmp_path)
     assert tok.chat_template == template and _is_instruct(tok, cfg)

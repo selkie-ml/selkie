@@ -161,7 +161,7 @@ def test_qwen4_memory_pools():
                          for chip in ("m5_pro_20c", "m5_max_40c", V6))
     assert small.fits_ram and large.fits_ram and tpu.fits_ram
     assert small.host_weight_bytes == tpu.host_weight_bytes == 0
-    assert small.peak_ram_bytes / (1 << 30) == pytest.approx(18.486, abs=.001)
+    assert small.peak_ram_bytes / (1 << 30) == pytest.approx(18.525, abs=.001)
 
 
 def test_qwen4_index_storage_rounds_up_to_whole_blocks():

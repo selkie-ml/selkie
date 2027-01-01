@@ -145,7 +145,7 @@ def test_legacy_digest_and_verified_partition():
 
 
 @pytest.mark.parametrize("builder,legacy,epochs,raw,war,optimized,cut,fused_epochs", [
-    (models.qwen3_30b_a3b, "c00e66e232a2dcc97fdb401cb97dea8426113157d3c92ccbea38d51b3ba7fc56",
+    (models.qwen3_30b_a3b, "c4905e966efe8b7967aa4f3624af8b0014a5e46ee86e973c30cebc234bc44a28",
      778, 729, 0, 680, 288, 490),
     (models.llama3_8b, "34bbdcec721efadbe383c2b23632c90af720b8370a8322f84481614e271a0e1b",
      393, 360, 32, 359, 128, 265),

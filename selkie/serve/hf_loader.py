@@ -222,7 +222,7 @@ def require_full_attention(text):
             or any(kind != "full_attention" for kind in text.get("layer_types") or ())):
         raise ValueError("Expected full attention in every layer, sliding attention is unsupported")
     if text.get("partial_rotary_factor", 1.) != 1.:
-        raise ValueError("Expected full RoPE")
+        raise ValueError("Expected full RoPE (partial_rotary_factor=1.0)")
 
 
 def _checkpoint_verdict(adapter, family, quant, source, raw, names):

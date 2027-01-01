@@ -162,12 +162,17 @@ def _feed_from_bundle(graph: ir.CoreGraph, bundle: WeightBundle,
             arr = arr.swapaxes(-1, -2)
         return arr
 
+    def _cast_for(arr: np.ndarray, dtype: str) -> np.ndarray:
+        if dtype in ("f32", "float32"):
+            return np.asarray(arr, dtype=np.float32)
+        return arr
+
     values = {v.id: v for v in graph.values}
     feed: dict[str, np.ndarray] = {}
     bound_from_bundle = 0
     for inp_id in graph.inputs:
         t = values[inp_id]
-        if t.dtype != "float64":
+        if t.dtype not in ("float64", "float32", "f32"):
             continue
         parts = weight_map.parts.get(t.name)
         if not parts:
@@ -176,15 +181,15 @@ def _feed_from_bundle(graph: ir.CoreGraph, bundle: WeightBundle,
                 if arr.ndim == len(t.shape) + 1 and arr.shape[0] == 1 and arr.shape[1:] == t.shape:
                     arr = arr[0]
                 if arr.shape == t.shape:
-                    feed[t.name] = arr
+                    feed[t.name] = _cast_for(arr, t.dtype)
                     bound_from_bundle += 1
                     continue
-            raise AssertionError(f"Unmapped float64 CoreIR input {t.name} shape={t.shape}")
+            raise AssertionError(f"Unmapped floating CoreIR input {t.name} dtype={t.dtype} shape={t.shape}")
         if len(parts) == 1:
             p = parts[0]
             arr = _restore_and_slice(decoded[p.source], p)
             assert arr.shape == t.shape, f"{t.name}: got {arr.shape}, expected {t.shape}"
-            feed[t.name] = arr
+            feed[t.name] = _cast_for(arr, t.dtype)
             bound_from_bundle += 1
             continue
         if len(parts) == 2 and {p.role for p in parts} == {"blocks", "scales"}:
@@ -192,14 +197,14 @@ def _feed_from_bundle(graph: ir.CoreGraph, bundle: WeightBundle,
             logical = bp.source.removesuffix("_blocks")
             arr = _restore_and_slice(decoded[logical], bp)
             assert arr.shape == t.shape, f"{t.name}: got {arr.shape}, expected {t.shape}"
-            feed[t.name] = arr
+            feed[t.name] = _cast_for(arr, t.dtype)
             bound_from_bundle += 1
             continue
         if all(p.role == "weight" and p.source in decoded for p in parts):
             stacked_entry = bundle.stack_experts(tuple(p.source for p in parts))
             arr = np.stack([decoded[p.source] for p in parts], axis=0)
             assert stacked_entry.shape == t.shape == arr.shape
-            feed[t.name] = arr
+            feed[t.name] = _cast_for(arr, t.dtype)
             bound_from_bundle += 1
             continue
         raise AssertionError(f"Could not bind {t.name} shape={t.shape} parts={parts} from WeightBundle")
@@ -337,7 +342,8 @@ def test_move1_wave61_e2e_shortlist(tmp_path: Path, label: str, family: str, max
 
     # 4. Canonicalize keys + lower HF config -> CoreIR (61C).
     wmap = canonicalize_weight_keys(cfg, shapes)
-    model = lower_hf_config_to_coreir(cfg, wmap, batch=1, seq=len(prompt_ids), verify=True)
+    model = lower_hf_config_to_coreir(cfg, wmap, batch=1, seq=len(prompt_ids),
+                                      verify=True, router_dtype="float64")
     assert model.report is not None and model.report.ok
     assert model.report.boundary_count == 0
     if family == "gpt_oss":
@@ -350,8 +356,8 @@ def test_move1_wave61_e2e_shortlist(tmp_path: Path, label: str, family: str, max
     assert flat_report.ok and flat_report.digest == ir.graph_digest(graph)
 
     feed, bound_count = _feed_from_bundle(graph, bundle, wmap)
-    f64_count = sum(1 for i in graph.inputs if graph.values[i].dtype == "float64")
-    assert bound_count == f64_count > 0
+    float_count = sum(1 for i in graph.inputs if graph.values[i].dtype in ("float64", "float32", "f32"))
+    assert bound_count == float_count > 0
     out = run_graph(graph, dict(feed, tokens=tokens))
     logits = out.outputs[0]
     assert logits.shape == (1, len(prompt_ids), active_vocab)

@@ -204,8 +204,8 @@ def test_disabled_generic_tpu_and_gpu_match_baseline_exact():
     r_tpu = simulate_model(spec, "tpu_v6e_1", m=4, ctx=2048, e_l=1.0, moe_prune="off")
     r_tpu_def = simulate_model(spec, "tpu_v6e_1", m=4, ctx=2048, e_l=1.0)
     assert r_tpu == r_tpu_def
-    assert r_tpu.norm_act_ms == pytest.approx(0.03465212753868586, rel=0, abs=1e-12)
-    assert r_tpu.wall_ms_per_round == pytest.approx(9.126420910602203, rel=0, abs=1e-12)
+    assert r_tpu.norm_act_ms == pytest.approx(0.054334543610649884, rel=0, abs=1e-12)
+    assert r_tpu.wall_ms_per_round == pytest.approx(9.146103326674167, rel=0, abs=1e-12)
 
     r_gpu = simulate_model(spec, "m5_ultra_80c", m=8, ctx=2048, e_l=3.0,
                            use_calibrated_draft=False, moe_prune="off")

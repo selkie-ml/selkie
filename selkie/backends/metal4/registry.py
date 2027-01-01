@@ -205,9 +205,12 @@ def _native_geometry(graph, weights, length):
                 _compatible(a["dilation"] == dilation and a["act"] == "silu"
                             and a["tap_order"] == "chronological" and a["taps"] == 4
                             and not a["bias"] and not a["res"] and not a["dynamic_taps"])
+    router_weights = {w for op in model.ops if op.op is OpKind.TopKRouter for w in op.weights}
     _compatible(c.kv_codec == "bf16" and 1 <= c.top_k <= 8 and c.budget % 4 == 0
                 and c.rope_dim % 2 == 0 and c.rope_dim <= min(c.index_dim, c.head_dim)
-                and all(w.codec in ("bf16", "q4_g64") and not w.tied_to
+                and all((w.codec in ("bf16", "q4_g64")
+                         or (w.codec == "f32" and w.name in router_weights))
+                        and not w.tied_to
                         for p in model.weight_packs for w in p.weights))
     if isinstance(weights, _native.Qwen4NativeWeights):
         wc = weights.config

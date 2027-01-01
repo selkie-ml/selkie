@@ -28,7 +28,7 @@ def definitions(module, *names, **bindings):
     if module == MOE:
         extra = ["_weights_vmem_limit", "q4_packed_panel_rows", "_integer_activations"]
         if "_project_fused_multitile_tpu" in names:
-            extra.append("_coarse_swiglu")
+            extra.extend(["_coarse_swiglu", "_ring_slot"])
         names = tuple(dict.fromkeys((*names, *extra)))
         bindings = {
             "_BYTE_EPI": ("w4a8_byte_factored_epi_bf16", "w4a8_split_u8_factored_epi_bf16"),

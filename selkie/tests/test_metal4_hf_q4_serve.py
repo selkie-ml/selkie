@@ -1154,7 +1154,6 @@ def test_serve_qwen4(tmp_path, serve, monkeypatch, blocked):
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
     visit = Mock(wraps=WeightBundle.visit_shards)
     monkeypatch.setattr(WeightBundle, "visit_shards", lambda *args: visit(*args))
-    monkeypatch.setattr(qwen4_plan, "checkpoint_backend", lambda: pytest.fail("unexpected SDK probe"))
     monkeypatch.setattr(qwen4_plan, "load_qwen4_native_weights", lambda *a, **kw: pytest.fail("legacy loader"))
     native = Mock()
     monkeypatch.setattr(qwen4_plan, "Qwen4NativeMetal4Engine", native)

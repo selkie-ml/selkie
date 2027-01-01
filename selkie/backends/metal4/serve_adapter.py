@@ -325,7 +325,7 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
                                     max_model_len=max_model_len, served_model_name=served_model_name)
     with checks.require(f"cannot load Qwen4 weights from {directory}",
                         "model.safetensors.index.json and matching safetensors shards",
-                        "Check that all Qwen4 text shards listed in the index are present and intact. " + install):
+                        "Check that all Qwen4 text shards listed in the index are present and intact."):
         from .qwen4_plan import Qwen4NativeMetal4Engine
 
         if loaded is None:

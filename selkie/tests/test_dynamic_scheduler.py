@@ -274,7 +274,7 @@ def test_long_interactive_cohort_reserves_its_actual_return():
     switch = surface.switch_cost_ms(DENSE)
     members = frozenset(j.job_id for j in chat)
     recovery = {k: (members, actual) for k in members}
-    assert (rescue, switch, actual) == pytest.approx((4.705027, .066432, 50.869930), abs=1e-6)
+    assert (rescue, switch, actual) == pytest.approx((4.728210, .066432, 50.869930), abs=1e-6)
     assert rescue + switch + actual > sla.p99_itl_cap_ms
     assert not slack_safe(rescue, MOE, {"8"}, chat, 0., switch, recovery)
     assert set(scheduler.select_next_step(0.).decode_job_ids) == members
@@ -701,7 +701,8 @@ def test_runtime_purity():
     root = Path(__file__).resolve().parents[1] / "runtime"
     allowed = ("runtime", "lower.stagger", "lower.learn_verify", "lower.counter_guided",
                "learn_math", "calibrate", "counters", "optimize", "verifier",
-               "model_sim", "sim", "hw_knowledge", "dsl", "models", "contracts", "target")
+               "model_sim", "sim", "hw_knowledge", "dsl", "models", "contracts", "target",
+               "speculative_contracts")
     names = re.compile(r"apple|nvidia|h100|b200|m[1-9]|tpu|v6e|sm90|sm100", re.I)
     for path in root.glob("*.py"):
         tree = ast.parse(path.read_text())

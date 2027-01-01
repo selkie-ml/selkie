@@ -460,7 +460,6 @@ def test_indexed_qwen4_framework_free(tmp_path, monkeypatch):
                                                            mac_ver=lambda: ("26.1", "", "")))
     monkeypatch.setattr(build_ext, "load_metal4_ext", lambda: host)
     monkeypatch.setattr(plan, "Qwen4NativeMetal4Engine", lambda weights, ext: weights)
-    monkeypatch.setattr(plan, "checkpoint_backend", lambda: pytest.fail("legacy SDK probe"))
     monkeypatch.setattr(plan, "load_qwen4_native_weights", lambda *a, **kw: pytest.fail("legacy loader"))
     for codec in ("auto", "bf16", "q4_g64"):
         groups.clear()

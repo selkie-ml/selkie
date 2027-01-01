@@ -306,7 +306,7 @@ def test_ordered_router_shapes(spec, sim):
     plan = ms.plan_ordered_router(op, spec, 4)
     plan.validate()
     scores, select = plan.scores, plan.select
-    assert (scores.groups, scores.read_bytes, scores.write_bytes) == (256, 1_048_576 + 256*16_384, 4096)
+    assert (scores.groups, scores.read_bytes, scores.write_bytes) == (256, 2_097_152 + 256*16_384, 4096)
     assert (select.groups, select.read_bytes, select.write_bytes) == (1, 4096, 256)
     assert scores.alu_ops == 4*256*(2*2048 + 8)
     assert select.alu_ops == 4*(256*9 + 6*8)
@@ -367,7 +367,7 @@ def test_commit_and_router_reconciliation(spec, sim, certified):
     assert len(routers) == 40
     cold_routers = [ms.price_ordered_router(r, sim) for r in routers]
     warm_routers = [ms.price_ordered_router(r, sim, hit_bytes=r.source_bytes) for r in routers]
-    assert sum(r.dram_bytes for r in warm_routers) == 40 * (5_251_328 - 16_384)
+    assert sum(r.dram_bytes for r in warm_routers) == 40 * (6_299_904 - 16_384)
     print(json.dumps(dict(payload_us=price.payload_us, residue_us=price.residue_us,
                           replay_us=price.replay_us, serial_replay_us=price.serial_replay_us,
                           extra_launch_us=price.extra_launch_us, commit_total_us=price.total_us,

@@ -114,7 +114,7 @@ def test_full_dry_run(tmp_path):
             for s in models]==[(32,32,4096,32,8,128),(48,48,2048,32,4,128),
                                (40,40,2048,16,2,256),(1,1,2048,16,2,256)]
     assert [r['weight_bytes_full_native'] for r in models]==[
-        4517404672,17192710144,19738896640,1056007680]
+        4517404672,17217875968,19780839680,1057056256]
     assert models[0]['weight_bytes_full_q4']==4517404672
     assert models[1]['weight_bytes_full_q4']<decode_helpers.LIMIT<models[1]['weight_bytes_full_fp8']
     assert models[2]['host_table_bytes']==0

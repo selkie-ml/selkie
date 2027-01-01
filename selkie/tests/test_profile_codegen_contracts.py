@@ -168,7 +168,7 @@ def test_apple_projection_limits_and_invalid_rows():
 
 
 @pytest.mark.parametrize("build, expected", [
-    (models.llama3_8b, 4_517_404_672), (models.qwen3_30b_a3b, 17_192_759_296),
+    (models.llama3_8b, 4_517_404_672), (models.qwen3_30b_a3b, 17_217_925_120),
 ])
 def test_nvfp4_model_bytes(build, expected):
     weights = [w for pack in build(codec="nvfp4").weight_packs for w in pack.weights]
