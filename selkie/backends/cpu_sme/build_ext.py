@@ -345,7 +345,9 @@ _SOURCES = ("build_ext.py", "hot_pool.h", "wipe.h", "ext.cpp", "portable_kernels
             "cpu58_ordered_arm.cpp", "cpu58_ordered_x86.cpp", "cpu58_arm_dot.cpp",
             "cpu58_x86_dot.cpp", "cpu58_amx.cpp", "cpu58_sme_micro.cpp", "cpu58_sme_lut.S",
             "cpu58_abi.h", "cpu58_internal.h", "cpu58_profile.cpp", "cpu58_pick.cpp",
-            "cpu58_probe.cpp", "cpu58_probe_arm.cpp", "cpu58_probe_sme.S", "cpu58_probe_x86.cpp")
+            "cpu58_probe.cpp", "cpu58_probe_arm.cpp", "cpu58_probe_sme.S", "cpu58_probe_x86.cpp",
+            "cpu58_plans.h", "cpu58_plans.cpp", "cpu58_sparse.cpp", "cpu58_kv.cpp",
+            "cpu58_dfa.cpp", "cpu58_dict.cpp")
 
 
 def _matrix(neon=True):
@@ -505,8 +507,11 @@ def _build(neon, digest):
         os.chmod(tmp, 0o700)
         exe, probe_check, profile = _compile_probe(tmp, digest)
         common.append(f'-DCPU58_EXE="{exe}"' if mode != "-DSELKIE_PORTABLE" else "-DCPU58_EXE=nullptr")
+        common.append("-DSELKIE_CPU58_PLANS")
         sources = [_ROOT / "ext.cpp", _ROOT / "portable_kernels.cpp", profile,
-                   _ROOT / "cpu58_pick.cpp", _ROOT / "cpu58_lut.cpp", _ROOT / "cpu58_ragged.cpp"]
+                   _ROOT / "cpu58_pick.cpp", _ROOT / "cpu58_lut.cpp", _ROOT / "cpu58_ragged.cpp",
+                   _ROOT / "cpu58_plans.cpp", _ROOT / "cpu58_sparse.cpp", _ROOT / "cpu58_kv.cpp",
+                   _ROOT / "cpu58_dfa.cpp", _ROOT / "cpu58_dict.cpp"]
         if arch == "x86":
             common.append("-DCPU58_REPORT_ONLY")
             sources.append(_ROOT / "cpu58_probe_x86.cpp")
@@ -531,16 +536,20 @@ def _build(neon, digest):
                             tmp, probe=True, source=_PROBE)
                 if not test.returncode:
                     common.append("-DSELKIE_SME2")
+                    ver = _compiler_version(compiler).lower()
+                    novec = (["-fno-tree-vectorize", "-fno-tree-slp-vectorize"]
+                             if b"gcc" in ver or b"g++" in ver or b"free software foundation" in ver
+                             else ["-fno-vectorize", "-fno-slp-vectorize"])
                     obj = Path(tmp, "sme2_kernels.o")
                     # Keep control flow direct and avoid scalar FP moves from
                     # auto-vectorized integer address calculations under SM.
-                    _run([*common, _SME_ARCH, "-fno-jump-tables", "-fno-vectorize",
-                          "-fno-slp-vectorize", "-c", _ROOT / "sme2_kernels.cpp", "-o", obj], tmp)
+                    _run([*common, _SME_ARCH, "-fno-jump-tables", *novec,
+                          "-c", _ROOT / "sme2_kernels.cpp", "-o", obj], tmp)
                     check = _inspect_object(tool, obj, tmp)
                     sources.append(obj)
                     for name in ("cpu58_sme_micro.cpp", "cpu58_sme_lut.S"):
                         obj = Path(tmp, Path(name).stem + ".o")
-                        args = common + ["-fno-jump-tables", "-fno-vectorize", "-fno-slp-vectorize"]
+                        args = common + ["-fno-jump-tables", *novec]
                         _run([*(compiler if name.endswith(".S") else args), _SME_ARCH,
                               "-c", _ROOT / name, "-o", obj], tmp)
                         check[obj.stem] = _inspect_object(tool, obj, tmp)

@@ -1,5 +1,6 @@
 import ctypes as ct
 import subprocess
+import sys
 import unittest
 
 import numpy as np
@@ -206,8 +207,9 @@ class SparseTests(unittest.TestCase):
         symbols = subprocess.check_output(["nm", "-u", path], text=True)
         for name in ("malloc", "calloc", "realloc", "_Znwm", "_Znam"):
             self.assertNotIn(name, symbols)
-        defined = subprocess.check_output(["nm", "-D", "--defined-only", path], text=True)
-        exported = sorted(line.split()[-1] for line in defined.splitlines()
+        nm_cmd = ["nm", "-gU", path] if sys.platform == "darwin" else ["nm", "-D", "--defined-only", path]
+        defined = subprocess.check_output(nm_cmd, text=True)
+        exported = sorted(line.split()[-1].lstrip("_") for line in defined.splitlines()
                           if len(line.split()) >= 3 and line.split()[1] in ("T", "W"))
         self.assertEqual(exported, ["cpu58_c_init", "cpu58_c_run", "cpu58_c_size", "cpu58_c_work"])
 

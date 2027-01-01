@@ -145,7 +145,43 @@ class HotPool {
     Task owner_dirty_ = nullptr;
     inline static thread_local bool executing_ = false;
 
+    struct FpEnvGuard {
+#if defined(__aarch64__)
+        uint64_t saved = 0;
+        bool changed = false;
+        FpEnvGuard() noexcept {
+            constexpr uint64_t kMask = (3ULL << 22) | (1ULL << 24) | (1ULL << 19) | 3ULL;
+            asm volatile("mrs %0, fpcr" : "=r"(saved));
+            if (saved & kMask) {
+                uint64_t clean = saved & ~kMask;
+                asm volatile("msr fpcr, %0" :: "r"(clean));
+                changed = true;
+            }
+        }
+        ~FpEnvGuard() {
+            if (changed) asm volatile("msr fpcr, %0" :: "r"(saved));
+        }
+#elif defined(__x86_64__)
+        uint32_t saved = 0;
+        bool changed = false;
+        FpEnvGuard() noexcept {
+            constexpr uint32_t kMask = 0xe040u;
+            asm volatile("stmxcsr %0" : "=m"(saved));
+            if (saved & kMask) {
+                uint32_t clean = saved & ~kMask;
+                asm volatile("ldmxcsr %0" :: "m"(clean));
+                changed = true;
+            }
+        }
+        ~FpEnvGuard() {
+            if (changed) asm volatile("ldmxcsr %0" :: "m"(saved));
+        }
+#else
+        FpEnvGuard() noexcept = default;
+#endif
+    };
     static void invoke(Task fn, void *ctx, int id, int width) noexcept {
+        FpEnvGuard fp;
         executing_ = true;
         fn(ctx, id, width);
         executing_ = false;

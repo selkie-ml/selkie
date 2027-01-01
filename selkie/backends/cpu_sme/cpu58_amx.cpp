@@ -56,7 +56,7 @@ void project(const Gemm &g, MicroScratch &s) noexcept {
 
 // exp(-x) by range reduction and an eighth-order polynomial on +/- ln(2)/2.
 __m512 silu(__m512 x) {
-    const auto lo = _mm512_set1_ps(-80), hi = _mm512_set1_ps(80);
+    const auto lo = _mm512_set1_ps(-87), hi = _mm512_set1_ps(87);
     auto t = _mm512_maskz_max_ps(0xffff,lo,_mm512_maskz_min_ps(0xffff,hi,_mm512_sub_ps(_mm512_setzero_ps(),x)));
     auto n = _mm512_maskz_roundscale_ps(0xffff,_mm512_mul_ps(t,_mm512_set1_ps(1.44269504f)),0);
     auto r = _mm512_fnmadd_ps(n,_mm512_set1_ps(.69314718f),t);
@@ -64,7 +64,7 @@ __m512 silu(__m512 x) {
     for (float c : {1.f/5040,1.f/720,1.f/120,1.f/24,1.f/6,.5f,1.f,1.f})
         y = _mm512_fmadd_ps(y,r,_mm512_set1_ps(c));
     auto out = _mm512_div_ps(x,_mm512_add_ps(_mm512_set1_ps(1),_mm512_maskz_scalef_ps(0xffff,y,n)));
-    return _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x,_mm512_set1_ps(-80),_CMP_LE_OQ),
+    return _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x,_mm512_set1_ps(-87),_CMP_LE_OQ),
                                out,_mm512_set1_ps(-0.f));
 }
 

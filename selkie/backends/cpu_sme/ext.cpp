@@ -1126,7 +1126,8 @@ struct Plan58 {
     CpuCall spec{};
     uint32_t workers = 0;
     PrivateBuffer plan, work;
-    CpuHost host() const { return host58(*pools,workers,spec.flags & C58_BENCH_FULL); }
+    bool full = false;
+    CpuHost host() const { return host58(*pools,workers,full); }
 };
 void destroy_plan(PyObject *cap) {
     auto plan = static_cast<Plan58 *>(PyCapsule_GetPointer(cap,plan_name));
@@ -1212,12 +1213,18 @@ PyObject *prepare58(PyObject *module, PyObject *args, PyObject *kwargs) {
             &op,&flags,&params,&in,&out,&workers)) return nullptr;
     auto x = std::make_unique<Plan58>();
     x->pools = get_pools(module);
-    x->workers = workers;
-    x->spec = {CPU58_ABI,sizeof(CpuCall),uint32_t(op),uint32_t(flags),0,0,{},nullptr,nullptr};
+    if (op < C58_MASKED_LINEAR || op > C58_BF16_DICT || (flags & ~255) || params == Py_None)
+        return invalid("invalid CPU58 spec");
+    const bool full = (flags & C58_BENCH_FULL) != 0;
+    const uint32_t op_flags = uint32_t(flags & ~C58_BENCH_FULL);
+    if (workers < 0 || workers > x->pools->cap(full))
+        return invalid("invalid CPU58 spec");
+    x->full = full;
+    x->workers = uint32_t(x->pools->target(workers, false, full));
+    x->spec = {CPU58_ABI,sizeof(CpuCall),uint32_t(op),op_flags,0,0,{},nullptr,nullptr};
     Views58 views;
     auto call = x->spec;
-    if (op < C58_MASKED_LINEAR || op > C58_BF16_DICT || flags & ~255 || params == Py_None ||
-        x->workers > x->host().cap || !views.get(call,params,in,out)) return invalid("invalid CPU58 spec");
+    if (!views.get(call,params,in,out)) return invalid("invalid CPU58 spec");
     std::copy_n(call.p,8,x->spec.p);
     int rc = 0;
     submit(module,[&](Pools &p) {
@@ -1245,9 +1252,11 @@ PyObject *run58(PyObject *module, PyObject *args, PyObject *kwargs) {
     PyObject *cap,*in,*out,*params = Py_None;
     if (!PyArg_ParseTupleAndKeywords(args,kwargs,"OOO|O",const_cast<char **>(names),
             &cap,&in,&out,&params)) return nullptr;
+    if (!PyCapsule_IsValid(cap,plan_name) || PyCapsule_GetDestructor(cap) != destroy_plan)
+        return invalid("foreign CPU58 plan");
     auto x = static_cast<Plan58 *>(PyCapsule_GetPointer(cap,plan_name));
-    if (!x || PyCapsule_GetDestructor(cap) != destroy_plan || x->owner != getpid() ||
-        x->pools != get_pools(module)) return invalid("foreign CPU58 plan");
+    if (!x || x->owner != getpid() || x->pools != get_pools(module))
+        return invalid("foreign CPU58 plan");
     Views58 views;
     auto call = x->spec;
     if (!views.get(call,params,in,out)) return invalid("invalid CPU58 views");

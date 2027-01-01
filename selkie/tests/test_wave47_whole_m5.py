@@ -229,7 +229,9 @@ def test_bf16_affine_and_fast_pool():
     assert cpu.workers == min(10, cap) and CpuSmeRunner(200, fast_only=True).workers == cap <= 12
     assert ext.worker_count(100, 32, True) == cap
     assert ext.worker_count(100, 0, True) == cpu.workers
-    assert ext.worker_count(100, 32, False) == cpu.device_info()["wide_tier_workers"]
+    wide_cap = cpu.device_info()["wide_tier_workers"]
+    assert ext.worker_count(100, 32, False) == min(32, wide_cap)
+    assert ext.worker_count(100, wide_cap + 1, False) == wide_cap
     before = cpu.device_info()["wide_pool_allocated"]
     x = np.ones((4, 64), np.float32)
     ids = np.zeros((4, 1), np.int32)
@@ -251,7 +253,9 @@ def test_bf16_affine_and_fast_pool():
     assert not first.any() and session.receipt.verified_zero
     info = cpu.device_info()
     assert info["wide_pool_allocated"] == before and info["actual_workers"] <= cap
-    assert info["wake_generations"] > 0 and info["qos_errors"] == 0
+    if cpu.workers > 1:
+        assert info["wake_generations"] > 0
+    assert info["qos_errors"] == 0
     for bad in (np.full_like(scale, 0x7fc1), scale.astype(np.int16), scale[:, :-1],
                 np.ndarray(scale.shape, np.uint16, bytearray(scale.nbytes+1), offset=1)):
         with pytest.raises(ValueError):

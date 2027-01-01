@@ -127,8 +127,16 @@ bool meta_aliases(const CpuHost& h, const CpuCall& c, const void* p, uint64_t n)
 bool safe_describe_fail_aliases(const CpuHost& h, const CpuCall* c, const void* p, uint64_t n,
                                 bool owned = false) noexcept {
     if (!c) return false;
-    if (meta_wraps(h, *c)) return true;
-    if (meta_aliases(h, *c, p, n)) return true;
+    if (wraps(&h, sizeof(h)) || (h.profile && wraps(h.profile, sizeof(*h.profile)))) return true;
+    if (overlaps(p, n, &h, sizeof(h)) ||
+        (h.profile && overlaps(p, n, h.profile, sizeof(*h.profile)))) return true;
+    // On incompatible ABI or undersized CpuCall, check only the header span
+    // guaranteed to exist and never inspect in/out/nin/nout.
+    const uint64_t call_bytes = std::min<uint64_t>(c->size, sizeof(CpuCall));
+    if (c->abi != CPU58_ABI || c->size < sizeof(CpuCall))
+        return wraps(c, call_bytes) || overlaps(p, n, c, call_bytes);
+    if (meta_wraps(h, *c) || meta_aliases(h, *c, p, n)) return true;
+    if (c->nin > 5 || c->nout > 2) return true;
     if (c->in && c->nin <= 5) {
         for (unsigned i = 0; i < c->nin; ++i) {
             if (owned && i && (c->op == C58_DFA_GREEDY || c->op == C58_BF16_DICT)) continue;

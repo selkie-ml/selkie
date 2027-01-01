@@ -270,7 +270,7 @@ def _numpy_gemm(temps, a, b, kind, out, *, full_k=False):
 
 
 def _reference58(temps, a, b, kind, out, policy):
-    if _policy(policy) == Contract58.FULL_K:
+    if _policy(policy, kind) == Contract58.FULL_K:
         _numpy_gemm(temps, a, b, kind, out, full_k=True)
     else:
         _numpy_gemm(temps, a, b, kind, out)
@@ -593,6 +593,12 @@ class CpuSmeRunner(BackendRunnerBase):
     def prepare58(self, op, flags, p, inputs, outputs, workers=0):
         if self.ext is None:
             raise NotImplementedError("CPU58 plans unavailable")
+        if self._episode is not None:
+            raise RuntimeError("prepare58 inside open_episode() is not supported; prepare plans outside episode scope")
+        if self.benchmark_full:
+            flags |= 64  # C58_BENCH_FULL
+        if workers == 0:
+            workers = self.workers
         return self.ext.prepare58(op, flags, p, inputs, outputs, workers)
 
     @_synchronized

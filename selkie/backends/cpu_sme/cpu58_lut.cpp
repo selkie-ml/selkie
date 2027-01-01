@@ -83,7 +83,9 @@ int bytes(const uint8_t *t, unsigned entries, const uint8_t *src, uint8_t *out,
     if (!t || !src || !out) return C58_EINVAL;
     for (size_t i = 0; i < n; ++i) if (src[i] >= entries) return C58_EBOUNDS;
 #ifdef SELKIE_SME2
-    if (entries == 16 && n >= 128 && has58(mask,C58_SME2|C58_LUTI4) && sme_svl() == 64) {
+    // On Apple M5 Ultra, NEON vqtbl1q_u8 beats per-128B scalar-pack + luti4
+    // (smstart/smstop + ldr zt0) by 19-29x. Keep luti4 when explicitly selected.
+    if (entries == 16 && n >= 128 && !(mask & C58_NEON) && has58(mask,C58_SME2|C58_LUTI4) && sme_svl() == 64) {
         alignas(64) uint32_t slots[16];
         alignas(64) uint8_t packed[64];
         for (int i = 0; i < 16; ++i) slots[i] = t[i];
@@ -123,7 +125,10 @@ int packed_lut58(const uint8_t *table, unsigned entries, const uint8_t *src, uns
         for (size_t i = 0; i < count; ++i) if (code(i)==3) return C58_EBOUNDS;
     size_t i = 0;
 #ifdef SELKIE_SME2
-    if ((bits == 2 || bits == 4) && has58(mask,C58_SME2|(bits == 2 ? C58_LUTI2 : C58_LUTI4))
+    // On Apple M5 Ultra, NEON packed4 beats per-128B luti4 by 9-12x; use luti4
+    // here only when NEON is not selected (e.g. explicit backend="luti4").
+    if ((bits == 2 || (bits == 4 && !(mask & C58_NEON))) &&
+        has58(mask,C58_SME2|(bits == 2 ? C58_LUTI2 : C58_LUTI4))
         && sme_svl() == 64) {
         alignas(64) uint32_t slots[16]{};
         for (unsigned j = 0; j < entries; ++j) slots[j] = table[j];

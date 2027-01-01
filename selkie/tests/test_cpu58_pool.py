@@ -26,9 +26,9 @@ def test_schema_and_bridge():
     assert set(runner.probe58) == set("status failed_mask permission_errno inspection_passed".split())
     assert set(runner.pool58) == set("""capacity active owner_participates parked pin_errors qos_errors
                                       completion_skew_ns benchmark_full""".split())
-    with pytest.raises(NotImplementedError, match="C58_EISA"):
+    with pytest.raises(ValueError, match="invalid CPU58 spec"):
         runner.prepare58(32, 0, (), (), ())
-    with pytest.raises(NotImplementedError, match="C58_EISA"):
+    with pytest.raises(ValueError, match="foreign CPU58 plan"):
         runner.run58(None, (), ())
 
 
@@ -151,6 +151,7 @@ int main() {
 """
     with tempfile.TemporaryDirectory(dir=".") as tmp:
         exe = Path(tmp, "cleanup")
-        subprocess.run(["c++", "-std=c++20", "-include", "thread", "-pthread", "-I",
-                        build_ext._ROOT, "-x", "c++", "-", "-o", exe], input=source, text=True, check=True)
+        subprocess.run(["c++", "-std=c++20", "-D__STDC_WANT_LIB_EXT1__=1", "-include", "thread",
+                        "-pthread", "-I", build_ext._ROOT, "-x", "c++", "-", "-o", exe],
+                       input=source, text=True, check=True)
         subprocess.run([exe], check=True, timeout=10)

@@ -11,7 +11,7 @@ namespace {
 #define F58(x) svreinterpret_f32(svdup_u32(std::bit_cast<uint32_t>(float(x))))
 INLINE58 svfloat32_t silu(svfloat32_t x) __arm_streaming __arm_preserves("za") {
     auto pg = svptrue_b32();
-    auto t = svmax_f32_x(pg,F58(-80),svmin_f32_x(pg,F58(80),svneg_f32_x(pg,x)));
+    auto t = svmax_f32_x(pg,F58(-87),svmin_f32_x(pg,F58(87),svneg_f32_x(pg,x)));
     auto n = svrintn_f32_x(pg,svmul_f32_x(pg,t,F58(1.44269504f)));
     auto r = svmls_f32_x(pg,t,n,F58(.69314718f));
     auto y = F58(1.f/40320);
@@ -25,8 +25,8 @@ INLINE58 svfloat32_t silu(svfloat32_t x) __arm_streaming __arm_preserves("za") {
     y = svmla_f32_x(pg,F58(1),y,r);
     auto power = svlsl_n_u32_x(pg,svreinterpret_u32(svadd_n_s32_x(pg,svcvt_s32_f32_x(pg,n),127)),23);
     auto out = svdiv_f32_x(pg,x,svmla_f32_x(pg,F58(1),y,svreinterpret_f32(power)));
-    // When x <= -80, exp(-x) overflows/saturates and true silu(x) underflows to -0.0f.
-    return svsel_f32(svcmple_f32(pg,x,F58(-80)),F58(-0.f),out);
+    // When x <= -87, exp(-x) approaches float32 overflow; true silu(x) <= 1.5e-36.
+    return svsel_f32(svcmple_f32(pg,x,F58(-87)),F58(-0.f),out);
 }
 
 template<int Tile, bool S8>
