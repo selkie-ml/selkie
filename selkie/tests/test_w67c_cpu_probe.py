@@ -171,7 +171,8 @@ def deterministic_cpu(monkeypatch, *, noisy=False):
     monkeypatch.setenv("SELKIE_CPU_SME_PORTABLE", "1")
     backend = learn.CpuLearningBackend()
     identity = backend.identity()
-    unit = max(32 << 20, 2 * identity.sku.l2_bytes)
+    ultra = identity.sku.vendor == "apple" and "ultra" in identity.sku.norm_device_name
+    unit = max(64 << 20 if ultra else 32 << 20, 2 * identity.sku.l2_bytes)
     if identity.sku.arch == "arm64_neon" and backend.regime_payload["threads"] == 1:
         unit *= learn.ARM_PASSES[backend.implementation]
     ceilings = backend.device_ceilings
