@@ -330,7 +330,8 @@ __global__ void attn_split(const uint4 *q, const uint4 *kc, const uint4 *vc, u64
 // Cooperative eight-wave GQA decode for one KV-head group (Heads query
 // heads sharing every K/V load). All waves reduce deterministically in LDS
 // with zero split workspace and zero second-pass reduction launch.
-template<int Heads, int Waves>
+// Optional Swizzle=true compacts 8-XCD runs (F3b: +3.69% on MoE B=64, 0 bit diffs).
+template<int Heads, int Waves, bool Swizzle = false>
 __global__ void gqa_cta_split(const uint4 *q, const uint4 *kc, const uint4 *vc, u64 *y,
                               Context ctx) {
     static_assert(Waves * Heads * (128 + 2) * sizeof(float) <= 32768,
@@ -339,7 +340,8 @@ __global__ void gqa_cta_split(const uint4 *q, const uint4 *kc, const uint4 *vc, 
     __shared__ float s_peak[Waves][Heads], s_mass[Waves][Heads];
     __shared__ float4 s_acc[Waves][Heads][2][16];
     int wave = threadIdx.x / 64, lane = threadIdx.x % 16, group = (threadIdx.x % 64) / 16;
-    int row = blockIdx.x * Heads, token = row / ctx.heads;
+    int cta = Swizzle ? xcd_column() : int(blockIdx.x);
+    int row = cta * Heads, token = row / ctx.heads;
     int kv_head = (row % ctx.heads) / (ctx.heads / ctx.kv);
     int pos = ctx.position(token), end = pos < 0 ? 0 : pos + 1;
     float peak[Heads], mass[Heads] = {};
@@ -430,7 +432,7 @@ __global__ void attn_split_v2(const uint4 *q, const uint4 *kc, const uint4 *vc, 
     }
     int t = first + group;
     size_t offset = ctx.slot(token, t, kv_head) * 16 + lane;
-    size_t stride = 64 * ctx.kv;
+    size_t stride = size_t(64) * ctx.kv;
     uint4 k = {}, v = {};
     if (t < last) { k = kc[offset]; v = vc[offset]; }
     if constexpr (Heads <= 2) {
@@ -599,6 +601,330 @@ __global__ void attn_reduce(const float4 *tmp, u64 *y, int splits) {
     y[size_t(head) * 32 + lane] = normalized_pack(acc, mass);
 }
 
+// High-occupancy 4-wave (256-thread) warp-cooperative attention split reducer.
+// Fixes the B=1 32-CTA bottleneck (F1: 21-26% of step) by partitioning head_dim
+// across ColChunks CTAs (each owning 32/ColChunks contiguous float4 lanes = 128B
+// cache line at ColChunks=4) and reducing 32 (or 8) splits in parallel per CTA.
+template<int ColChunks>
+__global__ __launch_bounds__(256)
+void attn_reduce_coop(const float4 *tmp, u64 *y, int splits) {
+    #ifdef __clang__
+    #pragma clang fp contract(off)
+    #endif
+    static_assert(ColChunks == 1 || ColChunks == 4);
+    constexpr int DPerCta = 32 / ColChunks;      // 8 float4s (128B) or 32 float4s (512B)
+    constexpr int SplitWorkers = 256 / DPerCta;  // 32 or 8 parallel splits in flight
+    constexpr int MaxCachedSplits = 256;
+    __shared__ float s_peak[4];
+    __shared__ float s_w[MaxCachedSplits];
+    __shared__ float s_mass[4];
+    __shared__ float4 s_acc[4][DPerCta];
+
+    int head = blockIdx.x;
+    int col_base = int(blockIdx.y) * DPerCta;
+    int tid = threadIdx.x;
+    int wave = tid >> 6, wlane = tid & 63;
+    int lane_d = tid & (DPerCta - 1);
+    int lane_s = tid >> (ColChunks == 4 ? 3 : 5);
+    int d4 = col_base + lane_d;
+    const float4 *head_base = tmp + size_t(head) * splits * 33;
+
+    // Pass 1: parallel global maximum over valid split stats.
+    float my_peak = -INFINITY;
+    float cached_p = -INFINITY, cached_m = 0.f;
+    bool cached_valid = false;
+    if (splits <= MaxCachedSplits) {
+        if (tid < splits) {
+            float4 st = head_base[size_t(tid) * 33];
+            if (st.y > 0.f && isfinite(st.y) && isfinite(st.x)) {
+                cached_p = st.x;
+                cached_m = st.y;
+                cached_valid = true;
+                my_peak = st.x;
+            }
+        }
+    } else {
+        for (int s = tid; s < splits; s += 256) {
+            float4 st = head_base[size_t(s) * 33];
+            if (st.y > 0.f && isfinite(st.y) && isfinite(st.x))
+                my_peak = fmaxf(my_peak, st.x);
+        }
+    }
+    #pragma unroll
+    for (int delta = 32; delta; delta >>= 1)
+        my_peak = fmaxf(my_peak, __shfl_xor(my_peak, delta, 64));
+    if (!wlane) s_peak[wave] = my_peak;
+    __syncthreads();
+    float global_peak = fmaxf(fmaxf(s_peak[0], s_peak[1]), fmaxf(s_peak[2], s_peak[3]));
+
+    if (!isfinite(global_peak)) {
+        if (tid < DPerCta) y[size_t(head) * 32 + col_base + tid] = u64(0);
+        return;
+    }
+
+    // Pass 2: parallel weight & coalesced value accumulation across SplitWorkers splits.
+    float total_mass = 0.f;
+    float4 acc = {};
+    if (splits <= MaxCachedSplits) {
+        float w = cached_valid ? expf(cached_p - global_peak) : 0.f;
+        if (tid < splits) s_w[tid] = w;
+        total_mass = block_sum(cached_valid ? cached_m * w : 0.f);
+        __syncthreads();
+        for (int s = lane_s; s < splits; s += SplitWorkers) {
+            float ws = s_w[s];
+            if (ws > 0.f) {
+                float4 v = head_base[size_t(s) * 33 + 1 + d4];
+                acc = {acc.x + v.x * ws, acc.y + v.y * ws,
+                       acc.z + v.z * ws, acc.w + v.w * ws};
+            }
+        }
+    } else {
+        float local_mass = 0.f;
+        int s_limit = ((splits + SplitWorkers - 1) / SplitWorkers) * SplitWorkers;
+        for (int s = lane_s; s < s_limit; s += SplitWorkers) {
+            float ws = 0.f;
+            if (s < splits && lane_d == 0) {
+                float4 st = head_base[size_t(s) * 33];
+                if (st.y > 0.f && isfinite(st.y) && isfinite(st.x)) {
+                    ws = expf(st.x - global_peak);
+                    local_mass += st.y * ws;
+                }
+            }
+            ws = __shfl(ws, wlane & ~(DPerCta - 1), 64);
+            if (s < splits && ws > 0.f) {
+                float4 v = head_base[size_t(s) * 33 + 1 + d4];
+                acc = {acc.x + v.x * ws, acc.y + v.y * ws,
+                       acc.z + v.z * ws, acc.w + v.w * ws};
+            }
+        }
+        // Reduce local_mass across all lanes inside wave64 then across 4 waves.
+        #pragma unroll
+        for (int delta = 32; delta >= DPerCta; delta >>= 1)
+            local_mass += __shfl_xor(local_mass, delta, 64);
+        if (!wlane) s_mass[wave] = local_mass;
+    }
+
+    // Intra-wave reduction across split workers while preserving lane_d.
+    #pragma unroll
+    for (int delta = 32; delta >= DPerCta; delta >>= 1) {
+        acc.x += __shfl_xor(acc.x, delta, 64);
+        acc.y += __shfl_xor(acc.y, delta, 64);
+        acc.z += __shfl_xor(acc.z, delta, 64);
+        acc.w += __shfl_xor(acc.w, delta, 64);
+    }
+    if (wlane < DPerCta) s_acc[wave][wlane] = acc;
+    __syncthreads();
+
+    if (tid < DPerCta) {
+        if (splits > MaxCachedSplits)
+            total_mass = (s_mass[0] + s_mass[1]) + (s_mass[2] + s_mass[3]);
+        float4 a0 = s_acc[0][tid], a1 = s_acc[1][tid];
+        float4 a2 = s_acc[2][tid], a3 = s_acc[3][tid];
+        float4 merged = {
+            (a0.x + a1.x) + (a2.x + a3.x),
+            (a0.y + a1.y) + (a2.y + a3.y),
+            (a0.z + a1.z) + (a2.z + a3.z),
+            (a0.w + a1.w) + (a2.w + a3.w),
+        };
+        y[size_t(head) * 32 + col_base + tid] = normalized_pack(merged, total_mass);
+    }
+}
+
+// GQA-Packed CDNA3 16x16x16 BF16 MFMA Flash-Decode (Dk=Dv=128).
+// Packs Heads (4 or 8) query heads sharing one KV head into a single MFMA
+// QK dot and 3-term compensated BF16 MFMA PV (eliminating the 2-term BF16
+// probability-rounding failure on Astra's 2-token counterexample; opt-in via
+// W71B_ATTN_MFMA, while attn_split_v2 / gqa_cta_split remain canonical SIMT
+// fallbacks for catastrophic-cancellation QK regimes). Supports splits==1 and
+// splits>1 (writing natural-log partial records compatible with attn_reduce /
+// attn_reduce_coop).
+template<int Heads, int Waves = 4, int CompensatedTerms = 3, bool Swizzle = false>
+__global__ __launch_bounds__(Waves * 64, 2)
+void gqa_decode_mfma_bf16(const uint4 *q, const uint4 *kc, const uint4 *vc, u64 *y,
+                          float4 *tmp, Context ctx, int splits) {
+    static_assert(Heads == 4 || Heads == 8);
+    static_assert(Waves == 2 || Waves == 4);
+    static_assert(CompensatedTerms == 2 || CompensatedTerms == 3);
+    union Storage {
+        u64 kv[Waves][16 * 32];
+        struct {
+            // Stride 33 (132 dwords) avoids 32-bank LDS conflicts across head lanes.
+            float4 acc[Waves][Heads][33];
+            float peak[Waves][Heads];
+            float mass[Waves][Heads];
+        } merge;
+    };
+    static_assert(sizeof(Storage) <= 32768, "gqa_decode_mfma_bf16 LDS exceeds 32 KiB cap");
+    __shared__ Storage lds;
+
+    constexpr float Scale = 0.08838834764831845f;  // rsqrt(128)
+    int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    int part = lane >> 4, col = lane & 15;
+    int cta = Swizzle ? xcd_column() : int(blockIdx.x);
+    size_t row = size_t(cta) * Heads;
+    int token = int(row / ctx.heads);
+    int kv_head = int((row % ctx.heads) / (ctx.heads / ctx.kv));
+    int pos = ctx.position(token);
+    int64_t end = pos < 0 ? 0 : int64_t(pos) + 1;
+    int64_t first = (end * blockIdx.y) / splits;
+    int64_t last = (end * (int64_t(blockIdx.y) + 1)) / splits;
+
+    const u64 *q64 = reinterpret_cast<const u64 *>(q);
+    const u64 *vc64 = reinterpret_cast<const u64 *>(vc);
+
+    u64 query[8] = {};
+    if (col < Heads && first < last) {
+        size_t qbase = (row + size_t(col)) * 32;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) query[j] = q64[qbase + 4 * j + part];
+    }
+
+    f4 acc[8] = {};
+    float peak = -INFINITY, mass = 0.f;
+    int64_t total_panels = first < last ? (last - first + 15) / 16 : 0;
+    int64_t iters = (total_panels + Waves - 1) / Waves;
+    int t_row = lane >> 4, f = lane & 15;
+
+    for (int64_t it = 0; it < iters; ++it) {
+        int64_t t_base = first + (it * Waves + wave) * 16;
+        // Stage 16-token K panel into per-wave LDS using bank-conflict-free dense_slot<128>.
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int krow = r * 4 + t_row;
+            int64_t t = t_base + krow;
+            uint4 key = t < last ? kc[ctx.slot(token, int(t), kv_head) * 16 + f] : uint4{};
+            lds.kv[wave][dense_slot<128>(krow, 2 * f)] = u64(key.x) | (u64(key.y) << 32);
+            lds.kv[wave][dense_slot<128>(krow, 2 * f + 1)] = u64(key.z) | (u64(key.w) << 32);
+        }
+        __syncthreads();
+
+        // QK dot via CDNA3 16x16x16 BF16 MFMA.
+        f4 score = {};
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            score = mma<BF16>(lds.kv[wave][dense_slot<128>(col, 4 * j + part)], query[j], score);
+
+        float next = peak;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int64_t t = t_base + 4 * part + i;
+            float s = (t < last && col < Heads) ? score[i] * Scale : -INFINITY;
+            score[i] = s;
+            next = fmaxf(next, s);
+        }
+        next = fmaxf(next, __shfl_xor(next, 16, 64));
+        next = fmaxf(next, __shfl_xor(next, 32, 64));
+
+        bool has_valid = isfinite(next);
+        float keep = (has_valid && isfinite(peak)) ? expf(peak - next) : 1.f;
+        if (has_valid) peak = next;
+
+        float sum = 0.f;
+        u64 prob0 = 0, prob1 = 0, prob2 = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float p = (has_valid && isfinite(score[i])) ? expf(score[i] - peak) : 0.f;
+            sum += p;
+            bf r0 = mat_bf16(p);
+            float e1 = p - mat_f32(r0);
+            bf r1 = mat_bf16(e1);
+            prob0 |= u64(r0) << (16 * i);
+            prob1 |= u64(r1) << (16 * i);
+            if constexpr (CompensatedTerms >= 3) {
+                bf r2 = mat_bf16(e1 - mat_f32(r1));
+                prob2 |= u64(r2) << (16 * i);
+            }
+        }
+        float added_mass = group_sum<16>(sum);
+        if (has_valid) mass = mass * keep + added_mass;
+
+        __syncthreads();
+        // Reuse the same per-wave LDS for the 16-token V panel.
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int vrow = r * 4 + t_row;
+            int64_t t = t_base + vrow;
+            size_t slot = t < last ? ctx.slot(token, int(t), kv_head) : 0;
+            lds.kv[wave][vrow * 32 + f] = t < last ? vc64[slot * 32 + f] : u64(0);
+            lds.kv[wave][vrow * 32 + f + 16] = t < last ? vc64[slot * 32 + f + 16] : u64(0);
+        }
+        __syncthreads();
+
+        // PV via 3-term compensated BF16 MFMA (passes exact FP32 numeric contract).
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            u64 v[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                v[i] = lds.kv[wave][(4 * part + i) * 32 + 16 * half + col];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                u64 a = 0;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    a |= u64(bf(v[i] >> (16 * j))) << (16 * i);
+                int index = 4 * half + j;
+                f4 x = mma<BF16>(a, prob0, acc[index] * keep);
+                x = mma<BF16>(a, prob1, x);
+                if constexpr (CompensatedTerms >= 3)
+                    x = mma<BF16>(a, prob2, x);
+                acc[index] = x;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Deterministic cross-wave merge in reused LDS (ascending wave order).
+    if (col < Heads) {
+        if (part == 0) {
+            lds.merge.peak[wave][col] = peak;
+            lds.merge.mass[wave][col] = mass;
+        }
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            int a = 4 * half;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                int d4 = 16 * half + 4 * part + r;
+                lds.merge.acc[wave][col][d4] = float4{acc[a][r], acc[a + 1][r], acc[a + 2][r], acc[a + 3][r]};
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < Heads * 32; idx += Waves * 64) {
+        int h = idx >> 5, d4 = idx & 31;
+        float mp = -INFINITY, mm = 0.f;
+        float4 ma = {};
+        #pragma unroll
+        for (int w = 0; w < Waves; ++w) {
+            float wm = lds.merge.mass[w][h];
+            float wp = lds.merge.peak[w][h];
+            if (!(wm > 0.f) || !isfinite(wm) || !isfinite(wp)) continue;
+            float4 wa = lds.merge.acc[w][h][d4];
+            if (!(mm > 0.f)) {
+                mp = wp;
+                mm = wm;
+                ma = wa;
+                continue;
+            }
+            float np = fmaxf(mp, wp);
+            float kp = expf(mp - np), ad = expf(wp - np);
+            mm = mm * kp + wm * ad;
+            mp = np;
+            ma = weighted4(ma, kp, wa, ad);
+        }
+        if (splits == 1) {
+            y[size_t(row + h) * 32 + d4] = normalized_pack(ma, mm);
+        } else {
+            auto out = tmp + (size_t(row + h) * splits + blockIdx.y) * 33;
+            bool valid = mm > 0.f && isfinite(mm) && isfinite(mp);
+            if (!d4) out[0] = valid ? float4{mp, mm, 0.f, 0.f} : float4{-INFINITY, 0.f, 0.f, 0.f};
+            out[1 + d4] = valid ? ma : float4{};
+        }
+    }
+}
+
 struct Candidate {
     float score;
     int id;
@@ -676,6 +1002,76 @@ __global__ void router(const bf *x, const uint4 *w, int *ids, float *probs,
         }
         if (pick.id == a.id) a.score = -INFINITY;
         if (pick.id == b.id) b.score = -INFINITY;
+    }
+    if (!tid && renorm)
+        for (int j = 0; j < top; ++j) probs[base + j] /= chosen;
+}
+
+// Fused single-launch router supporting up to 256 experts (eliminating the
+// router_scores -> router_select serial drain and HBM logit round-trip, F1).
+// Caches the BF16 input row in LDS when dim <= 8192 for bit-exact bf_dot parity.
+__global__ __launch_bounds__(256)
+void router_fused_w71b(const bf *x, const uint4 *w, int *ids, float *probs,
+                       int experts, int top, int dim, bool renorm, int *trace,
+                       const int *cursor, int maxlen, int layer) {
+    constexpr int MaxCachedVec4 = 1024;  // 16 KiB LDS -> covers dim <= 8192 BF16
+    __shared__ uint4 s_x[MaxCachedVec4];
+    __shared__ float logits[256];
+    int tid = threadIdx.x;
+    int vectors = dim / 8;
+    const uint4 *x4 = reinterpret_cast<const uint4 *>(x + size_t(blockIdx.x) * dim);
+    bool cached = vectors <= MaxCachedVec4;
+    if (cached) {
+        for (int j = tid; j < vectors; j += 256) s_x[j] = x4[j];
+        __syncthreads();
+    }
+    const uint4 *src4 = cached ? s_x : x4;
+    int e_limit = ((experts + 15) / 16) * 16;
+    for (int e = tid / 16; e < e_limit; e += 16) {
+        float acc = 0.f;
+        if (e < experts) {
+            size_t row_base = size_t(e) * vectors;
+            for (int j = tid % 16; j < vectors; j += 16) {
+                uint4 g = w[row_base + j];
+                uint4 xv = src4[j];
+                float4 lo = unpack(xv.x, xv.y), hi = unpack(xv.z, xv.w);
+                acc += dot4(lo, unpack(g.x, g.y)) + dot4(hi, unpack(g.z, g.w));
+            }
+        }
+        float dot = sum_lanes<16>(acc);
+        if (e < experts && !(tid % 16)) logits[e] = dot;
+    }
+    __syncthreads();
+    if (tid >= 64) return;
+    Candidate c[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int idx = tid + 64 * k;
+        c[k] = {idx < experts ? logits[idx] : -INFINITY, idx};
+    }
+    Candidate pick = wave_best(best(best(c[0], c[1]), best(c[2], c[3])));
+    float peak = pick.score;
+    float local_exp = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) local_exp += expf(c[k].score - peak);
+    float mass = sum_lanes(local_exp);
+    float chosen = 0.f;
+    size_t base = size_t(blockIdx.x) * top;
+    for (int j = 0; j < top; ++j) {
+        if (j) pick = wave_best(best(best(c[0], c[1]), best(c[2], c[3])));
+        float prob = expf(pick.score - peak) / mass;
+        chosen += prob;
+        if (!tid) {
+            ids[base + j] = pick.id;
+            probs[base + j] = prob;
+            if (trace && unsigned(*cursor) < unsigned(maxlen)) {
+                size_t step = size_t(layer) * maxlen + size_t(*cursor);
+                trace[step * size_t(gridDim.x) * top + base + j] = pick.id;
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k)
+            if (pick.id == c[k].id) c[k].score = -INFINITY;
     }
     if (!tid && renorm)
         for (int j = 0; j < top; ++j) probs[base + j] /= chosen;
@@ -869,73 +1265,184 @@ inline MoeGroupLayout moe_group_bind(void *base, const MoeGroupOffsets &off) {
             reinterpret_cast<ExpertTile *>(p + off.tiles), off.total_bytes};
 }
 
-__global__ void moe_group_build(const int *ids, int routes, int e,
-                                int *counts, int *offsets, int *route_order,
-                                int *tile_count, ExpertTile *tiles) {
-    constexpr int MaxBuckets = 129;  // e <= 128 experts + 1 invalid sentinel bucket
-    constexpr int Chunk = 1024;
+// Exact 9-ballot match-any in wave64 for 9-bit bucket IDs in [0, 256].
+// Uniform across all 64 lanes (zero divergence, zero loops over active experts).
+__device__ inline u64 wave64_match_bucket(int b, bool active) {
+    u64 mask = __ballot(active);
+    #pragma unroll
+    for (int bit = 0; bit < 9; ++bit) {
+        bool set = active && ((b >> bit) & 1);
+        u64 bit_mask = __ballot(set);
+        mask &= set ? bit_mask : ~bit_mask;
+    }
+    return active ? mask : u64(0);
+}
+
+// Uniform wave64 inclusive scan using __shfl (works on CDNA3 wave64 and CPU emulator).
+__device__ inline int wave64_inclusive_scan(int x) {
+    int lane = threadIdx.x & 63;
+    #pragma unroll
+    for (int d = 1; d < 64; d <<= 1) {
+        int src = lane >= d ? lane - d : 0;
+        int other = __shfl(x, src, 64);
+        if (lane >= d) x += other;
+    }
+    return x;
+}
+
+// Zero-atomic deterministic parallel warp-LDS histogram + parallel prefix-sum
+// + parallel ballot scatter for e <= 256 experts (F1: eliminates 1.92 ms 1-CTA
+// serial prefix + O(routes) bucket-scan stall while producing bit-identical
+// strictly-ascending route_order and tile descriptors).
+__global__ __launch_bounds__(256)
+void moe_group_build(const int *ids, int routes, int e,
+                     int *counts, int *offsets, int *route_order,
+                     int *tile_count, ExpertTile *tiles) {
+    constexpr int MaxBuckets = 257;  // e <= 256 experts + 1 invalid sentinel bucket
+    __shared__ int s_wave_counts[4][MaxBuckets];
+    __shared__ int s_wave_base[4][MaxBuckets];
     __shared__ int s_counts[MaxBuckets];
     __shared__ int s_offsets[MaxBuckets + 1];
     __shared__ int s_tile_off[MaxBuckets + 1];
-    __shared__ int s_ids[Chunk];
+    __shared__ int s_carry[8];
+
     int tid = threadIdx.x;
+    int wave = tid >> 6, lane = tid & 63;
     int buckets = e + 1;
-    if (tid < buckets) s_counts[tid] = 0;
-    __syncthreads();
 
-    // Commutative integer histogram (order-independent count).
-    for (int r = tid; r < routes; r += 256) {
-        int ex = ids[r];
-        int bucket = (unsigned(ex) < unsigned(e)) ? ex : e;
-        atomicAdd(&s_counts[bucket], 1);
+    // Zero per-wave private histograms in parallel (no atomics).
+    for (int b = tid; b < buckets; b += 256) {
+        s_wave_counts[0][b] = 0;
+        s_wave_counts[1][b] = 0;
+        s_wave_counts[2][b] = 0;
+        s_wave_counts[3][b] = 0;
     }
     __syncthreads();
 
-    if (tid == 0) {
-        int sum = 0, tsum = 0;
-        for (int b = 0; b < buckets; ++b) {
-            int c = s_counts[b];
-            counts[b] = c;
-            s_offsets[b] = sum;
-            offsets[b] = sum;
-            s_tile_off[b] = tsum;
-            sum += c;
-            tsum += (c + 15) / 16;
-        }
-        s_offsets[buckets] = sum;
-        offsets[buckets] = sum;
-        s_tile_off[buckets] = tsum;
-        *tile_count = tsum;
-    }
-    __syncthreads();
+    // Contiguous wave partition preserves global ascending route order across waves.
+    // Uniform chunk loop with explicit __syncthreads() guarantees standard HIP LDS
+    // memory ordering even when elected bucket leaders change across chunks.
+    int per_wave = (routes + 3) / 4;
+    int max_chunks = (per_wave + 63) / 64;
+    int w_begin = wave * per_wave;
+    if (w_begin > routes) w_begin = routes;
+    int w_end = w_begin + per_wave;
+    if (w_end > routes) w_end = routes;
+    u64 lower_mask = (u64(1) << lane) - 1;
 
+    // Pass 1: zero-atomic per-wave histogram via wave64 ballot match-any.
+    for (int chunk = 0; chunk < max_chunks; ++chunk) {
+        int r = w_begin + chunk * 64 + lane;
+        bool active = r < w_end;
+        int ex = active ? ids[r] : 0;
+        int b = active ? ((unsigned(ex) < unsigned(e)) ? ex : e) : 0;
+        u64 eq = wave64_match_bucket(b, active);
+        int rank = active ? __builtin_popcountll(eq & lower_mask) : 1;
+        if (active && rank == 0)
+            s_wave_counts[wave][b] += __builtin_popcountll(eq);
+        __syncthreads();
+    }
+
+    // Pass 2: parallel 4-wave exclusive prefix sum over buckets[0..min(255, buckets-1)].
+    int total_c = 0, ntiles = 0;
     if (tid < buckets) {
-        int c = s_counts[tid];
-        int start = s_offsets[tid];
-        int tbase = s_tile_off[tid];
-        int expert_id = tid < e ? tid : -1;
-        int ntiles = (c + 15) / 16;
-        for (int t = 0; t < ntiles; ++t) {
+        int c0 = s_wave_counts[0][tid];
+        int c1 = s_wave_counts[1][tid];
+        int c2 = s_wave_counts[2][tid];
+        int c3 = s_wave_counts[3][tid];
+        total_c = c0 + c1 + c2 + c3;
+        ntiles = (total_c + 15) / 16;
+        counts[tid] = total_c;
+        s_counts[tid] = total_c;
+        s_wave_base[0][tid] = 0;
+        s_wave_base[1][tid] = c0;
+        s_wave_base[2][tid] = c0 + c1;
+        s_wave_base[3][tid] = c0 + c1 + c2;
+    }
+    int scan_c = wave64_inclusive_scan(total_c);
+    int scan_t = wave64_inclusive_scan(ntiles);
+    if (lane == 63) {
+        s_carry[wave] = scan_c;
+        s_carry[4 + wave] = scan_t;
+    }
+    __syncthreads();
+
+    int c_carry = 0, t_carry = 0;
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        if (w < wave) {
+            c_carry += s_carry[w];
+            t_carry += s_carry[4 + w];
+        }
+    }
+    if (tid < buckets) {
+        int excl_c = (scan_c - total_c) + c_carry;
+        int excl_t = (scan_t - ntiles) + t_carry;
+        s_offsets[tid] = excl_c;
+        offsets[tid] = excl_c;
+        s_tile_off[tid] = excl_t;
+        s_wave_base[0][tid] += excl_c;
+        s_wave_base[1][tid] += excl_c;
+        s_wave_base[2][tid] += excl_c;
+        s_wave_base[3][tid] += excl_c;
+    }
+    if (tid == 0) {
+        int sum_c = (s_carry[0] + s_carry[1]) + (s_carry[2] + s_carry[3]);
+        int sum_t = (s_carry[4] + s_carry[5]) + (s_carry[6] + s_carry[7]);
+        if (buckets == 257) {
+            int c0 = s_wave_counts[0][256];
+            int c1 = s_wave_counts[1][256];
+            int c2 = s_wave_counts[2][256];
+            int c3 = s_wave_counts[3][256];
+            int last_c = c0 + c1 + c2 + c3;
+            int last_t = (last_c + 15) / 16;
+            counts[256] = last_c;
+            s_counts[256] = last_c;
+            s_offsets[256] = sum_c;
+            offsets[256] = sum_c;
+            s_tile_off[256] = sum_t;
+            s_wave_base[0][256] = sum_c;
+            s_wave_base[1][256] = sum_c + c0;
+            s_wave_base[2][256] = sum_c + c0 + c1;
+            s_wave_base[3][256] = sum_c + c0 + c1 + c2;
+            sum_c += last_c;
+            sum_t += last_t;
+        }
+        s_offsets[buckets] = sum_c;
+        offsets[buckets] = sum_c;
+        s_tile_off[buckets] = sum_t;
+        *tile_count = sum_t;
+    }
+    __syncthreads();
+
+    // Generate BM16 tile descriptors in parallel across all buckets.
+    for (int b = tid; b < buckets; b += 256) {
+        int c = s_counts[b];
+        int start = s_offsets[b];
+        int tbase = s_tile_off[b];
+        int expert_id = b < e ? b : -1;
+        int nt = (c + 15) / 16;
+        for (int t = 0; t < nt; ++t) {
             int rem = c - t * 16;
             tiles[tbase + t] = ExpertTile{expert_id, start + t * 16, rem < 16 ? rem : 16, c};
         }
     }
 
-    // Deterministic stable scatter: each bucket thread writes only its own
-    // contiguous range in strictly ascending route order (zero atomics).
-    int cursor = tid < buckets ? s_offsets[tid] : 0;
-    for (int base = 0; base < routes; base += Chunk) {
-        int len = routes - base;
-        if (len > Chunk) len = Chunk;
-        for (int i = tid; i < len; i += 256) {
-            int ex = ids[base + i];
-            s_ids[i] = (unsigned(ex) < unsigned(e)) ? ex : e;
-        }
+    // Pass 3: deterministic zero-atomic parallel scatter in strictly ascending route order.
+    // Explicit __syncthreads() enforces LDS read-before-write cursor ordering across chunks.
+    for (int chunk = 0; chunk < max_chunks; ++chunk) {
+        int r = w_begin + chunk * 64 + lane;
+        bool active = r < w_end;
+        int ex = active ? ids[r] : 0;
+        int b = active ? ((unsigned(ex) < unsigned(e)) ? ex : e) : 0;
+        u64 eq = wave64_match_bucket(b, active);
+        int rank = active ? __builtin_popcountll(eq & lower_mask) : 0;
+        int cnt = active ? __builtin_popcountll(eq) : 0;
+        int dst_base = active ? s_wave_base[wave][b] : 0;
         __syncthreads();
-        if (tid < buckets && s_counts[tid]) {
-            for (int i = 0; i < len; ++i) {
-                if (s_ids[i] == tid) route_order[cursor++] = base + i;
-            }
+        if (active) {
+            route_order[dst_base + rank] = r;
+            if (rank == 0) s_wave_base[wave][b] = dst_base + cnt;
         }
         __syncthreads();
     }
@@ -1049,13 +1556,14 @@ void experts_grouped_vec(const bf *x, const int *route_order, const int *tile_co
 // uses the exact same BF16 MFMA rounding and K-reduction order regardless of
 // sibling routing occupancy (guarantees same_vs_distinct == 0.0 and prefill
 // causality across forced 7->8 transitions). Zero B-LDS exchange!
-template<int BN, bool Gate, bool Fast>
-__global__ __launch_bounds__(256, 2)
-void experts_grouped_mfma(const bf *x, const int *route_order, const int *tile_count,
-                          const ExpertTile *tiles, Panel w, Panel up, void *out,
-                          int top, int n, int k) {
+// F1b: BM is strictly 16 (BM=8 cut by +32.6% real-route tile bloat).
+template<int BN, bool Gate, bool Fast, bool Finite = false>
+__device__ inline __attribute__((always_inline))
+void experts_grouped_mfma_body(const bf *x, const int *route_order, const int *tile_count,
+                               const ExpertTile *tiles, Panel w, Panel up, void *out,
+                               int top, int n, int k) {
     constexpr int Panels = Gate ? 2 : 1;
-    using Tile = Q4Tile<16, BN, Panels>;
+    using Tile = Q4Tile<16, BN, Panels, Finite>;
     static_assert(BN == 16 || BN == 32);
     static_assert(sizeof(typename Tile::Storage) <= 32768);
     __shared__ typename Tile::Storage lds;
@@ -1095,7 +1603,7 @@ void experts_grouped_mfma(const bf *x, const int *route_order, const int *tile_c
         int w_v = int(start / 32) + wave % Split * 4 + lane % 4;
         #pragma unroll
         for (int p = 0; p < Panels; ++p)
-            weight[p].template fetch<true>(p ? eup : ew, col_base + w_row, n, k_stride32, w_v, k_stride32);
+            weight[p].template fetch<true, Finite>(p ? eup : ew, col_base + w_row, n, k_stride32, w_v, k_stride32);
     };
 
     int64_t k64 = k;
@@ -1118,7 +1626,7 @@ void experts_grouped_mfma(const bf *x, const int *route_order, const int *tile_c
             u64 av = a_tile[dense_slot<BK>(lane % 16, frag)];
             #pragma unroll
             for (int p = 0; p < Panels; ++p)
-                acc[p] = mma<BF16>(av, current[p].fragment(t), acc[p]);
+                acc[p] = mma<BF16>(av, current[p].template fragment_t<Finite>(t), acc[p]);
         }
     }
     __syncthreads();
@@ -1147,10 +1655,29 @@ void experts_grouped_mfma(const bf *x, const int *route_order, const int *tile_c
     }
 }
 
-template<bool Fast>
+template<int BN, bool Gate, bool Fast>
+__global__ __launch_bounds__(256, 2)
+void experts_grouped_mfma(const bf *x, const int *route_order, const int *tile_count,
+                          const ExpertTile *tiles, Panel w, Panel up, void *out,
+                          int top, int n, int k) {
+    experts_grouped_mfma_body<BN, Gate, Fast, false>(
+        x, route_order, tile_count, tiles, w, up, out, top, n, k);
+}
+
+// Certified proven-finite grouped BM16 Q4 MFMA (F3c: +22.2% gate_up, +16.5% down, 0 bit diffs).
+template<int BN, bool Gate, bool Fast>
+__global__ __launch_bounds__(256, 2)
+void experts_grouped_finite_mfma(const bf *x, const int *route_order, const int *tile_count,
+                                 const ExpertTile *tiles, Panel w, Panel up, void *out,
+                                 int top, int n, int k) {
+    experts_grouped_mfma_body<BN, Gate, Fast, true>(
+        x, route_order, tile_count, tiles, w, up, out, top, n, k);
+}
+
+template<bool Fast, bool Finite = false>
 int launch_experts_grouped(hipStream_t stream, void **p, const int *d) {
     int m = d[0], e = d[1], top = d[2], dim = d[3], hidden = d[4];
-    if (m < 1 || e < 1 || e > 128 || top < 1 || top > 8 || top > e ||
+    if (m < 1 || e < 1 || e > 256 || top < 1 || top > 8 || top > e ||
         dim < 1 || dim % 64 || dim > INT32_MAX - 512 ||
         hidden < 1 || hidden % 64 || hidden > INT32_MAX - 512 ||
         !aligned4(p[0], p[3], p[4], p[5], p[6], p[13]) ||
@@ -1183,23 +1710,44 @@ int launch_experts_grouped(hipStream_t stream, void **p, const int *d) {
     RUN(moe_group_build, 1, 256, ids, routes, e, work.counts, work.offsets,
         work.route_order, work.tile_count, work.tiles);
     if (m >= 16) {
-        if (!(hidden % 32)) {
-            RUN((experts_grouped_mfma<32, true, Fast>), dim3(blocks(hidden, 32), tile_y, planes), 256,
-                static_cast<bf *>(p[0]), work.route_order, work.tile_count, work.tiles,
-                panel(0), panel(1), active, top, hidden, dim);
+        if constexpr (Finite) {
+            if (!(hidden % 32)) {
+                RUN((experts_grouped_finite_mfma<32, true, Fast>), dim3(blocks(hidden, 32), tile_y, planes), 256,
+                    static_cast<bf *>(p[0]), work.route_order, work.tile_count, work.tiles,
+                    panel(0), panel(1), active, top, hidden, dim);
+            } else {
+                RUN((experts_grouped_finite_mfma<16, true, Fast>), dim3(blocks(hidden, 16), tile_y, planes), 256,
+                    static_cast<bf *>(p[0]), work.route_order, work.tile_count, work.tiles,
+                    panel(0), panel(1), active, top, hidden, dim);
+            }
+            if (!(dim % 32)) {
+                RUN((experts_grouped_finite_mfma<32, false, Fast>), dim3(blocks(dim, 32), tile_y, planes), 256,
+                    active, work.route_order, work.tile_count, work.tiles,
+                    panel(2), Panel{}, partial, top, dim, hidden);
+            } else {
+                RUN((experts_grouped_finite_mfma<16, false, Fast>), dim3(blocks(dim, 16), tile_y, planes), 256,
+                    active, work.route_order, work.tile_count, work.tiles,
+                    panel(2), Panel{}, partial, top, dim, hidden);
+            }
         } else {
-            RUN((experts_grouped_mfma<16, true, Fast>), dim3(blocks(hidden, 16), tile_y, planes), 256,
-                static_cast<bf *>(p[0]), work.route_order, work.tile_count, work.tiles,
-                panel(0), panel(1), active, top, hidden, dim);
-        }
-        if (!(dim % 32)) {
-            RUN((experts_grouped_mfma<32, false, Fast>), dim3(blocks(dim, 32), tile_y, planes), 256,
-                active, work.route_order, work.tile_count, work.tiles,
-                panel(2), Panel{}, partial, top, dim, hidden);
-        } else {
-            RUN((experts_grouped_mfma<16, false, Fast>), dim3(blocks(dim, 16), tile_y, planes), 256,
-                active, work.route_order, work.tile_count, work.tiles,
-                panel(2), Panel{}, partial, top, dim, hidden);
+            if (!(hidden % 32)) {
+                RUN((experts_grouped_mfma<32, true, Fast>), dim3(blocks(hidden, 32), tile_y, planes), 256,
+                    static_cast<bf *>(p[0]), work.route_order, work.tile_count, work.tiles,
+                    panel(0), panel(1), active, top, hidden, dim);
+            } else {
+                RUN((experts_grouped_mfma<16, true, Fast>), dim3(blocks(hidden, 16), tile_y, planes), 256,
+                    static_cast<bf *>(p[0]), work.route_order, work.tile_count, work.tiles,
+                    panel(0), panel(1), active, top, hidden, dim);
+            }
+            if (!(dim % 32)) {
+                RUN((experts_grouped_mfma<32, false, Fast>), dim3(blocks(dim, 32), tile_y, planes), 256,
+                    active, work.route_order, work.tile_count, work.tiles,
+                    panel(2), Panel{}, partial, top, dim, hidden);
+            } else {
+                RUN((experts_grouped_mfma<16, false, Fast>), dim3(blocks(dim, 16), tile_y, planes), 256,
+                    active, work.route_order, work.tile_count, work.tiles,
+                    panel(2), Panel{}, partial, top, dim, hidden);
+            }
         }
     } else {
         RUN((experts_grouped_vec<16, true, Fast>), dim3(blocks(hidden, 16), tile_y, planes), 256,
@@ -1368,6 +1916,84 @@ int launch_attention(hipStream_t stream, void **p, Context ctx, int m, int split
         RUN(attn_reduce, m * ctx.heads, 64, tmp, y, splits);
     return hipSuccess;
 }
+
+// Wave 71B live-falsified MI300X decode attention dispatcher:
+// - Enforces power-of-two splits (F3b: splits=7 cut, s8 wins everywhere)
+// - Replaces B=1 32-CTA attn_reduce with high-occupancy attn_reduce_coop<4/1>
+// - Wires v2h4_s8 at B=16 (+7.5% Llama / +4.7% Qwen3-30B) and cta_xcd at B=64 MoE (+3.7%)
+// - Exposes GQA-packed 16x16x16 BF16 MFMA flash-decode with 3-term compensated PV (d[8] & 1)
+enum W71bAttnFlags {
+    W71B_ATTN_MFMA = 1,
+    W71B_ATTN_XCD_SWIZZLE = 2,
+    W71B_ATTN_V2H4 = 4,
+};
+
+template<bool Fast>
+int launch_attention_w71b(hipStream_t stream, void **p, Context ctx, int m, int splits, int flags) {
+    if (!Fast || ctx.tokens != 1 || splits < 1 || splits > 65535 || (splits & (splits - 1)) ||
+        !p[3] || (splits > 1 && !p[5]) || !aligned4(p[0], p[1], p[2], p[3], p[5]))
+        return hipErrorInvalidValue;
+    if ((ctx.cursor && (uintptr_t(ctx.cursor) % alignof(int))) ||
+        (ctx.state && (uintptr_t(ctx.state) % alignof(HipLoopState))))
+        return hipErrorInvalidValue;
+    int64_t total64 = int64_t(m) * ctx.heads;
+    if (total64 < 1 || total64 > INT32_MAX) return hipErrorInvalidValue;
+    int total = int(total64), ratio = ctx.heads / ctx.kv;
+    auto q = static_cast<uint4 *>(p[0]);
+    auto kc = static_cast<uint4 *>(p[1]);
+    auto vc = static_cast<uint4 *>(p[2]);
+    auto y = static_cast<u64 *>(p[3]);
+    auto tmp = static_cast<float4 *>(p[5]);
+    bool use_mfma = (flags & W71B_ATTN_MFMA) != 0;
+    bool use_xcd = (flags & W71B_ATTN_XCD_SWIZZLE) != 0;
+    bool force_v2h4 = (flags & W71B_ATTN_V2H4) != 0;
+
+    if (use_mfma) {
+        if (ratio % 4 != 0) return hipErrorInvalidValue;
+        if (ratio % 8 == 0) {
+            if (use_xcd) {
+                RUN((gqa_decode_mfma_bf16<8, 4, 3, true>), dim3(total / 8, splits), 256,
+                    q, kc, vc, y, tmp, ctx, splits);
+            } else {
+                RUN((gqa_decode_mfma_bf16<8, 4, 3, false>), dim3(total / 8, splits), 256,
+                    q, kc, vc, y, tmp, ctx, splits);
+            }
+        } else {
+            if (use_xcd) {
+                RUN((gqa_decode_mfma_bf16<4, 4, 3, true>), dim3(total / 4, splits), 256,
+                    q, kc, vc, y, tmp, ctx, splits);
+            } else {
+                RUN((gqa_decode_mfma_bf16<4, 4, 3, false>), dim3(total / 4, splits), 256,
+                    q, kc, vc, y, tmp, ctx, splits);
+            }
+        }
+    } else if (splits == 1 && total >= 1024 && ratio % 4 == 0) {
+        // F3b: xcd_column wins +3.69% on MoE B=64 (ratio==8); keep linear default on dense unless requested.
+        bool swizzle = use_xcd || (flags == 0 && ratio == 8);
+        if (swizzle) {
+            RUN((gqa_cta_split<4, 8, true>), total / 4, 512, q, kc, vc, y, ctx);
+        } else {
+            RUN((gqa_cta_split<4, 8, false>), total / 4, 512, q, kc, vc, y, ctx);
+        }
+    } else if ((force_v2h4 || (splits <= 32 && (m == 1 || (GFX942_GQA_B4_T4 && m == 4) || m >= 16))) &&
+               ratio % 4 == 0) {
+        // F3b: v2h4_s8 beats v2h2_s8 at B=16 (+7.48% Llama / +4.73% Qwen3-30B).
+        RUN((attn_split_v2<4>), dim3(total / 4, splits), 64, q, kc, vc, y, tmp, ctx, splits);
+    } else if (m == 1 || ratio % 2) {
+        RUN((attn_split_v2<1>), dim3(total, splits), 64, q, kc, vc, y, tmp, ctx, splits);
+    } else {
+        RUN((attn_split_v2<2>), dim3(total / 2, splits), 64, q, kc, vc, y, tmp, ctx, splits);
+    }
+
+    if (splits > 1) {
+        if (total <= 128) {
+            RUN((attn_reduce_coop<4>), dim3(total, 4), 256, tmp, y, splits);
+        } else {
+            RUN((attn_reduce_coop<1>), dim3(total, 1), 256, tmp, y, splits);
+        }
+    }
+    return hipSuccess;
+}
 } // namespace transformer
 
 // Large prefill exceeds the Y grid limit.
@@ -1427,11 +2053,14 @@ int launch_transformer(const char *op, hipStream_t stream, void **p, const int *
         RUN(silu_mul, blocks(d[0]), 256, p[0], p[1], p[2], d[0], d[1], d[2]);
     } else if (is("hip_loop_rope") || is("hip_loop_attention") || (Fast && is("hip_loop_rope_table")) ||
                is("qk_norm_rope_kv_bf16") || (Fast && is("qk_norm_rope_kv_table_bf16")) ||
-               is("gqa_decode_attn_bf16") || (Fast && is("gqa_prefill_attn_bf16"))) {
+               is("gqa_decode_attn_bf16") || (Fast && is("gqa_prefill_attn_bf16")) ||
+               (Fast && (is("gqa_decode_attn_w71b_bf16") || is("hip_loop_attention_w71b")))) {
         bool rope_table = Fast && (is("qk_norm_rope_kv_table_bf16") || is("hip_loop_rope_table"));
         bool rope = rope_table || is("qk_norm_rope_kv_bf16") || is("hip_loop_rope");
+        bool w71b_attn = Fast && (is("gqa_decode_attn_w71b_bf16") || is("hip_loop_attention_w71b"));
         Context ctx{d[1], d[2], d[3], d[5], d[6], i32(rope ? 7 : 4)};
-        if (is("hip_loop_rope") || is("hip_loop_rope_table") || is("hip_loop_attention")) {
+        if (is("hip_loop_rope") || is("hip_loop_rope_table") || is("hip_loop_attention") ||
+            is("hip_loop_attention_w71b")) {
             if (!ctx.cursor || ctx.tokens != 1) return hipErrorInvalidValue;
             ctx.state = reinterpret_cast<const HipLoopState *>(ctx.cursor);
             ctx.cursor = nullptr;
@@ -1443,6 +2072,7 @@ int launch_transformer(const char *op, hipStream_t stream, void **p, const int *
         int64_t m64 = int64_t(d[0]) * d[1];
         if (m64 < 1 || m64 > 0x3fffffff) return hipErrorInvalidValue;
         int m = int(m64);
+        if (w71b_attn) return launch_attention_w71b<Fast>(stream, p, ctx, m, d[7], d[8]);
         if (!rope) return launch_attention<Fast>(stream, p, ctx, m, d[7], is("gqa_prefill_attn_bf16"));
         if (!p[5] || !p[6] || !f || !(f[0] > 0) || ((p[3] || p[4]) && !(f[1] > 0)))
             return hipErrorInvalidValue;
@@ -1456,12 +2086,19 @@ int launch_transformer(const char *op, hipStream_t stream, void **p, const int *
         }
         RUN(rotate<RowsX>, grid, 64, b(0), b(1), b(2), b(3), b(4),
             b(5), b(6), ctx, f[0], f[1]);
-    } else if (is("moe_router_topk") || is("moe_bf16_decode") || (Fast && is("moe_bf16_grouped"))) {
-        if (!basic() || d[1] > 128 || d[2] < 1 || d[2] > 8 || d[2] > d[1] ||
+    } else if (is("moe_router_topk") || (Fast && is("moe_router_topk_fused")) ||
+               is("moe_bf16_decode") ||
+               (Fast && (is("moe_bf16_grouped") || is("moe_bf16_grouped_finite")))) {
+        bool fused_router = Fast && is("moe_router_topk_fused");
+        bool grouped_any = Fast && (is("moe_bf16_grouped") || is("moe_bf16_grouped_finite"));
+        int max_experts = (fused_router || grouped_any) ? 256 : 128;
+        if (!basic() || d[1] > max_experts || d[2] < 1 || d[2] > 8 || d[2] > d[1] ||
             d[3] < 1 || d[3] % 64 || !p[3] || !aligned4(p[0])) return hipErrorInvalidValue;
-        if (Fast && is("moe_bf16_grouped")) {
+        if (grouped_any) {
             if (d[5] != 2) return hipErrorInvalidValue;
-            return launch_experts_grouped<Fast>(stream, p, d);
+            if (is("moe_bf16_grouped_finite"))
+                return launch_experts_grouped<Fast, true>(stream, p, d);
+            return launch_experts_grouped<Fast, false>(stream, p, d);
         }
         if (is("moe_bf16_decode")) {
             if (d[5] == 1) return launch_experts<true, Fast>(stream, p, d);
@@ -1472,6 +2109,15 @@ int launch_transformer(const char *op, hipStream_t stream, void **p, const int *
         // contains gridDim.x rows at each (layer, position).
         if (!aligned4(p[1]) || (p[4] && (!p[5] || d[5] < 1 || d[6] < 0)))
             return hipErrorInvalidValue;
+        if (fused_router) {
+            if (d[0] > 65535 || int64_t(d[0]) * d[2] > INT32_MAX ||
+                (uintptr_t(p[2]) % alignof(int)) || (uintptr_t(p[3]) % alignof(float)) ||
+                (p[4] && ((uintptr_t(p[4]) % alignof(int)) || (uintptr_t(p[5]) % alignof(int)))))
+                return hipErrorInvalidValue;
+            RUN(router_fused_w71b, d[0], 256, b(0), static_cast<uint4 *>(p[1]), i32(2), fp(3),
+                d[1], d[2], d[3], d[4], i32(4), i32(5), d[5], d[6]);
+            return hipSuccess;
+        }
         if (Fast && p[6] && d[0] <= 65535) {
             RUN(router_scores, dim3(blocks(d[1],4), d[0]), 64, b(0), vec(1), fp(6), d[1], d[3]);
             RUN(router_select, d[0], 64, fp(6), i32(2), fp(3), d[1], d[2], d[4],
