@@ -13,7 +13,7 @@ from jax import lax
 from ...lower.tpu_schedule import packed_panel_rows as packed_panel_rows
 from .kernels.flash_attn_fp8_kv import (
     DEFAULT_FAST_KV_DTYPE as DEFAULT_FAST_KV_DTYPE, FAST_KV_DTYPES, PIPELINED_DECODE,
-    _block_width, dequantize_kv, encode_kv, flash_attn_fp8_kv, flash_attn_fp8_kv_decode,
+    _block_width, _validate_num_splits, dequantize_kv, encode_kv, flash_attn_fp8_kv, flash_attn_fp8_kv_decode,
     probability_gain, quantize_query, resolve_kv_dtype,
 )
 from .kernels.post_qkv_rope import post_qkv_rope_kv_write
@@ -93,6 +93,31 @@ def recommended_dense_q4_mode(batch, *, layout=None):
     return "w4a16_factored_pair" if batch <= 16 else "w4a16_centered_mxu_bf16"
 
 
+class DecodeConfig(NamedTuple):
+    mode: str
+    backend: str
+    group_size: int
+    kv_dtype: str
+    tile_kv: int
+    num_splits: int | None
+
+
+def recommended_decode_config(batch: int, *, kv_dtype: str = "e5m2", group_size: int = 128,
+                              layout: str = "byte_pair", parity_ok: bool = True) -> DecodeConfig:
+    """Phase B candidate for one-byte caches. Choose before packing the banks.
+
+    A failed parity gate or unsupported group selects the conservative G64
+    factored path for the requested packing layout and cache format.
+    """
+    mode = recommended_dense_q4_mode(batch, layout=layout)
+    if resolve_kv_dtype(kv_dtype) not in FAST_KV_DTYPES:
+        raise ValueError("expected a one-byte KV dtype")
+    if not parity_ok or type(group_size) is not int or group_size not in (64, 128):
+        return DecodeConfig(recommended_dense_q4_mode(1, layout=layout), "xla_folded_pmask",
+                            64, kv_dtype, 512, None)
+    return DecodeConfig(mode, "v6e_split_kv_decode", group_size, kv_dtype, 512, None)
+
+
 class DecodeWeights(NamedTuple):
     norms: tuple
     projections: tuple
@@ -140,8 +165,9 @@ def append_kv(cache, layer, pos, pair, scales=None, *, block_size=None):
 
 
 def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
-                     tile_kv=512, layer_idx=None, block_size=None):
+                     tile_kv=512, layer_idx=None, block_size=None, num_splits: int | None = None):
     """[B,KV,G,D] GQA with a shared scalar position and inclusive causal prefix."""
+    _validate_num_splits(num_splits)
     b, h, g, d = q.shape
     length = kv.shape[-2]
     if backend in ("pallas_decode", "pallas_decode_fp8_dot", *PIPELINED_DECODE):
@@ -149,7 +175,7 @@ def decode_attention(q, kv, pos, scales=None, *, backend="xla", interpret=False,
         ks, vs = (None, None) if scales is None else scales
         return flash_attn_fp8_kv_decode(
             q, k, v, pos, k_scale=ks, v_scale=vs, layer_idx=layer_idx, tile_kv=tile_kv,
-            backend=backend if backend in PIPELINED_DECODE else "pallas_decode",
+            backend=backend if backend in PIPELINED_DECODE else "pallas_decode", num_splits=num_splits,
             fp8_dot=backend.endswith("fp8_dot"), interpret=interpret, block_size=block_size).reshape(b, -1)
     folded_chunk = backend == "xla_folded_pmask_chunked"
     if layer_idx is not None and not folded_chunk:
@@ -313,7 +339,8 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                 compact_routes=False, expert_chunk=128, fuse_qkv_norm=False, block_size=None,
                 fuse_post_qkv=False, dma_slots=2, interleaved_rope=False,
                 symmetric_zero_bias: bool = False, vmem_resident: bool = False,
-                fuse_o_residual_norm: bool = False, group_size: int = 64):
+                fuse_o_residual_norm: bool = False, group_size: int = 64, num_splits: int | None = None,
+                two_stage_moe: bool = False, moe_workers: int = 4):
     """Build a stack over layer-major banks, with one carried [L,2,B,KV,S,D] cache.
 
     The optional trace returns per-layer residuals and selected expert IDs for
@@ -325,9 +352,15 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
     fuse_post_qkv=True selects split KV writes. "inplace" instead updates
     aligned cache tiles through a Pallas input/output alias.
     For MoE, fuse_o_residual_norm returns both streams from the O kernel.
-    vmem_resident mixes routes in the coarse expert kernel. The optional
-    zero-bias certification applies to both dense and expert banks.
+    vmem_resident mixes routes in the coarse expert kernel. two_stage_moe
+    instead sums private FP32 worker outputs. The optional zero-bias
+    certification applies to both dense and expert banks.
     """
+    _validate_num_splits(num_splits)
+    if two_stage_moe and (not spec.experts or vmem_resident):
+        raise ValueError("two_stage_moe requires experts and vmem_resident=False")
+    if type(moe_workers) is not int or moe_workers < 1:
+        raise ValueError("moe_workers must be a positive integer")
     if type(group_size) is not int or group_size not in (64, 128):
         raise ValueError("group_size must be 64 or 128")
     layout = "byte_pair" if mode.startswith("w4a8") else "bf16_pair"
@@ -387,7 +420,7 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                 q, pair = rope_token(qkv, pos, spec, qk, interleaved=interleaved_rope)
                 cache = append_kv(cache, local, pos, pair, scale, block_size=block_size)
             a = decode_attention(q, cache, pos, scale, backend=backend, interpret=interpret,
-                                 tile_kv=tile_kv, layer_idx=local, block_size=block_size)
+                                 tile_kv=tile_kv, layer_idx=local, block_size=block_size, num_splits=num_splits)
             ids = None
             if not spec.experts and fuse == 3:
                 x = stream(a, banks[1:], residual=x, norm=n2)
@@ -402,6 +435,7 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
                     x = x + ragged_gmm_moe(y, weights.experts, ids, probs, layer_idx=i,
                                            compact_routes=compact_routes, k_chunk=expert_chunk,
                                            vmem_resident=vmem_resident, dma_slots=expert_slots,
+                                           two_stage_moe=two_stage_moe, moe_workers=moe_workers,
                                            symmetric_zero_bias=symmetric_zero_bias,
                                            q4_decode=expert_mode or variant, interpret=interpret)
                 elif fuse == 2:
@@ -428,7 +462,8 @@ def make_decode(spec, mode, *, backend="xla", tile_kv=512, fusion=3, k_chunk=256
     return decode
 
 
-def make_decode_burst(spec, mode, *, burst_steps: int = 1, return_history: bool = False, **kwargs):
+def make_decode_burst(spec, mode, *, burst_steps: int = 1, return_history: bool = False,
+                      num_splits: int | None = None, **kwargs):
     """Feed the residual stream through consecutive positions in one device loop.
 
     Donate argument 4 of the jitted function to reuse the cache allocation.
@@ -438,7 +473,7 @@ def make_decode_burst(spec, mode, *, burst_steps: int = 1, return_history: bool 
         raise ValueError("burst_steps must be 1, 4, 8 or 16")
     if kwargs.get("trace") and (burst_steps > 1 or return_history):
         raise ValueError("trace requires a single decode step without return_history")
-    decode = make_decode(spec, mode, **kwargs)
+    decode = make_decode(spec, mode, num_splits=num_splits, **kwargs)
 
     def burst(x, weights, pos, scales, cache, *, first_layer=0):
         if cache.shape[-2] < burst_steps:

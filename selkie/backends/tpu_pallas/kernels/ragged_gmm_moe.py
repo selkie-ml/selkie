@@ -306,7 +306,8 @@ def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a1
                    down=None, shared=None, arch="v6e", interpret=False,
                    max_chunk_rows=None, pipeline_dma=True, q4_decode=None, k_chunk=128,
                    layer_idx=None, compact_routes=False, tile_m=None, vmem_resident: bool = False,
-                   dma_slots: int = 2, symmetric_zero_bias: bool = False):
+                   dma_slots: int = 2, symmetric_zero_bias: bool = False,
+                   two_stage_moe: bool = False, moe_workers: int = 4):
     """Route [M,K] rows to [E,N,K] weights, returning weighted [M,N].
 
     Pass pack_moe_weights_tpu output to run the persistent BF16 pipeline
@@ -335,7 +336,15 @@ def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a1
     Keep logical gu_shape and dn_shape per layer so routing stays local.
     vmem_resident keeps up to 64 input and output rows on chip and streams
     coarse panel pairs once per active expert, with two or three DMA slots.
+    two_stage_moe shards active experts over moe_workers, then reduces
+    their FP32 partial outputs. It requires coarse split panels.
     """
+    if two_stage_moe and (vmem_resident or not isinstance(weights, PackedTpuMoeWeights)
+                          or not weights.coarse_panels or weights.q4_layout == "legacy"
+                          or x.shape[0] > 64):
+        raise ValueError("two_stage_moe requires coarse split panels, <=64 rows and vmem_resident=False")
+    if type(moe_workers) is not int or moe_workers < 1:
+        raise ValueError("moe_workers must be a positive integer")
     if tile_m is not None and (type(tile_m) is not int or tile_m not in (8, 16, 64)
                                or isinstance(weights, PackedTpuMoeWeights)):
         raise ValueError("tile_m requires raw weights and 8, 16 or 64 rows")
@@ -345,6 +354,7 @@ def ragged_gmm_moe(x, weights, ids, probabilities, *, codec="q4_g64", mode="w4a1
         return _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_rows,
                            q4_decode=q4_decode, k_chunk=k_chunk, layer_idx=layer_idx,
                            compact_routes=compact_routes, vmem_resident=vmem_resident,
+                           two_stage_moe=two_stage_moe, moe_workers=moe_workers,
                            dma_slots=dma_slots, symmetric_zero_bias=symmetric_zero_bias)
     if (q4_decode not in (None, "auto", "legacy") or k_chunk != 128 or layer_idx is not None
             or vmem_resident or dma_slots != 2 or symmetric_zero_bias):
@@ -2077,8 +2087,92 @@ def _project_coarse_vmem_resident_tpu(x, safe, probabilities, weights, interpret
     return out[:m]
 
 
+def _project_two_stage_moe(x, safe, probabilities, weights, interpret, q4_decode, k_chunk, *,
+                           offset, dma_slots: int, symmetric_zero_bias: bool, workers: int):
+    """One panel ring per worker. Only the selected VMEM rows are updated."""
+    m, d = x.shape
+    gu, dn = weights.gu_panels, weights.dn_panels
+    total, owners, starts, ends, positions, capacity = _compact_routes(
+        safe, weights.gu_shape[0], by_expert=True)
+    workers = min(workers, owners.size)
+    # Preserve individual routes, including duplicates and zero weights.
+    # Padding targets a private sink row that never reaches the reduction.
+    tokens = jnp.full(capacity, m, jnp.int32).at[positions].set(
+        jnp.repeat(jnp.arange(m, dtype=jnp.int32), safe.shape[1]), unique_indices=True)
+    probs = jnp.zeros(capacity, jnp.float32).at[positions].set(
+        jnp.asarray(probabilities, jnp.float32).ravel(), unique_indices=True)
+    # A token is a whole aligned VMEM tile. Scalar SMEM indices can then
+    # address arbitrary rows without a selector dot or an HBM gather.
+    width = _round_up(d, 1024)
+    src = jnp.pad(x.astype(jnp.bfloat16), ((0, 1), (0, width-d))).reshape(m+1, 8, width//8)
+
+    def kernel(count, ids, begin, end, rows, p, inputs, gate_up, down, out,
+               gu_buf, dn_buf, gu_sem, dn_sem):
+        worker = pl.program_id(0)
+        zero = jnp.int32(0)
+        size = lax.div(count[0] + workers-1-worker, jnp.int32(workers))
+
+        def slot(i):
+            return i & 1 if dma_slots == 2 else lax.rem(i, jnp.int32(3))
+
+        def copies(i):
+            s, e = slot(i), ids[worker + i*workers]
+            return (pltpu.make_async_copy(gate_up.at[e, zero, zero], gu_buf.at[s], gu_sem.at[s]),
+                    pltpu.make_async_copy(down.at[e, zero, zero], dn_buf.at[s], dn_sem.at[s]))
+
+        def start(i):
+            @pl.when(i < size)
+            def prefetch():
+                for op in copies(i):
+                    op.start()
+
+        for i in range(dma_slots-1):
+            start(jnp.int32(i))
+        out[...] = jnp.zeros(src.shape, jnp.float32)
+
+        def expert(i, _):
+            start(i + (dma_slots-1))
+            for op in copies(i):
+                op.wait()
+            owner = worker + i*workers
+
+            def chunk(c, _):
+                tokens = [rows[c*8+r] for r in range(8)]
+                lhs = jnp.stack([inputs[t] for t in tokens]).reshape(8, width)[:, :d]
+                result = _coarse_swiglu(lhs, gu_buf, dn_buf, slot(i), weights.tile_n, q4_decode,
+                                        k_chunk, symmetric_zero_bias, group_size=weights.group_size)
+                result = result.astype(jnp.float32)
+                bad = jnp.max((~jnp.isfinite(result)).astype(jnp.int32), axis=1, keepdims=True)
+                result = jnp.where(bad > 0, jnp.nan, result)
+                if width != d:
+                    result = jnp.pad(result, ((0, 0), (0, width-d)))
+                for r, t in enumerate(tokens):
+                    out[t] += p[c*8+r] * result[r:r+1].reshape(8, width//8)
+
+            lax.fori_loop(begin[owner], end[owner], chunk, None)
+
+        lax.fori_loop(zero, size, expert, None)
+
+    hbm = pl.BlockSpec(memory_space=pl.ANY)
+    vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
+    grid = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=6, grid=(workers,), in_specs=(pl.BlockSpec(), hbm, hbm),
+        out_specs=pl.BlockSpec((None, *src.shape), lambda w, *args: (w, 0, 0, 0)),
+        scratch_shapes=(vmem((dma_slots, *gu.shape[-2:]), gu.dtype),
+                        vmem((dma_slots, *dn.shape[-2:]), dn.dtype), dma((dma_slots,)), dma((dma_slots,))))
+    partial = pl.pallas_call(
+        kernel, grid_spec=grid, name="two_stage_moe", interpret=interpret,
+        out_shape=jax.ShapeDtypeStruct((workers, *src.shape), jnp.float32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",),
+                                             vmem_limit_bytes=(16 if weights.arch == "v5e" else 32) << 20),
+    )(total, owners + offset, starts, ends, tokens, probs, src, gu, dn)
+    result = partial.reshape(workers, m+1, width)[:, :m, :d].sum(axis=0)
+    return jnp.where(jnp.isfinite(x).all(axis=1, keepdims=True), result, jnp.nan)
+
+
 def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_rows=None, *,
                 q4_decode=None, k_chunk=128, layer_idx=None, compact_routes=False,
+                two_stage_moe: bool = False, moe_workers: int = 4,
                 vmem_resident: bool = False, dma_slots: int = 2, symmetric_zero_bias: bool = False):
     if max_chunk_rows is not None and (
             type(max_chunk_rows) is not int or max_chunk_rows not in (8, 16, 64, 128)):
@@ -2166,16 +2260,20 @@ def _packed_moe(x, weights, ids, probabilities, shared, interpret, max_chunk_row
         if vmem_resident:
             # Two BlockSpec buffers each for BF16 inputs, FP32 outputs and route rows.
             live += 2*(6*_round_up(x.shape[0], 8)*width + 4*_round_up(e, 8)*128)
+        if two_stage_moe:
+            live += 2*6*(x.shape[0]+1)*_round_up(width, 1024)
         if live >= (16 if weights.arch == "v5e" else 32) << 20:
             raise ValueError("multitile projection exceeds VMEM limit")
         offset = 0
         if layer_idx is not None:
             valid = valid & (index >= 0) & (index < bank_size // e)
             offset = jnp.clip(index, 0, bank_size // e - 1).astype(jnp.int32) * e
-        if vmem_resident:
-            result = _project_coarse_vmem_resident_tpu(
+        if vmem_resident or two_stage_moe:
+            project = _project_two_stage_moe if two_stage_moe else _project_coarse_vmem_resident_tpu
+            opts = dict(workers=moe_workers) if two_stage_moe else {}
+            result = project(
                 x, safe, probabilities, weights, interpret, q4_decode, k_chunk, offset=offset,
-                dma_slots=dma_slots, symmetric_zero_bias=symmetric_zero_bias)
+                dma_slots=dma_slots, symmetric_zero_bias=symmetric_zero_bias, **opts)
             result = jnp.where(jnp.all(valid, axis=1, keepdims=True), result, jnp.nan)
             return result if shared is None else result + shared
         routes = _compact_routes(safe, e) if compact_routes else _packed_routes(safe, e, microtiles=True)
