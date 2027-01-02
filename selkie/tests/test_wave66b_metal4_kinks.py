@@ -136,7 +136,7 @@ def test_dependency_barrier_unit_cases():
     codes, _ = compute_dependency_barriers(epochs, slots, region_sizes=rs, indirect_slot_ids=(2,))
     assert codes == [0, 2]
 
-    # 5. Implicit RCB read hazards caught (Astra P2 #1).
+    # 5. Implicit RCB read hazards caught (review P2 #1).
     slots_rcb = slots + [dict(slot_id=3, storage=4, nbytes=256)]
     epochs_rcb = [
         ep([dict(slot_id=3, byte_offset=0, access="write")]),
@@ -145,7 +145,7 @@ def test_dependency_barrier_unit_cases():
     codes_rcb, _ = compute_dependency_barriers(epochs_rcb, slots_rcb, region_sizes=rs, rcb_slot=3)
     assert codes_rcb == [0, 2]
 
-    # 6. Non-launch blit op explicitly rejected (Astra P2 #2).
+    # 6. Non-launch blit op explicitly rejected (review P2 #2).
     with pytest.raises(ValueError, match="non-launch"):
         compute_dependency_barriers(
             [dict(pre_barrier=0, ops=[dict(kind="fill", op_id="f", bindings=[])])],
@@ -165,11 +165,14 @@ def test_qwen8b_barrier_reduction_and_dispatch():
         actual = sum(e["pre_barrier"] != 0 for e in plan["epochs"])
         assert actual == exp, (b, actual, exp)
 
-    # B=4 body projections use zero-SK overflow-guarded SIMT M4 H4; lm_head uses NAX W32 SK1.
+    # B=4 body projections: overflow-guarded SIMT M4 H4 for qkv/o_proj/gate_up,
+    # overflow-immune SIMT M4 BF4 for down_proj (routed by BatchRegimeSolver); lm_head NAX W32 SK1.
     b4_ops = [e["ops"][0]["kernel_id"] for e in plans[("decode_b4", 1)]["epochs"]]
-    for kind in ("qkv", "o_proj", "gate_up", "down_proj"):
+    for kind in ("qkv", "o_proj", "gate_up"):
         assert b4_ops.count(f"hf_{kind}_m4_h4") == 36
         assert not any(k.startswith(f"hf_{kind}_") and "_sk" in k for k in b4_ops)
+    assert b4_ops.count("hf_down_proj_m4_bf4") == 36
+    assert not any(k.startswith("hf_down_proj_") and "_sk" in k for k in b4_ops)
     assert "hf_lm_head_w32_sk1_nax" in b4_ops and b4_ops[-1] == "hf_argmax_32"
 
     # B=2 body projections use exact M=2 BF4 zero-SK tile.
@@ -187,7 +190,7 @@ def test_qwen8b_barrier_reduction_and_dispatch():
     assert "float4 sx[TILE]" in h4_src and "half4 lo[OUT]" in h4_src
     assert "h4_bad" not in h4_src
 
-    # W32 LM head producer/consumer stride & score initialization guards (Astra P0 #1-#2, P2 #4).
+    # W32 LM head producer/consumer stride & score initialization guards (review P0 #1-#2, P2 #4).
     head_src = p.sources["hf_lm_head_w32_sk1_nax"]
     assert "WIDTH = 32;" in head_src
     assert "candidates[(row+r)*(N/WIDTH)+tg.x]" in head_src
@@ -206,7 +209,7 @@ def test_qwen30b_moe_barrier_reduction_and_f32_router():
     # grid=(1,rows,1) serialized 50.3 MiB F32 router reads (+4.0 ms).
     expected = {
         "decode_b1": 579,
-        "decode_b4_grouped": 626,   # -192 (144 compact_1blk, 48 qkv SK elided; o_proj SK -> standalone rmsnorm)
+        "decode_b4_grouped": 627,   # -191 (144 compact_1blk, 48 qkv SK elided; row_norm derived from split_k>1)
         "decode_b16_grouped": 674,  # -144 (compact_1blk)
         "decode_b64_grouped": 674,  # -144 (compact_1blk)
     }
@@ -239,7 +242,7 @@ def test_continuous_decode_contraction_selection():
             assert sel["engine"] == "simt" and sel["tile"] == 4 and sel["dot_mode"] == "h4"
             assert sel["live_m_util"] == 1.0 and sel["split_k"] == 1
         elif rows == 8:
-            # Bucket-normalized: 8 live rows dispatch to M16 NAX W32 SK4 (Astra P2 #3).
+            # Bucket-normalized: 8 live rows dispatch to M16 NAX W32 SK4 (review P2 #3).
             assert sel["engine"] == "nax" and sel["tile"] == 16 and sel["width"] == 32
             assert sel["split_k"] == 4 and sel["live_m_util"] == 0.5
         elif rows == 16:

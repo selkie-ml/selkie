@@ -245,7 +245,7 @@ class ContractionSchedule:
     @property
     def dispatch_rejection(self) -> str:
         if self.family == ContractionFamily.REG_VEC and self.bm > 8:
-            return "REG_VEC requires bm <= 8. Select a matrix family for contraction_dispatch"
+            return "REG_VEC requires bm <= 8. Select a matrix family for bm > 8"
         return ""
 
 

@@ -9,6 +9,7 @@ import os
 import struct
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
@@ -41,7 +42,16 @@ except ModuleNotFoundError as error:
         raise
     W71BindingConfig = None
 
-ROOT = Path("/home/hotaisle/hf_models")
+try:
+    from ...lower.batch_regime_solver import BatchRegimeSolver, RegimeQuery, calibrated_backend_caps, gfx942_caps
+except ModuleNotFoundError as error:
+    # stage_open ships the wire contracts without the offline solver.
+    if error.name not in ("selkie.lower.batch_regime_solver", "selkie.representation_contracts",
+                          "selkie.lower.io_floor", "selkie.lower.kink_detector"):
+        raise
+    BatchRegimeSolver = None
+
+ROOT = Path(os.environ.get("SELKIE_HF_MODELS_DIR", os.path.expanduser("~/hf_models")))
 HBM_GBS = 4524.866499920121
 STEPS, WARMUP = 64, 20
 CHECKS = (0, 1, 2, 4)
@@ -523,31 +533,54 @@ def q4_decode_unsplit_blocks(m, n):
     return ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
 
 
+def _gfx942_solver(cu_count, *, calibrated_profile=None, calibration_fit=None):
+    caps = calibrated_backend_caps(gfx942_caps(), calibrated_profile, calibration_fit)
+    # Only the solo and four-row kernels cover a decode batch in one vector pass.
+    # Calibrated on live MI300X (Qwen3-8B B=4): unsplit Cols=2 m4_flat (512 CTAs)
+    # beats m4_split by +8.96% (+6.4 us/op across 72 O/DOWN ops) and beats
+    # padded BM=16 MFMA (which pays LDS staging + BF16 dequant overhead).
+    kernels = tuple(
+        replace(cap, bm_choices=(1, 4)) if cap.symbol == "q4_g64_gemv_bf16"
+        else replace(cap, priority_bias_us=6.4) if cap.symbol == "q4_g64_gemv_m4_split"
+        else replace(cap, priority_bias_us=0.1) if cap.symbol == "q4_g64_mfma_gemm"
+        else cap
+        for cap in caps.kernels
+    )
+    return BatchRegimeSolver(replace(caps, cores=cu_count, kernels=kernels))
+
+
 def build_q4_launch(op, kernel, m, n, k, *, variant, model_dim, m4_splits=None,
                     experts=0, expert_projection=False, split_moe_o=False,
                     m4_mode=None, m4_stream=None, top=1, bindings_digest=None,
-                    cu_count=MI300X_CUS, unified_split_k=False):
-    """Resolve the incumbent dispatch before creating its canonical launch receipt."""
+                    cu_count=MI300X_CUS, unified_split_k=False, solve_regime=None):
+    """Resolve dispatch before hashing the launch and allocating scratch."""
     split, hint = 1, 0
     grouped = kernel == "moe_bf16_grouped"
-    if op.startswith("decode.") and variant == 2 and n == model_dim:
-        if (kernel == "q4_g64_gemv_bf16" and m == 4 and m4_splits in (2, 4)
-                and n <= 4096 and k >= 4096 and k % (64*m4_splits) == 0):
-            kernel, split = "q4_g64_gemv_m4_split", m4_splits
-        # Decide the split before hashing the launch and allocating its scratch.
-        elif (kernel == "q4_g64_mfma_gemm" and 16 <= m <= 64 and k % 256 == 0
+    if op.startswith("decode.") and variant == 2:
+        if kernel == "q4_g64_gemv_bf16" and m == 4 and n <= 4096 and k >= 4096:
+            if m4_splits is None and BatchRegimeSolver is not None and k % 64 == 0:
+                solve = solve_regime or _gfx942_solver(cu_count).solve
+                run, = solve(RegimeQuery("dense_proj", m, (n,), k, "q4_g64")).runs
+                if run.symbol == "q4_g64_gemv_m4_split":
+                    m4_splits = run.split_k
+            if m4_splits in (2, 4) and k % (64 * m4_splits) == 0:
+                kernel, split, hint = "q4_g64_gemv_m4_split", m4_splits, 4
+        elif (kernel == "q4_g64_mfma_gemm" and n == model_dim and 16 <= m <= 64 and k % 256 == 0
               and (unified_split_k or not experts or (split_moe_o and op.endswith(".o")))
               and q4_decode_unsplit_blocks(m, n) < cu_count):
             kernel = "q4_g64_mfma_split"
             split = 8 if k >= 8192 and k % 512 == 0 else 4
             hint = 32 if m <= 16 else 6432
     if Q4LaunchV1 is not None and kernel in ("q4_g64_mfma_gemm", "q4_g64_mfma_split",
-                                                "moe_bf16_decode", "moe_bf16_grouped"):
+                                            "q4_g64_gemv_m4_split", "moe_bf16_decode", "moe_bf16_grouped"):
         expert = kernel.startswith("moe_")
         if expert and (not experts or not 1 <= top <= min(8, experts)):
             raise ValueError("invalid routing dimensions")
         if bindings_digest is None:
-            bindings_digest = q4_binding_digest(op, variant=variant, top=top if expert else 1)
+            if kernel == "q4_g64_gemv_m4_split":
+                bindings_digest = digest_json(("gfx942", variant, op, m4_mode, m4_stream))
+            else:
+                bindings_digest = q4_binding_digest(op, variant=variant, top=top if expert else 1)
         return canonical_q4_launch(m=m*top if expert else m, n=n, k=k, tile_hint=hint, split_k=split,
                                    expert_count=experts if expert else 0, grouped=grouped,
                                    bindings_digest=bindings_digest)
@@ -565,7 +598,7 @@ def build_q4_launch(op, kernel, m, n, k, *, variant, model_dim, m4_splits=None,
     else:
         bm, bk = (4 if m == 4 else 1), 64
         if m == 4 and variant == 2 and m4_mode == "2col":
-            bn = 4 if (not kernel.endswith("_dual") and k >= 8192 and n % 4 == 0) else (2 if n % 2 == 0 else 1)
+            bn = 2 if n % 2 == 0 else 1
         else:
             bn = 1
     workspace_bytes = (moe_group_workspace_bytes(m * top, experts) if grouped
@@ -597,7 +630,8 @@ class Session:
 
     def __init__(self, driver, alloc, weights, batch, prefix, capacity=None, *, split_moe_o=True,
                  w71_config: W71BindingConfig | None = None, w71_binding: bool | None = None,
-                 capabilities: frozenset[str] | None = None, trace_routes: bool | None = None):
+                 capabilities: frozenset[str] | None = None, trace_routes: bool | None = None,
+                 calibrated_profile=None, calibration_fit=None):
         self.driver = driver
         self._alloc = alloc
         self.w = weights
@@ -610,23 +644,30 @@ class Session:
                 use_mfma_flash_decode=os.getenv("W71B_ATTN_MFMA") == "1",
                 use_fused_moe_router=os.getenv("SELKIE_W71_FUSED_ROUTER") == "1",
             )
-            enabled = (cfg.enabled or os.getenv("SELKIE_W71_BINDING") == "1"
-                       if w71_binding is None else w71_binding)
+            enabled = w71_binding
+            if enabled is None:
+                env = os.getenv("SELKIE_W71_BINDING")
+                enabled = env == "1" if env in ("0", "1") else cfg.enabled
             self.w71_config = replace(cfg, enabled=enabled)
         self.w71_binding = bool(self.w71_config and self.w71_config.enabled)
-        self.cu_count = (resolve_cu_count(driver) if (W71BindingConfig and self.w71_binding)
-                         else MI300X_CUS)
-        if capabilities is None and self.w71_binding:
+        probe = weights.variant == 2 and w71_binding is not False
+        self.cu_count = resolve_cu_count(driver) if W71BindingConfig and probe else MI300X_CUS
+        self._regime_solver = (_gfx942_solver(self.cu_count, calibrated_profile=calibrated_profile,
+                                              calibration_fit=calibration_fit)
+                               if weights.variant == 2 and BatchRegimeSolver is not None else None)
+        self._solve_regime = lru_cache(None)(self._regime_solver.solve) if self._regime_solver else None
+        if capabilities is None and probe:
             query = getattr(driver, "w71b_capabilities", None)
             capabilities = query() if callable(query) else query
-        self.capabilities = (frozenset(capabilities or ())
-                             if self.w71_binding and weights.variant == 2 else frozenset())
+        self._live_caps = frozenset(capabilities or ()) if probe else frozenset()
+        self.capabilities = self._live_caps if self.w71_binding else frozenset()
         self.batch, self.prefix = batch, prefix
         self.capacity = prefix + WARMUP + STEPS if capacity is None else capacity
         if batch < 1 or prefix < 1 or self.capacity < prefix:
             raise ValueError("invalid batch, prefix or cache capacity")
         self.splits = 32 if prefix <= 512 else 64
-        self.pad_decode = batch == 4 and weights.variant == 2 and os.getenv("GFX942_Q4_M4_MFMA", "0") == "1"
+        self._m4_mfma = os.getenv("GFX942_Q4_M4_MFMA")
+        self.pad_decode = batch == 4 and weights.variant == 2 and self._m4_mfma == "1"
         self.gqa_b4_t4 = os.getenv("GFX942_GQA_B4_T4") != "0"
         ratio = c.heads // c.kv
         self.gqa_heads = 8 if ratio == 8 else 4 if ratio % 4 == 0 else 1
@@ -661,14 +702,41 @@ class Session:
         self.q, self.attn = alloc(2 * rows * q), alloc(2 * rows * q)
         self.k, self.v = alloc(2 * rows * kv), alloc(2 * rows * kv)
         self.attn_binding = None
+        # Use the combined producer/reducer independently of the projection
+        # opt-in. Non-power-of-two legacy sweeps require the original ABI.
+        power_of_two = self.splits & (self.splits - 1) == 0
+        live_attn = (not self.w71_binding and power_of_two
+                     and "gqa_decode_attn_w71b_bf16" in self._live_caps)
+        self._attn_flags = None
+        if live_attn:
+            total = batch * c.heads
+            v2h4 = 128 < total < 1536 and self.splits > 1 and ratio % 4 == 0
+            swizzle_ok = self.w71_config is None or self.w71_config.topology.supports_domain_swizzle
+            xcd = total >= 1536 and bool(c.experts) and ratio % 4 == 0 and swizzle_ok
+            self._attn_flags = (4 if v2h4 else 0) | (2 if xcd else 0)
+            if v2h4 or (batch == 1 and self.splits <= 32 and ratio % 4 == 0):
+                self.gqa_heads = 4
         # Legacy sweeps allow arbitrary split counts outside the gfx942 contract.
-        if self.w71_config and (self.w71_binding or not self.splits & (self.splits - 1)):
+        if self.w71_config and (self.w71_binding or power_of_two):
             self.attn_binding = bind_flash_decode_launch(
                 "decode.attn", batch=batch, heads=c.heads, kv_heads=c.kv, head_dim=c.hd,
                 prefix=prefix, capacity=self.capacity, experts=c.experts, cu_count=self.cu_count,
                 variant=weights.variant, default_splits=self.splits, default_gqa_heads=self.gqa_heads,
                 config=self.w71_config, capabilities=self.capabilities)
             self.gqa_heads, self.splits = self.attn_binding.gqa_heads, self.attn_binding.split_kv
+            if live_attn:
+                from ...lower.launch_geometry import validate_launch_geometry
+                geom = self.attn_binding.geometry
+                geom = replace(geom, domain_swizzle=xcd,
+                               swizzle_group=self.w71_config.topology.n_cache_domains if xcd else 1,
+                               provenance_digest=digest_json((geom.provenance_digest,
+                                                              "gqa_decode_attn_w71b_bf16", self._attn_flags)))
+                validate_launch_geometry(geom, topology=self.w71_config.topology)
+                self.attn_binding = replace(
+                    self.attn_binding, geometry=geom, dispatch_kernel="gqa_decode_attn_w71b_bf16",
+                    dispatch_flags=self._attn_flags, reduce_kernel="attn_reduce_coop" if self.splits > 1 else "none")
+            elif self.attn_binding.dispatch_kernel == "gqa_decode_attn_w71b_bf16":
+                self._attn_flags = self.attn_binding.dispatch_flags
         split_bytes = (self.attn_binding.workspace_bytes if self.attn_binding
                        else 4 * batch * c.heads * self.splits * 132)
         self.split_tmp = alloc(split_bytes) if self.splits > 1 else None
@@ -687,7 +755,8 @@ class Session:
                 if os.getenv(option, choices[0]) not in choices:
                     raise ValueError(f"{option} must be one of {choices}")
             self.m4_mode = os.getenv("GFX942_Q4_M4_MODE", "2col")
-            self.m4_stream = os.getenv("GFX942_Q4_M4_STREAM", "1")
+            self._m4_stream_env = os.getenv("GFX942_Q4_M4_STREAM")
+            self.m4_stream = self._m4_stream_env or "1"
             override = os.getenv("GFX942_Q4_M4_SPLITS")
             if override is not None:
                 if override not in ("1", "2", "4"):
@@ -747,6 +816,13 @@ class Session:
     def op(self, name, ptrs, dims, floats=()):
         self.driver.launch(name, ptrs, dims, floats, self.w.variant)
 
+    def _vector_grid(self, bound, grid, tag=None):
+        """Keep the canonical tile key while reporting the native vector CTA count."""
+        waves = math.ceil(grid / self.cu_count)
+        geom = replace(bound.geometry, waves=waves, cu_fill_fraction=grid / (waves * self.cu_count),
+                       provenance_digest=digest_json((bound.geometry.provenance_digest, grid, tag)))
+        return replace(bound, geometry=geom)
+
     def _bind_projections(self, matrices):
         c = self.w.shape
         dense, moe, geometries, operands = {}, {}, {}, {}
@@ -772,13 +848,31 @@ class Session:
                 if any(proofs):
                     options["provenance_digest"] = digest_json((key, q.cache_key(), proofs, finite))
                 if q.expert_count:
-                    bound = moe[key] = bind_moe_grouped_launch(
+                    bound = bind_moe_grouped_launch(
                         key, q, batch=q.m // c.top, experts=c.experts, top=c.top,
                         d_model=c.d, f_dim=c.f, **options)
+                    if q.grouped and q.m // c.top < 16:
+                        # Both experts_grouped_vec launches use BN=16, even
+                        # when a 32-column grouped MFMA tile would fit.
+                        tiles = min(q.m, c.experts + 1 + q.m // 16)
+                        bound = self._vector_grid(bound, tiles * math.ceil(q.n / 16))
+                    moe[key] = bound
                 else:
                     extra_n = sum(mat.n for mat in group[1:]) if q.kernel_key.endswith("_qkv") else 0
-                    bound = dense[key] = bind_dense_q4_launch(
+                    bound = bind_dense_q4_launch(
                         key, q, batch=q.m, extra_n=extra_n, variant=self.w.variant, **options)
+                    if q.kernel_key == "q4_g64_gemv_m4_split":
+                        # Canonical vector BN counts columns per CTA. The legacy
+                        # binding treats BN as columns per wave for M4.
+                        cols = 8 if self.m4_mode == "w32" or (self.m4_mode == "2col" and q.n % 2 == 0) else 4
+                        bound = self._vector_grid(bound, math.ceil(q.n / cols) * q.split_k,
+                                                  (self.m4_mode, self.m4_stream))
+                    elif (q.m == 4 and self.w.variant == 2 and not self.pad_decode
+                            and not self.w71_config.use_b1_b4_stream_nt
+                            and getattr(self, "_m4_stream_env", None) != "1"
+                            and bound.dispatch_kernel + "_cached" in self._live_caps):
+                        bound = replace(bound, dispatch_kernel=bound.dispatch_kernel + "_cached")
+                    dense[key] = bound
                 geometries[key] = bound.geometry
         self._planned_operands = MappingProxyType(operands)
         self.q4_bindings = MappingProxyType(dense)
@@ -815,7 +909,12 @@ class Session:
                 raise ValueError("invalid Q4 GEMV arguments")
         binding = self.q4_bindings.get(key) or self.moe_bindings.get(key)
         if binding is None:
-            self.op(launch.kernel_key, ptrs, dims)
+            op = launch.kernel_key
+            if (launch.m == 4 and self.w.variant == 2 and not self.pad_decode
+                    and getattr(self, "_m4_stream_env", None) != "1"
+                    and op + "_cached" in self._live_caps):
+                op += "_cached"
+            self.op(op, ptrs, dims)
             return
         # Optional parent-launch controls follow the eight legacy dimension words.
         parallel = key in self.moe_bindings and binding.group_build_kernel == "moe_group_build_warp_lds"
@@ -872,12 +971,32 @@ class Session:
             batch=self.batch, top=c.top).to_dict()
 
     def _use_q4_mfma(self, rows, *, prefill=False):
+        if not self.w.q4 or self.w.variant != 2:
+            return False
         # Match solo prefill, including its padded four-token prompt. MFMA
         # rounds decoded weights to BF16, while vector dots use FP32 affine sums.
         if prefill and not self.pad_decode:
-            return self.w.q4 and self.w.variant == 2 and (self.prefix == 4 or self.prefix >= 16)
+            return self.prefix == 4 or self.prefix >= 16
+        if rows < 4:
+            return False  # Solo and partial vector tiles keep FP32 affine dots.
+        if rows == self.batch and not prefill and self._solve_regime:
+            if rows == 4 and self._m4_mfma in ("0", "1"):
+                return self.pad_decode
+            c = self.w.shape
+            run, = self._solve_regime(RegimeQuery("dense_proj", rows, (c.d,), c.heads * c.hd, "q4_g64")).runs
+            return run.engine_family != "simt_vec"
         padded = (rows == 4 and (self.batch != 4 or self.pad_decode)) or (rows == self.batch and rows > 4)
-        return self.w.q4 and self.w.variant == 2 and (rows >= 16 or padded)
+        return rows >= 16 or padded
+
+    def _group_experts(self, rows):
+        if self.w.variant != 2:
+            return False
+        if self._solve_regime is None:
+            return rows >= 16
+        c = self.w.shape
+        query = RegimeQuery("moe_proj", rows, (c.f, c.f), c.d, "q4_g64",
+                            num_experts=c.experts, top_k=c.top)
+        return self._solve_regime(query).mode != "direct_indexed_simt"
 
     def _dual_q4(self, rows, prefill):
         # A fused vector gate applies SiLU before the BF16 store.
@@ -893,7 +1012,7 @@ class Session:
             matrices[key] = matrix
             launches[key] = build_q4_launch(
                 key, kernel, m, matrix.n, matrix.k, variant=self.w.variant,
-                model_dim=self.w.shape.d, m4_splits=self.m4_splits,
+                model_dim=self.w.shape.d, m4_splits=self.m4_splits, solve_regime=self._solve_regime,
                 experts=self.w.shape.experts, expert_projection=expert, split_moe_o=self.split_moe_o,
                 cu_count=self.cu_count, unified_split_k=self.w71_binding and self.w71_config.use_unified_split_k,
                 m4_mode=self.m4_mode, m4_stream=self.m4_stream, top=self.w.shape.top if expert else 1)
@@ -937,11 +1056,11 @@ class Session:
                 family = "mfma" if self._use_q4_mfma(m, prefill=not decode) else "gemv"
                 qkv = f"q4_g64_{family}_qkv" if decode else None
                 dual = self._dual_q4(m, not decode)
+                grouped = self.w.shape.experts and self._group_experts(m)
                 for i, layer in enumerate(self.w.layers):
                     for name in ("q", "k", "v", "o"):
                         add(phase, f"{i}.{name}", layer[name], m, qkv if name != "o" else None)
                     if self.w.shape.experts:
-                        grouped = self.w.variant == 2 and m >= 16
                         for name in ("gate", "up", "down"):
                             describe(f"{phase}.{i}.{name}",
                                      "moe_bf16_grouped" if grouped else "moe_bf16_decode",
@@ -988,8 +1107,12 @@ class Session:
                     raise ValueError("missing or undersized planned split workspace")
                 ptrs.append(self.q4_partial)
                 dims.append(launch.split_k)
-            if Q4LaunchV1 is not None and launch.kernel_key in ("q4_g64_mfma_gemm", "q4_g64_mfma_split"):
-                validate_q4_arguments(launch, ptrs, dims, workspace_bytes=self.q4_partial_bytes)
+            if Q4LaunchV1 is not None and launch.kernel_key in (
+                    "q4_g64_mfma_gemm", "q4_g64_mfma_split", "q4_g64_gemv_m4_split"):
+                extra = (dict(op=key, variant=self.w.variant, batch=rows,
+                              m4_policy=(self.m4_mode, self.m4_stream))
+                         if launch.kernel_key == "q4_g64_gemv_m4_split" else {})
+                validate_q4_arguments(launch, ptrs, dims, workspace_bytes=self.q4_partial_bytes, **extra)
             self._projection(key, ptrs, dims, operands=(matrix,))
         else:
             if meta:
@@ -1083,12 +1206,12 @@ class Session:
             )
             attention = "gqa_decode_attn_bf16"
             dims = [*attn_dims, 1 if prefill else self.splits]
-            if loop:
+            if (not prefill and self._attn_flags is not None
+                    and (not loop or "hip_loop_attention_w71b" in self._live_caps)):
+                attention = "hip_loop_attention_w71b" if loop else "gqa_decode_attn_w71b_bf16"
+                dims.append(self._attn_flags)
+            elif loop:
                 attention = "hip_loop_attention"
-                if ("hip_loop_attention_w71b" in self.capabilities and
-                        self.attn_binding.dispatch_kernel == "gqa_decode_attn_w71b_bf16"):
-                    attention = "hip_loop_attention_w71b"
-                    dims.append(self.attn_binding.dispatch_flags)
             elif prefill:
                 if self.w.variant == 2 and t >= 64:
                     attention = "gqa_prefill_attn_bf16"
@@ -1096,9 +1219,7 @@ class Session:
                 attention = self.attn_binding.dispatch_kernel
                 fast = b == 1 and self.w71_config.use_b1_fast_attn_reduce and "attn_reduce_fast" in self.capabilities
                 v2h4_active = b == 16 and self.gqa_heads == 4 and "gqa_v2h4_s8" in self.capabilities
-                if attention == "gqa_decode_attn_w71b_bf16":
-                    dims.append(self.attn_binding.dispatch_flags)
-                elif fast or v2h4_active:
+                if fast or v2h4_active:
                     dims.extend((self.gqa_heads, int(fast)))
             self.op(attention, [self.q, kc, vc, self.attn, pos, None if prefill else self.split_tmp], dims)
             self.linear(self.attn, layer["o"], self.mid, m, self.x, prefill=prefill)
@@ -1588,7 +1709,7 @@ def run_pass4_cert(lm_head_bf16=False, include_8k1k=False, models_root=None, *, 
     name = "Qwen3-8B"
     c, ref = MODELS[name], REFERENCES[name]
     prompt = np.array([ref["prompt_ids"]], np.int32)
-    wave71 = os.getenv("SELKIE_W71_BINDING") == "1"
+    wave71 = os.getenv("SELKIE_W71_BINDING", "1") != "0"
     reference = None
     if w71_reference is not None:
         tokenizer = resolve_models_root(models_root) / c.folder / "tokenizer.json"

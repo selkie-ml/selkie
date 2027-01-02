@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from ..representation_contracts import Q4LaunchV1
+    from .batch_regime_solver import BackendCaps, RegimePlan, RegimeQuery
     from .launch_geometry import LaunchGeometryV1
 
 from .._schedule import Schedule
@@ -54,7 +55,7 @@ __all__ = (
     "select_command_buffer_mode", "select_moe_dispatch", "select_spatial_overlap",
     "select_superpage_arena", "select_unpack_mode", "solve_hardware_plan",
     "HeterogeneousPlan", "extract_hetero_ops", "partition_heterogeneous", "plan_heterogeneous",
-    "enumerate_hardware_plans", "solve_launch_geometry_v1",
+    "enumerate_hardware_plans", "solve_launch_geometry_v1", "solve_contraction_plan",
     "SplitKCost", "evaluate_split_k_cost", "coissue_overlap_frac",
 )
 
@@ -903,46 +904,132 @@ def coissue_overlap_frac(phi0, u_dram_m, u_dram_v, theta_alu_m, theta_alu_v,
     return phi0 * min(1., max(0., dram)) * min(1., alu) if fits_resources else 0.
 
 
+def solve_contraction_plan(query: RegimeQuery, caps: BackendCaps | str, *,
+                           finite_certified: bool = True) -> RegimePlan:
+    """Return the independently priced contraction, including any reduction."""
+    from .batch_regime_solver import BatchRegimeSolver
+    return BatchRegimeSolver(caps).solve(query, finite_certified=finite_certified)
+
+
+def _solve_via_regime_solver(op, q, fallback, *, cu_count, heads, kv_heads, prefix,
+                             allow_regime_search, max_split_k, caps, extra_n=0):
+    from ..representation_contracts import digest_json
+    from .batch_regime_solver import RegimeQuery, resolve_backend_caps
+    from .launch_geometry import validate_launch_geometry
+
+    hardware = (resolve_backend_caps(caps) if caps is not None else
+                replace(resolve_backend_caps(fallback.arch), cores=cu_count))
+    if max_split_k is not None:
+        hardware = replace(hardware, kernels=tuple(
+            replace(cap, split_k_choices=tuple(s for s in cap.split_k_choices if s <= max_split_k))
+            for cap in hardware.kernels))
+    if fallback.op_kind == "flash_decode":
+        query = RegimeQuery("gqa_decode", fallback.batch, (), 0, "bf16", head_dim=fallback.bk,
+                            num_heads=heads, num_kv_heads=kv_heads, seq_len=prefix)
+    elif q is None:
+        raise ValueError("projection search requires Q4 dimensions")
+    elif q.expert_count:
+        if q.m % fallback.batch:
+            raise ValueError("non-integral routes per token")
+        query = RegimeQuery("moe_proj", fallback.batch, (q.n,), q.k, q.quant_codec,
+                            q.weight_layout, num_experts=q.expert_count, top_k=q.m // fallback.batch)
+    else:
+        dims = (q.n,)
+        if q.kernel_key.endswith("_dual"):
+            dims = (q.n, q.n)
+        elif q.kernel_key.endswith("_qkv"):
+            if extra_n > 0:
+                if extra_n % 2:
+                    raise ValueError("fused QKV extra_n must be even for K+V")
+                kv_width = extra_n // 2
+            else:
+                if heads < 1 or kv_heads < 1 or (q.n * kv_heads) % heads:
+                    raise ValueError("fused QKV width is not divisible by head ratio")
+                kv_width = (q.n * kv_heads) // heads
+            dims = (q.n, kv_width, kv_width)
+        kind = "lm_head" if op.endswith(("lm_head", "logits.head")) else "dense_proj"
+        query = RegimeQuery(kind, q.m, dims, q.k, q.quant_codec, q.weight_layout)
+    solve_hw = replace(hardware, allow_hybrid_cut=False) if allow_regime_search else hardware
+    plan = solve_contraction_plan(query, solve_hw, finite_certified=fallback.finite_certified)
+    provenance = digest_json((fallback.provenance_digest, asdict(query), asdict(hardware), asdict(plan)))
+    geom = replace(fallback, provenance_digest=provenance)
+    if allow_regime_search:
+        if len(plan.runs) != 1:
+            raise ValueError("multi-run launch requires solve_contraction_plan")
+        run = plan.runs[0]
+        ctas = prod(run.grid)
+        waves = ceil(ctas / hardware.cores)
+        if query.op == "gqa_decode":
+            atom = "mfma_16x16x16" if run.engine_family == "gqa_mma" and hardware.arch == "gfx942" else "simt"
+            reuse = run.bm
+        elif run.engine_family == "simt_vec":
+            atom, reuse = "gemv", 1
+        else:
+            atom = "mfma_16x16x16" if hardware.arch == "gfx942" else "mma"
+            reuse = min(query.batch, run.bm)
+        # A changed tile or split requires a new execution binding. Never
+        # carry a stale Q4 cache key into a speculative launch.
+        geom = replace(geom, arch=hardware.arch, atom_kind=atom, r_intra=reuse,
+                       bm=run.bm, bn=run.bn, bk=run.bk, split_k=run.split_k, split_kv=run.split_kv,
+                       waves=waves, cu_fill_fraction=ctas / (waves * hardware.cores),
+                       cache_policy=CachePolicy(run.cache_policy), domain_swizzle=run.domain_swizzle,
+                       swizzle_group=hardware.n_cache_domains if run.domain_swizzle else 1, q4_launch_key=None)
+        if q:
+            linked = replace(geom, q4_launch_key=q.cache_key())
+            if linked.to_q4_launch_key_match(q):
+                geom = linked
+    elif q:
+        geom.validate_q4_launch_match(q)
+    validate_launch_geometry(geom)
+    return geom
+
+
 def solve_launch_geometry_v1(op: str, q4_launch: Q4LaunchV1 | None, *, cu_count: int,
                              fallback: LaunchGeometryV1, heads: int = 32, kv_heads: int = 8,
-                             prefix: int = 1024, is_moe: bool = False) -> LaunchGeometryV1:
+                             prefix: int = 1024, is_moe: bool = False, allow_regime_search=False,
+                             max_split_k: int | None = None,
+                             caps: BackendCaps | str | None = None,
+                             extra_n: int = 0) -> LaunchGeometryV1:
     """Price a native launch, retaining its ABI when the offline winner is unavailable."""
     from ..representation_contracts import digest_json
+    from .launch_geometry import validate_launch_geometry
+
+    if allow_regime_search or fallback.arch != "gfx942" or (q4_launch and q4_launch.kernel_key not in (
+            "q4_g64_mfma_gemm", "q4_g64_mfma_split", "moe_bf16_grouped", "moe_bf16_decode")):
+        return _solve_via_regime_solver(
+            op, q4_launch, fallback, cu_count=cu_count, heads=heads, kv_heads=kv_heads,
+            prefix=prefix, allow_regime_search=allow_regime_search, max_split_k=max_split_k,
+            caps=caps, extra_n=extra_n)
+
     from .w71a_insights import default_wave71_insight_bank, resolve_target_hardware
     from .w71a_solver import LaunchSolveQuery, solve_launch_geometry
 
-    # Fused projections and vector launches have no canonical 71A Q4 tile.
-    if fallback.arch != "gfx942" or (q4_launch and q4_launch.kernel_key not in (
-            "q4_g64_mfma_gemm", "q4_g64_mfma_split", "moe_bf16_grouped", "moe_bf16_decode")):
-        return fallback
     target = replace(resolve_target_hardware("mi300x_gfx942"), cores=cu_count)
     # Search competing tiles and splits on decode projections where split-K
     # is enabled. A pre-bound manifest is still the final execution constraint.
-    search = bool(q4_launch and q4_launch.split_k > 1)
+    search = bool(q4_launch and not q4_launch.expert_count
+                  and q4_launch.weight_layout == "interleaved_fp16")
     query = LaunchSolveQuery(
         op_kind=fallback.op_kind, op_role="o_proj" if op.endswith(".o") else op,
         batch=fallback.batch, atom_kind=fallback.atom_kind,
         M=q4_launch.m if q4_launch else None, N=q4_launch.n if q4_launch else None,
         K=q4_launch.k if q4_launch else None, q4_launch=None if search else q4_launch,
         bindings_digest=q4_launch.bindings_digest if q4_launch else None, link_q4_launch=search,
-        max_split_k=fallback.split_k,
+        max_split_k=max(fallback.split_k, max_split_k or 8) if search else fallback.split_k,
         expert_count=q4_launch.expert_count if q4_launch else 0,
         finite_certified=fallback.finite_certified, r_intra=fallback.r_intra,
         h_q=heads, h_kv=kv_heads, head_dim=fallback.bk, seq_len=prefix, is_moe=is_moe,
         max_split_kv=max(16, fallback.split_kv))
     winner = solve_launch_geometry(query, target, default_wave71_insight_bank())
-    if search and not winner.to_q4_launch_key_match(q4_launch):
-        return fallback
-    if q4_launch:
-        winner.validate_q4_launch_match(q4_launch)
     # A fixed parent dispatcher cannot change cache policy, swizzle or
     # attention scratch shape. The grouped grid reserves inactive tiles and
     # attention uses cache capacity, even when pricing a shorter prefix.
-    if (winner.domain_swizzle != fallback.domain_swizzle or winner.cache_policy != fallback.cache_policy
-            or winner.bm != fallback.bm or winner.split_kv != fallback.split_kv):
-        return fallback
-    return replace(winner, bn=fallback.bn, waves=fallback.waves, cu_fill_fraction=fallback.cu_fill_fraction,
-                   provenance_digest=digest_json((fallback.provenance_digest, winner.canonical_digest())))
+    geom = replace(fallback, provenance_digest=digest_json(
+        (fallback.provenance_digest, winner.canonical_digest())))
+    if q4_launch:
+        geom.validate_q4_launch_match(q4_launch)
+    validate_launch_geometry(geom)
+    return geom
 
 
 def _cost(hw, q, a, law, n, grid, split, join, rho, *, launch, turnaround,

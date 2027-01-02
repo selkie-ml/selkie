@@ -332,6 +332,8 @@ class Q4LaunchV1(_Record):
 # Explicit native MFMA hint -> (BM, BN). K metadata groups are 64 elements.
 Q4_TILES = {16: (16, 16), 32: (16, 32), 64: (64, 16), 6432: (64, 32),
              6464: (64, 64), 128: (64, 128)}
+Q4_VEC_TILES = {1: (1, 8), 2: (2, 8), 4: (4, 8), 8: (8, 8)}
+Q4_ALL_TILES = {**Q4_VEC_TILES, **Q4_TILES}
 
 
 def moe_group_workspace_bytes(routes: int, experts: int) -> int:
@@ -370,9 +372,9 @@ def canonical_q4_launch(*, m, n, k, bindings_digest, tile_hint=0, split_k=1, exp
     hint = tile_hint or q4_default_hint(m, n)
     if expert_count:
         hint = (16 if n % 32 else 32) if grouped else 16
-    if hint not in Q4_TILES:
+    if hint not in Q4_ALL_TILES:
         raise ValueError("invalid Q4 tile")
-    bm, bn = Q4_TILES[hint]
+    bm, bn = Q4_ALL_TILES[hint]
     bk = (((512 if bn == 16 else 256) if bm == 16 else (32 if bn == 128 else 64))
           if (not expert_count or grouped) else 64)
     workspace = 4*m*n*split_k if split_k > 1 else 0
@@ -380,6 +382,13 @@ def canonical_q4_launch(*, m, n, k, bindings_digest, tile_hint=0, split_k=1, exp
         workspace = moe_group_workspace_bytes(m, expert_count)
     kernel = ("moe_bf16_grouped" if grouped else "moe_bf16_decode" if expert_count else
               "q4_g64_mfma_split" if split_k > 1 else "q4_g64_mfma_gemm")
+    if hint in Q4_VEC_TILES:
+        if m != bm:
+            raise ValueError("vector Q4 launch requires exact row count m == bm")
+        if split_k > 1 and (bm != 4 or n > 4096 or split_k not in (2, 4)):
+            raise ValueError("split vector Q4 launch requires m=bm=4, n<=4096, split_k in (2, 4)")
+        bk = 64
+        kernel = "q4_g64_gemv_m4_split" if split_k > 1 else "q4_g64_gemv_bf16"
     launch = Q4LaunchV1(op="GroupedMoE" if expert_count else "Linear", kernel_key=kernel,
                         m=m, n=n, k=k, bm=bm, bn=bn, bk=bk, tile_hint=hint, split_k=split_k,
                         workspace_bytes=workspace, weight_layout=weight_layout,

@@ -1,7 +1,7 @@
-"""Stage-4 E2E spine test: WeightBundle (61A) + jinja_mini/sp_proto_mini (61B)
+"""End-to-end spine test: WeightBundle (61A) + jinja_mini/sp_proto_mini (61B)
 + HF->CoreIR (61C) + CoreIR/VJP (54A+54B) with zero PyTorch/MLX.
 
-Also contains regression tests for all Stage-4 whole-spine Astra review findings.
+Also contains regression tests for whole-spine audit review findings.
 """
 from __future__ import annotations
 
@@ -384,7 +384,7 @@ print("ZERO_TORCH_MLX_OK")
     assert out.strip() == "ZERO_TORCH_MLX_OK"
 
 
-# --- Stage-4 Astra Review Regression Tests ---
+# --- Whole-Spine Audit Review Regression Tests ---
 
 
 def test_p0_reject_mutable_graph_collections():

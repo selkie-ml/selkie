@@ -13,9 +13,6 @@ from selkie import representation_contracts as c
 from selkie.lower import launch_geometry as g
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("w71_owners", ROOT / "tools/w71_owners.py")
-owners = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(owners)
 
 ERROR = c.ContractValidationError
 DIGEST = "ab" * 32
@@ -201,56 +198,6 @@ def test_fusion_rejections(changes):
 
 def run(*args):
     return subprocess.check_output([sys.executable, "-B", *args], cwd=ROOT, text=True)
-
-
-def test_ownership():
-    counts = dict(item.split("=") for item in run("tools/w71_owners.py", "--check").split())
-    assert counts["overlaps"] == counts["unmatched"] == "0"
-    assert all(int(counts[k]) > 0 for k in ("71A", "71B", "71C", "frozen"))
-    assert owners.A0 == {
-        "selkie/representation_contracts.py", "selkie/insights_contracts.py", "selkie/core_ir/ir.py",
-        "selkie/tests/test_w69_contracts.py", "tools/w69_owners.py", "tools/w71_owners.py",
-        "selkie/lower/launch_geometry.py", "selkie/tests/test_w71_contracts.py",
-    }
-    for path in owners.A0 | {"selkie/tables/a.json", "selkie/tables/sub/w71b_x.py"}:
-        assert owners.classify(path) == owners.new_owner(path) == "frozen"
-    assert owners.classify("selkie/lower/hw_solver.py") == "71A"
-    assert owners.classify("selkie/backends/rocm_hip/learn_probes.py") == "71B"
-    assert owners.classify("selkie/backends/rocm_hip/real_model.py") == "71C"
-    for pkg in ("71A", "71B", "71C"):
-        tag = "w" + pkg.lower()
-        for path in (f"selkie/lower/{tag}_x.py", f"selkie/tests/test_{tag}_x.py",
-                     f"tools/{tag}/sub/x.py"):
-            assert owners.new_owner(path) == owners.classify(path) == pkg
-
-
-@pytest.mark.parametrize("where,status,expected", [
-    ("committed", ["M", "selkie/lower/hw_solver.py"], 0),
-    ("committed", ["M", "selkie/backends/rocm_hip/learn_probes.py"], 1),
-    ("committed", ["R100", "selkie/lower/hw_solver.py", "selkie/w71b_new.py"], 1),
-    ("staged", ["R089", "selkie/core_ir/ir.py", "selkie/w71a_new.py"], 1),
-    ("staged", ["A", "selkie/tests/test_w71a_new.py"], 0),
-    ("unstaged", ["D", "selkie/lower/launch_geometry.py"], 1),
-    ("untracked", ["tools/w71a/sub/new file.py"], 0),
-    ("untracked", ["selkie/tables/w71a_new.py"], 1),
-    ("untracked", ["selkie/backends/new/learn.py"], 1),
-])
-def test_check_diff(monkeypatch, where, status, expected):
-    def fake_git(*args):
-        assert args[-1] == "-z"
-        if args[0] == "ls-files":
-            stream = "untracked"
-        elif "--cached" in args:
-            stream = "staged"
-        elif "base...HEAD" in args:
-            stream = "committed"
-        else:
-            stream = "unstaged"
-        return "\0".join(status) + "\0" if stream == where else ""
-
-    monkeypatch.setattr(owners, "git", fake_git)
-    monkeypatch.setattr(sys, "argv", ["w71_owners.py", "--check-diff", "71A", "base"])
-    assert owners.main() == expected
 
 
 def test_import_purity():

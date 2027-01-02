@@ -2299,17 +2299,6 @@ __device__ __host__ inline M4F2 m4_pk_fma(M4F2 a, M4F2 b, M4F2 c) {
 #endif
 }
 
-__device__ __host__ inline M4F2 m4_pk_add(M4F2 a, M4F2 b) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx942__)
-    using f2 = float __attribute__((ext_vector_type(2)));
-    f2 va = {a.x, a.y}, vb = {b.x, b.y}, vr;
-    asm("v_pk_add_f32 %0, %1, %2" : "=v"(vr) : "v"(va), "v"(vb));
-    return {vr[0], vr[1]};
-#else
-    return {a.x + b.x, a.y + b.y};
-#endif
-}
-
 __device__ inline M4F2 m4_unpack2(u32 a) {
     return {__uint_as_float((a & 0xffffu) << 16), __uint_as_float(a & 0xffff0000u)};
 }
@@ -2318,147 +2307,102 @@ __device__ __host__ inline u32 m4_select_word(uint4 bits, int word) {
     return word == 0 ? bits.x : word == 1 ? bits.y : word == 2 ? bits.z : bits.w;
 }
 
-// Flat-pointer CDNA3 packed FP32 core for M4 linear/dual/QKV. Keeping the
-// base pointers flat and selecting words without shifting removes the
-// HalfPanel indirection and 48 VGPR moves/iter seen on MI300X.
-template<int Width, int Cols, bool Dual, bool Stream>
+template<int Cols, bool Dual, bool Stream>
 __device__ inline __attribute__((always_inline))
-void m4_flat_dots(const uint16_t *__restrict__ x,
-                  const uint4 *__restrict__ w0, const __half *__restrict__ m0,
-                  const uint4 *__restrict__ w1, const __half *__restrict__ m1,
-                  size_t col, int k, int span, float (&result)[Dual ? Cols * 2 : Cols]) {
-    constexpr int Panels = Dual ? Cols * 2 : Cols;
-    const uint4 *__restrict__ act = reinterpret_cast<const uint4 *__restrict__>(x);
-    const Q4Params<__half> *__restrict__ meta0 = reinterpret_cast<const Q4Params<__half> *__restrict__>(m0);
-    const Q4Params<__half> *__restrict__ meta1 = reinterpret_cast<const Q4Params<__half> *__restrict__>(m1);
-    M4F2 total[Panels][4] = {};
-    int begin = blockIdx.y * span, end = begin + span;
-    int s32 = k / 32, s64 = k / 64, sk = k / 8;
-    for (int j = begin + threadIdx.x % Width; j < end; j += Width) {
-        uint4 bits[Panels];
-        #pragma unroll
-        for (int p = 0; p < Panels; ++p) {
-            const uint4 *__restrict__ base = (Dual && p >= Cols) ? w1 : w0;
-            const uint4 *__restrict__ ptr = base + (col + size_t(p % Cols)) * s32 + j;
-            bits[p] = Stream ? stream_weight(ptr) : *ptr;
-        }
-        M4F2 product[Panels][4] = {}, sum[4] = {};
-        #pragma unroll 1
-        for (int word = 0; word < 4; ++word) {
-            M4F2 a0[4], a1[4], a2[4], a3[4];
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                uint4 raw = act[r * sk + 4*j + word];
-                a0[r] = m4_unpack2(raw.x);
-                a1[r] = m4_unpack2(raw.y);
-                a2[r] = m4_unpack2(raw.z);
-                a3[r] = m4_unpack2(raw.w);
-                sum[r] = m4_pk_add(sum[r], m4_pk_add(m4_pk_add(a0[r], a1[r]), m4_pk_add(a2[r], a3[r])));
-            }
-            #pragma unroll
-            for (int p = 0; p < Panels; ++p) {
-                u32 code = m4_select_word(bits[p], word);
-                M4F2 qw0 = {float(code & 15), float((code >> 4) & 15)};
-                M4F2 qw1 = {float((code >> 8) & 15), float((code >> 12) & 15)};
-                M4F2 qw2 = {float((code >> 16) & 15), float((code >> 20) & 15)};
-                M4F2 qw3 = {float((code >> 24) & 15), float(code >> 28)};
-                #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    M4F2 acc = product[p][r];
-                    acc = m4_pk_fma(qw0, a0[r], acc);
-                    acc = m4_pk_fma(qw1, a1[r], acc);
-                    acc = m4_pk_fma(qw2, a2[r], acc);
-                    acc = m4_pk_fma(qw3, a3[r], acc);
-                    product[p][r] = acc;
-                }
-            }
-        }
-        #pragma unroll
-        for (int p = 0; p < Panels; ++p) {
-            const Q4Params<__half> *__restrict__ mb = (Dual && p >= Cols) ? meta1 : meta0;
-            Q4Params<__half> pair = mb[(col + size_t(p % Cols)) * s64 + j / 2];
-            M4F2 sc = {float(pair.scale), float(pair.scale)};
-            M4F2 bz = {float(pair.offset), float(pair.offset)};
-            #pragma unroll
-            for (int r = 0; r < 4; ++r)
-                total[p][r] = m4_pk_fma(sc, product[p][r], m4_pk_fma(bz, sum[r], total[p][r]));
-        }
-    }
+void m4_load_bits(const uint4 *w0, const uint4 *w1, size_t col, int stride, int j,
+                  uint4 (&bits)[Dual ? Cols * 2 : Cols]) {
     #pragma unroll
-    for (int p = 0; p < Panels; ++p)
-        result[p] = m4_reduce<Width>(total[p][0].x + total[p][0].y,
-                                    total[p][1].x + total[p][1].y,
-                                    total[p][2].x + total[p][2].y,
-                                    total[p][3].x + total[p][3].y);
+    for (int p = 0; p < (Dual ? Cols * 2 : Cols); ++p) {
+        const uint4 *base = Dual && p >= Cols ? w1 : w0;
+        const uint4 *wp = base + (col + p % Cols) * stride + j;
+        bits[p] = Stream ? stream_weight(wp) : *wp;
+    }
 }
 
-// span counts 32-element half-groups per split. Always use full K as
-// the row stride, including for the second and subsequent partials.
-template<int Width, bool Stream, int Panels>
+// begin and span count 32-element half-groups. Partial dots retain full K
+// strides, and inactive lanes still participate in the final reduce-scatter.
+template<int Width, int Cols, bool Dual, bool Stream>
 __device__ inline __attribute__((always_inline))
-void m4_dots(const uint16_t *__restrict__ x, const HalfPanel (&w)[Panels], const size_t (&cols)[Panels],
-             int k, int span, float (&result)[Panels]) {
-    const uint4 *__restrict__ act = reinterpret_cast<const uint4 *__restrict__>(x);
-    M4F2 total[Panels][4] = {};
-    int begin = blockIdx.y * span, end = begin + span;
-    int s32 = k / 32, s64 = k / 64, sk = k / 8;
-    for (int j = begin + threadIdx.x % Width; j < end; j += Width) {
-        uint4 bits[Panels];
+void m4_flat_dots(const uint4 *__restrict__ x,
+                  const uint4 *__restrict__ w0, const Q4Params<__half> *__restrict__ m0,
+                  const uint4 *__restrict__ w1, const Q4Params<__half> *__restrict__ m1,
+                  size_t col, int k, int begin, int span, float (&result)[Dual ? Cols * 2 : Cols]) {
+    constexpr int P = Dual ? Cols * 2 : Cols;
+    M4F2 tot[P][4] = {};
+    const int end = begin + span;
+    int j = begin + threadIdx.x % Width;
+    uint4 bits[P];
+    if (j < end)
+        m4_load_bits<Cols, Dual, Stream>(w0, w1, col, k / 32, j, bits);
+    for (; j < end; j += Width) {
+        uint4 next_bits[P];
+        if (j + Width < end)
+            m4_load_bits<Cols, Dual, Stream>(w0, w1, col, k / 32, j + Width, next_bits);
+
+        M4F2 sc[P], bz[P];
         #pragma unroll
-        for (int p = 0; p < Panels; ++p) {
-            const uint4 *__restrict__ ptr = w[p].words + cols[p] * s32 + j;
-            bits[p] = Stream ? stream_weight(ptr) : *ptr;
+        for (int p = 0; p < P; ++p) {
+            const auto *meta = Dual && p >= Cols ? m1 : m0;
+            auto pair = meta[(col + p % Cols) * (k / 64) + j / 2];
+            sc[p] = {float(pair.scale), float(pair.scale)};
+            bz[p] = {float(pair.offset), float(pair.offset)};
         }
-        M4F2 product[Panels][4] = {}, sum[4] = {};
-        // One word in flight. Unpack all four activations once per word and
-        // reuse them across every panel using CDNA3 packed FP32 FMAs.
-        #pragma unroll 1
+
+        // Unpack each activation pair once and reuse it across all P panels.
+        // Only 4 unpacked pairs (8 VGPRs) are live at a time.
+        #pragma unroll
         for (int word = 0; word < 4; ++word) {
-            M4F2 a0[4], a1[4], a2[4], a3[4];
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                uint4 raw = act[r * sk + 4*j + word];
-                a0[r] = m4_unpack2(raw.x);
-                a1[r] = m4_unpack2(raw.y);
-                a2[r] = m4_unpack2(raw.z);
-                a3[r] = m4_unpack2(raw.w);
-                sum[r] = m4_pk_add(sum[r], m4_pk_add(m4_pk_add(a0[r], a1[r]), m4_pk_add(a2[r], a3[r])));
-            }
-            #pragma unroll
-            for (int p = 0; p < Panels; ++p) {
-                u32 code = m4_select_word(bits[p], word);
-                M4F2 w0 = {float(code & 15), float((code >> 4) & 15)};
-                M4F2 w1 = {float((code >> 8) & 15), float((code >> 12) & 15)};
-                M4F2 w2 = {float((code >> 16) & 15), float((code >> 20) & 15)};
-                M4F2 w3 = {float((code >> 24) & 15), float(code >> 28)};
-                #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    M4F2 acc = product[p][r];
-                    acc = m4_pk_fma(w0, a0[r], acc);
-                    acc = m4_pk_fma(w1, a1[r], acc);
-                    acc = m4_pk_fma(w2, a2[r], acc);
-                    acc = m4_pk_fma(w3, a3[r], acc);
-                    product[p][r] = acc;
-                }
-            }
-        }
-        // Form just one scale/offset pair at a time, after the packed words die.
-        #pragma unroll
-        for (int p = 0; p < Panels; ++p) {
-            float scale, bias;
-            q4_params<true>(w[p], cols[p] * s64 + j / 2, scale, bias);
-            M4F2 sc = {scale, scale}, bz = {bias, bias};
+            uint4 rx[4];
             #pragma unroll
             for (int r = 0; r < 4; ++r)
-                total[p][r] = m4_pk_fma(sc, product[p][r], m4_pk_fma(bz, sum[r], total[p][r]));
+                rx[r] = x[r * (k / 8) + 4 * j + word];
+            M4F2 a0[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) a0[r] = m4_unpack2(rx[r].x);
+            #pragma unroll
+            for (int p = 0; p < P; ++p) {
+                u32 code = m4_select_word(bits[p], word);
+                M4F2 w = m4_pk_fma(sc[p], {float(code & 15), float((code >> 4) & 15)}, bz[p]);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) tot[p][r] = m4_pk_fma(w, a0[r], tot[p][r]);
+            }
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) a0[r] = m4_unpack2(rx[r].y);
+            #pragma unroll
+            for (int p = 0; p < P; ++p) {
+                u32 code = m4_select_word(bits[p], word);
+                M4F2 w = m4_pk_fma(sc[p], {float((code >> 8) & 15), float((code >> 12) & 15)}, bz[p]);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) tot[p][r] = m4_pk_fma(w, a0[r], tot[p][r]);
+            }
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) a0[r] = m4_unpack2(rx[r].z);
+            #pragma unroll
+            for (int p = 0; p < P; ++p) {
+                u32 code = m4_select_word(bits[p], word);
+                M4F2 w = m4_pk_fma(sc[p], {float((code >> 16) & 15), float((code >> 20) & 15)}, bz[p]);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) tot[p][r] = m4_pk_fma(w, a0[r], tot[p][r]);
+            }
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) a0[r] = m4_unpack2(rx[r].w);
+            #pragma unroll
+            for (int p = 0; p < P; ++p) {
+                u32 code = m4_select_word(bits[p], word);
+                M4F2 w = m4_pk_fma(sc[p], {float((code >> 24) & 15), float(code >> 28)}, bz[p]);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) tot[p][r] = m4_pk_fma(w, a0[r], tot[p][r]);
+            }
+        }
+        if (j + Width < end) {
+            #pragma unroll
+            for (int p = 0; p < P; ++p) bits[p] = next_bits[p];
         }
     }
     #pragma unroll
-    for (int p = 0; p < Panels; ++p)
-        result[p] = m4_reduce<Width>(total[p][0].x + total[p][0].y,
-                                    total[p][1].x + total[p][1].y,
-                                    total[p][2].x + total[p][2].y,
-                                    total[p][3].x + total[p][3].y);
+    for (int p = 0; p < P; ++p)
+        result[p] = m4_reduce<Width>(tot[p][0].x + tot[p][0].y, tot[p][1].x + tot[p][1].y,
+                                    tot[p][2].x + tot[p][2].y, tot[p][3].x + tot[p][3].y);
 }
 
 template<int Width, int Cols, bool Dual, bool Stream>
@@ -2469,8 +2413,10 @@ void m4_linear(const uint16_t *__restrict__ x, HalfPanel w, HalfPanel up, void *
     if (col >= n) return;  // Multi-column launches require N divisible by Cols.
     constexpr int Panels = Cols * (Dual ? 2 : 1);
     float result[Panels];
-    m4_flat_dots<Width, Cols, Dual, Stream>(x, w.words, w.scales, up.words, up.scales,
-                                            size_t(col), k, span, result);
+    m4_flat_dots<Width, Cols, Dual, Stream>(
+        reinterpret_cast<const uint4 *>(x), w.words, reinterpret_cast<const Q4Params<__half> *>(w.scales),
+        up.words, reinterpret_cast<const Q4Params<__half> *>(up.scales),
+        size_t(col), k, blockIdx.y * span, span, result);
     if (threadIdx.x % (Width / 4) == 0) {
         int row = threadIdx.x % Width / (Width / 4);
         #pragma unroll
@@ -2482,11 +2428,9 @@ void m4_linear(const uint16_t *__restrict__ x, HalfPanel w, HalfPanel up, void *
     }
 }
 
-// Fast flat-argument M4 specializations (unsplit): eliminating HalfPanel
-// structs, span/blockIdx.y args, and unused residual args drops dual_m4 from
-// 1.62 ms -> 1.40 ms on MI300X (36 layers, 2.04 GB cold L2).
+// Flat arguments keep the unsplit path independent of blockIdx.y and HalfPanel.
 template<int Cols, bool Dual, bool Stream>
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(256, Dual ? (Cols == 1 ? 4 : 3) : 4)
 void q4_g64_gemv_m4_flat(const uint4 *__restrict__ x,
                          const uint4 *__restrict__ w0, const Q4Params<__half> *__restrict__ m0,
                          const uint4 *__restrict__ w1, const Q4Params<__half> *__restrict__ m1,
@@ -2494,75 +2438,16 @@ void q4_g64_gemv_m4_flat(const uint4 *__restrict__ x,
     int col = (blockIdx.x * 4 + threadIdx.x / 64) * Cols;
     if (col >= n) return;
     constexpr int P = Dual ? Cols * 2 : Cols;
-    int s32 = k / 32, s64 = k / 64, sk = k / 8;
-    M4F2 tot[P][4] = {};
-    for (int j = threadIdx.x % 64; j < s32; j += 64) {
-        uint4 bits[P];
-        #pragma unroll
-        for (int p = 0; p < P; ++p) {
-            const uint4 *__restrict__ base = (Dual && p >= Cols) ? w1 : w0;
-            const uint4 *__restrict__ wp = base + size_t(col + (p % Cols)) * s32 + j;
-            bits[p] = Stream ? stream_weight(wp) : *wp;
-        }
-        M4F2 prod[P][4] = {}, sum[4] = {};
-        #pragma unroll 1
-        for (int word = 0; word < 4; ++word) {
-            M4F2 a0[4], a1[4], a2[4], a3[4];
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                uint4 rx = x[r * sk + 4 * j + word];
-                a0[r] = m4_unpack2(rx.x);
-                a1[r] = m4_unpack2(rx.y);
-                a2[r] = m4_unpack2(rx.z);
-                a3[r] = m4_unpack2(rx.w);
-                sum[r] = m4_pk_add(sum[r], m4_pk_add(m4_pk_add(a0[r], a1[r]), m4_pk_add(a2[r], a3[r])));
-            }
-            #pragma unroll
-            for (int p = 0; p < P; ++p) {
-                u32 code = m4_select_word(bits[p], word);
-                M4F2 qw0 = {float(code & 15), float((code >> 4) & 15)};
-                M4F2 qw1 = {float((code >> 8) & 15), float((code >> 12) & 15)};
-                M4F2 qw2 = {float((code >> 16) & 15), float((code >> 20) & 15)};
-                M4F2 qw3 = {float((code >> 24) & 15), float(code >> 28)};
-                #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    M4F2 acc = prod[p][r];
-                    acc = m4_pk_fma(qw0, a0[r], acc);
-                    acc = m4_pk_fma(qw1, a1[r], acc);
-                    acc = m4_pk_fma(qw2, a2[r], acc);
-                    acc = m4_pk_fma(qw3, a3[r], acc);
-                    prod[p][r] = acc;
-                }
-            }
-        }
-        #pragma unroll
-        for (int p = 0; p < P; ++p) {
-            const Q4Params<__half> *__restrict__ mb = (Dual && p >= Cols) ? m1 : m0;
-            Q4Params<__half> hp = mb[size_t(col + (p % Cols)) * s64 + j / 2];
-            M4F2 sc = {float(hp.scale), float(hp.scale)};
-            M4F2 bz = {float(hp.offset), float(hp.offset)};
-            #pragma unroll
-            for (int r = 0; r < 4; ++r)
-                tot[p][r] = m4_pk_fma(sc, prod[p][r], m4_pk_fma(bz, sum[r], tot[p][r]));
-        }
-    }
-    float vals[Cols], ups[Cols];
-    #pragma unroll
-    for (int c = 0; c < Cols; ++c) {
-        vals[c] = m4_reduce<64>(tot[c][0].x + tot[c][0].y, tot[c][1].x + tot[c][1].y,
-                                tot[c][2].x + tot[c][2].y, tot[c][3].x + tot[c][3].y);
-        if constexpr (Dual)
-            ups[c] = m4_reduce<64>(tot[Cols+c][0].x + tot[Cols+c][0].y, tot[Cols+c][1].x + tot[Cols+c][1].y,
-                                   tot[Cols+c][2].x + tot[Cols+c][2].y, tot[Cols+c][3].x + tot[Cols+c][3].y);
-    }
+    float result[P];
+    m4_flat_dots<64, Cols, Dual, Stream>(x, w0, m0, w1, m1, col, k, 0, k / 32, result);
     if ((threadIdx.x & 15) == 0) {
         int row = (threadIdx.x >> 4) & 3;
         #pragma unroll
         for (int c = 0; c < Cols; ++c) {
-            float v = vals[c];
+            float v = result[c];
             size_t idx = size_t(row) * n + col + c;
             if constexpr (Dual) {
-                v = gated(v, ups[c]);
+                v = gated(v, result[Cols + c]);
             } else if (res) {
                 v += mat_f32(res[idx]);
             }
@@ -2572,7 +2457,7 @@ void q4_g64_gemv_m4_flat(const uint4 *__restrict__ x,
 }
 
 template<int Width, int Cols, bool Stream>
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(256, Cols == 1 ? 6 : 4)
 void q4_g64_gemv_m4(const uint16_t *__restrict__ x, HalfPanel w, void *__restrict__ out,
                     const void *__restrict__ res, int n, int k, int span, bool bf16) {
     m4_linear<Width, Cols, false, Stream>(x, w, w, out, res, n, k, span, bf16);
@@ -2592,7 +2477,7 @@ __global__ void q4_m4_split_reduce(const float *partial, void *out, const void *
 }
 
 template<int Width, int Cols, bool Stream>
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(256, Cols == 1 ? 4 : 3)
 void q4_g64_gemv_dual_m4(const uint16_t *__restrict__ x, HalfPanel gate, HalfPanel up,
                          uint16_t *__restrict__ out, int n, int k) {
     m4_linear<Width, Cols, true, Stream>(x, gate, up, out, nullptr, n, k, k/32, true);
@@ -2608,7 +2493,7 @@ __host__ __device__ inline unsigned m4_qkv_blocks(int n) {
 }
 
 template<int Width, bool Stream, int Cols = 1>
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(256, 4)
 void q4_g64_gemv_qkv_m4(const uint16_t *__restrict__ x, HalfPanel q, HalfPanel key, HalfPanel v,
                         uint16_t *__restrict__ yq, uint16_t *__restrict__ yk,
                         uint16_t *__restrict__ yv, int nq, int nk, int k) {
@@ -2621,7 +2506,9 @@ void q4_g64_gemv_qkv_m4(const uint16_t *__restrict__ x, HalfPanel q, HalfPanel k
     const uint4 *__restrict__ wp = query ? q.words : value ? v.words : key.words;
     const __half *__restrict__ mp = query ? q.scales : value ? v.scales : key.scales;
     float result[Cols];
-    m4_flat_dots<Width, Cols, false, Stream>(x, wp, mp, wp, mp, size_t(col), k, k/32, result);
+    const auto *meta = reinterpret_cast<const Q4Params<__half> *>(mp);
+    m4_flat_dots<Width, Cols, false, Stream>(reinterpret_cast<const uint4 *>(x), wp, meta, wp, meta,
+                                             size_t(col), k, 0, k / 32, result);
     if (threadIdx.x % (Width / 4) == 0) {
         int row = threadIdx.x % Width / (Width / 4);
         auto out = query ? yq : value ? yv : yk;
@@ -2854,7 +2741,7 @@ inline bool q4_b1_stream_enabled() {
 
 // Fused projections use BF16 inputs and outputs. QKV dims are M, Nq, Nkv, K.
 // Each Q4 projection supplies its packed words followed by interleaved halves.
-template<int Rows, bool Fast, bool ForceStream = false>
+template<int Rows, bool Fast, bool ForceStream = false, bool ForceCached = false>
 int launch_projections(hipStream_t stream, void **p, const int *d, bool gate, bool q4,
                        M4Mode mode = M4Mode::One) {
     auto bf = [p](int i) { return static_cast<uint16_t *>(p[i]); };
@@ -2874,7 +2761,7 @@ int launch_projections(hipStream_t stream, void **p, const int *d, bool gate, bo
             return {vec(i), static_cast<__half *>(p[i+1]), nullptr};
         };
         if (Fast && m == 4) {
-            return q4_m4_load_policy([&](auto policy) -> int {
+            auto run_qkv = [&](auto policy) -> int {
                 constexpr bool Stream = decltype(policy)::value;
                 if (mode == M4Mode::HalfWave) {
                     unsigned grid = m4_qkv_blocks<32>(n) + 2*m4_qkv_blocks<32>(d[2]);
@@ -2890,7 +2777,9 @@ int launch_projections(hipStream_t stream, void **p, const int *d, bool gate, bo
                         panel(5), bf(7), bf(8), bf(9), n, d[2], k);
                 }
                 return hipSuccess;
-            });
+            };
+            if constexpr (ForceCached) return run_qkv(std::false_type{});
+            return q4_m4_load_policy(run_qkv);
         }
         if constexpr (Fast && Rows == 1) {
             if (ForceStream || q4_b1_stream_enabled()) {
@@ -3004,19 +2893,17 @@ int launch_q4_m4(hipStream_t stream, void **p, const int *d, int splits) {
     return hipSuccess;
 }
 
-template<bool Dual, bool Interleaved, bool Fast>
+template<bool Dual, bool Interleaved, bool Fast, bool ForceCached = false>
 int launch_q4_bf16(hipStream_t stream, void **p, const int *d, M4Mode mode = M4Mode::One, int splits = 1) {
     if (Fast && Interleaved && d[0] == 4) {
-        return q4_m4_load_policy([&](auto policy) {
+        auto run_m4 = [&](auto policy) {
             constexpr bool Stream = decltype(policy)::value;
             if (mode == M4Mode::HalfWave) return launch_q4_m4<Dual, 32, 1, Stream>(stream, p, d, splits);
-            if constexpr (!Dual) {
-                if (mode == M4Mode::Pair && d[2] >= 8192 && !(d[1] % 4))
-                    return launch_q4_m4<false, 64, 4, Stream>(stream, p, d, splits);
-            }
             if (mode == M4Mode::Pair && !(d[1] % 2)) return launch_q4_m4<Dual, 64, 2, Stream>(stream, p, d, splits);
             return launch_q4_m4<Dual, 64, 1, Stream>(stream, p, d, splits);
-        });
+        };
+        if constexpr (ForceCached) return run_m4(std::false_type{});
+        return q4_m4_load_policy(run_m4);
     }
     auto w = packed<__half>(p + 1);
     auto up = Dual ? packed<__half>(p + 4) : w;
@@ -3377,6 +3264,23 @@ int dispatch(const char *op, hipStream_t stream, void **p, const int *d, const f
             : launch_q4_vec<false, true, true, uint16_t, __half, true>(
                 stream, static_cast<const uint16_t *>(p[0]), w, w, p[4], d[5] ? p[5] : nullptr,
                 1, d[1], d[2], bool(d[4]));
+    }
+    // Live MI300X cached M4 entry points (Stream=false beats NT by +6.3% at B=4).
+    if (Vec && (is("q4_g64_gemv_bf16_cached") || is("q4_g64_gemv_dual_cached") || is("q4_g64_gemv_qkv_cached"))) {
+        if (d[0] != 4) return hipErrorInvalidValue;
+        M4Mode cmode = q4_m4_mode();
+        if (is("q4_g64_gemv_qkv_cached"))
+            return launch_projections<4, true, false, true>(stream, p, d, false, true, cmode);
+        bool dual = is("q4_g64_gemv_dual_cached");
+        if (d[1] < 1 || d[2] < 1 || d[2] % 64 || d[3] != 1 || unsigned(d[4]) > 1 ||
+            !p[0] || !p[1] || !p[2] || !p[4] || p[3] || !aligned4(p[0], p[1]))
+            return hipErrorInvalidValue;
+        if (dual) {
+            if (d[4] != 1 || !p[5] || p[6] || !p[7] || !aligned4(p[4])) return hipErrorInvalidValue;
+            return launch_q4_bf16<true, true, true, true>(stream, p, d, cmode);
+        }
+        if (unsigned(d[5]) > 1 || (d[5] && !p[5])) return hipErrorInvalidValue;
+        return launch_q4_bf16<false, true, true, true>(stream, p, d, cmode);
     }
     // The explicit vector benchmark remains available in padded-M4 builds.
     bool split4 = Vec && is("q4_g64_gemv_m4_split");

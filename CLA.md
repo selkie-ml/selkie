@@ -121,15 +121,12 @@ To sign as an individual, post this exact line in a new pull request comment.
 
 Only an individual with authority to bind an entity may sign for it. Append a space
 and `on behalf of <Entity Legal Name>` on the same line, replacing
-`<Entity Legal Name>` with the entity’s full legal name. Use plain text
-with single spaces and no surrounding quotes or extra lines. The workflow
-accepts names of 2–160 characters with at least two letters or numbers
-and no `@` signs. If the CLA text or signing phrase changes, sign again.
+`<Entity Legal Name>` with the entity’s full legal name in plain text
+(see `CONTRIBUTING.md` for workflow formatting details). If the CLA text
+or signing phrase changes, sign again.
 
-The public `cla-signatures` branch records the signer’s GitHub ID and login,
-signing capacity, named entity (if any), pull request number, comment ID and
-URL, workflow run ID, comment timestamp, accepted signing phrase, and the
-path, base commit SHA, Git blob ID, and SHA-256 hash of this version of `CLA.md`.
-We retain this public record for licensing compliance and provenance.
+Accepted CLA signatures and provenance metadata are recorded publicly on the
+`cla-signatures` branch. We retain this public record for licensing compliance
+and provenance.
 
-Notices under this agreement and Selkie commercial licensing inquiries go to [smat@selkie-ml.org](mailto:smat@selkie-ml.org) or any replacement notice address published in Selkie’s repository.
+Notices under this agreement and Selkie commercial licensing inquiries go to [hello@selkie-ml.org](mailto:hello@selkie-ml.org) or any replacement notice address published in Selkie’s repository.

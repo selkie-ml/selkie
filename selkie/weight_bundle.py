@@ -64,7 +64,7 @@ class QuantSchemeSpec:
     def __post_init__(self):
         if (self.group_order not in ("seq", "desc_act")
                 or self.g_idx_mode not in ("none", "explicit")
-                or self.zero_mode not in (None, "sym", "sym_off8", "asym_int_u4",
+                or self.zero_mode not in (None, "sym", "sym_off8", "sym_off16", "asym_int_u4",
                                           "asym_u8_1_16", "affine_f16", "affine_f32",
                                           "affine_bf16")
                 or not isfinite(self.global_gain)):
@@ -482,7 +482,10 @@ def pack_u4(codes, *, awq=False, byte_pairs=False):
 _GGML = {
     0: ("f32", 1, 4, 32, 1), 1: ("fp16", 1, 2, 16, 1),
     30: ("bf16", 1, 2, 16, 1), 2: ("gguf_q4_0", 32, 18, 4, 32),
+    3: ("gguf_q4_1", 32, 20, 4, 32), 6: ("gguf_q5_0", 32, 22, 5, 32),
+    7: ("gguf_q5_1", 32, 24, 5, 32),
     8: ("gguf_q8_0", 32, 34, 8, 32), 12: ("gguf_q4_k", 256, 144, 4, 32),
+    13: ("gguf_q5_k", 256, 176, 5, 32),
     14: ("gguf_q6_k", 256, 210, 6, 16),
 }
 
@@ -598,6 +601,8 @@ def _read_gguf(path):
         scheme = QuantSchemeSpec(fmt, bits, group, packing_order="row_major" if dense else fmt,
                                  scale_dtype=None if dense else "fp16",
                                  zero_mode={"gguf_q4_0": "sym_off8", "gguf_q4_k": "affine_f32",
+                                            "gguf_q4_1": "affine_f32", "gguf_q5_0": "sym_off16",
+                                            "gguf_q5_1": "affine_f32", "gguf_q5_k": "affine_f32",
                                             "gguf_q6_k": "sym", "gguf_q8_0": "sym"}.get(fmt))
         entries[name] = _entry(name, shape, scheme, {"codes": physical})
     end = base
@@ -607,11 +612,11 @@ def _read_gguf(path):
     return entries, r.digest.hexdigest(), [(path.name, stat.st_size, stat.st_mtime_ns)], meta
 
 
-def encode_gguf_blocks(codes, fmt, d, *, scales=None, mins=None, dmin=None):
-    """Pack prequantized GGML blocks. Codes are signed except for Q4_K.
+def encode_gguf_blocks(codes, fmt, d, *, scales=None, mins=None, dmin=None, m=None):
+    """Pack prequantized GGML blocks. Affine Q4/Q5 codes are unsigned.
 
-    The last dimension contains whole blocks. Supply one d (and Q4_K dmin)
-    per block and 8 Q4_K or 16 Q6_K integer factors per block.
+    Supply one d per block, plus m for Q4_1/Q5_1, dmin and eight scale/min
+    pairs for Q4_K/Q5_K, or sixteen signed scales for Q6_K.
     """
     fmt = _fmt(fmt)
     layouts = {f: block for f, block, _, _, _ in _GGML.values() if f not in _DENSE}
@@ -627,20 +632,28 @@ def encode_gguf_blocks(codes, fmt, d, *, scales=None, mins=None, dmin=None):
 
     def halves(a):
         a = np.asarray(a)
-        _check(a.size == count and np.isfinite(a).all(), "invalid GGUF block scale")
+        _check(a.dtype.kind in "fiu" and a.size == count and np.isfinite(a).all(),
+               "invalid GGUF block scale")
         return _cast(a.reshape(count, 1), "fp16").view(np.uint8)
 
     if fmt == "gguf_q8_0":
         fields = halves(d), integers(codes, 32, -128, 127)
-    elif fmt == "gguf_q4_0":
-        q = integers(codes, 32, -8, 7) + np.uint8(8)
-        fields = halves(d), q[:, :16] | (q[:, 16:] << 4)
-    elif fmt == "gguf_q4_k":
-        q = integers(codes, 256, 0, 15).reshape(count, 4, 2, 32)
-        s, m = integers(scales, 8, 0, 63), integers(mins, 8, 0, 63)
+    elif fmt in ("gguf_q4_0", "gguf_q4_1", "gguf_q5_0", "gguf_q5_1"):
+        levels = 32 if fmt.startswith("gguf_q5") else 16
+        zero = levels // 2 if fmt.endswith("_0") else 0
+        q = integers(codes, 32, -zero, levels-zero-1) + np.uint8(zero)
+        fields = (halves(d),) if zero else (halves(d), halves(m))
+        if levels == 32:
+            fields += (np.packbits(q >> 4, axis=1, bitorder="little"),)
+        fields += ((q[:, :16] & 15) | (q[:, 16:] << 4),)
+    elif fmt in ("gguf_q4_k", "gguf_q5_k"):
+        q = integers(codes, 256, 0, 31 if fmt == "gguf_q5_k" else 15).reshape(count, 8, 32)
+        s, mn = integers(scales, 8, 0, 63), integers(mins, 8, 0, 63)
         fields = (halves(d), halves(dmin), s[:, :4] | ((s[:, 4:] >> 4) << 6),
-                  m[:, :4] | ((m[:, 4:] >> 4) << 6), (s[:, 4:] & 15) | (m[:, 4:] << 4),
-                  (q[:, :, 0] | q[:, :, 1] << 4).reshape(count, 128))
+                  mn[:, :4] | ((mn[:, 4:] >> 4) << 6), (s[:, 4:] & 15) | (mn[:, 4:] << 4))
+        if fmt == "gguf_q5_k":
+            fields += (np.packbits(q >> 4, axis=1, bitorder="little")[:, 0],)
+        fields += (((q[:, ::2] & 15) | (q[:, 1::2] << 4)).reshape(count, 128),)
     else:
         q = (integers(codes, 256, -32, 31) + np.uint8(32)).reshape(count, 2, 4, 32)
         low = (q[:, :, :2] & 15) | (q[:, :, 2:] << 4)
@@ -663,15 +676,24 @@ def decode_gguf_blocks(codes, fmt):
 
     if fmt == "gguf_q8_0":
         x = half(0) * b[:, 2:].view(np.int8)
-    elif fmt == "gguf_q4_0":
-        q = b[:, 2:]
-        x = half(0) * (np.concatenate((q & 15, q >> 4), 1).astype(np.int8) - 8)
-    elif fmt == "gguf_q4_k":
+    elif fmt in ("gguf_q4_0", "gguf_q4_1", "gguf_q5_0", "gguf_q5_1"):
+        low = b[:, -16:]
+        q = np.concatenate((low & 15, low >> 4), 1)
+        five = fmt.startswith("gguf_q5")
+        if five:
+            q |= np.unpackbits(b[:, -20:-16], axis=1, bitorder="little") << 4
+        if fmt.endswith("_0"):
+            x = half(0) * (q.astype(np.int8) - (16 if five else 8))
+        else:
+            x = half(0) * q + half(2)
+    elif fmt in ("gguf_q4_k", "gguf_q5_k"):
         lo, hi, tail = np.split(b[:, 4:16], 3, axis=1)
         sc = np.concatenate((lo & 63, (tail & 15) | ((lo >> 6) << 4)), 1)
         mn = np.concatenate((hi & 63, (tail >> 4) | ((hi >> 6) << 4)), 1)
-        q = b[:, 16:].reshape(-1, 4, 32)
+        q = b[:, -128:].reshape(-1, 4, 32)
         q = np.stack((q & 15, q >> 4), axis=2).reshape(-1, 8, 32)
+        if fmt == "gguf_q5_k":
+            q |= ((b[:, None, 16:48] >> np.arange(8, dtype="u1")[:, None]) & 1) << 4
         x = (half(0) * sc)[..., None] * q - (half(2) * mn)[..., None]
     else:
         low = b[:, :128].reshape(-1, 2, 2, 32)
@@ -995,6 +1017,8 @@ def _validate_rows(s, p, lo, hi):
         _check(not np.any((p.scales[lo:hi] & 127) == 127), "invalid NVFP4 E4M3FN scale")
     elif f.startswith("gguf_"):
         stride, offsets = {"gguf_q4_0": (18, (0,)), "gguf_q8_0": (34, (0,)),
+                           "gguf_q4_1": (20, (0, 2)), "gguf_q5_0": (22, (0,)),
+                           "gguf_q5_1": (24, (0, 2)), "gguf_q5_k": (176, (0, 2)),
                            "gguf_q4_k": (144, (0, 2)), "gguf_q6_k": (210, (208,))}[f]
         blocks = p.codes[lo:hi].reshape(-1, stride)
         for i in offsets:

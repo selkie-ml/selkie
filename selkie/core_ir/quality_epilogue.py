@@ -795,7 +795,7 @@ def _node_violations(graph: CoreGraph, regime: str, precision: PrecisionContract
         for slot in sorted(mutable):
             if any(tag in _norm_token(slot) for tag in _R1):
                 yield f"R1_topK mutable state slot {slot}"
-        # Carbon's _mutable_value_taint contract: dfa_risk_bits must be a step graph input,
+        # Mutable-value taint contract: dfa_risk_bits must be a step graph input,
         # never a StateSlot (mutable, immutable, or aliased).
         for slot_name in sorted(risk_slot_names):
             yield f"dfa_risk_bits must be a step graph input, never StateSlot {slot_name}"

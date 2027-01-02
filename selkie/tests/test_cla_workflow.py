@@ -44,13 +44,14 @@ def test_cla_skip_only_for_installed_package(tmp_path):
 
 def test_cla_documents_and_signing_command():
     footer = (ROOT / "README.md").read_text().split("## Contributing\n", 1)[1]
-    assert "Copyright 2026 Solomon Matthews." in footer
-    assert "[Apache-2.0](LICENSE)" in footer
+    assert "Copyright 2026–2027 Solomon Matthews." in footer
+    assert "[Apache License, Version 2.0](https://github.com/selkie-ml/selkie/blob/main/LICENSE)" in footer
+    assert "hello@selkie-ml.org" in footer
     documents = {}
     for name in ("CLA.md", "CONTRIBUTING.md"):
         document = (ROOT / name).read_text()
         documents[name] = " ".join(document.split())
-        assert f"]({name})" in footer
+        assert f"](https://github.com/selkie-ml/selkie/blob/main/{name})" in footer
         assert "](LICENSE)" in document
         assert "recipients" not in documents[name].casefold()
         assert "legal entities designated by the Maintainer" not in documents[name]
@@ -64,18 +65,18 @@ def test_cla_documents_and_signing_command():
         assert "To sign as an individual" in signing
         assert PHRASE in signing
         assert "a space and `on behalf of <Entity Legal Name>` on the same line" in signing
-        assert "replacing `<Entity Legal Name>` with the entity’s full legal name." in signing
+        assert "replacing `<Entity Legal Name>` with the entity’s full legal name in plain text" in signing
         assert "Only an individual with authority to bind an entity may sign for it." in signing
+        assert "Han ideograph" not in signing
+        assert "Hangul syllable" not in signing
+        assert "2–160" not in signing
+        if name == "CLA.md":
+            assert "(see `CONTRIBUTING.md` for workflow formatting details)." in signing
+        else:
+            assert "without `@` mentions, quotes, markup, or placeholder text." in signing
         assert (
-            "Use plain text with single spaces and no surrounding quotes or extra lines. "
-            "The workflow accepts names of 2–160 characters with at least two letters or numbers"
-        ) in signing
-        assert "`@` signs" in signing
-        assert (
-            "The public `cla-signatures` branch records the signer’s GitHub ID and login, signing "
-            "capacity, named entity (if any), pull request number, comment ID and URL, workflow run "
-            "ID, comment timestamp, accepted signing phrase, and the path, base commit SHA, Git "
-            "blob ID, and SHA-256 hash of this version of `CLA.md`."
+            "Accepted CLA signatures and provenance metadata are recorded publicly on the "
+            "`cla-signatures` branch."
         ) in signing
     guide = documents["CONTRIBUTING.md"]
     assert "](CLA.md)" in guide
@@ -89,10 +90,7 @@ def test_cla_documents_and_signing_command():
         "under all terms of the CLA."
     ) in guide
     assert "Each trailer must identify a real GitHub account. Omit unlinked AI-tool trailers." in guide
-    assert "or one Han ideograph or Hangul syllable." in guide
-    assert "Balanced parentheses such as `(NZ)`, `(주)` and `（株）` are allowed." in guide
-    assert "Pushing a change to `CLA.md` rechecks open pull requests targeting that branch." in guide
-    assert "open pull requests share a head commit, all must pass" in guide
+    assert "the maintainer and allowlisted bots are exempt" in guide
     assert (
         "If your employer, client, or authority changes, make sure future contributions remain "
         "authorized. If the party granting rights changes, sign again in that capacity before "
@@ -100,14 +98,11 @@ def test_cla_documents_and_signing_command():
     ) in guide
     assert "Identify any third-party material, its source and all known licenses, notices and restrictions." in guide
     assert "Include patent and trademark restrictions. Preserve existing copyright, license, and attribution notices." in guide
-    assert "The check verifies signatures by account." in guide
-    assert "post `recheck` to keep your existing signature for the current CLA." in guide
+    assert "post a new comment containing only `recheck` to refresh the check" in guide
     assert (
         "Do not include third-party material you cannot license under the CLA "
         "without the Maintainer’s prior written approval."
     ) in guide
-    assert "The GitHub API limits this check to 250 commits per pull request." in guide
-    assert "Pull requests over 250 commits cannot be verified automatically. Please split them." in guide
 
 
 @pytest.mark.parametrize("name", ["CLA.md", "CONTRIBUTING.md", ".github/workflows/cla.yml"])
@@ -117,18 +112,26 @@ def test_cla_contact_scope(name):
     for excluded in ("corporate cla", "questions", "record inquiries", "entity authorization"):
         assert excluded not in normalized
 
-    email = "smat@selkie-ml.org"
     if name == ".github/workflows/cla.yml":
-        assert email not in normalized
+        assert "smat@selkie-ml.org" not in normalized
+        assert "hello@selkie-ml.org" not in normalized
         assert "inquiries" not in normalized
         return
+    email = "hello@selkie-ml.org"
+    assert "smat@selkie-ml.org" not in normalized
     assert normalized.count(email) == 2  # Link text and mailto target only.
     assert normalized.count("inquiries") == 1
     closing = document.rstrip().rsplit("\n\n", 1)[-1]
-    contact = f"Selkie commercial licensing inquiries go to [{email}](mailto:{email})"
     if name == "CLA.md":
-        contact = (f"Notices under this agreement and {contact} or any replacement notice "
-                   "address published in Selkie’s repository")
+        contact = (
+            f"Notices under this agreement and Selkie commercial licensing inquiries go to "
+            f"[{email}](mailto:{email}) or any replacement notice address published in Selkie’s repository"
+        )
+    else:
+        contact = (
+            f"Formal CLA notices, third-party material approval requests, and Selkie commercial "
+            f"or alternative licensing inquiries go to [{email}](mailto:{email})"
+        )
     assert closing == contact + "."
 
 

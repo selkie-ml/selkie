@@ -287,7 +287,7 @@ def test_w71b_wave64_numerical_and_determinism_emulator(tmp_path):
     3. Fused router_fused_w71b bit-exact vs router / router_scores+router_select.
     4. Cooperative attn_reduce_coop<4/1> vs exact FP32 oracle & NaN-poisoned splits.
     5. GQA-packed MFMA gqa_decode_mfma_bf16 (3-term compensated PV) passing GQA:609-661
-       exact numeric contract on Astra's 2-token BF16 counterexample and multi-head GQA!
+       exact numeric contract on the 2-token BF16 audit counterexample and multi-head GQA!
     """
     compiler = shutil.which("g++")
     if not compiler or not sys.platform.startswith("linux"):
@@ -560,7 +560,7 @@ static void test_coop_attn_reduce() {
 }
 
 static void test_gqa_mfma_decode() {
-    // 1. Astra's exact 2-token BF16 probability-rounding counterexample IN ONE PANEL:
+    // 1. Exact 2-token BF16 probability-rounding audit counterexample IN ONE PANEL:
     //    pos=3 (end=4) with splits=2 puts BOTH token 0 and token 1 in split 0 ([0, 2))
     //    so probability is ~0.5028576 (NOT 1.0!) and tmp[0..32] exposes exact pre-fence FP32!
     //    Verify 2-term FAILS (>2.0e-6 > 1.17e-6) while 3-term PASSES (<1.0e-7 << 1.17e-6)!
@@ -601,7 +601,7 @@ static void test_gqa_mfma_decode() {
             float y3 = tmp3[(h * 2 + 0) * 33 + 1].x / tmp3[(h * 2 + 0) * 33].y;
             double err2 = std::fabs(double(y2) - ref0);
             double err3 = std::fabs(double(y3) - ref0);
-            // 2-term reproduces Astra's exact failure (2.23e-6 > 1.17e-6); 3-term passes (<1e-7)!
+            // 2-term reproduces the exact rounding failure (2.23e-6 > 1.17e-6); 3-term passes (<1e-7)!
             assert(err2 > 2.0e-6);
             assert(err3 < 1.0e-7);
         }
@@ -756,7 +756,7 @@ int main() {
 
 
 def test_w71b_gqa_compensated_mfma_numeric_contract():
-    """Verify GQA:609-661 exact numeric contract on Astra's 2-token BF16 counterexample:
+    """Verify GQA:609-661 exact numeric contract on the 2-token BF16 audit counterexample:
     2-term BF16 fails (2.23e-6 > 1.17e-6), while 3-term compensated BF16 passes (~3.17e-8)."""
     d = 128
     q = np.zeros((1, 1, 1, d), dtype=np.float32)
@@ -801,7 +801,7 @@ def test_w71b_gqa_compensated_mfma_numeric_contract():
     assert res3.passed and res3.tier0_pass and res3.tier1_pass and res3.tier2_pass
     assert res3.max_abs_err < 1.0e-7 and res3.max_bound_ratio < 0.05
 
-    # Document Astra's QK catastrophic-cancellation counterexample: FP32 QK accumulation
+    # Document the QK catastrophic-cancellation audit counterexample: FP32 QK accumulation
     # loses the 2^-11 middle term (16384 + 2^-11 - 16384 == 0 in FP32), confirming why
     # MFMA flash-decode is explicitly opt-in (W71B_ATTN_MFMA) with canonical SIMT fallback.
     q_c = np.zeros(d, dtype=np.float32)

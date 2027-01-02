@@ -624,7 +624,20 @@ def parse_hf_config(raw: Mapping[str, object] | str | Path, *, max_layers: int |
             for k, v in zip(("loop_start", "loop_end", "loop_passes"), ("core_start", "core_end", "num_passes")):
                 if v in loop:
                     data[k] = loop[v]
-    defaults = _DEEPSEEK_V2_DEFAULTS if v2 else _DEFAULTS[f]
+    defaults = dict(_DEEPSEEK_V2_DEFAULTS if v2 else _DEFAULTS[f])
+    if "hidden_size" in data or "num_attention_heads" in data:
+        # Real checkpoints must not inherit snapshot-specific head_dim, RoPE
+        # scaling, sliding windows, or QK-norm flags from _DEFAULTS.
+        if "head_dim" not in data and f not in ("mamba2", "deepseek_v3", "gemma2", "gemma3_text", "qwen3_next", _Q4, "gpt_oss"):
+            defaults.pop("head_dim", None)
+        if "num_key_value_heads" not in data and f != "mamba2":
+            defaults.pop("num_key_value_heads", None)
+        if "rope_scaling" not in data:
+            defaults["rope_scaling"] = None
+        if "sliding_window" not in data and f in ("mistral", "qwen2", "qwen3", "qwen3_moe", "mixtral", "phi3"):
+            defaults["sliding_window"] = None
+        if "use_qk_norm" not in data and f == "cohere":
+            defaults["use_qk_norm"] = False
     p = {**defaults, **data}
     p["tie_word_embeddings"] = data.get("tie_word_embeddings", raw.get("tie_word_embeddings",
                                                                       p.get("tie_word_embeddings", False)))

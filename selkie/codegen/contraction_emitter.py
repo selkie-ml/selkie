@@ -76,7 +76,7 @@ def _ceil(n, d):
 def _validate(spec, schedule):
     spec.validate_schedule(schedule)
     if schedule.dispatch_family != ContractionFamily.REG_VEC:
-        raise ValueError("REG_VEC requires bm <= 8. Use backend contraction_dispatch for matrix cores")
+        raise ValueError("REG_VEC requires bm <= 8. Use a backend matrix-core schedule for bm > 8")
 
 
 def _weights(layout: CodecPackLayout, suffix):

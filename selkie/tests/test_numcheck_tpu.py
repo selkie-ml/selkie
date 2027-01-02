@@ -42,11 +42,13 @@ def jax():
 
 
 def test_standalone_source_and_lazy_registration():
-    forbidden = ("geo" + "meter", "frontier" + "_4way", "geo" + "meter_frontier",
-                 "ink" + "ling", "ds" + "park", "lo" + "d_", "/Users/" + "smat", "/home/" + "lod")
+    import re
+    from selkie._audit import reserved_identifier
     for path in (Path(tpu.__file__), Path(__file__)):
-        source = path.read_text()
-        assert not any(word.lower() in source.lower() for word in forbidden)
+        raw = path.read_bytes()
+        assert not reserved_identifier(raw), path.name
+        source = raw.decode()
+        assert not re.search(r"/(?:Users|home)/", source), path.name
         for node in ast.walk(ast.parse(source)):
             if isinstance(node, ast.Import):
                 modules = [alias.name for alias in node.names]

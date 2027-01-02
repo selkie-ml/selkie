@@ -60,7 +60,7 @@ def test_sessions(model, batch, enabled, caps, monkeypatch):
     monkeypatch.delenv("SELKIE_W71_FUSED_ROUTER", raising=False)
     for opt in ("GFX942_Q4_M4_MFMA", "GFX942_ATTN_M4_SPLITS", "GFX942_GQA_B4_T4"):
         monkeypatch.delenv(opt, raising=False)
-    s, calls = _session(model, batch, caps=caps, w71_binding=True if enabled else None)
+    s, calls = _session(model, batch, caps=caps, w71_binding=enabled)
     c = s.w.shape
     active = enabled and bool(caps)
     assert s.w71_binding == enabled

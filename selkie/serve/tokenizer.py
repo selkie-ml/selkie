@@ -33,6 +33,8 @@ _MARKERS = ("<|im_start|>", "<|im_end|>", "<|begin_of_text|>", "<|start_header_i
 
 
 def _content(value) -> str:
+    if value is None:
+        return ""
     if isinstance(value, str):
         return value
     if isinstance(value, list):
@@ -489,6 +491,10 @@ class Tokenizer:
     def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
         if not isinstance(text, str):
             raise ValueError("Expected text to encode")
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("Input contains invalid Unicode surrogate code points") from exc
         ids = []
         parts = self._match.split(text) if self._match else [text]
         nonempty = [k for k, p in enumerate(parts) if p]

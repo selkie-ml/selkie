@@ -202,7 +202,7 @@ def test_coreir_risk_bits_step_input_vs_mutable_taint():
     )
     assert verify_quality_epilogue(attach_quality_epilogue(g_ok, MANIFEST, r1_topk=spec), manifest=MANIFEST).ok
 
-    # Negative 1: dfa_risk_bits as a StateSlot MUST be rejected (Carbon's _mutable_value_taint catch).
+    # Negative 1: dfa_risk_bits as a StateSlot MUST be rejected (verifier _mutable_value_taint check).
     for writable in (True, False):
         g_slot = CoreGraph(
             (X, out_val),
@@ -406,7 +406,7 @@ def test_forced_token_bypass_nan_guard_and_logprobs():
     assert ids_lp[0, 0] == 3 and ids_lp[1, 0] == 3 and read_lp > 0
 
 
-def test_astra_review_p1_and_p2_regressions():
+def test_review_p1_and_p2_regressions():
     spec = R1TopKEpilogueSpec(risk_gate_mode="skip00", dfa_sha256=SHA_A)
     risk_in = CoreTensor(3, "dfa_risk_bits", (4,), "u8")
     out_val = CoreTensor(4, "logits_out", (4,), "f32")
@@ -550,7 +550,7 @@ def test_astra_review_p1_and_p2_regressions():
     assert "force_active" in cuda_src and "raw & 4u" in cuda_src
 
 
-def test_astra_turn2_p1_regressions():
+def test_review_turn2_p1_regressions():
     spec = R1TopKEpilogueSpec(risk_gate_mode="skip00", dfa_sha256=SHA_A)
     risk_in = CoreTensor(3, "dfa_risk_bits", (4,), "u8")
     out_val = CoreTensor(4, "logits_out", (4,), "f32")

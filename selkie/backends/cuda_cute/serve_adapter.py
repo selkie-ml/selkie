@@ -232,7 +232,7 @@ def load_cached_cuda_calibration(profile, root=None):
         design = Design(key_digest=identity.key.digest, physical_priors=physical_priors(identity.profile))
         return load_calibration(identity, root=root, design_digest=design.design_digest,
                                 implementation_digest=roof_probe_source_digest())
-    except (OSError, ValueError):
+    except (AttributeError, OSError, ValueError):
         return None
 
 
@@ -241,6 +241,19 @@ class _CudaEngine(LogitsEngine):
                  *, attn_splits_override=None, calibrated_profile=None, calibration_fit=None,
                  runtime=native, **options):
         super().__init__(tokenizer, model_path, backend="cuda_cute", **options)
+        if calibration_fit is None:
+            profile = calibrated_profile
+            if profile is None and getattr(driver, "lib", None) is not None:
+                try:
+                    from .learn import _live_identity
+                    profile = _live_identity(getattr(driver, "device_ordinal", 0), ())
+                except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+                    profile = None
+            if profile is not None:
+                calibration_fit = load_cached_cuda_calibration(profile)
+        if calibrated_profile is not None or calibration_fit is not None:
+            driver.calibrated_profile = calibrated_profile
+            driver.calibration_fit = calibration_fit
         self.calibrated_profile = calibrated_profile
         self.calibration_fit = calibration_fit
         self._driver = driver

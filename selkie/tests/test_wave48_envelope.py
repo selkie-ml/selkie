@@ -340,7 +340,7 @@ def test_barrier_replacement():
 # Hold the unpack work fixed at 96 warp-us, plus .25 us per TG for setup.
 # Four warps cover the small tile, eight cover the larger row tiles.
 @pytest.mark.parametrize("cores,dram,l2,capacity,one_tg,alu,barrier,small_split", [
-    pytest.param(18, 800.75, 1933.45, 15_859_712, 24.043, 8.65, .5, 4, id="b300-mig"),
+    pytest.param(18, 800.75, 1933.45, 15_859_712, 24.043, 8.65, .5, 4, id="b300_mig1g_sm103"),
     pytest.param(80, 1017.82, 2200., 128 << 20, 35., 32.95, 7.82, 1, id="m5-ultra"),
     pytest.param(58, 270., 1900., 50_331_648, 28., 27., .5, 4, id="l4"),
 ])

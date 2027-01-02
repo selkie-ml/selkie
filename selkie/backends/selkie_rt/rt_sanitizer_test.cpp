@@ -235,7 +235,7 @@ static void prefix_sam_test() {
     assert(sam.draft_stream(0, q_zero, 3, 4, d_old));
     assert(d_old.match_len == 0 && d_old.draft_len == 0);
 
-    // 6. Water-filling planner: context clamp, avail_len==0 cap, Track-20 M=8 binary fork, anti-starvation.
+    // 6. Water-filling planner: context clamp, avail_len==0 cap, M=8 binary fork, anti-starvation.
     WaterFillStreamInput wf[16]{};
     for (int s = 0; s < 16; ++s) {
         wf[s].stream_id = s;

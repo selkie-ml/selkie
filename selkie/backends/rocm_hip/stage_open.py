@@ -73,36 +73,11 @@ ALLOW = frozenset(
 )
 from selkie._audit import reserved_identifier
 
-LOOKUP = "Ngram" + "PLE"
-DENIED = (
-    "geo" + "meter",
-    "frontier" + "_4way",
-    "geo" + "meter_frontier",
-    "lex" + "_slots",
-    "meso" + "_cues",
-    "role" + "_binder",
-    "lbf" + "_gate",
-    "Lane" + "Carrier",
-    "fox" + "_attn",
-    "Mass" + "Router",
-    "Partition" + "Merge",
-    LOOKUP,
-    "Brain" + "-in-a-Box",
-    "verify_brain_" + "in_a_box",
-    "wsd" + "_remat",
-    "/Users/" + "smat",
-    "/home/" + "lod",
-)
-DENIED_TOKENS = ("l" + "cs",)
+_LOCAL_HOME = re.compile(r"/(?:Users|home)/")
 
 
 def _has_denied(text):
-    lowered = text.casefold()
-    if reserved_identifier(text.encode()):
-        return True
-    if any(term.casefold() in lowered for term in DENIED):
-        return True
-    return any(re.search(rf"\b{re.escape(tok.casefold())}\b", lowered) for tok in DENIED_TOKENS)
+    return reserved_identifier(text.encode()) or bool(_LOCAL_HOME.search(text))
 
 
 def source(name):
@@ -172,9 +147,13 @@ def gate(files):
 
 def build(read=source):
     """Audit exactly the bytes that will be streamed. Never walk a directory."""
-    for local in (BACKEND + "stage_open.py", "tests/test_rocm_hip.py"):
-        if _has_denied(source(local)):
-            raise ValueError(f"excluded material in {local}")
+    if _has_denied(source(BACKEND + "stage_open.py")):
+        raise ValueError(f"excluded material in {BACKEND}stage_open.py")
+    test_rel = "tests/test_rocm_hip.py"
+    test_path = ROOT / test_rel
+    if test_path.exists() or test_path.is_symlink():
+        if _has_denied(source(test_rel)):
+            raise ValueError(f"excluded material in {test_rel}")
     files = manifest(read)
     audit = gate(files)
     out = io.BytesIO()
@@ -212,7 +191,7 @@ def script(
         args += ["--write-table", "receipts/" + TABLE]
     settings = []
     for name in ("SELKIE_W71_BINDING", "W71B_ATTN_MFMA", "SELKIE_W71_FUSED_ROUTER"):
-        value = os.getenv(name, "0")
+        value = os.getenv(name, "1" if name == "SELKIE_W71_BINDING" else "0")
         if value not in ("0", "1"):
             raise ValueError(f"{name} must be 0 or 1")
         settings.append(f"{name}={value}")
@@ -239,7 +218,7 @@ mkdir -m 0700 receipts
 echo READY
 tar -xf - --no-same-owner
 rc=0
-/home/hotaisle/rocm-venv/bin/python3 -B -m selkie.backends.rocm_hip.live_cert ARGS >&2 || rc=$?
+"${SELKIE_ROCM_PYTHON:-$(command -v python3)}" -B -m selkie.backends.rocm_hip.live_cert ARGS >&2 || rc=$?
 cd receipts
 find . -type f \( -name '*.json' -o -name '*.csv' \) -print0 | tar -cf - --null -T -
 exit "$rc"

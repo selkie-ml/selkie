@@ -308,7 +308,9 @@ class LogitsEngine:
     _default_seed = None
 
     def __init__(self, tokenizer, model_path, *, backend, quant, max_model_len,
-                 served_model_name=None):
+                 served_model_name=None, execution_policy=None):
+        if execution_policy is not None:
+            self.execution_policy = execution_policy
         self.tokenizer = tokenizer
         name = served_model_name or Path(model_path).name or Path(model_path).resolve().name
         self.info = EngineInfo(name, str(model_path),

@@ -25,6 +25,7 @@ from selkie.lower.contraction_ir import (
 
 ROOT = Path(__file__).resolve().parents[1]
 BACKENDS = dict(cuda="cuda_cute", hip="rocm_hip", metal="metal4", pallas="tpu_pallas")
+DISPATCH_BACKENDS = dict(cuda="cuda_cute")
 SCHEDULE = ContractionSchedule("REG_VEC", 8, 32, 128, 1, 1)
 SIZES = (1, 2, 4, 8)
 F = np.float32
@@ -143,7 +144,7 @@ def test_variants_and_validation():
                          replace(SCHEDULE, split_k=2))
 
 
-@pytest.mark.parametrize("target,backend", BACKENDS.items())
+@pytest.mark.parametrize("target,backend", DISPATCH_BACKENDS.items())
 def test_dispatch(target, backend):
     dispatch = import_module(f"selkie.backends.{backend}.contraction_dispatch").dispatch_contraction
     result = dispatch(_spec(), SCHEDULE)
@@ -157,7 +158,7 @@ def test_dispatch(target, backend):
     for schedule in (replace(oversized, family=ContractionFamily.MMA_MFMA),
                      replace(SCHEDULE, family=ContractionFamily.MMA_MFMA),
                      replace(SCHEDULE, family=ContractionFamily.NAX_TCGEN05)):
-        with pytest.raises(ValueError, match="contraction_dispatch"):
+        with pytest.raises(ValueError, match="matrix-core"):
             emit_contraction(_spec(), schedule, target)
         with pytest.raises(ValueError, match="bn"):
             dispatch(_spec(kind="argmax_partial"), replace(schedule, bn=16))
@@ -186,7 +187,7 @@ def test_dispatch(target, backend):
 
 def test_import_boundaries():
     paths = [ROOT / "codegen/contraction_emitter.py", Path(__file__)]
-    paths.extend(ROOT / "backends" / b / "contraction_dispatch.py" for b in BACKENDS.values())
+    paths.extend(ROOT / "backends" / b / "contraction_dispatch.py" for b in DISPATCH_BACKENDS.values())
     for path in paths:
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, (ast.Import, ast.ImportFrom)):

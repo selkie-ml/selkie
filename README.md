@@ -1,28 +1,28 @@
 <p align="center">
-  <img src="site/assets/monograph-banner.png" alt="Selkie — Compile & serve models across Metal 4, CUDA, ROCm, and TPU" width="840">
+  <img src="https://selkie-ml.org/assets/monograph-banner.png" alt="Selkie — Compile & serve models across Metal 4, CUDA, ROCm, and TPU" width="840">
 </p>
 
 **Selkie compiles model graphs to native accelerator kernels so they run fast across platforms.**
 
 <p align="center">
-  <img src="site/assets/charts/bench_inferencex_pareto.png" alt="AMD MI300X · 4-bit Qwen3-8B Pareto Frontier (Selkie vs SGLang vs vLLM)" width="840">
+  <img src="https://selkie-ml.org/assets/charts/bench_inferencex_pareto.png" alt="AMD MI300X · 4-bit Qwen3-8B Pareto Frontier (Selkie vs SGLang vs vLLM)" width="840">
 </p>
 
 **Serve open-weight models locally.** Selkie’s OpenAI-compatible server runs on Apple Silicon, AMD MI300X, NVIDIA GPUs, Google TPU v6e and host CPUs. Serve directly from a Hugging Face repo ID, local checkpoint directory or standalone `.gguf` file — with zero PyTorch, zero MLX and zero `huggingface_hub` dependency.
 
 **Plan training and verify kernels.** Compare memory use, checkpointing and sharding across hardware targets. Check generated kernels against numerical references and extend the compiler with custom models and operations.
 
-### New in [v0.5.0](CHANGELOG.md#050)
+### New in [v0.5.1](https://github.com/selkie-ml/selkie/blob/main/CHANGELOG.md#051---2027-01-02)
 
-- **Zero-friction `selkie run`, Hugging Face Hub auto-fetch & standalone `.gguf`.** Run or serve models directly from Hugging Face repo IDs (stdlib HTTPS, zero `huggingface_hub`) or standalone `.gguf` files without `config.json`, across Metal 4, CUDA, ROCm HIP, TPU Pallas and native C++ CPU.
-- **Six newly live-certified architectures.** Pure-Selkie `Inkling-2-Mini` (`299–1,569 tok/s` on M5 Ultra), `Mistral-Small-3.1-24B` `.gguf Q4_K_M` (`1.42×` prefill / `1.10×` `B=1` decode vs `llama.cpp 1.2.0` on M5 Ultra; `72.6%` BW on L4), `DeepSeek-V2-Lite-Chat` absorbed MLA (`302.6–3,984.7 tok/s` on TPU v6e), `Gemma-3-12B-IT` (`70.7%` BW, `0.159 mBPB` KL on TPU v6e), `Codestral-Mamba-7B` `O(1)` SSD (`76.8–2,094.4 tok/s` flat `1K→4K` on TPU v6e), and `GPT-OSS-20B` native `mxfp4_g32` (`82.4%` BW at `B=4` on L4).
-- **MI300X, TPU v6e, long-context & RL compiler leaps.** MI300X reaches **4,674.8 tok/s** on Llama-3-8B (`+24.9%` `B=1`, ahead of SGLang & vLLM BF16 at `B=64`) and **3,548.9 tok/s** on Qwen3-30B-A3B (`+29.5%` `B=1`, `+28.0%` `B=64`). TPU v6e `int4+fwht` at `S=4096` jumps `+26.8%` to **4,655.8 tok/s** on Llama-3-8B and `+8.4%` to **2,716.1 tok/s** on Qwen3-30B-A3B. Plus coupled TLB/Walker/SLC compilation, `S=32K` sparse-KV self-speculation (`4.04×–14.41×`), bit-exact RL rollouts (`selkie.rollout.v1`), sealed `0500` compiled bundles, and `RobustInsightBank`.
+- **Cross-backend `B=4` throughput gains:** Unified `BatchRegimeSolver` lifts `B=4` decode by `+9.9%–16.2%` on MI300X, `+8.8%` on B300 MIG (`2,264 tok/s` at `B=64`), and `+12.4%` on M5 Ultra with FP16 overflow NaN fixes.
+- **Faster Metal 4 warm TTFT & GGUF quant expansion:** Pooled episode slots with verified HWM wipes cut warm TTFT by `1.54×–2.79×`, alongside native GGUF `Q4_1`/`Q5_*` on Metal 4 & CUDA and 32K Metal 4 context.
+- **Server hardening, model compatibility & slimmer wheels:** Opt-in `--cors-origin` (default off), broader Hugging Face/GGUF/chat-template compatibility, and slimmer PyPI wheels — see the [full v0.5.1 changelog](https://github.com/selkie-ml/selkie/blob/main/CHANGELOG.md#051---2027-01-02).
 
 ### Runtime and benchmarks
 
 - **No PyTorch or MLX runtime dependency.** CoreIR compiles an 80-layer graph in 0.74–0.92 ms and loads a precompiled `.selkie_ir` artifact in 0.42 ms.
 - **Model support.** CoreIR and native C++ Multi-CPU (`+85%` `B=1` decode) cover 18+ Hugging Face families and 16 quantization formats. Native GPU/TPU serving covers Llama, Qwen2/3/4, Qwen3-MoE, DeepSeek-V2 (absorbed MLA), Gemma-3, Codestral-Mamba (Mamba-2 SSD), Mistral (`.gguf`), GPT-OSS (`mxfp4_g32`), and Inkling-2-Mini.
-- **[Measured decode throughput](https://selkie-ml.org/benchmarks.html)** at `B=64` reaches 4,675 tok/s on MI300X (Llama-3-8B Q4), 2,449 on M5 Ultra (Qwen3-8B 4-bit) and 2,244 on B300 MIG (Qwen3-8B AWQ). TPU v6e reaches 8,597 tok/s (`S=1024`) and 4,656 tok/s (`S=4096`, `int4+fwht`) on Llama-3-8B.
+- **[Measured decode throughput](https://selkie-ml.org/benchmarks.html)** at `B=64` reaches 4,626 tok/s on MI300X (Llama-3-8B Q4; 865 tok/s at `B=4`), 2,433 on M5 Ultra (Qwen3-8B 4-bit; 205 tok/s at `B=4` on Mistral-Small-3.1-24B GGUF) and 2,264 on B300 MIG (Qwen3-30B-A3B AWQ). TPU v6e reaches 8,597 tok/s (`S=1024`) and 4,656 tok/s (`S=4096`, `int4+fwht`) on Llama-3-8B.
 - **Hardware calibration** spans five backends. Local learning with `--learn` or `selkie tune` stays off by default.
 
 ## Quickstart for OpenAI-compatible inference
@@ -88,14 +88,14 @@ The compiler weighs the cost of moving data against the cost of recomputing it. 
 ## Verified Silicon Benchmarks
 
 <p align="center">
-  <img src="site/assets/charts/bench_m5_ultra.png" alt="Apple M5 Ultra single-stream bandwidth saturation and whole-SoC unison benchmarks" width="840">
+  <img src="https://selkie-ml.org/assets/charts/bench_m5_ultra.png" alt="Apple M5 Ultra single-stream bandwidth saturation and whole-SoC unison benchmarks" width="840">
 </p>
 
 <p align="center">
-  <img src="site/assets/charts/bench_multiplatform_kernels.png" alt="Cross-silicon kernel, quantization, and automatic fusion gains on AMD MI300X, NVIDIA B300 MIG, and Ada L4" width="840">
+  <img src="https://selkie-ml.org/assets/charts/bench_multiplatform_kernels.png" alt="Cross-silicon kernel, quantization, and automatic fusion gains on AMD MI300X, NVIDIA B300 MIG, and Ada L4" width="840">
 </p>
 
-See the [benchmark data](site/data/benchmarks.json), [interactive comparisons](https://selkie-ml.org/benchmarks.html) and [hardware notes](docs/HARDWARE_NOTES.md) for hardware, precision and workload details.
+See the [benchmark data](https://github.com/selkie-ml/selkie/blob/main/site/data/benchmarks.json), [interactive comparisons](https://selkie-ml.org/benchmarks.html) and [hardware notes](https://github.com/selkie-ml/selkie/blob/main/docs/HARDWARE_NOTES.md) for hardware, precision and workload details.
 
 ## Plugins (`selkie.plugins`)
 
@@ -130,12 +130,6 @@ graph = build_model_spec("small_demo", registry=registry)
 costs = registry.get_cost_profile("demo")
 ```
 
-## Roadmap
-
-`v0.5.0` shipped coupled TLB/Walker/SLC compilation, program-flow ↔ data duality, `S=32K` sparse-KV self-speculation, bit-exact RL rollouts, `RobustInsightBank`, native C++ CPU decode, and live certification of six additional model architectures across Metal 4, CUDA, ROCm HIP and TPU Pallas. From `v0.5` → `v0.6`, Selkie focuses on native `tcgen05` MXFP4 & batched dense GGUF CUDA prefill, Pallas dense Q4 decoding for Gemma-3, `RobustInsightBank` calibration/distillation reuse, hot/cold tiered weight consolidation, and algebraic online-streaming synthesis.
-
-See [ROADMAP.md](ROADMAP.md) for the full plan or read it at [selkie-ml.org/docs.html#roadmap](https://selkie-ml.org/docs.html#roadmap).
-
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [CLA.md](CLA.md). Copyright 2026 Solomon Matthews. Licensed under [Apache-2.0](LICENSE).
+See [CONTRIBUTING.md](https://github.com/selkie-ml/selkie/blob/main/CONTRIBUTING.md) and [CLA.md](https://github.com/selkie-ml/selkie/blob/main/CLA.md). Copyright 2026–2027 Solomon Matthews. Selkie is licensed under the [Apache License, Version 2.0](https://github.com/selkie-ml/selkie/blob/main/LICENSE), which permits commercial use, modification, and distribution under its terms. To discuss alternative licensing arrangements, hardware partnerships, or general inquiries, contact [hello@selkie-ml.org](mailto:hello@selkie-ml.org).

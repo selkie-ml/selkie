@@ -195,7 +195,7 @@ def _replay(profile, sku, streams, train, held):
 @pytest.mark.parametrize("device,before,after,mape,rate,gather,logo", [
     (_B300_MIG, .83852680, .00217926, .062499, 777.232, 236.334, .0109167),
     (_L4, .89594030, .01592283, .038319, 256.082, 254.027, .0154832),
-], ids=["b300-mig", "l4"])
+], ids=["b300_mig1g_sm103", "l4_sm89"])
 def test_g1_unseen_decode_and_g2_stream_isolation(device, before, after, mape, rate, gather, logo):
     # Replay timing and variance separately from the stricter G4 jitter audit below.
     profile, sku, streams, train, held = _receipt(device)
@@ -220,7 +220,7 @@ def test_g1_unseen_decode_and_g2_stream_isolation(device, before, after, mape, r
     assert PhysicalCalibrator().fit(train, sku, profile).tier_b_map()["bw_stream_read_gbs"] == profile.dram_read_gbs
 
 
-@pytest.mark.parametrize("device,n_bad", [(_B300_MIG, 1), (_L4, 2)], ids=["b300-mig", "l4"])
+@pytest.mark.parametrize("device,n_bad", [(_B300_MIG, 1), (_L4, 2)], ids=["b300_mig1g_sm103", "l4_sm89"])
 def test_g4_original_receipt_jitter_is_not_promotable(device, n_bad):
     profile, sku, streams, train, _ = _receipt(device, include_quality=True)
     validation = validate_counter_batch(streams + train)

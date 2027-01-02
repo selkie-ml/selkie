@@ -3,10 +3,12 @@ from dataclasses import replace
 from itertools import product
 import json
 from pathlib import Path
+import re
 
 import pytest
 
 import selkie as sk
+from selkie._audit import reserved_identifier
 from selkie.contracts import VerificationError
 from selkie.dsl import (AlgebraicExposurePolicy, DeploymentOverlay, ObservableContract,
                         ProjectionSplitContract, StratifiedPartition, SyncContract)
@@ -513,9 +515,8 @@ def test_local_cluster_kinds():
 
 
 def test_lowering_source_hygiene():
-    blocked = ("geo" + "meter", "true" + "_memory", "true" + "-memory",
-               "geo" + "meter_frontier", *("lo" + "d_" + part for part in ("core", "eval", "kernels")))
     for path in (Path(__file__), *(ROOT / "lower" / name for name in
                                  ("causal_slice.py", "prefusion.py", "fusion.py", "fusion_cost.py"))):
-        source = path.read_text().lower()
-        assert not any(word in source for word in blocked), path.name
+        raw = path.read_bytes()
+        assert not reserved_identifier(raw), path.name
+        assert not re.search(rb"/(?:Users|home)/", raw), path.name

@@ -1,4 +1,4 @@
-"""Tests for C++20 Shared Prefix SAM, Renewal Water-Filling, Track 20 Width 1..16 & SpecCtrl Bridge."""
+"""Tests for C++20 Shared Prefix SAM, Renewal Water-Filling, Binary Fork Width 1..16 & SpecCtrl Bridge."""
 from __future__ import annotations
 
 from fractions import Fraction
@@ -250,7 +250,7 @@ def test_anti_starvation_fairness_and_hysteresis(ext):
 
 
 def test_binary_fork_width_1_to_16_and_q048_zero_kl(ext):
-    # Track 20 default still rejects width 16; allow_wide=True unlocks 1..16 cleanly.
+    # Default binary-fork selector still rejects width 16; allow_wide=True unlocks 1..16 cleanly.
     with pytest.raises(ValueError):
         select_binary_fork_parents(16, 4)
     for w in range(1, 17):
@@ -275,7 +275,7 @@ def test_binary_fork_width_1_to_16_and_q048_zero_kl(ext):
 
     # Exact Q0.48 zero-KL audit on:
     # (a) SAM -> Neural mid-chain handoff (M=12, 5 SAM Dirac + 6 Neural)
-    # (b) Hybrid Track-20 M=8 Binary Fork (Child 1 = SAM Dirac, Child 2 = Neural excluding t_sam & terminals)
+    # (b) Hybrid M=8 Binary Fork (Child 1 = SAM Dirac, Child 2 = Neural excluding t_sam & terminals)
     vocab_small = 6
     target_logits = np.array([2.0, 1.4, 1.1, 0.6, 0.2, -0.5], dtype=np.float64)
     target_probs = np.exp(target_logits - np.max(target_logits))
@@ -304,7 +304,7 @@ def test_binary_fork_width_1_to_16_and_q048_zero_kl(ext):
     audit_chain = audit_tree_q048_exactness(chain_tree, [target_probs] * len(chain_tree.tokens))
     assert audit_chain["passed"] and audit_chain["max_kl_mbpb"] == 0.0 and audit_chain["errors"] == 0
 
-    # (b) Hybrid Track-20 M=8 Binary Fork: Child 1 = SAM Dirac(0), Child 2 zeroes token 0 & terminal 5!
+    # (b) Hybrid M=8 Binary Fork: Child 1 = SAM Dirac(0), Child 2 zeroes token 0 & terminal 5!
     fork_parents = select_binary_fork_parents(8, 4, mode=DecodeMode.REJECTION, allow_wide=True)
     fork_tree = build_hybrid_prefix_tree(
         root_token=1,

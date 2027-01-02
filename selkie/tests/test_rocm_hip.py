@@ -21,31 +21,6 @@ from selkie.target import SYNTHETIC_M5U_PROFILE
 
 
 def test_source_and_tar_gate(tmp_path):
-    denied = tuple(
-        "".join(pair)
-        for pair in (
-            ("geo", "meter"),
-            ("frontier", "_4way"),
-            ("geo", "meter_frontier"),
-            ("lex", "_slots"),
-            ("meso", "_cues"),
-            ("role", "_binder"),
-            ("lbf", "_gate"),
-            ("Lane", "Carrier"),
-            ("fox", "_attn"),
-            ("Mass", "Router"),
-            ("Partition", "Merge"),
-            ("Ngram", "PLE"),
-            ("Brain", "-in-a-Box"),
-            ("verify_brain_", "in_a_box"),
-            ("wsd", "_remat"),
-            ("/Users/", "smat"),
-            ("/home/", "lod"),
-        )
-    )
-    denied_tokens = ("l" + "cs",)
-    assert set(denied) == set(stage.DENIED)
-    assert set(denied_tokens) == set(stage.DENIED_TOKENS)
     paths = [
         Path(__file__),
         stage.ROOT / "tables" / stage.TABLE,
@@ -61,7 +36,6 @@ def test_source_and_tar_gate(tmp_path):
     audit, payload = stage.build()
     assert audit["hits"] == 0
     assert "selkie/lower/gqa_flash_decode.py" in audit["files"]
-    assert all(word.lower().encode() not in payload.lower() for word in stage.DENIED)
     assert not stage._has_denied(payload.decode(errors="ignore"))
     with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
         assert set(archive.getnames()) == stage.ALLOW == set(audit["files"])
@@ -93,7 +67,7 @@ print(json.dumps([describe(f()) for f in (llama3_8b,qwen3_30b_a3b,qwen4_35b_a3b,
     factories = (llama3_8b, qwen3_30b_a3b, qwen4_35b_a3b, qwen4_mtp)
     for factory, (ops, bindings) in zip(factories, json.loads(result), strict=True):
         spec = factory()
-        assert ops == [o.op.value.replace(stage.LOOKUP, "TokenLookup") for o in spec.ops]
+        assert ops == [o.op.value for o in spec.ops]
         assert bindings == [repr(b) for b in spec.commit_bindings]
 
 
@@ -102,9 +76,9 @@ def test_default_deny_and_script(monkeypatch):
     for path in ("selkie/surprise.py", "selkie/models/other.py", "../foo", "selkie/notes.md"):
         with pytest.raises(ValueError, match="entry"):
             stage.gate({**files, path: b""})
-    for word in (*stage.DENIED, *stage.DENIED_TOKENS):
+    for bad in (os.path.join("/", "Users", "example", "data"), os.path.join("/", "home", "example", "data")):
         with pytest.raises(ValueError, match="excluded"):
-            stage.gate({**files, "selkie/__init__.py": ("# " + word.swapcase()).encode()})
+            stage.gate({**files, "selkie/__init__.py": ("# " + bad).encode()})
     for allowed in ("inkling", "dspark", "InkLing", "DsPaRk", "calcs"):
         assert stage.gate({**files, "selkie/__init__.py": f"# {allowed}".encode()})["hits"] == 0
     monkeypatch.setattr(stage, "reserved_identifier", lambda data: b"reservedprobe" in data.lower())
@@ -117,7 +91,7 @@ def test_default_deny_and_script(monkeypatch):
     assert "df -T /dev/shm" in body and "tmpfs" in body
     assert "trap 'rm -rf \"$STAGE_DIR\"' EXIT" in body
     assert "STAGE_DIR=/dev/shm/selkie_rocm_dry" in body
-    assert body.index("mkdir -p -m 0700") < body.index("/rocm-venv/bin/python3 -B")
+    assert body.index("mkdir -p -m 0700") < body.index("-B -m selkie.backends.rocm_hip.live_cert")
     assert "--mode numcheck --variant 1 --abba --write-table receipts/" in body
 
 
@@ -1373,8 +1347,11 @@ def test_gqa_decode_head_groups(monkeypatch):
         return session.gqa_b4_t4, session.gqa_heads, session.splits
 
     monkeypatch.delenv("GFX942_GQA_B4_T4", raising=False)
+    monkeypatch.delenv("SELKIE_W71_BINDING", raising=False)
     assert schedule(32, 8) == (True, 4, 32)
     assert schedule(24, 4) == (True, 2, 32)
+    assert schedule(24, 8) == (True, 1, 32)
+    monkeypatch.setenv("SELKIE_W71_BINDING", "0")
     assert schedule(24, 8) == (True, 1, 22)
     assert schedule(64, 8) == (True, 4, 32)
     monkeypatch.setenv("GFX942_GQA_B4_T4", "0")
@@ -1394,6 +1371,9 @@ def test_m4_attention_override_and_variant_isolation(monkeypatch):
     def session(batch):
         return real.Session(None, lambda size: size, weights, batch, 1024)
 
+    monkeypatch.delenv("SELKIE_W71_BINDING", raising=False)
+    assert session(4).splits == 64
+    monkeypatch.setenv("SELKIE_W71_BINDING", "0")
     four = session(4)
     assert four.splits == 48 and four.gqa_heads == 2 and four.split_tmp == 4 * 4 * c.heads * 48 * 132
     assert [session(b).splits for b in (1, 16, 64)] == [64, 8, 1]
@@ -1455,6 +1435,8 @@ def test_pass4_cert_schema_and_gates(monkeypatch, tmp_path, head_bf16, long_cont
     assert ("--lm-head-bf16" in script) == head_bf16 and ("--include-8k1k" in script) == long_context
     speed, mismatch, llama_speed, drift = 640.0 if head_bf16 else 388.7, False, 400, False
     flags = (["--lm-head-bf16"] if head_bf16 else []) + (["--include-8k1k"] if long_context else [])
+    # This legacy fixture has no independent Wave 71 reference.
+    monkeypatch.setenv("SELKIE_W71_BINDING", "0")
     assert live_cert.main(["--mode", "pass4-cert", "--out-dir", str(tmp_path), *flags]) == 0
     data = json.loads((tmp_path / "pass4-cert.json").read_text())
     assert data["ok"] and data["parity"]["q4_v2"]["matches_vs_v1"] == 16
@@ -1495,6 +1477,11 @@ def test_pass4_cert_schema_and_gates(monkeypatch, tmp_path, head_bf16, long_cont
         llama_speed, drift = 400, True
         failed = real.run_pass4_cert(lm_head_bf16=True)
         assert not failed["ok"] and not failed["parity"]["batched"]["16"]["ok"]
+        monkeypatch.delenv("SELKIE_W71_BINDING")
+        drift = False
+        default = real.run_pass4_cert(lm_head_bf16=True)
+        assert not default["ok"] and not default["parity"]["independent_reference_passed"]
+        assert list(default["moe"]["benchmarks_1k1k"]) == ["16", "64"]
 
 
 def test_pass5_prefill_and_decode_thresholds():
@@ -1566,7 +1553,7 @@ def test_q4_gfx942_private_segment(tmp_path):
                    "moe_group_build", "rotate_table", "experts_grouped_mfma",
                    "experts_grouped_vec"):
         assert any(kernel in name for name, _ in descriptors)
-    for kernel, count in (("q4_g64_gemv_m4", 8), ("q4_g64_gemv_m4_flat", 8), ("q4_g64_gemv_dual_m4", 6),
+    for kernel, count in (("q4_g64_gemv_m4", 6), ("q4_g64_gemv_m4_flat", 8), ("q4_g64_gemv_dual_m4", 6),
                           ("q4_g64_gemv_qkv_m4", 6), ("bf16_gemv_m4", 1), ("q4_m4_split_reduce", 1)):
         assert sum(kernel in name and not (kernel == "q4_g64_gemv_m4" and "_m4_flat" in name)
                    for name, _ in descriptors) == count

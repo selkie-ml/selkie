@@ -1,6 +1,7 @@
 """OpenAI-compatible HTTP and server-sent events for a single local model."""
 from __future__ import annotations
 
+import errno
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -9,6 +10,7 @@ import shlex
 import signal
 import threading
 import time
+from urllib.parse import urlsplit
 import uuid
 
 from .engine import BackendUnavailableError, GenerationRequest, ServeEngine
@@ -34,7 +36,9 @@ class _RequestError(ValueError):
                           "code": self.code}}
 
 
-def _options(body):
+def _options(body, *, chat=False):
+    body = {key: value for key, value in body.items() if value is not None}
+
     def integer(name, default):
         value = body.get(name, default)
         if type(value) is not int or (name != "seed" and value < 0):
@@ -49,7 +53,7 @@ def _options(body):
 
     if integer("n", 1) != 1:
         raise _RequestError("Only n=1 is supported", "n")
-    limit = integer("max_completion_tokens", integer("max_tokens", 16))
+    limit = integer("max_completion_tokens", integer("max_tokens", 512 if chat else 16))
     temperature, top_p = number("temperature"), number("top_p")
     if temperature < 0:
         raise _RequestError("temperature must be non-negative", "temperature")
@@ -65,15 +69,13 @@ def _options(body):
     for name in ("stream", "ignore_eos", "echo"):
         if type(body.get(name, False)) is not bool:
             raise _RequestError(f"{name} must be a boolean", name)
-    options = body.get("stream_options")
-    if options is None:
-        options = {}
-    if not isinstance(options, dict) or type(options.get("include_usage", False)) is not bool:
+    options = body.get("stream_options", {})
+    if not isinstance(options, dict) or type(options.get("include_usage")) not in (bool, type(None)):
         raise _RequestError("Expected a boolean stream_options.include_usage", "stream_options")
     seed = None if body.get("seed") is None else integer("seed", 0)
     return dict(max_tokens=limit, temperature=temperature, top_p=top_p, top_k=integer("top_k", 0),
                 stop_strings=tuple(stops), seed=seed, stream=body.get("stream", False),
-                ignore_eos=body.get("ignore_eos", False)), options.get("include_usage", False)
+                ignore_eos=body.get("ignore_eos", False)), options.get("include_usage") is True
 
 
 def _prompts(body, tokenizer, chat):
@@ -81,11 +83,28 @@ def _prompts(body, tokenizer, chat):
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             raise _RequestError("Expected a nonempty list of messages", "messages")
+        normalized = []
         for msg in messages:
             if (not isinstance(msg, dict) or not isinstance(msg.get("role"), str)
-                    or not msg["role"].strip() or "content" not in msg):
+                    or not msg["role"].strip()
+                    or ("content" not in msg and "tool_calls" not in msg)):
                 raise _RequestError("Each message requires a role and content", "messages")
-        text = tokenizer.apply_chat_template(messages, add_generation_prompt=True)
+            content = msg.get("content")
+            if content is None:
+                content = ""
+            elif isinstance(content, list):
+                if any(not isinstance(part, dict) or part.get("type") != "text"
+                       or not isinstance(part.get("text"), str) for part in content):
+                    raise _RequestError("Expected text parts with string text", "messages")
+                content = "".join(part["text"] for part in content)
+            elif not isinstance(content, str):
+                raise _RequestError("Message content must be a string, list of text parts, or null", "messages")
+            try:
+                content.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise _RequestError("Input contains invalid Unicode surrogate code points", "messages") from exc
+            normalized.append(dict(msg, content=content))
+        text = tokenizer.apply_chat_template(normalized, add_generation_prompt=True)
         yield tokenizer.encode(text, add_special_tokens=False), ""
         return
 
@@ -96,6 +115,10 @@ def _prompts(body, tokenizer, chat):
     if isinstance(prompt, list) and prompt:
         if all(isinstance(p, str) for p in prompt):
             for text in prompt:
+                try:
+                    text.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise _RequestError("Input contains invalid Unicode surrogate code points", "prompt") from exc
                 yield tokenizer.encode(text), text if echo else ""
             return
         if all(type(i) is int and 0 <= i < tokenizer.vocab_size for i in prompt):
@@ -112,12 +135,12 @@ def _parse(body, engine, chat):
         raise _RequestError("Expected a model name", "model")
     if body["model"] != info.model_name:
         raise _RequestError("Model is not served here", "model", status=404, code="model_not_found")
-    options, usage = _options(body)
+    options, usage = _options(body, chat=chat)
     requested = options.pop("max_tokens")
     requests = []
     for ids, prefix in _prompts(body, engine.tokenizer, chat):
-        if len(ids) > info.max_model_len:
-            raise _RequestError(f"Prompt exceeds {info.max_model_len} tokens",
+        if len(ids) > info.max_model_len or (len(ids) == info.max_model_len and requested > 0):
+            raise _RequestError(f"Prompt length {len(ids)} leaves no room within max_model_len={info.max_model_len}",
                                 "messages" if chat else "prompt")
         if (not ids and requested and engine.tokenizer.bos_token_id is None
                 and not info.eos_token_ids):
@@ -127,11 +150,41 @@ def _parse(body, engine, chat):
     return requests, usage
 
 
+class _ClientDisconnect(Exception):
+    """Raised when reading from or writing to the client socket fails."""
+
+
+def _is_disconnect(exc: OSError) -> bool:
+    return isinstance(exc, (ConnectionError, TimeoutError)) or exc.errno == errno.ENOTCONN
+
+
+def _validate_cors_origin(origin: str | None) -> str | None:
+    if origin is None:
+        return None
+    if type(origin) is not str or not origin or not origin.isascii() or not origin.isprintable():
+        raise ValueError("Invalid CORS origin")
+    if origin == "*":
+        return origin
+    if any(c.isspace() or c == "," for c in origin):
+        raise ValueError("Invalid CORS origin")
+    parsed = urlsplit(origin)
+    if (parsed.scheme not in ("http", "https") or not parsed.netloc
+            or parsed.username is not None or parsed.password is not None
+            or parsed.path or parsed.query or parsed.fragment):
+        raise ValueError("Invalid CORS origin")
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid CORS origin") from exc
+    return origin
+
+
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, engine, api_key):
+    def __init__(self, address, engine, api_key, cors_origin: str | None = None):
+        self.cors_origin = _validate_cors_origin(cors_origin)
         self.engine = engine
         self.api_key = api_key
         self.lock = threading.Lock()
@@ -165,33 +218,55 @@ class _Handler(BaseHTTPRequestHandler):
         return super().send_error(code, message, explain)
 
     def _headers(self, status, content_type, length=None, allow=None):
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Connection", "close")
-        self.close_connection = True
-        if allow:
-            self.send_header("Allow", allow)
-        if length is not None:
-            self.send_header("Content-Length", str(length))
-        else:
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("X-Accel-Buffering", "no")
-        if status == 204:
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.end_headers()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            if self.server.cors_origin:
+                self.send_header("Access-Control-Allow-Origin", self.server.cors_origin)
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            if allow:
+                self.send_header("Allow", allow)
+            if length is not None:
+                self.send_header("Content-Length", str(length))
+            else:
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+            if status == 204 and self.server.cors_origin:
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Authorization, Content-Type, X-Stainless-Lang, "
+                    "X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, "
+                    "X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, "
+                    "X-Stainless-Timeout, X-Stainless-Helper-Method",
+                )
+                self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
+            self.end_headers()
+        except OSError as exc:
+            if _is_disconnect(exc):
+                raise _ClientDisconnect from exc
+            raise
 
     def _json(self, status, obj, allow=None):
         data = json.dumps(obj, allow_nan=False).encode()
         self._headers(status, "application/json", len(data), allow)
         if self.command != "HEAD":
-            self.wfile.write(data)
+            try:
+                self.wfile.write(data)
+            except OSError as exc:
+                if _is_disconnect(exc):
+                    raise _ClientDisconnect from exc
+                raise
 
     def _sse(self, obj):
         data = "[DONE]" if obj is None else json.dumps(obj, allow_nan=False)
-        self.wfile.write(f"data: {data}\n\n".encode())
-        self.wfile.flush()
+        try:
+            self.wfile.write(f"data: {data}\n\n".encode())
+            self.wfile.flush()
+        except OSError as exc:
+            if _is_disconnect(exc):
+                raise _ClientDisconnect from exc
+            raise
 
     def _body(self):
         lengths = self.headers.get_all("Content-Length", [])
@@ -200,7 +275,12 @@ class _Handler(BaseHTTPRequestHandler):
         size = int(lengths[0])
         if size > _MAX_BODY:
             raise _RequestError("Request body exceeds 16 MiB", status=413)
-        raw = self.rfile.read(size)
+        try:
+            raw = self.rfile.read(size)
+        except OSError as exc:
+            if _is_disconnect(exc):
+                raise _ClientDisconnect from exc
+            raise
         if len(raw) != size:
             raise _RequestError("Incomplete request body")
         try:
@@ -221,9 +301,10 @@ class _Handler(BaseHTTPRequestHandler):
         method = _ROUTES.get(path)
         if not method:
             raise _RequestError("Unknown endpoint", status=404)
-        if self.command != method:
+        if self.command != method and not (self.command == "HEAD" and method == "GET"):
             error = _RequestError("Method not allowed", status=405)
-            return self._json(405, error.envelope(), method + ", OPTIONS")
+            allow = "GET, HEAD, OPTIONS" if method == "GET" else method + ", OPTIONS"
+            return self._json(405, error.envelope(), allow)
 
         engine = self.server.engine
         info = engine.info
@@ -257,7 +338,7 @@ class _Handler(BaseHTTPRequestHandler):
                             emit(event.text_delta)
                         if event.finish_reason:
                             return event
-                except OSError:
+                except _ClientDisconnect:
                     self.cancel.set()
                     raise
                 finally:
@@ -273,8 +354,8 @@ class _Handler(BaseHTTPRequestHandler):
                     object=kind + (".chunk" if chat and stream else ""),
                     model=self.server.engine.info.model_name, created=int(time.time()))
         if stream:
-            self._headers(200, "text/event-stream")
             self.streaming = True
+            self._headers(200, "text/event-stream")
         choices = []
         prompt_total = generated_total = 0
         for index, (request, prefix) in enumerate(requests):
@@ -293,6 +374,8 @@ class _Handler(BaseHTTPRequestHandler):
             parts = [prefix]
             final = self._generate(request, chunk if stream else parts.append)
             if final is None:
+                if self.cancel.is_set() or self.server.stopping.is_set():
+                    return
                 raise RuntimeError("Generation ended prematurely")
             prompt_total += final.prompt_tokens
             generated_total += final.completion_tokens
@@ -340,7 +423,7 @@ class _Handler(BaseHTTPRequestHandler):
                     if value is not None:
                         error[key] = value
                 self._send_error(503, {"error": error})
-            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            except _ClientDisconnect:
                 raise
             except Exception as exc:
                 detail = " ".join(str(exc).split())
@@ -349,21 +432,23 @@ class _Handler(BaseHTTPRequestHandler):
                 message = (f"Generation failed: {detail}"
                            if detail else f"Generation failed ({type(exc).__name__})")
                 self._send_error(500, _RequestError(message, status=500).envelope())
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except _ClientDisconnect:
             self.cancel.set()
 
-    do_GET = do_POST = do_OPTIONS = _handle
+    do_GET = do_HEAD = do_POST = do_OPTIONS = _handle
 
 
-def create_server(engine: ServeEngine, host="127.0.0.1", port=8000, api_key=None):
+def create_server(engine: ServeEngine, host="127.0.0.1", port=8000, api_key=None,
+                  cors_origin: str | None = None):
     """Bind an HTTP server. The caller owns the engine."""
-    return _Server((host, port), engine, api_key)
+    return _Server((host, port), engine, api_key, cors_origin)
 
 
-def run_server(engine: ServeEngine, host="127.0.0.1", port=8000, api_key=None, *, json_output=False):
+def run_server(engine: ServeEngine, host="127.0.0.1", port=8000, api_key=None, *, json_output=False,
+               cors_origin: str | None = None):
     previous = {}
     try:
-        with create_server(engine, host, port, api_key) as server:
+        with create_server(engine, host, port, api_key, cors_origin) as server:
             def stop(signum, frame):
                 # shutdown waits for serve_forever and must run on another thread.
                 threading.Thread(target=server.shutdown, daemon=True).start()

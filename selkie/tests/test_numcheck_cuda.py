@@ -75,11 +75,12 @@ def test_cli(tmp_path):
 
 
 def test_source_contract():
-    banned = ["geo"+"meter", "frontier"+"_4way", "geo"+"meter_frontier", "ink"+"ling",
-              "ds"+"park", "lo"+"d_", "/Users/"+"smat", "/home/"+"lod"]
+    import re
+    from selkie._audit import reserved_identifier
     source = Path(nc.__file__).read_text()
     for text in (source, Path(__file__).read_text(), nc.cuda_source()):
-        assert not any(word.lower() in text.lower() for word in banned)
+        assert not reserved_identifier(text.encode())
+        assert not re.search(r"/(?:Users|home)/", text)
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             assert all(alias.name.split(".")[0] != "torch" for alias in node.names)

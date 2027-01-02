@@ -230,10 +230,6 @@ def manifest(source=source, *, numcheck=True, include_layout=True, base_leaves=N
         "from .ops_cuh import pack_round_control_block\n"
         + extract(CUDA + "certification", "_ARCHES _check _controls _causal_binding _causal")
     )
-    files[CUDA + "open_checks.py"] = source(CUDA + "open_checks.py").replace(
-        "from . import certification, decode_helpers",
-        "from . import open_causal as certification, open_decode as decode_helpers",
-    )
     if numcheck:
         _add_numcheck(files, source, extract)
     return {"selkie/" + path: body.encode() for path, body in files.items()}
@@ -408,7 +404,7 @@ export PATH="/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin" PYTHONPATH="$PWD"
 mkdir -m 700 "$HOME"/{tmp,nv,cache,config,cupti}
 echo READY
 tar -xzf - --no-same-owner
-python3 -B -m selkie.backends.cuda_cute.open_checks MODE
+python3 -B -c 'import json, sys; from selkie.backends.cuda_cute import cert_parity, nvcc_probe, open_causal, open_decode; m = sys.argv[1]; a = nvcc_probe._device_arch(); assert a == "sm103" and nvcc_probe.cuda_available(); r = dict(arch=a, toolkit=nvcc_probe.nvcc_version(), verdict="\u2713"); (r.update(kernels=cert_parity.bundle_parity(a)) if m in ("all", "kernels") else None); (r.update(causal=open_causal._causal(a, True), graph_arch=open_decode.graph_plan(4, arch=a).arch) if m in ("all", "serving") else None); print(json.dumps(r, allow_nan=False))' MODE
 """
         .replace("TAG", tag)
         .replace("MODE", mode)

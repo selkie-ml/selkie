@@ -305,7 +305,7 @@ def check_source(module, forbidden):
     source = Path(module.__file__).read_text()
     imports = tuple(name for _, name in _imports(ast.parse(source), module.__package__))
     assert not any(name == root or name.startswith(root + ".") for name in imports for root in forbidden)
-    assert not re.search(r"geo[m]eter|true[-_]memory|lod_(core|eval|kernels)", source, re.I)
+    assert not re.search(r"/(?:Users|home)/", source)
 
 
 def test_source_hygiene():

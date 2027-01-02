@@ -629,10 +629,10 @@ print('ZERO_TORCH_MLX_OK')
 
 
 # ---------------------------------------------------------------------------
-# 7. Astra 6.3 high P1 #1-#10 & P2 #1-#5 closure regression tests
+# 7. Adversarial review P1 #1-#10 & P2 #1-#5 closure regression tests
 # ---------------------------------------------------------------------------
 
-def test_astra_p1_1_default_lowered_graphs_pass_precision_contract():
+def test_review_p1_1_default_lowered_graphs_pass_precision_contract():
     # HF MoE families have zero MoE router violations under the default PrecisionContract.
     # (Pre-existing FP64 attention Reduce lse nodes in hf_coreir are outside 64-MoE scope.)
     for family in ("qwen3_moe", "mixtral", "deepseek_v3", "gpt_oss", "qwen4_35b_a3b"):
@@ -651,7 +651,7 @@ def test_astra_p1_1_default_lowered_graphs_pass_precision_contract():
     assert rep.ok, f"qwen3_30b_a3b failed default PrecisionContract: {rep.violations}"
 
 
-def test_astra_p1_2_interpreter_executes_fp32_tie_and_ordering():
+def test_review_p1_2_interpreter_executes_fp32_tie_and_ordering():
     # [1.0, 1.0 + 2**-26] must tie at 1.0 in FP32 and select expert 0 (FP64 would pick 1).
     x = CoreTensor(0, "x", (1, 2), "f64")
     w = CoreTensor(1, "mlp.gate.weight", (2, 2), "f32")
@@ -678,7 +678,7 @@ def test_astra_p1_2_interpreter_executes_fp32_tie_and_ordering():
     assert int(res_win.outputs[1][0, 0]) == 1
 
 
-def test_astra_p1_3_modelspec_rejects_q4_router_and_bf16_scores():
+def test_review_p1_3_modelspec_rejects_q4_router_and_bf16_scores():
     base = qwen3_30b_a3b(layers=1, d_model=128, n_heads=4, kv_heads=2, head_dim=32,
                          experts=8, top_k=2, expert_dim=64, vocab=64, max_len=64)
     # Replace router weight codec with q4_g64 inside weight_packs.
@@ -716,7 +716,7 @@ def test_astra_p1_3_modelspec_rejects_q4_router_and_bf16_scores():
         verify_quality_epilogue(attach_quality_epilogue(g_tk, MANIFEST))
 
 
-def test_astra_p1_4_5_role_spoof_stacking_and_real_names(tmp_path):
+def test_review_p1_4_5_role_spoof_stacking_and_real_names(tmp_path):
     # Real router names: Inkling & GGUF.
     for nm, shape in (
         ("p0.router", (128, 2048)),
@@ -777,7 +777,7 @@ def test_astra_p1_4_5_role_spoof_stacking_and_real_names(tmp_path):
         )
 
 
-def test_astra_p1_6_and_p2_1_smoothquant_bias_and_standalone_policy():
+def test_review_p1_6_and_p2_1_smoothquant_bias_and_standalone_policy():
     rng = np.random.default_rng(7)
     d = 128
     gamma = rng.uniform(0.5, 2.0, d).astype(np.float32)
@@ -809,7 +809,7 @@ def test_astra_p1_6_and_p2_1_smoothquant_bias_and_standalone_policy():
         )
 
 
-def test_astra_p1_7_8_10_provenance_metadata_and_legacy_contract():
+def test_review_p1_7_8_10_provenance_metadata_and_legacy_contract():
     # (a) QuantDequant -> Cast(f32) -> router rejected!
     x = CoreTensor(0, "x", (4, 8), "f32")
     w = CoreTensor(1, "model.layers.0.mlp.gate.weight", (8, 8), "f32")
@@ -879,7 +879,7 @@ def test_astra_p1_7_8_10_provenance_metadata_and_legacy_contract():
         verify_quality_epilogue(replace(g_cur, annotations=tuple(ann.items())))
 
 
-def test_astra_p1_9_and_p2_4_metal_bf16_optin_and_all_layers():
+def test_review_p1_9_and_p2_4_metal_bf16_optin_and_all_layers():
     raw = dict(
         model_type="qwen3_moe", architectures=["Qwen3MoeForCausalLM"], hidden_size=2048,
         intermediate_size=6144, moe_intermediate_size=768, num_hidden_layers=2,

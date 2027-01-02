@@ -163,6 +163,49 @@ struct Bucket {
 };
 using TapeKey = std::pair<std::string, int>;
 
+static const char kStridedWipeSource[] = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+typedef ulong uint64_t;
+
+// desc = {bytes per span, byte stride, count, first address modulo eight}.
+kernel void wipe_zero_strided(device uchar *buf [[buffer(0)]],
+                              constant uint64_t *desc [[buffer(1)]],
+                              uint gid [[thread_position_in_grid]],
+                              uint gsize [[threads_per_grid]]) {
+    const ulong size = desc[0], stride = desc[1], count = desc[2];
+    if (((size | stride | desc[3]) & 7ul) == 0) {
+        device ulong *words = reinterpret_cast<device ulong *>(buf);
+        const ulong width = size / 8;
+        for (ulong i = gid; i < count * width; i += gsize)
+            words[(i / width) * (stride / 8) + i % width] = 0;
+    } else {
+        for (ulong i = gid; i < count * size; i += gsize)
+            buf[(i / size) * stride + i % size] = 0;
+    }
+}
+
+kernel void verify_zero_strided_u64(device const uchar *buf [[buffer(0)]],
+                                    device atomic_uint *nonzero_flag [[buffer(1)]],
+                                    constant uint64_t *desc [[buffer(2)]],
+                                    uint gid [[thread_position_in_grid]],
+                                    uint gsize [[threads_per_grid]]) {
+    const ulong size = desc[0], stride = desc[1], count = desc[2];
+    ulong acc = 0;
+    if (((size | stride | desc[3]) & 7ul) == 0) {
+        device const ulong *words = reinterpret_cast<device const ulong *>(buf);
+        const ulong width = size / 8;
+        for (ulong i = gid; i < count * width; i += gsize)
+            acc |= words[(i / width) * (stride / 8) + i % width];
+    } else {
+        for (ulong i = gid; i < count * size; i += gsize)
+            acc |= buf[(i / size) * stride + i % size];
+    }
+    if (acc != 0ull)
+        atomic_fetch_or_explicit(nonzero_flag, 1u, memory_order_relaxed);
+}
+)MSL";
+
 // Programs contain only immutable plans and pipelines. All bound addresses
 // (including indirect commands and argument tables) belong to one episode.
 struct Program {
@@ -175,7 +218,7 @@ struct Program {
     std::vector<Slot> slots;
     std::map<int, size_t> indices;
     size_t rcb_slot, out_slot;
-    Pipeline verify, wipe, byte_copy;
+    Pipeline verify, wipe, byte_copy, wipe_strided, verify_strided;
 
     size_t slot(int key) const {
         auto it = indices.find(key);
@@ -221,6 +264,9 @@ struct Program {
         verify = pipeline(helpers, "verify_zero_u64", width, false);
         wipe = pipeline(helpers, "wipe_zero_bytes", width, false);
         byte_copy = pipeline(helpers, "copy_slot_bytes", width, false);
+        auto strided = library(kStridedWipeSource);
+        wipe_strided = pipeline(strided, "wipe_zero_strided", width, false);
+        verify_strided = pipeline(strided, "verify_zero_strided_u64", width, false);
         std::map<std::string, id<MTLLibrary>> libraries;
         PyObject *key, *v;
         Py_ssize_t pos = 0;
@@ -542,7 +588,7 @@ struct WipeReceipt {
     std::vector<int> wiped_slots;
     uint64_t wiped_bytes = 0, allocation_count = 0;
     uint32_t status = UINT32_MAX;
-    bool detached = false, quarantine = false;
+    bool detached = false, quarantine = false, pooled_reuse = false;
     PyObject *dict() const {
         auto *ids = PyTuple_New(wiped_slots.size());
         if (!ids) return nullptr;
@@ -554,11 +600,14 @@ struct WipeReceipt {
             }
             PyTuple_SET_ITEM(ids, i, value);
         }
-        return Py_BuildValue("{s:N,s:K,s:O,s:I,s:O,s:K,s:O}",
+        auto *result = Py_BuildValue("{s:N,s:K,s:O,s:I,s:O,s:K,s:O}",
             "wiped_slots", ids,
             "wiped_bytes", U64(wiped_bytes), "wipe_verified", !status ? Py_True : Py_False,
             "verify_zero_status", status, "residency_detached", detached ? Py_True : Py_False,
             "allocation_count", U64(allocation_count), "quarantine_triggered", quarantine ? Py_True : Py_False);
+        if (result && pooled_reuse && PyDict_SetItemString(result, "pooled_reuse", Py_True) < 0)
+            Py_CLEAR(result);
+        return result;
     }
 };
 
@@ -607,6 +656,10 @@ struct BoundEpisode {
     id<MTLSharedEvent> event, aux_event;
     id<MTLResidencySet> residency;
     Buffer rcb_ring, verify_status_buf, verify_len_buf, staging;
+    Buffer reset_desc_buf = nil;
+    std::shared_ptr<ViewBacking> output_backing;
+    std::vector<std::vector<std::pair<NSUInteger, NSUInteger>>> host_dirty;
+    std::vector<bool> host_dirty_full;
     Table helper_table;
     uint64_t slot_tickets[ringDepth]{};
     PreparedSlot prepared[ringDepth];
@@ -778,6 +831,8 @@ struct BoundEpisode {
         require(PyDict_Check(bindings) && size_t(PyDict_Size(bindings)) == slots.size(),
                 "expected one binding per slot");
         leases.resize(slots.size());
+        host_dirty.resize(leases.size());
+        host_dirty_full.assign(leases.size(), false);
         std::vector<PyObject *> initial(slots.size(), nullptr);
         PyObject *key, *v;
         Py_ssize_t pos = 0;
@@ -851,6 +906,8 @@ struct BoundEpisode {
         [residency addAllocation:verify_len_buf];
         [residency addAllocation:program->verify];
         [residency addAllocation:program->wipe];
+        [residency addAllocation:program->verify_strided];
+        [residency addAllocation:program->wipe_strided];
         [residency addAllocation:program->byte_copy];
         for (const auto &entry : program->kernels) [residency addAllocation:entry.second.pso];
         for (const auto &entry : program->buckets) {
@@ -1077,11 +1134,37 @@ struct BoundEpisode {
         }
         return grids;
     }
+    void record_dirty(size_t i, NSUInteger offset, NSUInteger nbytes) {
+        if (!nbytes || !leases[i].storage_class || host_dirty_full[i]) return;
+        const auto cap = leases[i].nbytes;
+        if (offset == 0 && nbytes >= cap) {
+            host_dirty_full[i] = true;
+            host_dirty[i].clear();
+            return;
+        }
+        auto end = offset + nbytes;
+        auto &v = host_dirty[i];
+        v.emplace_back(offset, end);
+        std::sort(v.begin(), v.end());
+        size_t w = 0;
+        for (const auto &iv : v) {
+            if (w && iv.first <= v[w - 1].second)
+                v[w - 1].second = std::max(v[w - 1].second, iv.second);
+            else
+                v[w++] = iv;
+        }
+        v.resize(w);
+        if ((v.size() == 1 && v[0].first == 0 && v[0].second >= cap) || v.size() > 64) {
+            host_dirty_full[i] = true;
+            v.clear();
+        }
+    }
     void writeRCB(int ring_slot, const char *bytes, bool use_rcb_copy) {
         const auto &live = leases[program->rcb_slot];
         auto *dest = use_rcb_copy ? static_cast<char *>(rcb_ring.contents) + ring_slot * controlBytes
                                   : static_cast<char *>(live.buffer.contents) + live.offset;
         memcpy(dest, bytes, controlBytes);
+        if (!use_rcb_copy) record_dirty(program->rcb_slot, 0, controlBytes);
         std::atomic_thread_fence(std::memory_order_release);
     }
     using Tape = std::vector<BoundSegment>;
@@ -1187,8 +1270,11 @@ struct BoundEpisode {
         // Do not partially initialize the episode on a later invalid input.
         pos = 0;
         while (PyDict_Next(inputs, &pos, &key, &data)) {
-            const auto &s = leases[program->slot(indexOf(key))];
-            memcpy(static_cast<char *>(s.buffer.contents) + s.offset, PyBytes_AS_STRING(data), PyBytes_GET_SIZE(data));
+            size_t i = program->slot(indexOf(key));
+            const auto &s = leases[i];
+            NSUInteger len = NSUInteger(PyBytes_GET_SIZE(data));
+            memcpy(static_cast<char *>(s.buffer.contents) + s.offset, PyBytes_AS_STRING(data), len);
+            record_dirty(i, 0, len);
         }
         int slot = next_ticket % ringDepth;
         prepared[slot].valid = false;
@@ -1420,6 +1506,7 @@ struct BoundEpisode {
         retire(next_ticket);
         const auto &s = leases[i];
         const auto start = s.offset + offset;
+        if (write && s.storage_class) record_dirty(i, offset, nbytes);
         if (s.buffer.storageMode == MTLStorageModeShared) {
             auto *ptr = static_cast<char *>(s.buffer.contents) + start;
             if (write) memcpy(ptr, bytes, nbytes);
@@ -1499,6 +1586,176 @@ struct BoundEpisode {
         ensure(status[1] == UINT32_MAX, "GPU verification did not complete");
         return status[0];
     }
+    WipeReceipt reset(PyObject *wipe_ranges_obj) {
+        ensure(!uncertain && !burst_ticket && !retiring && !profile_failed && wipe_required,
+               "episode cannot be reset");
+        retire(next_ticket);
+        completed_ticket = next_ticket;
+        // A borrowed Python view must never observe a subsequent episode.
+        // Full close remains safe because it detaches the wiped allocation.
+        ensure(output_backing.use_count() <= 1, "cannot reuse an episode with live output views");
+        for (auto &round : prepared) round.valid = false;
+
+        std::vector<PyObject *> ranges(leases.size(), Py_None);
+        if (wipe_ranges_obj != Py_None) {
+            require(PyDict_Check(wipe_ranges_obj), "expected wipe_ranges dictionary or None");
+            PyObject *key, *value;
+            Py_ssize_t pos = 0;
+            while (PyDict_Next(wipe_ranges_obj, &pos, &key, &value)) {
+                auto i = program->slot(indexOf(key));
+                require(leases[i].storage_class != 0, "cannot wipe a read-only weight");
+                ranges[i] = value;
+            }
+        }
+        struct Span {
+            Buffer buf;
+            NSUInteger offset, size, stride, count;
+            uint64_t address() const { return buf.gpuAddress + offset; }
+            NSUInteger work() const {
+                return size * count / (((address() | size | stride) & 7) ? 1 : 8);
+            }
+        };
+        WipeReceipt receipt;
+        std::vector<Span> contig_spans, strided_spans;
+        bool strided_overlap = false;
+        for (size_t i = 0; i < leases.size(); ++i) {
+            const auto &s = leases[i];
+            if (!s.storage_class) continue;
+            receipt.wiped_slots.push_back(s.slot_id);
+            if (ranges[i] == Py_None || host_dirty_full[i]) {
+                contig_spans.push_back({s.buffer, s.offset, s.nbytes, 0, 1});
+                continue;
+            }
+            std::vector<std::pair<NSUInteger, NSUInteger>> intervals = host_dirty[i];
+            std::vector<Span> slot_strided;
+            Seq items(ranges[i]);
+            for (Py_ssize_t j = 0; j < items.count; ++j) {
+                Seq item(items[j]);
+                require(item.count == 2 || item.count == 4, "expected 2 or 4 wipe span fields");
+                auto offset = number(item[0]), size = number(item[1]);
+                auto stride = item.count == 4 ? number(item[2]) : 0;
+                auto count = item.count == 4 ? number(item[3]) : 1;
+                require(offset <= s.nbytes && size <= s.nbytes - offset, "invalid or out-of-bounds wipe span");
+                if (!size) {
+                    require(count >= 1 || item.count == 2, "invalid zero-length wipe span");
+                    continue;
+                }
+                require(count && (count == 1 || (stride >= size &&
+                         count - 1 <= (s.nbytes - offset - size) / stride)),
+                        "invalid or out-of-bounds wipe span");
+                if (count == 1) intervals.emplace_back(offset, offset + size);
+                else slot_strided.push_back({s.buffer, s.offset + offset, size, stride, count});
+            }
+            if (!intervals.empty()) {
+                std::sort(intervals.begin(), intervals.end());
+                NSUInteger cur_s = intervals[0].first, cur_e = intervals[0].second;
+                for (size_t k = 1; k < intervals.size(); ++k) {
+                    if (intervals[k].first <= cur_e) cur_e = std::max(cur_e, intervals[k].second);
+                    else {
+                        contig_spans.push_back({s.buffer, s.offset + cur_s, cur_e - cur_s, 0, 1});
+                        cur_s = intervals[k].first;
+                        cur_e = intervals[k].second;
+                    }
+                }
+                contig_spans.push_back({s.buffer, s.offset + cur_s, cur_e - cur_s, 0, 1});
+            }
+            if (slot_strided.size() > 1) {
+                for (size_t a = 0; a < slot_strided.size() && !strided_overlap; ++a) {
+                    auto a0 = slot_strided[a].offset;
+                    auto a1 = a0 + (slot_strided[a].count - 1) * slot_strided[a].stride + slot_strided[a].size;
+                    for (size_t b = a + 1; b < slot_strided.size(); ++b) {
+                        auto b0 = slot_strided[b].offset;
+                        auto b1 = b0 + (slot_strided[b].count - 1) * slot_strided[b].stride + slot_strided[b].size;
+                        if (a0 < b1 && b0 < a1) { strided_overlap = true; break; }
+                    }
+                }
+            }
+            for (const auto &sp : slot_strided) strided_spans.push_back(sp);
+        }
+        contig_spans.push_back({rcb_ring, 0, rcb_ring.length, 0, 1});
+        std::vector<Span> spans;
+        spans.reserve(contig_spans.size() + strided_spans.size());
+        spans.insert(spans.end(), contig_spans.begin(), contig_spans.end());
+        spans.insert(spans.end(), strided_spans.begin(), strided_spans.end());
+        std::sort(receipt.wiped_slots.begin(), receipt.wiped_slots.end());
+
+        // Only reuse descriptor storage after the preceding fence. The two
+        // contiguous kernels read a pair, the strided kernels a quartet.
+        constexpr NSUInteger desc_bytes = 4 * sizeof(uint64_t);
+        const NSUInteger bytes = spans.size() * desc_bytes;
+        if (!reset_desc_buf || reset_desc_buf.length < bytes) {
+            Buffer replacement = shared(bytes);
+            if (reset_desc_buf) [residency removeAllocation:reset_desc_buf];
+            reset_desc_buf = replacement;
+            [residency addAllocation:reset_desc_buf];
+            [residency commit];
+        }
+        auto *desc = static_cast<uint64_t *>(reset_desc_buf.contents);
+        for (const auto &s : spans) {
+            const auto mod = s.address() & 7;
+            desc[0] = s.size;
+            desc[1] = s.count == 1 ? mod : s.stride;
+            desc[2] = s.count == 1 ? 0 : s.count;
+            desc[3] = s.count == 1 ? 0 : mod;
+            desc += 4;
+            require(s.size * s.count <= UINT64_MAX - receipt.wiped_bytes, "wipe byte count overflow");
+            receipt.wiped_bytes += s.size * s.count;
+        }
+        auto *status = static_cast<volatile uint32_t *>(verify_status_buf.contents);
+        status[0] = status[1] = 0;
+        @try {
+            maintenance([&](Encoder enc) {
+                auto addr = reset_desc_buf.gpuAddress;
+                for (size_t idx = 0; idx < contig_spans.size(); ++idx) {
+                    const auto &s = spans[idx];
+                    if ((s.offset | s.size) & 3)
+                        helper(enc, program->wipe, s.size, s.address(), addr);
+                    else
+                        [enc fillBuffer:s.buf range:NSMakeRange(s.offset, s.size) value:0];
+                    addr += desc_bytes;
+                }
+                if (!strided_spans.empty()) {
+                    [enc barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
+                               beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+                    for (size_t idx = contig_spans.size(); idx < spans.size(); ++idx) {
+                        const auto &s = spans[idx];
+                        if (strided_overlap && idx > contig_spans.size())
+                            [enc barrierAfterEncoderStages:MTLStageDispatch
+                                       beforeEncoderStages:MTLStageDispatch
+                                         visibilityOptions:MTL4VisibilityOptionDevice];
+                        helper(enc, program->wipe_strided, s.work(), s.address(), addr);
+                        addr += desc_bytes;
+                    }
+                }
+                [enc barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
+                           beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+                addr = reset_desc_buf.gpuAddress;
+                for (const auto &s : spans) {
+                    helper(enc, s.count > 1 ? program->verify_strided : program->verify,
+                           s.count > 1 ? s.work() : (s.size+7)/8, s.address(), verify_status_buf.gpuAddress, addr);
+                    addr += desc_bytes;
+                }
+                [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+                [enc fillBuffer:verify_status_buf range:NSMakeRange(4, 4) value:0xff];
+            });
+            std::atomic_thread_fence(std::memory_order_acquire);
+            ensure(!uncertain && status[1] == UINT32_MAX && status[0] == 0,
+                   "episode reset verification failed; device quarantined");
+            receipt.status = 0;
+        } @finally {
+            if (uncertain || receipt.status) {
+                g_quarantined.store(true);
+                receipt.quarantine = true;
+            }
+        }
+        for (auto &dirty : host_dirty) dirty.clear();
+        std::fill(host_dirty_full.begin(), host_dirty_full.end(), false);
+        receipt.allocation_count = residency.allocationCount;
+        receipt.pooled_reuse = true;
+        return receipt;
+    }
+
     void finish(WipeReceipt &receipt) {
         @try {
             ensure(!uncertain, "Metal command completion unknown");
@@ -1522,6 +1779,10 @@ struct BoundEpisode {
                 for (int i = 0; i < ringDepth; ++i) heaps[i] = nil;
                 if (attached) [q4 removeResidencySet:residency];
                 if (resident) [residency endResidency];
+                if (reset_desc_buf) {
+                    [residency removeAllocation:reset_desc_buf];
+                    reset_desc_buf = nil;
+                }
                 [residency removeAllAllocations];
                 [residency commit];
                 receipt.allocation_count = residency.allocationCount;
@@ -1569,10 +1830,10 @@ struct Session {
 
 // A memoryview can outlive close(). Retain the owned Metal allocation so
 // existing views continue to reference the wiped bytes after teardown.
-struct OutputView { PyObject_HEAD ViewBacking *backing; };
+struct OutputView { PyObject_HEAD std::shared_ptr<ViewBacking> *backing; };
 PyTypeObject output_type = bufferType();
 int getbuffer(PyObject *obj, Py_buffer *view, int flags) {
-    auto *b = reinterpret_cast<OutputView *>(obj)->backing;
+    auto *b = reinterpret_cast<OutputView *>(obj)->backing->get();
     return PyBuffer_FillInfo(view, obj, b->data, b->nbytes, 1, flags);
 }
 void dealloc(PyObject *obj) {
@@ -2021,8 +2282,12 @@ Layout layout(int type) {
         case 0: return {1,4};
         case 1: case 30: return {1,2};
         case 2: return {32,18};
+        case 3: return {32,20};
+        case 6: return {32,22};
+        case 7: return {32,24};
         case 8: return {32,34};
         case 12: return {256,144};
+        case 13: return {256,176};
         case 14: return {256,210};
         default: throw std::invalid_argument("unsupported GGML type");
     }
@@ -2030,6 +2295,7 @@ Layout layout(int type) {
 
 // Match weight_bundle.decode_gguf_blocks, including its FP32 operation order.
 void decode(const uint8_t *p, int type, size_t count, float *x) {
+    #pragma clang fp contract(off)
     if (type == 0) {
         memcpy(x, p, 4*count);
     } else if (type == 1 || type == 30) {
@@ -2043,14 +2309,28 @@ void decode(const uint8_t *p, int type, size_t count, float *x) {
                 x[i+j] = d*q;
             }
         }
-    } else if (type == 12) {
+    } else if (type == 3 || type == 6 || type == 7) {
+        const size_t bytes = layout(type).bytes;
+        for (size_t i = 0; i < count; i += 32, p += bytes) {
+            const float d = half(p), m = type == 6 ? 0.f : half(p+2);
+            const auto *qs = p + bytes - 16;
+            const auto *qh = qs - 4;
+            for (int j = 0; j < 32; ++j) {
+                int q = (qs[j%16] >> (4*(j/16))) & 15;
+                if (type != 3) q |= ((qh[j/8] >> (j%8)) & 1) << 4;
+                x[i+j] = type == 6 ? d*(q-16) : d*q+m;
+            }
+        }
+    } else if (type == 12 || type == 13) {
+        const auto *qs = p + (type == 13 ? 48 : 16);
         for (int g = 0; g < 8; ++g) {
             int lo = p[4+g%4], hi = p[8+g%4], tail = p[12+g%4];
             int sc = g < 4 ? lo & 63 : (tail & 15) | ((lo >> 6) << 4);
             int mn = g < 4 ? hi & 63 : (tail >> 4) | ((hi >> 6) << 4);
             float d = half(p)*sc, m = half(p+2)*mn;
             for (int j = 0; j < 32; ++j) {
-                int q = (p[16+32*(g/2)+j] >> (4*(g%2))) & 15;
+                int q = (qs[32*(g/2)+j] >> (4*(g%2))) & 15;
+                if (type == 13) q |= ((p[16+j] >> g) & 1) << 4;
                 x[g*32+j] = d*q-m;
             }
         }
@@ -2321,7 +2601,9 @@ PyObject *read_output(PyObject *args, PyObject *kw) {
     PyObject *obj;
     if (s.owned) {
         auto *data = static_cast<char *>(s.buffer.contents) + s.offset;
-        auto backing = std::make_unique<ViewBacking>(ViewBacking{s.buffer, data, s.nbytes});
+        if (!ep.output_backing)
+            ep.output_backing = std::make_shared<ViewBacking>(ViewBacking{s.buffer, data, s.nbytes});
+        auto backing = std::make_unique<std::shared_ptr<ViewBacking>>(ep.output_backing);
         auto *v = PyObject_New(OutputView, &output_type);
         if (!v) return nullptr;
         v->backing = backing.release();
@@ -2395,6 +2677,11 @@ PyObject *_verify_slot_for_test(PyObject *args, PyObject *kw) {
     ep.retire(ep.next_ticket);
     return PyLong_FromUnsignedLong(ep.verify(ep.program->slot(slot), nullptr));
 }
+PyObject *reset_episode(PyObject *args, PyObject *kw) {
+    PyObject *cap, *ranges = Py_None;
+    if (!parse(args, kw, "O|O", {"episode_capsule", "wipe_ranges"}, &cap, &ranges)) return nullptr;
+    return session(cap).get().reset(ranges).dict();
+}
 PyObject *close_episode(PyObject *args, PyObject *kw) {
     PyObject *cap;
     if (!parse(args, kw, "O", {"episode_capsule"}, &cap)) return nullptr;
@@ -2418,7 +2705,7 @@ PyMethodDef methods[] = {
     METHOD(pack_q4_g64_bf16_weights),
     METHOD(pack_rot128_col_panel_i8), METHOD(repack_gguf_to_q4_g64_into),
     METHOD(dequant_gguf_to_bf16_into),
-    METHOD(_verify_slot_for_test), METHOD(close_episode), {nullptr, nullptr, 0, nullptr}
+    METHOD(_verify_slot_for_test), METHOD(reset_episode), METHOD(close_episode), {nullptr, nullptr, 0, nullptr}
 };
 #undef METHOD
 PyModuleDef module = {PyModuleDef_HEAD_INIT, "_selkie_mtl4", nullptr, -1, methods,

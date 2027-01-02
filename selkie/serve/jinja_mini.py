@@ -1,4 +1,5 @@
 """Bounded Jinja subset for text chat. Only plain JSON data may enter the renderer."""
+from datetime import datetime
 import json
 import math
 import operator as op
@@ -12,6 +13,7 @@ class UnsupportedChatTemplateError(TemplateError): pass
 class Missing:
     def __bool__(self): return False
     def __str__(self): return ''
+    def __contains__(self, item): return False
 
 UNDEF = Missing()
 TOKEN = re.compile(r"""\s+|[A-Za-z_]\w*|\d+(?:\.\d+)?|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|==|!=|<=|>=|.""", re.S)
@@ -21,8 +23,8 @@ OPS = {'+': op.add, '-': op.sub, '*': op.mul, '%': op.mod, '==': op.eq, '!=': op
        '<': op.lt, '>': op.gt, '<=': op.le, '>=': op.ge, 'in': lambda x, y: x in y,
        'not in': lambda x, y: x not in y}
 CMP = {'==', '!=', '<', '>', '<=', '>=', 'in', 'not'}
-PREC = {v: i for i, group in enumerate([['or'], ['and'], list(CMP),
-                                       ['+', '-'], ['*', '%'], ['is']], 1) for v in group}
+PREC = {v: i for i, group in enumerate([['or'], ['and'], list(CMP), ['+', '-'],
+                                       ['~'], ['*', '%'], ['is']], 1) for v in group}
 METHODS = {str: {k: vars(str)[k] for k in 'strip lstrip rstrip startswith endswith split lower upper replace'.split()},
            dict: {'get': dict.get, 'keys': dict.keys, 'values': dict.values, 'items': dict.items}}
 LITERALS = {'true': True, 'false': False, 'none': None, 'True': True, 'False': False, 'None': None}
@@ -46,31 +48,23 @@ def tags(src):
         kind, pos = match[0][1], match.end()
         end = ('}' if kind == '{' else kind) + '}'
         if kind == '#':
-            j = src.find(end, pos); require(j >= 0)
-            trim, pos = src[j - 1] == '-', j + 2
+            j = src.find(end, pos); require(j >= 0); trim, pos = src[j - 1] == '-', j + 2
         else:
             tokens, level = [], 0
             while True:
                 trim = src.startswith('-' + end, pos)
-                if not level and (trim or src.startswith(end, pos)):
-                    pos += 2 + trim
-                    break
-                token = TOKEN.match(src, pos, pos + 100001)
-                require(token is not None, 'unterminated tag')
+                if not level and (trim or src.startswith(end, pos)): pos += 2 + trim; break
+                token = TOKEN.match(src, pos, pos + 100001); require(token is not None, 'unterminated tag')
                 pos, s = token.end(), token[0]
                 if s.isspace(): continue
-                require(s not in ("'", '"'))
-                level += (s in '([{') - (s in ')]}')
-                count += 1
-                require(level >= 0 and count <= 30000 and len(s) <= 100000, 'source')
-                tokens.append(s)
+                require(s not in ("'", '"')); level += (s in '([{') - (s in ')]}'); count += 1
+                require(level >= 0 and count <= 30000 and len(s) <= 100000, 'source'); tokens.append(s)
             require(tokens)
             if kind == '%' and tokens[0] in ('end', 'text', 'out'): raise UnsupportedChatTemplateError('tag')
             yield ('out' if kind == '{' else tokens.pop(0)), tokens
         if trim:
             while pos < len(src) and src[pos].isspace(): pos += 1
-    yield 'text', src[pos:]
-    yield 'end', []
+    yield 'text', src[pos:]; yield 'end', []
 
 class Parser:
     # Tags stream in source order. Expressions consume the current tag's reversed
@@ -90,8 +84,7 @@ class Parser:
         args = []
         if not self.eat(end):
             while True:
-                name = None
-                if len(self.ts) > 1 and self.ts[-2] == '=': name = public(self.take()); self.take()
+                name = (public(self.take()), self.take())[0] if len(self.ts) > 1 and self.ts[-2] == '=' else None
                 args.append((name, self.expr(d + 1)))
                 if self.eat(end): break
                 self.take(',')
@@ -99,23 +92,17 @@ class Parser:
         return args
 
     def expr(self, d=0, p=0):
-        require(d <= self.limit, 'depth')
-        s = self.take()
-        if s == '(':
-            x = self.expr(d + 1)
-            self.take(')')
+        require(d <= self.limit, 'depth'); s = self.take()
+        if s == '(': x = self.expr(d + 1); self.take(')')
         elif s == '[': x = ('list', self.args(']', d))
         elif s == '{':
             pairs = []
             while not self.eat('}'):
-                key = self.expr(d + 1)
-                self.take(':')
-                pairs.append((key, self.expr(d + 1)))
+                key = self.expr(d + 1); self.take(':'); pairs.append((key, self.expr(d + 1)))
                 if not self.eat(','): self.take('}'); break
             x = ('dict', pairs)
-        elif s in ('not', '-'): x = ('unary', s, self.expr(d + 1, 3 if s == 'not' else 6))
-        elif s[0] in ("'", '"'):
-            x = ('lit', ESC.sub(lambda m:m[0].encode().decode('unicode_escape'), s[1:-1]))
+        elif s in ('not', '-'): x = ('unary', s, self.expr(d + 1, 3 if s == 'not' else 8))
+        elif s[0] in ("'", '"'): x = ('lit', ESC.sub(lambda m:m[0].encode().decode('unicode_escape'), s[1:-1]))
         elif s[0].isdigit(): x = ('lit', float(s) if '.' in s else int(s))
         elif s in LITERALS: x = ('lit', LITERALS[s])
         else:
@@ -128,21 +115,19 @@ class Parser:
                 while self.eat(':'):
                     require(len(parts) < 3)
                     parts.append(('lit', None) if self.ts[-1] in (':', ']') else self.expr(d + 1))
-                self.take(']')
-                x = ('index', x, parts)
+                self.take(']'); x = ('index', x, parts)
             elif self.eat('.'):
                 key = public(self.take())
                 x = ('method', x, key, self.args(')', d)) if self.eat('(') else ('index', x, [('lit', key)])
             elif self.eat('|'): x = ('filter', x, public(self.take()), self.args(')', d) if self.eat('(') else [])
             elif tok == 'if' and p == 0:
-                self.take(); test = self.expr(d + 1, 1); self.take('else'); x = ('cond', test, x, self.expr(d + 1))
+                self.take(); test = self.expr(d + 1, 1)
+                x = ('cond', test, x, self.expr(d + 1) if self.eat('else') else ('lit', UNDEF))
             elif tok in PREC and PREC[tok] >= p:
                 self.take()
                 if tok == 'is':
-                    neg = self.eat('not')
-                    name = public(self.take())
-                    args = self.args(')', d) if self.eat('(') else (
-                        [(None, self.expr(d + 1, 7))] if name == 'equalto' else [])
+                    neg, name = self.eat('not'), public(self.take())
+                    args = self.args(')', d) if self.eat('(') else ([(None, self.expr(d + 1, 8))] if name == 'equalto' else [])
                     x = ('test', x, neg, name, args)
                 elif tok in CMP:
                     if tok == 'not': self.take('in')
@@ -157,46 +142,42 @@ class Parser:
         return x
 
     def block(self, d=0):
-        require(d <= self.limit, 'depth')
-        body = []
+        require(d <= self.limit, 'depth'); body = []
         for tag, tokens in self.tags:
             if tag == 'text':
                 if tokens: body.append(('text', tokens))
                 continue
             self.ts = tokens[::-1]
-            if tag in ('else', 'elif', 'endif', 'endfor', 'endgeneration', 'end'):
-                require(tag == 'elif' or not tokens)
-                return body, tag
+            if tag in ('else', 'elif', 'endif', 'endfor', 'endgeneration', 'endmacro', 'end'):
+                require(tag == 'elif' or not tokens); return body, tag
             if tag == 'out': body.append(('out', self.expr()))
             elif tag == 'set':
-                name = public(self.take())
-                field = public(self.take()) if self.eat('.') else None
-                self.take('=')
-                body.append(('set', name, field, self.expr()))
+                name = public(self.take()); field = public(self.take()) if self.eat('.') else None
+                self.take('='); body.append(('set', name, field, self.expr()))
             elif tag == 'if':
                 branches = []
                 while tag in ('if', 'elif', 'else'):
-                    test = ('lit', True) if tag == 'else' else self.expr()
-                    require(not self.ts)
-                    nodes, tag = self.block(d + 1)
-                    branches.append((test, nodes))
-                require(tag == 'endif')
-                body.append(('if', branches))
+                    test = ('lit', True) if tag == 'else' else self.expr(); require(not self.ts)
+                    nodes, tag = self.block(d + 1); branches.append((test, nodes))
+                require(tag == 'endif'); body.append(('if', branches))
             elif tag == 'for':
                 names = [public(self.take())]
                 while self.eat(','): names.append(public(self.take()))
-                self.take('in')
-                seq = self.expr(0, 1)
-                test = self.expr() if self.eat('if') else ('lit', True)
-                require(not self.ts)
-                nodes, tag = self.block(d + 1)
-                require(tag == 'endfor')
+                self.take('in'); seq = self.expr(0, 1); test = self.expr() if self.eat('if') else ('lit', True)
+                require(not self.ts); nodes, tag = self.block(d + 1); require(tag == 'endfor')
                 body.append(('for', names, seq, test, nodes))
+            elif tag == 'macro':
+                name = public(self.take()); self.take('('); params = []
+                if not self.eat(')'):
+                    while True:
+                        params.append((public(self.take()), self.expr(d + 1) if self.eat('=') else None))
+                        if self.eat(')'): break
+                        self.take(',')
+                        if self.eat(')'): break
+                require(not self.ts); nodes, tag = self.block(d + 1); require(tag == 'endmacro')
+                body.append(('macro', name, params, nodes))
             elif tag == 'generation':
-                require(not self.ts)
-                nodes, tag = self.block(d + 1)
-                require(tag == 'endgeneration')
-                body.extend(nodes)
+                require(not self.ts); nodes, tag = self.block(d + 1); require(tag == 'endgeneration'); body.extend(nodes)
             else: raise UnsupportedChatTemplateError('unsupported tag ' + tag)
             require(not self.ts)
         raise TemplateError('unterminated block')
@@ -205,6 +186,7 @@ class Renderer:
     def __init__(self, steps, iters, size, alloc, depth, context):
         self.steps, self.iters, self.size, self.alloc, self.depth = steps, iters, size, alloc, depth
         self.frames, self.out, self.used = [context], [], 0
+        self.macros, self.active_macros = {}, set()
         for key in context: public(key)
         self.scan(context, external=True)
 
@@ -263,6 +245,10 @@ class Renderer:
         return x[key]
 
     def binary(self, s, x, y):
+        if s == '~':
+            sx, sy = self.string(x), self.string(y)
+            self.reserve(len(sx) + len(sy), str, not (sx.isascii() and sy.isascii()))
+            return sx + sy
         if s in ('==', '!=', '<', '>', '<=', '>=', 'in', 'not in'):
             if s.endswith('in') and isinstance(y, dict): data_key(x)
             self.scan(x)
@@ -330,6 +316,7 @@ class Renderer:
         if key == 'length': return len(x)
         if key in ('first', 'last'): return self.index(x, 0 if key == 'first' else -1)
         if key == 'string': return self.string(x)
+        if key == 'safe': require(not v and not kw); return x
         if key == 'capitalize': return self.made(str.capitalize(x))
         if key == 'tojson':
             require(len(v) <= 1 and not (v and 'indent' in kw), 'indent'); self.scan(x)
@@ -370,6 +357,22 @@ class Renderer:
         self.reserve(length, str, not sep.isascii() or any(not s.isascii() for s in parts))
         return sep.join(parts)
 
+    def call_macro(self, name, a, d):
+        require(name not in self.active_macros, 'recursion')
+        params, nodes = self.macros[name]
+        pos, kw = [], {}
+        for k, v in a:
+            if k is None: require(not kw, 'arguments'); pos.append(self.value(v, d + 1))
+            else: require(k not in kw, 'arguments'); kw[k] = self.value(v, d + 1)
+        require(len(pos) <= len(params) and all(k in {p for p, _ in params} for k in kw), 'arguments')
+        frame = {}
+        for (p, _), val in zip(params, pos): require(p not in kw, 'arguments'); frame[p] = val
+        for p, default in params[len(pos):]:
+            frame[p] = kw[p] if p in kw else (self.value(default, d + 1) if default is not None else UNDEF)
+        self.active_macros.add(name); saved, self.out = self.out, []; self.frames.append(frame)
+        try: self.walk(nodes); return self.made(''.join(self.out))
+        finally: self.frames.pop(); self.out = saved; self.active_macros.remove(name)
+
     def value(self, node, d=0):
         require(d <= self.depth, 'depth')
         self.tick()
@@ -386,7 +389,12 @@ class Renderer:
             case 'unary', s, a: return (not ev(a)) if s == 'not' else self.binary('-', 0, ev(a))
             case 'call', 'namespace', a: return self.made(Namespace((public(k), ev(v)) for k, v in a))
             case 'call', 'raise_exception', a:
-                msg, = args(a); require(type(msg) is str); raise TemplateError(msg)
+                vals = args(a); require(len(vals) == 1 and type(vals[0]) is str); raise TemplateError(vals[0])
+            case 'call', 'strftime_now', a:
+                vals = args(a); require(len(vals) == 1 and type(vals[0]) is str and len(vals[0]) <= 64, 'strftime format')
+                try: return self.made(datetime.now().strftime(vals[0]))
+                except ValueError as e: raise TemplateError('strftime format') from e
+            case 'call', name, a if name in self.macros: return self.call_macro(name, a, d)
             case 'index', a, b:
                 x, parts = ev(a), [ev(v) for v in b]
                 if len(parts) == 1: return self.index(x, parts[0])
@@ -436,27 +444,24 @@ class Renderer:
                         if self.value(test):
                             self.walk(nodes)
                             break
+                case 'macro', name, params, nodes: self.macros[name] = (params, nodes)
                 case 'for', names, seq, test, nodes:
                     # Filter in temporary frames so loop.length and loop.last
                     # refer to the retained rows. The enclosing scope stays shared.
-                    self.charge(64)
-                    rows = []
+                    self.charge(64); rows, items = [], []
                     for x in self.value(seq):
                         if len(names) > 1: self.tick(len(names))
-                        self.iters -= 1
-                        require(self.iters >= 0, 'iterations')
+                        self.iters -= 1; require(self.iters >= 0, 'iterations')
                         row = self.made(dict(zip(names, [x] if len(names) == 1 else x, strict=True)))
                         self.frames.append(row)
-                        if self.value(test):
-                            self.charge(40)
-                            rows.append(row)
+                        if self.value(test): self.charge(40); rows.append(row); items.append(x)
                         self.frames.pop()
+                    n = len(rows)
                     for i, row in enumerate(rows):
-                        row['loop'] = self.made(dict(index=i + 1, index0=i, first=i == 0,
-                                                     last=i + 1 == len(rows), length=len(rows)))
-                        self.frames.append(row)
-                        self.walk(nodes)
-                        self.frames.pop()
+                        row['loop'] = self.made(dict(index=i + 1, index0=i, revindex=n - i, revindex0=n - i - 1,
+                            first=i == 0, last=i + 1 == n, length=n, previtem=items[i - 1] if i > 0 else UNDEF,
+                            nextitem=items[i + 1] if i + 1 < n else UNDEF))
+                        self.frames.append(row); self.walk(nodes); self.frames.pop()
 
 
 def render(template: str, *, max_steps=100000, max_loop_iters=10000, max_output_chars=1000000,

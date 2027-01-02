@@ -49,9 +49,9 @@
     </div>
   </header>
   <main id="main">
-<header class="page-head wrap"><p class="eyebrow">Field guide · Selkie 0.5.0</p><h1>Docs &amp; quickstart</h1><p class="dek">Probe the machine, check numerical behavior and search for a schedule that fits.</p></header>
+<header class="page-head wrap"><p class="eyebrow">Field guide · Selkie 0.5.1</p><h1>Docs &amp; quickstart</h1><p class="dek">Probe the machine, check numerical behavior and search for a schedule that fits.</p></header>
 <div class="wrap reader">
-  <nav aria-label="On this page" class="toc"><strong class="kicker">On this page</strong><a href="#start">Quickstart</a><a href="#serve">Serving (OpenAI API)</a><a href="#detect">Hardware detection</a><a href="#numcheck">Numerical checks</a><a href="#doctor">Environment</a><a href="#models">Models &amp; planning</a><a href="#backends">Backend matrix</a><a href="#plugins">Custom operators</a><a href="#skill">Agent skill preview</a><a href="#roadmap">Roadmap</a></nav>
+  <nav aria-label="On this page" class="toc"><strong class="kicker">On this page</strong><a href="#start">Quickstart</a><a href="#serve">Serving (OpenAI API)</a><a href="#detect">Hardware detection</a><a href="#numcheck">Numerical checks</a><a href="#doctor">Environment</a><a href="#models">Models &amp; planning</a><a href="#backends">Backend matrix</a><a href="#plugins">Custom operators</a><a href="#skill">Agent skill preview</a></nav>
   <div class="prose">
     <section id="start">
       <h2>Quickstart</h2>
@@ -236,66 +236,6 @@ negate = "demo:register"</code></pre>
         <p>Keep the model identifier, target profile, flags and JSON reports together. Stop on a failed check and replay its recipe before ranking candidate schedules.</p>
       </div>
     </section>
-    <section id="roadmap">
-      <h2>Roadmap</h2>
-      <h3 id="roadmap-spine">Strategic Spine — The 4-Move Causal Compiler Architecture (Core Priority)</h3>
-      <ol class="steps">
-        <li>
-          <strong>Move 1 — Compositional Semantic Core IR</strong>
-          <p>Replace the closed vocabulary of fixed LLM macro-ops and the requirement for static extents with a small intermediate representation (IR) closed under differentiation. Its primitives cover indexed contractions, semiring elementwise operations, associative scans, ragged gather/scatter, structured control flow and symbolic dependent shapes. Compose new model families, including SSMs, DiTs, ragged MoE and adaptive-depth or tree graphs, without writing O(K × B) implementations for K operations across B backends.</p>
-        </li>
-        <li>
-          <strong>Move 2 — Executable Refinement &amp; End-to-End Compiler Ownership</strong>
-          <p>Unify the analytical planner and handwritten backend engines by lowering every deployed plan through one IR for layouts, tiles and asynchronous pipelines. Hand-tuned native kernels can implement a plan only through explicit, machine-checked realization contracts.</p>
-        </li>
-        <li>
-          <strong>Move 3 — Uncertainty- &amp; Regret-Guided Physics Selection (Constrained by Compositional Correctness)</strong>
-          <p>Use partial identification to bound plausible costs when the evidence cannot distinguish schedules. Feed live backend compiler diagnostics (register use, spills, occupancy and VMEM) and hardware counters into physics-guided selection. Track realized decision regret against the best feasible alternative. Constrain selection with compositional, end-to-end proofs of numerical error and margin-aware correctness. Isolated empirical samples cannot establish those guarantees.</p>
-        </li>
-        <li>
-          <strong>Move 4 — Staged Dynamic Resource Ownership</strong>
-          <p>Keep tile invariants static and manage resource ownership at runtime. Use block tables to virtualize KV and SSM arenas, copy-on-write radix pools to share prefixes and ragged execution to handle variable lengths. This separation is a prerequisite for dynamic multi-request serving and irregular training.</p>
-        </li>
-      </ol>
-      <aside>
-        <p>Each move preserves static isolation checks, explicit backend boundaries and existing <code>v0.5.x</code> serving and planning workflows. Experimental learning stays off by default.</p>
-        <a class="text-link" href="#backends">See the current backend matrix <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
-      </aside>
-      <h3 id="roadmap-shipped">Shipped in v0.5.0</h3>
-      <ul>
-        <li><strong>Program-Flow ↔ Data Duality &amp; Coupled TLB/Walker/SLC Compilation.</strong> Live-certified across Apple M5 Ultra (Darwin L1I probe <code>9.4 ms</code>, ARM64 <code>MAP_JIT</code> gather), NVIDIA Ada <code>sm_89</code> (CUDA 13 Conditional <code>WHILE</code>, 64B <code>FlatTape</code>, PTX <code>.cs</code>), and NVIDIA Blackwell <code>sm_103a</code> (<code>numcheck 294/294</code>, <code>persistable=true</code>).</li>
-        <li><strong>Long-Context (<code>S &gt;= 32K</code>) Sparse-KV Self-Speculation.</strong> OCP FP8 <code>e4m3fn</code> post-RoPE outward min-max page indexing (<code>0.781%</code> KV overhead, <code>0</code> violations), online step-<code>j</code> early stop + <code>K=0</code> escape, Markov-exact <code>CUT=0</code> compact MoE, and <code>strict_active_m</code> cascade attention (<code>4.04×–14.41×</code> speedup at <code>S=32K</code> on Blackwell).</li>
-        <li><strong>Multi-Architecture Native Serving &amp; Zero-Friction UX.</strong> Added <code>selkie run</code>, stdlib HTTPS Hugging Face auto-fetch, standalone <code>.gguf</code> serving without <code>config.json</code>, exact two-stage MLA weight absorption, native C++ CPU CoreIR decode, and live certification of <code>Inkling-2-Mini</code>, <code>Mistral-Small-3.1-24B</code> (<code>.gguf</code>), <code>DeepSeek-V2-Lite-Chat</code>, <code>Gemma-3-12B-IT</code>, <code>Codestral-Mamba-7B</code>, and <code>GPT-OSS-20B</code>.</li>
-        <li><strong>RL, Quality &amp; Robust Search Foundations.</strong> Bit-exact RL rollout bridge (<code>selkie.rollout.v1</code>), Shared-Prefix Cascade <code>Best-of-N</code>, read-only <code>0500</code> sealed compiled bundles, <code>BN=64</code> Fisher split-slab quantization, and <code>RobustInsightBank</code> (<code>selkie.insights.v1</code>).</li>
-      </ul>
-      <h3 id="roadmap-near-term">Planned for v0.6.0</h3>
-      <ul>
-        <li><strong>Native Blackwell <code>tcgen05</code> MXFP4 &amp; Batched Dense GGUF Prefill.</strong> Lower native <code>mxfp4_g32</code> directly onto Blackwell <code>tcgen05</code> tensor cores for high-batch throughput and parallelize dense GGUF prefill across batch sequences.</li>
-        <li><strong>Pallas Dense Q4 Decoding on TPU v6e.</strong> Route dense <code>q4_g64</code> projections (including Gemma-3-12B-IT) through Pallas <code>q4_fused_decode</code> to saturate HBM3E bandwidth.</li>
-        <li><strong>End-to-End <code>RobustInsightBank</code> Calibration &amp; Distillation.</strong> Share candidate priors, conditional pruners and minimax regret certificates across <code>selkie compile --calibrate</code> and <code>selkie distill</code> while keeping hardware tables immutable.</li>
-        <li><strong>Hot/Cold Tiered Weight Consolidation.</strong> Keep ~50% of cold weights in host RAM or NVMe Flash with activation×sensitivity reordering, light KL consolidation, 1-layer lookahead prefetch, and needle retention gates.</li>
-      </ul>
-      <h3>Ongoing compiler work</h3>
-      <ul>
-        <li><strong>Unified optimal hardware utilization &amp; kink-free Pareto compilation.</strong> Implement barrier-drain-aware split-K, transposed-operand MMA and exact centered dequantization.</li>
-        <li><strong>Opt-in fast local hardware learning mode.</strong> Keep <code>--learn</code> / <code>selkie tune</code> off by default. Make evidence caching order-invariant, prevent roof-probe transfer from poisoning local evidence and require anytime-valid monotonic promotion.</li>
-        <li><strong>General contraction register-tile prologue/epilogue fusion.</strong> Transform inputs and outputs in registers to avoid materializing intermediate tensors.</li>
-        <li><strong>Shared-prefix cascade attention &amp; bitmasked speculative-tree factoring.</strong> Reuse attention over shared prefixes and encode branch visibility with bitmasks.</li>
-        <li><strong>I/O-optimal red-blue pebble selective rematerialization.</strong> Choose which activations to recompute on training graphs to minimize data movement within a memory budget.</li>
-        <li><strong>Bounded e-graph algebraic rewrite discovery.</strong> Search equivalent expressions under two-tier numerical error budgets.</li>
-        <li><strong>Deep CPU &amp; SIMD/SME2/LUT optimization.</strong> Target matrix extensions, zero-multiply low-bit table lookup, dynamic sparsity and cache-aware streaming.</li>
-        <li><strong>Formal correctness proof infrastructure.</strong> Require proof-carrying rewrites and layout bijections, static floating-point and quantization error bounds, and static verification of kernel race freedom, uniformity and bounds.</li>
-        <li><strong>Zero-byte symbolic config tracing.</strong> Trace 8B–51B Hugging Face configurations in 35–123 ms without downloading or materializing weight tensors.</li>
-      </ul>
-      <h3 id="roadmap-non-goals">Explicitly Scoped Out Until the Core Spine Is Solid (Deliberate Non-Goals for Now)</h3>
-      <ul>
-        <li><strong>General multi-node distributed SPMD compilation.</strong> Mesh compilers that coordinate collectives and compute across nodes for tensor, pipeline and expert parallelism (TP/PP/EP) over RDMA.</li>
-        <li><strong>Multi-tenant cloud HTTP serving orchestration.</strong> Fleet-scale disaggregated prefill/decode pools and cloud request routers.</li>
-        <li><strong>Turnkey general training engine.</strong> Arbitrary caller-owned distributed optimizer loops, global clipping and transactional checkpointing.</li>
-      </ul>
-      <p>Adding these systems before Moves 1–4 land would multiply backend execution stacks that bypass the compiler. Once the four moves are in place, each system can compose the same graph semantics, execution contracts, correctness guarantees and resource management without a separate engine.</p>
-      <a class="text-link" href="https://github.com/selkie-ml/selkie/blob/main/ROADMAP.md">Read ROADMAP.md on GitHub <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
-    </section>
   </div>
 </div>
   </main>
@@ -308,7 +248,6 @@ negate = "demo:register"</code></pre>
         <a href="https://github.com/selkie-ml/selkie/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>
         <a href="https://github.com/selkie-ml/selkie/blob/main/CLA.md">CLA.md</a>
       </nav>
-      <span>Static zero-build monograph</span>
     </div>
   </footer>
 </body>

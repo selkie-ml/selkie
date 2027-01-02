@@ -52,8 +52,9 @@ def test_profile_selection(device, profile, legacy):
     assert native.select_kernel_profile(d, cfg, False, "p3") == "p3"
     assert native.select_kernel_profile(d, cfg, True, profile) == legacy
     assert wave.eligible_profile(d, cfg, bf16=False, pair_packed=False) is None
-    for bad in (dict(moe_experts=8), dict(group_size=64), dict(quant_format="gptq"),
-                dict(heads=8), dict(head_dim=64), dict(width=520), dict(ffn=800)):
+    for compatible in (dict(moe_experts=8), dict(quant_format="gptq"), dict(heads=8)):
+        assert native.select_kernel_profile(d, replace(cfg, **compatible), False) == profile
+    for bad in (dict(group_size=64), dict(quant_format=""), dict(head_dim=64), dict(width=520), dict(ffn=800)):
         assert native.select_kernel_profile(d, replace(cfg, **bad), False) == legacy
     d.sm_count += 1
     assert native.select_kernel_profile(d, cfg, False, profile) == legacy
@@ -205,9 +206,12 @@ def test_capture_and_arena(batch, device, profile):
             expected_attn = ("attention_decode_fast", cfg.heads, 256) if batch == 1 else p.attention(cfg.heads, cfg.kv_heads)
             assert expected_attn in [c[:3] for c in calls]
             assert ep.buf["logits"]-ep.buf["parts"] >= max(p.attention_bytes(4), 8*4*528)
-            assert ("tmma_partial" in ep.buf) == (p.split_k > 1)
-            if p.split_k > 1:
-                assert ep.base+ep.size-ep.buf["tmma_partial"] == 4*batch*p.split_k*2*cfg.ffn
+            scratch = 4*batch*p.split_k*2*cfg.ffn if p.split_k > 1 else 0
+            if batch == 4:
+                scratch = 0 if profile == "p48_mig" else 4*batch*4*(512+2*128)
+            assert ("tmma_partial" in ep.buf) == bool(scratch)
+            if scratch:
+                assert ep.base+ep.size-ep.buf["tmma_partial"] == scratch
             if batch > 1:
                 separate = ep.profile.separate_gate_up("mma", batch)
                 assert any(c[0] == "swiglu" for c in calls) == separate
@@ -216,12 +220,13 @@ def test_capture_and_arena(batch, device, profile):
                 projections = [i for i, c in enumerate(calls) if c[0].startswith("tmma_") and "reduce" not in c[0]]
                 assert len(projections) == len(ops)
                 for i, (op, n) in zip(projections, ops):
-                    proj = ep.dispatch[op]
+                    proj = ep.tmma_plans[op, n, calls[i][-1][1]]
                     assert calls[i][:3] == (proj.name, *proj.grid(n, 128))
                     assert calls[i][3][-1] == ep.buf.get("tmma_partial")
                     if proj.reduction:
                         assert calls[i+1] == (proj.reduction, *proj.reduce_grid(n, 128), *calls[i][3:])
-                assert sum("splitk_reduce" in c[0] for c in calls) == (4 if p.split_k > 1 else 0)
+                expected = (0 if profile == "p48_mig" else 3) if batch == 4 else (4 if p.split_k > 1 else 0)
+                assert sum("splitk_reduce" in c[0] for c in calls) == expected
         d.wipe.assert_called_once_with(ep.base, ep.size)
 
 

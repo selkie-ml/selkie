@@ -321,7 +321,10 @@ def require_full_attention(text):
         raise ValueError("Projection biases are unsupported")
     if any(text.get(k, "silu") != "silu" for k in ("hidden_act", "hidden_activation")):
         raise ValueError("Expected SiLU activation")
-    if (text.get("use_sliding_window") or text.get("sliding_window")
+    sliding = text.get("use_sliding_window")
+    if sliding is not None and type(sliding) is not bool:
+        raise ValueError("Expected boolean use_sliding_window")
+    if (sliding is True or (sliding is None and text.get("sliding_window"))
             or any(kind != "full_attention" for kind in text.get("layer_types") or ())):
         raise ValueError("Expected full attention in every layer, sliding attention is unsupported")
     if text.get("partial_rotary_factor", 1.) != 1.:
@@ -394,7 +397,7 @@ def _select(backend, family, quant, source, strict, directory, raw, names, *, us
             return key, adapter, codec
     requirement = {"tpu_pallas": "JAX with a TPU device", "cuda_cute": "CUDA driver and toolkit",
                    "rocm_hip": "gfx942 and hipcc", "metal4": "Apple Silicon with Metal 4",
-                   "cpu_sme": "Wave 58 CPU extension"}.get(backend, "an available serving backend")
+                   "cpu_sme": "native CPU extension"}.get(backend, "an available serving backend")
     hint = "Try cpu_sme or install the matching runtime and check device access."
     raise BackendUnavailableError(f"{backend} unavailable for {family} ({codec}). Requires {requirement}. {hint}",
                                   backend=backend, requirement=requirement, hint=hint)
@@ -462,6 +465,7 @@ def gguf_metadata_to_hf_config(meta: Mapping[str, object],
         "attention.sliding_window": "sliding_window", "attn_logit_softcapping": "attn_logit_softcapping",
         "final_logit_softcapping": "final_logit_softcapping", "vocab_size": "vocab_size",
         "expert_count": expert_key, "expert_used_count": "num_experts_per_tok",
+        "expert_group_count": "n_group", "expert_group_used_count": "topk_group",
         "expert_feed_forward_length": "moe_intermediate_size", "expert_shared_count": "n_shared_experts",
         "expert_weights_norm": "norm_topk_prob", "expert_weights_scale": "routed_scaling_factor",
         "leading_dense_block_count": "first_k_dense_replace", "attention.kv_lora_rank": "kv_lora_rank",
@@ -488,6 +492,23 @@ def gguf_metadata_to_hf_config(meta: Mapping[str, object],
             # GGUF's global window applies to every layer, independent of
             # HF's version-dependent interpretation of max_window_layers.
             raw["layer_types"] = ["sliding_attention"] * raw["num_hidden_layers"]
+    if arch == "deepseek2":
+        raw.setdefault("q_lora_rank", None)
+        gating = fields.get("expert_gating_func")
+        if gating in (1, "softmax"):
+            raw["scoring_func"] = "softmax"
+        elif gating in (2, "sigmoid"):
+            raw["scoring_func"] = "sigmoid"
+        has_exp_bias = (tensor_shapes is not None
+                        and any(k.endswith(".exp_probs_b.bias") for k in tensor_shapes))
+        if raw.get("scoring_func") == "sigmoid" or has_exp_bias:
+            raw["model_type"] = "deepseek_v3"
+            raw.setdefault("scoring_func", "sigmoid")
+            raw.setdefault("n_group", 1)
+            raw.setdefault("topk_group", 1)
+            raw["topk_method"] = "noaux_tc"
+        elif raw.get("n_group", 1) > 1:
+            raw.setdefault("topk_method", "group_limited_greedy")
     if arch == "mixtral" and "moe_intermediate_size" in raw:
         raw["intermediate_size"] = raw["moe_intermediate_size"]
     scaling = {k.removeprefix("rope.scaling."): v for k, v in fields.items() if k.startswith("rope.scaling.")}
@@ -574,7 +595,8 @@ _GG_NAMES = {"token_embd": "embed_tokens", "output_norm": "norm", "output": "lm_
              "attn_v": "self_attn.v_proj", "attn_output": "self_attn.o_proj",
              "attn_q_norm": "self_attn.q_norm", "attn_k_norm": "self_attn.k_norm",
              "post_attention_norm": "post_attention_layernorm", "attn_post_norm": "post_attention_layernorm",
-             "ffn_post_norm": "post_feedforward_layernorm", "ffn_gate_inp": "mlp.gate",
+             "ffn_post_norm": "post_feedforward_layernorm", "post_ffw_norm": "post_feedforward_layernorm",
+             "ffn_gate_inp": "mlp.gate",
              "attn_qkv": "self_attn.qkv_proj", "ffn_gate_up": "mlp.gate_up_proj",
              "attn_q_a": "self_attn.q_a_proj", "attn_q_b": "self_attn.q_b_proj",
              "attn_q_a_norm": "self_attn.q_a_layernorm", "attn_kv_a_norm": "self_attn.kv_a_layernorm",
@@ -589,6 +611,9 @@ def _gg_name(name):
     expert = re.fullmatch(r"blk\.(\d+)\.ffn_(gate|up|down)\.(\d+)\.weight", name)
     if expert:
         return f"layers.{expert[1]}.mlp.experts.{expert[3]}.{expert[2]}_proj.weight"
+    exp_bias = re.fullmatch(r"blk\.(\d+)\.exp_probs_b\.bias", name)
+    if exp_bias:
+        return f"layers.{exp_bias[1]}.mlp.gate.e_score_correction_bias"
     root, _, suffix = name.rpartition(".")
     layer = re.fullmatch(r"blk\.(\d+)\.(\w+)", root)
     label = layer[2] if layer else root
@@ -701,7 +726,7 @@ def _inventory(bundle, config):
                             dest = f"{match[1]}experts.{expert}.{label}_proj.weight"
                             add(dest, (width, k), name, expert, (i*width, (i+1)*width))
                     continue
-            if len(codes.shape) == 1 or (gguf and shape[0] == 1 and ("norm" in key or key.endswith(".bias"))):
+            if len(codes.shape) == 1 or (gguf and shape[0] == 1 and ("norm" in key or key.endswith((".bias", ".e_score_correction_bias")))):
                 shape = shape[1:]
             add(key, shape, name)
     if not sizes:
@@ -765,10 +790,21 @@ class LoadedHFModel:
         return decode_packed(scheme, planes)
 
     def _layout(self, name, array):
-        # GGML interleaves the two rotary halves for Llama-family Q/K.
-        if self.family in ("llama", "mistral", "mixtral") and re.fullmatch(r"blk\.\d+\.attn_[qk]\.weight", name):
-            d = self.hf_config.params["head_dim"]
-            array = array.reshape(-1, d//2, 2, array.shape[-1]).swapaxes(1, 2).reshape(array.shape)
+        # GGML interleaves the two rotary halves for Llama-family Q/K projections.
+        is_gg_qk = (re.fullmatch(r"blk\.\d+\.attn_[qk]\.weight", name)
+                    or (self.source_format == "gguf"
+                        and re.fullmatch(r"layers\.\d+\.self_attn\.[qk]_proj\.weight", name)))
+        if self.family in ("llama", "mistral", "mixtral") and is_gg_qk:
+            p = self.hf_config.params
+            d = p["head_dim"]
+            r = int(round(p.get("rope_dim", d * p.get("partial_rotary_factor", 1))))
+            if r >= d:
+                array = array.reshape(-1, d // 2, 2, array.shape[-1]).swapaxes(1, 2).reshape(array.shape)
+            elif r > 0:
+                heads = array.reshape(-1, d, array.shape[-1]).copy()
+                heads[:, :r] = (heads[:, :r].reshape(-1, r // 2, 2, array.shape[-1])
+                                .swapaxes(1, 2).reshape(-1, r, array.shape[-1]))
+                array = heads.reshape(array.shape)
         return array
 
     def bind_weights(self, *, dtype=np.float32) -> dict[str, np.ndarray]:
@@ -811,11 +847,11 @@ class LoadedHFModel:
                         # GGML stores the effective gain. CoreIR adds the HF unit offset.
                         raw = decode_bf16(raw) if raw.dtype == np.uint16 else raw
                         raw = raw.astype(dtype or np.float32, copy=False) - 1.
-                    decoded = self._layout(name, np.asarray(raw, dtype=dtype))
+                    decoded = np.asarray(raw, dtype=dtype)
                 array = decoded
                 if source.expert is not None:
                     array = array[source.expert, slice(*source.rows)]
-                array = _slice(array, part)
+                array = self._layout(key, _slice(array, part))
                 if part.expert is not None:
                     if key not in pending:
                         formats = {entries[self._sources[p.source].name].scheme.format for p in parts}
@@ -877,11 +913,7 @@ def load_checkpoint_tokenizer(directory, checks):
         try:
             tokenizer.apply_chat_template([{"role": "user", "content": ""}], add_generation_prompt=True)
         except jinja_mini.UnsupportedChatTemplateError:
-            thinking = "<think>" in tokenizer.chat_template and {"<think>", "</think>"} <= tokenizer.vocab.keys()
-            tokenizer.chat_template = (
-                "{% for message in messages %}<|im_start|>{{ message['role'] }}\n"
-                "{{ message['content'] }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}"
-                "<|im_start|>assistant\n<think></think>{% endif %}" if thinking else "chatml")
+            tokenizer.chat_template = "chatml"
     generation = root / "generation_config.json"
     with checks.require(f"cannot load {generation}", "valid generation_config.json",
                         "Check the checkpoint's generation settings."):

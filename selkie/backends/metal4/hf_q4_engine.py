@@ -16,7 +16,8 @@ import numpy as np
 from .hf_q4_kernels import (
     BURST_RESULT, BURST_SEED, MAX_STOPS, burst_flash_splits,
     FLAG_CAPTURE_LOGITS, FLAG_SKIP_HEAD, MAX_BATCH, MAX_PREFILL_CHUNK, HFQ4Config, HFQ4Ctrl,
-    build_hf_q4_program_spec, decode_buckets, supports_nax, weight_layout,
+    MAX_METAL4_MODEL_LEN, _align, build_hf_q4_program_spec, decode_buckets,
+    scratch_region_layout, supports_nax, weight_layout,
 )
 from .hf_q4_moe import DEFAULT_GROUPED_MIN_ROWS, moe_config, select_dispatch
 
@@ -514,13 +515,50 @@ def _integer(value, lower, upper, name):
     return int(value)
 
 
+@dataclass(frozen=True)
+class _ProgramSpec:
+    program: object
+    bindings: dict
+    slots: dict
+    wipe_slots: tuple[int, ...]
+    wipe_bytes: int
+    plans_keys: frozenset[str] = frozenset()
+    nax_sk_plans: frozenset[str] = frozenset()
+    layer_stride: int = 0
+    scratch_layout: tuple = ()
+
+    def __iter__(self):
+        # Preserve the five-field interface used by standalone runner probes.
+        return iter((self.program, self.bindings, self.slots, self.wipe_slots, self.wipe_bytes))
+
+
+def _check_wipe(r, slots, minimum, *, detached):
+    alloc = r.get("allocation_count") if isinstance(r, dict) else None
+    lifecycle_ok = (
+        (r.get("residency_detached") is True and alloc == 0 and not r.get("pooled_reuse", False))
+        if detached else
+        (r.get("pooled_reuse") is True and r.get("residency_detached") is False
+         and type(alloc) is int and alloc > 0)
+    ) if isinstance(r, dict) else False
+    if not (isinstance(r, dict) and r.get("wipe_verified") is True
+            and r.get("quarantine_triggered") is False and r.get("verify_zero_status") == 0
+            and tuple(r.get("wiped_slots", ())) == slots and r.get("wiped_bytes", -1) >= minimum
+            and lifecycle_ok):
+        raise RuntimeError("Metal episode wipe verification failed")
+
+
 class HFQ4Metal4Engine:
     """Cache native programs by capacity and share only immutable weight buffers."""
 
     def __init__(self, weights, *, ext=None, max_batch=16, max_seq_len=2048, prefill_chunk=None,
                  use_nax: bool | None = None, shared_kv=False,
                  moe_dispatch="auto", grouped_min_rows=DEFAULT_GROUPED_MIN_ROWS,
-                 wave50_coissue: bool = False):
+                 wave50_coissue: bool = False, reuse_episode_slot: bool = False, pool_size: int = 1,
+                 short_prefill: bool | None = None):
+        if type(reuse_episode_slot) is not bool:
+            raise ValueError("reuse_episode_slot must be bool")
+        self.reuse_episode_slot = reuse_episode_slot
+        self.pool_size = _integer(pool_size, 1, 64, "pool_size")
         if ext is None:
             from .build_ext import load_metal4_ext
             ext = load_metal4_ext()
@@ -535,10 +573,13 @@ class HFQ4Metal4Engine:
         self.moe_dispatch_counts = {"gather": 0, "grouped_indirect": 0}
         self.last_burst_stats = None
         self.max_batch = _integer(max_batch, 1, MAX_BATCH, "max_batch")
-        self.max_seq_len = _integer(max_seq_len, 1, self.config.max_position_embeddings, "max_seq_len")
+        self.max_seq_len = _integer(max_seq_len, 1, min(self.config.max_position_embeddings,
+                                                       MAX_METAL4_MODEL_LEN), "max_seq_len")
         if prefill_chunk is None:
             prefill_chunk = min(MAX_PREFILL_CHUNK, max_seq_len) if max_seq_len >= 256 else 64
         self.prefill_chunk = _integer(prefill_chunk, 1, MAX_PREFILL_CHUNK, "prefill_chunk")
+        self.short_prefill = (not self.use_nax and self.prefill_chunk > 16 and hasattr(ext, "reset_episode")
+                              if short_prefill is None else bool(short_prefill))
         self._buffers = {}
         for family, value in weights.buffers.items():
             if isinstance(value, np.ndarray):
@@ -549,6 +590,10 @@ class HFQ4Metal4Engine:
                 value = buf
             self._buffers[family] = value
         self._programs = {}
+        self._teardown_meta: dict[tuple[int, int], tuple[tuple[int, ...], int]] = {}
+        self._pool: dict[tuple[int, int], list[object]] = {}
+        self._closed = False
+        self._teardown_receipts: list[dict] = []
         self._lock = Lock()
 
     def build_wave50_coissue_plan(self, spec, tile, **kwargs):
@@ -561,7 +606,7 @@ class HFQ4Metal4Engine:
     def _compile(self, batch, length):
         kernels, buckets, slots = build_hf_q4_program_spec(
             self.config, max_batch=batch, max_seq_len=length, prefill_chunk=self.prefill_chunk,
-            use_nax=self.use_nax, bursts=hasattr(self.ext, "submit_burst"),
+            use_nax=self.use_nax, bursts=hasattr(self.ext, "submit_burst"), short_prefill=self.short_prefill,
             moe_dispatch=self.moe_dispatch, grouped_min_rows=self.grouped_min_rows)
         mutable = [s for s in next(iter(buckets.values()))["slots"] if s["storage"] != 0]
         wipe_slots = tuple(sorted(s["slot_id"] for s in mutable))
@@ -574,16 +619,34 @@ class HFQ4Metal4Engine:
                 bindings[slot] = ("owned", storage, None)
             else:
                 bindings[slot] = ("weight_buf", self._buffers[name], None)
+        scratch_layout, sk_plans = (), frozenset()
+        if self.config.model_type != "qwen3_moe":
+            size, regions = scratch_region_layout(self.config, batch, self.prefill_chunk, use_nax=self.use_nax)
+            scratch_layout = tuple(regions)
+            if size != next(s["nbytes"] for s in mutable if s["slot_id"] == slots["scratch"]):
+                raise RuntimeError("inconsistent scratch layout")
+            sk_offset = next(off for name, off, _, _ in regions if name == "nax_sk")
+            sk_plans = frozenset(
+                kind for (kind, _), plan in buckets.items()
+                if any(b["slot_id"] == slots["scratch"] and b["byte_offset"] == sk_offset
+                       and b["access"] == "write" for epoch in plan["epochs"]
+                       for op in epoch["ops"] for b in op["bindings"]))
         program = self.ext.compile_program(kernels, buckets, mode="direct_m4")
-        return program, bindings, slots, wipe_slots, wipe_bytes
+        return _ProgramSpec(program, bindings, slots, wipe_slots, wipe_bytes,
+                            frozenset(k for k, _ in buckets), sk_plans,
+                            _align(batch * length * self.config.kv_dim * 2), scratch_layout)
 
     def _program(self, max_batch, max_len):
         batch = self.max_batch if max_batch is None else _integer(max_batch, 1, self.max_batch, "max_batch")
         length = self.max_seq_len if max_len is None else _integer(max_len, 1, self.max_seq_len, "max_len")
         with self._lock:
+            if self._closed:
+                raise RuntimeError("engine is closed")
             key = (batch, length)
             if key not in self._programs:
-                self._programs[key] = self._compile(batch, length)
+                spec = self._compile(batch, length)
+                self._programs[key] = spec
+                self._teardown_meta[key] = (spec.wipe_slots, spec.wipe_bytes)
             return batch, length, self._programs[key]
 
     def pipeline_info(self, *, max_batch=None, max_len=None):
@@ -592,16 +655,68 @@ class HFQ4Metal4Engine:
         if inspect is None:
             return {}
         _, _, spec = self._program(max_batch, max_len)
-        return inspect(spec[0])
+        return inspect(spec.program)
 
     def open_episode(self, *, max_batch=None, max_len=None) -> HFQ4Episode:
-        return HFQ4Episode(self, *self._program(max_batch, max_len))
+        batch, length, spec = self._program(max_batch, max_len)
+        reuse = self.reuse_episode_slot and hasattr(self.ext, "reset_episode")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("engine is closed")
+            pool = self._pool.get((batch, length))
+            cap = pool.pop() if reuse and pool else None
+        return HFQ4Episode(self, batch, length, spec, pooled_episode_cap=cap, reuse_slot=reuse)
+
+    @property
+    def pooled_slot_count(self):
+        with self._lock:
+            return sum(map(len, self._pool.values()))
+
+    def _can_pool(self, key):
+        with self._lock:
+            return not self._closed and len(self._pool.get(key, ())) < self.pool_size
+
+    def _teardown(self, key, cap):
+        wipe_slots, wipe_bytes = self._teardown_meta[key]
+        receipt = self.ext.close_episode(cap)
+        _check_wipe(receipt, wipe_slots, wipe_bytes, detached=True)
+        self._teardown_receipts.append(receipt)
+
+    def _release_to_pool(self, key, cap):
+        with self._lock:
+            if self._closed or len(self._pool.get(key, ())) >= self.pool_size:
+                self._teardown(key, cap)
+            else:
+                self._pool.setdefault(key, []).append(cap)
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            pool, self._pool = self._pool, {}
+            error = None
+            for key, caps in pool.items():
+                for cap in caps:
+                    try:
+                        self._teardown(key, cap)
+                    except Exception as exc:
+                        error = exc
+            self._programs.clear()
+            self._buffers.clear()
+            if error is not None:
+                raise error
+            return self._teardown_receipts.copy()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 class HFQ4Episode:
     """One native lease. Each batch row owns a contiguous, rewindable KV prefix."""
 
-    def __init__(self, engine, batch, length, spec):
+    def __init__(self, engine, batch, length, spec, *, pooled_episode_cap=None, reuse_slot=False):
         self._engine = engine
         self._operation = Lock()
         self._burst = None
@@ -616,12 +731,21 @@ class HFQ4Episode:
                                  use_nax=getattr(engine, "use_nax", False))
         self._widths = tuple(width for width, _ in buckets)
         self._positions = [0] * batch
+        self._hwm_kv_pos = [0] * batch
+        self._hwm_rows = 0
+        self._used_plans: set[str] = set()
+        self._pool_key, self._reuse_slot = (batch, length), reuse_slot
         self.wipe_receipt = None
+        if not isinstance(spec, _ProgramSpec):
+            spec = _ProgramSpec(*spec)
+        self._plan_names, self._nax_sk_plans = spec.plans_keys, spec.nax_sk_plans
+        self._layer_stride, self._scratch_layout = spec.layer_stride, spec.scratch_layout
         program, bindings, self._slots, self._wipe_slots, self._wipe_bytes = spec
         # The runner sees one active lane. All per-row data lives in HFQ4Ctrl.
         self._rcb = struct.pack("<3Q10I8i8i128x", 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0,
                                 length, 0, *([-1] * 8), *([-2] * 8))
-        self._episode = self._ext.open_episode(program, bindings)
+        self._episode = (pooled_episode_cap if pooled_episode_cap is not None
+                         else self._ext.open_episode(program, bindings))
 
     def __enter__(self):
         self._live()
@@ -641,6 +765,55 @@ class HFQ4Episode:
             raise RuntimeError("episode is closed")
         return self._episode
 
+    def _track_submit(self, kind, ctrl):
+        self._used_plans.add(kind)
+        seq_len = int(ctrl.seq_len)
+        active_batch = int(ctrl.active_batch)
+        batch_idx = int(ctrl.batch_idx)
+        rows = max(seq_len, active_batch)
+        self._hwm_rows = max(self._hwm_rows, rows)
+        if seq_len > 1:
+            row = batch_idx
+            peak = max(int(p) for p in ctrl.pos[:rows]) + 1
+            self._hwm_kv_pos[row] = max(self._hwm_kv_pos[row], peak)
+        else:
+            for i in range(rows):
+                row = batch_idx + i
+                self._hwm_kv_pos[row] = max(self._hwm_kv_pos[row], int(ctrl.pos[i]) + 1)
+
+    def _hwm_wipe_ranges(self):
+        c = self._engine.config
+        head_stride = self.max_len * c.head_dim * 2
+        heads, layers = c.num_key_value_heads, c.num_hidden_layers
+        kv = []
+        if self.max_batch == 1 and self._layer_stride == heads * head_stride:
+            if self._hwm_kv_pos[0]:
+                kv.append((0, self._hwm_kv_pos[0] * c.head_dim * 2, head_stride, layers * heads))
+        else:
+            for layer in range(layers):
+                for row, pos in enumerate(self._hwm_kv_pos):
+                    if pos:
+                        offset = layer * self._layer_stride + row * heads * head_stride
+                        kv.append((offset, pos * c.head_dim * 2, head_stride, heads))
+        ranges = {self._slots[name]: kv for name in ("kv_k", "kv_v")}
+        # Start with all mutable slots. Replace only the slots with proven bounds.
+        expected = self._wipe_bytes - 2 * layers * self._layer_stride
+        expected += 2 * sum(size * count for _, size, _, count in kv)
+        if c.model_type != "qwen3_moe":
+            scratch = []
+            for name, offset, size, row_bytes in self._scratch_layout:
+                if row_bytes:
+                    used = min(size, (self._hwm_rows * row_bytes + 3) & ~3)
+                elif name == "nax_sk" and self._used_plans.isdisjoint(self._nax_sk_plans):
+                    used = 0
+                else:
+                    used = size
+                if used:
+                    scratch.append((offset, used))
+                expected -= size - used
+            ranges[self._slots["scratch"]] = scratch
+        return ranges, expected
+
     @_exclusive
     def close(self):
         if self._burst is not None:
@@ -648,15 +821,26 @@ class HFQ4Episode:
         if self._episode is not None:
             episode, self._episode = self._episode, None
             self._positions.clear()
-            self.wipe_receipt = self._ext.close_episode(episode)
-        r = self.wipe_receipt
-        if not (isinstance(r, dict) and r.get("wipe_verified") is True
-                and r.get("residency_detached") is True and r.get("quarantine_triggered") is False
-                and r.get("verify_zero_status") == 0 and r.get("allocation_count") == 0
-                and tuple(r.get("wiped_slots", ())) == self._wipe_slots
-                and r.get("wiped_bytes", -1) >= self._wipe_bytes):
+            if (self._reuse_slot and hasattr(self._ext, "reset_episode")
+                    and self._engine._can_pool(self._pool_key)):
+                try:
+                    ranges, minimum = self._hwm_wipe_ranges()
+                    receipt = self._ext.reset_episode(episode, ranges)
+                    _check_wipe(receipt, self._wipe_slots, minimum, detached=False)
+                except BaseException:
+                    try:
+                        self._ext.close_episode(episode)
+                    except BaseException:
+                        pass
+                    raise
+                self._engine._release_to_pool(self._pool_key, episode)
+            else:
+                receipt = self._ext.close_episode(episode)
+                _check_wipe(receipt, self._wipe_slots, self._wipe_bytes, detached=True)
+            self.wipe_receipt = receipt
+        if self.wipe_receipt is None:
             raise RuntimeError("Metal episode wipe verification failed")
-        return r
+        return self.wipe_receipt
 
     @_exclusive
     def reset_batch_pos(self, batch_idx=0, pos=0):
@@ -681,11 +865,16 @@ class HFQ4Episode:
                 return "_grouped"
         return ""
 
-    def _submit(self, kind, ctrl):
+    def _submit_locked(self, kind, ctrl):
         ep = self._live()
-        kind += self._dispatch(ctrl.seq_len if kind.startswith("prefill") else ctrl.active_batch)
+        kind += self._dispatch(int(ctrl.seq_len) if kind.startswith("prefill") else int(ctrl.active_batch))
+        self._track_submit(kind, ctrl)
         self._ext.write_slot_range(ep, self._slots["ctrl"], 0, ctrl.pack(self._chunk))
         self._ext.submit(ep, 1, self._rcb, sync=True, plan_kind=kind)
+
+    @_exclusive
+    def _submit(self, kind, ctrl):
+        return self._submit_locked(kind, ctrl)
 
     def _read(self, rows, capture, started):
         ep = self._live()
@@ -720,7 +909,12 @@ class HFQ4Episode:
             ctrl = HFQ4Ctrl(tokens=chunk, pos=tuple(range(pos, end)), batch_size=1, active_batch=1,
                             batch_idx=row, start_pos=pos, seq_len=len(chunk), max_len=self.max_len,
                             flags=final_flags if final else FLAG_SKIP_HEAD, valid_vocab=valid)
-            self._submit(f"prefill_c{self._chunk}", ctrl)
+            kind = f"prefill_c{self._chunk}"
+            for width in (16, 32):
+                if len(chunk) <= width and f"prefill_c{width}" in self._plan_names:
+                    kind = f"prefill_c{width}"
+                    break
+            self._submit_locked(kind, ctrl)
             self._positions[row] = pos = end
         if cancel_event is not None and cancel_event.is_set():
             return None
@@ -753,7 +947,7 @@ class HFQ4Episode:
         ctrl = HFQ4Ctrl(tokens=values, pos=pos, batch_size=width, active_batch=rows,
                         batch_idx=0, start_pos=0, seq_len=1, max_len=self.max_len,
                         flags=FLAG_CAPTURE_LOGITS if capture_logits else 0)
-        self._submit(f"decode_b{width}", ctrl)
+        self._submit_locked(f"decode_b{width}", ctrl)
         self._positions[:rows] = [p + 1 for p in pos]
         return self._read(rows, capture_logits, started)
 
@@ -794,6 +988,10 @@ class HFQ4Episode:
 if self._engine.config.model_type == "qwen3_moe" else "gather"
         if mode == "grouped_indirect" and self._engine.moe_dispatch == "auto":
             plan_kind += "_grouped"
+        self._used_plans.update((plan_kind, "burst_init", "burst_advance"))
+        self._hwm_rows = max(self._hwm_rows, rows)
+        for row, pos in enumerate(positions):
+            self._hwm_kv_pos[row] = max(self._hwm_kv_pos[row], min(self.max_len, pos + k))
         receipt = self._ext.submit_burst(ep, 1, bytes(rcb), k, inputs, plan_kind,
                                          "burst_init", "burst_advance", profile=profile)
         self._burst = BurstTicket(receipt["ticket_id"], positions, k, valid, receipt["cpu_encode_us"]/1000)

@@ -1,15 +1,18 @@
 """Native affine Q4 weight layout, direct dispatch plans and Metal source."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import math
 import os
 import struct
 
+from selkie.lower.batch_regime_solver import BatchRegimeSolver, RegimeQuery, apple10_m5u_caps
+
 FLAG_CAPTURE_LOGITS = 1
 FLAG_SKIP_HEAD = 2
 MAX_PREFILL_CHUNK = 1024
+MAX_METAL4_MODEL_LEN = 32768
 DECODE_BUCKETS = ((1, 32), (4, 8), (16, 4), (32, 4), (64, 4))
 DENSE_NAX_BUCKETS = ((1, 32), (2, 8), (4, 8), (16, 8), (32, 4), (64, 4))
 MAX_BATCH = DECODE_BUCKETS[-1][0]
@@ -25,10 +28,13 @@ def burst_flash_splits(positions, k, capacity):
 
 
 def is_aligned_dense_nax(config, use_nax) -> bool:
-    """Whether dense decode uses the measured Apple10 width-32 / SK4 schedule."""
-    return (bool(use_nax) and config is not None and config.model_type == "qwen3"
-            and config.hidden_size % 1024 == 0 and config.hidden_size <= 4096
-            and config.hidden_size % 64 == config.q_dim % 256 == config.intermediate_size % 256 == 0)
+    """Whether dense Q4 decode satisfies Apple10 capability & SK4 alignment predicates."""
+    if not (bool(use_nax) and config is not None and config.num_experts == 0):
+        return False
+    return (config.hidden_size % 256 == 0
+            and config.q_dim % 256 == 0
+            and config.kv_dim % 64 == 0
+            and config.intermediate_size % 256 == 0)
 
 
 def decode_buckets(batch, *, config=None, use_nax=False):
@@ -395,7 +401,7 @@ _NORM = """
 _ROW_NORM = """
     threadgroup float sums[8];
     static_assert(sizeof(sums) <= 16384);
-    ushort4 saved[H/1024];
+    ushort4 saved[(H + 1023) / 1024];
     float sum = 0;
     #pragma unroll
     for (uint i = tid; i < H/4; i += 256) {
@@ -817,6 +823,21 @@ _MERGE_WIDE = """
         y[qi*WIDTH_KV+lane] = pack_attn(sum / weights[COUNT]);
     }
 """
+_MERGE_8 = """
+    // Specialized zero-barrier single-SIMD-group merge for 8-split D=128 GQA decode.
+    static_assert(COUNT == 8 && WIDTH_KV == 32 && V == 1);
+    float2 state = lane < 8u ? stats[lane] : float2(-INFINITY, 0.0f);
+    float peak = simd_max(state.x);
+    float weight = state.y == 0.0f ? 0.0f : fast::exp(state.x - peak);
+    float total = simd_sum(weight * state.y);
+    AttnF num = AttnF(0);
+    #pragma unroll
+    for (uint s = 0; s < 8u; ++s) {
+        float w = simd_shuffle(weight, ushort(s));
+        num = fma(parts[s * 32u + lane], AttnF(w), num);
+    }
+    y[qi * 32u + lane] = pack_attn(num / total);
+"""
 _FINISH = """
     for (uint i = 0; i < V; ++i) {
         uint d = lane+32*i;
@@ -992,7 +1013,7 @@ _SIMD_TILE = """
     using Input = simdgroup_matrix<half, 8, 8>;
     using Mat = simdgroup_matrix<float, 8, 8>;
     constexpr uint THREADS = M == 16 ? 128 : 256;
-    constexpr uint COLS = M == 16 ? 2 : 4;
+    constexpr uint COLS = M <= 32 ? 2 : 4;
     constexpr uint BK = 32, WORDS = 256/THREADS;
     threadgroup float4 tile[(M+64)*BK*2/8];
     threadgroup float *t = reinterpret_cast<threadgroup float *>(tile);
@@ -1049,8 +1070,8 @@ _SIMD_TILE = """
                     uint block = sg + w*(THREADS/32);
                     auto dst = reinterpret_cast<threadgroup half4 *>(ws) + block*64 + word*16 + col*2;
                     float4 lo = fma(nibbles(q),s,b), hi = fma(nibbles(q>>16),s,b);
-                    dst[0] = half4(M == 16 ? lo : unpack4(pack4_bf16(lo)));
-                    dst[1] = half4(M == 16 ? hi : unpack4(pack4_bf16(hi)));
+                    dst[0] = half4(@RAW_WEIGHT ? lo : unpack4(pack4_bf16(lo)));
+                    dst[1] = half4(@RAW_WEIGHT ? hi : unpack4(pack4_bf16(hi)));
                 }
                 // Publishing this half also retires reads of the other half.
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1089,7 +1110,7 @@ _SIMD_WRITE = """
         }
 """
 _SIMD_HEAD = """
-        for (uint r=sg; r<live; r+=4) {
+        for (uint r=sg; r<live; r+=(THREADS/32)) {
             if (!active_row(c,row+r)) continue;
             float a=t[r*64+lane], b=t[r*64+lane+32];
             if (c.flags & 1u) {
@@ -1105,7 +1126,7 @@ _SIMD_HEAD = """
 """
 
 
-def _simd_projection(kind, k, n, tile, fused_residual, sk):
+def _simd_projection(kind, k, n, tile, fused_residual, sk, *, prefill=False):
     gate = kind == "gate_up" and sk == 1
     prefix = f"    constexpr uint K = {k}, N = {n}, M = {tile}, SK = {sk}, PLANES = {2 if gate else 1};\n"
     saved = "ushort4 saved[M*16/THREADS];" if gate else ""
@@ -1124,7 +1145,9 @@ def _simd_projection(kind, k, n, tile, fused_residual, sk):
         value = "v" if fused_residual else "unpack4(pack4_bf16(v))"
         store = f"y[dst] = pack4_bf16(unpack4(y[dst]) + {value});"
     output = _SIMD_HEAD if kind == "lm_head" else _SIMD_WRITE.replace("@STORE", store)
-    return prefix + _SIMD_TILE.replace("@SAVED", saved).replace("@OUTPUT", output)
+    # Preserve the wide prefill BF16 rounding fence even on short prompts.
+    raw = "false" if prefill and tile == 16 else "M == 16"
+    return prefix + _SIMD_TILE.replace("@SAVED", saved).replace("@OUTPUT", output).replace("@RAW_WEIGHT", raw)
 
 _RESIDUAL = "y[dst] = f32_to_bf16(bf16_to_f32(y[dst]) + bf16_to_f32(f32_to_bf16(v)));"
 
@@ -1234,9 +1257,9 @@ _Q4_DOT_M4 = """        float4 sx[TILE] = {};
             for (uint o = 0; o < OUT; ++o)
                 acc[o][r] += fma(scale[o],qx[o][r],bias[o]*sum);
         }"""
-# Fast exact-TILE half4 dot for aligned M=4 Q4 decode with float4 sx
-# (exact affine cancellation) and zero cross-row state coupling.
-# Keeps the hot half4 K-loop 100% register-tight (zero spill).
+# Fast exact-TILE M=4 Q4 decode with register-tight 16-bit half4 nibble storage
+# (exact for integers 0..15) and branchless FP32 dot + float4 sx (immune to FP16
+# 65504 overflow up to 3.4e38, exact affine cancellation, zero cross-row coupling).
 _Q4_DOT_M4_H4 = """        if (live == TILE) {
             float4 sx[TILE] = {};
             float qx[OUT][TILE] = {};
@@ -1252,11 +1275,11 @@ _Q4_DOT_M4_H4 = """        if (live == TILE) {
                 #pragma unroll
                 for (uint r = 0; r < TILE; ++r) {
                     uint a = (row+r)*(K/4) + k/4 + j*2;
-                    half4 x0 = half4(unpack4(x[a])), x1 = half4(unpack4(x[a+1]));
-                    sx[r] += float4(x0) + float4(x1);
+                    float4 fx0 = unpack4(x[a]), fx1 = unpack4(x[a+1]);
+                    sx[r] += fx0 + fx1;
                     #pragma unroll
                     for (uint o = 0; o < OUT; ++o)
-                        qx[o][r] += float(dot(x0, lo[o])) + float(dot(x1, hi[o]));
+                        qx[o][r] += dot(fx0, float4(lo[o])) + dot(fx1, float4(hi[o]));
                 }
             }
             #pragma unroll
@@ -1268,8 +1291,8 @@ _Q4_DOT_M4_H4 = """        if (live == TILE) {
             }
         } else {
 """ + _Q4_DOT_M4 + "\n        }"
-# Exact-TILE bfloat4-unpacked / float4-dot M=2 fast path (float4 sx preserves
-# exact affine cancellation; zero FP16 overflow/underflow risk).
+# Exact-TILE bfloat4-unpacked / float4-dot M=2/M=4 fast path (float4 sx preserves
+# exact affine cancellation; 3.4e38 range — 100% immune to FP16 overflow).
 _Q4_DOT_M2_BF4 = """        if (live == TILE) {
             float4 sx[TILE] = {};
             float qx[OUT][TILE] = {};
@@ -1301,6 +1324,7 @@ _Q4_DOT_M2_BF4 = """        if (live == TILE) {
             }
         } else {
 """ + _Q4_DOT_M4 + "\n        }"
+_Q4_DOT_M4_BF4 = _Q4_DOT_M2_BF4
 _TAIL_PACKET = """
             #pragma unroll
             for (uint j = 0; j < 4; ++j)
@@ -1428,38 +1452,98 @@ def _panel_width(kind, tile, k, n, use_nax=False, quantized=True):
     return 4
 
 
-def select_decode_contraction(kind, rows, k, n, *, use_nax=False, quantized=True,
-                              dense_nax=False, model_type="qwen3"):
-    """Select continuous live-row contraction mode for decode projections.
+@lru_cache(maxsize=4)
+def _metal4_regime_solver(use_nax: bool) -> BatchRegimeSolver:
+    """Build Metal 4 Apple10 BatchRegimeSolver from frozen A0 apple10_m5u_caps()."""
+    base = apple10_m5u_caps()
+    vec_h4, vec_f32, mat, direct, grouped, attn = base.kernels
+    kernels = [
+        # Fast M=4 SIMT (not FP16-overflow-safe in A0; solver skips when overflow_sensitive=True).
+        replace(vec_h4, op_kinds=("dense_proj",), n_align=8, k_align=64, bn_choices=(8, 16)),
+        # Overflow-safe SIMT (M=1,2,4,8; overflow_sensitive down_proj routes here -> bf4/f32).
+        replace(vec_f32, op_kinds=("dense_proj",), n_align=4, k_align=64, bn_choices=(8, 16)),
+        # lm_head SIMT: exact M=1,2; M=4/8 carries 2x argmax panel & R=4 register cost vs NAX W32.
+        replace(vec_f32, symbol="hf_lm_head_simt", op_kinds=("lm_head",), n_align=1, k_align=64,
+                bm_choices=(1, 2), bn_choices=(16,)),
+        replace(vec_f32, symbol="hf_lm_head_simt_m4", op_kinds=("lm_head",), n_align=1, k_align=64,
+                bm_choices=(4, 8), bn_choices=(16,), priority_bias_us=20.0),
+    ]
+    if use_nax:
+        # Apple10 NAX matmul2d uses bfloat inputs -> float accumulators (FP16-overflow-safe).
+        kernels.append(replace(
+            mat, symbol="hf_simd_nax", op_kinds=("dense_proj",),
+            bm_choices=(16, 32, 64), bn_choices=(32, 64), n_align=64, k_align=64,
+            overflow_safe_fp16=True,
+        ))
+        kernels.append(replace(
+            mat, symbol="hf_lm_head_nax", op_kinds=("lm_head",),
+            bm_choices=(16, 32, 64), bn_choices=(32, 64), split_k_choices=(1,),
+            n_align=64, k_align=64, overflow_safe_fp16=True,
+        ))
+    else:
+        # _SIMD_TILE narrows activations to half4, so it is NOT FP16-overflow-safe.
+        kernels.append(replace(
+            mat, symbol="hf_simd_tile", op_kinds=("dense_proj", "lm_head"),
+            bm_choices=(16,), bn_choices=(64,), bk_choices=(64,), n_align=64, k_align=64,
+            overflow_safe_fp16=False,
+        ))
+    kernels.extend((direct, grouped, attn))
+    return BatchRegimeSolver(replace(base, kernels=tuple(kernels)))
 
-    On Apple10 cold-DRAM decode (Wave 66B M5 Ultra probe receipts):
-    - B=1: SIMT M1 (zero SK, zero NAX dequant overhead).
-    - B=2 (aligned dense): SIMT M2 R2 BF4 (exact M=2 tile, 0% wasted rows, 0 SK, -1.6 ms vs M4).
-    - B=4 (aligned dense body, K%32==0): SIMT M4 R2 H4 overflow-guarded (0% wasted M-tile,
-      0 SK, -71 barriers vs NAX M16 SK4, -1.11 ms on 36L body GEMMs).
-    - B=4 (lm_head): NAX M16 W32 SG4 SK1 (0.478 ms vs 0.505 ms W64).
-    - B>=5 (or unaligned/MoE): NAX M16 W32 SK4 (<=16 dense), M32 W64 SK4/2, M64 W64 SK4/2.
-    """
-    live_rows = max(1, int(rows))
-    buckets = DENSE_NAX_BUCKETS if dense_nax else DECODE_BUCKETS
-    bucket_rows = next((w for w, _ in buckets if live_rows <= w), buckets[-1][0])
-    if dense_nax and kind != "lm_head" and quantized and k % 32 == 0 and bucket_rows == 2:
-        return dict(engine="simt", tile=2, width=8, simdgroups=4, split_k=1,
-                    dot_mode="bf4", live_m_util=live_rows / 2.0)
-    if dense_nax and kind != "lm_head" and quantized and k % 32 == 0 and bucket_rows == 4:
-        return dict(engine="simt", tile=4, width=8, simdgroups=4, split_k=1,
-                    dot_mode="h4", live_m_util=live_rows / 4.0)
-    if dense_nax and kind == "lm_head" and bucket_rows == 4 and k % 64 == n % 64 == 0:
-        return dict(engine="nax", tile=16, width=32, simdgroups=4, split_k=1,
-                    dot_mode="nax", live_m_util=live_rows / 16.0)
-    if (use_nax and model_type == "qwen3_moe" and kind in ("qkv", "o_proj")
-            and quantized and k % 32 == 0 and bucket_rows == 4):
-        return dict(engine="simt", tile=4, width=8, simdgroups=4, split_k=1,
-                    dot_mode="h4", live_m_util=live_rows / 4.0)
+
+@lru_cache(maxsize=512)
+def _solve_decode_bucket(kind: str, bucket_rows: int, k: int, n: int,
+                         use_nax: bool, quantized: bool, dense_nax: bool):
+    """Cached BatchRegimeSolver query + realizable Metal 4 contraction geometry."""
+    head = (kind == "lm_head")
+    overflow_sensitive = (kind == "down_proj")
+
+    if k % 64 == 0 and (head or n % 4 == 0):
+        op = "lm_head" if head else "dense_proj"
+        n_dims = (n, n) if kind == "gate_up" else (n,)
+        quant = "q4_g64" if quantized else "bf16"
+        query = RegimeQuery(op, bucket_rows, n_dims, k, quant,
+                            overflow_sensitive=overflow_sensitive)
+        run = _metal4_regime_solver(use_nax).solve(query).runs[0]
+
+        if bucket_rows == 1:
+            panel = _panel_width(kind, 1, k, n, use_nax, quantized)
+            return ("simt", 1, panel, 4, 1, "f32")
+        if bucket_rows == 2:
+            if not head and quantized and n % 8 == 0:
+                return ("simt", 2, 8, 4, 1, "bf4")
+            panel = _panel_width(kind, 2, k, n, use_nax, quantized)
+            return ("simt", 2, panel, 4, 1, "f32")
+        if bucket_rows == 4:
+            if not head and quantized and run.engine_family == "simt_vec" and n % 8 == 0:
+                if use_nax:
+                    dot_mode = "h4" if run.symbol == "hf_gemv_m4_h4" else "bf4"
+                    # Single-plane projections (qkv/o_proj/down_proj) use R=4 (width=16, OUT=4,
+                    # matching fused gate_up's register footprint) to halve L2/SLC activation
+                    # rereads when N/16 >= 128 TGs AND either activation rows exceed L1 (K>=16384)
+                    # or wave occupancy on Apple10 cores is non-regressing (avoids tail-wave waste).
+                    width = 8
+                    if kind != "gate_up" and n % 16 == 0 and n >= 2048:
+                        cores = apple10_m5u_caps().cores
+                        g16, g8 = n // 16, n // 8
+                        eta16 = g16 / (math.ceil(g16 / cores) * cores)
+                        eta8 = g8 / (math.ceil(g8 / cores) * cores)
+                        if k >= 16384 or eta16 >= eta8:
+                            width = 16
+                else:
+                    dot_mode = "f32"
+                    width = 8
+                return ("simt", 4, width, 4, 1, dot_mode)
+            if head and use_nax and run.engine_family == "simd_mat" and n % 64 == 0:
+                return ("nax", 16, 32, 4, 1, "nax")
+            if head or not use_nax:
+                panel = _panel_width(kind, 4, k, n, False, quantized)
+                return ("simt", 4, panel, 4, 1, "f32")
+
     panel = _panel_width(kind, bucket_rows, k, n, use_nax, quantized)
     if use_nax and panel in (32, 64) and k % 64 == n % 64 == 0:
         if dense_nax and bucket_rows <= 16:
-            w, m, sg = (64, 16, 8) if kind == "lm_head" else (32, 16, 4)
+            w, m, sg = (64, 16, 8) if head else (32, 16, 4)
         elif dense_nax:
             w, m = 64, (32 if bucket_rows == 32 else 64)
             sg = _nax_simdgroups(m, w)
@@ -1467,15 +1551,36 @@ def select_decode_contraction(kind, rows, k, n, *, use_nax=False, quantized=True
             m = max(16, bucket_rows)
             w, sg = 64, _nax_simdgroups(m, 64)
         sk = 1
-        if kind != "lm_head" and k % 256 == 0:
+        if not head and k % 256 == 0:
             sk = 4 if (dense_nax and kind == "gate_up" and bucket_rows <= 16) else (2 if kind == "gate_up" else 4)
-        return dict(engine="nax", tile=m, width=w, simdgroups=sg, split_k=sk,
-                    dot_mode="nax", live_m_util=min(1.0, live_rows / m))
+        return ("nax", m, w, sg, sk, "nax")
     tile = min(bucket_rows, 16)
     simd = (not use_nax) and panel == 64
-    sk = 2 if (simd and kind == "gate_up" and k % 256 == 0) else (4 if (simd and kind != "lm_head" and k % 256 == 0) else 1)
-    return dict(engine="simd" if simd else "simt", tile=tile, width=panel,
-                simdgroups=4, split_k=sk, dot_mode="f32", live_m_util=min(1.0, live_rows / tile))
+    sk = 2 if (simd and kind == "gate_up" and k % 256 == 0) else (4 if (simd and not head and k % 256 == 0) else 1)
+    return ("simd" if simd else "simt", tile, panel, 4, sk, "f32")
+
+
+def select_decode_contraction(kind, rows, k, n, *, use_nax=False, quantized=True,
+                              dense_nax=False, model_type=None):
+    """Select continuous live-row contraction mode via BatchRegimeSolver(apple10_m5u_caps()).
+
+    Uses only alignment & capability predicates (zero model-name or width-cap gates):
+    - B=1: SIMT M1 (zero SK, zero NAX staging).
+    - B=2 (quantized, K%64==0, N%8==0): SIMT M2 R2 BF4 (0% wasted rows, overflow-immune).
+    - B=4 (dense body, quantized, K%64==0, N%8==0): BatchRegimeSolver routes overflow_sensitive
+      down_proj to overflow-immune SIMT M4 R2 BF4 and other projections to overflow-guarded
+      SIMT M4 R2 H4 (0% wasted M-tile, 0 SK, zero model-name gate).
+    - B=4 (lm_head): BatchRegimeSolver prices NAX M16 W32 SG4 SK1 (when K%64==N%64==0) vs SIMT M4.
+    - B>=16 (aligned K%64==N%64==0): NAX M16 W32 SK4 (dense_nax <=16), M32/M64 W64 SK4/2.
+    """
+    del model_type  # Dispatch depends solely on capability & alignment predicates, never model_type.
+    live_rows = max(1, int(rows))
+    buckets = DENSE_NAX_BUCKETS if dense_nax else DECODE_BUCKETS
+    bucket_rows = next((w for w, _ in buckets if live_rows <= w), buckets[-1][0])
+    engine, tile, width, simdgroups, split_k, dot_mode = _solve_decode_bucket(
+        kind, bucket_rows, int(k), int(n), bool(use_nax), bool(quantized), bool(dense_nax))
+    return dict(engine=engine, tile=tile, width=width, simdgroups=simdgroups,
+                split_k=split_k, dot_mode=dot_mode, live_m_util=min(1.0, live_rows / tile))
 
 
 def compute_dependency_barriers(epochs, slots, *, region_sizes=None, indirect_slot_ids=(),
@@ -1586,6 +1691,58 @@ def compute_dependency_barriers(epochs, slots, *, region_sizes=None, indirect_sl
     return codes, stats
 
 
+def _fuse_gate(tile, split_k, dense, nax, simd, dot_mode):
+    return split_k == 1 and (tile == 1 or dense or nax or simd or dot_mode in ("h4", "bf4"))
+
+
+def scratch_region_layout(config, max_batch, prefill_chunk, *, use_nax=False):
+    """Return the scratch capacity and ordered (name, offset, size, bytes/row) regions."""
+    c, batch = config, max_batch
+    rows = max(batch, prefill_chunk)
+    dense = is_aligned_dense_nax(c, use_nax)
+    decodes = decode_buckets(batch, config=c, use_nax=use_nax)
+    moe = c.model_type == "qwen3_moe"
+    projections = [("qkv", c.hidden_size, c.q_dim + 2*c.kv_dim),
+                   ("o_proj", c.q_dim, c.hidden_size)]
+    if not moe:
+        projections.extend((("gate_up", c.hidden_size, c.intermediate_size),
+                            ("down_proj", c.intermediate_size, c.hidden_size)))
+    # Unaligned prefill uses two unfused gate planes. Decode reductions
+    # share this final region, including SIMD split-K on non-NAX devices.
+    sk = 0
+    if not moe and (c.hidden_size % 64 or c.intermediate_size % 64):
+        sk = 2 * prefill_chunk * c.intermediate_size * 4
+    candidates = 0
+    for width, _ in decodes:
+        live = min(batch, width)
+        panel = select_decode_contraction("lm_head", width, c.hidden_size, c.vocab_size,
+                                          use_nax=use_nax, quantized=c.lm_head_quantized,
+                                          dense_nax=dense)["width"]
+        candidates = max(candidates, live * ((c.vocab_size+panel-1)//panel) * 8)
+        for kind, k, n in projections:
+            pol = select_decode_contraction(kind, width, k, n, use_nax=use_nax, dense_nax=dense)
+            parts = pol["split_k"]
+            if kind == "gate_up" and not _fuse_gate(pol["tile"], parts, dense, pol["engine"] == "nax",
+                                                    pol["engine"] == "simd", pol["dot_mode"]):
+                parts *= 2
+            if parts > 1:
+                sk = max(sk, parts * live * n * 4)
+    partial = (max(min(batch, width)*splits for width, splits in decodes)
+               * c.num_attention_heads*(c.head_dim+2)*4)
+    regions = []
+    offset = 0
+    for name, cols in (("hidden", c.hidden_size), ("normalized", c.hidden_size),
+                       ("qkv", c.q_dim + 2*c.kv_dim), ("query", c.q_dim), ("attention", c.q_dim),
+                       ("mlp", 0 if moe else c.intermediate_size)):
+        size = _align(rows * cols * 2)
+        regions.append((name, offset, size, cols * 2))
+        offset += size
+    for name, size in (("partial", partial), ("candidates", candidates), ("nax_sk", sk)):
+        regions.append((name, offset, _align(size), 0))
+        offset += _align(size)
+    return offset, regions
+
+
 class _Program:
     """Use the same argument list for shader declarations and native bindings."""
 
@@ -1594,8 +1751,9 @@ class _Program:
     nax_projection = staticmethod(_nax_projection)
 
     def __init__(self, c, batch, capacity, chunk, use_nax=False, *, bursts=False, moe_dispatch="auto",
-                 grouped_min_rows=None):
+                 grouped_min_rows=None, short_prefill: bool = False):
         self.use_nax = use_nax
+        self.short_prefill = short_prefill and not use_nax
         self.dense_nax = is_aligned_dense_nax(c, use_nax)
         self.bursts, self.moe_dispatch = bursts, moe_dispatch
         self.grouped_min_rows = grouped_min_rows
@@ -1621,38 +1779,17 @@ class _Program:
         if c.model_type == "qwen3_moe":
             from .hf_q4_moe_kernels import allocate_routes
             allocate_routes(self, rows)
-        panels = [select_decode_contraction(
-            "lm_head", width, c.hidden_size, c.vocab_size,
-            use_nax=self.use_nax, quantized=c.lm_head_quantized,
-            dense_nax=self.dense_nax, model_type=c.model_type)["width"]
-            for width, _ in self.decodes()]
-        scratch = {
-            "hidden": rows*c.hidden_size*2,
-            "normalized": rows*c.hidden_size*2,
-            "qkv": rows*(c.q_dim+2*c.kv_dim)*2,
-            "query": rows*c.q_dim*2,
-            "attention": rows*c.q_dim*2,
-            "mlp": 0 if c.model_type == "qwen3_moe" else rows*c.intermediate_size*2,
-            "partial": max(min(batch, width)*splits for width, splits in self.decodes())
-                       * c.num_attention_heads*(c.head_dim+2)*4,
-            "candidates": max(min(batch, width)*((c.vocab_size+p-1)//p)
-                              for (width, _), p in zip(self.decodes(), panels))*8,
-            # Last region grows to fit the largest dispatched reduction.
-            "nax_sk": 0,
-        }
-        self.slot("scratch", 2, sum(map(_align, scratch.values())))
+        total, regions = scratch_region_layout(c, batch, chunk, use_nax=use_nax)
+        self.slot("scratch", 2, total)
         if bursts:
             for key, abi in (("seed", BURST_SEED), ("state", BURST_STATE), ("result", BURST_RESULT)):
                 self.slot("burst_"+key, 2 if key == "state" else 4, abi.size*batch)
             self.slot("burst_stops", 4, MAX_STOPS*4)
         self.region_sizes = {}
-        offset = 0
-        for name, size in scratch.items():
-            aligned = _align(size)
+        for name, offset, aligned, _ in regions:
             self.locations[name] = (self.ids["scratch"], offset)
             if aligned > 0:
                 self.region_sizes[(self.ids["scratch"], offset)] = aligned
-            offset += aligned
 
     def slot(self, name, storage, size):
         sid = len(self.slots)
@@ -1750,14 +1887,17 @@ kernel void {name}(
             simd = not self.use_nax and panel == 64
             if wide:
                 panel = 64
-                tile = 128 if nax and self.rows >= 128 else 64
+                if nax:
+                    tile = 128 if self.rows >= 128 else 64
+                else:
+                    tile = 16 if self.rows <= 16 else (32 if self.rows <= 32 else 64)
             elif nax:
                 tile = max(16, tile)
             else:
                 tile = min(tile, 16)
             split_k = 1
         groups = 1 if head and self.prefill else (self.rows + tile - 1)//tile
-        fuse_gate = gate and split_k == 1 and (tile == 1 or dense_decode or nax or simd or dot_mode in ("h4", "bf4"))
+        fuse_gate = gate and _fuse_gate(tile, split_k, dense_decode, nax, simd, dot_mode)
         planes = 2 if gate and not fuse_gate else 1
         reduce = split_k > 1 or planes == 2
         if nax:
@@ -1766,7 +1906,7 @@ kernel void {name}(
             packets = sg*32//panel
             packet = f"uint{8//packets}"
         else:
-            sg = 8 if wide else 4
+            sg = 4 if simd and tile == 16 else (8 if wide else 4)
             packet = "uint" if simd or k % 32 else "uint4"
         args = [("x", "ushort4", src)] + self.matrix(key, quantized, packet)
         if head:
@@ -1778,21 +1918,30 @@ kernel void {name}(
         prefix = f"hf_{kind}_"
         if nax and panel == 32 and (dense_decode or head):
             name = prefix + f"w32_sk{split_k}_nax"
+        elif wide and nax:
+            name = prefix + "wide_nax"
+        elif wide and (tile == 64 or (self.rows < 16 and not self.short_prefill)):
+            # Keep the legacy wide name for custom sub-16 chunk capacities.
+            name = prefix + "wide_simd"
+        elif simd:
+            name = prefix + f"m{tile}_simd"
+            # Decode may bind a split-K output and uses a different weight rounding fence.
+            if not head and not self.prefill and (self.short_prefill or self.chunk == 16):
+                name += "_decode"
         elif not nax and not simd and dot_mode in ("h4", "bf4"):
             name = prefix + f"m{tile}_{dot_mode}"
         else:
-            name = prefix + ("wide_nax" if wide and nax else "wide_simd" if wide else "m16_simd" if simd
-                             else f"m{tile}_nax" if nax and tile > 16
+            name = prefix + (f"m{tile}_nax" if nax and tile > 16
                              else f"sk{split_k}_nax" if split_k > 1 else "nax" if nax else f"m{tile}")
         body = ""
         if name not in self.kernels:
-            fused_residual = self.row_norm and self.c.model_type != "qwen3_moe"
+            # Decouple row_norm from residual precision: always preserve the BF16 projection
+            # fence before residual addition so prefill and decode match bit-for-bit.
             if simd:
-                body = _simd_projection(kind, k, n, tile, fused_residual, split_k)
+                body = _simd_projection(kind, k, n, tile, False, split_k, prefill=self.prefill)
             elif nax:
                 body = _nax_projection(kind, k, n, quantized, split_k,
-                                       rows=tile, width=panel,
-                                       fused_residual=fused_residual and self.prefill)
+                                       rows=tile, width=panel, fused_residual=False)
             else:
                 body = _projection(kind, k, n, tile, quantized, panel//4,
                                    fuse_gate=fuse_gate, dot_mode=dot_mode)
@@ -1805,8 +1954,8 @@ kernel void {name}(
             sid, offset = self.locations["nax_sk"]
             stride = 4*(self.chunk if self.prefill else min(self.rows, self.batch))
             end = offset + planes*split_k*stride*n
-            self.slots[sid]["nbytes"] = max(self.slots[sid]["nbytes"], _align(end))
-            self.region_sizes[(sid, offset)] = max(self.region_sizes.get((sid, offset), 0), _align(end - offset))
+            if end > self.slots[sid]["nbytes"]:
+                raise ValueError("projection exceeds scratch reduction region")
             rname = prefix + f"sk{split_k}_red"
             read = [("sk_in", "float4", "nax_sk")]
             if self.row_norm and kind in ("o_proj", "down_proj"):
@@ -1871,7 +2020,8 @@ kernel void {name}(
                   constants + body, row=f"tg.y*{tile}")
         if not self.prefill:
             wide = splits == 32 and c.head_dim == 128
-            reduce = _MERGE_WIDE if wide else _REDUCE_ATTN + _FINISH
+            merge8 = splits == 8 and c.head_dim == 128
+            reduce = _MERGE_WIDE if wide else (_MERGE_8 if merge8 else _REDUCE_ATTN + _FINISH)
             self.emit(f"hf_gqa_merge_{splits}", (heads, self.rows, 1), 128 if wide else 32,
                       [("partial", "float2", "partial"), output], constants + _MERGE + reduce)
         self.project("o_proj", attn+"o_proj", "attention", "hidden", c.q_dim, c.hidden_size, norm=after)
@@ -1893,15 +2043,22 @@ kernel void {name}(
         self.dispatch = dispatch
         self.rows, self.prefill, self.tile = rows, prefill, 16 if prefill else rows
         c = self.c
-        aligned = c.hidden_size % 1024 == 0 and c.hidden_size <= 4096
-        # Dense rows<=4 use zero-SK SIMT M2/M4 body projections (no sk_red to fuse row_norm into).
-        nax_dec = self.use_nax and not prefill and c.hidden_size % 64 == 0 and (
-            rows > 4 if c.model_type == "qwen3" and aligned else rows >= 4
-        )
-        self.row_norm = (
-            (prefill and aligned and c.q_dim % 64 == c.intermediate_size % 64 == 0)
-            or (nax_dec and aligned and c.q_dim % 256 == c.intermediate_size % 256 == 0)
-        )
+        # _ROW_NORM uses saved[(H + 1023) / 1024] (up to 16 ushort4 regs for H <= 16384);
+        # embed_quantized needs H % 64 == 0 for group-64 scale/bias indexing.
+        row_norm_cap = (c.hidden_size >= 1024 and c.hidden_size <= 16384
+                        and c.hidden_size % 64 == 0)
+        if prefill:
+            self.row_norm = (row_norm_cap
+                             and c.q_dim % 64 == 0 and c.intermediate_size % 64 == 0)
+        else:
+            o_pol = select_decode_contraction(
+                "o_proj", rows, c.q_dim, c.hidden_size,
+                use_nax=self.use_nax, quantized=True, dense_nax=self.dense_nax)
+            down_has_sk = (c.num_experts > 0) or (select_decode_contraction(
+                "down_proj", rows, c.intermediate_size, c.hidden_size,
+                use_nax=self.use_nax, quantized=True, dense_nax=self.dense_nax)["split_k"] > 1)
+            self.row_norm = (row_norm_cap and self.use_nax
+                             and o_pol["split_k"] > 1 and down_has_sk)
         embed = self.matrix("model.embed_tokens", c.embed_quantized, "uint")
         if self.row_norm:
             load = _EMBED_ROW if c.embed_quantized else "ushort4 value = words[ulong(c.tokens[row])*(H/4)+i];"
@@ -1953,10 +2110,12 @@ kernel void {name}(
             if (self.moe_dispatch == "auto" and c.model_type == "qwen3_moe"
                     and self.grouped_min_rows is not None and width >= self.grouped_min_rows):
                 self.plan(width, splits, dispatch="grouped_indirect", suffix="_grouped")
-        self.plan(self.chunk, 1, prefill=True, dispatch=dispatch)
-        if (self.moe_dispatch == "auto" and c.model_type == "qwen3_moe"
-                and self.grouped_min_rows is not None and self.chunk >= self.grouped_min_rows):
-            self.plan(self.chunk, 1, prefill=True, dispatch="grouped_indirect", suffix="_grouped")
+        chunks = [n for n in (16, 32) if self.short_prefill and n < self.chunk]
+        for rows in [*chunks, self.chunk]:
+            self.plan(rows, 1, prefill=True, dispatch=dispatch)
+            if (self.moe_dispatch == "auto" and c.model_type == "qwen3_moe"
+                    and self.grouped_min_rows is not None and rows >= self.grouped_min_rows):
+                self.plan(rows, 1, prefill=True, dispatch="grouped_indirect", suffix="_grouped")
         freqs = ", ".join(_rope_frequency(c, i) for i in range(c.head_dim//2))
         stage = min(4, c.num_attention_heads//c.num_key_value_heads, 16384//(16*(c.head_dim+2)))
         constants = f"""
@@ -1990,11 +2149,11 @@ def supports_nax(device_info: dict | None = None) -> bool:
 
 def build_hf_q4_program_spec(config, *, max_batch=16, max_seq_len=2048, prefill_chunk=64,
                              use_nax: bool | None = None, bursts=False, moe_dispatch="auto",
-                             grouped_min_rows=None):
+                             grouped_min_rows=None, short_prefill: bool = False):
     """Build direct Metal plans with one runner lane and independent Q4 row controls."""
     if not (all(type(n) is int for n in (max_batch, max_seq_len, prefill_chunk))
             and 1 <= max_batch <= MAX_BATCH and 1 <= prefill_chunk <= MAX_PREFILL_CHUNK
-            and 1 <= max_seq_len <= min(config.max_position_embeddings, 1 << 29)):
+            and 1 <= max_seq_len <= min(config.max_position_embeddings, MAX_METAL4_MODEL_LEN)):
         raise ValueError("Invalid batch, prefill chunk or sequence capacity")
     if 4*(config.head_dim+2)*4 > 16384 or max_batch*max_seq_len*config.kv_dim >= 2**32:
         raise ValueError("Attention exceeds threadgroup storage or per-layer index range")
@@ -2005,4 +2164,5 @@ def build_hf_q4_program_spec(config, *, max_batch=16, max_seq_len=2048, prefill_
         except (RuntimeError, OSError):
             use_nax = False
     return _Program(config, max_batch, max_seq_len, prefill_chunk, bool(use_nax and supports_nax()),
-                    bursts=bursts, moe_dispatch=moe_dispatch, grouped_min_rows=grouped_min_rows).build()
+                    bursts=bursts, moe_dispatch=moe_dispatch, grouped_min_rows=grouped_min_rows,
+                    short_prefill=short_prefill).build()

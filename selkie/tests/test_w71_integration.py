@@ -338,9 +338,9 @@ def test_dispatch_matrix(native, monkeypatch, model, batch, mfma, finite):
     moe = bool(session.w.shape.experts)
     flags = {1: 0, 4: 0, 16: 4, 64: mfma | (2 if moe else 0)}[batch]
     assert attn.dispatch_flags == flags
-    assert attn.reduce_kernel == {1: "attn_reduce_coop", 4: "attn_reduce",
+    assert attn.reduce_kernel == {1: "attn_reduce_coop", 4: "attn_reduce_coop",
                                   16: "attn_reduce_coop", 64: "none"}[batch]
-    combined = batch in (1, 16) or flags != 0
+    combined = batch in (1, 4, 16) or flags != 0
     for guarded in (False, True):
         calls.clear()
         session.forward(False, loop=(256, 512, 768) if guarded else None)

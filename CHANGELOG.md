@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.5.1] - 2027-01-02
+
+### Pareto-kink regime solver & cross-backend `B=4` recovery
+
+- **Unified `BatchRegimeSolver` & traffic-chord kink detector (`selkie/lower/batch_regime_solver.py`, `selkie/lower/kink_detector.py`):** Replaced hand-tuned batch thresholds with a shared analytical kernel capability solver across ROCm HIP, CUDA, and Metal 4, plus log-space overflow-guarded traffic-chord kink scoring (`audit_benchmarks_json`).
+- **AMD Instinct MI300X (`gfx942`, ROCm/HIP):** Wired `BatchRegimeSolver`, enabled proven-finite MFMA binding by default, and fixed the `B=4` `m4_flat` kink (`0` scratch spills across 41 audited kernels, `12×` replay determinism `0` diffs, `4K Needle PASS`, `0 NaN`, `0 Batch Leak`):
+  - `Qwen3-8B` (`q4_g64`, `1k/128`): `B=4` lifted **`+16.2%`** (`695.08 → 807.94 tok/s`, kink score `5.34 → 3.13`), with `300.45 / 807.94 / 2,443.71 / 4,229.79 tok/s` across `B=1/4/16/64`.
+  - `Llama-3-8B` (`q4_g64`, `1k/128`): `B=4` lifted **`+15.2%`** (`750.54 → 864.88 tok/s`, kink score `5.32 → 3.27`), with `323.12 / 864.88 / 2,664.35 / 4,626.35 tok/s` across `B=1/4/16/64`.
+  - `Qwen3-30B-A3B` (`q4_g64` MoE, `1k/128`): `B=4` lifted **`+9.9%`** (`624.33 → 686.11 tok/s`, kink score `1.10 → 0.21`, **`0` flagged batches**), with `272.76 / 686.11 / 1,560.53 / 3,505.52 tok/s` across `B=1/4/16/64`.
+- **NVIDIA Blackwell B300 MIG (`sm_103a`, CUDA):** Solver-driven MoE/TMMA `B=4` dispatch, grouped prefetch, and 16 MiB cuBLASLt workspace lift `Qwen3-30B-A3B` AWQ `B=4` by **`+8.8%`** (`335.04 → 364.39 tok/s`, ahead of SGLang `358.54 tok/s`, kink score `3.19 → 2.39`) and `B=64` to **`2,264.04 tok/s`** (`2.47×` SGLang / `2.24×` vLLM), with `0` spills, `Parity KL 0.00 mBPB`, `100%` greedy match, `4K Needle PASS`, and `0` batch leak.
+- **Apple M5 Ultra (Metal 4):** Wired `BatchRegimeSolver`, fixed FP16 overflow NaN (`0` NaN on `2,000`-scale overflow tests) and `H=5120` row normalization, lifting standalone `.gguf Q4_K_M` `Mistral-Small-3.1-24B` `B=4` by **`+12.4%`** (`182.78 → 205.48 tok/s` wall / `206.88` GPU; `c=4` kink score `3.93 → 2.64`, chord `1.46 → 0.54`, scaling to `1,232.90 tok/s` at `B=64` with `4/4` greedy match vs `llama.cpp 1.2.0` and `4K Needle PASS`).
+
+### Metal 4 pooled episode slots, HWM verified wipe & GGUF quant expansion
+
+- **Metal 4 pooled episode slot & high-water-mark verified wipe:** Eliminated per-request buffer teardown/reallocation overhead (`open_episode` `15.35 → 0.02 ms`, `close_wipe` `1.83 → 0.33 ms`, `1.13–2.41%` wiped bytes vs full buffer) while preserving `100%` verified wipe isolation and exact token parity on `Qwen3-8B-4bit`, cutting warm TTFT by **`1.54×–1.58×`** on Apple10 NAX (`45.94 → 29.82 ms` at 24 tok, `48.66 → 30.89 ms` at 64 tok) and **`2.79×`** on portable Apple9 short-prefill tiles (`107.76 → 38.56 ms` at 24 tok), plus expanded Metal 4 context (up to 32,768 tokens; Qwen4 QSA 4,096; `8K+` smoke verified).
+- **GGUF `Q4_1`, `Q5_0`, `Q5_1`, `Q5_K` native decode:** Added exact bit-verified GGUF block decode and repacking for `Q4_1`, `Q5_0`, `Q5_1`, and `Q5_K` across `weight_bundle`, Metal 4, and CUDA.
+
+### Breaking / Behavior Changes
+
+- **HTTP CORS is now opt-in (`--cors-origin`, default off):** `v0.5.0` emitted `Access-Control-Allow-Origin: *` unconditionally; `v0.5.1` omits wildcard `Access-Control-Allow-Origin` and other CORS headers by default unless explicitly configured via `--cors-origin <origin>` (for example, `--cors-origin https://app.local` or `--cors-origin '*'` for local browser clients).
+- **`/v1/chat/completions` default `max_completion_tokens` raised from `16` to `512`** (bounded automatically by remaining context `max_model_len - prompt_tokens`; `/v1/completions` remains `16`).
+
+### OpenAI server, CLI & 50-model compatibility hardening
+
+- **OpenAI HTTP server & CLI:** Added opt-in `--cors-origin` (explicit `X-Stainless-*` preflight headers for official OpenAI JS/TS SDKs), `HEAD /health` & `HEAD /v1/models` (`200`), explicit JSON `null` option coalescing, assistant `tool_calls` turns without `content`, clean HTTP `400` validation for lone UTF-16 surrogates, `--execution-policy` forwarding, and backend/quant CLI alias normalization.
+- **50-model Hugging Face / GGUF / chat-template fixes:**
+  - Stopped `parse_hf_config` from leaking `_DEFAULTS` (`head_dim=128`, Llama-3.1 `factor=8.0` RoPE, Phi-3.5 `longrope`, Mistral `sliding_window=4096`, Cohere `use_qk_norm`) onto real checkpoints (TinyLlama, SmolLM2, Llama-2, Phi-4, Mistral-Small-3.1).
+  - Fixed `require_full_attention` rejecting Qwen2/Qwen2.5/Qwen3 configs with `use_sliding_window=false` alongside an integer `sliding_window`.
+  - Fixed GGUF Q/K rotary de-interleaving scrambling non-rotary dimensions when `partial_rotary_factor < 1.0` and skipping fused `blk.N.attn_qkv.weight`.
+  - Preserved DeepSeek-V3/R1 GGUF (`deepseek2`) sigmoid `noaux_tc` routing, group counts, and `blk.N.exp_probs_b.bias` (`e_score_correction_bias`), plus added Gemma-2/3 `post_ffw_norm` GGUF alias.
+  - Extended bounded `jinja_mini` with inline `if` without `else`, `strftime_now`, non-recursive `{% macro %}`, `~` concat, `| safe`, and `loop.{revindex,revindex0,previtem,nextitem}` — unblocking live HF templates for `Falcon3`, `Mistral-Small-3.1`, `Granite-3.1`, `Qwen3-Coder`, and `Qwen3.5`.
+  - Added canonical `hf_loader` quantization aliases (`q4_g128`, `awq_g128`, `mxfp4_g32`, `nvfp4_g16`, `fp8_e4m3fn`, `q8`, `q4_1`, `q5_*`) to `BatchRegimeSolver`.
+- **Public repository hygiene:** Pruned deprecated planning notes and non-shipping stubs from public documentation.
+
 ## [0.5.0] - 2027-01-02
 
 ### Model breadth & zero-friction UX
@@ -118,7 +152,6 @@ The B300 MIG, MI300X and M5 Ultra comparisons use `B=64` unless indicated. Selki
 ### Documentation
 
 - Updated `docs/HARDWARE_NOTES.md` with verified findings across Apple M5 Ultra SME2, Intel Xeon 6 (Granite Rapids) AMX, NVIDIA Ada/Blackwell, AMD MI300X `E4M3FNUZ`/`E4M3FN`, and Google Cloud TPU v6e multi-step decode bursts and single-queue Pallas `make_async_copy` (`1,081 GB/s`) vs XLA (`1,481 GB/s`) HBM streaming.
-- Added `docs/RELEASE_CHECKLIST.md` with the 8-step release runbook.
 - Refreshed `site/benchmarks.html` and `site/data/benchmarks.json` with verified `0.3.1` throughput and quality-sanity receipts.
 
 ## [0.3.0]

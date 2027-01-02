@@ -7,13 +7,46 @@ import math
 
 import numpy as np
 
-from selkie.weight_bundle import _maps, _planes, decode_gguf_blocks
+from selkie.weight_bundle import _maps, _planes, decode_gguf_blocks as _bundle_decode
 from . import pure_serve_engine as native
 
 
 def rotary_halves(a, head_dim):
     """Undo GGML's adjacent rotary pairs on both projection rows and biases."""
     return a.reshape(-1, head_dim//2, 2, *a.shape[1:]).swapaxes(1, 2).reshape(a.shape)
+
+
+_LOCAL_BLOCK_BYTES = {"gguf_q4_1": 20, "gguf_q5_0": 22, "gguf_q5_1": 24, "gguf_q5_k": 176}
+
+
+def decode_gguf_blocks(codes, fmt):
+    """Decode the additional CUDA layouts until the shared reader supports them."""
+    size = _LOCAL_BLOCK_BYTES.get(fmt)
+    if size is None:
+        return _bundle_decode(codes, fmt)
+    if codes.dtype != np.uint8 or not codes.ndim or codes.shape[-1] % size:
+        raise ValueError("invalid GGUF block layout")
+    b = np.ascontiguousarray(codes).reshape(-1, size)
+    d = b[:, :2].view("<f2").astype(np.float32)
+    if fmt == "gguf_q5_k":
+        dmin = b[:, 2:4].view("<f2").astype(np.float32)
+        lo, hi, tail = np.split(b[:, 4:16], 3, axis=1)
+        sc = np.concatenate((lo & 63, (tail & 15) | ((lo >> 6) << 4)), 1)
+        mn = np.concatenate((hi & 63, (tail >> 4) | ((hi >> 6) << 4)), 1)
+        qs = b[:, 48:].reshape(-1, 4, 32)
+        q = np.stack((qs & 15, qs >> 4), axis=2).reshape(-1, 8, 32)
+        q |= ((b[:, None, 16:48] >> np.arange(8, dtype=np.uint8)[:, None]) & 1) << 4
+        x = (d * sc)[..., None] * q - (dmin * mn)[..., None]
+    else:
+        qs = b[:, -16:]
+        q = np.concatenate((qs & 15, qs >> 4), axis=1)
+        if fmt != "gguf_q4_1":
+            q |= np.unpackbits(b[:, -20:-16], axis=1, bitorder="little") << 4
+        if fmt == "gguf_q5_0":
+            x = d * (q.astype(np.int8) - 16)
+        else:
+            x = d * q + b[:, 2:4].view("<f2").astype(np.float32)
+    return x.reshape(*codes.shape[:-1], -1)
 
 
 def gguf_to_q4_g64_numpy(codes, fmt, head_dim=0):
@@ -64,7 +97,8 @@ extern "C" __global__ void panel_gemv_batch(const B* x,const uint4* w,const uint
 }
 """
 
-_FORMATS = ("gguf_q4_k", "gguf_q6_k", "gguf_q8_0", "gguf_q4_0", "f32", "fp16", "bf16")
+_FORMATS = ("gguf_q4_k", "gguf_q6_k", "gguf_q8_0", "gguf_q4_0", "f32", "fp16", "bf16",
+            "gguf_q4_1", "gguf_q5_0", "gguf_q5_1", "gguf_q5_k")
 _REPACK = r"""
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -73,12 +107,13 @@ using U=unsigned char;
 __device__ float half_at(const U* p) { return __half2float(*(const __half*)p); }
 __device__ float decode(const U* raw,int fmt,size_t index) {
     int j=index%256,l=j%32;
-    if(fmt==0) {
-        const U* p=raw+index/256*144;
+    if(fmt==0 || fmt==10) { // Q4_K, Q5_K
+        const U* p=raw+index/256*(fmt==10 ? 176 : 144);
         int g=j/32,a=g%4;
         int sc=g<4?p[4+a]&63:(p[12+a]&15)|((p[4+a]>>6)<<4);
         int mn=g<4?p[8+a]&63:(p[12+a]>>4)|((p[8+a]>>6)<<4);
-        int q=(p[16+j/64*32+l]>>(4*(g%2)))&15;
+        int q=(p[(fmt==10 ? 48 : 16)+j/64*32+l]>>(4*(g%2)))&15;
+        if(fmt==10) q|=((p[16+l]>>g)&1)<<4;
         return __fsub_rn(__fmul_rn(half_at(p)*sc,float(q)),half_at(p+2)*mn);
     }
     if(fmt==1) {
@@ -98,6 +133,18 @@ __device__ float decode(const U* raw,int fmt,size_t index) {
     }
     if(fmt==4) return ((const float*)raw)[index];
     if(fmt==5) return half_at(raw+2*index);
+    if(fmt==7) { // Q4_1
+        const U* p=raw+index/32*20;
+        int q=(p[4+l%16]>>(4*(l/16)))&15;
+        return half_at(p)*q+half_at(p+2);
+    }
+    if(fmt==8 || fmt==9) { // Q5_0, Q5_1
+        int o=fmt==8 ? 2 : 4;
+        const U* p=raw+index/32*(o+20);
+        int q=(p[o+4+l%16]>>(4*(l/16)))&15;
+        q|=((p[o+(l>>3)]>>(l&7))&1)<<4;
+        return fmt==8 ? half_at(p)*(q-16) : half_at(p)*q+half_at(p+2);
+    }
     return float(((const __nv_bfloat16*)raw)[index]);
 }
 extern "C" __global__ void gguf_repack(const U* raw,unsigned* out,unsigned* pairs,int* status,

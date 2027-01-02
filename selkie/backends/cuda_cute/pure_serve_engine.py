@@ -381,8 +381,12 @@ class _CublasLtMatmulHeuristicResult(ct.Structure):
     ]
 
 
+_CUBLASLT_WORKSPACE_BYTES = 16 << 20
+_CUBLASLT_WORKSPACE_MIN_FREE = 128 << 20
+
+
 class _Blas:
-    """Column-major Y[N,T] = W[K,N]^T X[K,T] (+ beta*C), with FP32 accumulation and ws=0 best8 caching."""
+    """Column-major Y[N,T] = W[K,N]^T X[K,T] (+ beta*C), with FP32 accumulation and cached algorithms."""
     def __init__(self, stack: ExitStack, bf16: bool, driver=None):
         self.lib = lib = cuda_libs.load_cublaslt()
         self.stack, self.dtype, self.driver = stack, 14 if bf16 else 2, driver
@@ -392,21 +396,54 @@ class _Blas:
         _check(lib.cublasLtMatmulDescCreate, _ref(self.desc), 68, 0)  # COMPUTE_32F, R_32F
         stack.callback(_check, lib.cublasLtMatmulDescDestroy, self.desc)
         _check(lib.cublasLtMatmulDescSetAttribute, self.desc, 3, _ref(ct.c_int(1)), _Z(4))
+        # The driver owns a single stream. Captured graphs retain this address
+        # for their entire lifetime, including across episode boundaries.
+        self.workspace_ptr = self.workspace_bytes = 0
+        if driver is not None and hasattr(driver, "alloc"):
+            free_mem = _free_memory(driver)
+            if free_mem is None or free_mem >= _CUBLASLT_WORKSPACE_BYTES + _CUBLASLT_WORKSPACE_MIN_FREE:
+                try:
+                    self.workspace_ptr = driver.alloc(_CUBLASLT_WORKSPACE_BYTES, stack)
+                except (MemoryError, OSError, RuntimeError):
+                    pass  # A failed reservation still permits zero-workspace algorithms.
+                if self.workspace_ptr:
+                    self.workspace_bytes = _CUBLASLT_WORKSPACE_BYTES
+                    if hasattr(driver, "wipe"):
+                        stack.callback(self._wipe_workspace)
         self.pref = _P()
+        self.pref_ws0 = _P()
         self.has_heuristic = False
+        self.has_pref_ws0 = False
         if (hasattr(lib, "cublasLtMatmulPreferenceCreate")
                 and hasattr(lib, "cublasLtMatmulAlgoGetHeuristic")):
             try:
                 _check(lib.cublasLtMatmulPreferenceCreate, _ref(self.pref))
                 stack.callback(_check, lib.cublasLtMatmulPreferenceDestroy, self.pref)
-                # Strictly ws=0 to eliminate the split-K workspace trap (-11.4% on heur0).
                 _check(lib.cublasLtMatmulPreferenceSetAttribute, self.pref, 1,
-                       _ref(ct.c_size_t(0)), _Z(ct.sizeof(ct.c_size_t)))
+                       _ref(ct.c_size_t(self.workspace_bytes)), _Z(ct.sizeof(ct.c_size_t)))
+                if self.workspace_bytes > 0:
+                    _check(lib.cublasLtMatmulPreferenceCreate, _ref(self.pref_ws0))
+                    stack.callback(_check, lib.cublasLtMatmulPreferenceDestroy, self.pref_ws0)
+                    _check(lib.cublasLtMatmulPreferenceSetAttribute, self.pref_ws0, 1,
+                           _ref(ct.c_size_t(0)), _Z(ct.sizeof(ct.c_size_t)))
+                    self.has_pref_ws0 = True
                 self.has_heuristic = True
             except (AttributeError, OSError, RuntimeError):
                 self.has_heuristic = False
         self.layouts = {}
         self.algo_cache: dict[tuple, _CublasLtMatmulAlgo | None] = {}
+        self.algo_ws_cache: dict[tuple, int] = {}
+
+    def _wipe_workspace(self):
+        try:
+            self.driver.wipe(self.workspace_ptr, self.workspace_bytes)
+        except (AttributeError, OSError, RuntimeError):
+            pass  # The device context may already be gone during shutdown.
+
+    def _workspace_args(self):
+        ws_bytes = getattr(self, "workspace_bytes", 0)
+        ws_ptr = _P(self.workspace_ptr) if getattr(self, "workspace_ptr", 0) and ws_bytes else None
+        return ws_ptr, ws_bytes
 
     def layout(self, rows, cols, fp32=False):
         dtype = 0 if fp32 else self.dtype  # CUDA_R_32F for logits
@@ -430,55 +467,65 @@ class _Blas:
                 or getattr(self.driver, "_in_capture", False)):
             return None
         a, b, c = self.layout(k, n), self.layout(k, t), self.layout(n, t, fp32)
-        results = (_CublasLtMatmulHeuristicResult * 8)()
-        returned = ct.c_int(0)
-        rc = self.lib.cublasLtMatmulAlgoGetHeuristic(
-            self.handle, self.desc, a, b, c, c, self.pref, 8, results, _ref(returned)
-        )
-        if rc != 0 or returned.value <= 0:
+        ws_ptr, ws_bytes = self._workspace_args()
+        cands: list[tuple[_CublasLtMatmulAlgo, int]] = []
+        seen: set[tuple[bytes, int]] = set()
+        prefs = [(self.pref, ws_bytes)]
+        if ws_bytes > 0 and getattr(self, "has_pref_ws0", False):
+            prefs.append((self.pref_ws0, 0))
+        for pref, limit in prefs:
+            results = (_CublasLtMatmulHeuristicResult * 16)()
+            returned = ct.c_int(0)
+            rc = self.lib.cublasLtMatmulAlgoGetHeuristic(
+                self.handle, self.desc, a, b, c, c, pref, len(results), results, _ref(returned)
+            )
+            if rc != 0 or returned.value <= 0:
+                continue
+            for i in range(returned.value):
+                req_ws = int(results[i].workspaceSize)
+                if results[i].state == 0 and req_ws <= limit:
+                    cand = _CublasLtMatmulAlgo()
+                    ct.memmove(_ref(cand), _ref(results[i].algo), ct.sizeof(_CublasLtMatmulAlgo))
+                    use_ws = ws_bytes if req_ws > 0 else 0
+                    sig = (bytes(cand), use_ws)
+                    if sig not in seen:
+                        seen.add(sig)
+                        cands.append((cand, use_ws))
+        if not cands:
             self.algo_cache[key] = None
             return None
         alpha = ct.c_float(1.0)
         beta = ct.c_float(1.0 if beta_one else 0.0)
-        cands = []
-        for i in range(returned.value):
-            if results[i].state == 0 and results[i].workspaceSize == 0:
-                cand = _CublasLtMatmulAlgo()
-                ct.memmove(_ref(cand), _ref(results[i].algo), ct.sizeof(_CublasLtMatmulAlgo))
-                cands.append(cand)
-        if not cands:
-            self.algo_cache[key] = None
-            return None
         best_algo = None
+        best_ws = 0
         best_ms = float("inf")
         alloc_bytes = max(256, (t * n * (4 if fp32 else 2) + 3) // 4 * 4)
         with ExitStack() as tmp_stack:
-            tmp_y = self.driver.alloc(alloc_bytes, tmp_stack)
+            try:
+                tmp_y = self.driver.alloc(alloc_bytes, tmp_stack)
+            except (MemoryError, OSError, RuntimeError):
+                cache[key] = None
+                return None
             try:
                 self.driver.wipe(tmp_y, alloc_bytes)
-                for cand in cands:
-                    st = self.lib.cublasLtMatmul(
+                for cand, use_ws in cands:
+                    c_ws_ptr = ws_ptr if use_ws > 0 else None
+                    trial = (
                         self.handle, self.desc, _ref(alpha), _P(w), a, _P(x), b,
-                        _ref(beta), _P(tmp_y), c, _P(tmp_y), c, _ref(cand), None, _Z(0), stream,
+                        _ref(beta), _P(tmp_y), c, _P(tmp_y), c, _ref(cand), c_ws_ptr, _Z(use_ws), stream,
                     )
-                    if st != 0:
+                    if self.lib.cublasLtMatmul(*trial) != 0:
                         continue
                     ok = True
-                    for _ in range(2):
-                        if self.lib.cublasLtMatmul(
-                            self.handle, self.desc, _ref(alpha), _P(w), a, _P(x), b,
-                            _ref(beta), _P(tmp_y), c, _P(tmp_y), c, _ref(cand), None, _Z(0), stream,
-                        ) != 0:
+                    for _ in range(3):
+                        if self.lib.cublasLtMatmul(*trial) != 0:
                             ok = False
                             break
                     if not ok:
                         continue
                     ev0 = self.driver.event(tmp_stack)
-                    for _ in range(5):
-                        if self.lib.cublasLtMatmul(
-                            self.handle, self.desc, _ref(alpha), _P(w), a, _P(x), b,
-                            _ref(beta), _P(tmp_y), c, _P(tmp_y), c, _ref(cand), None, _Z(0), stream,
-                        ) != 0:
+                    for _ in range(8):
+                        if self.lib.cublasLtMatmul(*trial) != 0:
                             ok = False
                             break
                     if not ok:
@@ -488,10 +535,18 @@ class _Blas:
                     if ms < best_ms:
                         best_ms = ms
                         best_algo = cand
+                        best_ws = use_ws
             finally:
                 # Wipe request-derived activations/logits before freeing temp scratch.
-                self.driver.wipe(tmp_y, alloc_bytes)
+                try:
+                    self.driver.wipe(tmp_y, alloc_bytes)
+                finally:
+                    if ws_ptr is not None and hasattr(self.driver, "wipe"):
+                        self.driver.wipe(self.workspace_ptr, ws_bytes)
         cache[key] = best_algo
+        ws_cache = getattr(self, "algo_ws_cache", None)
+        if ws_cache is not None:
+            ws_cache[key] = best_ws
         return best_algo
 
     def gemm(self, stream, w, x, y, t, n, k, fp32=False, beta_one=False) -> bool:
@@ -499,8 +554,17 @@ class _Blas:
         algo = self._select_algo(stream, w, x, y, t, n, k, fp32, beta_one)
         beta = ct.c_float(1.0 if beta_one else 0.0)
         algo_ptr = _ref(algo) if algo is not None else None
+        ws_ptr, ws_bytes = self._workspace_args()
+        key = (t, n, k, fp32, beta_one)
+        ws_cache = getattr(self, "algo_ws_cache", None)
+        if algo is not None and ws_cache is not None and key in ws_cache:
+            use_ws = ws_cache[key]
+            c_ws_ptr = ws_ptr if use_ws > 0 else None
+        else:
+            use_ws = ws_bytes
+            c_ws_ptr = ws_ptr
         status = self.lib.cublasLtMatmul(self.handle, self.desc, _ref(ct.c_float(1)), _P(w), a, _P(x), b,
-                                        _ref(beta), _P(y), c, _P(y), c, algo_ptr, None, _Z(0), stream)
+                                        _ref(beta), _P(y), c, _P(y), c, algo_ptr, c_ws_ptr, _Z(use_ws), stream)
         if status in (7, 8, 15):  # unsupported layout, architecture or algorithm
             return False
         if status:
@@ -1318,7 +1382,7 @@ class Episode:
     """One aligned arena, including KV, all graph arguments and the prefill workspace."""
     def __init__(self, driver: Driver, cfg: _Decoder, weights: dict[str, int], capacity: int,
                  prompt_len: int, vocab: int, *, fast_path=None, awq_mode=None, kv_splits=1,
-                 batch_size=1, kernel_profile=None, moe_b4_mode="mma",
+                 batch_size=1, kernel_profile=None, moe_b4_mode="auto",
                  attn_splits_override: dict[int, int] | None = None,
                  prefix_workspace: dict[str, int] | None = None, prefix_runtime=None,
                  wave50_fusion: bool = False):
@@ -1385,11 +1449,11 @@ class Episode:
             and batch_size in tcgen05_w4a16.SUPPORTED_BATCHES and tcgen05_w4a16.has_kernels(driver)
             and tcgen05_w4a16.supports_model(driver, cfg, bf16=driver.bf16, pair_packed=driver.pair_packed)
         )
+        shapes = [("qkv", q, d), ("residual", d, q)]
+        if not cfg.moe_experts:
+            shapes.extend((("gate_up_swiglu", f, d), ("residual", d, f)))
         self.tcgen05_plans = {}
         if self.use_tcgen05:
-            shapes = [("qkv", q, d), ("residual", d, q)]
-            if not cfg.moe_experts:
-                shapes.extend((("gate_up_swiglu", f, d), ("residual", d, f)))
             # Use the same plans for arena sizing and every layer in the graph.
             for kind, n, k in shapes:
                 plan = tcgen05_w4a16.select_plan(
@@ -1401,12 +1465,24 @@ class Episode:
                 self.tcgen05_plans[kind, n, k] = plan
         self.kv_splits = kv_splits if group and kv <= 1024 and awq_mode != "mma" else 1
         self.dispatch = {}
+        self.tmma_plans = {}
+        self.gqa_db_ok = wave48 and pure_wave48.eligible_gqa_db(cfg)
         self.attn_splits_override = dict(attn_splits_override or {})
         self.attention_splits = self.fast_splits
         if wave48:
             self.dispatch = {op: pure_wave48.dispatch(self.kernel_profile, batch_size, op, attn_splits_override)
                              for op in pure_wave48.EPILOGUES}
             self.prompt_dispatch = pure_wave48.dispatch(self.kernel_profile, 1, "qkv", attn_splits_override)
+            if not cfg.moe_experts:
+                shapes.append(("gate_up", f, d))
+            caps = pure_wave48.cuda_backend_caps(driver, tmma=True)
+            for kind, n, k in shapes:
+                self.tmma_plans[kind, n, k] = pure_wave48.solve_dispatch(
+                    self.kernel_profile, batch_size, kind, n, k, kv if kind == "qkv" else 0,
+                    attn_splits_override, caps=caps)
+        elif attn_splits_override:
+            raise ValueError("attention split override requires a compatible Wave 48 profile")
+        if self.gqa_db_ok:
             self.fast_splits = (self.prompt_dispatch.attn_splits
                                 if 1 in self.attn_splits_override
                                 else min(self.fast_splits, self.prompt_dispatch.attn_splits))
@@ -1417,8 +1493,6 @@ class Episode:
                 self.attention_splits = qkv.attn_splits
             else:
                 self.attention_splits = 1
-        elif attn_splits_override:
-            raise ValueError("attention split override requires a compatible Wave 48 profile")
         self.tc_gqa_plan = None
         self.tc_gqa_prompt_plan = None
         if not cfg.moe_experts and self.fast_path:
@@ -1448,15 +1522,9 @@ class Episode:
                 sizes["qkv_tmp"] = batch_size * (q + 2 * kv) * 2
             if any(k.endswith("gate_up_proj.weight") for k in weights):
                 sizes["gate_up"] = batch_size * 2 * f * 2
-        if wave48 and self.fast_path:
+        if self.gqa_db_ok and self.fast_path:
             sizes["parts"] = max(self.prompt_dispatch.attention_bytes(cfg.heads),
                                  self.dispatch["qkv"].attention_bytes(cfg.heads))
-            if self.awq_mode == "mma" and not self.use_tcgen05:
-                scratch = max(self.dispatch["qkv"].partial_bytes(q, kv),
-                              self.dispatch["residual"].partial_bytes(d),
-                              self.dispatch["gate_up_swiglu"].partial_bytes(f))
-                if scratch:
-                    sizes["tmma_partial"] = scratch
         if self.use_tcgen05:
             scratch = max(plan.partial_bytes for plan in self.tcgen05_plans.values())
             if scratch:
@@ -1479,12 +1547,11 @@ class Episode:
                     self.use_tcgen05 = False
                     self.tcgen05_plans.clear()
                     sizes.pop("tcgen05_partial", None)
-                    if wave48 and self.fast_path and self.awq_mode == "mma":
-                        scratch = max(self.dispatch["qkv"].partial_bytes(q, kv),
-                                      self.dispatch["residual"].partial_bytes(d),
-                                      self.dispatch["gate_up_swiglu"].partial_bytes(f))
-                        if scratch:
-                            sizes["tmma_partial"] = scratch
+        if wave48 and self.fast_path and self.awq_mode == "mma" and not self.use_tcgen05:
+            scratch = max(plan.partial_bytes(n, kv if kind == "qkv" else 0)
+                          for (kind, n, _), plan in self.tmma_plans.items())
+            if scratch:
+                sizes["tmma_partial"] = scratch
         if cfg.moe_experts:
             pure_moe.workspace(self, sizes, moe_b4_mode)
         elif self.use_tcgen05:
@@ -1597,6 +1664,12 @@ class Episode:
                 if not self._device_wiped:
                     try:
                         self.driver.wipe(self.base, self.size)
+                        blas = getattr(self.driver, "blas", None)
+                        ws_ptr = getattr(blas, "workspace_ptr", 0)
+                        ws_bytes = getattr(blas, "workspace_bytes", 0)
+                        if (type(ws_ptr) is int and type(ws_bytes) is int
+                                and ws_ptr > 0 and ws_bytes > 0):
+                            self.driver.wipe(ws_ptr, ws_bytes)
                     except BaseException:
                         self._device_quarantined = True
                         raise
@@ -1852,7 +1925,8 @@ class Episode:
                 if tc.sk > 1:
                     op(tc.reduce_name, tc.reduce_grid_x, 256, pointers, dims)
                 return False
-            separate = kind == "gate_up_swiglu" and self.profile.separate_gate_up(mode, tile)
+            separate = (kind == "gate_up_swiglu" and not (tmma and batch == 4)
+                        and self.profile.separate_gate_up(mode, tile))
             splits = self.kv_splits if qkv else 1
             second, third, outputs = None, None, n
             if qkv:
@@ -1864,7 +1938,7 @@ class Episode:
                 outputs += n
             args.extend((dst, second, third))
             if tmma:
-                projection = self.dispatch[kind]
+                projection = self.tmma_plans.get((kind, n, k), self.dispatch[kind])
                 pointers = (*args, b.get("tmma_partial"))
                 dims = (n, k, kdim)
                 op(projection.name, *projection.grid(n, kdim), pointers, dims)
@@ -1931,7 +2005,7 @@ class Episode:
                     if splits > 1:
                         op("merge_log2_fast", batch*h, 16, (b["parts"], slot, b["context"]), (h, splits))
                 else:
-                    if plan:
+                    if plan and self.gqa_db_ok:
                         splits = self.attention_splits if plan.use_double_buf_gqa else self.fast_splits
                         attn_name, _, attn_threads = plan.attention(h, kv)
                         attn_heads = kv if plan.use_double_buf_gqa else h

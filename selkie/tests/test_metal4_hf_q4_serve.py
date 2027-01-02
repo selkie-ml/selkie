@@ -248,9 +248,10 @@ def _check_dispatches(c, kernels, plans, ids):
         prefill = name.startswith("prefill")
         ops = [op for e in plan["epochs"] for op in e["ops"]]
         nax_mode = any(key.endswith("_nax") for key in kernels)
-        aligned_q = c.hidden_size in (1024, 2048, 3072, 4096)
-        if (name == "decode_b16" and nax_mode and c.model_type == "qwen3" and aligned_q
-                and c.hidden_size % 64 == c.q_dim % 256 == c.intermediate_size % 256 == 0):
+        aligned_row_norm = 1024 <= c.hidden_size <= 16384 and c.hidden_size % 64 == 0
+        dense_nax_cfg = (nax_mode and c.num_experts == 0 and c.hidden_size % 256 == 0
+                         and c.q_dim % 256 == 0 and c.kv_dim % 64 == 0 and c.intermediate_size % 256 == 0)
+        if name == "decode_b16" and dense_nax_cfg:
             splits = 8
 
         def launches(prefix, expected, count, grid, threads=None):
@@ -271,13 +272,10 @@ def _check_dispatches(c, kernels, plans, ids):
                   rows//16 if matrix else rows, splits), 256 if suffix == "_nax" else 128)
         launches("hf_gqa_merge_", f"hf_gqa_merge_{splits}", 0 if splits == 1 else layers,
                  (c.num_attention_heads, rows, 1), 128 if splits == 32 and c.head_dim == 128 else 32)
-        aligned = c.hidden_size in (1024, 2048, 3072, 4096)
-        nax_mode = any(key.endswith("_nax") for key in kernels)
-        dense = not prefill and nax_mode and c.model_type == "qwen3" and aligned and (
-            c.q_dim % 256 == c.intermediate_size % 256 == 0)
+        dense = not prefill and dense_nax_cfg
         fused = (
-            (prefill and aligned and c.q_dim % 64 == c.intermediate_size % 64 == 0)
-            or (nax_mode and not prefill and (rows > 4 if dense else rows >= 4) and aligned
+            (prefill and aligned_row_norm and c.q_dim % 64 == c.intermediate_size % 64 == 0)
+            or (nax_mode and not prefill and rows > 4 and aligned_row_norm
                 and c.hidden_size % 64 == 0 and c.q_dim % 256 == c.intermediate_size % 256 == 0)
         )
         fused_split = fused and not prefill
@@ -314,10 +312,18 @@ def _check_dispatches(c, kernels, plans, ids):
                        else "m16_simd" if simd else f"sk{sk}_nax" if sk > 1 else "nax" if nax_dec else f"m{tile}")
             if dense and m == 2:
                 tile, panel, variant = 2, 16 if head else 8, ("m2" if head else "m2_bf4")
-            elif dense and m == 4 and not head:
-                tile, panel, variant, sk, planes, threads = 4, 8, "m4_h4", 1, 1, 128
-            elif dense and m == 4 and head and k % 64 == n % 64 == 0:
+            elif nax_mode and not prefill and m == 4 and not head and k % 64 == 0 and n % 8 == 0:
+                panel = 8
+                if kind != "gate_up" and n % 16 == 0 and n >= 2048:
+                    g16, g8 = n // 16, n // 8
+                    if k >= 16384 or (g16 / (math.ceil(g16 / 80) * 80)) >= (g8 / (math.ceil(g8 / 80) * 80)):
+                        panel = 16
+                tile, sk, planes, threads = 4, 1, 1, 128
+                variant = "m4_bf4" if kind == "down_proj" else "m4_h4"
+            elif nax_mode and not prefill and m == 4 and head and k % 64 == n % 64 == 0 and n >= 1024:
                 tile, panel, variant, sk, planes, threads = 16, 32, "w32_sk1_nax", 1, 1, 128
+            elif nax_mode and not prefill and m == 4 and head and k % 64 == 0:
+                tile, panel, variant, sk, planes, threads = 4, 16, "m4", 1, 1, 128
             elif dense and nax_dec and m <= 16 and not head:
                 tile, panel, threads = 16, 32, 128
                 variant = f"w32_sk{sk}_nax"
@@ -401,14 +407,15 @@ def test_pipeline_plans(hidden, ffn, monkeypatch):
     def ops(name):
         return [e["ops"][0] for e in plans[name, 1]["epochs"]]
 
-    dense = hidden == 1024
+    dense = hidden % 256 == 0 and ffn % 256 == 0
     assert "hf_qkv_m1" in kernels
+    assert "hf_qkv_m4_h4" in kernels and "hf_down_proj_m4_bf4" in kernels
     if dense:
-        assert "hf_qkv_m2_bf4" in kernels and "hf_qkv_m4_h4" in kernels
+        assert "hf_qkv_m2_bf4" in kernels
     else:
-        assert "hf_qkv_m4_h4" not in kernels
+        assert "hf_qkv_m2_bf4" not in kernels
     for kind in ("qkv", "gate_up", "o_proj", "down_proj"):
-        plans_to_check = ("decode_b16", "prefill_c37") if dense else ("decode_b4", "decode_b16", "prefill_c37")
+        plans_to_check = ("decode_b16", "prefill_c37")
         for plan in plans_to_check:
             main, = [op for op in ops(plan) if op["kernel_id"].startswith(f"hf_{kind}_")
                      and op["kernel_id"].endswith("_nax")]

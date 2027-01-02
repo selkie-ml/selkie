@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "selkie-ml"
-version = "0.5.0"
+version = "0.5.1"
 description = "Hardware-aware ML compiler, verifier, and multi-backend inference runtime"
 readme = "README.md"
 license = "Apache-2.0"
@@ -47,8 +47,15 @@ selkie = "selkie.cli:main"
 [tool.uv]
 package = true
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 include = ["selkie", "selkie.*"]
+exclude = ["selkie.tests", "selkie.tests.*"]
+
+[tool.setuptools.exclude-package-data]
+selkie = ["tests/*", "tests/**/*"]
 
 [tool.setuptools.package-data]
 selkie = [

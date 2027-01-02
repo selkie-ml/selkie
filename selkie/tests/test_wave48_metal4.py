@@ -53,11 +53,14 @@ def _ops(plan):
 def test_bucket_policy():
     assert decode_buckets(64) == decode_buckets(64, use_nax=True) == LEGACY
     assert decode_buckets(64, config=QWEN) == LEGACY
-    for c in (_moe(), replace(QWEN, model_type="llama", has_qk_norm=False),
-              replace(QWEN, hidden_size=1536), replace(QWEN, hidden_size=5120),
+    for c in (_moe(), replace(QWEN, hidden_size=192),
               replace(QWEN, head_dim=130), replace(QWEN, intermediate_size=12224)):
         assert not is_aligned_dense_nax(c, True)
         assert decode_buckets(64, config=c, use_nax=True) == LEGACY
+    for c in (replace(QWEN, model_type="llama", has_qk_norm=False),
+              replace(QWEN, hidden_size=1536), replace(QWEN, hidden_size=5120)):
+        assert is_aligned_dense_nax(c, True)
+        assert decode_buckets(64, config=c, use_nax=True) == DENSE
     for batch in range(1, 65):
         end = next(i+1 for i, (width, _) in enumerate(DENSE) if width >= batch)
         assert decode_buckets(batch, config=QWEN, use_nax=True) == DENSE[:end]
@@ -174,10 +177,10 @@ def test_episode_and_k8_buckets():
     engine = SimpleNamespace(ext=ext, config=QWEN, use_nax=True, prefill_chunk=64)
     slots = dict(burst_seed=0, burst_stops=1, burst_result=2)
     ep = HFQ4Episode(engine, 64, 512, (None, None, slots, (), 0))
-    ep._submit, ep._read = Mock(), Mock()
+    ep._submit_locked, ep._read = Mock(), Mock()
     for rows, width in ((1, 1), (2, 2), (3, 4), (4, 4), (5, 16), (16, 16), (17, 32), (32, 32), (33, 64), (64, 64)):
         ep.step_decode(range(rows))
-        kind, ctrl = ep._submit.call_args.args
+        kind, ctrl = ep._submit_locked.call_args.args
         assert (kind, ctrl.batch_size, ctrl.active_batch) == (f"decode_b{width}", width, rows)
         result = ep.step_decode_burst(range(rows), k=8, stop_token_ids=(1,))
         _, _, rcb, k, inputs, burst_kind, init, advance = ext.submit_burst.call_args.args
@@ -186,7 +189,7 @@ def test_episode_and_k8_buckets():
         assert struct.unpack_from("<I", rcb, 48) == (1,)
         assert result.produced_counts == (1,) + (8,)*(rows-1)
     ep.step_decode([1, 2], bucket=4)
-    assert ep._submit.call_args.args[0] == "decode_b4"
+    assert ep._submit_locked.call_args.args[0] == "decode_b4"
     for bad in (1, 3, 8, 65):
         with pytest.raises(ValueError, match="bucket"):
             ep.step_decode([1, 2], bucket=bad)

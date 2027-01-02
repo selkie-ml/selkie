@@ -33,6 +33,19 @@ from .runner import Metal4Runner
 _CTRL_STRUCT = struct.Struct("<I8i8iif8i8f3I4I8i8fI5I")
 assert _CTRL_STRUCT.size == 256
 _SHORTLIST, _PREFILL, _LOGITS, _REPAIR = 1, 2, 4, 8
+MAX_QWEN4_QSA_LEN = 4096  # One entry per four positions in order[1024].
+MAX_QWEN4_LINEAR_LEN = 32768
+
+
+def _qwen4_max_context(config, weights=None, *, batched=False):
+    """Respect explicit checkpoint layer order and the default four-layer cycle."""
+    types = getattr(weights, "layer_types", getattr(config, "layer_types", None))
+    has_qsa = (config.layers >= 4 if types is None else
+               any(t.lower() not in ("linear_attention", "linear", "deltanet", "delta") for t in types))
+    # The optional MTP draft itself contains QSA. Batch tapes only run the target.
+    if not batched and getattr(weights, "draft", None) is not None:
+        has_qsa = True
+    return min(config.max_len, MAX_QWEN4_QSA_LEN if has_qsa else MAX_QWEN4_LINEAR_LEN)
 
 
 def _flags(**values):
@@ -677,7 +690,7 @@ class _Layout:
             c, None, getattr(weights, "layer_types", None), getattr(weights, "ple_layer_idx", ...))
         self.c, self.max_len = c, length
         self.shape_only = weights is None
-        self.draft = weights is None or weights.draft is not None
+        self.draft = length <= MAX_QWEN4_QSA_LEN if weights is None else weights.draft is not None
         self.nd = self.kinds.count("linear_attention")
         self.nq = c.layers - self.nd
         self.valid_vocab_size = _valid_vocab_size(c, valid_vocab_size)
@@ -805,14 +818,17 @@ class _Layout:
             self.add("shortlist_bitmap", bitmap.shape, "uint32", ro, bitmap)
 
 
-def build_qwen4_execution_plans(config, weights=None, *, max_len=4096, mode="direct_m4",
+def build_qwen4_execution_plans(config, weights=None, *, max_len=None, mode="direct_m4",
                                 draft_shortlist_size=32768, draft_fifo_cap=2048,
                                 valid_vocab_size: int | None = None,
                                 schedule_dag_opt: bool = False, eliminate_war_aliases: bool = True,
                                 guarded_burst=False):
-    """Build all tapes without importing an accelerator SDK. None selects a shape-only pair."""
+    """Build tapes without an accelerator SDK. Shape-only drafts require QSA capacity."""
     c = config
-    if (mode not in ("direct_m4", "hybrid_icb4") or not 1 <= max_len <= 4096
+    limit = _qwen4_max_context(c, weights)
+    if max_len is None:
+        max_len = min(limit, MAX_QWEN4_QSA_LEN)
+    if (mode not in ("direct_m4", "hybrid_icb4") or not 1 <= max_len <= limit
             or not 1 <= draft_fifo_cap <= 2048 or draft_shortlist_size < 1
             or c.budget < 4 or c.budget % 4 or c.kv_codec != "bf16"
             or c.n_heads % c.kv_heads or c.H_v % c.H_k
@@ -1318,9 +1334,10 @@ class Qwen4NativeMetal4Engine:
         self._programs = {}
 
     def open_episode(self, max_len=None, *, valid_vocab_size: int | None = None) -> Qwen4NativeEpisode:
-        length = self.config.max_len if max_len is None else index(max_len)
-        if not 1 <= length <= min(self.config.max_len, 4096):
-            raise ValueError("Episode must fit model capacity and 4096 positions")
+        limit = _qwen4_max_context(self.config, self.weights)
+        length = limit if max_len is None else index(max_len)
+        if not 1 <= length <= limit:
+            raise ValueError(f"Episode must fit model capacity and {limit} positions")
         valid_vocab = _valid_vocab_size(self.config, valid_vocab_size)
         key = (length, valid_vocab)
         if key not in self._programs:
@@ -1679,7 +1696,7 @@ class Qwen4BatchCtrl:
     def pack(self):
         n = len(self.tokens)
         if not (1 <= self.active_batch <= self.batch_size <= 64 and 0 <= self.batch_idx < 64
-                and 1 <= self.seq_len <= 8 and 1 <= self.max_len <= 4096
+                and 1 <= self.seq_len <= 8 and 1 <= self.max_len <= MAX_QWEN4_LINEAR_LEN
                 and n == len(self.pos) == self.active_batch*self.seq_len <= 64
                 and all(0 <= p < self.max_len for p in self.pos)):
             raise ValueError("Invalid Qwen4 batch control")
@@ -1749,7 +1766,7 @@ def _batch_program(config, weights, max_batch, max_len):
     from .runner import plan_to_ext_specs
 
     c = config
-    if (max_batch not in _BATCH_WIDTHS or not 1 <= max_len <= 4096
+    if (max_batch not in _BATCH_WIDTHS or not 1 <= max_len <= _qwen4_max_context(c, weights, batched=True)
             or c.kv_codec != "bf16" or c.budget < 4 or c.budget % 4
             or c.n_heads % c.kv_heads or c.H_v % c.H_k
             or c.rope_dim % 2 or not 0 <= c.rope_dim <= min(c.index_dim, c.head_dim)
@@ -1772,8 +1789,10 @@ def _batch_program(config, weights, max_batch, max_len):
     return (*plan_to_ext_specs((), named_plans=plans), layout)
 
 
-def build_qwen4_batched_program_spec(config, weights=None, *, max_batch=64, max_len=4096):
+def build_qwen4_batched_program_spec(config, weights=None, *, max_batch=64, max_len=None):
     """Portable, verified direct-Metal program using one runner lane per command."""
+    if max_len is None:
+        max_len = min(_qwen4_max_context(config, weights, batched=True), MAX_QWEN4_QSA_LEN)
     sources, buckets, layout = _batch_program(config, weights, max_batch, max_len)
     return sources, buckets, layout.ids
 
@@ -1790,8 +1809,9 @@ class Qwen4BatchedMetal4Engine:
         self.ext, self.config = ext, config
         self.weights = pack_qwen4_native_weights(weights, ext=ext)
         self.max_batch = index(max_batch)
-        self.max_len = min(config.max_len, 4096) if max_len is None else index(max_len)
-        if self.max_batch not in _BATCH_WIDTHS or not 1 <= self.max_len <= min(config.max_len, 4096):
+        limit = _qwen4_max_context(config, self.weights, batched=True)
+        self.max_len = limit if max_len is None else index(max_len)
+        if self.max_batch not in _BATCH_WIDTHS or not 1 <= self.max_len <= limit:
             raise ValueError("Invalid Qwen4 batch capacity")
         self._programs = {}
         self._compile_lock = RLock()

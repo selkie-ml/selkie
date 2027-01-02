@@ -853,7 +853,8 @@ def test_real_model_wave66a_session_wiring():
     assert real.moe_group_workspace_bytes(64 * 8, 128) == 5696
     for batch in (1, 4, 16, 64):
         driver, alloc, calls, spans = make_driver()
-        sess = real.Session(driver, alloc, moe_w, batch, 1024, capacity=2048)
+        # Wave 66 reserves eight-way MoE scratch independently of the chosen split.
+        sess = real.Session(driver, alloc, moe_w, batch, 1024, capacity=2048, w71_binding=False)
         if batch in (1, 4):
             assert sess.q4_partial is None
         else:
@@ -880,9 +881,9 @@ def test_real_model_wave66a_session_wiring():
 
     driver, alloc, calls, _ = make_driver()
     sess = real.Session(driver, alloc, moe_w, 1, 15, capacity=2048)
-    assert sess.moe_work is None and sess.moe_work_bytes == 0
+    assert sess.moe_work_bytes == real.moe_group_workspace_bytes(15 * 8, 128)
     sess.forward(True)
-    assert [op for op, *_ in calls if op.startswith("moe_bf16_")] == ["moe_bf16_decode"]
+    assert [op for op, *_ in calls if op.startswith("moe_bf16_")] == ["moe_bf16_grouped"]
 
 
 def test_wave66a_analytic_reductions():

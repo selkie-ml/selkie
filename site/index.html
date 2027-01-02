@@ -82,7 +82,7 @@
   </svg>
   <div class="wrap hero-grid">
     <div class="pitch">
-      <p class="eyebrow">Open source <span>·</span> Apache-2.0 <span>·</span> v0.5.0</p>
+      <p class="eyebrow">Open source <span>·</span> Apache-2.0 <span>·</span> v0.5.1</p>
       <h1>Fast <em>local</em> LLM inference. <span>Selkie compiles model graphs to native accelerator kernels so they run fast across platforms.</span></h1>
       <div class="actions">
         <a class="btn primary" href="benchmarks.html">Explore Benchmarks <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
@@ -125,9 +125,9 @@
   <div class="wrap">
     <div class="rule-title"><h2 class="kicker"><svg class="icon i-pulse" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12h6l3-9 4 18 3-9h6"/></svg> Silicon receipts</h2><a href="benchmarks.html">All benchmarks <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></div>
     <div class="stats">
-      <article id="receipt-amd"><h3><svg class="icon i-stack" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg> AMD MI300X</h3><p class="metric">4,675 <small>tok/s</small></p><p>Llama-3-8B Q4 at B=64 (+24.9% B=1) · Qwen3-8B Q4 308.5–4,276.1 tok/s · Qwen3-30B-A3B 275.6–3,548.9 tok/s (+28.0%)</p></article>
-      <article id="receipt-apple"><h3><svg class="icon i-chip" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v14H5zM9 9h6v6H9zM8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3m14-8h3m-3 4h3m-3 4h3"/></svg> Apple M5 Ultra</h3><p class="metric">2,449 <small>tok/s</small></p><p>Qwen3-8B 4-bit at B=64 · Inkling-2-Mini 299–1,569 tok/s (zero MLX) · Mistral-Small-3.1-24B GGUF 1.42× prefill vs llama.cpp</p></article>
-      <article id="receipt-blackwell"><h3><svg class="icon i-cube" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 20V12l9-5M3 7l9 5m-4.5-7.5 9 5v5"/></svg> NVIDIA B300 MIG &amp; TPU v6e</h3><p class="metric">4,656 <small>tok/s</small></p><p>TPU v6e Llama 4K int4+fwht (+26.8%) · DeepSeek-V2-Lite 3,985 tok/s · B300 MIG Qwen3-8B AWQ 2,244 tok/s (2.49× SGLang)</p></article>
+      <article id="receipt-amd"><h3><svg class="icon i-stack" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg> AMD MI300X</h3><p class="metric">4,626 <small>tok/s</small></p><p>Llama-3-8B Q4 at B=64 (+15.2% B=4) · Qwen3-8B Q4 300.5–4,229.8 tok/s (+16.2% B=4) · Qwen3-30B-A3B 272.8–3,505.5 tok/s (+9.9% B=4)</p></article>
+      <article id="receipt-apple"><h3><svg class="icon i-chip" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v14H5zM9 9h6v6H9zM8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3m14-8h3m-3 4h3m-3 4h3"/></svg> Apple M5 Ultra</h3><p class="metric">2,433 <small>tok/s</small></p><p>Qwen3-8B 4-bit at B=64 (1.54×–2.79× warm TTFT) · Inkling-2-Mini 299–1,569 tok/s (zero MLX) · Mistral-Small-3.1-24B GGUF 205.5 tok/s B=4 (+12.4%)</p></article>
+      <article id="receipt-blackwell"><h3><svg class="icon i-cube" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 20V12l9-5M3 7l9 5m-4.5-7.5 9 5v5"/></svg> NVIDIA B300 MIG &amp; TPU v6e</h3><p class="metric">4,656 <small>tok/s</small></p><p>TPU v6e Llama 4K int4+fwht (+26.8%) · DeepSeek-V2-Lite 3,985 tok/s · B300 MIG Qwen3-30B-A3B AWQ 2,264 tok/s (2.47× SGLang, +8.8% B=4)</p></article>
     </div>
   </div>
 </section>
@@ -201,7 +201,6 @@
         <a href="https://github.com/selkie-ml/selkie/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>
         <a href="https://github.com/selkie-ml/selkie/blob/main/CLA.md">CLA.md</a>
       </nav>
-      <span>Static zero-build monograph</span>
     </div>
   </footer>
 </body>

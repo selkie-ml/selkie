@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from selkie.serve.engine import BackendChecks, LogitsEngine
+from .hf_q4_kernels import MAX_METAL4_MODEL_LEN as _MAX_METAL4_MODEL_LEN
 
 if TYPE_CHECKING:
     from selkie.serve.hf_loader import BackendCapability, LoadedHFModel
@@ -24,6 +25,7 @@ def available() -> bool:
 
 
 _DEFAULT_CODEC = "q4_g64"
+_MAX_QWEN4_MODEL_LEN = 4096  # QSA block selection uses order[1024].
 
 
 def default_quant(family, source):
@@ -324,8 +326,12 @@ class _MetalEngine(LogitsEngine):
             if hasattr(self, "_batched"):
                 del self._batched
             table = getattr(getattr(native, "weights", None), "ple_table", None)
-            if table is not None:
-                table.close()
+            try:
+                if hasattr(native, "close"):
+                    native.close()
+            finally:
+                if table is not None:
+                    table.close()
 
 
 class _InklingMetalEngine(_MetalEngine):
@@ -527,11 +533,23 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
             raise checks.error(
                 f"found model_type={family!r} in config.json", "a qwen4* checkpoint",
                 "Select a Qwen4 model directory or an affine 4-bit (group size 64) Qwen3/Qwen2/Llama checkpoint.")
-        limit = min(4096, config.get("max_position_embeddings", 4096))
-        if gguf is not None and max_model_len == 4096:
-            max_model_len = limit
-        if qwen4 or inkling:
-            limit = min(limit, config.get("max_len", 4096))
+        if qwen4:
+            from types import SimpleNamespace
+            from .qwen4_plan import _qwen4_max_context
+            layers = config.get("num_hidden_layers", config.get("layers", 4))
+            model_len_cap = min(config.get("max_position_embeddings", 4096),
+                                config.get("max_len", config.get("max_position_embeddings", 4096)))
+            probe_cfg = SimpleNamespace(layers=layers, max_len=model_len_cap,
+                                        layer_types=config.get("layer_types"))
+            probe_weights = SimpleNamespace(layer_types=config.get("layer_types"),
+                                            draft=object() if use_mtp else None)
+            limit = _qwen4_max_context(probe_cfg, probe_weights)
+        else:
+            limit = min(_MAX_METAL4_MODEL_LEN, config.get("max_position_embeddings", 4096))
+            if inkling:
+                limit = min(limit, config.get("max_len", limit))
+            if gguf is not None and max_model_len == 4096:
+                max_model_len = min(max_model_len, limit)
         checks.model_len(max_model_len, limit)
     if qwen4:
         index = directory / "model.safetensors.index.json"
@@ -599,14 +617,15 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
                        else load_hf_q4_weights(directory, ext=ext))
             checks.vocabulary(tokenizer, weights.config.vocab_size)
             chunk = serving_prefill_chunk(profile, weights.config, max_model_len)
-            native = HFQ4Metal4Engine(weights, ext=ext, max_batch=1, max_seq_len=max_model_len, prefill_chunk=chunk)
+            native = HFQ4Metal4Engine(weights, ext=ext, max_batch=1, max_seq_len=max_model_len,
+                                      prefill_chunk=chunk, reuse_episode_slot=True)
             return _HFQ4MetalEngine(tokenizer, model_path, native, quant=codec,
                                     target_profile=profile,
                                     max_model_len=max_model_len, served_model_name=served_model_name)
     with checks.require(f"cannot load Qwen4 weights from {directory}",
                         "model.safetensors.index.json and matching safetensors shards",
                         "Check that all Qwen4 text shards listed in the index are present and intact."):
-        from .qwen4_plan import Qwen4NativeMetal4Engine, load_qwen4_native_weights
+        from .qwen4_plan import Qwen4NativeMetal4Engine, _qwen4_max_context, load_qwen4_native_weights
 
         if ple is not None:
             weights = load_qwen4_native_weights(directory, ext=ext, codec=codec, use_mtp=use_mtp)
@@ -619,7 +638,7 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
         with ExitStack() as cleanup:
             if weights.ple_table is not None:
                 cleanup.callback(weights.ple_table.close)
-            checks.model_len(max_model_len, weights.config.max_len)
+            checks.model_len(max_model_len, _qwen4_max_context(weights.config, weights))
             checks.vocabulary(tokenizer, weights.config.vocab)
             native = Qwen4NativeMetal4Engine(weights, ext=ext)
             engine = _MetalEngine(tokenizer, model_path, native, quant=codec,

@@ -16,8 +16,7 @@ pytest -q selkie/tests
 ```
 
 The CLI also runs as `python3 -m selkie`. Doctor checks source boundaries,
-imports and model contracts. For changes to the CLA workflow, install PyYAML
-and Node.js 22 or later so pytest can run the YAML and JavaScript tests.
+imports and model contracts.
 
 ## Start offline
 
@@ -38,10 +37,12 @@ accumulation precision, reference result and error tolerance.
 ## Test on hardware when available
 
 Selkie includes `metal4` for Apple GPUs, `cuda_cute` for NVIDIA GPUs,
-`tpu_pallas` for TPUs, `cpu_sme` for Arm SME and `apple_ane` for Apple
-Neural Engine planning. Install the matching Python extra (`metal`, `cuda`
-or `tpu`) where applicable. Live tests also need a supported device, SDK
-and kernel. Keep device-specific imports in the backend.
+`rocm_hip` for AMD GPUs, `tpu_pallas` for TPUs, `cpu_sme` for Arm SME
+and `apple_ane` for Apple Neural Engine planning. Metal, CUDA, and ROCm
+use native system libraries; optional Python extras are available through
+`selkie-ml[tpu]` (for example `python3 -m pip install -e '.[dev,tpu]'`)
+and `selkie-ml[dev]`. Live tests also need a supported device, SDK and
+kernel. Keep device-specific imports in the backend.
 
 Report the device, software versions, exact command and workload for live
 results. Label simulated estimates and measured timings separately. If you
@@ -82,40 +83,20 @@ remain authorized. If the party granting rights changes, sign again in that
 capacity before submitting further contributions.
 
 The pull request opener, commit authors and co-authors each sign from their
-own GitHub account. The maintainer and allowlisted bots are exempt.
-The GitHub API limits this check to 250 commits per pull request. Pull
-requests over 250 commits cannot be verified automatically. Please split them.
-
-If the target branch changes or has a different CLA from the default branch,
-wait for the bot to link the target version before signing. To sign as an individual,
-post this exact line in a new pull request comment.
+own GitHub account (the maintainer and allowlisted bots are exempt). To sign
+as an individual, post this exact line in a new pull request comment:
 
 ```text
 I have read the CLA Document and I hereby sign the CLA
 ```
 
-Only an individual with authority to bind an entity may sign for it. Append a space
-and `on behalf of <Entity Legal Name>` on the same line, replacing
-`<Entity Legal Name>` with the entity’s full legal name. Use plain text
-with single spaces and no surrounding quotes or extra lines. The workflow
-accepts names of 2–160 characters with at least two letters or numbers
-or one Han ideograph or Hangul syllable. Balanced parentheses such as
-`(NZ)`, `(주)` and `（株）` are allowed. Omit `@` signs, markup and placeholders.
+Only an individual with authority to bind an entity may sign for it. Append a
+space and `on behalf of <Entity Legal Name>` on the same line, replacing
+`<Entity Legal Name>` with the entity’s full legal name in plain text, without
+`@` mentions, quotes, markup, or placeholder text. Accepted CLA signatures and
+provenance metadata are recorded publicly on the `cla-signatures` branch. One
+signature covers future pull requests in that capacity for the same [CLA](CLA.md)
+text; post a new comment containing only `recheck` to refresh the check after
+linking an email or signing elsewhere.
 
-The public `cla-signatures` branch records the signer’s GitHub ID and login,
-signing capacity, named entity (if any), pull request number, comment ID and
-URL, workflow run ID, comment timestamp, accepted signing phrase, and the
-path, base commit SHA, Git blob ID, and SHA-256 hash of this version of `CLA.md`.
-
-One signature covers future pull requests in that capacity for the same CLA
-text and signing phrase. If either changes, read the CLA again and sign.
-The check verifies signatures by account. It cannot determine which party
-owns a contribution. If a capacity change fails, post a corrected signature
-or post `recheck` to keep your existing signature for the current CLA.
-After linking an email or signing elsewhere, post a new comment containing
-only `recheck` to refresh the check.
-Editing a comment does not trigger the workflow. Pushing a change to
-`CLA.md` rechecks open pull requests targeting that branch. If several
-open pull requests share a head commit, all must pass for it to turn green.
-
-Selkie commercial licensing inquiries go to [smat@selkie-ml.org](mailto:smat@selkie-ml.org).
+Formal CLA notices, third-party material approval requests, and Selkie commercial or alternative licensing inquiries go to [hello@selkie-ml.org](mailto:hello@selkie-ml.org).

@@ -427,11 +427,8 @@ def test_serve_cli(monkeypatch, capsys):
         assert cli.main(args + flags) == 0
     assert len(requests) == 3 and all(engine.info.backend == "echo" for engine in requests)
 
-    # Real resolver has **kwargs (no named execution_policy param): must fail loudly, not drop EXACT.
-    assert cli.main(["serve", "local", "--backend", "cuda_cute", "--execution-policy", "exact"]) == 1
-    assert "does not support --execution-policy exact" in capsys.readouterr().err
-    assert cli.main(["serve", "local", "--backend", "cuda_cute", "--execution-policy", "exact", "--json"]) == 1
-    assert "does not support --execution-policy exact" in json.loads(capsys.readouterr().out)["error"]
+    assert [engine.execution_policy for engine in requests] == ["exact", "bounded", "fast"]
+    assert selkie._resolve_serve_engine("local", backend="echo", execution_policy=None).info.backend == "echo"
 
     def resolve(model, *, execution_policy=None, **kwargs):
         return execution_policy

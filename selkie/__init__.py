@@ -6,7 +6,7 @@ import time
 from types import ModuleType
 from typing import Literal
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 __all__ = (
     "__version__", "Schedule", "InterconnectSpec", "LossSpec", "OptimizerSpec",
     "RematPlan", "ShardingPlan", "TrainingGraph", "build_training_graph",
@@ -105,19 +105,26 @@ def _probe_backend_blocker(name, device):
 
 
 def _resolve_serve_engine(model, *, backend="auto", quant="auto", max_model_len=4096,
-                          served_model_name=None, trust_model_dir=True, **kwargs):
+                          served_model_name=None, trust_model_dir=True, execution_policy=None, **kwargs):
     """Keep SDK imports behind explicit selection of a single local backend."""
     from pathlib import Path
     import platform
 
     from .serve.engine import BackendUnavailableError, EchoServeEngine
+    from .serve.hf_loader import _ALIASES
 
     if type(max_model_len) is not int or max_model_len <= 0:
         raise ValueError("max_model_len must be a positive integer")
     options = dict(max_model_len=max_model_len, served_model_name=served_model_name)
+    if execution_policy is not None:
+        from .lower.execution_policy import parse_execution_policy
+        execution_policy = parse_execution_policy(execution_policy, allow_fast_opt_in=True).value
     if backend == "echo":
-        return EchoServeEngine(model, **options, **kwargs)
-    backend = {"cpu": "cpu_sme", "tpu": "tpu_pallas"}.get(backend, backend)
+        engine = EchoServeEngine(model, **options, **kwargs)
+        if execution_policy is not None:
+            engine.execution_policy = execution_policy
+        return engine
+    backend = _ALIASES.get(backend, backend)
     if backend not in ("auto", "metal4", "rocm_hip", "cuda_cute", "cpu_sme", "tpu_pallas"):
         raise BackendUnavailableError(
             f"Unknown serving backend {backend!r}", backend=backend,
@@ -129,7 +136,7 @@ def _resolve_serve_engine(model, *, backend="auto", quant="auto", max_model_len=
             requirement="a trusted local model directory",
             hint="Select a checkpoint you trust or use --backend echo without weights.")
     detected = f"{platform.system()} {platform.machine()}"
-    if isinstance(model, str):
+    if isinstance(model, str) and not Path(model).exists():
         from .serve.hf_hub import is_hf_repo_id, resolve_or_download_hf_repo
 
         if is_hf_repo_id(model):
@@ -173,7 +180,15 @@ def _resolve_serve_engine(model, *, backend="auto", quant="auto", max_model_len=
                      "  Test without weights with `selkie serve demo --backend echo`.")
     try:
         adapter = import_module(f".backends.{backend}.serve_adapter", __name__)
-        return adapter.create_serve_engine(model, quant=quant, **options, **kwargs)
+        if execution_policy is not None:
+            from inspect import Parameter, signature
+            params = signature(adapter.create_serve_engine).parameters
+            if "execution_policy" in params or any(p.kind == Parameter.VAR_KEYWORD for p in params.values()):
+                options["execution_policy"] = execution_policy
+        engine = adapter.create_serve_engine(model, quant=quant, **options, **kwargs)
+        if execution_policy is not None and getattr(engine, "execution_policy", None) is None:
+            engine.execution_policy = execution_policy
+        return engine
     except BackendUnavailableError:
         raise
     except (ImportError, OSError, RuntimeError, ValueError) as exc:

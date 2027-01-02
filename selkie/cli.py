@@ -5,6 +5,7 @@ import csv
 import graphlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import platform
 import sys
@@ -92,25 +93,16 @@ def _run_numcheck(args):
 
 
 def _serving_engine(args):
-    from inspect import signature
+    from .serve.hf_loader import _ALIASES
 
     resolver = getattr(sys.modules.get("selkie"), "_resolve_serve_engine", None)
     if not callable(resolver):
         raise RuntimeError("Serving requires the selkie package entry point")
-    options = dict(backend=args.backend, quant=args.quant, max_model_len=args.max_model_len,
-                   served_model_name=args.served_model_name)
+    options = dict(backend=_ALIASES.get(args.backend, args.backend), quant=args.quant,
+                   max_model_len=args.max_model_len, served_model_name=args.served_model_name)
     if getattr(args, "execution_policy", None) is not None:
         from .lower.execution_policy import policy_config_from_args
-        policy_cfg = policy_config_from_args(args)
-        if args.backend != "echo":
-            # The current resolver passes arbitrary kwargs through to strict adapters.
-            if "execution_policy" in signature(resolver).parameters:
-                options["execution_policy"] = policy_cfg.policy.value
-            else:
-                raise ValueError(
-                    f"Serving backend {args.backend!r} does not support "
-                    f"--execution-policy {policy_cfg.policy.value}"
-                )
+        options["execution_policy"] = policy_config_from_args(args).policy.value
     return resolver(args.model, **options)
 
 
@@ -121,7 +113,7 @@ def _serve(args):
         raise ValueError("--port must be between 0 and 65535")
     engine = _serving_engine(args)
     return run_server(engine, host=args.host, port=args.port, api_key=args.api_key,
-                      json_output=args.json)
+                      json_output=args.json, cors_origin=args.cors_origin)
 
 
 def _run(args):
@@ -957,6 +949,8 @@ def _imports(tree, package):
 
 _BINARY_MEDIA_SUFFIXES = frozenset({
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff", ".woff2",
+    ".safetensors", ".gguf", ".pt", ".pth", ".bin", ".onnx", ".npz", ".npy",
+    ".so", ".dylib", ".dll", ".cubin", ".hsaco", ".metallib",
 })
 
 
@@ -977,16 +971,24 @@ def _source_checks(root):
     # A wheel shares its parent directory with unrelated distributions.
     checkout = root.parent
     scope = checkout if (checkout / "pyproject.toml").is_file() and (checkout / ".git").exists() else root
-    for path in sorted(scope.rglob("*")):
-        relative = path.relative_to(scope)
-        if set(relative.parts) & {".git", "__pycache__", ".pytest_cache"}:
-            continue
-        raw = path.read_bytes() if path.is_file() and path.suffix.lower() not in _BINARY_MEDIA_SUFFIXES else None
-        files.append((relative, relative.as_posix().encode(), raw))
-        if raw is None or not path.is_relative_to(root) or path.suffix != ".py":
-            continue
-        parts = path.relative_to(root.parent).with_suffix("").parts
-        paths[".".join(parts[:-1] if parts[-1] == "__init__" else parts)] = path, raw
+    ignored = {".venv", "venv", ".git", "node_modules", "__pycache__",
+               ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+    for directory, dirs, names in os.walk(scope):
+        dirs[:] = sorted(d for d in dirs if d not in ignored)
+        for name in sorted(dirs + names):
+            if name == ".git":
+                continue
+            path = Path(directory) / name
+            relative = path.relative_to(scope)
+            raw = None
+            if (path.suffix.lower() not in _BINARY_MEDIA_SUFFIXES
+                    and path.is_file() and path.stat().st_size <= 2 << 20):
+                raw = path.read_bytes()
+            files.append((relative, relative.as_posix().encode(), raw))
+            if raw is None or not path.is_relative_to(root) or path.suffix != ".py":
+                continue
+            parts = path.relative_to(root.parent).with_suffix("").parts
+            paths[".".join(parts[:-1] if parts[-1] == "__init__" else parts)] = path, raw
     # Parse large checkouts alongside the byte scan. Ordered results retain
     # the same diagnostics and graph insertion order as a serial walk.
     parallel = len(paths) >= 100 and not current_process().daemon
@@ -1222,7 +1224,7 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
         try:
             selkie_version = _pkg_version("selkie-ml")
         except PackageNotFoundError:
-            selkie_version = "0.5.0"
+            selkie_version = "0.5.1"
     parser.add_argument("--version", action="version", version=selkie_version)
     commands = parser.add_subparsers(dest="command", required=True)
     importer = commands.add_parser("import-hf", help="Import a static trace or verify portable CoreIR",
@@ -1285,10 +1287,12 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
         if name in ("serve", "run"):
             cmd.add_argument("model", help="Local directory, GGUF file, Hub org/repo, or echo model name")
             cmd.add_argument("--backend", choices=("auto", "rocm_hip", "cuda_cute", "metal4",
-                                                   "cpu_sme", "tpu_pallas", "echo"),
+                                                   "cpu_sme", "tpu_pallas", "echo",
+                                                   "cuda", "metal", "rocm", "hip", "cpu", "tpu"),
                              default="auto", help="Use echo only for testing")
-            cmd.add_argument("--quant", choices=("auto", "bf16", "fp16", "q4", "q4_g64", "q8",
-                                                 "mxfp4", "nvfp4", "gguf", "awq"),
+            cmd.add_argument("--quant", choices=("auto", "bf16", "fp16", "f32", "q4", "q4_g64", "q4_g128",
+                                                 "q8", "fp8", "fp8_e4m3fn", "mxfp4", "nvfp4", "gguf",
+                                                 "awq", "gptq", "compressed_tensors"),
                              default="auto")
             cmd.add_argument("--max-model-len", type=int, default=4096)
             cmd.add_argument("--served-model-name")
@@ -1300,6 +1304,7 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
                 cmd.add_argument("--host", default="127.0.0.1")
                 cmd.add_argument("--port", type=int, default=8000)
                 cmd.add_argument("--api-key", help="Require a Bearer token on /v1/*")
+                cmd.add_argument("--cors-origin", help="Allow browser requests from this origin (or * for all)")
             continue
         if name == "hw-detect":
             cmd.add_argument("--probe", action="store_true", help="Check estimates against a live sample")

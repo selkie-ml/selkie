@@ -63,7 +63,7 @@ class _Client:
             resp = conn.getresponse()
             raw = resp.read()
             assert resp.status == status, raw
-            assert resp.headers["Access-Control-Allow-Origin"] == "*"
+            assert resp.headers.get("Access-Control-Allow-Origin") == self.server.cors_origin
             if resp.headers.get_content_type() == "text/event-stream":
                 assert resp.headers["Cache-Control"] == "no-cache"
                 assert resp.headers["X-Accel-Buffering"] == "no"
@@ -88,10 +88,10 @@ class _Client:
 
 
 @contextmanager
-def running(engine=None, api_key=None):
+def running(engine=None, api_key=None, cors_origin=None):
     engine = engine or EchoServeEngine("test", max_model_len=128)
     try:
-        httpd = create_server(engine, port=0, api_key=api_key)
+        httpd = create_server(engine, port=0, api_key=api_key, cors_origin=cors_origin)
     except PermissionError:
         # Some sandboxes deny bind and AF_INET. Exercise the same threaded
         # dispatch and HTTP wire protocol over a pair of local pipes.
@@ -104,7 +104,7 @@ def running(engine=None, api_key=None):
             def server_activate(self):
                 pass
 
-        httpd = PairedServer(("localhost", 0), engine, api_key)
+        httpd = PairedServer(("localhost", 0), engine, api_key, cors_origin)
         with httpd:
             yield _Client(httpd, True)
     else:

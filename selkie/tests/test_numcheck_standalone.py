@@ -17,13 +17,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_standalone_sources():
-    banned = ["geo" + "meter", "frontier" + "_4way", "geo" + "meter_frontier",
-              "ink" + "ling", "ds" + "park", "lo" + "d_", "/Users/" + "smat", "/home/" + "lod"]
+    import re
+    from selkie._audit import reserved_identifier
     paths = [*(ROOT / "numcheck").rglob("*.py"), *(ROOT / "tests").glob("test_numcheck_*.py"),
              *(ROOT / "backends").glob("*/numcheck.py")]
     for path in paths:
-        source = path.read_text()
-        assert not any(word.lower() in source.lower() for word in banned), path.name
+        raw = path.read_bytes()
+        assert not reserved_identifier(raw), path.name
+        source = raw.decode()
+        assert not re.search(r"/(?:Users|home)/", source), path.name
         if path.parent.name == "tests" or path.parent.parent.name == "backends":
             continue
         assert _layer(f"selkie.numcheck.{path.stem}") == 3

@@ -1,10 +1,18 @@
-"""Dense FP16 G128 decode plans and NVRTC extensions to pure_decode."""
+"""FP16 G128 projection plans and NVRTC extensions to pure_decode."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import product
+from math import isfinite
+
+from selkie.lower.batch_regime_solver import (
+    BackendCaps, BatchRegimeSolver, KernelCapability, MissingRegimeError, RegimeQuery,
+    calibrated_backend_caps, sm103a_mig_caps, sm89_caps,
+)
 
 EXTENDED_BATCHES = (1, 2, 3, 4, 6, 8, 12, 16, 32, 64)
 DEVICES = {(10, 3, 18): "p48_mig", (8, 9, 58): "p48_l4"}
 EPILOGUES = ("qkv", "residual", "gate_up", "gate_up_swiglu")
+B4_SPLIT_K_CHOICES = (1, 2, 4)
 ATTENTION_SPLITS = (1, 2, 4, 8, 16)
 PART_BYTES = 132 * 4
 GQA_SMEM_BYTES = 2 * 2 * 16 * 128 * 2 + 8 * PART_BYTES
@@ -25,14 +33,57 @@ _SPLITS = {
 }
 
 
-def eligible_profile(driver, cfg, *, bf16, pair_packed):
-    if (bf16 or not pair_packed or cfg.moe_experts or cfg.quant_format != "awq"
-            or cfg.group_size != 128 or cfg.head_dim != 128 or cfg.heads != 4*cfg.kv_heads
-            or cfg.width % 128 or cfg.ffn % 128):
-        return None
-    # Both head widths are multiples of 128. Width and FFN are each used
-    # as K and N, so the K constraint also implies complete N16 tiles.
+# Default incremental costs for the split-K kernels in a replayed graph.
+_TMMA_COSTS = dict(launch_us=0.5, barrier_us=0.3)
+
+
+def cuda_backend_caps(driver, *, calibrated_profile=None, calibration_fit=None, tmma=False) -> BackendCaps:
+    if calibrated_profile is None:
+        calibrated_profile = getattr(driver, "calibrated_profile", None)
+    if calibration_fit is None:
+        calibration_fit = getattr(driver, "calibration_fit", None)
+    base = _device_caps(driver)
+    if tmma:
+        base = replace(base, **_TMMA_COSTS)
+    return calibrated_backend_caps(base, calibrated_profile, calibration_fit)
+
+
+def _device_caps(driver) -> BackendCaps:
+    major = getattr(driver, "compute_major", 0)
+    sms = getattr(driver, "sm_count", None)
+    device = major, getattr(driver, "compute_minor", None), sms
+    if device == (10, 3, 18):
+        return sm103a_mig_caps()
+    if device == (8, 9, 58):
+        return sm89_caps()
+    base = sm103a_mig_caps() if major >= 10 else sm89_caps()
+    try:
+        bandwidth = driver.device_telemetry().get("theoretical_dram_gbs")
+    except (AttributeError, OSError, RuntimeError, TypeError):
+        bandwidth = None
+    if type(bandwidth) not in (int, float) or not isfinite(bandwidth) or bandwidth <= 0:
+        bandwidth = base.hbm_gbs
+    return replace(base, cores=sms if type(sms) is int and sms > 0 else base.cores, hbm_gbs=bandwidth)
+
+
+def device_profile(driver) -> str | None:
     return DEVICES.get((driver.compute_major, driver.compute_minor, getattr(driver, "sm_count", None)))
+
+
+def eligible_tmma_abi(cfg, *, bf16, pair_packed) -> bool:
+    return (not bf16 and pair_packed and cfg.group_size == 128 and cfg.head_dim == 128
+            and cfg.quant_format in ("awq", "compressed_tensors", "gptq")
+            and cfg.width % 128 == 0 and (cfg.heads * cfg.head_dim) % 128 == 0
+            and (cfg.kv_heads * cfg.head_dim) % 128 == 0
+            and (bool(cfg.moe_experts) or cfg.ffn % 128 == 0))
+
+
+def eligible_gqa_db(cfg) -> bool:
+    return not cfg.moe_experts and cfg.head_dim == 128 and cfg.heads == 4 * cfg.kv_heads
+
+
+def eligible_profile(driver, cfg, *, bf16, pair_packed) -> str | None:
+    return device_profile(driver) if eligible_tmma_abi(cfg, bf16=bf16, pair_packed=pair_packed) else None
 
 
 def tmma_smem_bytes(batch, kg):
@@ -59,14 +110,21 @@ class Wave48Dispatch:
     profile: str
 
     @property
+    def _suffix(self):
+        default_sk = _GEOMETRY[self.profile][self.batch][3]
+        return "" if self.split_k == default_sk else f"_sk{self.split_k}"
+
+    @property
     def name(self):
         if not self.use_tmma:
             return f"awq_panel_gemv_{self.epilogue}_h2_w"
-        return f"tmma_{self.epilogue}_b{self.batch}"
+        return f"tmma_{self.epilogue}_b{self.batch}{self._suffix}"
 
     @property
     def reduction(self):
-        return f"tmma_splitk_reduce_{self.epilogue}_b{self.batch}" if self.split_k > 1 else None
+        if self.split_k == 1:
+            return None
+        return f"tmma_splitk_reduce_{self.epilogue}_b{self.batch}{self._suffix}"
 
     def widths(self, n, kv):
         if self.epilogue == "qkv":
@@ -96,7 +154,7 @@ class Wave48Dispatch:
         return PART_BYTES*self.batch*heads*self.attn_splits if self.attn_splits > 1 else 0
 
 
-def dispatch(profile, batch, epilogue, attn_splits_override=None):
+def dispatch(profile, batch, epilogue, attn_splits_override=None, *, split_k=None):
     if profile not in _GEOMETRY or batch not in EXTENDED_BATCHES or epilogue not in EPILOGUES:
         raise ValueError("unsupported Wave 48 dispatch")
     overrides = attn_splits_override or {}
@@ -105,16 +163,59 @@ def dispatch(profile, batch, epilogue, attn_splits_override=None):
         raise ValueError("invalid attention split override")
     splits = overrides.get(batch, _SPLITS[profile][batch])
     geom = _GEOMETRY[profile][batch]
+    if split_k is not None:
+        if batch != 4 or type(split_k) is not int or split_k not in B4_SPLIT_K_CHOICES:
+            raise ValueError("unsupported Wave 48 split-K override")
+        # Dual fused gate_up_swiglu at sk=1 uses kg=1 so both gate and up weight
+        # pipes fit in 2 TmmaWeight structs (matching kg=2 single-matrix registers).
+        kg = 1 if (epilogue == "gate_up_swiglu" and split_k == 1) else geom[2]
+        geom = (geom[0], geom[1], kg, split_k)
     if batch > 1:
         tmma_smem_bytes(batch, geom[2])
     return Wave48Dispatch(batch, epilogue, *geom, splits, batch > 1, batch > 1, profile)
 
 
+def solve_dense_mode(driver, batch: int, n_dims: tuple[int, ...], k: int) -> str:
+    """Use BatchRegimeSolver to select SIMT GEMV ('h2_w') vs Tensor MMA ('mma')."""
+    caps = cuda_backend_caps(driver)
+    try:
+        plan = BatchRegimeSolver(caps).solve(RegimeQuery("dense_proj", batch, n_dims, k, "awq_u4"))
+    except MissingRegimeError:
+        return "mma" if batch > 1 else "h2_w"
+    return "h2_w" if plan.runs[0].engine_family == "simt_vec" else "mma"
+
+
+def solve_dispatch(profile, batch, epilogue, n, k, kv=0, attn_splits_override=None, *, caps=None) -> Wave48Dispatch:
+    if batch != 4:
+        return dispatch(profile, batch, epilogue, attn_splits_override)
+    if caps is None:
+        caps = replace(sm103a_mig_caps() if profile == "p48_mig" else sm89_caps(), **_TMMA_COSTS)
+    unsplit = KernelCapability("tmma_sk1", ("dense_proj",), "tensor_mma", (4,), (64,), (128, 256), (1,),
+                               n_align=16, k_align=128, supports_dual=True, supports_qkv=True,
+                               barriers_per_k_group=1)
+    split = replace(unsplit, symbol="tmma_sk", supports_dual=False,
+                    split_k_choices=(2,) if (profile == "p48_mig" and k <= 4096) else (2, 4))
+    # Model two resident CTAs per SM.
+    tmma_caps = replace(caps, cores=caps.cores * 2, kernels=(unsplit, split))
+    if epilogue == "qkv":
+        widths = (n, kv, kv)
+    elif epilogue in ("gate_up", "gate_up_swiglu"):
+        widths = (n, n)
+    else:
+        widths = (n,)
+    try:
+        plan = BatchRegimeSolver(tmma_caps).solve(RegimeQuery("dense_proj", 4, widths, k, "awq_u4"))
+        sk = plan.runs[0].split_k
+    except MissingRegimeError:
+        sk = 1
+    return dispatch(profile, batch, epilogue, attn_splits_override, split_k=sk)
+
+
 def _entries(profile):
     yield "attention_decode_gqa_db", _GQA
     for batch in EXTENDED_BATCHES[1:]:
-        for op in EPILOGUES:
-            plan = dispatch(profile, batch, op)
+        for op, sk in product(EPILOGUES, B4_SPLIT_K_CHOICES if batch == 4 else (None,)):
+            plan = dispatch(profile, batch, op, split_k=sk)
             params = f"{batch},{op.upper()},{plan.warps},{plan.nt_w},{plan.kg},{plan.split_k}"
             yield plan.name, (
                 f'extern "C" __global__ __launch_bounds__({plan.warps*32}) void {plan.name}(TMMA_ARGS) {{\n'
@@ -264,15 +365,17 @@ __device__ __forceinline__ void tmma_smem_impl(const uint4* x, Matrix a, Matrix 
     }
     int col=warp*W;
     float sum[NT_W][NB][4]={}, up[dual ? NT_W : 1][dual ? NB : 1][4]={};
-    TmmaWeight pipe[KG][NT_W];
+    TmmaWeight pipe[KG][NT_W], pipe_b[dual && NB<=2 ? KG : 1][dual && NB<=2 ? NT_W : 1];
     if(start<groups) {
         stage_x<BM,WARPS,KG>(xs[0],x,groups,start);
         if constexpr(!(dual && NB>2)) {
             #pragma unroll
             for(int s=0;s<KG;++s)
                 #pragma unroll
-                for(int t=0;t<NT_W;++t)
+                for(int t=0;t<NT_W;++t) {
                     pipe[s][t]=tmma_load(a,col+16*t,n,start+s,groups);
+                    if constexpr(dual) pipe_b[s][t]=tmma_load(b,col+16*t,n,start+s,groups);
+                }
         }
     }
     constexpr int stride=SK*KG;
@@ -300,8 +403,11 @@ __device__ __forceinline__ void tmma_smem_impl(const uint4* x, Matrix a, Matrix 
                     TmmaWeight cur=pipe[s][t];
                     pipe[s][t]=tmma_load(a,col+16*t,n,g+stride,groups);
                     tmma_group<BM>(tile,cur,sum[t]);
-                    if constexpr(dual)
-                        tmma_group<BM>(tile,tmma_load(b,col+16*t,n,g,groups),up[t]);
+                    if constexpr(dual) {
+                        TmmaWeight cur_b=pipe_b[s][t];
+                        pipe_b[s][t]=tmma_load(b,col+16*t,n,g+stride,groups);
+                        tmma_group<BM>(tile,cur_b,up[t]);
+                    }
                 }
             }
         }

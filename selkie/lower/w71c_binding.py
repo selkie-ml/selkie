@@ -127,7 +127,7 @@ def verify_bf16_pack_finite_endpoints(bf16_u16, *, group_size=64, q_max=15,
 
 @dataclass(frozen=True, slots=True)
 class W71BindingConfig:
-    enabled: bool = False
+    enabled: bool = True
     use_finite_dequant: bool = True
     use_unified_split_k: bool = True
     use_b16_v2h4_s8: bool = True
@@ -138,6 +138,7 @@ class W71BindingConfig:
     use_b1_b4_stream_nt: bool = False
     arch: str = "gfx942"
     topology: ChipletTopology = MI300X_CHIPLET_TOPOLOGY
+    max_coop_grid: int = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,7 +207,8 @@ def _solve(op, launch, config, cu_count, fallback, **attention):
         geom = solve_launch_geometry_v1(op=op, q4_launch=launch, cu_count=cu_count,
                                         fallback=fallback, **attention)
     except ModuleNotFoundError as exc:
-        if exc.name not in ("selkie.lower.hw_solver", "selkie.lower.w71a_solver"):
+        if exc.name not in ("selkie.lower.hw_solver", "selkie.lower.w71a_solver",
+                            "selkie.lower.batch_regime_solver"):
             raise
         return fallback
     validate_launch_geometry(geom, topology=config.topology)
@@ -257,11 +259,14 @@ def bind_dense_q4_launch(op: str, q4_launch: Q4LaunchV1, *, batch: int, cu_count
         grid = ceil(q.m / q.bm) * ceil(total_n / cols_per_cta) * q.split_k
     reuse = min(q.m, q.bm) if mfma else 1
     kernel, flags = _dispatch(q, cfg, finite_certified, capabilities)
-    if cfg.enabled and cfg.use_b1_b4_stream_nt and batch == 1 and kernel + "_stream" in capabilities:
+    streamable = batch in (1, 4) and reuse == 1
+    # HIP explicit *_stream symbols enforce d[0] == 1; B=4 uses the M4 streaming load policy.
+    if cfg.enabled and cfg.use_b1_b4_stream_nt and batch == 1 and reuse == 1 and kernel + "_stream" in capabilities:
         kernel += "_stream"
-    stream = (variant == 2 and kernel.startswith("q4_g64_gemv_") and (
-        batch == 4 and os.getenv("GFX942_Q4_M4_STREAM") != "0"
-        or batch == 1 and (kernel.endswith("_stream") or os.getenv("GFX942_Q4_B1_STREAM") == "1")))
+    stream = (streamable and variant == 2 and kernel.startswith("q4_g64_gemv_") and (
+        kernel.endswith("_stream")
+        or batch == 4 and os.getenv("GFX942_Q4_M4_STREAM") != "0"
+        or batch == 1 and os.getenv("GFX942_Q4_B1_STREAM") == "1"))
     dispatch_tag = (kernel, sorted(flags)) if (kernel != q.kernel_key or flags) else None
     geom = _geometry(
         op, cfg, batch, cu_count, grid, mfma and cfg.topology.supports_domain_swizzle,
@@ -271,7 +276,8 @@ def bind_dense_q4_launch(op: str, q4_launch: Q4LaunchV1, *, batch: int, cu_count
         cache_policy=CachePolicy.STREAM_CS_NT if stream else CachePolicy.DEFAULT,
         finite_certified=finite_certified, atom_kind="mfma_16x16x16" if mfma else "gemv")
     if cfg.enabled:
-        geom = _solve(op, q, cfg, cu_count, geom)
+        extra = {"extra_n": extra_n} if extra_n else {}
+        geom = _solve(op, q, cfg, cu_count, geom, **extra)
     geom.validate_q4_launch_match(q)
     return BoundQ4Projection(op, q, geom, kernel, flags, q.workspace_bytes)
 
@@ -288,6 +294,8 @@ def bind_moe_grouped_launch(op: str, q4_launch: Q4LaunchV1, *, batch: int, exper
     workspace = moe_group_workspace_bytes(routes, experts) if q.grouped else 0
     if workspace != q.workspace_bytes:
         raise ValueError("inconsistent expert workspace")
+    # HIP launch_experts_grouped executes MFMA for m >= 16 and experts_grouped_vec below 16,
+    # while moe_group_build binds unconditionally whenever q.grouped is True.
     mfma = q.grouped and batch >= 16
     # Captured grouped grids include the bounded tail of inactive descriptors.
     grid = (min(routes, experts + 1 + routes // 16) * ceil(q.n / q.bn)
@@ -341,13 +349,15 @@ def bind_flash_decode_launch(op: str, *, batch: int, heads: int, kv_heads: int, 
     active = cfg.enabled and variant == 2
     gqa, splits = default_gqa_heads, default_splits
     has_w71b_attn = "gqa_decode_attn_w71b_bf16" in capabilities
-    v2h4 = (active and batch == 16 and cfg.use_b16_v2h4_s8 and (heads // kv_heads) % 4 == 0
+    total_heads = batch * heads
+    v2h4 = (active and splits > 1 and cfg.max_coop_grid < total_heads < 1536
+            and cfg.use_b16_v2h4_s8 and (heads // kv_heads) % 4 == 0
             and ("gqa_v2h4_s8" in capabilities or has_w71b_attn))
     if v2h4:
         gqa, splits = 4, 8
     if cfg.arch == "gfx942" and splits & (splits - 1):
         splits = 1 << (splits - 1).bit_length()
-    large = active and batch == 64 and batch * heads >= 1536 and splits == 1
+    large = active and total_heads >= 1536 and splits == 1
     has_cta_xcd = "gqa_cta_xcd" in capabilities or has_w71b_attn
     swizzle = (large and experts > 0 and cfg.use_b64_cta_xcd
                and cfg.topology.supports_domain_swizzle and has_cta_xcd)
@@ -359,7 +369,7 @@ def bind_flash_decode_launch(op: str, *, batch: int, heads: int, kv_heads: int, 
         gqa = 8 if (heads // kv_heads) % 8 == 0 else 4
     elif swizzle and "gqa_cta_xcd" in capabilities:
         kernel = "gqa_decode_attn_cta_xcd_bf16"
-    fast = (active and batch == 1 and cfg.use_b1_fast_attn_reduce
+    fast = (active and splits > 1 and total_heads <= cfg.max_coop_grid and cfg.use_b1_fast_attn_reduce
             and ("attn_reduce_fast" in capabilities or has_w71b_attn))
     # W71bAttnFlags uses one parent launch for all producer/reducer pairs.
     combined = has_w71b_attn and (fast or v2h4 or mfma or swizzle)

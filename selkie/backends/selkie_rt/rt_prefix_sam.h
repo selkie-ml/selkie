@@ -410,7 +410,7 @@ inline void synthesize_sam_neural_hazards(int32_t sam_match_len, int32_t sam_dra
     }
 }
 
-// Track-20 primary-branch-first fork split index for M = 8.
+// Primary-branch-first fork split index for M = 8.
 inline int32_t binary_fork_cut_m8(int32_t root_bin) noexcept {
     if (root_bin <= 6) return 5;
     if (root_bin <= 11) return 6;
@@ -457,7 +457,7 @@ inline bool plan_prefix_waterfill(const WaterFillStreamInput *streams, int32_t n
             surv *= hj;
             val[i][m] = val[i][m - 1] + surv;
         }
-        // Track-20 M=8 binary fork evaluation (primary-branch-first numbering).
+        // M=8 binary fork evaluation (primary-branch-first numbering).
         if (streams[i].allow_binary_fork && mn >= 8
             && streams[i].binary_fork_root_bin >= 0 && streams[i].binary_fork_root_bin < 15
             && streams[i].fork_child2_mass > 0.0) {

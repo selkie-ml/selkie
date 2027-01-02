@@ -176,11 +176,12 @@ def client():
 
 
 def test_routes_and_auth():
-    with _running(api_key="secret") as client:
+    with _running(api_key="secret", cors_origin="*") as client:
         assert client("/health") == dict(status="ok", backend="echo", model="test", max_model_len=128)
         headers = client(CHAT, method="OPTIONS", status=204)
-        assert headers["Access-Control-Allow-Headers"] == "Authorization, Content-Type"
-        assert headers["Access-Control-Allow-Methods"] == "GET, POST, OPTIONS"
+        assert headers["Access-Control-Allow-Headers"].startswith("Authorization, Content-Type, X-Stainless-Lang")
+        assert "X-Stainless-*" not in headers["Access-Control-Allow-Headers"]
+        assert headers["Access-Control-Allow-Methods"] == "GET, HEAD, POST, OPTIONS"
         assert client("/v1/models", status=401)["error"]["type"] == "authentication_error"
         client(TEXT, BODY, headers={"Authorization": "Bearer wrong"}, status=401)
         auth = {"Authorization": "Bearer secret"}
@@ -260,7 +261,7 @@ def test_invalid_parameters(client, change):
 def test_errors(client):
     for path, body in [(TEXT, b"{"), (TEXT, []), (TEXT, {"model": "test"}), (TEXT, {"prompt": "abc"}),
                        (CHAT, BODY), (CHAT, dict(BODY, messages=[])),
-                       (CHAT, dict(BODY, messages=[dict(role="user", content=None)]))]:
+                       (CHAT, dict(BODY, messages=[dict(role="user", content=42)]))]:
         client(path, body, status=400)
     err = client(TEXT, dict(BODY, model="other"), status=404)
     assert err["error"]["code"] == "model_not_found"
@@ -360,7 +361,7 @@ def test_cli(monkeypatch):
                      "--max-model-len", "32", "--api-key", "key", "--port", "0"]) == 0
     info = seen.pop("info")
     assert (info.model_name, info.backend, info.max_model_len) == ("served", "echo", 32)
-    assert seen == dict(host="127.0.0.1", port=0, api_key="key", json_output=False)
+    assert seen == dict(host="127.0.0.1", port=0, api_key="key", json_output=False, cors_origin=None)
     assert cli.main(["serve", "local", "--backend", "echo", "--max-model-len", "0"]) == 1
 
 

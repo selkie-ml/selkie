@@ -235,7 +235,7 @@ def _time(ep, prompts, trajectories, args, *, expert_counts=None):
     if ep.cfg.moe_experts:
         traffic = pure_moe.byte_counts(ep.cfg, ep.vocab, batch=ep.batch_size, positions=positions,
                                        expert_counts=expert_counts)
-        profile.update(traffic, moe_b4_mode=ep.moe_b4_mode)
+        profile.update(traffic, moe_b4_mode=ep.moe_b4_mode, moe_regime_mode=getattr(ep, "moe_regime_mode", None))
         size = traffic["total_bytes"]
     else:
         size = _bytes(ep.cfg, ep.vocab)
@@ -326,7 +326,7 @@ def main(argv=None):
     parser.add_argument("--quant", default="auto",
                         choices=("auto", "bf16", "fp16", "awq", "compressed_tensors", "gptq"))
     parser.add_argument("--ctx", type=int, help="time decode at this KV length after normal prompt parity")
-    parser.add_argument("--moe-b4-mode", choices=("mma", "gemv"), default="mma")
+    parser.add_argument("--moe-b4-mode", choices=("auto", "mma", "gemv"), default="auto")
     parser.add_argument("--batches", default="1,4,16", type=lambda s: list(map(int, s.split(","))))
     parser.add_argument("--kernel-profile", choices=pure_decode.PROFILES,
                         help="force a decode profile, otherwise select by device and checkpoint layout")

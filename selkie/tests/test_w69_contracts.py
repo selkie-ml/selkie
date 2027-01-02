@@ -15,9 +15,6 @@ from selkie import representation_contracts as c
 
 
 ROOT = Path(__file__).resolve().parents[2]
-OWNER_SPEC = importlib.util.spec_from_file_location("w69_owners", ROOT / "tools/w69_owners.py")
-owners = importlib.util.module_from_spec(OWNER_SPEC)
-OWNER_SPEC.loader.exec_module(owners)
 ERROR = c.ContractValidationError
 OP = c.TapeOpcode
 T = c.TapeOp
@@ -59,7 +56,7 @@ def run(*args):
 
 
 def test_stdlib_ast():
-    for module in (c, owners):
+    for module in (c,):
         tree = ast.parse(Path(module.__file__).read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
@@ -276,51 +273,6 @@ def test_gather_budget():
             validate(replace(SPEC, **updates), l1i_bytes=196608)
     with pytest.raises(ERROR):
         validate(SPEC, l1i_bytes=196608, expected_reuse_tokens=159)
-
-
-def test_ownership_manifest():
-    summary = run("tools/w69_owners.py", "--check")
-    counts = dict(item.split("=") for item in summary.split())
-    assert counts["overlaps"] == counts["unmatched"] == "0"
-    assert all(int(counts[k]) > 0 for k in ("69A", "69B", "69C", "frozen"))
-    for path in owners.A0:
-        assert owners.classify(path) == "frozen"
-    for backend in ("cpu_sme", "cuda_cute", "metal4", "rocm_hip", "tpu_pallas"):
-        assert owners.classify(f"selkie/backends/{backend}/learn.py") == "69A"
-    assert owners.classify("selkie/backends/cuda_cute/learn_probes.cu") == "69A"
-    assert owners.classify("selkie/runtime/w69b_translation.py") == "69B"
-    assert owners.classify("selkie/speculate/w69c_loop.py") == "frozen"
-    assert owners.classify("selkie/jit/w69b_test.py") == "69C"
-
-
-@pytest.mark.parametrize("where,status,expected", [
-    ("committed", ["M", "selkie/cli.py"], 0),
-    ("committed", ["M", "selkie/runtime/whole_chip_conc.py"], 1),
-    ("committed", ["R100", "selkie/cli.py", "selkie/w69b_new.py"], 1),
-    ("staged", ["R089", "selkie/jit/runtime.py", "selkie/w69a_new.py"], 1),
-    ("staged", ["A", "selkie/tests/test_w69a_x.py"], 0),
-    ("unstaged", ["D", "selkie/representation_contracts.py"], 1),
-    ("untracked", ["tools/w69a/sub/new file.py"], 0),
-    ("untracked", ["tools/w69c/test.py"], 1),
-    ("untracked", ["selkie/backends/new/learn.py"], 1),
-])
-def test_check_diff(monkeypatch, where, status, expected):
-    # Simulate all four NUL-delimited Git streams without modifying the checkout.
-    def fake_git(*args):
-        if args[0] == "ls-files":
-            stream = "untracked"
-        elif "--cached" in args:
-            stream = "staged"
-        elif "base...HEAD" in args:
-            stream = "committed"
-        else:
-            stream = "unstaged"
-        assert "-z" in args
-        return "\0".join(status) + "\0" if stream == where else ""
-
-    monkeypatch.setattr(owners, "git", fake_git)
-    monkeypatch.setattr(sys, "argv", ["w69_owners.py", "--check-diff", "69A", "base"])
-    assert owners.main() == expected
 
 
 def test_doctor():

@@ -1,6 +1,6 @@
-"""Portable bridge from C++20 Shared Prefix SAM + Renewal Water-Filling to Track 20 & SpecCtrl.
+"""Portable bridge from C++20 Shared Prefix SAM + Renewal Water-Filling to Binary Fork & SpecCtrl.
 
-Enforces Carbon's Joint Pre-Draw F0-Measurability theorem:
+Enforces the Joint Pre-Draw F0-Measurability theorem:
   1. `(bucket_rows, {M_s, route_s, parents_s})` are frozen strictly from pre-draw
      observables F0 (SAM lookup over immutable shared prefix + pre-draw neural
      hazards + context clamps) BEFORE any stochastic draw (`rng.random()`) or
@@ -8,7 +8,7 @@ Enforces Carbon's Joint Pre-Draw F0-Measurability theorem:
   2. SAM positions emit exact `OfferLaw.dirac(t_sam)` (`Q0.48` exact at all T >= 0).
   3. Mid-chain SAM -> Neural handoff conditions the neural draft head on
      `(h_s, pi_sam)` with exact `OfferLaw(ids, q_neural(. | h_s, pi_sam, ~terminal))`.
-  4. Single-wave Track-20 `At-Most-1-Binary-Fork` (width 8, widths 1..16 supported
+  4. Single-wave `At-Most-1-Binary-Fork` (width 8, widths 1..16 supported
      via `allow_wide=True`) pairs Child 1 (`OfferLaw.dirac(t_sam)` or neural) with
      Child 2 after zeroing `t_sam` and terminal IDs before renormalizing.
   5. Packs all active streams into the zero-ABI-change 9,024-byte `SpecCtrl`
@@ -157,7 +157,7 @@ def build_hybrid_prefix_tree(
     rng: np.random.Generator | None = None,
     gumbel_fn: Callable[[int, np.ndarray], np.ndarray] | None = None,
 ) -> CandidateTree:
-    """Populate a frozen pre-draw topology with exact SAM -> Neural & Track-20 OfferLaws.
+    """Populate a frozen pre-draw topology with exact SAM -> Neural & binary-fork OfferLaws.
 
     CRITICAL ZERO-BIAS CONTRACT:
     `width`, `parents`, `route`, `forecast_el`, and `sam_tokens` MUST be fixed
@@ -253,7 +253,7 @@ def build_hybrid_prefix_tree(
                 source_tags.append("sam")
                 continue
 
-        # Mid-chain SAM -> Neural handoff OR Child 2 of Track-20 Binary Fork.
+        # Mid-chain SAM -> Neural handoff OR Child 2 of Binary Fork.
         prop = neural_proposal(path)
         if prop is None:
             continue
@@ -479,7 +479,7 @@ def plan_and_draft_prefix_wave(
         sam_toks = tuple(int(t) for t in drafts[i]["tokens"])
         forecast_s = float(plan["expected_tokens_s"][i])
 
-        # Cross-check width 1..16 via Track-20 select_binary_fork_parents(allow_wide=True)
+        # Cross-check width 1..16 via select_binary_fork_parents(allow_wide=True)
         # when not overriding a custom fork split.
         if route_s != "binary_fork":
             expected_chain = select_binary_fork_parents(m_s, 15, mode=sampling.mode, allow_wide=True)

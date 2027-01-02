@@ -153,7 +153,10 @@ extern "C" void schedule(int* ids,int* order,int* tiles,int pairs,int e) {
     launch(1,256,[=] { moe_build_schedule(ids,order,tiles,pairs,e); });
 }
 extern "C" void route(uint4* x,uint4* w,int* ids,float* probs,int norm,int rows,int d,int e) {
-    launch(rows,256,[=] { moe_router_logits_topk(x,w,ids,probs,d,e,8,norm); });
+    std::vector<float> storage(rows*e);
+    float* logits=storage.data();
+    launch(rows*((e+3)/4),128,[=] { moe_router_logits(x,w,logits,d,e); });
+    launch(rows,32,[=] { moe_router_topk(logits,ids,probs,e,8,norm); });
 }
 extern "C" void attention_host(uint4* q,uint4* k,uint4* v,int* slot,uint4* out,MoePart* parts,
                                 int batch,int h,int kv,int cap,int splits) {
@@ -229,7 +232,7 @@ def test_router(host, normalize):
 
 
 @pytest.mark.parametrize("experts", [33, 128, 256])
-def test_fused_router(host, experts):
+def test_router_multiple_rows(host, experts):
     rng = np.random.default_rng(992)
     x = rng.standard_normal((3, 2048)).astype(np.float16)
     w = (rng.standard_normal((experts, 2048))/32).astype(np.float16)

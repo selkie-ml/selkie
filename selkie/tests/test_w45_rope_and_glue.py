@@ -283,8 +283,8 @@ def test_grid_and_policy():
         assert "row >= int(active_M)" in k.source and ".y) * 4 + tid / 32" in k.source
         assert "threadgroup_barrier" not in k.source and "__syncthreads" not in k.source
     a, b = PostProjVariant.OPTION_A, PostProjVariant.OPTION_B
-    assert select_post_proj_variant(128, device="b300-mig", epilogue_supported=True) == b
-    assert select_post_proj_variant(512, device="b300-mig", epilogue_supported=True) == a
+    assert select_post_proj_variant(128, device="b300_mig1g_sm103", epilogue_supported=True) == b
+    assert select_post_proj_variant(512, device="b300_mig1g_sm103", epilogue_supported=True) == a
     assert select_post_proj_variant(17, epilogue_supported=True) == a
     assert select_post_proj_variant(17, m_star=17, epilogue_supported=True) == b
     assert select_post_proj_variant(512) == b
@@ -304,7 +304,7 @@ def test_grid_and_policy():
 
 def test_epilogue_selection_and_fences():
     model = models.qwen3_30b_a3b(layers=1)
-    plan = build_glue_plan(model, m=512, device="b300-mig", epilogue_supported=True)
+    plan = build_glue_plan(model, m=512, device="b300_mig1g_sm103", epilogue_supported=True)
     qkv, attn, moe = plan.selections
     assert qkv.candidate.family == "PostQKVGlue"
     assert attn.candidate.op_ids == ("l0.o_proj", "l0.residual", "l0.mlp_norm")

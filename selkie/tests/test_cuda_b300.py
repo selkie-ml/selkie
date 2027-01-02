@@ -70,7 +70,7 @@ def test_open_manifest(tmp_path):
             "-B",
             "-c",
             """
-from selkie.backends.cuda_cute import open_decode, open_causal, cert_parity, graph_planning, open_checks
+from selkie.backends.cuda_cute import open_decode, open_causal, cert_parity, graph_planning
 assert open_causal._causal("sm103", False)["targets"]["sm103"]["contiguous"]["wipe_passed"]
 from selkie.models import llama3_8b, qwen4_mtp, qwen4_35b_a3b, qwen3_30b_a3b
 assert open_decode.graph_plan(4).arch == 'sm103'

@@ -363,10 +363,10 @@ def test_compat_tokenizer_generation_stops_and_generic_graph_guards(tmp_path, mo
             _ = loaded.lowered
         with np.testing.assert_raises_regex(BackendUnavailableError, "native metal4"):
             loaded.bind_weights()
-    (compat/"chat_template.jinja").write_text("{% macro prompt() %}<think></think>{% endmacro %}{{ prompt() }}")
+    (compat/"chat_template.jinja").write_text("{% do items.append(1) %}<think></think>")
     tokenizer = hf_loader.load_checkpoint_tokenizer(tmp_path, hf_loader.BackendChecks("metal4", "HF"))
     rendered = tokenizer.apply_chat_template([{"role": "user", "content": "Hi"}], add_generation_prompt=True)
-    assert rendered == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    assert rendered == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
     c, _, _ = native._weight_config(raw, "bf16", None, ...)
     assert c.eos == EOS
     ids, _ = compute_ple_ngram_ids([1, 248046, 2, EOS, 3], None, c.eos, MULT, SIZES, OFFSETS)

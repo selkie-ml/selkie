@@ -266,7 +266,7 @@ def test_dense_episodes(compiler):
                     ep._decode(1)
                     assert any(c.args[0] == "awq_panel_gemv_qkv_h2_w" for c in d.launch.call_args_list)
                 else:
-                    assert ("awq_panel_gemv_qkv_h2_w" if batch == 1 else "tmma_qkv_b4") in names
+                    assert ("awq_panel_gemv_qkv_h2_w" if batch == 1 else "tmma_qkv_b4_sk1") in names
                     assert not any(c.args[0] in tc.KERNELS for c in d.launch_grid.call_args_list)
     assert d.lib.cuModuleUnload.call_count == 2
 
@@ -312,7 +312,7 @@ def test_optional_module_failure_falls_back(compiler, stage):
         d.load_kernels(cfg, False)
         assert not d.tcgen05_functions and not tc.has_kernels(d)
         assert d.tcgen05_error
-        for batch, expected in ((1, "awq_panel_gemv_qkv_h2_w"), (4, "tmma_qkv_b4"), (64, "tmma_qkv_b64")):
+        for batch, expected in ((1, "awq_panel_gemv_qkv_h2_w"), (4, "tmma_qkv_b4_sk1"), (64, "tmma_qkv_b64")):
             d.launch.reset_mock()
             with closing(native.Episode(d, cfg, w, 128, 1, 256, batch_size=batch)) as ep:
                 assert not ep.use_tcgen05

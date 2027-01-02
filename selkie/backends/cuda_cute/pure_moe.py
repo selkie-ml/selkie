@@ -8,12 +8,15 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 import ctypes as ct
+from dataclasses import replace
 import math
 import mmap
 
 import numpy as np
 
+from selkie.lower.batch_regime_solver import BatchRegimeSolver, RegimePlan, RegimeQuery
 from . import pure_decode, tcgen05_w4a16
+from .pure_wave48 import cuda_backend_caps
 
 
 def config_options(config, quant):
@@ -395,11 +398,27 @@ def attention(ep, batch, keys, values, slot):
         launch("moe_attention_merge", batch*h, 32, (b["parts"], slot, b["context"]), (h, splits))
 
 
-def workspace(ep, sizes, b4_mode):
-    if b4_mode not in ("gemv", "mma"):
-        raise ValueError("expected moe_b4_mode gemv or mma")
+def solve_moe_regime(driver, cfg, rows: int) -> RegimePlan:
+    query = RegimeQuery(op="moe_proj", batch=rows, n_dims=(cfg.moe_ffn, cfg.moe_ffn),
+                        k=cfg.width, quant="awq_u4", num_experts=cfg.moe_experts, top_k=cfg.moe_top_k)
+    caps = replace(cuda_backend_caps(driver), allow_hybrid_cut=False)
+    return BatchRegimeSolver(caps).solve(query)
+
+
+def workspace(ep, sizes, b4_mode="auto"):
+    if b4_mode not in ("auto", "gemv", "mma"):
+        raise ValueError("expected moe_b4_mode auto, gemv or mma")
     ep.moe_b4_mode = b4_mode
     c = ep.cfg
+    ep.moe_regime_plan = solve_moe_regime(ep.driver, c, ep.batch_size)
+    if ep.batch_size <= 1 or getattr(ep.driver, "compute_major", 8) < 8:
+        ep.moe_regime_mode = "direct_indexed_simt"
+    elif b4_mode == "auto":
+        ep.moe_regime_mode = ep.moe_regime_plan.mode
+    elif ep.batch_size == 4 and b4_mode == "gemv":
+        ep.moe_regime_mode = "direct_indexed_simt"
+    else:
+        ep.moe_regime_mode = "grouped_mma"
     rows = max(ep.batch_size, min(ep.prompt_len, 64))
     pairs = rows*c.moe_top_k
     # Reuse the expansion buffer for FP32 reference intermediates. Reference
@@ -491,7 +510,7 @@ KERNELS = {
     "moe_repack_mma": 256, "moe_repack_pair": 256,
     "moe_attention_decode_gqa": 128, "moe_attention_merge": 32,
     "moe_router_logits": 128, "moe_router_topk": 32,
-    "moe_router_logits_topk": 256, "moe_build_schedule": 256,
+    "moe_build_schedule": 256,
     "moe_gate_up_swiglu_b1": 128, "moe_down_b1": 128,
     "moe_gate_up_swiglu_grouped_mma": 128, "moe_down_grouped_mma": 128,
     "moe_dequant_gemm": 128, "moe_combine_residual": 256,
@@ -514,8 +533,13 @@ def _layer(ep, prefix, rows, *, reference=False, start=0):
     # Reuse inter scratch for router logits before gate/up overwrites it.
     launch("moe_router_logits", rows*((e+3)//4), (x, w[prefix+"gate.weight"], inter), (d, e))
     launch("moe_router_topk", rows, (inter, ids, probs), (e, top, int(c.norm_topk_prob)))
-    grouped = (not reference and rows > 1 and not (rows == 4 and ep.moe_b4_mode == "gemv")
-               and ep.driver.compute_major >= 8)
+    if reference or rows <= 1 or ep.driver.compute_major < 8:
+        grouped = False
+    elif ep.moe_b4_mode == "auto":
+        plan = ep.moe_regime_plan if rows == ep.batch_size else solve_moe_regime(ep.driver, c, rows)
+        grouped = plan.mode != "direct_indexed_simt"
+    else:
+        grouped = not (rows == 4 and ep.moe_b4_mode == "gemv")
     if grouped:
         launch("moe_build_schedule", 1, (ids, order, tiles), (pairs, e))
 
@@ -601,29 +625,6 @@ __device__ __forceinline__ float moe_sum(float v) {
     return v;
 }
 
-// Each warp computes a strided subset of experts. Issue four vector loads
-// together without keeping an entire 2048-wide activation in registers.
-template<int WIDTH>
-__device__ __forceinline__ void router_dots(const uint4* __restrict__ x,
-        const uint4* __restrict__ gate, float* logits, int D, int E) {
-    int lane=threadIdx.x%32, cols=(WIDTH ? WIDTH : D)/8;
-    for(int e=threadIdx.x/32;e<E;e+=8) {
-        float lo=0, hi=0;
-        #pragma unroll 4
-        for(int j=lane;j<cols;j+=32) {
-            uint4 v=x[j], w=gate[e*cols+j];
-            #pragma unroll
-            for(int i=0;i<4;++i) {
-                float2 a=pair_float(v,i), b=pair_float(w,i);
-                lo=fmaf(a.x,b.x,lo);
-                hi=fmaf(a.y,b.y,hi);
-            }
-        }
-        float dot=moe_sum(lo+hi);
-        if(!lane) logits[e]=dot;
-    }
-}
-
 extern "C" __global__ void moe_router_logits(const uint4* __restrict__ x,
         const uint4* __restrict__ gate, float* __restrict__ logits, int D, int E) {
     int groups=(E+3)/4, b=blockIdx.x/groups, e=(blockIdx.x%groups)*4+threadIdx.x/32;
@@ -674,55 +675,6 @@ extern "C" __global__ void moe_router_topk(const float* __restrict__ logits,
         sum+=p;
     }
     sum=moe_sum(sum);
-    if(!(sum>0)) {
-        for(int i=lane;i<top;i+=32) { ids[i]=i; weights[i]=sum; }
-        return;
-    }
-    for(int e=lane;e<E;e+=32) prob[e]/=sum;
-    float selected=0;
-    for(int i=0;i<top;++i) {
-        int best=E;
-        float p=-1.f;
-        for(int e=lane;e<E;e+=32) {
-            float v=prob[e];
-            if(v>p) { p=v; best=e; }
-        }
-        #pragma unroll
-        for(int s=16;s;s>>=1) {
-            float v=__shfl_xor_sync(~0u,p,s);
-            int j=__shfl_xor_sync(~0u,best,s);
-            if(v>p || (v==p && j<best)) { p=v; best=j; }
-        }
-        if(lane==best%32) prob[best]=-1.f;
-        if(lane==i%32) { ids[i]=best; chosen[i]=p; }
-        selected+=p;
-    }
-    for(int i=lane;i<top;i+=32) weights[i]=normalize ? chosen[i]/selected : chosen[i];
-}
-
-extern "C" __global__ void moe_router_logits_topk(const uint4* x, const uint4* gate,
-        int* ids, float* weights, int D, int E, int top, int normalize) {
-    __shared__ float prob[256];
-    __shared__ float chosen[256];
-    int lane=threadIdx.x, b=blockIdx.x;
-    x+=b*(D/8);
-    if(D==2048) router_dots<2048>(x,gate,prob,D,E);
-    else router_dots<0>(x,gate,prob,D,E);
-    __syncthreads();
-    if(lane>=32) return;
-    ids+=b*top;
-    weights+=b*top;
-    float peak=-3.40282346e38f;
-    for(int e=lane;e<E;e+=32) peak=fmaxf(peak,prob[e]);
-    for(int s=16;s;s>>=1) peak=fmaxf(peak,__shfl_xor_sync(~0u,peak,s));
-    float sum=0;
-    for(int e=lane;e<E;e+=32) {
-        float p=expf(prob[e]-peak);
-        prob[e]=p;
-        sum+=p;
-    }
-    sum=moe_sum(sum);
-    // Preserve nonfinite diagnostics without ever emitting an invalid index.
     if(!(sum>0)) {
         for(int i=lane;i<top;i+=32) { ids[i]=i; weights[i]=sum; }
         return;
@@ -877,10 +829,21 @@ __device__ __forceinline__ void indexed(const void* src, ExpertMatrix a, ExpertM
     if constexpr(CACHE) {
         // A CTA owns 32 rows of a single assignment. Cache its activation
         // vector once, then broadcast four adjacent pairs per warp from SMEM.
+        // For down_proj (!GATE), hoist the exact 1/8 exponent shift here once
+        // per vector so the inner half2 loop has zero extra instructions.
         __shared__ uint4 cache[256];
         int i=threadIdx.x;
-        if(i<K/8) cache[i]=((const uint4*)input)[i];
-        if(i+128<K/8) cache[i+128]=((const uint4*)input)[i+128];
+        auto load_x=[&](int idx) {
+            uint4 v=((const uint4*)input)[idx];
+            if constexpr(!GATE) {
+                __half2* h=(__half2*)&v;
+                #pragma unroll
+                for(int c=0;c<4;++c) h[c]=__hfma2(h[c],half_bits(0x30003000u),half_bits(0u));
+            }
+            return v;
+        };
+        if(i<K/8) cache[i]=load_x(i);
+        if(i+128<K/8) cache[i+128]=load_x(i+128);
         __syncthreads();
         input=(const __half2*)cache;
     }
@@ -895,7 +858,8 @@ __device__ __forceinline__ void indexed(const void* src, ExpertMatrix a, ExpertM
         }
         float sa=a.scale(panel,groups,g,row), su=0;
         if constexpr(GATE) su=u.scale(panel,groups,g,row);
-        // Four independent chains limit half rounding to four products.
+        // Four independent half2 chains; down_proj scales inputs by 1/8 (exact exponent
+        // shift) so large finite SwiGLU activations (up to 8192) never overflow FP16.
         __half2 dot[4], other[4];
         if constexpr(!REF) {
             #pragma unroll
@@ -919,6 +883,7 @@ __device__ __forceinline__ void indexed(const void* src, ExpertMatrix a, ExpertM
                 }
             } else {
                 __half2 x=input[i];
+                if constexpr(!GATE && !CACHE) x=__hfma2(x,half_bits(0x30003000u),half_bits(0u));
                 dot[j%4]=__hfma2(x,digits(v),dot[j%4]);
                 if constexpr(GATE) other[j%4]=__hfma2(x,digits(z),other[j%4]);
             }
@@ -934,7 +899,7 @@ __device__ __forceinline__ void indexed(const void* src, ExpertMatrix a, ExpertM
                     q+=z.x+z.y;
                 }
             }
-            sum=fmaf(p,sa,sum);
+            sum=fmaf(p,GATE ? sa : sa*8.f,sum);
             if constexpr(GATE) up=fmaf(q,su,up);
         }
         wa=next; wu=next_u;
@@ -996,6 +961,32 @@ __device__ __forceinline__ void group_dot(const unsigned* x, uint4 w, float2 sca
     for(int i=0;i<4;++i) sum[i]=fmaf(acc[i],i%2 ? scale.y : scale.x,sum[i]);
 }
 
+template<bool GATE>
+__device__ __forceinline__ void stage_grouped_x(uint4* tile, const uint4* src, const int* order,
+        int start, int len, int groups, int g, int top) {
+    #pragma unroll
+    for(int j=0;j<2;++j) {
+        int m=threadIdx.x/16+8*j, k=threadIdx.x%16;
+        bool valid=m<len;
+        const uint4* ptr=src;
+        if(valid) {
+            int r=GATE ? order[start+m]/top : start+m;
+            ptr=src+(r*groups+g)*16+k;
+        }
+#if __CUDA_ARCH__ >= 800
+        unsigned dst=(unsigned)__cvta_generic_to_shared(tile+m*17+k);
+        int bytes=valid ? 16 : 0;
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
+                     :: "r"(dst), "l"(ptr), "r"(bytes) : "memory");
+#else
+        tile[m*17+k]=valid ? *ptr : uint4{};
+#endif
+    }
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+
 // Four warps share a padded 16x128 activation tile. The first projection
 // gathers token inputs. Down reads sorted rows and scatters back to slots.
 template<bool GATE>
@@ -1009,27 +1000,34 @@ __device__ __forceinline__ void grouped(const void* src, ExpertMatrix a, ExpertM
     int lane=threadIdx.x%32, row=lane/4, pair=lane%4;
     int col=(blockIdx.x%(N/32))*4+threadIdx.x/32;
     int groups=K/128, panel=expert*(N/8)+col, base=panel*groups;
-    __shared__ uint4 xs[16*17];
+    __shared__ uint4 xs[2][16*17];
     float gate[4]={}, up[4]={};
-    for(int g=0;g<groups;++g) {
-        uint4 wa=a.load(base+g,lane), wu={};
-        float2 sa=a.scales(panel,groups,g,pair), su={};
-        if constexpr(GATE) { wu=u.load(base+g,lane); su=u.scales(panel,groups,g,pair); }
-        #pragma unroll
-        for(int j=0;j<2;++j) {
-            int m=threadIdx.x/16+8*j, k=threadIdx.x%16;
-            uint4 v={};
-            if(m<len) {
-                int r=GATE ? order[start+m]/top : start+m;
-                v=((const uint4*)src)[(r*groups+g)*16+k];
-            }
-            xs[m*17+k]=v;
-        }
+    uint4 wa={}, wu={};
+    if(groups>0) {
+        wa=a.load(base,lane);
+        if constexpr(GATE) wu=u.load(base,lane);
+        stage_grouped_x<GATE>(xs[0],(const uint4*)src,order,start,len,groups,0,top);
+    }
+    #pragma unroll 1
+    for(int g=0,buf=0;g<groups;++g,buf^=1) {
+#if __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
+        // Also retire all reads of the previous tile before reusing its buffer.
         __syncthreads();
-        const unsigned* x=(const unsigned*)xs+row*68+pair;
+        float2 sa=a.scales(panel,groups,g,pair), su={};
+        if constexpr(GATE) su=u.scales(panel,groups,g,pair);
+        uint4 next_wa={}, next_wu={};
+        if(g+1<groups) {
+            next_wa=a.load(base+g+1,lane);
+            if constexpr(GATE) next_wu=u.load(base+g+1,lane);
+            stage_grouped_x<GATE>(xs[buf^1],(const uint4*)src,order,start,len,groups,g+1,top);
+        }
+        const unsigned* x=(const unsigned*)xs[buf]+row*68+pair;
         group_dot(x,wa,sa,gate);
         if constexpr(GATE) group_dot(x,wu,su,up);
-        __syncthreads();
+        wa=next_wa;
+        wu=next_wu;
     }
     #pragma unroll
     for(int j=0;j<2;++j) {

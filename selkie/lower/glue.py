@@ -32,7 +32,7 @@ class PostProjVariant(str, Enum):
 
 # Last small bucket before the measured [128, 512] proxy crossover.
 DEFAULT_M_STAR_BY_DEVICE = MappingProxyType({
-    "generic": 16, "decode": 16, "b300-mig": 128, "b300_mig1g_sm103": 128, "selkie-gpu-1": 128,
+    "generic": 16, "decode": 16, "b300_mig1g_sm103": 128, "l4_sm89": 128,
 })
 
 

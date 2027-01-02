@@ -439,11 +439,13 @@ def test_metal_corruption_and_wipe(factory, specs, tmp_path):
 
 
 def test_standalone_sources():
-    forbidden = ("geo"+"meter", "frontier"+"_"+"4way", "ink"+"ling", "d"+"spark",
-                 "lo"+"d_", "/Users/"+"smat", "/home/"+"lod")
+    import re
+    from selkie._audit import reserved_identifier
     for module in (ane, sme, metal):
-        source = Path(module.__file__).read_text()
-        assert not any(word.lower() in source.lower() for word in forbidden)
+        raw = Path(module.__file__).read_bytes()
+        assert not reserved_identifier(raw)
+        source = raw.decode()
+        assert not re.search(r"/(?:Users|home)/", source)
         for node in ast.parse(source).body:
             if isinstance(node, (ast.ImportFrom, ast.Import)):
                 names = [node.module] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]

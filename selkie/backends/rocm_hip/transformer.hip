@@ -733,7 +733,7 @@ void attn_reduce_coop(const float4 *tmp, u64 *y, int splits) {
 // GQA-Packed CDNA3 16x16x16 BF16 MFMA Flash-Decode (Dk=Dv=128).
 // Packs Heads (4 or 8) query heads sharing one KV head into a single MFMA
 // QK dot and 3-term compensated BF16 MFMA PV (eliminating the 2-term BF16
-// probability-rounding failure on Astra's 2-token counterexample; opt-in via
+// probability-rounding failure on the 2-token audit counterexample; opt-in via
 // W71B_ATTN_MFMA, while attn_split_v2 / gqa_cta_split remain canonical SIMT
 // fallbacks for catastrophic-cancellation QK regimes). Supports splits==1 and
 // splits>1 (writing natural-log partial records compatible with attn_reduce /

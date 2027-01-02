@@ -18,9 +18,6 @@ from selkie.tests.test_contraction_emitter import AWQ, BF, MX, NV, UZ, _inputs, 
 
 TARGETS = {
     "cuda_cute": ("cuda", "l4_sm89"),
-    "rocm_hip": ("hip", "gfx942"),
-    "metal4": ("metal", "m5_ultra_apple10"),
-    "tpu_pallas": ("pallas", "tpu_v6e_1"),
 }
 VEC, MMA, NAX = ContractionFamily
 Q4 = CodecPackLayout("q4_g64")

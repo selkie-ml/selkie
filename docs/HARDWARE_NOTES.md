@@ -135,10 +135,6 @@ On Intel Xeon 6 (Granite Rapids), interleaving AMX tile instructions with AVX-51
 
 In cache-thrashing tests, GPU `.cs` streaming loads provided 100% L2 and page table entry (PTE) protection. ARM64 `ldnp` non-temporal loads provided 84–115% PTE protection relative to the reference workload. These figures describe the measured workloads and depend on the access pattern.
 
-## Structured transforms and precision recovery
-
-The structured transform tests covered Kronecker transforms at `R65`, `R128` and `R16384`. Reverse-Ozaki split-precision tests used `FP16 R1024` and `BF16 R255` to recover precision from lower-precision products.
-
 ## AMD Instinct MI300X (`gfx942`) — FP8 Format Conversion Invariant
 
 MI300X hardware FP8 uses **`E4M3FNUZ`** (exponent bias **8**, `0x80` encodes `NaN`, no negative zero `-0.0`), whereas Hugging Face checkpoints commonly store **`E4M3FN`** (exponent bias **7**). Always apply the explicit format and scale conversion invariant when loading or exporting FP8 tensors between `E4M3FN` checkpoints and native `gfx942` `E4M3FNUZ` kernels (bias adjustment and `0x80` / `-0.0` handling).

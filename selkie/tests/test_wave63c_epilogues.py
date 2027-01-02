@@ -377,7 +377,7 @@ def test_r1_sparse_exact_full_head_parity_and_prefix(mode):
     np.testing.assert_array_equal(result, out[0])
 
 
-# --- Regression tests for Astra 6.3 high adversarial review (P0 #1-#5, P1 #6-#12) ---
+# --- Regression tests for adversarial review findings (P0 #1-#5, P1 #6-#12) ---
 
 def test_regression_fp32_actual_output_tensor_dtype():
     bf16_y = CoreTensor(1, "lse_out", (4,), "bf16")

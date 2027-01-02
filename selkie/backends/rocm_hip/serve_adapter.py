@@ -243,7 +243,7 @@ def load_cached_rocm_calibration(profile, root=None):
         design = Design(key_digest=identity.key.digest, physical_priors=physical_priors(identity.profile))
         return load_calibration(identity, root=root, design_digest=design.design_digest,
                                 implementation_digest=rocm_probe_source_digest())
-    except (OSError, ValueError):
+    except (AttributeError, OSError, ValueError):
         return None
 
 
@@ -251,6 +251,16 @@ class _HipEngine(LogitsEngine):
     def __init__(self, tokenizer, model_path, driver, weights, resources, *,
                  calibrated_profile=None, calibration_fit=None, **options):
         super().__init__(tokenizer, model_path, backend="rocm_hip", **options)
+        if calibration_fit is None:
+            profile = calibrated_profile
+            if profile is None:
+                try:
+                    from .learn import _identity
+                    profile = _identity(driver.info())
+                except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+                    profile = None
+            if profile is not None:
+                calibration_fit = load_cached_rocm_calibration(profile)
         self.calibrated_profile = calibrated_profile
         self.calibration_fit = calibration_fit
         self._driver = driver
@@ -267,7 +277,8 @@ class _HipEngine(LogitsEngine):
             # Projection planning needs the actual prefill shape. Only KV and
             # the route trace need space for the entire generation.
             session = Session(driver, alloc, self._weights, 1, len(prompt_ids),
-                              capacity=self.info.max_model_len)
+                              capacity=self.info.max_model_len, calibrated_profile=self.calibrated_profile,
+                              calibration_fit=self.calibration_fit)
             session.begin(np.asarray([prompt_ids], dtype=np.int32))
             session.forward(True)
             graph = None
@@ -300,10 +311,11 @@ def create_serve_engine(model_path, *, quant="auto", max_model_len=4096,
 def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, loaded=None,
             calibrated_profile=None, calibration_fit=None):
     checks = BackendChecks("rocm_hip", "ROCm HIP")
-    codec = {"auto": "bf16", "q4": "q4_g64"}.get(quant, quant)
-    if codec not in ("bf16", "q4_g64"):
-        raise checks.error(f"does not support --quant {quant}", "--quant auto, bf16, q4 or q4_g64",
-                           "Use --quant auto for BF16 or --quant q4 for group-64 Q4.")
+    codec = {"auto": "bf16", "q4": "q4_g64", "fp8": "fp8_e4m3fn"}.get(quant, quant)
+    if codec not in ("bf16", "q4_g64", "fp8_e4m3fn", "fp8_e4m3fnuz"):
+        raise checks.error(f"does not support --quant {quant}",
+                           "--quant auto, bf16, q4, q4_g64, fp8 or fp8_e4m3fn",
+                           "Use --quant auto for BF16, --quant q4 for group-64 Q4, or --quant fp8 for FP8.")
     if sys.platform != "linux":
         raise checks.error(
             "requires Linux", "Linux with an AMD gfx942 GPU",
@@ -313,6 +325,12 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
     if not directory.is_dir():
         raise checks.error(f"cannot open {directory}", "a local model directory",
                            "Pass a Hugging Face checkpoint directory with config.json and BF16 weights.")
+    if codec.startswith("fp8_") and loaded is None:
+        from selkie.serve.hf_loader import load_hf_model
+        with load_hf_model(directory, "rocm_hip", quant=codec, strict_backend=False, tokenizer=tokenizer,
+                           max_model_len=max_model_len, served_model_name=served_model_name) as model:
+            return from_hf_bundle(model, calibrated_profile=calibrated_profile,
+                                  calibration_fit=calibration_fit)
     with checks.require("cannot load the runtime", "ROCm HIP runtime", "Install the ROCm toolkit."):
         from .real_model import MODELS, LiveHipGraphDriver, SafetensorsShardReader, Weights, _storage
 
@@ -346,7 +364,7 @@ def _create(model_path, *, quant, max_model_len, served_model_name, tokenizer, l
                                        "Select an AMD MI300X (gfx942) device.")
             receipt = {}
             alloc, _ = resources.enter_context(_storage(driver, receipt))
-            weights = Weights(driver, alloc, reader, shape, codec, 0, receipt)
+            weights = Weights(driver, alloc, reader, shape, codec, 2, receipt)
         return _HipEngine(tokenizer, model_path, driver, weights, resources,
                           calibrated_profile=calibrated_profile, calibration_fit=calibration_fit,
                           quant=codec, max_model_len=max_model_len,

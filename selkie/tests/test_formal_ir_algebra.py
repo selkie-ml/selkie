@@ -283,7 +283,7 @@ def test_kkt_ragged_allocation_context_cap_and_exhaustive_parity():
 
 
 def test_realized_credit_budget_preemption_and_expected_rejection():
-    # Carbon counterexample #5: c=1, r=0.05 -> 20 ms budget, step=17.5, self=8.9, jitter=2.0 -> miss!
+    # Audit counterexample #5: c=1, r=0.05 -> 20 ms budget, step=17.5, self=8.9, jitter=2.0 -> miss!
     preempted = RealizedCreditBudget(
         "s0", committed_tokens=1, expected_accept_len=5.2, rate_tok_per_ms=0.05,
         elapsed_ms=0.0, step_ms=17.5, min_self_step_ms=8.9, switch_ms=0.0,
