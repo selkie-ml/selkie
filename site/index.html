@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Fast local LLM inference · selkie</title>
-  <meta name="description" content="Fast local LLM inference with native kernel compilation for Metal 4, CUDA, ROCm HIP, and TPU Pallas—controlled from zero-dependency Python.">
+  <title>Selkie · from local inference to datacenter accelerators</title>
+  <meta name="description" content="Physics-guided ML compiler and engine for NVIDIA, AMD, Apple Silicon, and TPU, built for both human and agent tuning.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Selkie">
   <meta property="og:url" content="https://selkie-ml.org/">
-  <meta property="og:title" content="Fast local LLM inference · selkie">
-  <meta property="og:description" content="Fast local LLM inference with native kernel compilation for Metal 4, CUDA, ROCm HIP, and TPU Pallas—controlled from zero-dependency Python.">
+  <meta property="og:title" content="Selkie · from local inference to datacenter accelerators">
+  <meta property="og:description" content="Physics-guided ML compiler and engine for NVIDIA, AMD, Apple Silicon, and TPU, built for both human and agent tuning.">
   <meta property="og:image" content="https://selkie-ml.org/assets/og-card.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
@@ -36,7 +36,6 @@
         <a href="benchmarks.html">Benchmarks</a>
         <a href="architecture.html">Architecture</a>
         <a href="docs.html">Docs</a>
-        <a href="notes.html">Notes</a>
         <a href="contributing.html">Contributing</a>
         <a class="github" href="https://github.com/selkie-ml/selkie"><svg class="icon i-github" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" fill="currentColor" d="M12 .8a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2.14c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.19 1.76 1.19 1.02 1.76 2.69 1.25 3.35.96.11-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.16 1.18a11 11 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.42.36.78 1.06.78 2.14v3.14c0 .31.22.67.8.56A11.5 11.5 0 0 0 12 .8Z"/></svg>GitHub <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
       </nav>
@@ -82,12 +81,14 @@
   </svg>
   <div class="wrap hero-grid">
     <div class="pitch">
-      <p class="eyebrow">Open source <span>·</span> Apache-2.0 <span>·</span> v0.5.1</p>
-      <h1>Fast <em>local</em> LLM inference. <span>Selkie compiles model graphs to native accelerator kernels so they run fast across platforms.</span></h1>
+      <p class="eyebrow">Open source <span>·</span> Apache-2.0 <span>·</span> v0.5.2</p>
+      <h1>From local inference to datacenter accelerators. <span>Physics-guided ML compiler and engine for NVIDIA, AMD, Apple Silicon, and TPU, built for both human and agent tuning.</span></h1>
+      <p class="dek">Run Hugging Face checkpoints and standalone <code>.gguf</code> files over an OpenAI-compatible API across Apple Silicon (M1–M5), NVIDIA GPUs, AMD Instinct, Google TPU, and host CPUs — with no PyTorch or MLX required.</p>
       <div class="actions">
         <a class="btn primary" href="benchmarks.html">Explore Benchmarks <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
         <a class="btn" href="docs.html#serve"><svg class="icon i-book" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6c-3-2-7-2-10-1v14c3-1 7-1 10 1 3-2 7-2 10-1V5c-3-1-7-1-10 1Zm0 0v14"/></svg> Serve Quickstart</a>
       </div>
+      <p class="dek"><a class="text-link" href="docs.html#skill">Human &amp; agent tuning loop →</a></p>
     </div>
     <div class="plate">
       <picture>
@@ -103,31 +104,33 @@
 <span class="cmd">pip install selkie-ml</span></code></pre>
       </div>
       <div class="snippet">
-        <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>02 · Run or Serve · HF Hub, local dir, or standalone .gguf</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
-        <pre tabindex="0"><code><span class="cmd">selkie serve /path/to/model --port 8000</span>
-<span class="cmd">curl http://localhost:8000/v1/chat/completions \</span>
-  -H "Content-Type: application/json" \
-  -d '{"model":"default","messages":[{"role":"user","content":"Explain ping-pong GEMM."}],"stream":true}'</code></pre>
+        <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>02 · Run a prompt or start the server</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
+        <pre tabindex="0"><code><span class="cmd">selkie run Qwen/Qwen3-8B "Explain ping-pong GEMM."</span>
+# or serve a local checkpoint or standalone .gguf file
+<span class="cmd">selkie serve /path/to/model.gguf --port 8000</span></code></pre>
       </div>
       <details class="snippet-more">
-        <summary>Verify &amp; inspect CLI (<code>hw-detect</code>, <code>numcheck</code>, <code>doctor</code>)</summary>
+        <summary>How people and agents tune a schedule</summary>
         <div class="snippet">
-          <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>Diagnostics</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
-          <pre tabindex="0"><code><span class="cmd">selkie hw-detect --probe</span>
-<span class="cmd">selkie numcheck --tier quick</span>
-<span class="cmd">selkie doctor</span></code></pre>
+          <div class="snippet-head"><span><svg class="icon i-terminal" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>Diagnostics &amp; planning</span><button type="button" class="copy" hidden><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2ZM4 16H3q-1 0-1-2V4q0-2 2-2h10q2 0 2 2v1"/></svg><span aria-live="polite">Copy</span></button></div>
+          <pre tabindex="0"><code><span class="cmd">selkie doctor --json</span>
+<span class="cmd">selkie hw-detect --probe --json</span>
+<span class="cmd">selkie numcheck --tier quick --json</span>
+<span class="cmd">selkie optimize llama3_8b --target h100_sm90 --m 1 --ctx 2048 --max-ram-gib 16 --json</span></code></pre>
         </div>
+        <p>Start from measured hardware bounds, verify operator contracts with replayable failures, and rank memory-bounded schedules over a uniform JSON CLI.</p>
       </details>
     </div>
   </div>
 </section>
 <section class="receipts" id="receipts">
   <div class="wrap">
-    <div class="rule-title"><h2 class="kicker"><svg class="icon i-pulse" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12h6l3-9 4 18 3-9h6"/></svg> Silicon receipts</h2><a href="benchmarks.html">All benchmarks <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></div>
+    <div class="rule-title"><h2 class="kicker"><svg class="icon i-pulse" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12h6l3-9 4 18 3-9h6"/></svg> Measured decode throughput</h2><a href="benchmarks.html">All benchmarks <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></div>
     <div class="stats">
-      <article id="receipt-amd"><h3><svg class="icon i-stack" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg> AMD MI300X</h3><p class="metric">4,626 <small>tok/s</small></p><p>Llama-3-8B Q4 at B=64 (+15.2% B=4) · Qwen3-8B Q4 300.5–4,229.8 tok/s (+16.2% B=4) · Qwen3-30B-A3B 272.8–3,505.5 tok/s (+9.9% B=4)</p></article>
-      <article id="receipt-apple"><h3><svg class="icon i-chip" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v14H5zM9 9h6v6H9zM8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3m14-8h3m-3 4h3m-3 4h3"/></svg> Apple M5 Ultra</h3><p class="metric">2,433 <small>tok/s</small></p><p>Qwen3-8B 4-bit at B=64 (1.54×–2.79× warm TTFT) · Inkling-2-Mini 299–1,569 tok/s (zero MLX) · Mistral-Small-3.1-24B GGUF 205.5 tok/s B=4 (+12.4%)</p></article>
-      <article id="receipt-blackwell"><h3><svg class="icon i-cube" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 20V12l9-5M3 7l9 5m-4.5-7.5 9 5v5"/></svg> NVIDIA B300 MIG &amp; TPU v6e</h3><p class="metric">4,656 <small>tok/s</small></p><p>TPU v6e Llama 4K int4+fwht (+26.8%) · DeepSeek-V2-Lite 3,985 tok/s · B300 MIG Qwen3-30B-A3B AWQ 2,264 tok/s (2.47× SGLang, +8.8% B=4)</p></article>
+      <article id="receipt-amd"><h3><svg class="icon i-stack" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg> AMD MI300X</h3><p class="metric">4,230 <small>tok/s</small></p><p>Qwen3-8B 4-bit at B=64 (300.5 tok/s at B=1) · Qwen3-30B-A3B MoE 3,506 tok/s (1.56× vLLM GPTQ 1k/1k HTTP)</p></article>
+      <article id="receipt-apple"><h3><svg class="icon i-chip" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v14H5zM9 9h6v6H9zM8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3m14-8h3m-3 4h3m-3 4h3"/></svg> Apple M5 Ultra</h3><p class="metric">2,433 <small>tok/s</small></p><p>Qwen3-8B 4-bit at B=64 (1.30× mlx_lm at B=16) · Mistral-Small-3.1-24B GGUF 1.42× prefill vs llama.cpp 1.2.0</p></article>
+      <article id="receipt-blackwell"><h3><svg class="icon i-cube" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 20V12l9-5M3 7l9 5m-4.5-7.5 9 5v5"/></svg> NVIDIA B300 MIG</h3><p class="metric">2,264 <small>tok/s</small></p><p>Qwen3-30B-A3B 4-bit AWQ MoE at B=64 (2.24× vLLM 1k/1k HTTP) · Llama-3-8B BF16 2,034 tok/s</p></article>
+      <article id="receipt-tpu"><h3><svg class="icon i-flow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4h6v6H2zm14 10h6v6h-6zM8 7h8l-3-3m3 3-3 3M16 17H8l3 3m-3-3 3-3"/></svg> Google TPU v6e</h3><p class="metric">3,985 <small>tok/s</small></p><p>DeepSeek-V2-Lite-Chat real-weight MLA + MoE Q4 at B=64 · Codestral-Mamba-7B 2,094 tok/s flat 1K→4K</p></article>
     </div>
   </div>
 </section>
@@ -137,38 +140,38 @@
   <div class="pillars">
     <article id="pillar-numcheck">
       <div class="index-no">01 <svg class="icon i-shield" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2c3 2 6 3 9 3 0 10-3 14-9 17C6 19 3 15 3 5c3 0 6-1 9-3ZM8 12l3 3 5-6"/></svg></div>
-      <h3>Fast Optimizations You Can Trust</h3>
-      <p>Ship aggressive kernel rewrites without silently degrading model quality. Fault-guided verification catches numerical drift in milliseconds and turns any failure into a minimal, deterministic reproducer.</p>
+      <h3>Numerical verification</h3>
+      <p>Verify kernel rewrites against reference implementations in milliseconds, emitting a deterministic replay recipe whenever a check fails.</p>
     </article>
     <article id="pillar-dispatch">
       <div class="index-no">02 <svg class="icon i-pulse" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12h6l3-9 4 18 3-9h6"/></svg></div>
-      <h3>Elimination of Hidden Sync Overhead</h3>
-      <p>Fast kernels still crawl when host and accelerator spend more time handshaking than computing. Selkie strips out redundant barriers and cold sync paths — cutting Metal 4 GPU↔CPU handoffs by 14.8× (18.5 µs).</p>
+      <h3>Low-overhead dispatch</h3>
+      <p>Eliminate redundant synchronization barriers and host-device handshakes using byte-level memory-effect tracking.</p>
     </article>
     <article id="pillar-hw-detect">
       <div class="index-no">03 <svg class="icon i-target" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0ZM12 1v6m0 10v6M1 12h6m10 0h6m-11 0h.1"/></svg></div>
-      <h3>Self-Calibrating Hardware Awareness</h3>
-      <p>Schedules stay tuned across desktops, sliced MIG GPUs, and unfamiliar silicon without hand-maintained configs. Selkie starts from a 75-SKU hardware prior and automatically re-measures whenever live hardware diverges.</p>
+      <h3>Hardware probing</h3>
+      <p>Combine built-in device profiles with live probes so schedules adapt to workstations, MIG slices, and datacenter accelerators.</p>
     </article>
     <article id="pillar-fusion">
       <div class="index-no">04 <svg class="icon i-fuse" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h3c6 0 5 8 10 8h5M3 20h3c6 0 5-8 10-8m1-4 4 4-4 4"/></svg></div>
-      <h3>Automatic Fusion That Knows When to Stop</h3>
-      <p>Cut memory round-trips without blowing out registers or occupancy. Algebraic simplification and cost-guided codegen fuse operations only where the target silicon actually wins.</p>
+      <h3>Cost-guided fusion</h3>
+      <p>Fuse adjacent operations only when the target cost model predicts lower memory traffic without hurting occupancy.</p>
     </article>
     <article id="pillar-precision">
       <div class="index-no">05 <svg class="icon i-precision" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18v14H3zM7 5v6m5-6v3m5-3v6"/></svg></div>
-      <h3>Low-Precision Speed Without the Accuracy Tax</h3>
-      <p>Unlock 4-bit and FP8 throughput while protecting precision-sensitive paths. Scale layouts and numerical tolerances travel with every operation — delivering up to 36× NVFP4 gains over Q4 on Blackwell with exact reference parity.</p>
+      <h3>Low precision</h3>
+      <p>Carry block-scale layouts and numerical tolerances through the IR to accelerate 4-bit, FP8, and GGUF models without silent accuracy loss.</p>
     </article>
     <article id="pillar-unison">
       <div class="index-no">06 <svg class="icon i-flow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4h6v6H2zm14 10h6v6h-6zM8 7h8l-3-3m3 3-3 3M16 17H8l3 3m-3-3 3-3"/></svg></div>
-      <h3>Every Compute Engine Working in Unison</h3>
-      <p>On M5 Ultra, running GPU prefill alongside CPU decode gives a 1.70× speedup. Overlapping GPU verification with both Neural Engines gives 1.71×.</p>
+      <h3>Multi-engine execution</h3>
+      <p>Schedule GPU, CPU, and Neural Engine work concurrently across unified memory on Apple Silicon.</p>
     </article>
     <article id="pillar-speculation">
       <div class="index-no">07 <svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 6-6 6 6 6m10-12 6 6-6 6M14 3l-4 18"/></svg></div>
-      <h3>Lossless Speculation &amp; Clean Extensibility</h3>
-      <p>Speculative decoding preserves the output distribution. Add custom models and kernels through the plugin interface while keeping the runtime unchanged.</p>
+      <h3>Speculative decoding &amp; plugins</h3>
+      <p>Exact speculative verification preserves the target model’s output distribution. Register custom models and operators through Python entry points.</p>
     </article>
   </div>
 </section>
@@ -176,16 +179,16 @@
   <div class="wrap catalog" data-reveal>
     <picture style="display:block;width:min(232px,100%);margin-inline:auto"><source srcset="assets/selkie-mark-g3.webp" type="image/webp"><img src="assets/selkie-mark-g3.jpg" width="512" height="512" alt="Selkie monogram — a seal curving into the letter S" style="display:block;width:100%;height:auto;border-radius:46px;box-shadow:0 20px 44px -20px rgba(11,17,23,.4)"></picture>
     <div>
-      <p class="eyebrow">75 cataloged SKUs</p>
+      <p class="eyebrow">Five platform families</p>
       <h2>Native backend ISAs</h2>
-      <p class="matrix-note">Python (<code>numpy&gt;=1.26</code> + stdlib) is strictly the zero-dependency control plane; all hot execution lowers to native accelerator kernels.</p>
+      <p class="matrix-note">A lightweight Python + NumPy control plane lowers graphs to native kernels across Apple Silicon (M1–M5, Metal 3/4), NVIDIA CUDA, AMD ROCm, Google TPU, and host CPUs.</p>
       <table>
-        <thead><tr><th>Platform</th><th>Native backend ISAs</th><th>SKUs</th></tr></thead>
-        <tbody><tr><th scope="row">Apple Silicon</th><td><code>Metal 4 / NAX · Metal 3 SIMD · Apple ANE</code></td><td>38</td></tr>
-        <tr><th scope="row">NVIDIA CUDA</th><td><code>sm_75–sm_103a (CuTe / PTX / Graphs)</code></td><td>18</td></tr>
-        <tr><th scope="row">AMD ROCm</th><td><code>gfx942 pure-HIP MFMA (zero PyTorch)</code></td><td>8</td></tr>
-        <tr><th scope="row">Host CPU</th><td><code>CPU SME/AMX · NumPy ref</code></td><td>7</td></tr>
-        <tr><th scope="row">Google TPU</th><td><code>v5e / v6e (Pallas)</code></td><td>4</td></tr></tbody>
+        <thead><tr><th>Platform</th><th>Native backend ISAs</th></tr></thead>
+        <tbody><tr><th scope="row">Apple Silicon (M1–M5)</th><td><code>Metal 3 / Metal 4 · Apple Neural Engine</code></td></tr>
+        <tr><th scope="row">NVIDIA CUDA</th><td><code>CUDA / PTX / Graphs (Turing–Blackwell)</code></td></tr>
+        <tr><th scope="row">AMD ROCm</th><td><code>Pure-HIP MFMA (MI300X / gfx942)</code></td></tr>
+        <tr><th scope="row">Host CPU</th><td><code>C++ SME / AMX / AVX-512 / NEON</code></td></tr>
+        <tr><th scope="row">Google TPU</th><td><code>TPU v5e / v6e (Pallas)</code></td></tr></tbody>
       </table>
       <a class="text-link" href="docs.html#backends">Explore all five platforms <svg class="icon i-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
     </div>

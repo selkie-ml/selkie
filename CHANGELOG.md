@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.2] - 2027-01-02
+
+### Positioning, benchmark presentation & CLI documentation
+
+- **Updated positioning & website cleanup:** Reframed `README.md`, `pyproject.toml`, and `selkie-ml.org` around cross-accelerator compilation from local inference on Apple Silicon (M1–M5) to datacenter GPUs and TPUs; streamlined prose across `index.html`, `docs.html`, `architecture.html`, and `contributing.html`; and removed the standalone `Notes` page (`site/notes.html`) from navigation and site search.
+- **Fresh `v0.5.2` receipts, `v0.5.0+` cleanup & `pareto.js` fixes:** Removed all pre-`v0.5.0` benchmark tabs, legacy series, and microbenchmark tables/charts and added three newly verified `v0.5.2` receipts (`v0.5.0–v0.5.2`, 20 verified Pareto tabs; all passing `100%` greedy parity, `4K Needle PASS`, `0` NaN, and `0` batch leak):
+  - **Apple M5 Ultra (`Qwen3-30B-A3B` MoE 4-bit, FP32 routers, `1k/128`):** `197.12 / 454.48 / 1,005.39 / 1,932.41 tok/s` across `c=1/4/16/64` (`1.09×` `llama.cpp` at `c=1`; `1.20× / 1.23× / 1.24×` `mlx_lm` at `c=4/16/64`; `5,009.3 tok/s` prefill; `1.07 mBPB` KL).
+  - **NVIDIA Ada L4 (`Qwen3-8B` 4-bit AWQ, `1k/128`):** `43.33 / 170.28 / 489.83 / 867.95 tok/s` across `c=1/4/16/64` (`1.08× / 1.26× / 1.74×` SGLang `1.0.1` `1k/1k` HTTP at `c=4/16/64`; `0.009 mBPB` KL).
+  - **NVIDIA Ada L4 (`Qwen3-30B-A3B` MoE 4-bit GPTQ-Int4, `ctx=1024` CUDA Graph):** `98.84 / 201.34 / 672.71 / 1,243.22 tok/s` across `c=1/4/16/64` fitting `c=64` in 24 GB VRAM (`1.53×` SGLang `1.0.1` at `c=16`, `2.83×` peak baseline at `c=64`; `0.416 mBPB` KL; `1k/128` steady decode `97.72 / 192.62 / 625.35 tok/s` at `c=1/4/16`).
+  - Added an explicit 1k/128 native decode vs 1k/1k HTTP baseline methodology banner on `benchmarks.html`; fixed `pareto.js` to compare against the fastest baseline at each concurrency, exclude parity-failed points from peaks/speedups, and ignore prior-version Selkie baselines; and ordered real-weight TPU results ahead of synthetic shape benchmarks.
+- **Verified CLI documentation:** Fixed `selkie run <model> "<prompt>"` positional prompt syntax, aligned quickstart and JSON diagnostic/planning examples with the live parser, and preserved all `v0.5.1` runtime, kernel, and serving behavior unchanged.
+
 ## [0.5.1] - 2027-01-02
 
 ### Pareto-kink regime solver & cross-backend `B=4` recovery

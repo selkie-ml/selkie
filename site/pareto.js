@@ -32,7 +32,9 @@
   // is measured separately, so it must never be reconstructed from throughput.
   function ratios(tab, point) {
     if (tab.comparison === 'mixed') return [];
-    return tab.series.filter(s => s.style !== 'selkie' && s.role !== 'variant').flatMap(s => {
+    return tab.series.filter(s =>
+      s.style !== 'selkie' && s.role !== 'variant' && !/^Selkie\b/i.test(s.engine)
+    ).flatMap(s => {
       const other = s.points.find(p => p.c === point.c);
       if (!(other?.y > 0)) return [];
       let label = engineLabel(s);
@@ -42,6 +44,13 @@
     });
   }
 
+  // At each concurrency c, compare against the fastest baseline (highest tok/s).
+  function fastestBaselineRatio(tab, point) {
+    const list = ratios(tab, point);
+    if (!list.length) return null;
+    return list.reduce((a, b) => a.reference > b.reference ? a : b);
+  }
+
   function caption(tab) {
     const selkie = primary(tab);
     const points = selkie?.points;
@@ -49,16 +58,20 @@
     if (failed) {
       let note = selkie.precision + ' failed the batched greedy check at c=' + failed.c + '.';
       if (failed.kl_mbits != null) note += ' Reported KL was ' + mbits(failed.kl_mbits) + '.';
-      if (failed.decode0_kl_mbits != null) note += ' First-step KL was ' + mbits(failed.decode0_kl_mbits) + '.';
       return [note, tab.note].filter(Boolean).join(' ');
     }
     if (tab.comparison === 'sweep') {
-      const sweep = points.map(p => multiple(ratios(tab, p)[0].value) + ' at c=' + p.c);
-      return selkieLabel(selkie) + ' throughput vs SGLang · ' + sweep.join('  ·  ');
+      const valid = points.filter(p => p.parity_ok !== false);
+      const best = valid.map(p => fastestBaselineRatio(tab, p)).filter(Boolean);
+      if (best.length) {
+        const sweep = best.map(r => multiple(r.value) + ' at c=' + r.c);
+        const target = best.every(r => r.label === best[0].label) ? best[0].label : 'fastest baseline';
+        return selkieLabel(selkie) + ' throughput vs ' + target + ' · ' + sweep.join('  ·  ');
+      }
     }
     if (tab.comparison === 'p512') {
       const p = points[0];
-      const gptq = ratios(tab, p)[0];
+      const gptq = fastestBaselineRatio(tab, p);
       return 'At c=4, ' + selkieLabel(selkie) + ' reaches ' + multiple(p.y / p.vllm_p512_tok_s) +
         ' vs the separate vLLM p512 run (' + p.vllm_p512_tok_s + ' tok/s) and ' +
         multiple(gptq.value) + ' vs the plotted ' + gptq.label + ' run (' + gptq.reference + ' tok/s).';
@@ -77,8 +90,10 @@
     }
 
     const selkie = primary(tab);
-    const samples = (selkie ? [selkie] : tab.series).flatMap(s =>
+    const allSamples = (selkie ? [selkie] : tab.series).flatMap(s =>
       s.points.map(p => ({ ...p, engine: selkie ? selkieLabel(selkie) : s.engine + ' ' + s.precision })));
+    const passing = allSamples.filter(p => p.parity_ok !== false);
+    const samples = passing.length ? passing : allSamples;
     function peak(title, key, unit) {
       const best = samples.reduce((a, b) => a[key] > b[key] ? a : b);
       stat(title, rate(best[key]) + ' ' + unit, best.engine + ' · c=' + best.c);
@@ -94,10 +109,10 @@
       const p = samples[0];
       stat('Best Speedup', multiple(p.y / p.vllm_p512_tok_s), 'vs vLLM p512 · c=' + p.c);
     } else {
-      const best = samples.flatMap(p => ratios(tab, p)).sort((a, b) => b.value - a.value)[0];
+      const best = samples.map(p => fastestBaselineRatio(tab, p)).filter(Boolean).sort((a, b) => b.value - a.value)[0];
       if (best) stat(best.value < 1 ? 'Best Throughput Ratio' : 'Best Speedup',
         multiple(best.value), 'vs ' + best.label + ' · c=' + best.c);
-      else stat('Best Speedup', '—', 'No HTTP baseline');
+      else stat('Best Speedup', '—', 'No external baseline');
     }
     stat('Parity / Precision', tab.precision, tab.detail);
     return strip;
@@ -128,7 +143,6 @@
     if (series.parity_exact) lines.push(series.parity_exact + ' exact greedy');
     const kl = p.kl_mbits ?? series.kl_mbits;
     if (kl != null) lines.push('KL ' + mbits(kl));
-    if (p.decode0_kl_mbits != null) lines.push('First-step KL ' + mbits(p.decode0_kl_mbits));
     if (p.roof_pct != null) lines.push(p.roof_pct + '% of bandwidth roof');
     if (p.hbm_pct != null) lines.push(p.hbm_pct + '% of HBM copy');
     if (p.rel_l2 != null) lines.push('Relative L2 ' + p.rel_l2);

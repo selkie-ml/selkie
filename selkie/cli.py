@@ -1224,7 +1224,7 @@ def main(argv: list[str] | None = None, *, registry=None) -> int:
         try:
             selkie_version = _pkg_version("selkie-ml")
         except PackageNotFoundError:
-            selkie_version = "0.5.1"
+            selkie_version = "0.5.2"
     parser.add_argument("--version", action="version", version=selkie_version)
     commands = parser.add_subparsers(dest="command", required=True)
     importer = commands.add_parser("import-hf", help="Import a static trace or verify portable CoreIR",

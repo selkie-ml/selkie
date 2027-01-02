@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "selkie-ml"
-version = "0.5.1"
-description = "Hardware-aware ML compiler, verifier, and multi-backend inference runtime"
+version = "0.5.2"
+description = "Physics-guided ML compiler and engine for NVIDIA, AMD, Apple Silicon, and TPU, built for both human and agent tuning."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -29,7 +29,7 @@ classifiers = [
 Homepage = "https://selkie-ml.org"
 Repository = "https://github.com/selkie-ml/selkie"
 Issues = "https://github.com/selkie-ml/selkie/issues"
-Documentation = "https://selkie-ml.org"
+Documentation = "https://selkie-ml.org/docs.html"
 
 [project.optional-dependencies]
 cuda = []

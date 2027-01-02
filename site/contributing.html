@@ -36,7 +36,6 @@
         <a href="benchmarks.html">Benchmarks</a>
         <a href="architecture.html">Architecture</a>
         <a href="docs.html">Docs</a>
-        <a href="notes.html">Notes</a>
         <a href="contributing.html" aria-current="page">Contributing</a>
         <a class="github" href="https://github.com/selkie-ml/selkie"><svg class="icon i-github" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" fill="currentColor" d="M12 .8a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2.14c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.19 1.76 1.19 1.02 1.76 2.69 1.25 3.35.96.11-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.16 1.18a11 11 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.42.36.78 1.06.78 2.14v3.14c0 .31.22.67.8.56A11.5 11.5 0 0 0 12 .8Z"/></svg>GitHub <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
       </nav>
@@ -66,7 +65,7 @@
       <h3 id="individual">Individual contributions</h3>
       <p>Confirm that you have authority to contribute the work in your own name, including any required employer or client permission for commercial relicensing. Post the exact individual signing phrase from <a href="https://github.com/selkie-ml/selkie/blob/main/CLA.md">CLA.md</a> in a pull request comment and check the CLA status on your pull request.</p>
       <h3 id="corporate">Entity and employer-owned contributions</h3>
-      <p>Individuals, employees, and contractors sign the same CLA—there is no separate corporate agreement. Each pull request opener, commit author, and co-author signs from their own GitHub account (the maintainer and allowlisted bots are exempt). If an employer, client, or other legal entity holds copyright or necessarily infringed patent claims in your contribution, either sign with <code>on behalf of &lt;Entity Legal Name&gt;</code> appended on the same line if you are authorized to bind the entity, or obtain authorization from the entity to grant all rights under the CLA before signing from your own account. An authorized representative can sign on the pull request only if they are a required participant (the pull request opener, a commit author, or a co-author).</p>
+      <p>Individuals, employees, and contractors sign the same <a href="https://github.com/selkie-ml/selkie/blob/main/CLA.md">CLA.md</a> — there is no separate corporate agreement. If an employer or other entity holds rights to your contribution, follow the entity signing rules in <a href="https://github.com/selkie-ml/selkie/blob/main/CLA.md">CLA.md</a> and <a href="https://github.com/selkie-ml/selkie/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>.</p>
     </div>
   </section>
   <section class="spread" id="checklist">
@@ -78,10 +77,10 @@
 <span class="cmd">selkie numcheck --tier quick</span></code></pre>
 </div>
       <ul class="checks">
-        <li>Check that import order, backend boundaries and static isolation all pass.</li>
+        <li>Run <code>python3 -B -m selkie doctor</code> and confirm all checks pass.</li>
         <li>Run the quick numerical tier and include a minimal replay recipe for any regression you fixed.</li>
-        <li>For performance changes, report the device, workload, baseline, units and measurement conditions.</li>
-        <li>Exclude private data, model weights, credentials and machine-specific paths from code, traces and patches.</li>
+        <li>For performance changes, report the device, workload, baseline, units, and measurement conditions.</li>
+        <li>Keep patches free of credentials, model weights, and machine-specific paths.</li>
         <li>Confirm the applicable CLA check and link related issues in the pull request.</li>
       </ul>
       <a class="btn primary" href="https://github.com/selkie-ml/selkie"><svg class="icon i-github" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" fill="currentColor" d="M12 .8a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2.14c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.19 1.76 1.19 1.02 1.76 2.69 1.25 3.35.96.11-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.16 1.18a11 11 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.42.36.78 1.06.78 2.14v3.14c0 .31.22.67.8.56A11.5 11.5 0 0 0 12 .8Z"/></svg> Open GitHub <svg class="icon i-up" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>

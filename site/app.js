@@ -322,12 +322,9 @@ async function loadBenchmarks() {
         if (spec) spec.textContent = platform.spec;
         if (tables) tables.replaceChildren(...platform.groups.map(receiptTable));
       }
-      const primary = document.getElementById('numcheck-primary');
-      if (primary && numcheck) {
-        primary.replaceChildren(
-          element('b', '', numcheck.value.replace(/\s+mutants killed$/i, '')),
-          document.createTextNode(' mutants killed in ' + numcheck.detail),
-        );
+      const summarySpan = document.querySelector('#numcheck-summary span');
+      if (summarySpan && numcheck?.value) {
+        summarySpan.textContent = numcheck.value;
       }
     } catch {
       if (status) status.textContent = 'Live JSON sync unavailable; showing embedded verified receipts.';
@@ -369,16 +366,16 @@ async function loadBenchmarks() {
 
 if (document.getElementById('measurements')) loadBenchmarks();
 
-// Client-side instant search across all 6 static pages (⌘K / Ctrl+K / /).
+// Client-side instant search across all 5 static pages (⌘K / Ctrl+K / /).
 const SEARCH_SUGGESTIONS = ['selkie serve', 'numcheck', 'MI300X', 'NVFP4', 'ByteSpan', 'hw-detect'];
 const QUICK_LINKS = [
   'docs.html#serve',
+  'docs.html#skill',
   'benchmarks.html#pareto',
   'benchmarks.html#amd',
   'benchmarks.html#apple',
   'architecture.html#scheduling',
   'docs.html#numcheck',
-  'notes.html#apple10',
   'contributing.html#checklist',
 ];
 const KIND_LABELS = {
@@ -386,7 +383,6 @@ const KIND_LABELS = {
   benchmark: 'Benchmark',
   architecture: 'Architecture',
   pillar: 'Pillar',
-  note: 'Note',
   docs: 'Docs',
   guide: 'Guide',
   page: 'Page',
